@@ -4002,6 +4002,8 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "melody-core",
+ "serde_json",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
 ]

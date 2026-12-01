@@ -92,12 +92,14 @@ impl RenderOnce for SidebarTitleBar {
         let back_button = history_button(
             "sidebar-history-back",
             IconName::ChevronLeft,
+            "后退",
             "后退（暂无历史记录）",
             self.on_back,
         );
         let forward_button = history_button(
             "sidebar-history-forward",
             IconName::ChevronRight,
+            "前进",
             "前进（暂无历史记录）",
             self.on_forward,
         );
@@ -134,20 +136,22 @@ fn history_button(
     id: &'static str,
     icon: IconName,
     tooltip: &'static str,
+    disabled_tooltip: &'static str,
     handler: Option<ClickHandler>,
 ) -> Button {
     let mut button = Button::new(id)
         .ghost()
         .small()
-        .icon(Icon::new(icon).size_4())
-        .tooltip(tooltip);
+        .icon(Icon::new(icon).size_4());
 
     match handler {
         Some(handler) => {
-            button = button.on_click(move |event, window, cx| handler(event, window, cx));
+            button = button
+                .tooltip(tooltip)
+                .on_click(move |event, window, cx| handler(event, window, cx));
         }
         None => {
-            button = button.disabled(true);
+            button = button.tooltip(disabled_tooltip).disabled(true);
         }
     }
 

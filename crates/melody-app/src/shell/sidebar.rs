@@ -18,7 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::shell::titlebar::SidebarTitleBar;
-use crate::shell::SidebarActionHandler;
+use crate::shell::{ClickHandler, SidebarActionHandler};
 use crate::theme_bridge::ShellPalette;
 
 /// 侧边栏模式。
@@ -120,6 +120,10 @@ pub struct SidebarView {
     pub palette: ShellPalette,
     /// 统一的操作回调。
     pub on_action: SidebarActionHandler,
+    /// 后退回调；历史栈为空时为 `None`，按钮呈禁用态。
+    pub on_back: Option<ClickHandler>,
+    /// 前进回调；同上。
+    pub on_forward: Option<ClickHandler>,
     /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
     pub drag_state: Rc<Cell<bool>>,
 }
@@ -210,8 +214,8 @@ impl RenderOnce for SidebarView {
                 collapsed: self.collapsed,
                 text: palette.text,
                 on_toggle: Rc::new(self.dispatch(SidebarAction::Toggle)),
-                on_back: None,
-                on_forward: None,
+                on_back: self.on_back.clone(),
+                on_forward: self.on_forward.clone(),
                 drag_state: self.drag_state.clone(),
             })
             .child(header)
@@ -246,7 +250,7 @@ impl SidebarView {
                     .child(icon_button(
                         "sidebar-create",
                         IconName::Plus,
-                        "新建（Wave 2 接入）",
+                        "新建（打开资料空间）",
                         SidebarAction::Create,
                     ))
                     .child(icon_button(
@@ -258,7 +262,7 @@ impl SidebarView {
                     .child(icon_button(
                         "sidebar-search",
                         IconName::Search,
-                        "搜索（Wave 2 接入）",
+                        "搜索资料空间",
                         SidebarAction::Search,
                     )),
             )
@@ -353,7 +357,7 @@ impl SidebarView {
     /// 底部固定区：回收站 + 工作区管理。
     fn render_workspace_footer(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         let trash_menu = SidebarMenu::new().child(
-            SidebarMenuItem::new("回收站（Wave 2 接入）")
+            SidebarMenuItem::new("回收站（后续接入）")
                 .icon(Icon::new(IconName::Delete).size_4())
                 .on_click(self.dispatch(SidebarAction::Trash)),
         );
@@ -370,7 +374,8 @@ impl SidebarView {
                 Button::new("sidebar-manage-workspace")
                     .outline()
                     .small()
-                    .label("工作区管理（后续接入）")
+                    .label("自定义布局")
+                    .icon(Icon::new(IconName::LayoutDashboard).size_4())
                     .w_full()
                     .on_click(self.dispatch(SidebarAction::ManageWorkspace)),
             )

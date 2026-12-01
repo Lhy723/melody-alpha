@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use melody_core::{
     apply_sidebar_width, clamp_sidebar_width, AppConfig, AppearanceSettings, ConfigError,
-    ConfigStore,
+    ConfigStore, ContentViewMode,
 };
 
 /// 侧边栏宽度写盘防抖时长：拖动结束后静置这么久才落盘。
@@ -82,6 +82,51 @@ impl AppState {
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         let collapsed = !self.config.layout.sidebar_collapsed;
         self.set_sidebar_collapsed(collapsed, cx);
+    }
+
+    /// 主内容区当前视图模式（列表 / 网格）。
+    pub fn view_mode(&self) -> ContentViewMode {
+        self.config.layout.view_mode
+    }
+
+    /// 记录新的视图模式并安排防抖写盘。
+    pub fn set_view_mode(&mut self, mode: ContentViewMode, cx: &mut Context<Self>) {
+        if self.config.layout.view_mode == mode {
+            return;
+        }
+        self.config.layout.view_mode = mode;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Dock 布局的 JSON 快照（尚未持久化时为 `None`）。
+    pub fn dock_layout_json(&self) -> Option<&str> {
+        self.config.layout.dock_layout_json.as_deref()
+    }
+
+    /// 写入 Dock 布局快照，并安排防抖写盘。
+    ///
+    /// `None` 表示清除已保存的布局（下次启动回到默认布局）。
+    pub fn set_dock_layout_json(&mut self, json: Option<String>, cx: &mut Context<Self>) {
+        if self.config.layout.dock_layout_json == json {
+            return;
+        }
+        self.config.layout.dock_layout_json = json;
+        self.schedule_save(cx);
+    }
+
+    /// 当前布局是否锁定（禁止拖拽重排）。
+    pub fn layout_locked(&self) -> bool {
+        self.config.layout.layout_locked
+    }
+
+    /// 更新布局锁定状态并安排防抖写盘。
+    pub fn set_layout_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
+        if self.config.layout.layout_locked == locked {
+            return;
+        }
+        self.config.layout.layout_locked = locked;
+        self.schedule_save(cx);
     }
 
     /// 立即把配置写入磁盘（退出前或需要确定性落盘时使用）。

@@ -6,13 +6,15 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::base::{ResizeHandleContext, ResizeHandleState};
 use gpui_kit::component::{
-    h_flex, h_resizable, resizable_panel, v_flex, ActiveTheme as _, ResizableState,
+    button::{Button, ButtonVariants as _},
+    h_flex, h_resizable, resizable_panel, v_flex, ActiveTheme as _, Icon, IconName, ResizableState,
+    Sizable as _,
 };
 use gpui_kit::*;
 
 use crate::shell::titlebar::{drag_area, TITLEBAR_HEIGHT};
 use crate::shell::{
-    ResizeHandler, CARD_RADIUS, CONTENT_PADDING, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+    ClickHandler, ResizeHandler, CARD_RADIUS, CONTENT_PADDING, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
 };
 use crate::theme_bridge::ShellPalette;
 
@@ -33,6 +35,8 @@ pub struct WorkspaceShell {
     pub resizable_state: Entity<ResizableState>,
     /// 拖拽结束后的回调（用于防抖持久化宽度）。
     pub on_resize: ResizeHandler,
+    /// 折叠态下主卡片左上角的“展开侧栏”入口。
+    pub on_expand_sidebar: ClickHandler,
     /// 壳层调色板。
     pub palette: ShellPalette,
     /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
@@ -67,6 +71,7 @@ impl RenderOnce for WorkspaceShell {
                             self.palette.clone(),
                             self.sidebar_collapsed,
                             self.drag_state.clone(),
+                            self.on_expand_sidebar.clone(),
                         )))
                         .on_resize(move |state, window, cx| on_resize(state, window, cx)),
                 ),
@@ -78,12 +83,14 @@ impl WorkspaceShell {
     /// 右侧主卡片区域。
     ///
     /// 折叠态会先让出一条 38px 高的窗口拖动 / 红绿灯避让带，主卡片从 38px 开始，
-    /// macOS 红绿灯（约 `0..72px × 13..25px`）便不会再压住卡片左上角。
+    /// macOS 红绿灯（约 `0..72px × 13..25px`）便不会再压住卡片左上角；
+    /// 同时把“展开侧栏”按钮放在这条带子的最左侧，保证折叠后仍能一键展开。
     fn main_card_area(
         card: AnyElement,
         palette: ShellPalette,
         sidebar_collapsed: bool,
         drag_state: Rc<Cell<bool>>,
+        on_expand_sidebar: ClickHandler,
     ) -> impl IntoElement {
         let card = v_flex()
             .id("melody-main-card")
@@ -116,10 +123,27 @@ impl WorkspaceShell {
             // 拖动带在卡片上方：0..38px 是纯窗口 chrome，卡片从 38px 开始。
             column
                 .child(
-                    drag_area("melody-collapsed-window-drag", drag_state)
+                    h_flex()
                         .h(TITLEBAR_HEIGHT)
                         .w_full()
-                        .flex_shrink_0(),
+                        .flex_shrink_0()
+                        .items_center()
+                        .pl(px(8.))
+                        .child(
+                            Button::new("main-card-expand-sidebar")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(IconName::PanelLeftOpen).size_4())
+                                .tooltip("展开侧边栏 (⌘B)")
+                                .on_click(move |event, window, cx| {
+                                    on_expand_sidebar(event, window, cx)
+                                }),
+                        )
+                        .child(
+                            drag_area("melody-collapsed-window-drag", drag_state)
+                                .flex_1()
+                                .h_full(),
+                        ),
                 )
                 .child(body)
         } else {

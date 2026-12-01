@@ -1,4 +1,7 @@
 //! 壳层：Icon Rail + 半透明可调宽侧边栏 + 不透明圆角主卡片。
+//!
+//! 路由切换统一走 [`ShellView::navigate_to`]，并维护一个
+//! “`Vec<AppRoute>` + 游标”的轻量历史栈，供侧栏顶部的 `<` `>` 按钮前进/后退。
 
 pub mod icon_rail;
 pub mod sidebar;
@@ -7,12 +10,13 @@ pub mod workspace_shell;
 
 use std::{cell::Cell, rc::Rc};
 
-use gpui_kit::component::ResizableState;
+use gpui_kit::component::{v_flex, ResizableState, StyledExt as _};
 use gpui_kit::*;
-use melody_core::{SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
+use melody_core::{ConfigError, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 
 use crate::app_state::AppState;
 use crate::theme_bridge::ShellPalette;
+use crate::workspace::dock_workspace::DockWorkspace;
 use crate::workspace::home_view::HomeView;
 
 use icon_rail::IconRail;
@@ -21,8 +25,10 @@ use workspace_shell::WorkspaceShell;
 
 /// 通用点击回调。
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-/// 路由切换回调。
+/// 路由切换回调（来自 Icon Rail 的点击）。
 pub type RouteHandler = Rc<dyn Fn(ShellRoute, &ClickEvent, &mut Window, &mut App)>;
+/// 路由跳转请求（卡片内部主动请求跳转，例如“预览 → 工作台”）。
+pub type RouteRequest = Rc<dyn Fn(ShellRoute, &mut Window, &mut App)>;
 /// 侧边栏动作回调。
 pub type SidebarActionHandler = Rc<dyn Fn(SidebarAction, &ClickEvent, &mut Window, &mut App)>;
 /// 分割条拖拽结束回调。
@@ -37,13 +43,13 @@ pub const SIDEBAR_MIN_WIDTH: Pixels = px(SIDEBAR_WIDTH_MIN);
 /// 侧边栏宽度上限。
 pub const SIDEBAR_MAX_WIDTH: Pixels = px(SIDEBAR_WIDTH_MAX);
 
-/// 壳层路由（Wave 1 只做视觉联调，不含业务内容）。
+/// 壳层路由。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShellRoute {
-    /// 资料空间。
+    /// 资料空间（图一主视图）。
     #[default]
     Library,
-    /// 工作台（Wave 2 接入 Dock）。
+    /// 工作台（Dock 自定义布局）。
     Workbench,
     /// 通知历史。
     Notifications,
@@ -54,7 +60,8 @@ pub enum ShellRoute {
 }
 
 impl ShellRoute {
-    /// 全部路由，用于占位视图里的切换测试。
+    /// 全部路由（Icon Rail 的入口即按这个顺序排列；这里保留给测试与后续扩展）。
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [
         Self::Library,
         Self::Workbench,
@@ -92,15 +99,33 @@ impl ShellRoute {
             _ => SidebarMode::Workspace,
         }
     }
+
+    /// 尚未实现的占位路由的说明文案。
+    fn placeholder_hint(self) -> &'static str {
+        match self {
+            Self::Notifications => "通知历史将在 Wave 4 接入系统通知后展示真实推送记录。",
+            Self::ThemePreview => "主题预览将在 Wave 3 随外观设置页一起提供实时切换。",
+            Self::Settings => {
+                "设置页将在 Wave 3 接入：账号、外观（颜色模式/主题/字体）、通知、布局与标签页、关于。"
+            }
+            Self::Library | Self::Workbench => "",
+        }
+    }
 }
 
 /// 壳层根视图。
 pub struct ShellView {
     app_state: Entity<AppState>,
     route: ShellRoute,
+    /// 导航历史（游标之前的条目始终是已访问的路径）。
+    history: Vec<ShellRoute>,
+    /// 当前在历史栈中的位置。
+    history_index: usize,
     active_nav: WorkspaceNav,
     active_settings: SettingsEntry,
     resizable_state: Entity<ResizableState>,
+    home_view: Entity<HomeView>,
+    dock_workspace: Entity<DockWorkspace>,
     /// 跨帧复用的窗口拖动状态，避免重绘时拖动标志被重置。
     drag_state: Rc<Cell<bool>>,
     focus_handle: FocusHandle,
@@ -118,12 +143,24 @@ impl ShellView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        let navigation_target = cx.weak_entity();
+        let on_navigate: RouteRequest = Rc::new(move |route, _window, cx| {
+            let _ = navigation_target.update(cx, |this, cx| this.navigate_to(route, cx));
+        });
+
+        let home_view = cx.new(|cx| HomeView::new(app_state.clone(), on_navigate, window, cx));
+        let dock_workspace = cx.new(|cx| DockWorkspace::new(app_state.clone(), window, cx));
+
         Self {
             app_state,
             route: ShellRoute::default(),
+            history: vec![ShellRoute::default()],
+            history_index: 0,
             active_nav: WorkspaceNav::default(),
             active_settings: SettingsEntry::default(),
             resizable_state,
+            home_view,
+            dock_workspace,
             drag_state: Rc::new(Cell::new(false)),
             focus_handle,
             _app_state_observation: app_state_observation,
@@ -136,38 +173,82 @@ impl ShellView {
         self.focus_handle.clone()
     }
 
+    /// 退出前的最终落盘：先把 Dock 布局刷进内存配置，再同步写盘。
+    pub fn save_now(&self, cx: &mut App) -> Result<(), ConfigError> {
+        self.dock_workspace
+            .update(cx, |workspace, cx| workspace.flush_layout(cx));
+        self.app_state.read(cx).save_now()
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.app_state
             .update(cx, |state, cx| state.toggle_sidebar(cx));
     }
 
+    /// 切换到目标路由，并把它压入历史栈（重复切换同一路由不会污染历史）。
+    fn navigate_to(&mut self, route: ShellRoute, cx: &mut Context<Self>) {
+        if self.route == route {
+            return;
+        }
+        self.history.truncate(self.history_index + 1);
+        self.history.push(route);
+        self.history_index = self.history.len() - 1;
+        self.route = route;
+        cx.notify();
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.history_index + 1 < self.history.len()
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if !self.can_go_back() {
+            return;
+        }
+        self.history_index -= 1;
+        self.route = self.history[self.history_index];
+        cx.notify();
+    }
+
+    fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if !self.can_go_forward() {
+            return;
+        }
+        self.history_index += 1;
+        self.route = self.history[self.history_index];
+        cx.notify();
+    }
+
     fn handle_sidebar_action(
         &mut self,
         action: SidebarAction,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
             SidebarAction::Toggle => self.toggle_sidebar(cx),
             SidebarAction::SelectNav(nav) => {
                 self.active_nav = nav;
-                cx.notify();
+                self.navigate_to(ShellRoute::Library, cx);
             }
             SidebarAction::SelectSettings(entry) => {
                 self.active_settings = entry;
-                self.route = ShellRoute::Settings;
-                cx.notify();
+                self.navigate_to(ShellRoute::Settings, cx);
             }
-            SidebarAction::Notifications => {
-                self.route = ShellRoute::Notifications;
-                cx.notify();
+            SidebarAction::Notifications => self.navigate_to(ShellRoute::Notifications, cx),
+            SidebarAction::Create => self.navigate_to(ShellRoute::Library, cx),
+            SidebarAction::Search => {
+                self.navigate_to(ShellRoute::Library, cx);
+                self.home_view
+                    .update(cx, |view, cx| view.focus_search(window, cx));
             }
-            SidebarAction::Create | SidebarAction::Search | SidebarAction::ManageWorkspace => {
-                // Wave 2 / Wave 3 接入前先停留在当前路由，不做假动作。
-                tracing::debug!(?action, "该侧边栏操作将在后续 Wave 接入");
-            }
+            SidebarAction::ManageWorkspace => self.navigate_to(ShellRoute::Workbench, cx),
             SidebarAction::Trash => {
-                tracing::debug!("回收站将在 Wave 2 接入");
+                tracing::debug!("回收站将在 Wave 3 接入");
             }
         }
     }
@@ -181,15 +262,13 @@ impl ShellView {
         self.toggle_sidebar(cx);
     }
 
-    /// 从 `ResizableState` 读取当前（可能是拖拽中的）侧边栏宽度。
-    fn live_sidebar_width(&self, cx: &App, fallback: Pixels) -> Pixels {
-        self.resizable_state
-            .read(cx)
-            .sizes()
-            .first()
-            .copied()
-            .filter(|width| *width >= SIDEBAR_MIN_WIDTH)
-            .unwrap_or(fallback)
+    /// 当前路由对应的主卡片内容。
+    fn render_card(&self, route: ShellRoute, palette: &ShellPalette) -> AnyElement {
+        match route {
+            ShellRoute::Library => self.home_view.clone().into_any_element(),
+            ShellRoute::Workbench => self.dock_workspace.clone().into_any_element(),
+            other => card_placeholder(other, palette),
+        }
     }
 }
 
@@ -212,22 +291,13 @@ impl Render for ShellView {
         } else {
             palette.card_bg
         };
-        let live_width = if collapsed {
-            configured_width
-        } else {
-            self.live_sidebar_width(cx, configured_width)
-        };
-
         let shell = cx.entity().downgrade();
 
         let on_switch_route: RouteHandler = {
             let shell = shell.clone();
             Rc::new(
                 move |route: ShellRoute, _: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    let _ = shell.update(cx, |this, cx| {
-                        this.route = route;
-                        cx.notify();
-                    });
+                    let _ = shell.update(cx, |this, cx| this.navigate_to(route, cx));
                 },
             )
         };
@@ -237,6 +307,28 @@ impl Render for ShellView {
             Rc::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                 let _ = shell.update(cx, |this, cx| this.toggle_sidebar(cx));
             })
+        };
+
+        // 历史栈为空的一侧传入 `None`，顶栏按钮据此呈禁用态。
+        let on_back: Option<ClickHandler> = if self.can_go_back() {
+            let shell = shell.clone();
+            Some(Rc::new(
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let _ = shell.update(cx, |this, cx| this.go_back(cx));
+                },
+            ))
+        } else {
+            None
+        };
+        let on_forward: Option<ClickHandler> = if self.can_go_forward() {
+            let shell = shell.clone();
+            Some(Rc::new(
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let _ = shell.update(cx, |this, cx| this.go_forward(cx));
+                },
+            ))
+        } else {
+            None
         };
 
         let on_sidebar_action: SidebarActionHandler = {
@@ -283,6 +375,7 @@ impl Render for ShellView {
         };
 
         let rail_select = on_switch_route.clone();
+        let card = self.render_card(self.route, &palette);
 
         div()
             .id("melody-shell-root")
@@ -308,24 +401,116 @@ impl Render for ShellView {
                     active_settings: self.active_settings,
                     palette: palette.clone(),
                     on_action: on_sidebar_action,
+                    on_back,
+                    on_forward,
                     drag_state: self.drag_state.clone(),
                 }
                 .into_any_element(),
-                card: HomeView {
-                    route: self.route,
-                    sidebar_width: live_width,
-                    sidebar_collapsed: collapsed,
-                    palette: palette.clone(),
-                    on_switch_route,
-                    on_toggle_sidebar,
-                }
-                .into_any_element(),
+                card,
                 sidebar_collapsed: collapsed,
                 sidebar_width: configured_width,
                 resizable_state: self.resizable_state.clone(),
                 on_resize,
+                on_expand_sidebar: on_toggle_sidebar,
                 palette,
                 drag_state: self.drag_state.clone(),
             })
+    }
+}
+
+/// 尚未实现的路由占位卡片（Wave 1 的联调占位在 Wave 2 收敛成这一段）。
+fn card_placeholder(route: ShellRoute, palette: &ShellPalette) -> AnyElement {
+    let theme_text = palette.text;
+    let muted = palette.muted_text;
+
+    v_flex()
+        .id(crate::workspace::element_id(
+            "route-placeholder",
+            route.key(),
+        ))
+        .size_full()
+        .min_h_0()
+        .gap(px(8.))
+        .px(px(24.))
+        .pt(px(20.))
+        .child(
+            div()
+                .text_size(px(24.))
+                .font_semibold()
+                .text_color(theme_text)
+                .child(route.title()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(muted)
+                .child(route.placeholder_hint()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("提示：顶栏 < > 可在「资料空间 / 工作台 / 设置」之间前进后退。"),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::ShellRoute;
+
+    #[test]
+    fn every_route_has_a_distinct_title_and_key() {
+        let mut titles = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+
+        for route in ShellRoute::ALL {
+            assert!(
+                titles.insert(route.title()),
+                "路由标题重复：{}",
+                route.title()
+            );
+            assert!(keys.insert(route.key()), "路由 key 重复：{}", route.key());
+        }
+
+        assert_eq!(titles.len(), ShellRoute::ALL.len());
+        assert_eq!(ShellRoute::default(), ShellRoute::Library);
+    }
+
+    #[test]
+    fn history_stack_walks_back_and_forward_like_a_cursor() {
+        // 复刻 `ShellView::navigate_to / go_back / go_forward` 的游标语义：
+        // 后退后再选新路由会截断“未来”分支。
+        let mut history = vec![ShellRoute::Library];
+        let mut index = 0usize;
+
+        let push = |route: ShellRoute, history: &mut Vec<ShellRoute>, index: &mut usize| {
+            history.truncate(*index + 1);
+            history.push(route);
+            *index = history.len() - 1;
+        };
+
+        push(ShellRoute::Workbench, &mut history, &mut index);
+        push(ShellRoute::Settings, &mut history, &mut index);
+        assert_eq!(index, 2);
+
+        // 后退一步后，前进可用。
+        index -= 1;
+        assert_eq!(history[index], ShellRoute::Workbench);
+        assert!(index + 1 < history.len());
+
+        // 在中间位置选新路由：截断前进分支。
+        push(ShellRoute::Library, &mut history, &mut index);
+        assert_eq!(
+            history,
+            vec![
+                ShellRoute::Library,
+                ShellRoute::Workbench,
+                ShellRoute::Library
+            ]
+        );
+        assert!(!(index + 1 < history.len()), "截断后不应还能前进");
     }
 }

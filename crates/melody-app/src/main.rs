@@ -44,7 +44,7 @@ fn main() {
     let config = store.load();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             // 全界面默认简体中文。
             gpui_component::set_locale("zh-CN");
@@ -108,11 +108,15 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
 
             let app_state = cx.new(|_| AppState::new(store, config));
 
-            // 退出前补一次同步落盘：即使用户在防抖窗口内退出，
-            // 也不会丢掉最后一次侧栏宽度/折叠状态。
-            let flush_state = app_state.clone();
+            let shell = cx.new(|cx| ShellView::new(app_state, window, cx));
+            let focus_handle = shell.read(cx).focus_handle();
+            window.focus(&focus_handle, cx);
+
+            // 退出前补一次同步落盘：先把 Dock 布局刷回内存配置（避免防抖窗口内
+            // 退出丢掉最后一次分屏改动），再原子写入磁盘。
+            let flush_state = shell.clone();
             cx.on_app_quit(move |cx| {
-                let flush = flush_state.update(cx, |state, _| state.save_now());
+                let flush = flush_state.update(cx, |shell, cx| shell.save_now(cx));
                 async move {
                     if let Err(error) = flush {
                         tracing::warn!(%error, "退出前保存配置失败");
@@ -120,10 +124,6 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
                 }
             })
             .detach();
-
-            let shell = cx.new(|cx| ShellView::new(app_state, window, cx));
-            let focus_handle = shell.read(cx).focus_handle();
-            window.focus(&focus_handle, cx);
 
             cx.new(|cx| {
                 let root = Root::new(shell, window, cx);

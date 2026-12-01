@@ -16,6 +16,6 @@ pub use config::{
     UpdaterSettings,
 };
 pub use layout::{
-    clamp_sidebar_width, ContentViewMode, LayoutSettings, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX,
-    SIDEBAR_WIDTH_MIN,
+    clamp_sidebar_width, ContentViewMode, LayoutSettings, DOCK_LAYOUT_JSON_MAX_LEN,
+    SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
 };
