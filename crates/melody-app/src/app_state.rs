@@ -1,0 +1,155 @@
+//! 全局应用状态。
+//!
+//! `AppState` 是壳层与配置持久化之间的唯一桥接：视图只读它、只把用户操作
+//! 交回它，磁盘写入的时机（防抖）也由它统一管理。
+
+use std::time::Duration;
+
+use gpui_kit::*;
+use melody_core::{
+    apply_sidebar_width, clamp_sidebar_width, AppConfig, AppearanceSettings, ConfigError,
+    ConfigStore,
+};
+
+/// 侧边栏宽度写盘防抖时长：拖动结束后静置这么久才落盘。
+pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// 应用级状态。
+pub struct AppState {
+    store: ConfigStore,
+    config: AppConfig,
+    save_generation: u64,
+    pending_save: Option<Task<()>>,
+}
+
+impl AppState {
+    /// 用已加载的配置构造状态。
+    pub fn new(store: ConfigStore, config: AppConfig) -> Self {
+        tracing::debug!(
+            sidebar_width = config.layout.sidebar_width,
+            sidebar_collapsed = config.layout.sidebar_collapsed,
+            vibrancy = config.appearance.sidebar_vibrancy,
+            config_root = %store.root().display(),
+            "已载入应用配置"
+        );
+
+        Self {
+            store,
+            config,
+            save_generation: 0,
+            pending_save: None,
+        }
+    }
+
+    /// 当前外观设置。
+    pub fn appearance(&self) -> &AppearanceSettings {
+        &self.config.appearance
+    }
+
+    /// 侧边栏宽度（已钳制）。
+    pub fn sidebar_width(&self) -> f32 {
+        clamp_sidebar_width(self.config.layout.sidebar_width)
+    }
+
+    /// 侧边栏是否折叠。
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.config.layout.sidebar_collapsed
+    }
+
+    /// 记录新的侧边栏宽度并安排防抖写盘。
+    ///
+    /// 拖拽的每一帧都会调用这里，但只有静置 [`SAVE_DEBOUNCE`] 后才会真正写盘。
+    pub fn set_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let width = clamp_sidebar_width(width);
+        if (self.config.layout.sidebar_width - width).abs() < f32::EPSILON {
+            return;
+        }
+        apply_sidebar_width(&mut self.config, width);
+        tracing::debug!(sidebar_width = width, "记录新的侧边栏宽度");
+        self.schedule_save(cx);
+    }
+
+    /// 设置侧边栏折叠状态并安排防抖写盘。
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.config.layout.sidebar_collapsed == collapsed {
+            return;
+        }
+        self.config.layout.sidebar_collapsed = collapsed;
+        self.schedule_save(cx);
+    }
+
+    /// 切换侧边栏折叠状态。
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let collapsed = !self.config.layout.sidebar_collapsed;
+        self.set_sidebar_collapsed(collapsed, cx);
+    }
+
+    /// 立即把配置写入磁盘（退出前或需要确定性落盘时使用）。
+    pub fn save_now(&self) -> Result<(), ConfigError> {
+        self.store.save(&self.config)
+    }
+
+    /// 安排一次防抖写盘：新一轮操作会取消上一轮尚未触发的任务。
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.save_generation = self.save_generation.wrapping_add(1);
+        let generation = self.save_generation;
+        let store = self.store.clone();
+
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DEBOUNCE).await;
+
+            let config = this
+                .update(cx, |state, _| {
+                    if state.save_generation == generation {
+                        Some(state.config.clone())
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten();
+
+            let Some(config) = config else {
+                return;
+            };
+
+            // 真正的磁盘 I/O 放在后台线程，避免阻塞渲染线程。
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(error) = store.save(&config) {
+                        tracing::warn!(%error, "保存配置失败，内存中的设置仍然有效");
+                    }
+                })
+                .detach();
+        }));
+    }
+}
+
+// 说明：这里逐个导入，避免 `use super::*` 把 gpui 的 `test` 属性宏带进来，
+// 遮蔽标准库的 `#[test]`。
+#[cfg(test)]
+mod tests {
+    use super::{apply_sidebar_width, AppState};
+    use melody_core::{
+        AppConfig, ConfigStore, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
+    };
+
+    #[test]
+    fn width_and_collapsed_state_are_exposed_as_read_only_snapshots() {
+        let store = ConfigStore::new(std::env::temp_dir().join("melody-alpha-test-app-state"));
+        let state = AppState::new(store, AppConfig::default());
+
+        assert!((state.sidebar_width() - SIDEBAR_WIDTH_DEFAULT).abs() < f32::EPSILON);
+        assert!(!state.sidebar_collapsed());
+        assert!(state.appearance().sidebar_vibrancy);
+    }
+
+    #[test]
+    fn out_of_range_width_is_clamped_before_persisting() {
+        let mut config = AppConfig::default();
+        apply_sidebar_width(&mut config, 10_000.0);
+        assert!((config.layout.sidebar_width - SIDEBAR_WIDTH_MAX).abs() < f32::EPSILON);
+        apply_sidebar_width(&mut config, 1.0);
+        assert!((config.layout.sidebar_width - SIDEBAR_WIDTH_MIN).abs() < f32::EPSILON);
+    }
+}

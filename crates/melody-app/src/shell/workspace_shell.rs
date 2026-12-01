@@ -1,0 +1,103 @@
+//! 三段式壳层的骨架：Icon Rail + `h_resizable`（半透明侧栏 / 不透明圆角主卡片）。
+//!
+//! 这里只负责“怎么摆”和“怎么分隔”，内容由调用方以 `AnyElement` 传入。
+
+use std::rc::Rc;
+
+use gpui_kit::base::{ResizeHandleContext, ResizeHandleState};
+use gpui_kit::component::{
+    h_flex, h_resizable, resizable_panel, v_flex, ActiveTheme as _, ResizableState,
+};
+use gpui_kit::*;
+
+use crate::shell::{
+    ResizeHandler, CARD_RADIUS, CONTENT_PADDING, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+};
+use crate::theme_bridge::ShellPalette;
+
+/// 三段式壳层。
+#[derive(IntoElement)]
+pub struct WorkspaceShell {
+    /// 左侧 Icon Rail。
+    pub icon_rail: AnyElement,
+    /// 中间侧边栏（半透明）。
+    pub sidebar: AnyElement,
+    /// 右侧主卡片内容。
+    pub card: AnyElement,
+    /// 侧边栏是否折叠。
+    pub sidebar_collapsed: bool,
+    /// 侧边栏初始宽度。
+    pub sidebar_width: Pixels,
+    /// 与 `h_resizable` 共享的分割状态。
+    pub resizable_state: Entity<ResizableState>,
+    /// 拖拽结束后的回调（用于防抖持久化宽度）。
+    pub on_resize: ResizeHandler,
+    /// 壳层调色板。
+    pub palette: ShellPalette,
+}
+
+impl RenderOnce for WorkspaceShell {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let on_resize = self.on_resize.clone();
+
+        h_flex()
+            .id("melody-workspace-shell")
+            .size_full()
+            .child(self.icon_rail)
+            .child(
+                div().flex_1().min_w_0().h_full().child(
+                    h_resizable("melody-shell-split")
+                        .with_state(&self.resizable_state)
+                        // 常态不画线，悬停/拖拽时才浮出一道极淡的高亮竖线，
+                        // 避免侧栏与主卡片之间出现生硬黑线。
+                        .with_handle_appearance(Rc::new(render_divider))
+                        .child(
+                            resizable_panel()
+                                .size(self.sidebar_width)
+                                .size_range(SIDEBAR_MIN_WIDTH..SIDEBAR_MAX_WIDTH)
+                                .fixed()
+                                .visible(!self.sidebar_collapsed)
+                                .child(self.sidebar),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .pt(CONTENT_PADDING)
+                                    .pr(CONTENT_PADDING)
+                                    .pb(CONTENT_PADDING)
+                                    .child(
+                                        v_flex()
+                                            .id("melody-main-card")
+                                            .size_full()
+                                            .rounded(CARD_RADIUS)
+                                            .bg(self.palette.card_bg)
+                                            .border_1()
+                                            .border_color(self.palette.card_border)
+                                            .shadow(vec![self.palette.card_shadow.clone()])
+                                            .overflow_hidden()
+                                            .text_color(self.palette.text)
+                                            .child(self.card),
+                                    ),
+                            ),
+                        )
+                        .on_resize(move |state, window, cx| on_resize(state, window, cx)),
+                ),
+            )
+    }
+}
+
+/// 极克制的分割线：闲置时完全透明，悬停为淡描边色，拖拽为淡强调色。
+fn render_divider(
+    handle: &ResizeHandleContext,
+    _window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let color = match handle.state() {
+        ResizeHandleState::Idle => return None,
+        ResizeHandleState::Hovered => cx.theme().border.alpha(0.55),
+        ResizeHandleState::Pressed | ResizeHandleState::Dragging => cx.theme().accent.alpha(0.55),
+    };
+
+    Some(div().w(px(1.)).h_full().bg(color).into_any_element())
+}

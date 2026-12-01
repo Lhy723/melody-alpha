@@ -1,0 +1,418 @@
+//! `AppConfig` 的默认值、加载与原子持久化。
+//!
+//! 写盘策略：先写 `config.json.tmp`，`fsync` 后 `rename` 覆盖 `config.json`，
+//! 保证崩溃/断电不会留下半截配置。读取时如果 JSON 已损坏，则把损坏文件
+//! 重命名为 `config.json.bak` 并回退到默认配置，同时记录 `tracing` 日志。
+
+use std::{fs, io::ErrorKind, io::Write, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    appearance::AppearanceSettings,
+    layout::{clamp_sidebar_width, LayoutSettings},
+};
+
+/// 当前配置结构版本。
+pub const CONFIG_VERSION: u32 = 1;
+/// 配置文件名。
+pub const CONFIG_FILE_NAME: &str = "config.json";
+/// 原子写盘使用的临时文件名。
+pub const CONFIG_TMP_FILE_NAME: &str = "config.json.tmp";
+/// 损坏配置的备份文件名。
+pub const CONFIG_BACKUP_FILE_NAME: &str = "config.json.bak";
+
+/// 通知设置（Wave 4 接入 `notify-rust` 时使用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    /// 是否允许发送系统通知。
+    pub enabled: bool,
+    /// 任务/更新完成时是否提示。
+    pub notify_on_complete: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            notify_on_complete: true,
+        }
+    }
+}
+
+/// 自动更新设置（Wave 4 接入 Sparkle/Velopack 时使用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdaterSettings {
+    /// 启动后是否自动检查更新。
+    pub auto_check: bool,
+    /// 更新通道标识。
+    pub channel: String,
+}
+
+impl Default for UpdaterSettings {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            channel: "stable".to_string(),
+        }
+    }
+}
+
+/// 托盘设置（Wave 4 接入 `gpui-tray` 时使用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraySettings {
+    /// 是否显示系统托盘图标。
+    pub enabled: bool,
+}
+
+impl Default for TraySettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// 应用全部配置的聚合根。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// 配置结构版本。
+    pub version: u32,
+    /// 外观设置。
+    pub appearance: AppearanceSettings,
+    /// 布局设置。
+    pub layout: LayoutSettings,
+    /// 通知设置。
+    pub notifications: NotificationSettings,
+    /// 自动更新设置。
+    pub updater: UpdaterSettings,
+    /// 托盘设置。
+    pub tray: TraySettings,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            appearance: AppearanceSettings::default(),
+            layout: LayoutSettings::default(),
+            notifications: NotificationSettings::default(),
+            updater: UpdaterSettings::default(),
+            tray: TraySettings::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// 修正所有越界字段；加载与保存前都会调用。
+    pub fn normalize(&mut self) {
+        if self.version == 0 {
+            self.version = CONFIG_VERSION;
+        }
+        self.appearance.sanitize();
+        self.layout.sanitize();
+    }
+}
+
+/// 配置读写错误。
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// 无法确定平台配置目录。
+    #[error("无法确定应用配置目录")]
+    NoConfigDirectory,
+    /// 读取配置失败。
+    #[error("读取配置失败：{path}")]
+    Read {
+        /// 出错的路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// 写入配置失败。
+    #[error("写入配置失败：{path}")]
+    Write {
+        /// 出错的路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// JSON 解析失败。
+    #[error("解析配置失败：{path}")]
+    Parse {
+        /// 出错的路径。
+        path: PathBuf,
+        /// 底层 JSON 错误。
+        #[source]
+        source: serde_json::Error,
+    },
+    /// JSON 序列化失败。
+    #[error("序列化配置失败")]
+    Serialize(#[source] serde_json::Error),
+}
+
+/// 配置文件的读写入口。
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    root: PathBuf,
+}
+
+impl ConfigStore {
+    /// 以给定目录作为配置根目录。
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// 按平台规范定位配置目录。
+    ///
+    /// macOS 与设计规范保持一致：`~/Library/Application Support/melody-alpha`；
+    /// 其他平台使用 `directories` 的 `ProjectDirs`。
+    pub fn for_platform() -> Result<Self, ConfigError> {
+        // 开发/排查时可用环境变量覆盖配置目录，避免污染真实用户配置。
+        if let Some(root) = std::env::var_os("MELODY_CONFIG_DIR") {
+            if !root.is_empty() {
+                return Ok(Self::new(root));
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use directories::BaseDirs;
+
+            let base = BaseDirs::new().ok_or(ConfigError::NoConfigDirectory)?;
+            Ok(Self::new(base.data_dir().join("melody-alpha")))
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            use directories::ProjectDirs;
+
+            let dirs = ProjectDirs::from("com", "Melody", "melody-alpha")
+                .ok_or(ConfigError::NoConfigDirectory)?;
+            Ok(Self::new(dirs.config_dir().to_path_buf()))
+        }
+    }
+
+    /// 配置根目录。
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// `config.json` 的完整路径。
+    pub fn config_path(&self) -> PathBuf {
+        self.root.join(CONFIG_FILE_NAME)
+    }
+
+    /// 读取配置；任何失败都降级为默认值并记录日志，绝不 panic。
+    pub fn load(&self) -> AppConfig {
+        match self.read() {
+            Ok(mut config) => {
+                config.normalize();
+                config
+            }
+            Err(error) => {
+                tracing::warn!(%error, "配置加载失败，已回退默认配置");
+                let mut config = AppConfig::default();
+                config.normalize();
+                config
+            }
+        }
+    }
+
+    /// 读取配置，把失败原因交给调用方（便于测试与诊断）。
+    ///
+    /// - 文件不存在：返回默认配置；
+    /// - JSON 损坏：备份为 `config.json.bak` 后返回 [`ConfigError::Parse`]；
+    /// - 其他 I/O 错误：返回 [`ConfigError::Read`]。
+    pub fn read(&self) -> Result<AppConfig, ConfigError> {
+        let path = self.config_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(AppConfig::default()),
+            Err(source) => return Err(ConfigError::Read { path, source }),
+        };
+
+        match serde_json::from_str::<AppConfig>(&text) {
+            Ok(mut config) => {
+                config.normalize();
+                Ok(config)
+            }
+            Err(source) => {
+                self.backup_corrupted(&path);
+                Err(ConfigError::Parse { path, source })
+            }
+        }
+    }
+
+    /// 原子写入配置：`.tmp` + `fsync` + `rename`。
+    pub fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
+        fs::create_dir_all(&self.root).map_err(|source| ConfigError::Write {
+            path: self.root.clone(),
+            source,
+        })?;
+
+        let mut normalized = config.clone();
+        normalized.normalize();
+
+        let mut json = serde_json::to_vec_pretty(&normalized).map_err(ConfigError::Serialize)?;
+        json.push(b'\n');
+
+        let path = self.config_path();
+        let tmp_path = self.root.join(CONFIG_TMP_FILE_NAME);
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(source) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Write {
+                path: tmp_path,
+                source,
+            });
+        }
+
+        if let Err(source) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Write { path, source });
+        }
+
+        tracing::debug!(path = %path.display(), "配置已原子写入");
+        Ok(())
+    }
+
+    /// 把损坏的配置移入 `.bak`，失败只记录日志。
+    fn backup_corrupted(&self, path: &std::path::Path) {
+        let backup = self.root.join(CONFIG_BACKUP_FILE_NAME);
+        match fs::rename(path, &backup) {
+            Ok(()) => tracing::warn!(
+                backup = %backup.display(),
+                "配置文件损坏，已备份并回退默认配置"
+            ),
+            Err(error) => tracing::error!(
+                %error,
+                backup = %backup.display(),
+                "配置文件损坏，但备份失败"
+            ),
+        }
+    }
+}
+
+/// 把宽度写回配置前统一钳制，避免 UI 与持久化出现两套约束。
+pub fn apply_sidebar_width(config: &mut AppConfig, width: f32) {
+    config.layout.sidebar_width = clamp_sidebar_width(width);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::layout::{SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn default_config_matches_contract() {
+        let config = AppConfig::default();
+        assert_eq!(config.version, CONFIG_VERSION);
+        assert_eq!(config.appearance, AppearanceSettings::default());
+        assert_eq!(config.layout, LayoutSettings::default());
+        assert_eq!(config.layout.sidebar_width, 240.0);
+        assert!(!config.layout.sidebar_collapsed);
+        assert!(config.appearance.sidebar_vibrancy);
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        assert_eq!(store.read()?, AppConfig::default());
+        assert_eq!(store.load(), AppConfig::default());
+        Ok(())
+    }
+
+    #[test]
+    fn save_then_load_roundtrips_and_leaves_no_tmp() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+
+        let mut config = AppConfig::default();
+        config.layout.sidebar_width = 312.0;
+        config.layout.sidebar_collapsed = true;
+        config.appearance.sidebar_opacity = 0.6;
+        config.appearance.mode = crate::appearance::ThemeMode::Dark;
+
+        store.save(&config)?;
+
+        assert!(store.config_path().exists());
+        assert!(!dir.path().join(CONFIG_TMP_FILE_NAME).exists());
+
+        let loaded = store.read()?;
+        assert!((loaded.layout.sidebar_width - 312.0).abs() < f32::EPSILON);
+        assert!(loaded.layout.sidebar_collapsed);
+        assert!((loaded.appearance.sidebar_opacity - 0.6).abs() < f32::EPSILON);
+        assert_eq!(loaded.appearance.mode, crate::appearance::ThemeMode::Dark);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_json_is_backed_up_and_falls_back_to_defaults() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let damaged = "{ \"layout\": { \"sidebar_width\": ";
+        fs::write(store.config_path(), damaged)?;
+
+        let loaded = store.load();
+        assert_eq!(loaded, AppConfig::default());
+
+        let backup = dir.path().join(CONFIG_BACKUP_FILE_NAME);
+        assert!(backup.exists(), "损坏的配置必须备份为 config.json.bak");
+        assert_eq!(fs::read_to_string(backup)?, damaged);
+        assert!(!store.config_path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_range_values_are_clamped_on_load() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        fs::write(
+            store.config_path(),
+            br#"{"version":1,"layout":{"sidebar_width":9999.0},"appearance":{"sidebar_opacity":0.1}}"#,
+        )?;
+
+        let loaded = store.read()?;
+        assert!((loaded.layout.sidebar_width - SIDEBAR_WIDTH_MAX).abs() < f32::EPSILON);
+        assert!(loaded.appearance.sidebar_opacity >= 0.55);
+
+        let mut narrow = AppConfig::default();
+        apply_sidebar_width(&mut narrow, 10.0);
+        assert!((narrow.layout.sidebar_width - SIDEBAR_WIDTH_MIN).abs() < f32::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_json_keeps_other_defaults() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        fs::write(
+            store.config_path(),
+            br#"{"layout":{"sidebar_width":300.0}}"#,
+        )?;
+
+        let loaded = store.read()?;
+        assert!((loaded.layout.sidebar_width - 300.0).abs() < f32::EPSILON);
+        assert_eq!(loaded.appearance, AppearanceSettings::default());
+        assert_eq!(loaded.notifications, NotificationSettings::default());
+        Ok(())
+    }
+}
