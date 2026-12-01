@@ -35,6 +35,16 @@ pub enum SidebarMode {
     Settings,
 }
 
+impl SidebarMode {
+    /// 稳定 id 片段（用作切换动画的 `ElementId` 一环）。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Settings => "settings",
+        }
+    }
+}
+
 /// 工作区主导航项。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WorkspaceNav {

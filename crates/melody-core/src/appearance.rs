@@ -290,6 +290,12 @@ pub struct AppearanceSettings {
     pub sidebar_vibrancy: bool,
     /// 毛玻璃透底程度，范围 [`SIDEBAR_OPACITY_MIN`]..=[`SIDEBAR_OPACITY_MAX`]。
     pub sidebar_opacity: f32,
+    /// 是否减弱界面动态效果（关闭过渡动画，改为即时切换）。
+    ///
+    /// 默认 `false`。旧版 `config.json` 没有这个字段时由 `#[serde(default)]`
+    /// 补成 `false`，完全向后兼容；开启后侧边栏伸缩、页面切换等过渡全部
+    /// 退化为 0ms 即时切换（无障碍 / 低功耗场景）。
+    pub reduce_motion: bool,
 }
 
 impl Default for AppearanceSettings {
@@ -305,6 +311,7 @@ impl Default for AppearanceSettings {
             font_family: SYSTEM_FONT_ID.to_string(),
             sidebar_vibrancy: true,
             sidebar_opacity: SIDEBAR_OPACITY_DEFAULT,
+            reduce_motion: false,
         }
     }
 }
@@ -646,7 +653,53 @@ mod tests {
         assert_eq!(settings.font_family, SYSTEM_FONT_ID);
         assert!(settings.sidebar_vibrancy);
         assert!((settings.sidebar_opacity - SIDEBAR_OPACITY_DEFAULT).abs() < f32::EPSILON);
+        assert!(!settings.reduce_motion, "默认不能减弱动态效果");
         assert!(settings.is_default());
+    }
+
+    #[test]
+    fn reduce_motion_defaults_to_false_and_survives_legacy_config() {
+        assert!(!AppearanceSettings::default().reduce_motion);
+
+        // 旧版配置文件没有 `reduce_motion` 字段，必须补成 `false` 而不是报错。
+        let legacy = r##"{"mode":"Dark","preset":"ocean","accent_hex":"#0EA5E9"}"##;
+        let Ok(settings) = serde_json::from_str::<AppearanceSettings>(legacy) else {
+            panic!("缺少 reduce_motion 的旧配置必须能解析");
+        };
+        assert!(
+            !settings.reduce_motion,
+            "旧配置缺字段时必须回落为「不减弱动态效果」"
+        );
+
+        // 显式写入的值必须被保留（关掉动画的配置不会因为重启又动起来）。
+        let explicit = r##"{"reduce_motion":true}"##;
+        let Ok(settings) = serde_json::from_str::<AppearanceSettings>(explicit) else {
+            panic!("显式 reduce_motion 必须能解析");
+        };
+        assert!(settings.reduce_motion);
+
+        // 序列化后仍带着该字段，重新读取不会丢。
+        let Ok(json) = serde_json::to_string(&settings) else {
+            panic!("外观设置必须能序列化");
+        };
+        assert!(json.contains("reduce_motion"));
+        let Ok(roundtripped) = serde_json::from_str::<AppearanceSettings>(&json) else {
+            panic!("序列化结果必须能重新解析");
+        };
+        assert!(roundtripped.reduce_motion);
+    }
+
+    #[test]
+    fn reset_restores_reduce_motion_to_false() {
+        let mut settings = AppearanceSettings {
+            reduce_motion: true,
+            ..AppearanceSettings::default()
+        };
+        assert!(!settings.is_default(), "开启减弱动态效果后不再是默认外观");
+
+        settings.reset();
+        assert!(!settings.reduce_motion);
+        assert_eq!(settings, AppearanceSettings::default());
     }
 
     #[test]
@@ -897,6 +950,7 @@ mod tests {
             font_family: "Menlo".to_string(),
             sidebar_vibrancy: false,
             sidebar_opacity: 0.6,
+            reduce_motion: true,
         };
         settings.reset();
 
@@ -912,6 +966,7 @@ mod tests {
         assert!(is_hex_color(settings.foreground(true)));
         assert!(settings.sidebar_opacity >= SIDEBAR_OPACITY_MIN);
         assert!(settings.sidebar_opacity <= SIDEBAR_OPACITY_MAX);
+        assert!(!settings.reduce_motion, "重置必须恢复为「不减弱动态效果」");
     }
 
     #[test]

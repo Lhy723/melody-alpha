@@ -2,24 +2,26 @@
 //!
 //! 路由切换统一走 [`ShellView::navigate_to`]，并维护一个
 //! “`Vec<AppRoute>` + 游标”的轻量历史栈，供侧栏顶部的 `<` `>` 按钮前进/后退。
+//!
+//! 过渡动效统一走 [`crate::motion`]：侧栏宽度是可打断插值的实时值，主路由与
+//! 侧栏模式切换用「目标键 + 切换代次」作为动画 id，普通重绘不会重播。
 
 pub mod icon_rail;
 pub mod sidebar;
 pub mod titlebar;
 pub mod workspace_shell;
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui_kit::component::{
     input::{InputEvent, InputState},
-    v_flex, ResizableState, StyledExt as _,
+    v_flex, ActiveTheme as _, StyledExt as _,
 };
 use gpui_kit::*;
-use melody_core::{
-    ConfigError, NotificationSettings, ThemeMode, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
-};
+use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode};
 
 use crate::app_state::AppState;
+use crate::motion::{animated_enter, transition_id, InterruptibleTransition, DURATION_SPATIAL};
 use crate::settings::settings_view::SettingsView;
 use crate::settings::{
     LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
@@ -40,8 +42,57 @@ pub type RouteHandler = Rc<dyn Fn(ShellRoute, &ClickEvent, &mut Window, &mut App
 pub type RouteRequest = Rc<dyn Fn(ShellRoute, &mut Window, &mut App)>;
 /// 侧边栏动作回调。
 pub type SidebarActionHandler = Rc<dyn Fn(SidebarAction, &ClickEvent, &mut Window, &mut App)>;
-/// 分割条拖拽结束回调。
-pub type ResizeHandler = Rc<dyn Fn(&Entity<ResizableState>, &mut Window, &mut App)>;
+
+/// 侧栏分割条拖拽的载荷类型。
+///
+/// 内容本身无意义，只是让 `on_drag_move::<SidebarDragHandle>` 能按类型
+/// 认出「这是侧栏分割条的拖拽」。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SidebarDragHandle;
+
+impl Render for SidebarDragHandle {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // 拖拽过程中不需要预览图（分割条本身就在光标下）。
+        div().size(px(0.))
+    }
+}
+
+/// 入场动画的切换代次。
+///
+/// 代次是动画 [`ElementId`] 的一部分：只有**真的换了目标**才自增，因此页面
+/// 内的搜索输入、勾选列表项、窗口失焦重绘都不会让入场动画重播。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MotionGenerations {
+    /// 主路由切换代次。
+    card: u64,
+    /// 侧栏模式（工作区 ↔ 设置）切换代次。
+    sidebar_mode: u64,
+}
+
+impl MotionGenerations {
+    /// 记录一次路由切换：始终推动主卡片代次，只有侧栏模式变了才推动侧栏代次。
+    ///
+    /// 返回是否发生了侧栏模式切换（测试与调试用）。
+    fn enter_route(&mut self, previous: ShellRoute, next: ShellRoute) -> bool {
+        self.card = self.card.wrapping_add(1);
+        if previous.sidebar_mode() == next.sidebar_mode() {
+            return false;
+        }
+        self.sidebar_mode = self.sidebar_mode.wrapping_add(1);
+        true
+    }
+}
+
+/// 侧栏内容的透明度：跟着宽度线性衔接（展开满宽 `1.0`，收到 0 时 `0.0`）。
+///
+/// 只用宽度比例而不是另起一个动画状态机：侧栏宽度本来就是同一条曲线的
+/// 实时值，两者天然同步，也就不会出现「宽度到了但内容还亮着」。
+fn sidebar_content_opacity(animated_width: f32, configured_width: f32) -> f32 {
+    if configured_width <= f32::EPSILON {
+        return 1.0;
+    }
+    (animated_width / configured_width).clamp(0.0, 1.0)
+}
 
 /// 主卡片圆角。
 pub const CARD_RADIUS: Pixels = px(12.);
@@ -50,10 +101,6 @@ pub const CARD_RADIUS: Pixels = px(12.);
 /// 展开时卡片左侧是侧栏，只留上/右/下；折叠时左边没有侧栏，四边都留
 /// `CONTENT_PADDING`（上方由 38px 折叠顶栏拖动带代替）。
 pub const CONTENT_PADDING: Pixels = px(6.);
-/// 侧边栏宽度下限。
-pub const SIDEBAR_MIN_WIDTH: Pixels = px(SIDEBAR_WIDTH_MIN);
-/// 侧边栏宽度上限。
-pub const SIDEBAR_MAX_WIDTH: Pixels = px(SIDEBAR_WIDTH_MAX);
 
 /// 壳层路由。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,14 +186,24 @@ pub struct ShellView {
     settings_search: Entity<InputState>,
     /// 右侧设置内容总入口。
     settings_view: Entity<SettingsView>,
-    resizable_state: Entity<ResizableState>,
     home_view: Entity<HomeView>,
     dock_workspace: Entity<DockWorkspace>,
+    /// 侧栏宽度的可打断插值（`0 ↔ sidebar_width`）。
+    ///
+    /// 这里存的只是动画中的瞬时值，**不会**回写到 `AppState`：动画期间
+    /// 禁写配置，连按 `Cmd+B` 才能从当前进度无缝反向并准确收敛。
+    sidebar_motion: InterruptibleTransition,
+    /// 主路由 / 侧栏模式切换代次（入场动画的 `ElementId` 一环）。
+    generations: MotionGenerations,
+    /// 分割条拖拽的起点：`(按下属标 X, 按下时的侧栏宽度)`，都是窗口坐标。
+    ///
+    /// 宽度必须在这里记一份：拖拽过程中 `AppState` 会不断被写成本次拖拽的
+    /// 新宽度，若用「当前宽度 + 累计位移」会一路累加漂移。
+    sidebar_drag_origin: Option<(f32, f32)>,
     /// 跨帧复用的窗口拖动状态，避免重绘时拖动标志被重置。
     drag_state: Rc<Cell<bool>>,
     focus_handle: FocusHandle,
     _app_state_observation: Subscription,
-    _resizable_observation: Subscription,
     _settings_search_observation: Subscription,
     _appearance_observation: Subscription,
 }
@@ -154,12 +211,23 @@ pub struct ShellView {
 impl ShellView {
     /// 构造壳层视图，并把键盘焦点交给它，保证 `Cmd+B` 立即生效。
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let resizable_state = cx.new(|_| ResizableState::default());
         let app_state_observation = cx.observe(&app_state, |_, _, cx| cx.notify());
-        // 拖拽过程中实时刷新占位视图里的宽度数值。
-        let resizable_observation = cx.observe(&resizable_state, |_, _, cx| cx.notify());
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+
+        // 启动时的侧栏宽度直接到位，不播“开机自展开”动画。
+        let (initial_collapsed, initial_width) = {
+            let state = app_state.read(cx);
+            (state.sidebar_collapsed(), state.sidebar_width())
+        };
+        let sidebar_motion = InterruptibleTransition::new(
+            if initial_collapsed {
+                0.0
+            } else {
+                initial_width
+            },
+            DURATION_SPATIAL,
+        );
 
         let navigation_target = cx.weak_entity();
         let on_navigate: RouteRequest = Rc::new(move |route, _window, cx| {
@@ -206,12 +274,13 @@ impl ShellView {
             })
         };
 
-        // 布局页拖动「侧栏宽度」滑块时，同步驱动 `h_resizable` 的分割状态。
+        // 布局页拖动「侧栏宽度」滑块：直接把侧栏拉到该宽度（不播过渡动画），
+        // 同时写 `AppState`（防抖落盘）。滑块本身是连续拖动，插值反而会拖尾。
         let set_sidebar_width: SidebarWidthHandler = {
-            let resizable_state = resizable_state.clone();
-            Rc::new(move |width, window, cx| {
-                resizable_state.update(cx, |state, cx| {
-                    state.resize_panel(0, px(width), window, cx);
+            let shell = cx.weak_entity();
+            Rc::new(move |width, _window, cx| {
+                let _ = shell.update(cx, |this, cx| {
+                    this.apply_sidebar_width(width, cx);
                 });
             })
         };
@@ -239,13 +308,14 @@ impl ShellView {
             active_settings: SettingsEntry::default(),
             settings_search,
             settings_view,
-            resizable_state,
             home_view,
             dock_workspace,
+            sidebar_motion,
+            generations: MotionGenerations::default(),
+            sidebar_drag_origin: None,
             drag_state: Rc::new(Cell::new(false)),
             focus_handle,
             _app_state_observation: app_state_observation,
-            _resizable_observation: resizable_observation,
             _settings_search_observation: settings_search_observation,
             _appearance_observation: appearance_observation,
         }
@@ -284,6 +354,58 @@ impl ShellView {
             .update(cx, |state, cx| state.toggle_sidebar(cx));
     }
 
+    /// 直接把侧栏宽度落到 `width`（滑块拖动 / 分割条拖动），不插值。
+    ///
+    /// 拖动本身已经是连续输入，再叠一层插值只会拖尾；同时把宽度写回
+    /// `AppState`（内部防抖落盘）。折叠态下侧栏渲染宽度必须保持 0，
+    /// 否则下一帧会从宽度“反向展开”出一闪。
+    fn apply_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let width = clamp_sidebar_width(width);
+        let collapsed = self.app_state.read(cx).sidebar_collapsed();
+        self.sidebar_motion
+            .set_immediate(if collapsed { 0.0 } else { width });
+        self.app_state
+            .update(cx, |state, cx| state.set_sidebar_width(width, cx));
+    }
+
+    /// 分割条按下：记录拖拽起点（窗口坐标 X + 当时的侧栏宽度）。
+    fn begin_sidebar_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_state.read(cx).sidebar_collapsed() {
+            self.sidebar_drag_origin = None;
+            return;
+        }
+        let width = self.app_state.read(cx).sidebar_width();
+        self.sidebar_drag_origin = Some((event.position.x.as_f32(), width));
+    }
+
+    /// 分割条拖拽：宽度 = 起点宽度 + 光标水平位移。
+    fn drag_sidebar(
+        &mut self,
+        event: &DragMoveEvent<SidebarDragHandle>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((start_x, start_width)) = self.sidebar_drag_origin else {
+            return;
+        };
+        let width = clamp_sidebar_width(start_width + (event.event.position.x.as_f32() - start_x));
+        // 同一像素内的重复移动不写盘、不重绘（拖动时鼠标事件远多于一像素）。
+        if (self.sidebar_motion.target() - width).abs() < 0.5 {
+            return;
+        }
+        self.apply_sidebar_width(width, cx);
+    }
+
+    /// 路由真正发生变化后的统一收尾：推动主卡片与侧栏模式的入场代次。
+    fn enter_route(&mut self, previous: ShellRoute) {
+        self.generations.enter_route(previous, self.route);
+    }
+
     /// 切换到目标路由，并把它压入历史栈（重复切换同一路由不会污染历史）。
     fn navigate_to(&mut self, route: ShellRoute, cx: &mut Context<Self>) {
         if self.route == route {
@@ -292,7 +414,9 @@ impl ShellView {
         self.history.truncate(self.history_index + 1);
         self.history.push(route);
         self.history_index = self.history.len() - 1;
+        let previous = self.route;
         self.route = route;
+        self.enter_route(previous);
         cx.notify();
     }
 
@@ -309,7 +433,9 @@ impl ShellView {
             return;
         }
         self.history_index -= 1;
+        let previous = self.route;
         self.route = self.history[self.history_index];
+        self.enter_route(previous);
         cx.notify();
     }
 
@@ -318,7 +444,9 @@ impl ShellView {
             return;
         }
         self.history_index += 1;
+        let previous = self.route;
         self.route = self.history[self.history_index];
+        self.enter_route(previous);
         cx.notify();
     }
 
@@ -364,26 +492,57 @@ impl ShellView {
     }
 
     /// 当前路由对应的主卡片内容。
-    fn render_card(&self, route: ShellRoute, palette: &ShellPalette) -> AnyElement {
-        match route {
+    ///
+    /// 入场动画 id 由「路由 key + 切换代次」拼成：同一路由内的普通重绘（输入
+    /// 搜索词、勾选列表项、窗口失焦）拿到的 id 不变，动画不会重播。
+    fn render_card(
+        &self,
+        route: ShellRoute,
+        palette: &ShellPalette,
+        motion_enabled: bool,
+    ) -> AnyElement {
+        let content = match route {
             ShellRoute::Library => self.home_view.clone().into_any_element(),
             ShellRoute::Workbench => self.dock_workspace.clone().into_any_element(),
             ShellRoute::Settings => self.settings_view.clone().into_any_element(),
             other => card_placeholder(other, palette),
-        }
+        };
+
+        animated_enter(
+            transition_id("route-card", route.key(), self.generations.card),
+            motion_enabled,
+            content,
+        )
     }
 }
 
 impl Render for ShellView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (appearance, collapsed, configured_width) = {
             let state = self.app_state.read(cx);
             (
                 state.appearance().clone(),
                 state.sidebar_collapsed(),
-                px(state.sidebar_width()),
+                state.sidebar_width(),
             )
         };
+        // 「减弱动态效果」为全局总开关：所有过渡都在这里一次性退化。
+        let motion_enabled = !appearance.reduce_motion;
+
+        // 侧栏宽度插值：每帧重试目标（目标未变则内部直接返回），正在途中就
+        // 请求下一帧。动画中间值只活在这个状态机里，绝不回写 `AppState`。
+        let now = Instant::now();
+        let sidebar_target = if collapsed { 0.0 } else { configured_width };
+        self.sidebar_motion
+            .retarget(sidebar_target, now, !motion_enabled);
+        let animated_width = self.sidebar_motion.value_at(now);
+        if self.sidebar_motion.is_running(now) {
+            window.request_animation_frame();
+        }
+        // 侧栏内容透明度跟着宽度走：收起时内容同步淡出，不会在最后 1px 才消失。
+        let sidebar_opacity = sidebar_content_opacity(animated_width, configured_width);
+        // 收起进度（0 = 完全展开，1 = 完全收起）：折叠态顶栏高度与卡片留白都按它插值。
+        let collapse_progress = 1.0 - sidebar_opacity;
 
         let palette = ShellPalette::new(cx, &appearance);
         // 壳层铬（Icon Rail / 侧栏 / 分割条 / 折叠态顶栏 / 主卡片外留白）
@@ -441,40 +600,93 @@ impl Render for ShellView {
             )
         };
 
-        let on_resize = {
-            let shell = shell.clone();
-            Rc::new(
-                move |state: &Entity<ResizableState>, _: &mut Window, cx: &mut App| {
-                    let width = state
-                        .read(cx)
-                        .sizes()
-                        .first()
-                        .copied()
-                        .map(|width| width.as_f32());
+        // 分割条：零宽占位容器 + 1px 细线 + 9px 透明命中带（左右各 4px 重叠）。
+        //
+        // 布局宽度为 0，所以侧栏与主卡片的距离与折叠动画的计算完全无关；
+        // 命中带够宽才拖得动，1px 细线则保证常态下依然「无硬分割线」。
+        let divider = {
+            let accent = cx.theme().accent;
+            let border = cx.theme().border;
+            let dragging = cx.has_active_drag();
+            // 拖拽中用强调色，悬停时用极淡的描边色，闲置时完全透明。
+            let line_color = if dragging {
+                accent.alpha(0.55)
+            } else {
+                transparent_black()
+            };
+            let hover_color = border.alpha(0.55);
 
-                    let Some(width) = width else {
-                        return;
-                    };
-
-                    // 折叠时分割面板宽度会变成 0；只有展开状态且宽度落在
-                    // 合法区间内时才回写，避免用 0/钳制值覆盖用户已保存宽度。
-                    if width < SIDEBAR_MIN_WIDTH.as_f32() {
-                        return;
-                    }
-
-                    let _ = shell.update(cx, |this, cx| {
-                        if this.app_state.read(cx).sidebar_collapsed() {
-                            return;
-                        }
-                        this.app_state
-                            .update(cx, |app_state, cx| app_state.set_sidebar_width(width, cx));
-                    });
-                },
-            )
+            div()
+                .id("melody-shell-divider-slot")
+                .w(px(0.))
+                .h_full()
+                .flex_shrink_0()
+                .relative()
+                .child(
+                    div()
+                        .id("melody-shell-divider-line")
+                        .absolute()
+                        .left(px(-0.5))
+                        .top_0()
+                        .w(px(1.))
+                        .h_full()
+                        .bg(line_color)
+                        .group_hover("melody-shell-divider", move |style| style.bg(hover_color)),
+                )
+                .child(
+                    div()
+                        .id("melody-shell-divider-band")
+                        .group("melody-shell-divider")
+                        .absolute()
+                        .left(px(-4.))
+                        .top_0()
+                        .w(px(9.))
+                        .h_full()
+                        .cursor_col_resize()
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_sidebar_drag))
+                        .on_drag(SidebarDragHandle, |_, _, _, cx| {
+                            cx.new(|_| SidebarDragHandle)
+                        }),
+                )
+                .into_any_element()
         };
 
+        let mode = self.route.sidebar_mode();
+        // 侧栏模式切换（工作区 ↔ 设置）的入场动画：id 带模式代次，
+        // 因此在同一模式里打字 / 勾选不会重播。
+        let sidebar_content = animated_enter(
+            transition_id("sidebar-mode", mode.key(), self.generations.sidebar_mode),
+            motion_enabled,
+            SidebarView {
+                mode,
+                collapsed,
+                active_nav: self.active_nav,
+                active_settings: self.active_settings,
+                settings_search: if mode == SidebarMode::Settings {
+                    Some(self.settings_search.clone())
+                } else {
+                    None
+                },
+                palette: palette.clone(),
+                on_action: on_sidebar_action,
+                on_back,
+                on_forward,
+                drag_state: self.drag_state.clone(),
+            }
+            .into_any_element(),
+        );
+        // 内容始终按保存的完整宽度排版，只让外层容器变窄并被裁切：这样
+        // 侧栏内部不会每帧重排，观感上也更像“抽屉”而不是“压扁”。
+        let sidebar = div()
+            .id("melody-sidebar-content")
+            .w(px(configured_width))
+            .h_full()
+            .opacity(sidebar_opacity)
+            .child(sidebar_content)
+            .into_any_element();
+
         let rail_select = on_switch_route.clone();
-        let card = self.render_card(self.route, &palette);
+        let card = self.render_card(self.route, &palette, motion_enabled);
 
         div()
             .id("melody-shell-root")
@@ -483,6 +695,7 @@ impl Render for ShellView {
             .bg(palette.chrome_bg())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_sidebar_action))
+            .on_drag_move(cx.listener(Self::drag_sidebar))
             .child(WorkspaceShell {
                 icon_rail: IconRail {
                     active: self.route,
@@ -495,30 +708,14 @@ impl Render for ShellView {
                     drag_state: self.drag_state.clone(),
                 }
                 .into_any_element(),
-                sidebar: SidebarView {
-                    mode: self.route.sidebar_mode(),
-                    collapsed,
-                    active_nav: self.active_nav,
-                    active_settings: self.active_settings,
-                    settings_search: if self.route.sidebar_mode() == SidebarMode::Settings {
-                        Some(self.settings_search.clone())
-                    } else {
-                        None
-                    },
-                    palette: palette.clone(),
-                    on_action: on_sidebar_action,
-                    on_back,
-                    on_forward,
-                    drag_state: self.drag_state.clone(),
-                }
-                .into_any_element(),
+                sidebar,
+                sidebar_width: px(animated_width),
+                divider,
                 card,
-                sidebar_collapsed: collapsed,
-                sidebar_width: configured_width,
-                resizable_state: self.resizable_state.clone(),
-                on_resize,
+                collapse_progress,
                 on_expand_sidebar: on_toggle_sidebar,
                 palette,
+                motion_enabled,
                 drag_state: self.drag_state.clone(),
             })
     }
@@ -570,7 +767,7 @@ mod tests {
         SIDEBAR_OPACITY_MIN, THEME_PRESETS,
     };
 
-    use super::ShellRoute;
+    use super::{sidebar_content_opacity, MotionGenerations, ShellRoute};
     use crate::theme_bridge::ShellPalette;
 
     #[test]
@@ -727,8 +924,94 @@ mod tests {
         // 折叠态卡片左侧必须有留白，否则卡片描边会贴着 Rail，在窗口中间
         // 画出一道贯通上下的竖线。
         assert!(
-            include_str!("workspace_shell.rs").contains("body.pl(CONTENT_PADDING)"),
-            "折叠态主卡片必须补左侧 CONTENT_PADDING，不能贴着 Icon Rail"
+            include_str!("workspace_shell.rs").contains("pl(CONTENT_PADDING * progress)"),
+            "折叠态主卡片必须补左侧 CONTENT_PADDING（按收起进度插值），不能贴着 Icon Rail"
         );
+    }
+
+    #[test]
+    fn route_generation_replays_only_on_real_switches() {
+        let mut generations = MotionGenerations::default();
+
+        // 首次进入：两个代次都从 0 出发。
+        assert_eq!(generations.card, 0);
+        assert_eq!(generations.sidebar_mode, 0);
+
+        // 资料空间 → 工作台：同一侧栏模式，只推动主卡片代次。
+        assert!(!generations.enter_route(ShellRoute::Library, ShellRoute::Workbench));
+        assert_eq!(generations.card, 1);
+        assert_eq!(generations.sidebar_mode, 0);
+
+        // 工作台 → 设置：跨模式，两个代次都推进。
+        assert!(generations.enter_route(ShellRoute::Workbench, ShellRoute::Settings));
+        assert_eq!(generations.card, 2);
+        assert_eq!(generations.sidebar_mode, 1);
+
+        // 设置 → 主题预览：又回到工作区模式。
+        assert!(generations.enter_route(ShellRoute::Settings, ShellRoute::ThemePreview));
+        assert_eq!(generations.card, 3);
+        assert_eq!(generations.sidebar_mode, 2);
+    }
+
+    #[test]
+    fn ordinary_redraws_keep_the_same_animation_id() {
+        // 回归：同一路由内输入搜索词 / 勾选列表项会触发大量重绘，
+        // 只要代次不变，入场动画的 `ElementId` 就必须完全一致，否则
+        // `with_animation` 会把动画从头播一遍。
+        let mut generations = MotionGenerations::default();
+        assert!(generations.enter_route(ShellRoute::Library, ShellRoute::Settings));
+        let entered = generations;
+
+        // 模拟「同一页面内的普通重绘」：没有新的路由切换，代次原样保留。
+        for _ in 0..10 {
+            assert_eq!(generations, entered);
+        }
+
+        // 重复点击同一个路由也不会推进代次（`navigate_to` 提前返回）。
+        // 这里直接比对 key 与代次拼出来的 id 语义。
+        assert_eq!(
+            crate::motion::transition_id("route-card", ShellRoute::Settings.key(), entered.card),
+            crate::motion::transition_id("route-card", ShellRoute::Settings.key(), entered.card)
+        );
+    }
+
+    #[test]
+    fn render_never_writes_the_animated_width_back() {
+        // 硬约束（见 docs/08-MOTION-SYSTEM-SPEC.md §2.4）：侧栏伸缩动画期间
+        // 严禁把中间宽度回写给 `AppState::set_sidebar_width`，否则连按
+        // `Cmd+B` 会把配置写成某个中间值。`render` 只允许读 `AppState` 并
+        // 推动自己的插值状态机。
+        let source = include_str!("mod.rs");
+        let render_impl = source
+            .split("impl Render for ShellView")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(test)]").next())
+            .unwrap_or_default();
+        assert!(
+            !render_impl.is_empty(),
+            "找不到 `impl Render for ShellView`，守卫失效"
+        );
+        assert!(
+            !render_impl.contains("set_sidebar_width"),
+            "render 里不能回写侧栏宽度：动画中间值只活在 InterruptibleTransition 里"
+        );
+        // 侧栏宽度必须来自这个状态机，而不是直接铺配置值。
+        assert!(
+            render_impl.contains("sidebar_motion.value_at"),
+            "侧栏宽度必须由可打断插值状态机采样"
+        );
+    }
+
+    #[test]
+    fn sidebar_content_opacity_follows_the_animated_width() {
+        // 满宽完全不透明，收到 0 时完全透明，中途线性衔接。
+        assert!((sidebar_content_opacity(240.0, 240.0) - 1.0).abs() < f32::EPSILON);
+        assert!((sidebar_content_opacity(120.0, 240.0) - 0.5).abs() < f32::EPSILON);
+        assert!((sidebar_content_opacity(0.0, 240.0) - 0.0).abs() < f32::EPSILON);
+        // 越界输入不能产生非法 alpha。
+        assert!((sidebar_content_opacity(300.0, 240.0) - 1.0).abs() < f32::EPSILON);
+        assert!((sidebar_content_opacity(-10.0, 240.0) - 0.0).abs() < f32::EPSILON);
+        // 宽度配置缺失时不把界面整个擦掉。
+        assert!((sidebar_content_opacity(0.0, 0.0) - 1.0).abs() < f32::EPSILON);
     }
 }

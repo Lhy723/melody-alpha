@@ -1,0 +1,129 @@
+# Melody Alpha 全界面动效系统设计规范（Motion System）
+
+> **定位**：继 [01-ARCHITECTURE-AND-DESIGN-SPEC.md](./01-ARCHITECTURE-AND-DESIGN-SPEC.md) 的视觉与配色体系之后，补齐 Melody Alpha 的统一动效底座（`motion.rs`）与全界面交互过渡规范。
+> **原则**：像 `theme_bridge.rs` 统一管理颜色一样，所有时长、缓动曲线、可打断状态机与入场原语集中收口到 `crates/melody-app/src/motion.rs`，禁止在业务视图中散落硬编码时长与临时补间逻辑。
+
+## 1. 为什么需要独立的动效底座
+
+GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `transition`。如果在各个视图里零散调用 `with_animation`，很快会出现三个问题：
+
+1. **手感割裂**：有的地方 120ms 线性、有的地方 300ms 缓出，整体显得散乱。
+2. **中途打断跳变**：原生 `with_animation` 是时间驱动的 `0 → 1`，如果用户快速连按 `Cmd+B`，直接重播会从 0 跳起或把中途宽度写脏配置文件。
+3. **性能回归风险**：误用 `.repeat()` 或对大列表逐行做布局动画，会破坏 [07-RELEASE-PROFILE-ACCEPTANCE.md](./07-RELEASE-PROFILE-ACCEPTANCE.md) 确立的 **空闲 CPU 0.0%** 基线。
+
+因此我们不引入强绑定 Zed 主干的外部 git 动画库，而是基于 `gpui` 原生 `AnimationExt::with_animation` 与 `gpui_component::animation`（`ease_out_cubic`、`ease_in_out_cubic`、`cubic_bezier`）封装零额外依赖的 `motion.rs`。
+
+## 2. 动效设计红线（Hard Constraints）
+
+1. **零额外依赖**：只使用 `gpui` 与 `gpui_component::animation` 现有能力，不新增第三方动画 crate，不拉大 11 MB 的 Release 产物体积。
+2. **所有动画必须有限时长**：播完即停止调度重绘，严禁任何常驻 `.repeat()` 动画；验收时用 `./scripts/measure-macos-app.sh` 复测，空闲 CPU 必须维持 `0.0%`。
+3. **合成友好属性优先**：页面切换、筛选切换、空状态、反馈横幅一律优先动 `opacity`、颜色与极轻位移（`4px–6px`）；仅侧边栏展开/收起这类顶层空间骨架允许插值宽度，避免每帧触发大面积 Taffy 重排。
+4. **动画态不得污染配置持久化**：侧边栏伸缩动画期间严禁把中间宽度回写给 `AppState::set_sidebar_width`，快速连按 `Cmd+B` 后必须准确收敛到用户保存的宽度。
+5. **可一键关闭（减弱动态效果）**：在 `AppearanceSettings` 中提供 `reduce_motion: bool`（默认 `false`），开启后全部动效立即退化为 0ms 即时切换，保证无障碍与低功耗场景可用。
+6. **普通重绘不重播动画**：入场动画的 `ElementId` 必须绑定「状态键 + 切换代次（generation）」，确保同一页面内的搜索输入、勾选、窗口失焦重绘不会误触重新播放入场动画。
+
+## 3. 动效 Token 与核心原语设计
+
+### 3.1 统一时长阶梯（`crates/melody-app/src/motion.rs`）
+
+| Token | 时长 | 默认缓动 | 适用场景 |
+| :--- | ---: | :--- | :--- |
+| `DURATION_MICRO` | `100 ms` | `ease_out_cubic` | 控件微反馈（激活指示、反馈横幅、空状态浮现、轻量淡入） |
+| `DURATION_STANDARD` | `160 ms` | `ease_out_cubic` | 内容区切换（主路由切换、设置子页切换、侧栏模式切换、列表 ↔ 网格、分类筛选） |
+| `DURATION_SPATIAL` | `210 ms` | `ease_out_cubic` / `ease_in_out_cubic` | 空间结构变化（侧边栏展开/收起、折叠态顶栏衔接） |
+
+### 3.2 核心类型与函数
+
+1. **`InterruptibleTransition`（纯函数可打断插值状态机）**
+   - 不依赖 GPUI `Window` / `App`，可直接做高覆盖率单元测试。
+   - 字段：`from: f32`、`to: f32`、`started_at: Option<Instant>`、`duration: Duration`。
+   - 核心方法：
+     - `new(initial: f32, duration: Duration) -> Self`
+     - `set_immediate(&mut self, value: f32)`（用于 `reduce_motion == true` 或初始化）
+     - `retarget(&mut self, next_target: f32, now: Instant, reduce_motion: bool)`：若目标未变则忽略；若正在途中则先算出 `current = self.value_at(now)`，以 `from = current`、`to = next_target`、`started_at = Some(now)` 重新起跑，实现无缝反向折返。
+     - `value_at(&self, now: Instant) -> f32`：按 `ease_out_cubic` 计算当前值，超过 `duration` 自动收敛到 `to`。
+     - `is_running(&self, now: Instant) -> bool`：判定是否仍需请求下一帧重绘，超时即返回 `false`，保证零残留 CPU。
+2. **`animated_enter`（标准入场包装原语）**
+   - 签名示例：`pub fn animated_enter(id: impl Into<ElementId>, enabled: bool, content: impl IntoElement) -> AnyElement`
+   - `enabled == false`（即 `reduce_motion == true`）时直接零开销返回原元素。
+   - `enabled == true` 时使用 `DURATION_STANDARD` + `ease_out_cubic`，执行 `opacity: 0.0 → 1.0` 叠加 `pt(px(6.0 * (1.0 - delta)))`（或等价轻量垂直偏移），让内容轻柔浮现就位。
+3. **`animated_fade`（轻量淡入原语，用于横幅 / 折叠顶栏 / 空状态）**
+   - 使用 `DURATION_MICRO` + `ease_out_cubic`，只动 `opacity: 0.0 → 1.0`，零布局抖动。
+4. **`staggered_enter`（轻量错峰入场，用于 Card M2 列表/网格）**
+   - 仅对前 `8` 个条目施加 `index * 18ms` 的相位偏移，超出 8 项的条目直接以 `1.0` 就位，总视觉完成时间控制在 `260ms` 以内，轻快不拖沓。
+
+### 3.3 配置层改动（`crates/melody-core/src/appearance.rs`）
+
+- 在 `AppearanceSettings` 中新增：
+  ```rust
+  /// 是否减弱界面动态效果（关闭过渡动画，改为即时切换）。
+  pub reduce_motion: bool,
+  ```
+- 默认值 `false`；结构体已有 `#[serde(default)]`，旧版 `config.json` 缺少该字段时自动反序列化为 `false`，完全向后兼容。
+- `AppearanceSettings::reset()` 自动恢复为 `false`。
+- 在 `crates/melody-app/src/app_state.rs` 中提供 `reduce_motion(&self) -> bool` 与 `set_reduce_motion(&mut self, value: bool, cx: &mut Context<Self>)`（复用现有防抖落盘）。
+- 在 `crates/melody-app/src/settings/appearance_page.rs` 中新增「减弱动态效果」开关行，即时生效。
+
+## 4. 全界面动效落地规划（拆分为 2 张看板卡）
+
+### Card M1：动效底座 + 壳层空间与页面过渡（优先落地）
+
+| 模块 / 文件 | 改动内容 | 动效规格 |
+| :--- | :--- | :--- |
+| `crates/melody-core/src/appearance.rs` | 新增 `reduce_motion: bool` 字段与默认/兼容测试 | 配置开关 |
+| `crates/melody-app/src/app_state.rs` | 暴露 `reduce_motion` 读写与持久化 | 状态透传 |
+| `crates/melody-app/src/motion.rs` | **新建**：时长 Token、缓动曲线、`InterruptibleTransition`、`animated_enter`、`animated_fade` + 单元测试 | 动效底座 |
+| `crates/melody-app/src/settings/appearance_page.rs` | 新增「减弱动态效果」开关 | 即时生效 |
+| `crates/melody-app/src/shell/mod.rs` + `workspace_shell.rs` | 侧边栏展开/收起平滑插值宽度 `0 ↔ sidebar_width` + 内部内容透明度衔接 + 折叠态 38px 顶栏淡入；动画期禁止回写宽度；连按 `Cmd+B` 无缝反向 | `DURATION_SPATIAL` (210ms) |
+| `crates/melody-app/src/shell/mod.rs` | 主卡片路由切换（资料空间/工作台/通知/主题预览/设置）与侧边栏模式切换（工作区 ↔ 设置）接入 `animated_enter`，用 `generation` 防误重播 | `DURATION_STANDARD` (160ms) |
+| `crates/melody-app/src/settings/settings_view.rs` | 设置子页切换（常规/外观/通知/布局/关于/占位页）接入 `animated_enter`，用 `entry + generation` 防误重播 | `DURATION_STANDARD` (160ms) |
+
+### Card M2：全界面微交互与反馈动效（M1 验收后跟进）
+
+| 模块 / 文件 | 改动内容 | 动效规格 |
+| :--- | :--- | :--- |
+| `crates/melody-app/src/motion.rs` | 补充 `staggered_enter`（前 8 项错峰，18ms 步长）及单测 | 错峰原语 |
+| `crates/melody-app/src/workspace/home_view.rs` | 胶囊分类筛选切换内容区过渡、列表 ↔ 网格视图模式切换过渡、列表行/网格卡片前 8 项轻量错峰入场、搜索空状态 `animated_fade` 浮现 | `DURATION_STANDARD` / `DURATION_MICRO` |
+| `crates/melody-app/src/shell/sidebar.rs` | 设置侧栏搜索无结果空状态接入 `animated_fade` | `DURATION_MICRO` (100ms) |
+| `crates/melody-app/src/settings/{about_page,notification_page,appearance_page}.rs` | 检查更新结果横幅、测试通知反馈提示、主题导入/导出提示接入 `animated_fade` | `DURATION_MICRO` (100ms) |
+
+## 5. 验收标准
+
+- **静态质量**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部零警告零失败；遵守 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`。
+- **单元测试**：
+  - `InterruptibleTransition` 覆盖：初始静止态、正向展开、反向收起、途中打断反向无缝衔接、超时自动收敛且 `is_running == false`、`reduce_motion == true` 瞬间到位。
+  - `AppearanceSettings::reduce_motion` 覆盖：默认值、旧配置缺字段反序列化兼容、`reset()` 恢复。
+- **行为回归**：
+  - 连续快速按 `Cmd+B` 10 次后，侧边栏准确回到原宽度，配置文件 `sidebar_width` 未被中间值覆盖。
+  - 开启「减弱动态效果」后，所有切换立即生效、无延迟。
+  - 同一路由内输入搜索词或勾选列表项，主卡片不会误触重播入场动画。
+- **性能基线**：复测 `./scripts/measure-macos-app.sh`，空闲 CPU 仍为 `0.0%`，`.app` 体积无明显膨胀。
+
+## 6. 看板任务 Prompt（可直接复制使用）
+
+### 看板卡 M1 Prompt
+
+```markdown
+体验架构（M1）：建立统一动效系统 motion.rs 并接入壳层空间与页面过渡动画
+
+请严格按 `docs/08-MOTION-SYSTEM-SPEC.md` 的 Card M1 规范执行：
+
+1. 在 `crates/melody-core/src/appearance.rs` 新增 `AppearanceSettings::reduce_motion: bool`（默认 `false`，兼容旧版缺少该字段的 `config.json`），在 `app_state.rs` 暴露读写，并在 `settings/appearance_page.rs` 新增「减弱动态效果」开关。
+2. 新建 `crates/melody-app/src/motion.rs`（零新增外部依赖，基于 `gpui` 与 `gpui_component::animation`），实现统一时长 Token（`DURATION_MICRO` 100ms / `DURATION_STANDARD` 160ms / `DURATION_SPATIAL` 210ms）、纯函数可打断状态机 `InterruptibleTransition`、入场包装 `animated_enter` 与轻量淡入 `animated_fade`，并补齐完整单元测试。
+3. 在 `shell/mod.rs` 与 `shell/workspace_shell.rs` 接入侧边栏展开/收起平滑插值（`0 <-> sidebar_width` + 内容透明度衔接 + 折叠态 38px 顶栏淡入）：动画期间禁止把中间宽度回写进 `AppState::set_sidebar_width`，连按 `Cmd+B` 能从当前进度无缝反向且最终宽度准确。
+4. 为主路由切换（`shell/mod.rs`）、侧栏模式切换（工作区 ↔ 设置）以及设置子页切换（`settings/settings_view.rs`）接入 `animated_enter`，使用「目标键 + 切换代次」作 `ElementId`，确保页面内普通重绘不误触重播动画。
+5. 遵守工作区 strict lints，跑通 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+```
+
+### 看板卡 M2 Prompt（待 M1 验收通过后再发）
+
+```markdown
+体验升级（M2）：全界面微交互与反馈动效接入 motion.rs
+
+请在 M1 已落地的 `crates/melody-app/src/motion.rs` 基础上，严格按 `docs/08-MOTION-SYSTEM-SPEC.md` 的 Card M2 规范执行：
+
+1. 在 `crates/melody-app/src/motion.rs` 补充 `staggered_enter`（仅前 8 项按 18ms 错峰入场，超过 8 项直接就位，尊重 `reduce_motion`）及单元测试。
+2. 在 `crates/melody-app/src/workspace/home_view.rs` 接入：胶囊分类筛选切换内容区过渡、列表 ↔ 网格视图模式切换过渡、内容项前 8 项轻量错峰淡入、搜索空状态 `animated_fade` 浮现；注意搜索框打字和勾选复选框时不得反复重播整块列表入场动画。
+3. 在 `shell/sidebar.rs`（设置搜索空状态）以及 `settings/{about_page,notification_page,appearance_page}.rs`（检查更新状态条、测试通知反馈、主题导入导出提示）统一接入 `animated_fade`。
+4. 跑通 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`，并用 `./scripts/measure-macos-app.sh` 复测确认空闲 CPU 维持 0.0%。
+```

@@ -63,6 +63,24 @@ impl AppState {
         true
     }
 
+    /// 是否减弱界面动态效果（关闭过渡动画，改为即时切换）。
+    pub fn reduce_motion(&self) -> bool {
+        self.config.appearance.reduce_motion
+    }
+
+    /// 开 / 关「减弱动态效果」并安排防抖写盘。
+    ///
+    /// 这是纯外观字段，但走独立入口而不是让每个调用方先克隆整份
+    /// `AppearanceSettings`：开关需要即时生效，也要立刻落盘。
+    pub fn set_reduce_motion(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.config.appearance.reduce_motion == value {
+            return;
+        }
+        self.config.appearance.reduce_motion = value;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     /// 启动时是否恢复上次的 Dock 布局。
     pub fn restore_dock_layout(&self) -> bool {
         self.config.layout.restore_dock_layout
@@ -298,6 +316,7 @@ mod tests {
         assert!((state.sidebar_width() - SIDEBAR_WIDTH_DEFAULT).abs() < f32::EPSILON);
         assert!(!state.sidebar_collapsed());
         assert!(state.appearance().sidebar_vibrancy);
+        assert!(!state.reduce_motion(), "默认必须播放动效");
     }
 
     #[test]

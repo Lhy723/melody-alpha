@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_state::AppState;
+use crate::motion::{animated_enter_flow, transition_id};
 use crate::settings::about_page::AboutPage;
 use crate::settings::appearance_page::AppearancePage;
 use crate::settings::general_page::GeneralPage;
@@ -29,7 +30,13 @@ const PAGE_PADDING_X: Pixels = px(24.);
 
 /// 设置页容器。
 pub struct SettingsView {
+    app_state: Entity<AppState>,
     entry: SettingsEntry,
+    /// 子页切换代次：入场动画的 `ElementId` 一环。
+    ///
+    /// 只有真的换了子页才自增，因此同一页里的输入、勾选、窗口失焦
+    /// 都不会让入场动画重播。
+    generation: u64,
     general: Entity<GeneralPage>,
     appearance: Entity<AppearancePage>,
     notifications: Entity<NotificationPage>,
@@ -78,7 +85,9 @@ impl SettingsView {
         };
 
         Self {
+            app_state,
             entry: SettingsEntry::default(),
+            generation: 0,
             general,
             appearance,
             notifications,
@@ -93,6 +102,7 @@ impl SettingsView {
             return;
         }
         self.entry = entry;
+        self.generation = self.generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -152,8 +162,14 @@ impl Render for SettingsView {
         let muted = theme.muted_foreground;
         // 关于页自己居中排版，其余页左对齐。
         let centered = entry == SettingsEntry::About;
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
 
-        let body = self.render_body(cx);
+        // 子页切换的入场动画：id = 子页 key + 切换代次。
+        let body = animated_enter_flow(
+            transition_id("settings-body", entry.key(), self.generation),
+            motion_enabled,
+            self.render_body(cx),
+        );
 
         v_flex()
             .id("settings-view")

@@ -11,6 +11,7 @@
 #![recursion_limit = "512"]
 
 mod app_state;
+mod motion;
 mod services;
 mod settings;
 mod shell;

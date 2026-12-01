@@ -35,8 +35,8 @@ pub type LayoutLockHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// 设置页拖动「侧栏宽度」滑块时的跨视图回调。
 ///
-/// 由 `ShellView` 提供，内部同步 `ResizableState`：只写 `AppState` 的话，分割
-/// 面板的尺寸要等下一次布局才生效，滑块与侧栏会脱节。
+/// 由 `ShellView` 提供：它会把侧栏的动画状态**立即**落到新宽度（拖动过程不
+/// 插值，避免滑块与侧栏脱节），同时写 `AppState`（内部防抖落盘）。
 pub type SidebarWidthHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
 /// 设置分组卡片的圆角。

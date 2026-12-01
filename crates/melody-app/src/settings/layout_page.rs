@@ -105,13 +105,13 @@ impl LayoutPage {
         });
     }
 
-    /// 滑块变化：实时同步分割面板尺寸，并把宽度写回 `AppState`（内部防抖落盘）。
+    /// 滑块变化：实时同步侧栏宽度，并把宽度写回 `AppState`（内部防抖落盘）。
     fn on_width_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = match self.sidebar_width.read(cx).value() {
             SliderValue::Single(value) => value,
             SliderValue::Range(start, _) => start,
         };
-        // 先让 `ResizableState` 立即采用新宽度，侧栏才会跟着滑块实时变宽/变窄；
+        // 先让壳层把侧栏拉到新宽度（拖动过程不插值，滑块与侧栏必须同步）；
         // 随后写 `AppState`（防抖落盘 + notify）。
         (self.set_sidebar_width)(width, window, cx);
         self.app_state

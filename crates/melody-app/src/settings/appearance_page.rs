@@ -220,6 +220,12 @@ impl AppearancePage {
         apply_appearance(&self.app_state, appearance, Some(&mut *window), cx);
     }
 
+    /// 开关「减弱动态效果」：即时生效，下一次切换就不再播放过渡。
+    fn set_reduce_motion(&mut self, reduce: bool, cx: &mut Context<Self>) {
+        self.app_state
+            .update(cx, |state, cx| state.set_reduce_motion(reduce, cx));
+    }
+
     /// Hex 输入变化：合法就立即生效，非法则保留上一合法值并提示。
     fn on_hex_changed(&mut self, slot: HexSlot, cx: &mut Context<Self>) {
         let input = match slot {
@@ -668,6 +674,23 @@ impl AppearancePage {
             .into_any_element()
     }
 
+    /// 「减弱动态效果」开关。
+    fn render_reduce_motion_switch(
+        &self,
+        appearance: &AppearanceSettings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let page = cx.entity().downgrade();
+        Switch::new("appearance-reduce-motion")
+            .checked(appearance.reduce_motion)
+            .tooltip("开启后页面切换、侧边栏伸缩等过渡全部立即完成")
+            .on_change(move |checked, _, cx| {
+                let checked = *checked;
+                let _ = page.update(cx, |page, cx| page.set_reduce_motion(checked, cx));
+            })
+            .into_any_element()
+    }
+
     /// 「高级」折叠区开关。
     fn render_advanced_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
@@ -882,6 +905,12 @@ impl Render for AppearancePage {
                         "字体",
                         "界面使用的系统字体，切换后立即生效",
                         self.render_font_control(&appearance, cx),
+                        cx,
+                    ),
+                    setting_row(
+                        "减弱动态效果",
+                        "关闭页面切换与侧边栏伸缩的过渡动画，全部改为即时切换（无障碍 / 低功耗）",
+                        self.render_reduce_motion_switch(&appearance, cx),
                         cx,
                     ),
                 ],
