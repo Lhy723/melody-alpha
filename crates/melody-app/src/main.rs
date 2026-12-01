@@ -206,6 +206,10 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
                 tray: RefCell::new(None),
                 main_window: Cell::new(Some(window.window_handle())),
                 window_hidden: Cell::new(false),
+                update_status: RefCell::new(SharedString::from(format!(
+                    "更新：{}",
+                    melody_core::UpdateState::initial().message()
+                ))),
                 shell: RefCell::new(None),
             });
 

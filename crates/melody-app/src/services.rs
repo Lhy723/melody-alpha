@@ -127,8 +127,23 @@ impl UpdateController {
             "已切换到{}，下次检查将读取该通道",
             channel.title()
         )));
+        self.publish_status_line(cx);
         crate::tray::refresh_menu(cx);
         cx.notify();
+    }
+
+    /// 把最新状态文案写进 [`AppServices::update_status`]，供托盘菜单读取。
+    ///
+    /// 菜单构建器运行在 `gpui-tray` 的动作分发里，此时 [`UpdateController`] 正被
+    /// 可变借用，**不能再 `read` 这个 Entity**（会 panic「already being updated」），
+    /// 因此状态行必须走这份旁路缓存。
+    fn publish_status_line(&self, cx: &mut Context<Self>) {
+        if let Some(services) = cx.try_global::<AppServices>() {
+            services.update_status.replace(SharedString::from(format!(
+                "更新：{}",
+                self.state.message()
+            )));
+        }
     }
 
     /// 应用一次状态跃迁（非法跃迁只记日志）。
@@ -142,6 +157,7 @@ impl UpdateController {
 
         // 托盘菜单里的「更新：…」状态行需要跟着变；下载进度是高频帧，跳过。
         if !matches!(self.state, UpdateState::Downloading { .. }) {
+            self.publish_status_line(cx);
             crate::tray::refresh_menu(cx);
         }
         cx.notify();
@@ -503,6 +519,8 @@ pub struct AppServices {
     pub main_window: Cell<Option<AnyWindowHandle>>,
     /// 托盘是否处于「已隐藏」状态。
     pub window_hidden: Cell<bool>,
+    /// 更新状态行缓存（托盘菜单读它，避免在菜单构建期 read 正在被更新的 Entity）。
+    pub update_status: RefCell<SharedString>,
     /// 壳层视图弱引用（托盘菜单需要它来跳转设置页）。
     pub shell: RefCell<Option<WeakEntity<ShellView>>>,
 }

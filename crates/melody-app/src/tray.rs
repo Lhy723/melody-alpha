@@ -127,10 +127,11 @@ fn fallback_icon() -> Option<TrayIcon> {
 /// 托盘菜单。每次菜单动作后 `gpui-tray` 会重新调用本函数刷新状态。
 fn build_menu(cx: &mut App) -> Vec<MenuItem> {
     let version = env!("CARGO_PKG_VERSION");
-    let update_summary = AppServices::get(cx).map(|services| {
-        let controller = services.updater.read(cx);
-        format!("更新：{}", controller.state().message())
-    });
+    // 只读旁路缓存：菜单构建发生在 `UpdateController` 可变借用期间，直接 `read`
+    // 该 Entity 会 panic（GPUI 的「already being updated」保护）。
+    let update_summary = AppServices::get(cx)
+        .map(|services| services.update_status.borrow().clone())
+        .unwrap_or_else(|| SharedString::from("更新：尚未检查更新"));
 
     let mut items = vec![
         MenuItem::action(format!("Melody Alpha v{version}"), NoAction).disabled(true),
@@ -142,9 +143,7 @@ fn build_menu(cx: &mut App) -> Vec<MenuItem> {
         MenuItem::action("检查更新…", CheckForUpdates),
     ];
 
-    if let Some(summary) = update_summary {
-        items.push(MenuItem::action(summary, NoAction).disabled(true));
-    }
+    items.push(MenuItem::action(update_summary, NoAction).disabled(true));
 
     items.push(MenuItem::separator());
     items.push(MenuItem::action("退出 Melody Alpha", QuitApp));
