@@ -429,6 +429,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_hardcoded_light_colors_follow_the_preset_after_load() -> TestResult {
+        // 旧版配置把浅色硬编码成普通字符串（#FFFFFF/#1A1C1F），载入后必须归一为
+        // 「未自定义」，否则在深色系统下会变成深色侧栏 + 白底黑字的混血。
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        fs::write(
+            store.config_path(),
+            br##"{"version":1,"appearance":{"mode":"System","preset":"default","background_hex":"#FFFFFF","foreground_hex":"#1A1C1F"}}"##,
+        )?;
+
+        let loaded = store.read()?;
+        assert_eq!(loaded.appearance.background_hex, None);
+        assert_eq!(loaded.appearance.foreground_hex, None);
+        let preset = crate::appearance::default_preset();
+        assert_eq!(loaded.appearance.background(false), preset.light.background);
+        assert_eq!(loaded.appearance.background(true), preset.dark.background);
+        assert_eq!(loaded.appearance.foreground(false), preset.light.foreground);
+        assert_eq!(loaded.appearance.foreground(true), preset.dark.foreground);
+        assert_eq!(loaded.appearance, AppearanceSettings::default());
+        Ok(())
+    }
+
+    #[test]
     fn partial_json_keeps_other_defaults() -> TestResult {
         let dir = TempDir::new()?;
         let store = ConfigStore::new(dir.path());

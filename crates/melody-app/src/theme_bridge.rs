@@ -26,8 +26,13 @@ use melody_core::appearance::{
 
 /// 左侧 Icon Rail 相对侧栏底色的额外透明度系数。
 ///
-/// Icon Rail 属于“更靠外的一层铬”，比侧栏更透一点才能让桌面模糊自然过渡。
-pub const RAIL_ALPHA_FACTOR: f32 = 0.35;
+/// Rail 与侧栏共用同一层铬：沿用侧栏底色且不再额外变淡（`1.0`），两者之
+/// 间只靠一条极淡描边分层。之前取 `0.35` 会让 Rail（约 27% 不透明）与侧栏
+/// （78% 不透明）之间出现一条竖向色差割裂带。
+pub const RAIL_ALPHA_FACTOR: f32 = 1.0;
+
+/// Icon Rail 右侧描边相对主文字色的混合比例（极淡，只用来分层）。
+const RAIL_HAIRLINE_MIX: f32 = 0.08;
 
 /// GPUI 的系统字体虚拟家族名。
 const SYSTEM_UI_FONT: &str = ".SystemUIFont";
@@ -83,8 +88,9 @@ pub fn apply_component_theme(appearance: &AppearanceSettings, cx: &mut App) {
 
     ComponentTheme::update(cx, |theme| {
         // 背景必须完全不透明：右侧主卡片就画在 background 上。
-        let background = color_or(&appearance.background_hex, theme.background).alpha(1.0);
-        let foreground = color_or(&appearance.foreground_hex, theme.foreground).alpha(1.0);
+        // 未自定义时从预设色板按当前明暗解析，浅深两套绝不错误搭配。
+        let background = color_or(appearance.background(dark), theme.background).alpha(1.0);
+        let foreground = color_or(appearance.foreground(dark), theme.foreground).alpha(1.0);
         let accent = color_or(&appearance.accent_hex, theme.primary).alpha(1.0);
         let accent_foreground = contrast_on(accent);
         let accent_soft = accent.alpha(0.16);
@@ -238,11 +244,18 @@ pub fn preview_palette(preset: &ThemePreset, dark: bool) -> PreviewPalette {
     }
 }
 
+/// Icon Rail 的最终 alpha：与侧栏同一层铬，只保留色板自身的透明度。
+fn rail_alpha(sidebar_opacity: f32) -> f32 {
+    (sidebar_opacity * RAIL_ALPHA_FACTOR).clamp(0.0, 1.0)
+}
+
 /// 壳层调色板：把主题色与外观设置合并成三段式布局要用的具体颜色。
 #[derive(Debug, Clone)]
 pub struct ShellPalette {
-    /// 最左 Icon Rail 底色（半透明）。
+    /// 最左 Icon Rail 底色（与侧栏同一底色，保留毛玻璃 alpha）。
     pub rail_bg: Hsla,
+    /// Icon Rail 右侧极淡描边（用于与侧栏分层，而不是靠色差）。
+    pub rail_border: Hsla,
     /// 中间侧边栏底色（半透明）。
     pub sidebar_bg: Hsla,
     /// 右侧主卡片背景（完全不透明）。
@@ -274,9 +287,10 @@ impl ShellPalette {
             theme.sidebar.alpha(1.0)
         };
 
-        // Icon Rail 比侧栏更透一点。
+        // Icon Rail 与侧栏同底色、同 alpha：两段之间不再出现竖向色差割裂带，
+        // 仅靠 `rail_border` 的 1px 极淡描边分层。
         let rail_bg = if appearance.sidebar_vibrancy {
-            theme.sidebar.alpha(opacity * RAIL_ALPHA_FACTOR)
+            theme.sidebar.alpha(rail_alpha(opacity))
         } else if dark {
             theme.sidebar
         } else {
@@ -285,6 +299,7 @@ impl ShellPalette {
 
         Self {
             rail_bg,
+            rail_border: theme.foreground.alpha(RAIL_HAIRLINE_MIX),
             sidebar_bg,
             card_bg: theme.background.alpha(1.0),
             card_border: theme.border,
@@ -300,10 +315,14 @@ impl ShellPalette {
 #[cfg(test)]
 mod tests {
     use super::{
-        backdrop_appearance, color_to_hex, parse_hex, preview_palette, resolve_font_family,
+        backdrop_appearance, color_to_hex, parse_hex, preview_palette, rail_alpha,
+        resolve_font_family,
     };
     use gpui_kit::WindowBackgroundAppearance;
-    use melody_core::{default_preset, AppearanceSettings, SYSTEM_FONT_ID};
+    use melody_core::{
+        default_preset, AppearanceSettings, SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX,
+        SIDEBAR_OPACITY_MIN, SYSTEM_FONT_ID,
+    };
 
     #[test]
     fn vibrancy_switch_maps_to_window_backdrop() {
@@ -339,6 +358,24 @@ mod tests {
         assert!(light.foreground.l < dark.foreground.l);
         assert!(light.sidebar.l > dark.sidebar.l);
         assert_ne!(light.background, dark.background);
+    }
+
+    #[test]
+    fn rail_opacity_stays_close_to_the_sidebar_layer() {
+        // 回归：RAIL_ALPHA_FACTOR 曾经是 0.35，Rail（约 27% 不透明）与侧栏
+        // （78% 不透明）之间因此出现一条极突兀的竖向色差割裂带。
+        for opacity in [
+            SIDEBAR_OPACITY_MIN,
+            SIDEBAR_OPACITY_DEFAULT,
+            SIDEBAR_OPACITY_MAX,
+        ] {
+            let rail = rail_alpha(opacity);
+            assert!(
+                (rail - opacity).abs() < 0.05,
+                "opacity={opacity} 时 Rail alpha 必须与侧栏接近，实际 {rail}"
+            );
+            assert!(rail > 0.5, "Rail 不能太透，否则会透出暗色割裂带");
+        }
     }
 
     #[test]

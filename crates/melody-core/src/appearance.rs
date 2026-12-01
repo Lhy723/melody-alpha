@@ -276,10 +276,14 @@ pub struct AppearanceSettings {
     pub preset: String,
     /// 强调色，`#RRGGBB`。
     pub accent_hex: String,
-    /// 主卡片背景色，`#RRGGBB`。
-    pub background_hex: String,
-    /// 主文字前景色，`#RRGGBB`。
-    pub foreground_hex: String,
+    /// 主卡片背景色的**自定义覆盖**，`#RRGGBB`。
+    ///
+    /// `None` 表示跟随 `preset` 在当前明暗下的色板（默认状态）；只有用户主动
+    /// 覆盖时才写入具体色值。旧配置里写死的 `#RRGGBB` 字符串仍然能反序列化，
+    /// 由 [`Self::sanitize`] 归一化：与预设色板相同的色值会被视为「跟随预设」。
+    pub background_hex: Option<String>,
+    /// 主文字颜色的**自定义覆盖**，`#RRGGBB`；语义同 [`Self::background_hex`]。
+    pub foreground_hex: Option<String>,
     /// `system` 或具体字体名。
     pub font_family: String,
     /// 是否开启左侧半透明毛玻璃（关闭后窗口退回不透明材质）。
@@ -291,13 +295,13 @@ pub struct AppearanceSettings {
 impl Default for AppearanceSettings {
     fn default() -> Self {
         let preset = default_preset();
-        let palette = preset.light;
         Self {
             mode: ThemeMode::System,
             preset: preset.id.to_string(),
             accent_hex: preset.accent_hex.to_string(),
-            background_hex: palette.background.to_string(),
-            foreground_hex: palette.foreground.to_string(),
+            // 默认不写死色值：跟随系统外观时由预设色板按明暗实时解析。
+            background_hex: None,
+            foreground_hex: None,
             font_family: SYSTEM_FONT_ID.to_string(),
             sidebar_vibrancy: true,
             sidebar_opacity: SIDEBAR_OPACITY_DEFAULT,
@@ -317,20 +321,42 @@ impl AppearanceSettings {
             self.font_family = SYSTEM_FONT_ID.to_string();
         }
         let preset = self.resolved_preset();
-        let accent =
+        self.accent_hex =
             normalize_hex(&self.accent_hex).unwrap_or_else(|| preset.accent_hex.to_string());
-        let background = normalize_hex(&self.background_hex)
-            .unwrap_or_else(|| preset.light.background.to_string());
-        let foreground = normalize_hex(&self.foreground_hex)
-            .unwrap_or_else(|| preset.light.foreground.to_string());
-        self.accent_hex = accent;
-        self.background_hex = background;
-        self.foreground_hex = foreground;
+
+        // 只有既不是非法值、也不等于预设色板的色值才算「用户自定义覆盖」。
+        // 旧配置会把预设色写死成普通字符串，这里统一按「跟随预设」处理，
+        // 否则切到深色 / 跟随深色系统时会出现浅色主卡片配深色 muted 的混血。
+        self.background_hex =
+            normalize_override(self.background_hex.take(), self.mode, preset, |p| {
+                p.background
+            });
+        self.foreground_hex =
+            normalize_override(self.foreground_hex.take(), self.mode, preset, |p| {
+                p.foreground
+            });
     }
 
     /// 当前生效的主题预设。
     pub fn resolved_preset(&self) -> &'static ThemePreset {
         preset_by_id(&self.preset)
+    }
+
+    /// 实际生效的主卡片背景色。
+    ///
+    /// 用户自定义优先；未自定义时从预设色板按 `dark` 动态解析，保证浅色下
+    /// 全套浅色、深色下全套深色。
+    pub fn background(&self, dark: bool) -> &str {
+        self.background_hex
+            .as_deref()
+            .unwrap_or_else(|| self.resolved_preset().palette(dark).background)
+    }
+
+    /// 实际生效的主文字颜色；语义同 [`Self::background`]。
+    pub fn foreground(&self, dark: bool) -> &str {
+        self.foreground_hex
+            .as_deref()
+            .unwrap_or_else(|| self.resolved_preset().palette(dark).foreground)
     }
 
     /// 是否与默认外观完全一致（用于「重置为默认设置」按钮的可用状态）。
@@ -343,17 +369,19 @@ impl AppearanceSettings {
         *self = Self::default();
     }
 
-    /// 切换主题预设，并把预设自带的前/背景色与强调色写回当前模式。
+    /// 切换主题预设，并把强调色写回当前预设。
+    ///
+    /// 前/背景色的自定义覆盖会被清空：换预设意味着「重新跟随预设色板」，
+    /// 未自定义时由 [`Self::background`] / [`Self::foreground`] 按明暗解析。
     ///
     /// 返回是否发生了实际变化。
-    pub fn apply_preset(&mut self, preset_id: &str, dark: bool) -> bool {
+    pub fn apply_preset(&mut self, preset_id: &str) -> bool {
         let preset = preset_by_id(preset_id);
-        let palette = preset.palette(dark);
         let next = Self {
             preset: preset.id.to_string(),
             accent_hex: preset.accent_hex.to_string(),
-            background_hex: palette.background.to_string(),
-            foreground_hex: palette.foreground.to_string(),
+            background_hex: None,
+            foreground_hex: None,
             ..self.clone()
         };
         let changed = next != *self;
@@ -363,25 +391,13 @@ impl AppearanceSettings {
 
     /// 切换颜色模式。
     ///
-    /// 只有在「当前前/背景色仍等于原模式预设色板」时才跟随新模式换色：
-    /// 用户手工改过的色值会被保留，避免切一次模式就丢掉自定义配色。
-    pub fn apply_theme_mode(&mut self, mode: ThemeMode, was_dark: bool, will_dark: bool) -> bool {
-        if self.mode == mode && was_dark == will_dark {
+    /// 未自定义的前/背景色由 [`Self::background`] / [`Self::foreground`] 在每次
+    /// 应用主题时按目标明暗实时解析，所以这里只需要记录模式；用户手工改过的
+    /// 色值继续保留，不会因为切一次模式就丢掉自定义配色。
+    pub fn apply_theme_mode(&mut self, mode: ThemeMode) -> bool {
+        if self.mode == mode {
             return false;
         }
-
-        if was_dark != will_dark {
-            let preset = preset_by_id(&self.preset);
-            let previous = preset.palette(was_dark);
-            let follows_preset = same_hex(&self.background_hex, previous.background)
-                && same_hex(&self.foreground_hex, previous.foreground);
-            if follows_preset {
-                let next = preset.palette(will_dark);
-                self.background_hex = next.background.to_string();
-                self.foreground_hex = next.foreground.to_string();
-            }
-        }
-
         self.mode = mode;
         true
     }
@@ -438,7 +454,8 @@ impl ThemeDocument {
     pub fn from_appearance(appearance: &AppearanceSettings) -> Self {
         let preset = appearance.resolved_preset();
         // 深色模式导出深色色板，否则「复制当前主题 JSON」会给出与界面不符的侧栏色。
-        let palette = preset.palette(matches!(appearance.mode, ThemeMode::Dark));
+        let dark = matches!(appearance.mode, ThemeMode::Dark);
+        let palette = preset.palette(dark);
         Self {
             name: format!("Melody Alpha · {}", preset.title),
             mode: Some(
@@ -450,8 +467,8 @@ impl ThemeDocument {
                 .to_string(),
             ),
             colors: ThemeDocumentColors {
-                background: appearance.background_hex.clone(),
-                foreground: appearance.foreground_hex.clone(),
+                background: appearance.background(dark).to_string(),
+                foreground: appearance.foreground(dark).to_string(),
                 primary: appearance.accent_hex.clone(),
                 sidebar: Some(palette.sidebar.to_string()),
             },
@@ -475,8 +492,8 @@ impl ThemeDocument {
         let foreground = self.validated("colors.foreground", &self.colors.foreground)?;
         let accent = self.validated("colors.primary", &self.colors.primary)?;
 
-        appearance.background_hex = background;
-        appearance.foreground_hex = foreground;
+        appearance.background_hex = Some(background);
+        appearance.foreground_hex = Some(foreground);
         appearance.accent_hex = accent;
         if let Some(mode) = self.mode.as_deref() {
             appearance.mode = match mode {
@@ -563,6 +580,32 @@ pub fn is_hex_color(value: &str) -> bool {
     normalize_hex(value).is_some()
 }
 
+/// 归一化「自定义色值覆盖」字段。
+///
+/// 非法值直接丢弃（回到跟随预设）；与当前预设色板相同的色值同样视为未自定义。
+/// `mode` 决定和哪一套色板比对：浅色模式比浅色板、深色模式比深色板、跟随系统
+/// 时两套都比，这样旧配置里写死的预设色不会变成「自定义覆盖」。
+fn normalize_override(
+    value: Option<String>,
+    mode: ThemeMode,
+    preset: &ThemePreset,
+    field: fn(&PresetPalette) -> &'static str,
+) -> Option<String> {
+    let normalized = normalize_hex(value?.as_str())?;
+    let light = field(&preset.light);
+    let dark = field(&preset.dark);
+    let follows_preset = match mode {
+        ThemeMode::System => same_hex(&normalized, light) || same_hex(&normalized, dark),
+        ThemeMode::Light => same_hex(&normalized, light),
+        ThemeMode::Dark => same_hex(&normalized, dark),
+    };
+    if follows_preset {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
 /// 比较两个色值是否表示同一种颜色（忽略大小写与 `#`）。
 fn same_hex(a: &str, b: &str) -> bool {
     match (normalize_hex(a), normalize_hex(b)) {
@@ -575,18 +618,153 @@ fn same_hex(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// WCAG 相对亮度（0 = 黑，1 = 白）。
+    fn relative_luminance(hex: &str) -> f32 {
+        let Some(rgb) = parse_hex(hex) else {
+            panic!("测试色值必须合法：{hex}");
+        };
+        let channel = |value: u8| {
+            let value = value as f32 / 255.;
+            if value <= 0.039_28 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
+    }
+
+    /// WCAG 对比度（1 = 完全一样，21 = 黑白）。
+    fn contrast_ratio(a: f32, b: f32) -> f32 {
+        let (light, dark) = if a >= b { (a, b) } else { (b, a) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
     #[test]
     fn defaults_match_design_spec() {
         let settings = AppearanceSettings::default();
+        let preset = default_preset();
         assert_eq!(settings.mode, ThemeMode::System);
         assert_eq!(settings.preset, "default");
         assert_eq!(settings.accent_hex, "#2563EB");
-        assert_eq!(settings.background_hex, "#FFFFFF");
-        assert_eq!(settings.foreground_hex, "#1A1C1F");
+        assert_eq!(settings.background_hex, None, "默认不能写死自定义背景色");
+        assert_eq!(settings.foreground_hex, None, "默认不能写死自定义前景色");
+        assert_eq!(settings.background(false), preset.light.background);
+        assert_eq!(settings.foreground(false), preset.light.foreground);
+        assert_eq!(settings.background(true), preset.dark.background);
+        assert_eq!(settings.foreground(true), preset.dark.foreground);
         assert_eq!(settings.font_family, SYSTEM_FONT_ID);
         assert!(settings.sidebar_vibrancy);
         assert!((settings.sidebar_opacity - SIDEBAR_OPACITY_DEFAULT).abs() < f32::EPSILON);
         assert!(settings.is_default());
+    }
+
+    #[test]
+    fn default_settings_stay_in_one_palette_with_readable_contrast() {
+        // 回归：默认设置曾经把浅色的 #FFFFFF/#1A1C1F 写死，深色系统下就变成
+        // 深色侧栏 + 白底黑字的混血。这里对每个预设、两种明暗都校验一遍：
+        // background / sidebar / muted 必须同属一套明暗色板，且正文可读。
+        for preset in THEME_PRESETS {
+            let settings = AppearanceSettings {
+                preset: preset.id.to_string(),
+                ..AppearanceSettings::default()
+            };
+            for dark in [false, true] {
+                let palette = preset.palette(dark);
+                let background = settings.background(dark).to_string();
+                let foreground = settings.foreground(dark).to_string();
+                assert_eq!(background, palette.background);
+                assert_eq!(foreground, palette.foreground);
+
+                let background_luma = relative_luminance(&background);
+                let sidebar_luma = relative_luminance(palette.sidebar);
+                let muted_luma = relative_luminance(palette.muted);
+                let foreground_luma = relative_luminance(&foreground);
+                let muted_foreground_luma = relative_luminance(palette.muted_foreground);
+
+                // 同一套明暗：三块背景要么全部亮、要么全部暗。
+                if dark {
+                    for (name, luma) in [
+                        ("background", background_luma),
+                        ("sidebar", sidebar_luma),
+                        ("muted", muted_luma),
+                    ] {
+                        assert!(
+                            luma < 0.12,
+                            "{}/dark 的 {name} 不够深（luma={luma}）",
+                            preset.id
+                        );
+                    }
+                } else {
+                    for (name, luma) in [
+                        ("background", background_luma),
+                        ("sidebar", sidebar_luma),
+                        ("muted", muted_luma),
+                    ] {
+                        assert!(
+                            luma > 0.8,
+                            "{}/light 的 {name} 不够亮（luma={luma}）",
+                            preset.id
+                        );
+                    }
+                }
+
+                // 正文与次要文字的对比度必须可读（绝不黑底黑字）。
+                assert!(
+                    contrast_ratio(background_luma, foreground_luma) >= 7.0,
+                    "{}/dark={dark} 正文对比度不足",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio(sidebar_luma, foreground_luma) >= 7.0,
+                    "{}/dark={dark} 侧栏正文对比度不足",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio(muted_luma, muted_foreground_luma) >= 4.0,
+                    "{}/dark={dark} 次要文字对比度不足",
+                    preset.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn customize_override_wins_over_preset_palette() {
+        let mut settings = AppearanceSettings {
+            background_hex: Some("#123456".to_string()),
+            foreground_hex: Some("#FEDCBA".to_string()),
+            ..AppearanceSettings::default()
+        };
+        settings.sanitize();
+
+        assert_eq!(settings.background(false), "#123456");
+        assert_eq!(settings.background(true), "#123456");
+        assert_eq!(settings.foreground(true), "#FEDCBA");
+
+        // 非法值退回到「跟随预设」，而不是保留一个非法字符串。
+        settings.background_hex = Some("#GGGGGG".to_string());
+        settings.sanitize();
+        assert_eq!(settings.background_hex, None);
+    }
+
+    #[test]
+    fn legacy_config_values_equal_to_preset_are_treated_as_following_preset() {
+        // 旧版配置把预设色写死成普通字符串，反序列化到 Option 后仍然可用，
+        // 但必须归一成「未自定义」，否则深色系统下会继续白底黑字。
+        let legacy = r##"{"mode":"System","preset":"default","background_hex":"#FFFFFF","foreground_hex":"#1A1C1F"}"##;
+        let Ok(mut settings) = serde_json::from_str::<AppearanceSettings>(legacy) else {
+            panic!("旧配置必须能解析");
+        };
+        assert_eq!(settings.background_hex.as_deref(), Some("#FFFFFF"));
+        settings.sanitize();
+        assert_eq!(settings.background_hex, None);
+        assert_eq!(settings.foreground_hex, None);
+        assert_eq!(settings.mode, ThemeMode::System);
+        let preset = default_preset();
+        assert_eq!(settings.background(true), preset.dark.background);
+        assert_eq!(settings.foreground(true), preset.dark.foreground);
+        assert!(settings.is_default(), "归一化后应等同默认外观");
     }
 
     #[test]
@@ -636,24 +814,28 @@ mod tests {
     fn switching_preset_rewrites_palette_for_current_mode() {
         let mut settings = AppearanceSettings::default();
 
-        assert!(settings.apply_preset("ocean", false));
+        assert!(settings.apply_preset("ocean"));
         let ocean = preset_by_id("ocean");
         assert_eq!(settings.preset, "ocean");
         assert_eq!(settings.accent_hex, ocean.accent_hex);
-        assert_eq!(settings.background_hex, ocean.light.background);
-        assert_eq!(settings.foreground_hex, ocean.light.foreground);
+        // 未自定义时按当前明暗动态解析，避开浅色板。
+        assert_eq!(settings.background_hex, None);
+        assert_eq!(settings.background(false), ocean.light.background);
+        assert_eq!(settings.foreground(false), ocean.light.foreground);
+        assert_eq!(settings.background(true), ocean.dark.background);
+        assert_eq!(settings.foreground(true), ocean.dark.foreground);
 
-        // 深色模式下的同一预设写入深色色板。
-        assert!(settings.apply_preset("warm-paper", true));
+        // 换预设写入深色色板的那一套（按深色解析）。
+        assert!(settings.apply_preset("warm-paper"));
         let warm = preset_by_id("warm-paper");
-        assert_eq!(settings.background_hex, warm.dark.background);
-        assert_eq!(settings.foreground_hex, warm.dark.foreground);
+        assert_eq!(settings.background(true), warm.dark.background);
+        assert_eq!(settings.foreground(true), warm.dark.foreground);
 
         // 重复选择同一预设不再产生变化，避免多余的写盘。
-        assert!(!settings.apply_preset("warm-paper", true));
+        assert!(!settings.apply_preset("warm-paper"));
 
         // 未知预设回退默认预设，不 panic。
-        assert!(settings.apply_preset("missing", false));
+        assert!(settings.apply_preset("missing"));
         assert_eq!(settings.preset, DEFAULT_PRESET_ID);
     }
 
@@ -662,17 +844,23 @@ mod tests {
         let mut settings = AppearanceSettings::default();
         let preset = default_preset();
 
-        assert!(settings.apply_theme_mode(ThemeMode::Dark, false, true));
+        assert!(settings.apply_theme_mode(ThemeMode::Dark));
         assert_eq!(settings.mode, ThemeMode::Dark);
-        assert_eq!(settings.background_hex, preset.dark.background);
-        assert_eq!(settings.foreground_hex, preset.dark.foreground);
+        assert_eq!(settings.background_hex, None);
+        assert_eq!(settings.background(true), preset.dark.background);
+        assert_eq!(settings.foreground(true), preset.dark.foreground);
 
         // 用户自定义过配色后，再切模式不能覆盖。
-        settings.background_hex = "#123456".to_string();
-        settings.foreground_hex = "#FEDCBA".to_string();
-        assert!(settings.apply_theme_mode(ThemeMode::Light, true, false));
-        assert_eq!(settings.background_hex, "#123456");
-        assert_eq!(settings.foreground_hex, "#FEDCBA");
+        settings.background_hex = Some("#123456".to_string());
+        settings.foreground_hex = Some("#FEDCBA".to_string());
+        assert!(settings.apply_theme_mode(ThemeMode::Light));
+        assert_eq!(settings.background_hex.as_deref(), Some("#123456"));
+        assert_eq!(settings.foreground_hex.as_deref(), Some("#FEDCBA"));
+        assert_eq!(settings.background(false), "#123456");
+        assert_eq!(settings.foreground(false), "#FEDCBA");
+
+        // 重复设定同一模式不产生变化。
+        assert!(!settings.apply_theme_mode(ThemeMode::Light));
     }
 
     #[test]
@@ -681,8 +869,8 @@ mod tests {
             mode: ThemeMode::Dark,
             preset: "ocean".to_string(),
             accent_hex: "#10B981".to_string(),
-            background_hex: "#000000".to_string(),
-            foreground_hex: "#EEEEEE".to_string(),
+            background_hex: Some("#000000".to_string()),
+            foreground_hex: Some("#EEEEEE".to_string()),
             font_family: "Menlo".to_string(),
             sidebar_vibrancy: false,
             sidebar_opacity: 0.6,
@@ -695,8 +883,10 @@ mod tests {
         assert_eq!(settings, expected, "默认值本身必须是合法的自洽状态");
         assert!(preset_by_id(&settings.preset).id == DEFAULT_PRESET_ID);
         assert!(is_hex_color(&settings.accent_hex));
-        assert!(is_hex_color(&settings.background_hex));
-        assert!(is_hex_color(&settings.foreground_hex));
+        assert!(settings.background_hex.is_none());
+        assert!(settings.foreground_hex.is_none());
+        assert!(is_hex_color(settings.background(false)));
+        assert!(is_hex_color(settings.foreground(true)));
         assert!(settings.sidebar_opacity >= SIDEBAR_OPACITY_MIN);
         assert!(settings.sidebar_opacity <= SIDEBAR_OPACITY_MAX);
     }
@@ -712,13 +902,19 @@ mod tests {
         };
 
         let mut applied = AppearanceSettings::default();
-        assert!(applied.apply_preset("ocean", false), "切换预设必须成功");
+        assert!(applied.apply_preset("ocean"), "切换预设必须成功");
         assert!(
             parsed.apply_to(&mut applied).is_ok(),
             "合法文档必须应用成功"
         );
-        assert_eq!(applied.background_hex, appearance.background_hex);
-        assert_eq!(applied.foreground_hex, appearance.foreground_hex);
+        assert_eq!(
+            applied.background_hex.as_deref(),
+            Some(appearance.background(false))
+        );
+        assert_eq!(
+            applied.foreground_hex.as_deref(),
+            Some(appearance.foreground(false))
+        );
         assert_eq!(applied.accent_hex, appearance.accent_hex);
 
         // 深色模式导出的侧栏色必须来自深色色板，而不是写死的浅色色板。
@@ -733,6 +929,12 @@ mod tests {
             ..AppearanceSettings::default()
         };
         let dark_doc = ThemeDocument::from_appearance(&dark_appearance);
+        assert_eq!(
+            dark_doc.colors.background.as_str(),
+            preset.dark.background,
+            "深色导出的主卡片背景必须来自深色色板"
+        );
+        assert_eq!(dark_doc.colors.foreground.as_str(), preset.dark.foreground);
         assert_eq!(
             dark_doc.colors.sidebar.as_deref(),
             Some(preset.dark.sidebar)

@@ -69,6 +69,9 @@ impl RenderOnce for IconRail {
             .flex_shrink_0()
             .items_center()
             .bg(self.palette.rail_bg)
+            // 与侧栏同底色，仅用 1px 极淡描边分层：不再靠透明度差制造割裂带。
+            .border_r_1()
+            .border_color(self.palette.rail_border)
             .text_color(self.palette.text)
             // 红绿灯安全区：不放可点击图标，但仍可按住拖动窗口。
             .child(

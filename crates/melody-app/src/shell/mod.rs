@@ -15,7 +15,9 @@ use gpui_kit::component::{
     v_flex, ResizableState, StyledExt as _,
 };
 use gpui_kit::*;
-use melody_core::{ConfigError, NotificationSettings, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
+use melody_core::{
+    ConfigError, NotificationSettings, ThemeMode, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
+};
 
 use crate::app_state::AppState;
 use crate::settings::settings_view::SettingsView;
@@ -143,6 +145,7 @@ pub struct ShellView {
     _app_state_observation: Subscription,
     _resizable_observation: Subscription,
     _settings_search_observation: Subscription,
+    _appearance_observation: Subscription,
 }
 
 impl ShellView {
@@ -167,6 +170,20 @@ impl ShellView {
         let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置项"));
         let settings_search_observation =
             cx.subscribe(&settings_search, |_, _, _: &InputEvent, cx| cx.notify());
+
+        // 「跟随系统」时系统外观一变就要重建整套主题：不限外观页，否则停留在
+        // 其他页面时侧栏 / 主卡片会继续用旧的一套明暗色板。
+        let appearance_observer = cx.weak_entity();
+        let appearance_observation = window.observe_window_appearance(move |_, cx| {
+            let _ = appearance_observer.update(cx, |shell, cx| {
+                let appearance = shell.app_state.read(cx).appearance().clone();
+                if appearance.mode != ThemeMode::System {
+                    return;
+                }
+                crate::theme_bridge::apply_component_theme(&appearance, cx);
+                cx.notify();
+            });
+        });
 
         // 布局页的两个跨视图动作：都转发给工作台的 DockArea。
         let reset_workspace_layout: WorkspaceLayoutResetHandler = {
@@ -227,6 +244,7 @@ impl ShellView {
             _app_state_observation: app_state_observation,
             _resizable_observation: resizable_observation,
             _settings_search_observation: settings_search_observation,
+            _appearance_observation: appearance_observation,
         }
     }
 

@@ -85,16 +85,22 @@ impl AppearancePage {
     /// 构造外观页，并把各控件的初始值同步成当前外观。
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let appearance = app_state.read(cx).appearance().clone();
+        // 输入框展示的是「当前实际生效」的色值：未自定义时从预设色板按当前
+        // 明暗动态解析，绝不能把浅色值写死在深色界面里。
+        let dark = theme_bridge::resolve_component_mode(appearance.mode, cx).is_dark();
+        let preset = appearance.resolved_preset();
+        let background_value = appearance.background(dark).to_string();
+        let foreground_value = appearance.foreground(dark).to_string();
 
         let background_hex = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("#FFFFFF")
-                .default_value(appearance.background_hex.clone())
+                .placeholder(preset.palette(false).background)
+                .default_value(background_value)
         });
         let foreground_hex = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("#1A1C1F")
-                .default_value(appearance.foreground_hex.clone())
+                .placeholder(preset.palette(false).foreground)
+                .default_value(foreground_value)
         });
         let import_json = cx.new(|cx| {
             InputState::new(window, cx).placeholder(r##"{"colors":{"background":"#FFFFFF",…}}"##)
@@ -127,8 +133,8 @@ impl AppearancePage {
 
         // 「跟随系统」时，系统浅/深色切换要立刻重建整套主题。
         let page = cx.weak_entity();
-        subscriptions.push(window.observe_window_appearance(move |_, cx| {
-            let _ = page.update(cx, |page, cx| page.resync_system_mode(cx));
+        subscriptions.push(window.observe_window_appearance(move |window, cx| {
+            let _ = page.update(cx, |page, cx| page.resync_system_mode(window, cx));
         }));
 
         Self {
@@ -148,21 +154,21 @@ impl AppearancePage {
     }
 
     /// 系统外观变化时的回调：只有「跟随系统」才需要重新解析颜色模式。
-    fn resync_system_mode(&mut self, cx: &mut Context<Self>) {
+    fn resync_system_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let appearance = self.app_state.read(cx).appearance().clone();
         if appearance.mode != ThemeMode::System {
             return;
         }
         theme_bridge::apply_component_theme(&appearance, cx);
+        // 未自定义的前/背景色要随系统明暗在输入框里同步更新。
+        self.sync_hex_inputs(&appearance, window, cx);
         cx.notify();
     }
 
     /// 切换颜色模式；跟随系统 / 浅色 / 深色都会带动前背景色跟随预设。
     fn set_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
         let mut appearance = self.app_state.read(cx).appearance().clone();
-        let was_dark = theme_bridge::resolve_component_mode(appearance.mode, cx).is_dark();
-        let will_dark = theme_bridge::resolve_component_mode(mode, cx).is_dark();
-        if !appearance.apply_theme_mode(mode, was_dark, will_dark) {
+        if !appearance.apply_theme_mode(mode) {
             return;
         }
         apply_appearance(&self.app_state, appearance.clone(), Some(&mut *window), cx);
@@ -171,11 +177,10 @@ impl AppearancePage {
         self.foreground_error = None;
     }
 
-    /// 切换主题预设：预设自带的前/背景色与强调色一起写回。
+    /// 切换主题预设：强调色跟着换，前/背景色重新跟随预设色板。
     fn set_preset(&mut self, preset_id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let mut appearance = self.app_state.read(cx).appearance().clone();
-        let dark = theme_bridge::resolve_component_mode(appearance.mode, cx).is_dark();
-        if !appearance.apply_preset(preset_id, dark) {
+        if !appearance.apply_preset(preset_id) {
             return;
         }
         apply_appearance(&self.app_state, appearance.clone(), Some(&mut *window), cx);
@@ -244,20 +249,20 @@ impl AppearancePage {
         let mut appearance = self.app_state.read(cx).appearance().clone();
         match slot {
             HexSlot::Background => {
-                if appearance.background_hex == hex {
+                if appearance.background_hex.as_deref() == Some(hex.as_str()) {
                     set_error(self, slot, None);
                     cx.notify();
                     return;
                 }
-                appearance.background_hex = hex;
+                appearance.background_hex = Some(hex);
             }
             HexSlot::Foreground => {
-                if appearance.foreground_hex == hex {
+                if appearance.foreground_hex.as_deref() == Some(hex.as_str()) {
                     set_error(self, slot, None);
                     cx.notify();
                     return;
                 }
-                appearance.foreground_hex = hex;
+                appearance.foreground_hex = Some(hex);
             }
         }
         set_error(self, slot, None);
@@ -279,18 +284,23 @@ impl AppearancePage {
         apply_appearance(&self.app_state, appearance, None, cx);
     }
 
-    /// 把当前外观的前/背景色写回两个输入框（切换预设、重置后调用）。
+    /// 把当前**生效**的前/背景色写回两个输入框（切换预设、模式、重置后调用）。
+    ///
+    /// 未自定义时展示的是预设色板按当前明暗解析出的值，保证输入框与界面一致。
     fn sync_hex_inputs(
         &self,
         appearance: &AppearanceSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let dark = cx.theme().mode.is_dark();
+        let background = appearance.background(dark).to_string();
+        let foreground = appearance.foreground(dark).to_string();
         self.background_hex.update(cx, |input, cx| {
-            input.set_value(appearance.background_hex.clone(), window, cx);
+            input.set_value(background, window, cx);
         });
         self.foreground_hex.update(cx, |input, cx| {
-            input.set_value(appearance.foreground_hex.clone(), window, cx);
+            input.set_value(foreground, window, cx);
         });
     }
 
@@ -575,15 +585,16 @@ impl AppearancePage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let dark = theme.mode.is_dark();
         let (input, value, error) = match slot {
             HexSlot::Background => (
                 self.background_hex.clone(),
-                appearance.background_hex.clone(),
+                appearance.background(dark).to_string(),
                 self.background_error.clone(),
             ),
             HexSlot::Foreground => (
                 self.foreground_hex.clone(),
-                appearance.foreground_hex.clone(),
+                appearance.foreground(dark).to_string(),
                 self.foreground_error.clone(),
             ),
         };

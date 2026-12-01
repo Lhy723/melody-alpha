@@ -112,8 +112,8 @@ pub fn diagnostics_summary(
         preset = preset.title,
         accent = accent,
         accent_hex = appearance.accent_hex,
-        background = appearance.background_hex,
-        foreground = appearance.foreground_hex,
+        background = appearance.background(dark),
+        foreground = appearance.foreground(dark),
         font = font,
         vibrancy = vibrancy,
     )
@@ -565,8 +565,8 @@ mod tests {
         assert!(summary.contains(env!("CARGO_PKG_VERSION")));
         assert!(summary.contains(&build_target()));
         assert!(summary.contains("GPUI Kit"));
-        assert!(summary.contains(appearance.background_hex.as_str()));
-        assert!(summary.contains(appearance.foreground_hex.as_str()));
+        assert!(summary.contains(appearance.background(false)));
+        assert!(summary.contains(appearance.foreground(false)));
         assert!(summary.contains("默认简约"));
         assert!(summary.contains("78%"), "默认侧栏透明度应写进摘要");
         assert!(summary.contains("浅色"));
@@ -575,6 +575,10 @@ mod tests {
         let dark = diagnostics_summary(&appearance, true, "velopack");
         assert!(dark.contains("深色"));
         assert!(dark.contains("更新后端：velopack"));
+        // 未自定义时摘要里的前/背景色必须跟着明暗预设走，不能继续写浅色值。
+        assert!(dark.contains(appearance.background(true)));
+        assert!(dark.contains(appearance.foreground(true)));
+        assert!(!dark.contains(appearance.background(false)));
     }
 
     #[test]
