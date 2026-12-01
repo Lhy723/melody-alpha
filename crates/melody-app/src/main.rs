@@ -56,6 +56,8 @@ fn main() {
     };
     let config = store.load();
     let auto_check = config.updater.auto_check;
+    // 托盘初始可见性来自配置：`config` 之后会被移进窗口闭包，先取出开关。
+    let tray_enabled = config.tray.enabled;
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -75,9 +77,19 @@ fn main() {
                 return;
             }
 
-            if let Err(error) = tray::install(cx) {
-                // 托盘失败不致命：主窗口仍可用，只是没有常驻入口。
-                tracing::warn!(%error, "系统托盘安装失败，本次运行不常驻菜单栏");
+            let tray_ready = match tray::install(cx) {
+                Ok(()) => true,
+                Err(error) => {
+                    // 托盘失败不致命：主窗口仍可用，只是没有常驻入口。
+                    tracing::warn!(%error, "系统托盘安装失败，本次运行不常驻菜单栏");
+                    false
+                }
+            };
+
+            // 配置里关闭了托盘图标时，安装后立刻隐藏（菜单栏保持干净）。
+            if tray_ready && !tray_enabled {
+                tray::set_tray_visible(false, cx);
+                tracing::debug!("按 config.tray.enabled=false 隐藏托盘图标");
             }
 
             // 「关闭窗口时最小化到托盘」关闭时，窗口一旦关闭就退出进程。

@@ -197,6 +197,25 @@ pub fn toggle_main_window(cx: &mut App) {
     }
 }
 
+/// 刷新托盘菜单。
+///
+/// 菜单里的「更新：…」状态行是动态内容，UI 侧更新状态变化后必须重建菜单，
+/// 否则托盘会一直显示旧状态（与关于页不一致）。
+pub fn refresh_menu(cx: &mut App) {
+    let Some(services) = cx.try_global::<AppServices>() else {
+        return;
+    };
+    // `Tray` 是轻量句柄（内部 `Rc`），克隆一份即可避免 RefCell 借用跨过调用。
+    let tray = services.tray.borrow().clone();
+    let Some(tray) = tray else {
+        return;
+    };
+
+    if let Err(error) = tray.refresh_menu(cx) {
+        tracing::debug!(%error, "刷新托盘菜单失败");
+    }
+}
+
 /// 显示 / 隐藏托盘图标（设置页「显示系统托盘图标」开关）。
 pub fn set_tray_visible(visible: bool, cx: &mut App) {
     let Some(services) = cx.try_global::<AppServices>() else {
@@ -275,11 +294,28 @@ fn quit(cx: &mut App) {
 ///
 /// 返回 `false` 表示「不要关窗」，此时应用继续在托盘常驻；返回 `true` 时窗口
 /// 真的关闭，`main.rs` 里的 `on_window_closed` 会随后结束进程。
+///
+/// 只有「配置允许 + 托盘图标确实存在」时才允许隐藏：否则关窗后会变成既没有
+/// 窗口、也没有托盘入口的后台孤儿进程（用户只能去活动监视器杀进程）。
 pub fn install_close_to_tray(window: &mut Window, cx: &mut App, app_state: Entity<AppState>) {
     window.on_window_should_close(cx, move |_window, cx| {
-        if !app_state.read(cx).close_to_tray() {
+        let (tray_enabled, close_to_tray) = {
+            let state = app_state.read(cx);
+            (state.tray_enabled(), state.close_to_tray())
+        };
+        if !tray_enabled || !close_to_tray {
             return true;
         }
+
+        let tray_available = cx
+            .try_global::<AppServices>()
+            .map(|services| services.tray.borrow().is_some())
+            .unwrap_or(false);
+        if !tray_available {
+            tracing::info!("托盘图标不可用，关闭主窗口将直接退出应用（避免无入口的孤儿进程）");
+            return true;
+        }
+
         hide_main_window(cx);
         tracing::debug!("已拦截关闭按钮：主窗口隐藏到托盘");
         false

@@ -127,6 +127,7 @@ impl UpdateController {
             "已切换到{}，下次检查将读取该通道",
             channel.title()
         )));
+        crate::tray::refresh_menu(cx);
         cx.notify();
     }
 
@@ -138,6 +139,11 @@ impl UpdateController {
         }
         tracing::debug!(state = %next.message(), "更新状态变更");
         self.state = next;
+
+        // 托盘菜单里的「更新：…」状态行需要跟着变；下载进度是高频帧，跳过。
+        if !matches!(self.state, UpdateState::Downloading { .. }) {
+            crate::tray::refresh_menu(cx);
+        }
         cx.notify();
     }
 

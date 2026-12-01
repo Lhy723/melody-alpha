@@ -68,7 +68,15 @@ fn target_vendor() -> &'static str {
 }
 
 /// 「复制诊断信息」写进剪贴板的内容。
-pub fn diagnostics_summary(appearance: &melody_core::AppearanceSettings, dark: bool) -> String {
+///
+/// `backend` 必须由调用方传入**运行时**后端名（`UpdateController::backend_name()`）：
+/// `MELODY_UPDATER=mock` 可以覆盖编译期默认后端，写死 feature 推断值会与关于页
+/// 显示不一致。
+pub fn diagnostics_summary(
+    appearance: &melody_core::AppearanceSettings,
+    dark: bool,
+    backend: &str,
+) -> String {
     let preset = appearance.resolved_preset();
     let font = melody_core::font_label(&appearance.font_family).unwrap_or(&appearance.font_family);
     let accent = melody_core::accent_name(&appearance.accent_hex).unwrap_or("自定义");
@@ -108,7 +116,6 @@ pub fn diagnostics_summary(appearance: &melody_core::AppearanceSettings, dark: b
         foreground = appearance.foreground_hex,
         font = font,
         vibrancy = vibrancy,
-        backend = default_update_backend(),
     )
 }
 
@@ -398,11 +405,12 @@ impl Render for AboutPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let appearance = self.app_state.read(cx).appearance().clone();
         let dark = crate::theme_bridge::resolve_component_mode(appearance.mode, cx).is_dark();
-        let diagnostics = diagnostics_summary(&appearance, dark);
         let theme_note = format!("主题预设：{}", appearance.resolved_preset().title);
 
         let snapshot = self.update_snapshot(cx);
         let backend = snapshot.backend;
+        // 诊断信息必须写运行时后端（`MELODY_UPDATER=mock` 可覆盖编译期默认值）。
+        let diagnostics = diagnostics_summary(&appearance, dark, backend);
         let channel_title = snapshot.channel.title().to_string();
         let release_version = snapshot
             .release
@@ -552,7 +560,7 @@ mod tests {
     #[test]
     fn diagnostics_summary_contains_version_and_theme_fields() {
         let appearance = AppearanceSettings::default();
-        let summary = diagnostics_summary(&appearance, false);
+        let summary = diagnostics_summary(&appearance, false, "mock-updater");
 
         assert!(summary.contains(env!("CARGO_PKG_VERSION")));
         assert!(summary.contains(&build_target()));
@@ -562,10 +570,28 @@ mod tests {
         assert!(summary.contains("默认简约"));
         assert!(summary.contains("78%"), "默认侧栏透明度应写进摘要");
         assert!(summary.contains("浅色"));
-        assert!(summary.contains(default_update_backend()));
+        assert!(summary.contains("更新后端：mock-updater"));
 
-        let dark = diagnostics_summary(&appearance, true);
+        let dark = diagnostics_summary(&appearance, true, "velopack");
         assert!(dark.contains("深色"));
+        assert!(dark.contains("更新后端：velopack"));
+    }
+
+    #[test]
+    fn diagnostics_uses_runtime_backend_instead_of_compile_time_feature() {
+        // `MELODY_UPDATER=mock` 覆盖时，诊断信息必须跟着运行时后端走，
+        // 不能写死 feature 推断值。
+        let appearance = AppearanceSettings::default();
+        let summary = diagnostics_summary(&appearance, false, "mock-updater");
+
+        assert!(summary.contains("更新后端：mock-updater"));
+        if cfg!(feature = "updater-velopack") {
+            assert_ne!(
+                default_update_backend(),
+                "mock-updater",
+                "该用例的前提是 feature 后端与运行时后端不同"
+            );
+        }
     }
 
     #[test]
