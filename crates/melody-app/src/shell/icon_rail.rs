@@ -37,6 +37,11 @@ pub struct IconRail {
     pub active: ShellRoute,
     /// 壳层调色板。
     pub palette: ShellPalette,
+    /// 是否处于折叠态。
+    ///
+    /// 折叠时 Rail 右侧直接贴着主卡片，分隔描边会与卡片的左描边并成一条
+    /// 贯穿全窗口高度的竖线，因此这种形态下不画描边。
+    pub collapsed: bool,
     /// 选择导航项。
     pub on_select: RouteHandler,
     /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
@@ -62,16 +67,20 @@ impl RenderOnce for IconRail {
                     .on_click(move |event, window, cx| on_select(route, event, window, cx))
             });
 
-        v_flex()
+        let mut rail = v_flex()
             .id("icon-rail")
             .w(ICON_RAIL_WIDTH)
             .h_full()
             .flex_shrink_0()
             .items_center()
-            .bg(self.palette.rail_bg)
-            // 与侧栏同底色，仅用 1px 极淡描边分层：不再靠透明度差制造割裂带。
+            // 底色默认透明，直接共用根容器的单层蒙层；只有「浅色 + 关闭
+            // 毛玻璃」时 Rail 需要跟主卡片同色，才单独覆盖一层不透明底色。
+            // 与侧栏仍用 1px 极淡描边分层：不再靠透明度差制造割裂带。
             .border_r_1()
-            .border_color(self.palette.rail_border)
+            // 描边宽度始终占位（避免折叠切换时 1px 抖动），只是折叠态透明：
+            // 否则这条线会贴住卡片左描边，一路上到窗口顶部，看起来像一道
+            // 把左侧玻璃和右侧区域劈开的竖线。
+            .border_color(self.palette.rail_divider(self.collapsed))
             .text_color(self.palette.text)
             // 红绿灯安全区：不放可点击图标，但仍可按住拖动窗口。
             .child(
@@ -106,6 +115,12 @@ impl RenderOnce for IconRail {
                             .tooltip("本地优先 · 已就绪"),
                     )
                     .child(Avatar::new().small().name("Melody")),
-            )
+            );
+
+        if let Some(bg) = self.palette.rail_overlay_bg() {
+            rail = rail.bg(bg);
+        }
+
+        rail
     }
 }

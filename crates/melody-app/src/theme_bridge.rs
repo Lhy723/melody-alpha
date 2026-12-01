@@ -381,10 +381,18 @@ fn rail_alpha(sidebar_opacity: f32) -> f32 {
 #[derive(Debug, Clone)]
 pub struct ShellPalette {
     /// 最左 Icon Rail 底色（与侧栏同一底色，保留毛玻璃 alpha）。
+    ///
+    /// 默认与 [`Self::sidebar_bg`] 完全相同——此时 Rail 不自绘底色，直接
+    /// 共用根容器的单层蒙层；只有「浅色 + 关闭毛玻璃」时它才等于
+    /// [`Self::card_bg`]，需要由 [`Self::rail_overlay_bg`] 单独覆盖一层。
     pub rail_bg: Hsla,
     /// Icon Rail 右侧极淡描边（用于与侧栏分层，而不是靠色差）。
+    ///
+    /// 实际绘制值由 [`Self::rail_divider`] 给出：折叠态会退成透明（Rail
+    /// 直接贴主卡片，描边会变成一道贯通全窗口的竖线）。
     pub rail_border: Hsla,
-    /// 中间侧边栏底色（半透明）。
+    /// 中间侧边栏底色（半透明），同时是**壳层铬的唯一一层**，见
+    /// [`Self::chrome_bg`]。
     pub sidebar_bg: Hsla,
     /// 右侧主卡片背景（完全不透明）。
     pub card_bg: Hsla,
@@ -445,6 +453,38 @@ impl ShellPalette {
             surface: colors.muted,
         }
     }
+
+    /// 壳层铬底色：整窗唯一的一层蒙层，由根容器 `#melody-shell-root` 绘制。
+    ///
+    /// Icon Rail、侧边栏、闲置分割条、折叠态 38px 顶栏与主卡片外围留白都
+    /// 透明地坐在这一层上，因此无论折叠与否，左右两侧看到的都是同一次
+    /// alpha 合成，不会在 `x = 52px` 处出现明暗断层。
+    pub fn chrome_bg(&self) -> Hsla {
+        self.sidebar_bg
+    }
+
+    /// Icon Rail 需要单独覆盖的底色；`None` 表示保持透明、共用根底色。
+    ///
+    /// 只有 `rail_bg` 与根底色不同（即「浅色 + 关闭毛玻璃」）时才返回
+    /// `Some`。这种覆盖层是**完全不透明**的（来自 `card_bg`），所以不会与
+    /// 根蒙层再叠一次 alpha；其余情况 Rail 只保留 1px `rail_border` 分层。
+    pub fn rail_overlay_bg(&self) -> Option<Hsla> {
+        (self.rail_bg != self.sidebar_bg).then_some(self.rail_bg)
+    }
+
+    /// Icon Rail 右侧那条 1px 分隔描边的颜色。
+    ///
+    /// 展开时 Rail 旁边是同一层玻璃的侧栏，极淡描边负责结构分层；折叠时
+    /// Rail 直接贴着主卡片，那条描边会与卡片左描边并成一条从窗口顶部到底部
+    /// 的竖线（看起来像把左侧玻璃劈开的断层），所以折叠态直接透明。
+    /// 描边宽度始终占位，只换颜色，折叠切换时不会产生 1px 抖动。
+    pub fn rail_divider(&self, sidebar_collapsed: bool) -> Hsla {
+        if sidebar_collapsed {
+            transparent_black()
+        } else {
+            self.rail_border
+        }
+    }
 }
 
 // 逐个导入，避免把 gpui 的 `test` 属性宏带进测试模块。
@@ -459,9 +499,9 @@ mod tests {
     };
     use gpui_kit::{hsla, Hsla, Rgba, WindowAppearance, WindowBackgroundAppearance};
     use melody_core::{
-        default_preset, preset_by_id, AppearanceSettings, ConfigStore, ThemeMode,
-        SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX, SIDEBAR_OPACITY_MIN, SYSTEM_FONT_ID,
-        THEME_PRESETS,
+        appearance::clamp_sidebar_opacity, default_preset, preset_by_id, AppearanceSettings,
+        ConfigStore, ThemeMode, SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX, SIDEBAR_OPACITY_MIN,
+        SYSTEM_FONT_ID, THEME_PRESETS,
     };
 
     /// 正文的最低可读对比度（WCAG AAA 正文）。
@@ -768,6 +808,71 @@ mod tests {
                             palette.rail_border.a, RAIL_HAIRLINE_MIX,
                             "{label}：Rail 分层描边必须是极淡的一条"
                         );
+                        // 展开态靠这条描边给 Rail / 侧栏分层；折叠态 Rail
+                        // 直接贴着主卡片，描边会与卡片左描边并成一条贯通全
+                        // 窗口的竖线，必须退成透明。
+                        assert_eq!(
+                            palette.rail_divider(false),
+                            palette.rail_border,
+                            "{label}：展开态必须保留 Rail 分层描边"
+                        );
+                        assert_eq!(
+                            palette.rail_divider(true).a,
+                            0.0,
+                            "{label}：折叠态 Rail 描边必须透明，不能贴着卡片形成中缝"
+                        );
+
+                        // 壳层铬底色只有根容器一层：Rail / 侧栏 / 闲置分割条 /
+                        // 折叠态 38px 顶栏 / 主卡片外 6px 留白全部透明地画在
+                        // 这一层上，因此左右两侧的合成 alpha 必然一致。
+                        assert_eq!(
+                            palette.chrome_bg(),
+                            palette.sidebar_bg,
+                            "{label}：根容器必须用侧栏底色作为唯一一层铬"
+                        );
+                        assert_eq!(
+                            palette.chrome_bg(),
+                            colors.sidebar,
+                            "{label}：铬底色必须与主题 sidebar Token 同源"
+                        );
+                        if vibrancy {
+                            // 单层蒙层的有效不透明度必须等于用户设定值，
+                            // 不能被任何子视图再叠一次（78% → 95%）。
+                            assert!(
+                                (palette.chrome_bg().a - clamp_sidebar_opacity(opacity)).abs()
+                                    < 1e-6,
+                                "{label}：单层蒙层 alpha 必须等于侧栏透明度设置"
+                            );
+                        } else {
+                            assert_eq!(
+                                palette.chrome_bg().a,
+                                1.0,
+                                "{label}：关闭毛玻璃后铬底色必须不透明，否则会透黑"
+                            );
+                        }
+
+                        // Rail 只有在与根底色不同层（浅色 + 关闭毛玻璃，
+                        // 此时跟主卡片同色）时才单独覆盖，且覆盖层必须不透明。
+                        match palette.rail_overlay_bg() {
+                            Some(overlay) => {
+                                assert!(
+                                    !vibrancy && !dark,
+                                    "{label}：Rail 只应在浅色且关闭毛玻璃时自绘底色"
+                                );
+                                assert_eq!(
+                                    overlay, palette.card_bg,
+                                    "{label}：Rail 覆盖层必须跟主卡片同色"
+                                );
+                                assert_eq!(
+                                    overlay.a, 1.0,
+                                    "{label}：Rail 覆盖层必须不透明，不能与根蒙层叠 alpha"
+                                );
+                            }
+                            None => assert_eq!(
+                                palette.rail_bg, palette.sidebar_bg,
+                                "{label}：不自绘时 Rail 必须透明共用根底色"
+                            ),
+                        }
 
                         // Rail 与侧栏同底色同 alpha（开启毛玻璃 / 深色时不透明底
                         // 也保持同层）；浅色 + 关闭毛玻璃时 Rail 跟主卡片同色，

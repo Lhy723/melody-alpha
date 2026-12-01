@@ -85,6 +85,8 @@ impl WorkspaceShell {
     /// 折叠态会先让出一条 38px 高的窗口拖动 / 红绿灯避让带，主卡片从 38px 开始，
     /// macOS 红绿灯（约 `0..72px × 13..25px`）便不会再压住卡片左上角；
     /// 同时把“展开侧栏”按钮放在这条带子的最左侧，保证折叠后仍能一键展开。
+    /// 折叠态左边没有侧栏，所以左侧也补上 `CONTENT_PADDING` 的留白，
+    /// 卡片才不会贴着 Icon Rail 形成一道竖向中缝。
     fn main_card_area(
         card: AnyElement,
         palette: ShellPalette,
@@ -111,8 +113,11 @@ impl WorkspaceShell {
             .pb(CONTENT_PADDING)
             .child(card);
 
+        // 折叠态左边没有侧栏，卡片直接贴在 Icon Rail 上：卡片自己的 1px
+        // 描边就成了把左侧玻璃和右侧区域劈开的中缝。补上与另外三边一致
+        // 的 6px 呼吸留白，卡片真正“浮”在连续玻璃上，中缝自然消失。
         let body = if sidebar_collapsed {
-            body
+            body.pl(CONTENT_PADDING)
         } else {
             body.pt(CONTENT_PADDING)
         };

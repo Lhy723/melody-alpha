@@ -45,7 +45,10 @@ pub type ResizeHandler = Rc<dyn Fn(&Entity<ResizableState>, &mut Window, &mut Ap
 
 /// 主卡片圆角。
 pub const CARD_RADIUS: Pixels = px(12.);
-/// 主卡片外层的呼吸留白（上/右/下）。
+/// 主卡片外层的呼吸留白。
+///
+/// 展开时卡片左侧是侧栏，只留上/右/下；折叠时左边没有侧栏，四边都留
+/// `CONTENT_PADDING`（上方由 38px 折叠顶栏拖动带代替）。
 pub const CONTENT_PADDING: Pixels = px(6.);
 /// 侧边栏宽度下限。
 pub const SIDEBAR_MIN_WIDTH: Pixels = px(SIDEBAR_WIDTH_MIN);
@@ -383,13 +386,10 @@ impl Render for ShellView {
         };
 
         let palette = ShellPalette::new(cx, &appearance);
-        // 开启毛玻璃时根容器保持透明，让窗口底层材质透出来；关闭毛玻璃时
-        // 必须自己涂一层不透明底色，否则 macOS 会把窗口画成黑色。
-        let root_bg = if appearance.sidebar_vibrancy {
-            transparent_black()
-        } else {
-            palette.card_bg
-        };
+        // 壳层铬（Icon Rail / 侧栏 / 分割条 / 折叠态顶栏 / 主卡片外留白）
+        // 统一只画一层：全部收口到根容器的这一层蒙层上，子视图一律透明。
+        // 开启毛玻璃时这一层带 alpha，透出窗口底层材质；关闭毛玻璃时
+        // `palette.sidebar_bg` 自身不透明，不会让 macOS 把窗口画成黑色。
         let shell = cx.entity().downgrade();
 
         let on_switch_route: RouteHandler = {
@@ -480,13 +480,15 @@ impl Render for ShellView {
             .id("melody-shell-root")
             .size_full()
             .role(Role::Group)
-            .bg(root_bg)
+            .bg(palette.chrome_bg())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_sidebar_action))
             .child(WorkspaceShell {
                 icon_rail: IconRail {
                     active: self.route,
                     palette: palette.clone(),
+                    // 折叠态的 Rail 直接贴着主卡片，不再画侧边描边。
+                    collapsed,
                     on_select: Rc::new(move |route, event, window, cx| {
                         rail_select(route, event, window, cx)
                     }),
@@ -563,7 +565,13 @@ fn card_placeholder(route: ShellRoute, palette: &ShellPalette) -> AnyElement {
 mod tests {
     use std::collections::BTreeSet;
 
+    use melody_core::{
+        clamp_sidebar_opacity, AppearanceSettings, SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX,
+        SIDEBAR_OPACITY_MIN, THEME_PRESETS,
+    };
+
     use super::ShellRoute;
+    use crate::theme_bridge::ShellPalette;
 
     #[test]
     fn every_route_has_a_distinct_title_and_key() {
@@ -616,5 +624,111 @@ mod tests {
             ]
         );
         assert!(!(index + 1 < history.len()), "截断后不应还能前进");
+    }
+
+    #[test]
+    fn chrome_layer_is_painted_exactly_once_under_every_appearance() {
+        // 回归：根容器曾经在毛玻璃开启时涂 0% 蒙层，Rail / 侧栏各自涂
+        // `rail_bg` / `sidebar_bg`，而 `#melody-main-column`（折叠态顶栏 +
+        // 卡片外留白）与分割条什么都没涂，`x = 52px` 处因此出现明显断层。
+        // 现在铬底色只由根容器的 `chrome_bg()` 绘制一层，子视图一律透明，
+        // 只有真正与根底色不同层的 Rail 才允许覆盖一层不透明底色。
+        for preset in THEME_PRESETS.iter() {
+            for dark in [false, true] {
+                for vibrancy in [true, false] {
+                    for opacity in [
+                        SIDEBAR_OPACITY_MIN,
+                        SIDEBAR_OPACITY_DEFAULT,
+                        SIDEBAR_OPACITY_MAX,
+                    ] {
+                        let appearance = AppearanceSettings {
+                            preset: preset.id.to_string(),
+                            sidebar_vibrancy: vibrancy,
+                            sidebar_opacity: opacity,
+                            ..AppearanceSettings::default()
+                        };
+                        let palette = ShellPalette::for_appearance(&appearance, dark);
+                        let label = format!(
+                            "{}/dark={dark}/vibrancy={vibrancy}/opacity={opacity}",
+                            preset.id
+                        );
+
+                        // 根容器的那一层就是侧栏底色：左右两侧看到同一层 alpha。
+                        assert_eq!(
+                            palette.chrome_bg(),
+                            palette.sidebar_bg,
+                            "{label}：壳层铬底色必须收口到根容器"
+                        );
+                        let expected_alpha = if vibrancy {
+                            clamp_sidebar_opacity(opacity)
+                        } else {
+                            1.0
+                        };
+                        assert!(
+                            (palette.chrome_bg().a - expected_alpha).abs() < 1e-6,
+                            "{label}：单层蒙层的 alpha 必须就是设置值的唯一一次合成"
+                        );
+
+                        // Rail 只在 `rail_bg != sidebar_bg`（浅色 + 关闭毛玻璃）
+                        // 时自绘，其余情况透明共用根底色。
+                        match palette.rail_overlay_bg() {
+                            Some(overlay) => {
+                                assert!(
+                                    !vibrancy && !dark,
+                                    "{label}：只有浅色且关闭毛玻璃时 Rail 才自绘底色"
+                                );
+                                assert_eq!(
+                                    overlay.a, 1.0,
+                                    "{label}：Rail 覆盖层必须不透明，不能叠加两次蒙层"
+                                );
+                            }
+                            None => assert_eq!(
+                                palette.rail_bg, palette.sidebar_bg,
+                                "{label}：Rail 不自绘时必须与根底色同层"
+                            ),
+                        }
+
+                        // 中缝回归：折叠态 Rail 直接贴着主卡片，右侧描边
+                        // 会和卡片左描边叠成一道贯通全窗口的竖线。
+                        assert_eq!(
+                            palette.rail_divider(true).a,
+                            0.0,
+                            "{label}：折叠态 Rail 描边必须透明"
+                        );
+                        assert_eq!(
+                            palette.rail_divider(false),
+                            palette.rail_border,
+                            "{label}：展开态必须保留 Rail 分层描边"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn views_do_not_repaint_the_shell_chrome_layer() {
+        // 单层绘制约束的源码守卫：视图层再涂一次同色底，alpha 会叠加两
+        // 次（78% → 95%），左右两侧立刻裂开；裸写 `rail_bg` 则会在毛玻璃
+        // 下把 Rail 和侧栏拆成两层。
+        assert!(
+            !include_str!("sidebar.rs").contains("sidebar_bg"),
+            "SidebarView 不能自绘 sidebar_bg，壳层底色统一由根容器提供"
+        );
+        assert!(
+            !include_str!("icon_rail.rs").contains("bg(self.palette.rail_bg)"),
+            "IconRail 不能无条件自绘 rail_bg，应走 palette.rail_overlay_bg()"
+        );
+        // 描边宽度必须始终占位（只换颜色），否则折叠切换时整条 Rail 会抖 1px。
+        assert!(
+            include_str!("icon_rail.rs").contains(".border_r_1()"),
+            "IconRail 必须始终保留 1px 描边占位，只由 rail_divider 决定颜色"
+        );
+        // 折叠态卡片左侧必须有留白，否则卡片描边会贴着 Rail，在窗口中间
+        // 画出一道贯通上下的竖线。
+        assert!(
+            include_str!("workspace_shell.rs").contains("body.pl(CONTENT_PADDING)"),
+            "折叠态主卡片必须补左侧 CONTENT_PADDING，不能贴着 Icon Rail"
+        );
     }
 }

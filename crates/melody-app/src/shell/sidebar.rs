@@ -187,7 +187,9 @@ impl RenderOnce for SidebarView {
         v_flex()
             .id("melody-sidebar-column")
             .size_full()
-            .bg(palette.sidebar_bg)
+            // 底色统一由根容器 `#melody-shell-root` 提供：侧栏再涂一次同色
+            // 底会让 alpha 叠加两次（78% → 95%），与右侧共用单层蒙层的
+            // 顶栏 / 卡片留白直接裂开。
             .text_color(palette.text)
             .child(SidebarTitleBar {
                 collapsed: self.collapsed,
