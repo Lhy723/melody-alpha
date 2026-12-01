@@ -31,6 +31,7 @@
 | [04-WAVE3-SETTINGS-APPEARANCE-ABOUT.md](./04-WAVE3-SETTINGS-APPEARANCE-ABOUT.md) | Wave 3：设置页、图二同款外观面板（颜色模式卡片/主题/色值/字体）、关于页 | 执行 Wave 3 时 |
 | [05-WAVE4-SYSTEM-INTEGRATION.md](./05-WAVE4-SYSTEM-INTEGRATION.md) | Wave 4：托盘驻留、系统通知、自动更新服务与 macOS `.app` 打包签名脚本 | 执行 Wave 4 时 |
 | [06-AGENT-PROMPTS.md](./06-AGENT-PROMPTS.md) | 可直接复制给 Coding Agent 的完整 Prompt 集合与返工纠偏模板 | 派发任务与纠偏时 |
+| [07-RELEASE-PROFILE-ACCEPTANCE.md](./07-RELEASE-PROFILE-ACCEPTANCE.md) | Release profile 瘦身、feature 审计、`.app` 体积与空闲内存基线与复测方法 | 发布验收、动 `Cargo.toml` profile/feature 时 |
 
 ## 3. 分阶段推进与强制检查点（Gate）
 

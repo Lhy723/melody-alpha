@@ -173,7 +173,11 @@ for key in CFBundleIdentifier CFBundleName CFBundleShortVersionString SUFeedURL;
 done
 
 APP_SIZE="$(du -sh "$APP_DIR" | cut -f1)"
+APP_SIZE_KB="$(du -sk "$APP_DIR" | cut -f1)"
+APP_BIN_BYTES="$(stat -f%z "$MACOS_DIR/$EXECUTABLE_NAME")"
 echo
-echo "✅ 打包完成：$APP_DIR（$APP_SIZE，$PROFILE 构建）"
+echo "✅ 打包完成：$APP_DIR（$APP_SIZE / $APP_SIZE_KB KB，$PROFILE 构建）"
+echo "   可执行文件：$APP_BIN_BYTES bytes"
+echo "   体积与空闲内存基线：./scripts/measure-macos-app.sh"
 echo "   启动命令：open \"$APP_DIR\""
 echo "   注意：首次启动请在「系统设置 → 隐私与安全性」允许本机 ad-hoc 签名的应用。"

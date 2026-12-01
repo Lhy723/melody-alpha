@@ -10,13 +10,35 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-gpui-kit = "0.11"
+# `gpui-kit` 的默认 feature 是 `component` + `assets` + `x11`。
+# 前两者是实际用到的（`gpui_kit::component` 组件与 `gpui_kit::assets::IconName`），
+# `x11` 只对 Linux 目标有意义（透传 `gpui_platform/x11`），macOS 构建里是纯噪音，
+# 因此在 workspace 层显式关闭默认 feature 并只保留需要的两项。
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "component",
+    "assets",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 directories = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
+
+# Release 瘦身配置。每一项都有实测数据支撑，完整矩阵见
+# docs/07-RELEASE-PROFILE-ACCEPTANCE.md：
+# - `opt-level = "z"`：相比默认 `3` / 折中 `s`，`.app` 体积分别减少 64% / 26%；
+#   启动延迟、启动期 CPU、空闲内存三者与 `s` 持平（差异在噪声内）。若后续在
+#   低端机上发现布局/重绘掉帧，只需把这一行改回 `"s"`（其余项不动）。
+# - `lto = "fat"`：全局单 module 的跨 crate 内联 + 死代码消除，比 `thin` 再小 29%；
+#   本工程构建耗时不增反降（见验收数据），故不退回 `thin`。
+# - `codegen-units = 1`：配合 fat LTO 换来最彻底的跨模块优化。
+# - `strip = "symbols"`：macOS 默认把符号表留在二进制里，单这一项就占原体积的 25%。
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
