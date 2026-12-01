@@ -121,8 +121,8 @@ pub struct AppearanceSettings {
     pub mode: ThemeMode,
     pub preset: String,              // 例如 "default" | "ocean" | "warm-paper"
     pub accent_hex: String,          // 强调色，例如 "#2563EB"
-    pub background_hex: String,      // 主卡片背景色，例如 "#FFFFFF"
-    pub foreground_hex: String,      // 主文字前景色，例如 "#1A1C1F"
+    pub background_hex: Option<String>, // 主卡片背景色的「自定义覆盖」；None = 跟随预设按明暗解析
+    pub foreground_hex: Option<String>, // 主文字颜色的「自定义覆盖」；None = 跟随预设按明暗解析
     pub font_family: String,         // "system" 或具体字体名
     pub sidebar_vibrancy: bool,      // 是否开启左侧半透明毛玻璃（提供纯色降级开关）
     pub sidebar_opacity: f32,        // 0.55..=0.95，控制毛玻璃透底程度

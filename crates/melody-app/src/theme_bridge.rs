@@ -2,10 +2,13 @@
 //!
 //! 这一层负责把 [`AppearanceSettings`] 翻译成窗口材质、组件库主题与壳层调色板：
 //!
-//! - [`apply_component_theme`]：应用组件库主题（颜色模式 + 语义 Token + 字体），
+//! - [`theme_colors`]：把外观设置解析成一组语义颜色快照（纯函数，不读 GPUI
+//!   全局态），全部预设 × 明暗 × 毛玻璃组合的唯一真源；
+//! - [`apply_component_theme`]：把快照写进组件库主题并切换颜色模式 / 字体，
 //!   供外观设置页的字段 setter 使用（毛玻璃材质由
 //!   [`apply_window_backdrop`] 在拿到 `Window` 时单独同步）；
-//! - [`ShellPalette`]：三段式布局要用的具体颜色快照。
+//! - [`ShellPalette`]：三段式布局要用的具体颜色快照，同样由 [`theme_colors`]
+//!   派生，保证壳层与组件库永远用同一套明暗。
 //!
 //! 关键约束：
 //!
@@ -15,8 +18,7 @@
 //! - 所有视图只读取这里的产物或 `cx.theme()` 语义 Token，不出现散落色值。
 
 use gpui_kit::component::{
-    box_shadow, ActiveTheme as _, Colorize as _, Theme as ComponentTheme,
-    ThemeMode as ComponentThemeMode,
+    box_shadow, Colorize as _, Theme as ComponentTheme, ThemeMode as ComponentThemeMode,
 };
 use gpui_kit::*;
 use melody_core::appearance::{
@@ -57,15 +59,158 @@ pub fn apply_window_backdrop(window: &mut Window, appearance: &AppearanceSetting
     tracing::debug!(?backdrop, "已应用窗口背景材质");
 }
 
-/// 解析颜色模式；`System` 读取当前窗口外观。
-pub fn resolve_component_mode(mode: ThemeMode, cx: &App) -> ComponentThemeMode {
+/// 解析颜色模式：`mode` 是显式明暗还是「跟随系统」由 `window` 决定。
+///
+/// 抽成不依赖 `App` 的纯函数，才能对「全部模式 × 全部系统外观」组合做断言。
+fn component_mode_for(mode: ThemeMode, window: WindowAppearance) -> ComponentThemeMode {
     match mode {
         ThemeMode::Light => ComponentThemeMode::Light,
         ThemeMode::Dark => ComponentThemeMode::Dark,
-        ThemeMode::System => match cx.window_appearance() {
+        ThemeMode::System => match window {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => ComponentThemeMode::Dark,
             WindowAppearance::Light | WindowAppearance::VibrantLight => ComponentThemeMode::Light,
         },
+    }
+}
+
+/// 解析颜色模式；`System` 读取当前窗口外观。
+pub fn resolve_component_mode(mode: ThemeMode, cx: &App) -> ComponentThemeMode {
+    component_mode_for(mode, cx.window_appearance())
+}
+
+/// 一次主题应用后的一组语义颜色快照。
+///
+/// 纯数据、不读 GPUI 全局态：既被 [`apply_component_theme`] 写进组件库主题，
+/// 也被 [`ShellPalette`] 用来算壳层底色。组件主题与壳层因此永远出自同一份
+/// 色板，「一半浅色一半深色」的混血配色没有进来的路。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeColors {
+    /// 主卡片背景（始终不透明）。
+    pub background: Hsla,
+    /// 主文字颜色（始终不透明）。
+    pub foreground: Hsla,
+    /// 次级浮起底色（hover 行、分组、tab bar）。
+    pub muted: Hsla,
+    /// 次级文字颜色。
+    pub muted_foreground: Hsla,
+    /// 描边 / 分割线。
+    pub border: Hsla,
+    /// 侧栏底色（开启毛玻璃时保留用户设定的 alpha）。
+    pub sidebar: Hsla,
+    /// 侧栏文字颜色。
+    pub sidebar_foreground: Hsla,
+    /// 侧栏选中 / 悬停的柔和中性高亮。
+    ///
+    /// 刻意不用强调色：整块淡蓝在深色侧栏里显得很重，而中性灰既能标出
+    /// 当前项，又能和侧栏底色自然融合。
+    pub sidebar_selection: Hsla,
+    /// 列表行 hover 底色。
+    pub list_hover: Hsla,
+    /// 列表行选中底色（强调色的淡色）。
+    pub list_active: Hsla,
+    /// 强调色本体。
+    pub primary: Hsla,
+    /// 强调色上的文字颜色。
+    pub primary_foreground: Hsla,
+    /// 强调色的淡色背景。
+    pub accent: Hsla,
+    /// 淡色背景上的文字 / 图标颜色。
+    pub accent_foreground: Hsla,
+}
+
+impl ThemeColors {
+    /// 把快照写进组件库主题的全部语义 Token。
+    pub fn apply_to(self, theme: &mut ComponentTheme) {
+        theme.colors.background = self.background;
+        theme.colors.foreground = self.foreground;
+        theme.colors.popover = self.background;
+        theme.colors.popover_foreground = self.foreground;
+
+        theme.colors.muted = self.muted;
+        theme.colors.muted_foreground = self.muted_foreground;
+        theme.colors.secondary = self.muted;
+        theme.colors.secondary_foreground = self.foreground;
+        theme.colors.secondary_hover = self.muted.mix(self.foreground, 0.06);
+        theme.colors.secondary_active = self.muted.mix(self.foreground, 0.12);
+
+        theme.colors.border = self.border;
+        theme.colors.input = self.border;
+        theme.colors.group_box = self.muted;
+        theme.colors.group_box_foreground = self.foreground;
+        theme.colors.list = self.background;
+        theme.colors.list_hover = self.list_hover;
+        theme.colors.list_active = self.list_active;
+        theme.colors.list_active_border = self.primary;
+        theme.colors.tab_bar = self.muted;
+        theme.colors.tab = self.background;
+        theme.colors.tab_active = self.background;
+        theme.colors.tab_active_foreground = self.foreground;
+        theme.colors.tab_foreground = self.muted_foreground;
+
+        theme.colors.sidebar = self.sidebar;
+        theme.colors.sidebar_foreground = self.sidebar_foreground;
+        theme.colors.sidebar_border = self.border;
+        theme.colors.sidebar_accent = self.sidebar_selection;
+        theme.colors.sidebar_accent_foreground = self.sidebar_foreground;
+        theme.colors.sidebar_primary = self.primary;
+        theme.colors.sidebar_primary_foreground = self.primary_foreground;
+
+        theme.colors.primary = self.primary;
+        theme.colors.primary_hover = self.primary.lighten(0.08);
+        theme.colors.primary_active = self.primary.darken(0.08);
+        theme.colors.primary_foreground = self.primary_foreground;
+        theme.colors.accent = self.accent;
+        theme.colors.accent_foreground = self.accent_foreground;
+        theme.colors.ring = self.primary.alpha(0.45);
+    }
+}
+
+/// 把外观设置解析成一组语义颜色。
+///
+/// `dark` 由调用方给出（`System` 模式由窗口外观决定），所有颜色都按这个
+/// 明暗解析：背景 / 侧栏 / hover 行来自**同一套**预设色板，绝不交叉搭配。
+pub fn theme_colors(appearance: &AppearanceSettings, dark: bool) -> ThemeColors {
+    let preset = preset_by_id(&appearance.preset);
+    let palette = preset.palette(dark);
+    let fallback = FallbackPalette::for_mode(dark);
+    let opacity = clamp_sidebar_opacity(appearance.sidebar_opacity);
+
+    // 背景必须完全不透明：右侧主卡片就画在 background 上。
+    let background = color_or(appearance.background(dark), fallback.background).alpha(1.0);
+    let foreground = color_or(appearance.foreground(dark), fallback.foreground).alpha(1.0);
+
+    // 侧栏底色保留 alpha（开启毛玻璃时），关闭毛玻璃时退回不透明。
+    let sidebar_base = preset_color(palette.sidebar, fallback.sidebar);
+    let sidebar = if appearance.sidebar_vibrancy {
+        sidebar_base.alpha(opacity)
+    } else {
+        sidebar_base.alpha(1.0)
+    };
+
+    let muted = preset_color(palette.muted, fallback.muted);
+    let primary = color_or(
+        &appearance.accent_hex,
+        preset_color(preset.accent_hex, fallback.accent),
+    )
+    .alpha(1.0);
+    let primary_foreground = contrast_on(primary);
+    let accent = primary.alpha(0.16);
+
+    ThemeColors {
+        background,
+        foreground,
+        muted,
+        muted_foreground: preset_color(palette.muted_foreground, fallback.muted_foreground),
+        border: preset_color(palette.border, fallback.border),
+        sidebar,
+        sidebar_foreground: foreground,
+        sidebar_selection: muted.mix(foreground, if dark { 0.12 } else { 0.07 }),
+        list_hover: muted,
+        list_active: accent,
+        primary,
+        primary_foreground,
+        accent,
+        accent_foreground: primary,
     }
 }
 
@@ -81,82 +226,19 @@ pub fn apply_component_theme(appearance: &AppearanceSettings, cx: &mut App) {
     // `Theme::update` 在此基础上覆盖外观设置里的语义 Token。
     ComponentTheme::change(mode, None, cx);
 
-    let preset = preset_by_id(&appearance.preset);
-    let palette = preset.palette(dark);
-    let opacity = clamp_sidebar_opacity(appearance.sidebar_opacity);
+    let colors = theme_colors(appearance, dark);
     let font_family = resolve_font_family(&appearance.font_family);
 
     ComponentTheme::update(cx, |theme| {
-        // 背景必须完全不透明：右侧主卡片就画在 background 上。
-        // 未自定义时从预设色板按当前明暗解析，浅深两套绝不错误搭配。
-        let background = color_or(appearance.background(dark), theme.background).alpha(1.0);
-        let foreground = color_or(appearance.foreground(dark), theme.foreground).alpha(1.0);
-        let accent = color_or(&appearance.accent_hex, theme.primary).alpha(1.0);
-        let accent_foreground = contrast_on(accent);
-        let accent_soft = accent.alpha(0.16);
-
-        // 侧栏底色保留 alpha（开启毛玻璃时），关闭毛玻璃时退回不透明。
-        let sidebar_base = preset_color(palette.sidebar, theme.sidebar);
-        let sidebar = if appearance.sidebar_vibrancy {
-            sidebar_base.alpha(opacity)
-        } else {
-            sidebar_base.alpha(1.0)
-        };
-
-        let border = preset_color(palette.border, theme.border);
-        let muted = preset_color(palette.muted, theme.muted);
-        let muted_foreground = preset_color(palette.muted_foreground, theme.muted_foreground);
-
-        theme.colors.background = background;
-        theme.colors.foreground = foreground;
-        theme.colors.popover = background;
-        theme.colors.popover_foreground = foreground;
-
-        theme.colors.muted = muted;
-        theme.colors.muted_foreground = muted_foreground;
-        theme.colors.secondary = muted;
-        theme.colors.secondary_foreground = foreground;
-        theme.colors.secondary_hover = muted.mix(foreground, 0.06);
-        theme.colors.secondary_active = muted.mix(foreground, 0.12);
-
-        theme.colors.border = border;
-        theme.colors.input = border;
-        theme.colors.group_box = muted;
-        theme.colors.group_box_foreground = foreground;
-        theme.colors.list = background;
-        theme.colors.list_hover = muted;
-        theme.colors.list_active = accent_soft;
-        theme.colors.list_active_border = accent;
-        theme.colors.tab_bar = muted;
-        theme.colors.tab = background;
-        theme.colors.tab_active = background;
-        theme.colors.tab_active_foreground = foreground;
-        theme.colors.tab_foreground = muted_foreground;
-
-        theme.colors.sidebar = sidebar;
-        theme.colors.sidebar_foreground = foreground;
-        theme.colors.sidebar_border = border;
-        theme.colors.sidebar_accent = accent_soft;
-        theme.colors.sidebar_accent_foreground = accent;
-        theme.colors.sidebar_primary = accent;
-        theme.colors.sidebar_primary_foreground = accent_foreground;
-
-        theme.colors.primary = accent;
-        theme.colors.primary_hover = accent.lighten(0.08);
-        theme.colors.primary_active = accent.darken(0.08);
-        theme.colors.primary_foreground = accent_foreground;
-        theme.colors.accent = accent_soft;
-        theme.colors.accent_foreground = accent;
-        theme.colors.ring = accent.alpha(0.45);
-
+        colors.apply_to(theme);
         theme.font_family = font_family;
     });
 
     tracing::debug!(
         ?mode,
-        preset = preset.id,
+        preset = appearance.preset,
         accent = %appearance.accent_hex,
-        sidebar_opacity = %opacity,
+        sidebar_opacity = %clamp_sidebar_opacity(appearance.sidebar_opacity),
         "已应用外观设置到组件库主题"
     );
 }
@@ -206,14 +288,54 @@ fn contrast_on(background: Hsla) -> Hsla {
     }
 }
 
-/// 优先使用用户设置里的色值，非法时回退到当前主题的同名 Token。
+/// 优先使用用户设置里的色值，非法时回退到同一明暗下的兜底色。
 fn color_or(value: &str, fallback: Hsla) -> Hsla {
     parse_hex(value).unwrap_or(fallback)
 }
 
-/// 预设色板色值 -> 具体颜色，解析失败时回退到当前主题 Token。
+/// 预设色板色值 -> 具体颜色，解析失败时回退到同一明暗下的兜底色。
 fn preset_color(value: &str, fallback: Hsla) -> Hsla {
     parse_hex(value).unwrap_or(fallback)
+}
+
+/// 预设色板里出现非法色值时的兜底色板。
+///
+/// 按明暗各备一套——兜底也必须留在同一套明暗里，绝不跨明暗借色。
+#[derive(Debug, Clone, Copy)]
+struct FallbackPalette {
+    background: Hsla,
+    foreground: Hsla,
+    sidebar: Hsla,
+    border: Hsla,
+    muted: Hsla,
+    muted_foreground: Hsla,
+    accent: Hsla,
+}
+
+impl FallbackPalette {
+    fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                background: hsla(0., 0., 0.11, 1.),
+                foreground: hsla(0., 0., 0.95, 1.),
+                sidebar: hsla(0., 0., 0.16, 1.),
+                border: hsla(0., 0., 0.22, 1.),
+                muted: hsla(0., 0., 0.20, 1.),
+                muted_foreground: hsla(0., 0., 0.70, 1.),
+                accent: hsla(217., 0.91, 0.53, 1.),
+            }
+        } else {
+            Self {
+                background: hsla(0., 0., 1., 1.),
+                foreground: hsla(0., 0., 0.10, 1.),
+                sidebar: hsla(0., 0., 0.96, 1.),
+                border: hsla(0., 0., 0.88, 1.),
+                muted: hsla(0., 0., 0.94, 1.),
+                muted_foreground: hsla(0., 0., 0.45, 1.),
+                accent: hsla(217., 0.91, 0.53, 1.),
+            }
+        }
+    }
 }
 
 /// 颜色模式预览卡用的一组色（不依赖当前主题，浅/深两套都能画）。
@@ -273,40 +395,48 @@ pub struct ShellPalette {
 }
 
 impl ShellPalette {
-    /// 依据当前主题与外观设置计算调色板。
+    /// 依据当前外观设置计算调色板（`System` 模式按当前窗口外观定明暗）。
     pub fn new(cx: &App, appearance: &AppearanceSettings) -> Self {
-        let theme = cx.theme();
-        let dark = theme.mode.is_dark();
+        let dark = resolve_component_mode(appearance.mode, cx).is_dark();
+        Self::for_appearance(appearance, dark)
+    }
+
+    /// 明暗由调用方给出的版本，供单元测试遍历全部预设 × 模式。
+    pub fn for_appearance(appearance: &AppearanceSettings, dark: bool) -> Self {
+        Self::from_colors(&theme_colors(appearance, dark), appearance, dark)
+    }
+
+    /// 从主题色快照派生壳层调色板。
+    ///
+    /// 与 [`apply_component_theme`] 共用同一份 [`ThemeColors`]：壳层和组件库
+    /// 不会各自算一套颜色，因此不存在「侧栏深、卡片浅」这类割裂。
+    pub fn from_colors(colors: &ThemeColors, appearance: &AppearanceSettings, dark: bool) -> Self {
         let opacity = clamp_sidebar_opacity(appearance.sidebar_opacity);
 
-        // `sidebar` Token 已经带上了用户设定的 alpha（见 `apply_component_theme`），
+        // `sidebar` 已经带上了用户设定的 alpha（见 [`theme_colors`]），
         // 这里不能再乘一次，否则透明度会被平方。
-        let sidebar_bg = if appearance.sidebar_vibrancy {
-            theme.sidebar
-        } else {
-            theme.sidebar.alpha(1.0)
-        };
+        let sidebar_bg = colors.sidebar;
 
         // Icon Rail 与侧栏同底色、同 alpha：两段之间不再出现竖向色差割裂带，
         // 仅靠 `rail_border` 的 1px 极淡描边分层。
         let rail_bg = if appearance.sidebar_vibrancy {
-            theme.sidebar.alpha(rail_alpha(opacity))
+            sidebar_bg.alpha(rail_alpha(opacity))
         } else if dark {
-            theme.sidebar
+            sidebar_bg
         } else {
-            theme.background
+            colors.background
         };
 
         Self {
             rail_bg,
-            rail_border: theme.foreground.alpha(RAIL_HAIRLINE_MIX),
+            rail_border: colors.foreground.alpha(RAIL_HAIRLINE_MIX),
             sidebar_bg,
-            card_bg: theme.background.alpha(1.0),
-            card_border: theme.border,
-            card_shadow: box_shadow(0., 4., 18., 0., theme.foreground.alpha(0.06)),
-            text: theme.foreground,
-            muted_text: theme.muted_foreground,
-            surface: theme.muted,
+            card_bg: colors.background.alpha(1.0),
+            card_border: colors.border,
+            card_shadow: box_shadow(0., 4., 18., 0., colors.foreground.alpha(0.06)),
+            text: colors.foreground,
+            muted_text: colors.muted_foreground,
+            surface: colors.muted,
         }
     }
 }
@@ -314,15 +444,149 @@ impl ShellPalette {
 // 逐个导入，避免把 gpui 的 `test` 属性宏带进测试模块。
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::{
-        backdrop_appearance, color_to_hex, parse_hex, preview_palette, rail_alpha,
-        resolve_font_family,
+        backdrop_appearance, color_to_hex, component_mode_for, parse_hex, preview_palette,
+        rail_alpha, resolve_font_family, theme_colors, ShellPalette, ThemeColors,
+        RAIL_HAIRLINE_MIX,
     };
-    use gpui_kit::WindowBackgroundAppearance;
+    use gpui_kit::{hsla, Hsla, Rgba, WindowAppearance, WindowBackgroundAppearance};
     use melody_core::{
-        default_preset, AppearanceSettings, SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX,
-        SIDEBAR_OPACITY_MIN, SYSTEM_FONT_ID,
+        default_preset, preset_by_id, AppearanceSettings, ConfigStore, ThemeMode,
+        SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX, SIDEBAR_OPACITY_MIN, SYSTEM_FONT_ID,
+        THEME_PRESETS,
     };
+
+    /// 正文的最低可读对比度（WCAG AAA 正文）。
+    const MIN_BODY_CONTRAST: f32 = 7.0;
+    /// 次级文字 / 非正文元素的最低对比度（WCAG AA）。
+    const MIN_UI_CONTRAST: f32 = 4.5;
+
+    /// 全部系统外观取值（`System` 模式要按它定明暗）。
+    const ALL_WINDOW_APPEARANCES: [WindowAppearance; 4] = [
+        WindowAppearance::Light,
+        WindowAppearance::VibrantLight,
+        WindowAppearance::Dark,
+        WindowAppearance::VibrantDark,
+    ];
+
+    /// 某一明暗下的「窗口底层」，半透明色按它合成。
+    ///
+    /// 必须同明暗合成：拿浅色底板算深色半透明色会把对比度算虚。
+    fn mode_base(dark: bool) -> Hsla {
+        if dark {
+            hsla(0., 0., 0.11, 1.)
+        } else {
+            hsla(0., 0., 1., 1.)
+        }
+    }
+
+    /// WCAG 相对亮度（0 = 黑，1 = 白）；半透明色先按 `over` 合成。
+    fn relative_luminance(color: Hsla, over: Hsla) -> f32 {
+        let fg: Rgba = color.into();
+        let bg: Rgba = over.into();
+        let alpha = fg.a.clamp(0., 1.);
+        let channel = |fg: f32, bg: f32| {
+            let value = fg * alpha + bg * (1. - alpha);
+            if value <= 0.039_28 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(fg.r, bg.r) + 0.7152 * channel(fg.g, bg.g) + 0.0722 * channel(fg.b, bg.b)
+    }
+
+    /// 明暗内的相对亮度：半透明色按同明暗底板合成。
+    fn luminance_in_mode(color: Hsla, dark: bool) -> f32 {
+        relative_luminance(color, mode_base(dark))
+    }
+
+    /// WCAG 对比度（1 = 完全一样，21 = 黑白）。
+    fn contrast_ratio(a: f32, b: f32) -> f32 {
+        let (light, dark) = if a >= b { (a, b) } else { (b, a) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    /// 断言一组主题颜色「同属一套明暗」且关键配对都达到最低可读对比度。
+    ///
+    /// 这是防「浅深色混血」的核心断言：背景 / 侧栏 / hover 行必须全亮或全暗，
+    /// 正文落在对立面；任何一半浅色一半深色的组合都会在这里失败。
+    fn assert_theme_is_readable(colors: &ThemeColors, dark: bool, label: &str) {
+        let mode = if dark { "深色" } else { "浅色" };
+        let background = luminance_in_mode(colors.background, dark);
+        let sidebar = luminance_in_mode(colors.sidebar, dark);
+        let list_hover = luminance_in_mode(colors.list_hover, dark);
+        let foreground = luminance_in_mode(colors.foreground, dark);
+
+        for (name, luma) in [
+            ("background", background),
+            ("sidebar", sidebar),
+            ("list_hover", list_hover),
+        ] {
+            if dark {
+                assert!(
+                    luma < 0.12,
+                    "{label}：{mode}下 {name} 不够深（luma={luma:.4}），出现浅深混血"
+                );
+            } else {
+                assert!(
+                    luma > 0.8,
+                    "{label}：{mode}下 {name} 不够亮（luma={luma:.4}），出现浅深混血"
+                );
+            }
+        }
+        if dark {
+            assert!(
+                foreground > 0.5,
+                "{label}：{mode}下正文不够亮（luma={foreground:.4}），会看不清"
+            );
+        } else {
+            assert!(
+                foreground < 0.2,
+                "{label}：{mode}下正文不够深（luma={foreground:.4}），会看不清"
+            );
+        }
+
+        let pairs = [
+            (
+                "background / foreground",
+                background,
+                foreground,
+                MIN_BODY_CONTRAST,
+            ),
+            (
+                "sidebar / sidebar_foreground",
+                sidebar,
+                luminance_in_mode(colors.sidebar_foreground, dark),
+                MIN_BODY_CONTRAST,
+            ),
+            (
+                "list_hover / foreground",
+                list_hover,
+                foreground,
+                MIN_BODY_CONTRAST,
+            ),
+            (
+                "background / muted_foreground",
+                background,
+                luminance_in_mode(colors.muted_foreground, dark),
+                MIN_UI_CONTRAST,
+            ),
+        ];
+        for (pair, a, b, minimum) in pairs {
+            let ratio = contrast_ratio(a, b);
+            assert!(
+                ratio >= minimum,
+                "{label}：{mode}下 {pair} 对比度 {ratio:.2} 低于 {minimum}"
+            );
+        }
+
+        // 主卡片与正文必须完全不透明，否则窗口底层材质会透出来变成怪色。
+        assert_eq!(colors.background.a, 1.0, "{label}：主卡片背景必须不透明");
+        assert_eq!(colors.foreground.a, 1.0, "{label}：主文字必须不透明");
+    }
 
     #[test]
     fn vibrancy_switch_maps_to_window_backdrop() {
@@ -386,5 +650,270 @@ mod tests {
         );
         assert_eq!(resolve_font_family("").as_ref(), ".SystemUIFont");
         assert_eq!(resolve_font_family("PingFang SC").as_ref(), "PingFang SC");
+    }
+
+    #[test]
+    fn system_mode_tracks_the_window_and_explicit_modes_ignore_it() {
+        for window in ALL_WINDOW_APPEARANCES {
+            let window_is_dark = matches!(
+                window,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            );
+            assert_eq!(
+                component_mode_for(ThemeMode::System, window).is_dark(),
+                window_is_dark,
+                "跟随系统必须落到窗口外观的明暗：{window:?}"
+            );
+            assert!(
+                !component_mode_for(ThemeMode::Light, window).is_dark(),
+                "浅色模式不能被系统外观带跑：{window:?}"
+            );
+            assert!(
+                component_mode_for(ThemeMode::Dark, window).is_dark(),
+                "深色模式不能被系统外观带跑：{window:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_preset_stays_readable_in_every_mode() {
+        // 核心回归测试："混血配色" = 背景 / 侧栏 / hover 行各取一套明暗。
+        // 这里把「全部预设 × （浅色 / 深色 / 跟随系统）× 毛玻璃开关 ×
+        // 侧栏透明度端点」全交叉跑一遍，任何一组出现浅深错搭或对比度不足
+        // 都会失败。
+        for preset in THEME_PRESETS.iter() {
+            for theme_mode in ThemeMode::ALL {
+                for window in ALL_WINDOW_APPEARANCES {
+                    let dark = component_mode_for(theme_mode, window).is_dark();
+                    let Some(expected_background) = parse_hex(preset.palette(dark).background)
+                    else {
+                        panic!("预设 {} 的背景色必须合法", preset.id);
+                    };
+                    let Some(expected_foreground) = parse_hex(preset.palette(dark).foreground)
+                    else {
+                        panic!("预设 {} 的前景色必须合法", preset.id);
+                    };
+
+                    for vibrancy in [true, false] {
+                        for opacity in [
+                            SIDEBAR_OPACITY_MIN,
+                            SIDEBAR_OPACITY_DEFAULT,
+                            SIDEBAR_OPACITY_MAX,
+                        ] {
+                            let appearance = AppearanceSettings {
+                                mode: theme_mode,
+                                preset: preset.id.to_string(),
+                                sidebar_vibrancy: vibrancy,
+                                sidebar_opacity: opacity,
+                                ..AppearanceSettings::default()
+                            };
+                            let label = format!(
+                                "{}/{:?}/window={window:?}/vibrancy={vibrancy}/opacity={opacity}",
+                                preset.id, theme_mode
+                            );
+                            let colors = theme_colors(&appearance, dark);
+
+                            // 未自定义时前后背景必须直接来自当前明暗的色板，
+                            // 而不是回退兜底色（否则等于预设没生效）。
+                            assert_eq!(
+                                colors.background, expected_background,
+                                "{label}：背景必须来自当前明暗的预设色板"
+                            );
+                            assert_eq!(
+                                colors.foreground, expected_foreground,
+                                "{label}：正文必须来自当前明暗的预设色板"
+                            );
+                            assert_theme_is_readable(&colors, dark, &label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shell_palette_keeps_rail_sidebar_and_card_on_one_layer() {
+        // 壳层冒烟测试：主卡片不透明、Rail 与侧栏同层、文字在两侧都可读。
+        for preset in THEME_PRESETS.iter() {
+            for dark in [false, true] {
+                for vibrancy in [true, false] {
+                    for opacity in [SIDEBAR_OPACITY_MIN, SIDEBAR_OPACITY_MAX] {
+                        let appearance = AppearanceSettings {
+                            preset: preset.id.to_string(),
+                            sidebar_vibrancy: vibrancy,
+                            sidebar_opacity: opacity,
+                            ..AppearanceSettings::default()
+                        };
+                        let palette = ShellPalette::for_appearance(&appearance, dark);
+                        let colors = theme_colors(&appearance, dark);
+                        let label = format!(
+                            "{}/dark={dark}/vibrancy={vibrancy}/opacity={opacity}",
+                            preset.id
+                        );
+
+                        assert_eq!(
+                            palette.card_bg, colors.background,
+                            "{label}：主卡片必须用主题背景色"
+                        );
+                        assert_eq!(palette.card_bg.a, 1.0, "{label}：主卡片必须不透明");
+                        assert_eq!(palette.text, colors.foreground, "{label}：正文色必须同源");
+                        assert_eq!(palette.surface, colors.muted, "{label}：浮起色必须同源");
+                        assert_eq!(
+                            palette.rail_border.a, RAIL_HAIRLINE_MIX,
+                            "{label}：Rail 分层描边必须是极淡的一条"
+                        );
+
+                        // Rail 与侧栏同底色同 alpha（开启毛玻璃 / 深色时不透明底
+                        // 也保持同层）；浅色 + 关闭毛玻璃时 Rail 跟主卡片同色，
+                        // 这段分支是既有行为，显式钉住避免无意改动。
+                        let expected_rail = if vibrancy || dark {
+                            palette.sidebar_bg
+                        } else {
+                            palette.card_bg
+                        };
+                        assert_eq!(
+                            palette.rail_bg, expected_rail,
+                            "{label}：Rail 与侧栏必须同层，不能出现竖向割裂带"
+                        );
+                        if !vibrancy {
+                            assert_eq!(
+                                palette.sidebar_bg.a, 1.0,
+                                "{label}：关闭毛玻璃后侧栏必须不透明，否则会透黑"
+                            );
+                        }
+
+                        // 文字在主卡片与 Rail/侧栏上都必须可读。
+                        let base = mode_base(dark);
+                        let card = relative_luminance(palette.card_bg, base);
+                        let rail = luminance_in_mode(palette.rail_bg, dark);
+                        let text = relative_luminance(palette.text, base);
+                        let muted_text = relative_luminance(palette.muted_text, base);
+                        for (surface, luma) in [("主卡片", card), ("Rail/侧栏", rail)] {
+                            let ratio = contrast_ratio(luma, text);
+                            assert!(
+                                ratio >= MIN_BODY_CONTRAST,
+                                "{label}：{surface}上的正文对比度 {ratio:.2} 不足"
+                            );
+                        }
+                        let ratio = contrast_ratio(card, muted_text);
+                        assert!(
+                            ratio >= MIN_UI_CONTRAST,
+                            "{label}：主卡片上的次级文字对比度 {ratio:.2} 不足"
+                        );
+                        assert_eq!(palette.text.a, 1.0, "{label}：壳层正文色必须不透明");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_appearance_settings_still_produce_a_readable_theme() {
+        // 冒烟：脏配置（非法预设 / 非法强调色 / 非法自定义色值）经 sanitize
+        // 后必须回到默认外观，并且照样通过对比度断言，不能 panic。
+        let mut appearance = AppearanceSettings {
+            preset: "no-such-preset".to_string(),
+            accent_hex: "#GGGGGG".to_string(),
+            background_hex: Some("#XXXXXX".to_string()),
+            foreground_hex: Some("   ".to_string()),
+            ..AppearanceSettings::default()
+        };
+        appearance.sanitize();
+        assert_eq!(appearance, AppearanceSettings::default());
+
+        for dark in [false, true] {
+            let colors = theme_colors(&appearance, dark);
+            assert_theme_is_readable(&colors, dark, "非法配置回退默认");
+        }
+    }
+
+    #[test]
+    fn legacy_config_with_hardcoded_light_colors_never_mixes_modes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 兼容性回归：旧版把浅色色板写死进 config.json。载入后必须归一成
+        // 「跟随预设」，深色模式下绝不能再出现白卡配深色侧栏的混血。
+        let dir = tempfile::TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+
+        for preset in THEME_PRESETS.iter() {
+            for mode in ["System", "Light", "Dark"] {
+                let legacy = format!(
+                    r##"{{"version":1,"appearance":{{"mode":"{mode}","preset":"{}","accent_hex":"{}","background_hex":"{}","foreground_hex":"{}","sidebar_vibrancy":true,"sidebar_opacity":0.78}}}}"##,
+                    preset.id, preset.accent_hex, preset.light.background, preset.light.foreground
+                );
+                fs::write(store.config_path(), legacy)?;
+
+                let config = store.read()?;
+                let label = format!("旧配置 {}/mode={mode}", preset.id);
+                assert_eq!(
+                    config.appearance.background_hex, None,
+                    "{label}：预设色板的背景色必须归一成「跟随预设」"
+                );
+                assert_eq!(
+                    config.appearance.foreground_hex, None,
+                    "{label}：预设色板的正文色必须归一成「跟随预设」"
+                );
+
+                let resolved = preset_by_id(&config.appearance.preset);
+                for dark in [false, true] {
+                    let colors = theme_colors(&config.appearance, dark);
+                    let Some(expected) = parse_hex(resolved.palette(dark).background) else {
+                        panic!("{label}：预设背景色必须合法");
+                    };
+                    assert_eq!(
+                        colors.background, expected,
+                        "{label}：dark={dark} 时必须回到当前明暗的预设背景"
+                    );
+                    assert_theme_is_readable(&colors, dark, &format!("{label}/dark={dark}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_default_config_in_dark_mode_uses_the_dark_palette(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 需求里点名的具体形态：旧版默认配置里写死 #FFFFFF / #1A1C1F。
+        let dir = tempfile::TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        fs::write(
+            store.config_path(),
+            br##"{"version":1,"appearance":{"mode":"System","preset":"default","accent_hex":"#2563EB","background_hex":"#FFFFFF","foreground_hex":"#1A1C1F","sidebar_vibrancy":true,"sidebar_opacity":0.78}}"##,
+        )?;
+
+        let config = store.read()?;
+        let preset = default_preset();
+        assert_eq!(config.appearance.background_hex, None);
+        assert_eq!(config.appearance.foreground_hex, None);
+        assert_eq!(config.appearance, AppearanceSettings::default());
+
+        let dark = theme_colors(&config.appearance, true);
+        let Some(expected_background) = parse_hex(preset.dark.background) else {
+            panic!("预设深色背景色必须合法");
+        };
+        let Some(expected_foreground) = parse_hex(preset.dark.foreground) else {
+            panic!("预设深色正文色必须合法");
+        };
+        assert_eq!(
+            dark.background, expected_background,
+            "深色下主卡片必须是深色色板"
+        );
+        assert_eq!(
+            dark.foreground, expected_foreground,
+            "深色下正文必须是深色色板"
+        );
+        assert_ne!(
+            color_to_hex(dark.background),
+            "#FFFFFF",
+            "深色下绝不能沿用旧配置里的白色主卡片"
+        );
+        assert_ne!(
+            color_to_hex(dark.foreground),
+            "#1A1C1F",
+            "深色下绝不能沿用旧配置里的近黑正文"
+        );
+        assert_theme_is_readable(&dark, true, "旧默认配置/深色");
+        Ok(())
     }
 }

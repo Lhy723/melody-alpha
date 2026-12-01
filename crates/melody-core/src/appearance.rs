@@ -325,16 +325,13 @@ impl AppearanceSettings {
             normalize_hex(&self.accent_hex).unwrap_or_else(|| preset.accent_hex.to_string());
 
         // 只有既不是非法值、也不等于预设色板的色值才算「用户自定义覆盖」。
-        // 旧配置会把预设色写死成普通字符串，这里统一按「跟随预设」处理，
-        // 否则切到深色 / 跟随深色系统时会出现浅色主卡片配深色 muted 的混血。
+        // 旧配置会把预设色写死成普通字符串（浅色 / 深色都可能），这里对两套
+        // 色板统一按「跟随预设」处理，否则切到深色 / 跟随深色系统时会出现
+        // 浅色主卡片配深色 muted 的混血。
         self.background_hex =
-            normalize_override(self.background_hex.take(), self.mode, preset, |p| {
-                p.background
-            });
+            normalize_override(self.background_hex.take(), preset, |p| p.background);
         self.foreground_hex =
-            normalize_override(self.foreground_hex.take(), self.mode, preset, |p| {
-                p.foreground
-            });
+            normalize_override(self.foreground_hex.take(), preset, |p| p.foreground);
     }
 
     /// 当前生效的主题预设。
@@ -582,24 +579,17 @@ pub fn is_hex_color(value: &str) -> bool {
 
 /// 归一化「自定义色值覆盖」字段。
 ///
-/// 非法值直接丢弃（回到跟随预设）；与当前预设色板相同的色值同样视为未自定义。
-/// `mode` 决定和哪一套色板比对：浅色模式比浅色板、深色模式比深色板、跟随系统
-/// 时两套都比，这样旧配置里写死的预设色不会变成「自定义覆盖」。
+/// 非法值直接丢弃（回到跟随预设）；与预设色板相同的色值同样视为未自定义。
+/// 两套色板（浅色 / 深色）**都**要比对，与当前模式无关：旧配置可能把浅色色板
+/// 写死在 `mode: "Dark"` 里（旧版默认值就是 `#FFFFFF` / `#1A1C1F`），只比当前
+/// 模式那套会把它当成「自定义覆盖」保留下来，深色下又变成白卡配深色 muted。
 fn normalize_override(
     value: Option<String>,
-    mode: ThemeMode,
     preset: &ThemePreset,
     field: fn(&PresetPalette) -> &'static str,
 ) -> Option<String> {
     let normalized = normalize_hex(value?.as_str())?;
-    let light = field(&preset.light);
-    let dark = field(&preset.dark);
-    let follows_preset = match mode {
-        ThemeMode::System => same_hex(&normalized, light) || same_hex(&normalized, dark),
-        ThemeMode::Light => same_hex(&normalized, light),
-        ThemeMode::Dark => same_hex(&normalized, dark),
-    };
-    if follows_preset {
+    if same_hex(&normalized, field(&preset.light)) || same_hex(&normalized, field(&preset.dark)) {
         None
     } else {
         Some(normalized)
@@ -765,6 +755,39 @@ mod tests {
         assert_eq!(settings.background(true), preset.dark.background);
         assert_eq!(settings.foreground(true), preset.dark.foreground);
         assert!(settings.is_default(), "归一化后应等同默认外观");
+    }
+
+    #[test]
+    fn legacy_light_colors_are_normalized_even_in_dark_mode() {
+        // 旧配置可能把浅色色板写死在 `mode: "Dark"` 里（旧版默认值就是
+        // #FFFFFF / #1A1C1F）。只与当前模式的色板比对会把它留下，于是深色下
+        // 又出现白卡配深色 muted 的混血；两套色板都比对才能收敛于预设。
+        let legacy = r##"{"mode":"Dark","preset":"default","background_hex":"#FFFFFF","foreground_hex":"#1A1C1F"}"##;
+        let Ok(mut settings) = serde_json::from_str::<AppearanceSettings>(legacy) else {
+            panic!("旧配置必须能解析");
+        };
+        settings.sanitize();
+        assert_eq!(settings.background_hex, None);
+        assert_eq!(settings.foreground_hex, None);
+
+        let preset = default_preset();
+        assert_eq!(settings.mode, ThemeMode::Dark);
+        assert_eq!(settings.background(true), preset.dark.background);
+        assert_eq!(settings.foreground(true), preset.dark.foreground);
+
+        // 反过来同样成立：深色色板写死在浅色模式里也归一成「跟随预设」。
+        let legacy = format!(
+            r##"{{"mode":"Light","preset":"default","background_hex":"{}","foreground_hex":"{}"}}"##,
+            preset.dark.background, preset.dark.foreground
+        );
+        let Ok(mut settings) = serde_json::from_str::<AppearanceSettings>(&legacy) else {
+            panic!("旧配置必须能解析");
+        };
+        settings.sanitize();
+        assert_eq!(settings.background_hex, None);
+        assert_eq!(settings.foreground_hex, None);
+        assert_eq!(settings.background(false), preset.light.background);
+        assert_eq!(settings.foreground(false), preset.light.foreground);
     }
 
     #[test]
