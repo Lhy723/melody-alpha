@@ -86,6 +86,7 @@ fn register_key_bindings(cx: &mut App) {
 /// 创建主窗口，并用 `gpui_component::Root` 包裹壳层视图。
 fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Result<(), String> {
     let appearance = config.appearance.clone();
+    let vibrancy = appearance.sidebar_vibrancy;
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, WINDOW_INITIAL_SIZE, cx)),
@@ -124,7 +125,18 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             let focus_handle = shell.read(cx).focus_handle();
             window.focus(&focus_handle, cx);
 
-            cx.new(|cx| Root::new(shell, window, cx))
+            cx.new(|cx| {
+                let root = Root::new(shell, window, cx);
+                // gpui-component 的 WindowState 根插件会把 `theme.tokens.background`
+                // （浅色主题为不透明白，实测 alpha = 1.0）涂在 Root 表面上，这会完全
+                // 挡住窗口毛玻璃。Root 实例样式在插件样式之后 refine，优先级更高，
+                // 因此开启毛玻璃时在这里把根表面改回透明；关闭毛玻璃时保留主题底色。
+                if vibrancy {
+                    root.bg(transparent_black())
+                } else {
+                    root
+                }
+            })
         })
         .map_err(|error| format!("{error}"))?;
 

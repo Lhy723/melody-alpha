@@ -3,6 +3,8 @@
 //! 顶部 38px 是 macOS 红绿灯安全区，禁止放置任何可点击图标；中部是主导航，
 //! 底部是状态指示与用户头像。
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui_kit::component::{
     avatar::Avatar,
     button::{Button, ButtonVariants as _},
@@ -10,6 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use crate::shell::titlebar::drag_area;
 use crate::shell::{RouteHandler, ShellRoute};
 use crate::theme_bridge::ShellPalette;
 
@@ -36,6 +39,8 @@ pub struct IconRail {
     pub palette: ShellPalette,
     /// 选择导航项。
     pub on_select: RouteHandler,
+    /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
+    pub drag_state: Rc<Cell<bool>>,
 }
 
 impl RenderOnce for IconRail {
@@ -65,8 +70,13 @@ impl RenderOnce for IconRail {
             .items_center()
             .bg(self.palette.rail_bg)
             .text_color(self.palette.text)
-            // 红绿灯安全区：只留空白，不放任何可点击元素。
-            .child(div().h(TRAFFIC_LIGHT_SAFE_HEIGHT).w_full().flex_shrink_0())
+            // 红绿灯安全区：不放可点击图标，但仍可按住拖动窗口。
+            .child(
+                drag_area("icon-rail-drag", self.drag_state.clone())
+                    .h(TRAFFIC_LIGHT_SAFE_HEIGHT)
+                    .w_full()
+                    .flex_shrink_0(),
+            )
             .child(
                 v_flex()
                     .flex_1()

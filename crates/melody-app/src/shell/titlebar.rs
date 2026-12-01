@@ -26,6 +26,39 @@ pub const TITLEBAR_LEADING_PADDING: Pixels = px(28.);
 #[cfg(not(target_os = "macos"))]
 pub const TITLEBAR_LEADING_PADDING: Pixels = px(8.);
 
+/// 窗口拖动区域。
+///
+/// 只有指针真正拖动时才进入系统移动回路，这样双击仍能识别、按钮点击也不会
+/// 被顺带当成拖窗。`drag_state` 必须由调用方（`ShellView`）持有并跨帧复用：
+/// 若在 `RenderOnce` 里新建 `Rc<Cell<bool>>`，任何一次重绘都会把它重置，
+/// 表现为“偶发拖不动”。同时标记 `WindowControlArea::Drag`，让支持原生标题栏
+/// 拖动的平台也能识别该区域。
+pub fn drag_area(id: impl Into<ElementId>, drag_state: Rc<Cell<bool>>) -> Stateful<Div> {
+    let pressed = drag_state.clone();
+    let released = drag_state.clone();
+    let dragging = drag_state;
+
+    div()
+        .id(id)
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, move |_, window, _| {
+            // 控件已经处理过这次按下（例如按钮）时不要顺手拖窗口。
+            pressed.set(!window.default_prevented());
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, _| released.set(false))
+        .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                dragging.set(false);
+                return;
+            }
+            if dragging.replace(false) {
+                cx.stop_active_drag(window);
+                window.start_window_move();
+            }
+        })
+        .on_double_click(|_, window, _| window.titlebar_double_click())
+}
+
 /// 侧栏顶栏。
 #[derive(IntoElement)]
 pub struct SidebarTitleBar {
@@ -39,6 +72,8 @@ pub struct SidebarTitleBar {
     pub on_back: Option<ClickHandler>,
     /// 前进回调；同上。
     pub on_forward: Option<ClickHandler>,
+    /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
+    pub drag_state: Rc<Cell<bool>>,
 }
 
 impl RenderOnce for SidebarTitleBar {
@@ -67,9 +102,6 @@ impl RenderOnce for SidebarTitleBar {
             self.on_forward,
         );
 
-        // 只有真正发生拖动时才进入系统移动回路，这样双击仍然能被识别。
-        let should_move = Rc::new(Cell::new(false));
-
         h_flex()
             .id("sidebar-titlebar")
             .h(TITLEBAR_HEIGHT)
@@ -88,32 +120,11 @@ impl RenderOnce for SidebarTitleBar {
                     .on_click(move |event, window, cx| (self.on_toggle)(event, window, cx)),
             )
             // 顶栏空白处：按住拖动整个窗口，双击执行系统标题栏双击行为。
-            .child({
-                let dragging = should_move.clone();
-                let pressed = should_move.clone();
-                let released = should_move.clone();
-
-                div()
-                    .id("sidebar-titlebar-drag")
+            .child(
+                drag_area("sidebar-titlebar-drag", self.drag_state.clone())
                     .flex_1()
-                    .h_full()
-                    .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                        // 控件已经处理过这次按下（例如按钮）时不要顺手拖窗口。
-                        pressed.set(!window.default_prevented());
-                    })
-                    .on_mouse_up(MouseButton::Left, move |_, _, _| released.set(false))
-                    .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
-                        if event.pressed_button != Some(MouseButton::Left) {
-                            dragging.set(false);
-                            return;
-                        }
-                        if dragging.replace(false) {
-                            cx.stop_active_drag(window);
-                            window.start_window_move();
-                        }
-                    })
-                    .on_double_click(|_, window, _| window.titlebar_double_click())
-            })
+                    .h_full(),
+            )
             .child(back_button)
             .child(forward_button)
     }

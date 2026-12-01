@@ -5,7 +5,7 @@ pub mod sidebar;
 pub mod titlebar;
 pub mod workspace_shell;
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::component::ResizableState;
 use gpui_kit::*;
@@ -101,6 +101,8 @@ pub struct ShellView {
     active_nav: WorkspaceNav,
     active_settings: SettingsEntry,
     resizable_state: Entity<ResizableState>,
+    /// 跨帧复用的窗口拖动状态，避免重绘时拖动标志被重置。
+    drag_state: Rc<Cell<bool>>,
     focus_handle: FocusHandle,
     _app_state_observation: Subscription,
     _resizable_observation: Subscription,
@@ -122,6 +124,7 @@ impl ShellView {
             active_nav: WorkspaceNav::default(),
             active_settings: SettingsEntry::default(),
             resizable_state,
+            drag_state: Rc::new(Cell::new(false)),
             focus_handle,
             _app_state_observation: app_state_observation,
             _resizable_observation: resizable_observation,
@@ -262,7 +265,16 @@ impl Render for ShellView {
                         return;
                     };
 
+                    // 折叠时分割面板宽度会变成 0；只有展开状态且宽度落在
+                    // 合法区间内时才回写，避免用 0/钳制值覆盖用户已保存宽度。
+                    if width < SIDEBAR_MIN_WIDTH.as_f32() {
+                        return;
+                    }
+
                     let _ = shell.update(cx, |this, cx| {
+                        if this.app_state.read(cx).sidebar_collapsed() {
+                            return;
+                        }
                         this.app_state
                             .update(cx, |app_state, cx| app_state.set_sidebar_width(width, cx));
                     });
@@ -286,6 +298,7 @@ impl Render for ShellView {
                     on_select: Rc::new(move |route, event, window, cx| {
                         rail_select(route, event, window, cx)
                     }),
+                    drag_state: self.drag_state.clone(),
                 }
                 .into_any_element(),
                 sidebar: SidebarView {
@@ -295,6 +308,7 @@ impl Render for ShellView {
                     active_settings: self.active_settings,
                     palette: palette.clone(),
                     on_action: on_sidebar_action,
+                    drag_state: self.drag_state.clone(),
                 }
                 .into_any_element(),
                 card: HomeView {
@@ -311,6 +325,7 @@ impl Render for ShellView {
                 resizable_state: self.resizable_state.clone(),
                 on_resize,
                 palette,
+                drag_state: self.drag_state.clone(),
             })
     }
 }

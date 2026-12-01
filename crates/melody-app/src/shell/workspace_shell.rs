@@ -2,7 +2,7 @@
 //!
 //! 这里只负责“怎么摆”和“怎么分隔”，内容由调用方以 `AnyElement` 传入。
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::base::{ResizeHandleContext, ResizeHandleState};
 use gpui_kit::component::{
@@ -10,6 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use crate::shell::titlebar::{drag_area, TITLEBAR_HEIGHT};
 use crate::shell::{
     ResizeHandler, CARD_RADIUS, CONTENT_PADDING, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
 };
@@ -34,6 +35,8 @@ pub struct WorkspaceShell {
     pub on_resize: ResizeHandler,
     /// 壳层调色板。
     pub palette: ShellPalette,
+    /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
+    pub drag_state: Rc<Cell<bool>>,
 }
 
 impl RenderOnce for WorkspaceShell {
@@ -59,42 +62,83 @@ impl RenderOnce for WorkspaceShell {
                                 .visible(!self.sidebar_collapsed)
                                 .child(self.sidebar),
                         )
-                        .child(
-                            resizable_panel().child(
-                                div()
-                                    .size_full()
-                                    .pt(CONTENT_PADDING)
-                                    .pr(CONTENT_PADDING)
-                                    .pb(CONTENT_PADDING)
-                                    .child(
-                                        v_flex()
-                                            .id("melody-main-card")
-                                            .size_full()
-                                            .rounded(CARD_RADIUS)
-                                            .bg(self.palette.card_bg)
-                                            .border_1()
-                                            .border_color(self.palette.card_border)
-                                            .shadow(vec![self.palette.card_shadow.clone()])
-                                            .overflow_hidden()
-                                            .text_color(self.palette.text)
-                                            .child(self.card),
-                                    ),
-                            ),
-                        )
+                        .child(resizable_panel().child(Self::main_card_area(
+                            self.card,
+                            self.palette.clone(),
+                            self.sidebar_collapsed,
+                            self.drag_state.clone(),
+                        )))
                         .on_resize(move |state, window, cx| on_resize(state, window, cx)),
                 ),
             )
     }
 }
 
-/// 极克制的分割线：闲置时完全透明，悬停为淡描边色，拖拽为淡强调色。
+impl WorkspaceShell {
+    /// 右侧主卡片区域。
+    ///
+    /// 折叠态会先让出一条 38px 高的窗口拖动 / 红绿灯避让带，主卡片从 38px 开始，
+    /// macOS 红绿灯（约 `0..72px × 13..25px`）便不会再压住卡片左上角。
+    fn main_card_area(
+        card: AnyElement,
+        palette: ShellPalette,
+        sidebar_collapsed: bool,
+        drag_state: Rc<Cell<bool>>,
+    ) -> impl IntoElement {
+        let card = v_flex()
+            .id("melody-main-card")
+            .size_full()
+            .rounded(CARD_RADIUS)
+            .bg(palette.card_bg)
+            .border_1()
+            .border_color(palette.card_border)
+            .shadow(vec![palette.card_shadow])
+            .overflow_hidden()
+            .text_color(palette.text)
+            .child(card);
+
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .pr(CONTENT_PADDING)
+            .pb(CONTENT_PADDING)
+            .child(card);
+
+        let body = if sidebar_collapsed {
+            body
+        } else {
+            body.pt(CONTENT_PADDING)
+        };
+
+        let column = v_flex().id("melody-main-column").size_full();
+
+        if sidebar_collapsed {
+            // 拖动带在卡片上方：0..38px 是纯窗口 chrome，卡片从 38px 开始。
+            column
+                .child(
+                    drag_area("melody-collapsed-window-drag", drag_state)
+                        .h(TITLEBAR_HEIGHT)
+                        .w_full()
+                        .flex_shrink_0(),
+                )
+                .child(body)
+        } else {
+            column.child(body)
+        }
+    }
+}
+
+/// 极克制的分割线：闲置时也返回占位元素。
+///
+/// gpui-component 在渲染器返回 `None` 时会回退到内置分割线（常态可见），
+/// 因此闲置态必须返回一个 1px 透明元素，才能真正做到“常态无硬分割线”。
 fn render_divider(
     handle: &ResizeHandleContext,
     _window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
     let color = match handle.state() {
-        ResizeHandleState::Idle => return None,
+        ResizeHandleState::Idle => transparent_black(),
         ResizeHandleState::Hovered => cx.theme().border.alpha(0.55),
         ResizeHandleState::Pressed | ResizeHandleState::Dragging => cx.theme().accent.alpha(0.55),
     };

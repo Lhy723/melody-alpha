@@ -4,6 +4,7 @@
 //! 的分组导航 + 底部固定操作区。两种模式（工作区 / 设置）共用同一个
 //! `Sidebar` 组件，只切换内容分组。
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::component::{
@@ -119,6 +120,8 @@ pub struct SidebarView {
     pub palette: ShellPalette,
     /// 统一的操作回调。
     pub on_action: SidebarActionHandler,
+    /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
+    pub drag_state: Rc<Cell<bool>>,
 }
 
 impl SidebarView {
@@ -209,6 +212,7 @@ impl RenderOnce for SidebarView {
                 on_toggle: Rc::new(self.dispatch(SidebarAction::Toggle)),
                 on_back: None,
                 on_forward: None,
+                drag_state: self.drag_state.clone(),
             })
             .child(header)
             .child(div().flex_1().min_h_0().child(sidebar.into_any_element()))
