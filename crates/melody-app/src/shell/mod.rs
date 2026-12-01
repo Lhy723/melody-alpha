@@ -10,17 +10,24 @@ pub mod workspace_shell;
 
 use std::{cell::Cell, rc::Rc};
 
-use gpui_kit::component::{v_flex, ResizableState, StyledExt as _};
+use gpui_kit::component::{
+    input::{InputEvent, InputState},
+    v_flex, ResizableState, StyledExt as _,
+};
 use gpui_kit::*;
 use melody_core::{ConfigError, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 
 use crate::app_state::AppState;
+use crate::settings::settings_view::SettingsView;
+use crate::settings::{
+    LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
+};
 use crate::theme_bridge::ShellPalette;
 use crate::workspace::dock_workspace::DockWorkspace;
 use crate::workspace::home_view::HomeView;
 
 use icon_rail::IconRail;
-use sidebar::{SettingsEntry, SidebarAction, SidebarMode, SidebarView, WorkspaceNav};
+use sidebar::{SidebarAction, SidebarMode, SidebarView, WorkspaceNav};
 use workspace_shell::WorkspaceShell;
 
 /// 通用点击回调。
@@ -106,7 +113,7 @@ impl ShellRoute {
             Self::Notifications => "通知历史将在 Wave 4 接入系统通知后展示真实推送记录。",
             Self::ThemePreview => "主题预览将在 Wave 3 随外观设置页一起提供实时切换。",
             Self::Settings => {
-                "设置页将在 Wave 3 接入：账号、外观（颜色模式/主题/字体）、通知、布局与标签页、关于。"
+                "设置页已接入外观（颜色模式 / 主题预设 / 强调色 / 字体）、布局与标签页、关于三页。"
             }
             Self::Library | Self::Workbench => "",
         }
@@ -123,6 +130,10 @@ pub struct ShellView {
     history_index: usize,
     active_nav: WorkspaceNav,
     active_settings: SettingsEntry,
+    /// 设置模式左侧栏的搜索框（跨切换保留查询串）。
+    settings_search: Entity<InputState>,
+    /// 右侧设置内容总入口。
+    settings_view: Entity<SettingsView>,
     resizable_state: Entity<ResizableState>,
     home_view: Entity<HomeView>,
     dock_workspace: Entity<DockWorkspace>,
@@ -131,6 +142,7 @@ pub struct ShellView {
     focus_handle: FocusHandle,
     _app_state_observation: Subscription,
     _resizable_observation: Subscription,
+    _settings_search_observation: Subscription,
 }
 
 impl ShellView {
@@ -151,6 +163,53 @@ impl ShellView {
         let home_view = cx.new(|cx| HomeView::new(app_state.clone(), on_navigate, window, cx));
         let dock_workspace = cx.new(|cx| DockWorkspace::new(app_state.clone(), window, cx));
 
+        // 设置侧栏搜索框：输入即过滤，`Esc` 由侧栏负责清空。
+        let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置项"));
+        let settings_search_observation =
+            cx.subscribe(&settings_search, |_, _, _: &InputEvent, cx| cx.notify());
+
+        // 布局页的两个跨视图动作：都转发给工作台的 DockArea。
+        let reset_workspace_layout: WorkspaceLayoutResetHandler = {
+            let dock_workspace = dock_workspace.clone();
+            Rc::new(move |window, cx| {
+                dock_workspace.update(cx, |workspace, cx| {
+                    workspace.reset_layout(window, cx);
+                });
+            })
+        };
+        let lock_layout: LayoutLockHandler = {
+            let dock_workspace = dock_workspace.clone();
+            Rc::new(move |locked, window, cx| {
+                dock_workspace.update(cx, |workspace, cx| {
+                    workspace.set_layout_locked(locked, window, cx);
+                });
+            })
+        };
+
+        // 布局页拖动「侧栏宽度」滑块时，同步驱动 `h_resizable` 的分割状态。
+        let set_sidebar_width: SidebarWidthHandler = {
+            let resizable_state = resizable_state.clone();
+            Rc::new(move |width, window, cx| {
+                resizable_state.update(cx, |state, cx| {
+                    state.resize_panel(0, px(width), window, cx);
+                });
+            })
+        };
+
+        let settings_view = {
+            let app_state = app_state.clone();
+            cx.new(|cx| {
+                SettingsView::new(
+                    app_state,
+                    reset_workspace_layout,
+                    lock_layout,
+                    set_sidebar_width,
+                    window,
+                    cx,
+                )
+            })
+        };
+
         Self {
             app_state,
             route: ShellRoute::default(),
@@ -158,6 +217,8 @@ impl ShellView {
             history_index: 0,
             active_nav: WorkspaceNav::default(),
             active_settings: SettingsEntry::default(),
+            settings_search,
+            settings_view,
             resizable_state,
             home_view,
             dock_workspace,
@@ -165,6 +226,7 @@ impl ShellView {
             focus_handle,
             _app_state_observation: app_state_observation,
             _resizable_observation: resizable_observation,
+            _settings_search_observation: settings_search_observation,
         }
     }
 
@@ -237,6 +299,8 @@ impl ShellView {
             }
             SidebarAction::SelectSettings(entry) => {
                 self.active_settings = entry;
+                self.settings_view
+                    .update(cx, |view, cx| view.set_entry(entry, cx));
                 self.navigate_to(ShellRoute::Settings, cx);
             }
             SidebarAction::Notifications => self.navigate_to(ShellRoute::Notifications, cx),
@@ -267,6 +331,7 @@ impl ShellView {
         match route {
             ShellRoute::Library => self.home_view.clone().into_any_element(),
             ShellRoute::Workbench => self.dock_workspace.clone().into_any_element(),
+            ShellRoute::Settings => self.settings_view.clone().into_any_element(),
             other => card_placeholder(other, palette),
         }
     }
@@ -399,6 +464,11 @@ impl Render for ShellView {
                     collapsed,
                     active_nav: self.active_nav,
                     active_settings: self.active_settings,
+                    settings_search: if self.route.sidebar_mode() == SidebarMode::Settings {
+                        Some(self.settings_search.clone())
+                    } else {
+                        None
+                    },
                     palette: palette.clone(),
                     on_action: on_sidebar_action,
                     on_back,

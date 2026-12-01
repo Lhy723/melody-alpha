@@ -6,10 +6,14 @@
 pub mod appearance;
 pub mod config;
 pub mod layout;
+pub mod updater;
 
 pub use appearance::{
-    clamp_sidebar_opacity, AppearanceSettings, ThemeMode, SIDEBAR_OPACITY_DEFAULT,
-    SIDEBAR_OPACITY_MAX, SIDEBAR_OPACITY_MIN,
+    accent_name, clamp_sidebar_opacity, default_preset, font_label, is_hex_color, normalize_hex,
+    parse_hex, preset_by_id, AccentPreset, AppearanceSettings, FontChoice, PresetPalette, Rgb,
+    ThemeDocument, ThemeDocumentColors, ThemeDocumentError, ThemeMode, ThemePreset, ACCENT_PRESETS,
+    DEFAULT_PRESET_ID, FONT_CHOICES, SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX,
+    SIDEBAR_OPACITY_MIN, SYSTEM_FONT_ID, THEME_PRESETS,
 };
 pub use config::{
     apply_sidebar_width, AppConfig, ConfigError, ConfigStore, NotificationSettings, TraySettings,
@@ -19,3 +23,4 @@ pub use layout::{
     clamp_sidebar_width, ContentViewMode, LayoutSettings, DOCK_LAYOUT_JSON_MAX_LEN,
     SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
 };
+pub use updater::{PlaceholderUpdater, UpdateState, UpdaterService, UP_TO_DATE_MESSAGE};

@@ -46,6 +46,38 @@ impl AppState {
         &self.config.appearance
     }
 
+    /// 用新的外观设置替换当前值（自动修正越界字段），并安排防抖写盘。
+    ///
+    /// 返回外观是否真的发生了变化。
+    pub fn set_appearance(
+        &mut self,
+        mut appearance: AppearanceSettings,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        appearance.sanitize();
+        if self.config.appearance == appearance {
+            return false;
+        }
+        self.config.appearance = appearance;
+        self.schedule_save(cx);
+        cx.notify();
+        true
+    }
+
+    /// 启动时是否恢复上次的 Dock 布局。
+    pub fn restore_dock_layout(&self) -> bool {
+        self.config.layout.restore_dock_layout
+    }
+
+    /// 更新「启动时恢复 Dock 布局」开关。
+    pub fn set_restore_dock_layout(&mut self, restore: bool, cx: &mut Context<Self>) {
+        if self.config.layout.restore_dock_layout == restore {
+            return;
+        }
+        self.config.layout.restore_dock_layout = restore;
+        self.schedule_save(cx);
+    }
+
     /// 侧边栏宽度（已钳制）。
     pub fn sidebar_width(&self) -> f32 {
         clamp_sidebar_width(self.config.layout.sidebar_width)
@@ -67,6 +99,8 @@ impl AppState {
         apply_sidebar_width(&mut self.config, width);
         tracing::debug!(sidebar_width = width, "记录新的侧边栏宽度");
         self.schedule_save(cx);
+        // 布局设置页的宽度滑块需要在拖动过程中实时看到侧栏变化。
+        cx.notify();
     }
 
     /// 设置侧边栏折叠状态并安排防抖写盘。

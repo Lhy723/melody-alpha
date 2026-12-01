@@ -41,6 +41,8 @@ pub struct LayoutSettings {
     pub dock_layout_json: Option<String>,
     /// 是否锁定当前布局。
     pub layout_locked: bool,
+    /// 启动时是否恢复上次保存的 Dock 分屏布局。
+    pub restore_dock_layout: bool,
 }
 
 impl Default for LayoutSettings {
@@ -51,6 +53,7 @@ impl Default for LayoutSettings {
             view_mode: ContentViewMode::List,
             dock_layout_json: None,
             layout_locked: false,
+            restore_dock_layout: true,
         }
     }
 }

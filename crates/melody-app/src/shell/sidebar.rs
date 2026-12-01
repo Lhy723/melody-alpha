@@ -10,6 +10,7 @@ use std::rc::Rc;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Escape, Input, InputState},
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarItem, SidebarMenu, SidebarMenuItem,
     },
@@ -17,6 +18,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use crate::settings::{SettingsEntry, SettingsSection};
 use crate::shell::titlebar::SidebarTitleBar;
 use crate::shell::{ClickHandler, SidebarActionHandler};
 use crate::theme_bridge::ShellPalette;
@@ -41,47 +43,6 @@ pub enum WorkspaceNav {
     Yours,
     /// 与你共享。
     Shared,
-}
-
-/// 设置分组入口（Wave 3 会挂上真正的设置页）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SettingsEntry {
-    /// 个人资料。
-    #[default]
-    Profile,
-    /// 账户。
-    Account,
-    /// 常规。
-    General,
-    /// 外观。
-    Appearance,
-    /// 通知。
-    Notifications,
-    /// 布局与标签页。
-    LayoutAndTabs,
-    /// 快捷键。
-    Shortcuts,
-    /// 关于。
-    About,
-    /// 数据与隐私。
-    DataAndPrivacy,
-}
-
-impl SettingsEntry {
-    /// 中文标题。
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Profile => "个人资料",
-            Self::Account => "账户",
-            Self::General => "常规",
-            Self::Appearance => "外观",
-            Self::Notifications => "通知",
-            Self::LayoutAndTabs => "布局与标签页",
-            Self::Shortcuts => "快捷键",
-            Self::About => "关于",
-            Self::DataAndPrivacy => "数据与隐私",
-        }
-    }
 }
 
 /// 侧边栏触发的操作，由 `ShellView` 统一处理。
@@ -116,6 +77,8 @@ pub struct SidebarView {
     pub active_nav: WorkspaceNav,
     /// 当前设置入口。
     pub active_settings: SettingsEntry,
+    /// 设置模式的搜索框（非设置模式为 `None`）。
+    pub settings_search: Option<Entity<InputState>>,
     /// 壳层调色板。
     pub palette: ShellPalette,
     /// 统一的操作回调。
@@ -186,6 +149,9 @@ impl RenderOnce for SidebarView {
             .bg(transparent_black())
             .border_color(transparent_black());
 
+        // 设置模式搜索无结果时，整块列表换成中文空状态。
+        let mut empty_state: Option<AnyElement> = None;
+
         match self.mode {
             SidebarMode::Workspace => {
                 for section in self.workspace_sections() {
@@ -194,8 +160,14 @@ impl RenderOnce for SidebarView {
                 sidebar = sidebar.footer(self.render_workspace_footer(window, cx));
             }
             SidebarMode::Settings => {
-                for section in self.settings_sections() {
-                    sidebar = sidebar.child(section);
+                let query = self.settings_query(cx);
+                let groups = self.filtered_settings(&query);
+                if groups.is_empty() {
+                    empty_state = Some(self.render_settings_empty(&query));
+                } else {
+                    for (section, entries) in groups {
+                        sidebar = sidebar.child(self.render_settings_group(section, &entries));
+                    }
                 }
             }
         }
@@ -203,6 +175,11 @@ impl RenderOnce for SidebarView {
         let header = match self.mode {
             SidebarMode::Workspace => self.render_workspace_header(),
             SidebarMode::Settings => self.render_settings_header(),
+        };
+
+        let body: AnyElement = match empty_state {
+            Some(empty) => empty,
+            None => sidebar.into_any_element(),
         };
 
         v_flex()
@@ -219,7 +196,7 @@ impl RenderOnce for SidebarView {
                 drag_state: self.drag_state.clone(),
             })
             .child(header)
-            .child(div().flex_1().min_h_0().child(sidebar.into_any_element()))
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 
@@ -269,21 +246,118 @@ impl SidebarView {
             .into_any_element()
     }
 
-    /// 设置顶栏：大标题 + 说明。
+    /// 设置顶栏：大标题 + 圆角搜索框（`Esc` 清空）。
     fn render_settings_header(&self) -> AnyElement {
-        v_flex()
+        let mut header = v_flex()
             .w_full()
             .flex_shrink_0()
-            .gap(px(2.))
+            .gap(px(8.))
             .px(px(14.))
             .pt(px(2.))
             .pb(px(8.))
-            .child(div().text_size(px(20.)).font_semibold().child("设置"))
+            .child(div().text_size(px(20.)).font_semibold().child("设置"));
+
+        if let Some(search) = self.settings_search.clone() {
+            let escape_search = search.clone();
+            header = header.child(
+                div()
+                    .w_full()
+                    // 输入框会把用不到的 `Esc` 冒泡上来：清空搜索串，恢复完整列表。
+                    .on_action(move |_: &Escape, window, cx| {
+                        escape_search.update(cx, |input, cx| input.clean(window, cx));
+                    })
+                    .child(
+                        Input::new(&search)
+                            .small()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).size_4()),
+                    ),
+            );
+        } else {
+            header = header.child(
+                div()
+                    .text_xs()
+                    .text_color(self.palette.muted_text)
+                    .child("管理外观、布局与数据"),
+            );
+        }
+
+        header.into_any_element()
+    }
+
+    /// 当前搜索串（去除首尾空白）。
+    fn settings_query(&self, cx: &App) -> String {
+        match self.settings_search.as_ref() {
+            Some(search) => search.read(cx).value().trim().to_string(),
+            None => String::new(),
+        }
+    }
+
+    /// 按搜索串过滤后的分组（空分组直接丢弃）。
+    ///
+    /// 分组内容与顺序唯一来源是 [`SettingsSection::entries`]，视图层不再维护副本。
+    fn filtered_settings(&self, query: &str) -> Vec<(SettingsSection, Vec<SettingsEntry>)> {
+        [SettingsSection::Application, SettingsSection::DataPrivacy]
+            .into_iter()
+            .map(|section| {
+                let entries = section
+                    .entries()
+                    .iter()
+                    .copied()
+                    .filter(|entry| entry.matches_query(query))
+                    .collect::<Vec<_>>();
+                (section, entries)
+            })
+            .filter(|(_, entries)| !entries.is_empty())
+            .collect()
+    }
+
+    /// 一个分组导航（标题 + 入口列表）。
+    fn render_settings_group(
+        &self,
+        section: SettingsSection,
+        entries: &[SettingsEntry],
+    ) -> SidebarSection {
+        SidebarSection::Group(
+            SidebarGroup::new(section.title()).children(entries.iter().map(|entry| {
+                SidebarMenuItem::new(entry.title())
+                    .active(self.active_settings == *entry)
+                    .on_click(self.dispatch(SidebarAction::SelectSettings(*entry)))
+            })),
+        )
+    }
+
+    /// 搜索无匹配时的中文空状态。
+    fn render_settings_empty(&self, query: &str) -> AnyElement {
+        v_flex()
+            .id("settings-search-empty")
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .px(px(16.))
+            .pt(px(24.))
+            .child(
+                Icon::new(IconName::Search)
+                    .size_6()
+                    .text_color(self.palette.muted_text),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette.text)
+                    .child("没有匹配的设置项"),
+            )
             .child(
                 div()
                     .text_xs()
                     .text_color(self.palette.muted_text)
-                    .child("管理账号、外观与数据"),
+                    .child(format!("没有找到「{query}」，试试搜索「外观」「字体」")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(self.palette.muted_text)
+                    .child("按 Esc 清空搜索"),
             )
             .into_any_element()
     }
@@ -322,35 +396,6 @@ impl SidebarView {
             SidebarSection::Menu(Box::new(nav_menu)),
             SidebarSection::Group(spaces),
             SidebarSection::Group(recents),
-        ]
-    }
-
-    fn settings_sections(&self) -> Vec<SidebarSection> {
-        let group = |label: &'static str, entries: &[SettingsEntry]| {
-            SidebarGroup::new(label).children(entries.iter().map(|entry| {
-                SidebarMenuItem::new(entry.title())
-                    .active(self.active_settings == *entry)
-                    .on_click(self.dispatch(SidebarAction::SelectSettings(*entry)))
-            }))
-        };
-
-        vec![
-            SidebarSection::Group(group(
-                "账户",
-                &[SettingsEntry::Profile, SettingsEntry::Account],
-            )),
-            SidebarSection::Group(group(
-                "应用",
-                &[
-                    SettingsEntry::General,
-                    SettingsEntry::Appearance,
-                    SettingsEntry::Notifications,
-                    SettingsEntry::LayoutAndTabs,
-                    SettingsEntry::Shortcuts,
-                    SettingsEntry::About,
-                ],
-            )),
-            SidebarSection::Group(group("数据与隐私", &[SettingsEntry::DataAndPrivacy])),
         ]
     }
 

@@ -8,6 +8,7 @@
 #![recursion_limit = "512"]
 
 mod app_state;
+mod settings;
 mod shell;
 mod theme_bridge;
 mod workspace;
@@ -86,7 +87,6 @@ fn register_key_bindings(cx: &mut App) {
 /// 创建主窗口，并用 `gpui_component::Root` 包裹壳层视图。
 fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Result<(), String> {
     let appearance = config.appearance.clone();
-    let vibrancy = appearance.sidebar_vibrancy;
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, WINDOW_INITIAL_SIZE, cx)),
@@ -105,6 +105,9 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
     let handle = cx
         .open_window(options, move |window, cx| {
             theme_bridge::apply_window_backdrop(window, &appearance);
+            // 重启后必须把配置里的完整外观（颜色模式、预设、强调色、前/背景色、
+            // 字体与侧栏 alpha）重新应用到组件库主题上，否则只恢复窗口材质。
+            theme_bridge::apply_component_theme(&appearance, cx);
 
             let app_state = cx.new(|_| AppState::new(store, config));
 
@@ -126,16 +129,12 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             .detach();
 
             cx.new(|cx| {
-                let root = Root::new(shell, window, cx);
                 // gpui-component 的 WindowState 根插件会把 `theme.tokens.background`
-                // （浅色主题为不透明白，实测 alpha = 1.0）涂在 Root 表面上，这会完全
-                // 挡住窗口毛玻璃。Root 实例样式在插件样式之后 refine，优先级更高，
-                // 因此开启毛玻璃时在这里把根表面改回透明；关闭毛玻璃时保留主题底色。
-                if vibrancy {
-                    root.bg(transparent_black())
-                } else {
-                    root
-                }
+                // 涂在 Root 表面上，这会完全挡住窗口毛玻璃。Root 实例样式在插件样式
+                // 之后 refine，优先级更高，因此根表面始终透明：开启毛玻璃时透出桌面
+                // 模糊，关闭毛玻璃时由 `ShellView` 自己绘制不透明的 `palette.card_bg`。
+                // 始终透明还保证「毛玻璃开关」能在运行时来回切换，无需重建窗口。
+                Root::new(shell, window, cx).bg(transparent_black())
             })
         })
         .map_err(|error| format!("{error}"))?;

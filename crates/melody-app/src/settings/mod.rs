@@ -1,0 +1,435 @@
+//! 设置模式：左侧「设置」侧栏 + 右侧 `SettingPage` 内容卡片。
+//!
+//! 结构对应 `docs/01-ARCHITECTURE-AND-DESIGN-SPEC.md`：
+//!
+//! - [`settings_view`]：设置总入口，持有搜索输入框、各设置页的控件状态与写盘逻辑；
+//! - [`appearance_page`]：图二同款外观面板（颜色模式三连预览卡 / 主题预设 /
+//!   强调色 / 前背景色 / 字体 / 高级毛玻璃区）；
+//! - [`layout_page`]：「布局与标签页」子页；
+//! - [`about_page`]：独立关于页（版本、构建架构、检查更新、复制诊断信息）。
+//!
+//! 左侧侧栏的搜索框与分组导航由 [`crate::shell::sidebar`] 渲染，本模块只提供
+//! 数据（分组、标题、关键词、过滤结果）。
+
+pub mod about_page;
+pub mod appearance_page;
+pub mod layout_page;
+pub mod settings_view;
+
+use std::rc::Rc;
+
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use melody_core::AppearanceSettings;
+
+use crate::app_state::AppState;
+
+/// 重置工作区布局的跨视图回调（由 `ShellView` 提供，内部操作 Dock 布局）。
+pub type WorkspaceLayoutResetHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 应用 / 取消「锁定布局」的跨视图回调（由 `ShellView` 转发给 `DockWorkspace`）。
+pub type LayoutLockHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
+/// 设置页拖动「侧栏宽度」滑块时的跨视图回调。
+///
+/// 由 `ShellView` 提供，内部同步 `ResizableState`：只写 `AppState` 的话，分割
+/// 面板的尺寸要等下一次布局才生效，滑块与侧栏会脱节。
+pub type SidebarWidthHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
+
+/// 设置分组卡片的圆角。
+const SETTINGS_GROUP_RADIUS: Pixels = px(10.);
+
+/// 把外观设置写回 [`AppState`]（内部防抖落盘），并立即刷新整套界面。
+///
+/// 这是设置页所有外观字段的唯一收口：
+///
+/// - 语义 Token 走 [`crate::theme_bridge::apply_component_theme`]，因此所有视图
+///   下一帧就会从 `cx.theme()` 读到新颜色；
+/// - 拿到 `Window` 时同步窗口毛玻璃材质（开关「左侧栏半透明毛玻璃」必须立即生效）。
+pub(crate) fn apply_appearance(
+    app_state: &Entity<AppState>,
+    appearance: AppearanceSettings,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let mut appearance = appearance;
+    appearance.sanitize();
+    app_state.update(cx, |state, cx| {
+        state.set_appearance(appearance.clone(), cx);
+    });
+    crate::theme_bridge::apply_component_theme(&appearance, cx);
+    if let Some(window) = window {
+        crate::theme_bridge::apply_window_backdrop(window, &appearance);
+    }
+}
+
+/// 一个设置分组：标题 + 灰色说明 + 卡片内以细分割线隔开的多行设置项。
+pub(crate) fn settings_group(
+    title: &'static str,
+    description: Option<&'static str>,
+    rows: Vec<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let muted_foreground = theme.muted_foreground;
+    let border = theme.border;
+    let surface = theme.muted;
+    let row_count = rows.len();
+
+    v_flex()
+        .w_full()
+        .gap(px(8.))
+        .child(
+            v_flex()
+                .gap(px(2.))
+                .child(div().text_sm().font_semibold().child(title))
+                .when_some(description, |this, description| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_foreground)
+                            .child(description),
+                    )
+                }),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .rounded(SETTINGS_GROUP_RADIUS)
+                .bg(surface)
+                .border_1()
+                .border_color(border)
+                .px(px(14.))
+                .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    div()
+                        .w_full()
+                        .py(px(10.))
+                        .when(index + 1 < row_count, |this| {
+                            this.border_b_1().border_color(border)
+                        })
+                        .child(row)
+                })),
+        )
+        .into_any_element()
+}
+
+/// 标准设置行：左列标题 + 灰色说明，右列控件。
+pub(crate) fn setting_row(
+    title: &'static str,
+    description: &'static str,
+    control: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    let muted_foreground = cx.theme().muted_foreground;
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(div().text_sm().child(title))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .child(description),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+        .into_any_element()
+}
+
+/// 控件需要整行展开的设置行（例如颜色模式的三张预览卡）。
+pub(crate) fn setting_row_stacked(
+    title: &'static str,
+    description: &'static str,
+    control: AnyElement,
+    cx: &App,
+) -> AnyElement {
+    let muted_foreground = cx.theme().muted_foreground;
+
+    v_flex()
+        .w_full()
+        .gap(px(8.))
+        .child(
+            v_flex()
+                .gap(px(2.))
+                .child(div().text_sm().child(title))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .child(description),
+                ),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+/// 一行中文提示（用于校验错误 / 操作回执）。
+pub(crate) fn hint_line(message: impl Into<SharedString>, color: Hsla) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(color)
+        .child(message.into())
+        .into_any_element()
+}
+
+/// 设置侧栏的分组。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    /// 应用级设置。
+    Application,
+    /// 数据与隐私。
+    DataPrivacy,
+}
+
+impl SettingsSection {
+    /// 分组标题。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Application => "应用",
+            Self::DataPrivacy => "数据与隐私",
+        }
+    }
+
+    /// 该分组下的入口，顺序即侧栏顺序。
+    pub fn entries(self) -> &'static [SettingsEntry] {
+        match self {
+            Self::Application => &[
+                SettingsEntry::General,
+                SettingsEntry::Appearance,
+                SettingsEntry::Notifications,
+                SettingsEntry::LayoutAndTabs,
+                SettingsEntry::Shortcuts,
+                SettingsEntry::About,
+            ],
+            Self::DataPrivacy => &[
+                SettingsEntry::ConfigImportExport,
+                SettingsEntry::ResetAndCleanup,
+            ],
+        }
+    }
+}
+
+/// 设置侧栏的全部入口。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsEntry {
+    /// 常规。
+    General,
+    /// 外观（默认选中）。
+    #[default]
+    Appearance,
+    /// 通知（Wave 4 接入系统通知）。
+    Notifications,
+    /// 布局与标签页。
+    LayoutAndTabs,
+    /// 快捷键。
+    Shortcuts,
+    /// 关于。
+    About,
+    /// 配置导入导出。
+    ConfigImportExport,
+    /// 重置与清理。
+    ResetAndCleanup,
+}
+
+impl SettingsEntry {
+    /// 全部入口（单测用来校验分组与标题的完整性）。
+    #[cfg(test)]
+    pub const ALL: [Self; 8] = [
+        Self::General,
+        Self::Appearance,
+        Self::Notifications,
+        Self::LayoutAndTabs,
+        Self::Shortcuts,
+        Self::About,
+        Self::ConfigImportExport,
+        Self::ResetAndCleanup,
+    ];
+
+    /// 中文标题。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::General => "常规",
+            Self::Appearance => "外观",
+            Self::Notifications => "通知",
+            Self::LayoutAndTabs => "布局与标签页",
+            Self::Shortcuts => "快捷键",
+            Self::About => "关于",
+            Self::ConfigImportExport => "配置导入导出",
+            Self::ResetAndCleanup => "重置与清理",
+        }
+    }
+
+    /// 卡片顶部的副标题说明。
+    pub fn page_description(self) -> &'static str {
+        match self {
+            Self::General => "启动行为、默认语言与基础偏好",
+            Self::Appearance => "选择应用中显示的颜色和字体",
+            Self::Notifications => "系统通知、免打扰时段与提示音",
+            Self::LayoutAndTabs => "默认视图、侧栏宽度与工作区布局",
+            Self::Shortcuts => "查看与自定义全局快捷键",
+            Self::About => "版本信息、诊断与更新",
+            Self::ConfigImportExport => "导入或导出当前配置",
+            Self::ResetAndCleanup => "恢复出厂设置与清理缓存",
+        }
+    }
+
+    /// 搜索关键词（含该页设置项的标题与常见叫法）。
+    pub fn keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::General => &["启动", "语言", "简体中文", "默认", "常规"],
+            Self::Appearance => &[
+                "颜色",
+                "模式",
+                "浅色",
+                "深色",
+                "跟随系统",
+                "主题",
+                "预设",
+                "强调色",
+                "背景色",
+                "前景色",
+                "字体",
+                "毛玻璃",
+                "侧栏",
+                "侧边栏",
+                "透明度",
+                "外观",
+                "vibrancy",
+            ],
+            Self::Notifications => &["通知", "提醒", "免打扰", "提示音", "横幅"],
+            Self::LayoutAndTabs => &[
+                "布局",
+                "标签页",
+                "视图模式",
+                "列表",
+                "网格",
+                "侧栏宽度",
+                "分屏",
+                "Dock",
+                "锁定",
+                "重置布局",
+            ],
+            Self::Shortcuts => &["快捷键", "键盘", "组合键", "绑定"],
+            Self::About => &["关于", "版本", "架构", "更新", "诊断", "协议", "仓库"],
+            Self::ConfigImportExport => &["配置", "导入", "导出", "备份", "JSON"],
+            Self::ResetAndCleanup => &["重置", "清理", "缓存", "恢复默认", "出厂"],
+        }
+    }
+
+    /// 所属分组（与 [`SettingsSection::entries`] 互为镜像，单测用来交叉校验）。
+    #[cfg(test)]
+    pub fn section(self) -> SettingsSection {
+        match self {
+            Self::ConfigImportExport | Self::ResetAndCleanup => SettingsSection::DataPrivacy,
+            _ => SettingsSection::Application,
+        }
+    }
+
+    /// 稳定 id 片段。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Appearance => "appearance",
+            Self::Notifications => "notifications",
+            Self::LayoutAndTabs => "layout-tabs",
+            Self::Shortcuts => "shortcuts",
+            Self::About => "about",
+            Self::ConfigImportExport => "config-io",
+            Self::ResetAndCleanup => "reset-cleanup",
+        }
+    }
+
+    /// 该页是否已在 Wave 3 落地。
+    pub fn is_implemented(self) -> bool {
+        matches!(self, Self::Appearance | Self::LayoutAndTabs | Self::About)
+    }
+
+    /// 尚未落地页面的说明文案。
+    pub fn placeholder_hint(self) -> &'static str {
+        match self {
+            Self::General => "常规设置将在后续 Wave 接入：启动行为、默认语言与基础偏好。",
+            Self::Notifications => "通知设置将在 Wave 4 接入系统通知后开放（免打扰时段与提示音）。",
+            Self::Shortcuts => "快捷键自定义将在后续 Wave 开放，目前仅支持 ⌘B 折叠侧边栏。",
+            Self::ConfigImportExport => {
+                "配置导入导出将在后续 Wave 开放；外观主题 JSON 已可在外观页导入与复制。"
+            }
+            Self::ResetAndCleanup => "重置与清理将在后续 Wave 开放；外观默认值已可在外观页重置。",
+            Self::Appearance | Self::LayoutAndTabs | Self::About => "",
+        }
+    }
+
+    /// 该页是否命中搜索关键词。
+    pub fn matches_query(self, query: &str) -> bool {
+        settings_query_matches(query, self.title(), self.keywords().iter().copied())
+    }
+}
+
+/// 关键词匹配：大小写不敏感，任一字段包含查询串即命中。
+///
+/// 空查询永远命中，这样清空搜索框就能恢复完整列表。
+pub fn settings_query_matches<'a>(
+    query: &str,
+    primary: &str,
+    extra: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    if primary.to_lowercase().contains(&query) {
+        return true;
+    }
+    extra
+        .into_iter()
+        .any(|candidate| candidate.to_lowercase().contains(&query))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{settings_query_matches, SettingsEntry, SettingsSection};
+
+    #[test]
+    fn every_entry_has_unique_title_and_key() {
+        let mut titles = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for entry in SettingsEntry::ALL {
+            assert!(titles.insert(entry.title()), "标题重复：{}", entry.title());
+            assert!(keys.insert(entry.key()), "key 重复：{}", entry.key());
+        }
+        assert_eq!(titles.len(), SettingsEntry::ALL.len());
+        assert_eq!(SettingsEntry::default(), SettingsEntry::Appearance);
+    }
+
+    #[test]
+    fn sections_cover_every_entry_exactly_once() {
+        let mut seen = BTreeSet::new();
+        for section in [SettingsSection::Application, SettingsSection::DataPrivacy] {
+            for entry in section.entries() {
+                assert!(seen.insert(entry.key()), "重复分组：{}", entry.key());
+                assert_eq!(entry.section(), section);
+            }
+        }
+        assert_eq!(seen.len(), SettingsEntry::ALL.len());
+    }
+
+    #[test]
+    fn search_keywords_filter_entries() {
+        assert!(SettingsEntry::Appearance.matches_query("字体"));
+        assert!(SettingsEntry::Appearance.matches_query("毛玻璃"));
+        assert!(SettingsEntry::LayoutAndTabs.matches_query("网格"));
+        assert!(!SettingsEntry::About.matches_query("毛玻璃"));
+        assert!(SettingsEntry::Appearance.matches_query("   "));
+        assert!(!settings_query_matches("不存在", "外观", ["字体"]));
+    }
+}

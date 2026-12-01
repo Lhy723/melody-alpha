@@ -38,6 +38,18 @@ use crate::workspace::panels::{build_panel_view, register_panels, PanelKind, Wor
 /// 序列化整棵布局树。
 pub const DOCK_SAVE_DEBOUNCE: Duration = Duration::from_millis(320);
 
+/// 启动时应该喂给 `resolve_startup_layout` 的快照。
+///
+/// `restore` 来自 `config.layout.restore_dock_layout`：关闭时即便配置里还留着
+/// 上一次的快照也不恢复，行为与「没有快照」完全一致（安装默认布局）。
+fn startup_snapshot(restore: bool, saved: Option<&str>) -> Option<&str> {
+    if restore {
+        saved
+    } else {
+        None
+    }
+}
+
 /// 默认布局左栏宽度。
 const DEFAULT_LIST_WIDTH: Pixels = px(300.);
 /// 默认布局底部标签组高度。
@@ -71,8 +83,13 @@ impl DockWorkspace {
         skin.set_close_button_visible(true, cx);
         skin.set_split_divider_line_visible(true, cx);
 
+        let restore_saved = app_state.read(cx).restore_dock_layout();
         let saved = app_state.read(cx).dock_layout_json().map(str::to_string);
-        match dock_layout_store::resolve_startup_layout(saved.as_deref()) {
+        let snapshot = startup_snapshot(restore_saved, saved.as_deref());
+        if !restore_saved && saved.is_some() {
+            tracing::debug!("已关闭「启动时恢复上次分屏布局」，本次使用默认布局");
+        }
+        match dock_layout_store::resolve_startup_layout(snapshot) {
             Ok(state) => {
                 let loaded = dock_area.update(cx, |area, cx| area.load(state, window, cx));
                 match loaded {
@@ -257,6 +274,14 @@ impl DockWorkspace {
     /// 锁定/解锁布局。
     fn toggle_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locked = !self.app_state.read(cx).layout_locked();
+        self.set_layout_locked(locked, window, cx);
+    }
+
+    /// 显式设置锁定状态（设置页「锁定布局」开关的转发目标）。
+    pub fn set_layout_locked(&mut self, locked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).layout_locked() == locked {
+            return;
+        }
         self.app_state
             .update(cx, |state, cx| state.set_layout_locked(locked, cx));
         self.dock_area
@@ -275,7 +300,7 @@ impl DockWorkspace {
     }
 
     /// 重置为默认布局。
-    fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.install_default_layout(window, cx);
         self.model
             .update(cx, |model, cx| model.push_activity("已重置为默认布局", cx));
@@ -420,5 +445,43 @@ impl Render for DockWorkspace {
                     .overflow_hidden()
                     .child(self.dock_area.clone()),
             )
+    }
+}
+
+// 逐个导入，避免把 gpui 的 `test` 属性宏带进测试模块。
+#[cfg(test)]
+mod tests {
+    use super::startup_snapshot;
+    use crate::workspace::dock_layout_store::{self, DockLayoutError};
+
+    /// 关闭「启动时恢复上次分屏布局」后，即使配置里仍有快照也必须走默认布局。
+    #[test]
+    fn disabling_restore_ignores_the_saved_snapshot() {
+        let saved = r#"{"version":1,"center":null}"#;
+
+        // 关闭开关：快照被丢弃，最终与“没有快照”走同一条默认布局分支。
+        let snapshot = startup_snapshot(false, Some(saved));
+        assert_eq!(snapshot, None);
+        assert!(matches!(
+            dock_layout_store::resolve_startup_layout(snapshot),
+            Err(DockLayoutError::Empty)
+        ));
+
+        // 打开开关：行为保持现状，快照会被送去解析（这份 JSON 不合法，
+        // 因此报的是解析错误而不是 Empty，说明“确实尝试恢复了”）。
+        let snapshot = startup_snapshot(true, Some(saved));
+        assert_eq!(snapshot, Some(saved));
+        assert!(!matches!(
+            dock_layout_store::resolve_startup_layout(snapshot),
+            Err(DockLayoutError::Empty)
+        ));
+
+        // 没有快照时两种开关设置都不会 panic。
+        assert_eq!(startup_snapshot(false, None), None);
+        assert_eq!(startup_snapshot(true, None), None);
+        assert!(matches!(
+            dock_layout_store::resolve_startup_layout(startup_snapshot(true, None)),
+            Err(DockLayoutError::Empty)
+        ));
     }
 }
