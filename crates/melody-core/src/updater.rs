@@ -328,7 +328,9 @@ fn build_backend(channel: UpdateChannel, _prefer_mock: bool) -> Box<dyn UpdaterS
 /// 否则 `vpk` 安装/更新过程中的 `--veloapp-*` 参数不会被处理。
 #[cfg(feature = "updater-velopack")]
 pub fn bootstrap_velopack() {
-    velopack::VelopackApp::build().run();
+    // 注意：这里必须走子模块转发。`updater.rs` 里声明了同名子模块 `velopack`，
+    // 直接写 `velopack::VelopackApp` 会被解析成本地模块而不是外部 crate。
+    velopack::bootstrap();
 }
 
 /// 未启用生产后端时是空操作（Mock / 占位后端不需要启动钩子）。

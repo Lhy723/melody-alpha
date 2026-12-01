@@ -175,14 +175,13 @@ impl AppState {
     /// 更新通知设置并安排防抖写盘。
     pub fn set_notification_settings(
         &mut self,
-        mut settings: NotificationSettings,
+        settings: NotificationSettings,
         cx: &mut Context<Self>,
     ) {
-        // 通知设置没有任何越界字段，这里只是保持一致的可变入口。
-        std::mem::swap(&mut self.config.notifications, &mut settings);
         if self.config.notifications == settings {
             return;
         }
+        self.config.notifications = settings;
         self.schedule_save(cx);
         cx.notify();
     }

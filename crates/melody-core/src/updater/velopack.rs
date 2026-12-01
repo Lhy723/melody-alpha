@@ -21,6 +21,12 @@ use super::{
     ReleaseInfo, UpdateChannel, UpdateState, UpdaterService, CURRENT_VERSION, UPDATE_FEED_ENV,
 };
 
+/// 生产后端的启动钩子：`VelopackApp` 必须在任何 UI / 配置加载之前运行，
+/// 否则 `vpk` 安装/更新过程中的 `--veloapp-*` 参数不会被处理。
+pub fn bootstrap() {
+    velopack::VelopackApp::build().run();
+}
+
 /// 默认更新源地址（可在 `Info.plist`/环境变量中覆盖）。
 pub const DEFAULT_FEED_BASE: &str = "https://updates.melody-alpha.dev";
 
