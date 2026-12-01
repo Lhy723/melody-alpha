@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     appearance::AppearanceSettings,
     layout::{clamp_sidebar_width, LayoutSettings},
+    updater::UpdateChannel,
 };
 
 /// 当前配置结构版本。
@@ -22,14 +23,18 @@ pub const CONFIG_TMP_FILE_NAME: &str = "config.json.tmp";
 /// 损坏配置的备份文件名。
 pub const CONFIG_BACKUP_FILE_NAME: &str = "config.json.bak";
 
-/// 通知设置（Wave 4 接入 `notify-rust` 时使用）。
+/// 通知设置（`notify-rust` + macOS `UNUserNotificationCenter`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationSettings {
-    /// 是否允许发送系统通知。
+    /// 是否允许发送系统通知（总开关）。
     pub enabled: bool,
     /// 任务/更新完成时是否提示。
     pub notify_on_complete: bool,
+    /// 静默模式：不播放提示音。
+    pub silent: bool,
+    /// 点击通知时是否唤起主窗口。
+    pub activate_on_click: bool,
 }
 
 impl Default for NotificationSettings {
@@ -37,17 +42,19 @@ impl Default for NotificationSettings {
         Self {
             enabled: true,
             notify_on_complete: true,
+            silent: false,
+            activate_on_click: true,
         }
     }
 }
 
-/// 自动更新设置（Wave 4 接入 Sparkle/Velopack 时使用）。
+/// 自动更新设置（`mock-updater` / `updater-velopack` 后端共用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdaterSettings {
     /// 启动后是否自动检查更新。
     pub auto_check: bool,
-    /// 更新通道标识。
+    /// 更新通道标识（`stable` / `beta`）。
     pub channel: String,
 }
 
@@ -55,22 +62,39 @@ impl Default for UpdaterSettings {
     fn default() -> Self {
         Self {
             auto_check: true,
-            channel: "stable".to_string(),
+            channel: UpdateChannel::Stable.id().to_string(),
         }
     }
 }
 
-/// 托盘设置（Wave 4 接入 `gpui-tray` 时使用）。
+impl UpdaterSettings {
+    /// 通道枚举（无法识别时回退到稳定版）。
+    pub fn channel_kind(&self) -> UpdateChannel {
+        UpdateChannel::from_id(&self.channel).unwrap_or_default()
+    }
+
+    /// 写入通道枚举。
+    pub fn set_channel_kind(&mut self, channel: UpdateChannel) {
+        self.channel = channel.id().to_string();
+    }
+}
+
+/// 托盘设置（`gpui-tray`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TraySettings {
     /// 是否显示系统托盘图标。
     pub enabled: bool,
+    /// 关闭主窗口时是否最小化到系统托盘（而不是退出应用）。
+    pub close_to_tray: bool,
 }
 
 impl Default for TraySettings {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            close_to_tray: true,
+        }
     }
 }
 
@@ -113,6 +137,10 @@ impl AppConfig {
         }
         self.appearance.sanitize();
         self.layout.sanitize();
+        // 未知通道一律回退到稳定版，避免更新服务读到脏数据。
+        if UpdateChannel::from_id(&self.updater.channel).is_none() {
+            self.updater.channel = UpdateChannel::Stable.id().to_string();
+        }
     }
 }
 
@@ -413,6 +441,48 @@ mod tests {
         assert!((loaded.layout.sidebar_width - 300.0).abs() < f32::EPSILON);
         assert_eq!(loaded.appearance, AppearanceSettings::default());
         assert_eq!(loaded.notifications, NotificationSettings::default());
+        Ok(())
+    }
+
+    #[test]
+    fn tray_settings_default_to_close_to_tray_and_persist() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+
+        let defaults = AppConfig::default();
+        assert!(defaults.tray.enabled, "默认显示托盘图标");
+        assert!(defaults.tray.close_to_tray, "默认关窗最小化到托盘");
+
+        let mut config = AppConfig::default();
+        config.tray.enabled = false;
+        config.tray.close_to_tray = false;
+        store.save(&config)?;
+
+        let loaded = store.read()?;
+        assert!(!loaded.tray.enabled);
+        assert!(!loaded.tray.close_to_tray, "关窗最小化开关必须持久化");
+
+        // 旧版配置文件里没有 tray.close_to_tray，必须回退到默认 true。
+        fs::write(store.config_path(), br#"{"tray":{"enabled":false}}"#)?;
+        let legacy = store.read()?;
+        assert!(!legacy.tray.enabled);
+        assert!(legacy.tray.close_to_tray);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_update_channel_is_normalized_to_stable() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        fs::write(
+            store.config_path(),
+            br#"{"updater":{"auto_check":false,"channel":"nightly"}}"#,
+        )?;
+
+        let loaded = store.read()?;
+        assert!(!loaded.updater.auto_check);
+        assert_eq!(loaded.updater.channel, "stable");
+        assert_eq!(loaded.updater.channel_kind(), crate::UpdateChannel::Stable);
         Ok(())
     }
 }

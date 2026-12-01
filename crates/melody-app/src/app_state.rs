@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use melody_core::{
     apply_sidebar_width, clamp_sidebar_width, AppConfig, AppearanceSettings, ConfigError,
-    ConfigStore, ContentViewMode,
+    ConfigStore, ContentViewMode, NotificationSettings, UpdateChannel,
 };
 
 /// 侧边栏宽度写盘防抖时长：拖动结束后静置这么久才落盘。
@@ -21,7 +21,6 @@ pub struct AppState {
     save_generation: u64,
     pending_save: Option<Task<()>>,
 }
-
 impl AppState {
     /// 用已加载的配置构造状态。
     pub fn new(store: ConfigStore, config: AppConfig) -> Self {
@@ -166,6 +165,85 @@ impl AppState {
     /// 立即把配置写入磁盘（退出前或需要确定性落盘时使用）。
     pub fn save_now(&self) -> Result<(), ConfigError> {
         self.store.save(&self.config)
+    }
+
+    /// 通知设置（快照；发送通知前取一次，避免在后台线程里碰 GPUI 状态）。
+    pub fn notification_settings(&self) -> NotificationSettings {
+        self.config.notifications.clone()
+    }
+
+    /// 更新通知设置并安排防抖写盘。
+    pub fn set_notification_settings(
+        &mut self,
+        mut settings: NotificationSettings,
+        cx: &mut Context<Self>,
+    ) {
+        // 通知设置没有任何越界字段，这里只是保持一致的可变入口。
+        std::mem::swap(&mut self.config.notifications, &mut settings);
+        if self.config.notifications == settings {
+            return;
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 「启动时自动检查更新」开关。
+    pub fn auto_check_updates(&self) -> bool {
+        self.config.updater.auto_check
+    }
+
+    /// 更新「启动时自动检查更新」开关。
+    pub fn set_auto_check_updates(&mut self, auto_check: bool, cx: &mut Context<Self>) {
+        if self.config.updater.auto_check == auto_check {
+            return;
+        }
+        self.config.updater.auto_check = auto_check;
+        self.schedule_save(cx);
+    }
+
+    /// 更新通道。
+    pub fn update_channel(&self) -> UpdateChannel {
+        self.config.updater.channel_kind()
+    }
+
+    /// 切换更新通道（会安排写盘，调用方另外驱动 `UpdateController`）。
+    pub fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        if self.config.updater.channel_kind() == channel {
+            return;
+        }
+        self.config.updater.set_channel_kind(channel);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 是否显示系统托盘图标。
+    pub fn tray_enabled(&self) -> bool {
+        self.config.tray.enabled
+    }
+
+    /// 切换「显示系统托盘图标」。（图标显隐由调用方同步到 `gpui-tray`。）
+    pub fn set_tray_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.tray.enabled == enabled {
+            return;
+        }
+        self.config.tray.enabled = enabled;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 关闭主窗口时是否最小化到系统托盘。
+    pub fn close_to_tray(&self) -> bool {
+        self.config.tray.close_to_tray
+    }
+
+    /// 切换「关闭主窗口时最小化到系统托盘」。
+    pub fn set_close_to_tray(&mut self, close_to_tray: bool, cx: &mut Context<Self>) {
+        if self.config.tray.close_to_tray == close_to_tray {
+            return;
+        }
+        self.config.tray.close_to_tray = close_to_tray;
+        self.schedule_save(cx);
+        cx.notify();
     }
 
     /// 安排一次防抖写盘：新一轮操作会取消上一轮尚未触发的任务。

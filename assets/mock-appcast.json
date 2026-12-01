@@ -1,0 +1,21 @@
+{
+  "generated_at": "2026-01-08T10:00:00Z",
+  "releases": [
+    {
+      "version": "0.2.0",
+      "channel": "stable",
+      "published_at": "2026-01-08",
+      "size_bytes": 50331648,
+      "download_url": "https://updates.melody-alpha.dev/stable/MelodyAlpha-0.2.0-macos-arm64.zip",
+      "notes": "- 新增系统托盘：关闭主窗口后驻留菜单栏，可一键唤起\n- 新增原生系统通知：打包签名后走 UNUserNotificationCenter\n- 新增自动更新状态机：检查 → 更新日志 → 下载进度 → 立即重启\n- 修复：切换外观预设时侧栏毛玻璃偶发闪白"
+    },
+    {
+      "version": "0.3.0-beta.1",
+      "channel": "beta",
+      "published_at": "2026-01-12",
+      "size_bytes": 51380224,
+      "download_url": "https://updates.melody-alpha.dev/beta/MelodyAlpha-0.3.0-beta.1-macos-arm64.zip",
+      "notes": "- 实验：通知点击唤起主窗口\n- 实验：托盘菜单显示更新状态角标\n- 已知问题：Beta 通道不提供增量更新包"
+    }
+  ]
+}

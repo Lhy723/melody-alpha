@@ -1,0 +1,287 @@
+//! 系统托盘（`gpui-tray`，复用 GPUI 主事件循环）。
+//!
+//! 关键约束（Wave 4 红线）：
+//!
+//! - 进程必须以 [`gpui_kit::QuitMode::Explicit`] 运行（见 `main.rs`），否则关闭
+//!   最后一个窗口会直接结束进程，托盘会跟着消失；
+//! - 关闭主窗口时由 `Window::on_window_should_close` 拦下并 `cx.hide()`，
+//!   而不是真的关窗（关掉之后就无法再唤起了）；
+//! - 托盘图标必须是 macOS 模板图（黑色 + alpha，`template = true`），
+//!   才能自动适配浅色/深色菜单栏与选中态。
+
+use gpui_kit::*;
+use gpui_tray::{Icon as TrayIcon, Tray};
+
+use crate::app_state::AppState;
+use crate::services::AppServices;
+use crate::settings::SettingsEntry;
+
+/// 托盘图标（22pt 模板图，@2x 位图）。
+const TRAY_ICON_2X: &[u8] = include_bytes!("../../../assets/icons/tray-template@2x.png");
+
+// 托盘菜单触发的 GPUI Action。
+gpui_kit::actions!(
+    melody_tray,
+    [
+        ToggleMainWindow,
+        OpenSettings,
+        SendTestNotification,
+        CheckForUpdates,
+        QuitApp
+    ]
+);
+
+/// 托盘安装错误。
+#[derive(Debug, thiserror::Error)]
+pub enum TrayError {
+    /// 系统托盘创建失败。
+    #[error("创建系统托盘失败：{0}")]
+    Build(#[from] gpui_tray::Error),
+    /// 全局服务尚未注册（`AppServices` 必须在窗口创建后注册）。
+    #[error("托盘安装前必须已注册 AppServices")]
+    MissingServices,
+}
+
+/// 安装系统托盘并注册菜单动作。
+///
+/// 必须在主窗口创建之后调用：菜单动作需要 `AppServices` 里的窗口句柄与 Shell。
+pub fn install(cx: &mut App) -> Result<(), TrayError> {
+    if AppServices::get(cx).is_none() {
+        return Err(TrayError::MissingServices);
+    }
+
+    let mut builder = Tray::builder()
+        .tooltip("Melody Alpha — 本地优先的桌面工作空间")
+        .menu(build_menu);
+
+    if let Some(icon) = build_icon(cx) {
+        builder = builder.icon(icon);
+    }
+
+    let tray = builder.build(cx)?;
+
+    if let Some(services) = cx.try_global::<AppServices>() {
+        services.tray.replace(Some(tray));
+    }
+
+    register_actions(cx);
+    tracing::info!("系统托盘已就绪");
+    Ok(())
+}
+
+/// 注册托盘菜单对应的全局动作监听。
+fn register_actions(cx: &mut App) {
+    cx.on_action(|_: &ToggleMainWindow, cx: &mut App| toggle_main_window(cx))
+        .on_action(|_: &OpenSettings, cx: &mut App| open_settings(cx))
+        .on_action(|_: &SendTestNotification, cx: &mut App| send_test_notification(cx))
+        .on_action(|_: &CheckForUpdates, cx: &mut App| check_for_updates(cx))
+        .on_action(|_: &QuitApp, cx: &mut App| quit(cx));
+}
+
+/// 构造模板托盘图标；PNG 解码失败时退回程序化绘制的等价图形。
+fn build_icon(cx: &App) -> Option<TrayIcon> {
+    let image = Image::from_bytes(ImageFormat::Png, TRAY_ICON_2X.to_vec());
+    let builder = TrayIcon::from_gpui(&image, cx);
+    #[cfg(target_os = "macos")]
+    let builder = builder.scale_factor(2.0).template(true);
+
+    match builder.build() {
+        Ok(icon) => Some(icon),
+        Err(error) => {
+            tracing::warn!(%error, "托盘模板图标解码失败，改用程序化绘制的图标");
+            fallback_icon()
+        }
+    }
+}
+
+/// 程序化绘制的兜底图标：44×44（@2x）三根竖条，语义等价于模板图。
+fn fallback_icon() -> Option<TrayIcon> {
+    const SIZE: u32 = 44;
+    const BARS: [(u32, u32); 3] = [(9, 10), (18, 20), (29, 10)];
+
+    let mut rgba = vec![0_u8; (SIZE * SIZE * 4) as usize];
+    for (x, height) in BARS {
+        let top = (SIZE - height) / 2;
+        for y in top..top + height {
+            for dx in 0..3 {
+                let offset = (((y * SIZE) + x + dx) * 4) as usize;
+                rgba[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+
+    let builder = TrayIcon::from_rgba(rgba, SIZE, SIZE);
+    #[cfg(target_os = "macos")]
+    let builder = builder.scale_factor(2.0).template(true);
+
+    match builder.build() {
+        Ok(icon) => Some(icon),
+        Err(error) => {
+            // 尺寸与像素数自洽，正常不会失败；仍然只降级不 panic。
+            tracing::error!(%error, "兜底托盘图标构造失败，本次不显示托盘图标");
+            None
+        }
+    }
+}
+
+/// 托盘菜单。每次菜单动作后 `gpui-tray` 会重新调用本函数刷新状态。
+fn build_menu(cx: &mut App) -> Vec<MenuItem> {
+    let version = env!("CARGO_PKG_VERSION");
+    let update_summary = AppServices::get(cx).map(|services| {
+        let controller = services.updater.read(cx);
+        format!("更新：{}", controller.state().message())
+    });
+
+    let mut items = vec![
+        MenuItem::action(format!("Melody Alpha v{version}"), NoAction).disabled(true),
+        MenuItem::separator(),
+        MenuItem::action("显示 / 隐藏主窗口", ToggleMainWindow),
+        MenuItem::action("快速打开设置…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::action("发送测试通知", SendTestNotification),
+        MenuItem::action("检查更新…", CheckForUpdates),
+    ];
+
+    if let Some(summary) = update_summary {
+        items.push(MenuItem::action(summary, NoAction).disabled(true));
+    }
+
+    items.push(MenuItem::separator());
+    items.push(MenuItem::action("退出 Melody Alpha", QuitApp));
+    items
+}
+
+/// 显示主窗口（并唤起应用）。
+pub fn show_main_window(cx: &mut App) {
+    let handle = {
+        let Some(services) = cx.try_global::<AppServices>() else {
+            return;
+        };
+        services.window_hidden.set(false);
+        services.main_window.get()
+    };
+
+    cx.activate(true);
+    let Some(handle) = handle else {
+        return;
+    };
+    if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+        tracing::warn!(%error, "唤起主窗口失败");
+    }
+}
+
+/// 隐藏主窗口（应用继续在托盘常驻）。
+pub fn hide_main_window(cx: &mut App) {
+    if let Some(services) = cx.try_global::<AppServices>() {
+        services.window_hidden.set(true);
+    }
+    cx.hide();
+}
+
+/// 显示 / 隐藏主窗口。
+///
+/// 判定「当前是隐藏态」有两个来源：我们自己记录的 `window_hidden`（红点关闭 /
+/// 托盘隐藏），以及系统层面的「没有活动窗口」（`⌘H` 隐藏应用、切换到其他 App）。
+/// 后者也应当视作隐藏，否则第一次点托盘只会「再隐藏一次」。
+pub fn toggle_main_window(cx: &mut App) {
+    let hidden = cx
+        .try_global::<AppServices>()
+        .map(|services| services.window_hidden.get())
+        .unwrap_or(false);
+    let no_active_window = cx.active_window().is_none();
+
+    if hidden || no_active_window {
+        show_main_window(cx);
+    } else {
+        hide_main_window(cx);
+    }
+}
+
+/// 显示 / 隐藏托盘图标（设置页「显示系统托盘图标」开关）。
+pub fn set_tray_visible(visible: bool, cx: &mut App) {
+    let Some(services) = cx.try_global::<AppServices>() else {
+        return;
+    };
+    let tray = services.tray.borrow().clone();
+    let Some(tray) = tray else {
+        tracing::debug!("托盘图标尚未创建，跳过可见性切换");
+        return;
+    };
+
+    if let Err(error) = tray.set_visible(visible, cx) {
+        tracing::warn!(%error, visible, "切换托盘图标可见性失败");
+    }
+}
+
+/// 唤醒窗口并路由到设置页。
+fn open_settings(cx: &mut App) {
+    show_main_window(cx);
+    let Some(shell) = shell_entity(cx) else {
+        tracing::warn!("Shell 尚未就绪，无法跳转到设置页");
+        return;
+    };
+
+    shell.update(cx, |shell, cx| {
+        shell.open_settings_entry(SettingsEntry::General, cx);
+    });
+}
+
+/// 发送一条测试通知（打包环境走系统通知中心，裸二进制降级为应用内 Toast）。
+fn send_test_notification(cx: &mut App) {
+    crate::services::send_test_notification(cx);
+}
+
+/// 检查更新：唤起窗口 → 跳到关于页 → 触发检查。
+fn check_for_updates(cx: &mut App) {
+    show_main_window(cx);
+
+    let Some(services) = cx.try_global::<AppServices>() else {
+        return;
+    };
+    let updater = services.updater.clone();
+    let shell = shell_entity(cx);
+
+    if let Some(shell) = shell {
+        shell.update(cx, |shell, cx| {
+            shell.open_settings_entry(SettingsEntry::About, cx);
+        });
+    }
+
+    updater.update(cx, |controller, cx| controller.check(cx));
+}
+
+/// 取当前 Shell 实体。
+fn shell_entity(cx: &App) -> Option<Entity<crate::shell::ShellView>> {
+    AppServices::get(cx)?.shell_entity()
+}
+
+/// 真正退出：先关掉托盘图标，再结束进程。
+fn quit(cx: &mut App) {
+    let tray = cx
+        .try_global::<AppServices>()
+        .and_then(|services| services.tray.borrow_mut().take());
+
+    if let Some(tray) = tray {
+        if let Err(error) = tray.close(cx) {
+            tracing::warn!(%error, "关闭托盘图标失败");
+        }
+    }
+
+    tracing::info!("从托盘菜单退出 Melody Alpha");
+    cx.quit();
+}
+
+/// 注册「关闭窗口时最小化到托盘」拦截器。
+///
+/// 返回 `false` 表示「不要关窗」，此时应用继续在托盘常驻；返回 `true` 时窗口
+/// 真的关闭，`main.rs` 里的 `on_window_closed` 会随后结束进程。
+pub fn install_close_to_tray(window: &mut Window, cx: &mut App, app_state: Entity<AppState>) {
+    window.on_window_should_close(cx, move |_window, cx| {
+        if !app_state.read(cx).close_to_tray() {
+            return true;
+        }
+        hide_main_window(cx);
+        tracing::debug!("已拦截关闭按钮：主窗口隐藏到托盘");
+        false
+    });
+}

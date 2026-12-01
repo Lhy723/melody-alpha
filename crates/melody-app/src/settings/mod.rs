@@ -13,7 +13,9 @@
 
 pub mod about_page;
 pub mod appearance_page;
+pub mod general_page;
 pub mod layout_page;
+pub mod notification_page;
 pub mod settings_view;
 
 use std::rc::Rc;
@@ -285,7 +287,19 @@ impl SettingsEntry {
     /// 搜索关键词（含该页设置项的标题与常见叫法）。
     pub fn keywords(self) -> &'static [&'static str] {
         match self {
-            Self::General => &["启动", "语言", "简体中文", "默认", "常规"],
+            Self::General => &[
+                "常规",
+                "托盘",
+                "菜单栏",
+                "关闭窗口",
+                "最小化",
+                "驻留",
+                "启动",
+                "自动检查更新",
+                "更新通道",
+                "稳定版",
+                "测试版",
+            ],
             Self::Appearance => &[
                 "颜色",
                 "模式",
@@ -305,7 +319,19 @@ impl SettingsEntry {
                 "外观",
                 "vibrancy",
             ],
-            Self::Notifications => &["通知", "提醒", "免打扰", "提示音", "横幅"],
+            Self::Notifications => &[
+                "通知",
+                "系统通知",
+                "提醒",
+                "静默",
+                "免打扰",
+                "提示音",
+                "权限",
+                "测试通知",
+                "横幅",
+                "打包",
+                "Bundle",
+            ],
             Self::LayoutAndTabs => &[
                 "布局",
                 "标签页",
@@ -348,22 +374,31 @@ impl SettingsEntry {
         }
     }
 
-    /// 该页是否已在 Wave 3 落地。
+    /// 该页是否已落地。
     pub fn is_implemented(self) -> bool {
-        matches!(self, Self::Appearance | Self::LayoutAndTabs | Self::About)
+        matches!(
+            self,
+            Self::General
+                | Self::Appearance
+                | Self::Notifications
+                | Self::LayoutAndTabs
+                | Self::About
+        )
     }
 
     /// 尚未落地页面的说明文案。
     pub fn placeholder_hint(self) -> &'static str {
         match self {
-            Self::General => "常规设置将在后续 Wave 接入：启动行为、默认语言与基础偏好。",
-            Self::Notifications => "通知设置将在 Wave 4 接入系统通知后开放（免打扰时段与提示音）。",
             Self::Shortcuts => "快捷键自定义将在后续 Wave 开放，目前仅支持 ⌘B 折叠侧边栏。",
             Self::ConfigImportExport => {
                 "配置导入导出将在后续 Wave 开放；外观主题 JSON 已可在外观页导入与复制。"
             }
             Self::ResetAndCleanup => "重置与清理将在后续 Wave 开放；外观默认值已可在外观页重置。",
-            Self::Appearance | Self::LayoutAndTabs | Self::About => "",
+            Self::General
+            | Self::Appearance
+            | Self::Notifications
+            | Self::LayoutAndTabs
+            | Self::About => "",
         }
     }
 

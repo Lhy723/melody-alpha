@@ -15,7 +15,7 @@ use gpui_kit::component::{
     v_flex, ResizableState, StyledExt as _,
 };
 use gpui_kit::*;
-use melody_core::{ConfigError, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
+use melody_core::{ConfigError, NotificationSettings, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 
 use crate::app_state::AppState;
 use crate::settings::settings_view::SettingsView;
@@ -233,6 +233,22 @@ impl ShellView {
     /// 供 `main.rs` 在窗口创建后聚焦壳层。
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    /// 通知设置快照（托盘「发送测试通知」需要它）。
+    pub fn notification_settings(&self, cx: &App) -> NotificationSettings {
+        self.app_state.read(cx).notification_settings()
+    }
+
+    /// 外部入口（托盘菜单 / 快捷键）跳转到指定设置页。
+    ///
+    /// 与侧栏点击走同一条路由逻辑，但允许在非设置路由时直接指定分组。
+    pub fn open_settings_entry(&mut self, entry: SettingsEntry, cx: &mut Context<Self>) {
+        self.active_settings = entry;
+        self.settings_view
+            .update(cx, |view, cx| view.set_entry(entry, cx));
+        self.navigate_to(ShellRoute::Settings, cx);
+        cx.notify();
     }
 
     /// 退出前的最终落盘：先把 Dock 布局刷进内存配置，再同步写盘。

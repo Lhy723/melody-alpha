@@ -1,24 +1,28 @@
 //! 「关于」设置页。
 //!
 //! 居中展示应用标识、版本号（`CARGO_PKG_VERSION`）、构建目标架构、协议与仓库
-//! 链接；下方是「检查更新」按钮与状态文案（Wave 3 只绑定
-//! [`melody_core::UpdaterService`] 的占位实现，Wave 4 换成真实更新流），
-//! 以及一键复制诊断信息的剪贴板按钮。
+//! 链接；下方是完整的自动更新交互闭环（Wave 4）：
+//!
+//! `检查更新 → 发现新版本 → 更新日志 Dialog → 下载进度条 → 立即重启更新`。
+//!
+//! 更新状态由全局 [`crate::services::UpdateController`] 持有（后台线程执行，
+//! 前台轮询回推），本页只做呈现与触发，绝不阻塞渲染线程。
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-    StyledExt as _,
+    h_flex,
+    progress::Progress,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use melody_core::{
-    accent_name, font_label, AppearanceSettings, PlaceholderUpdater, UpdaterService,
-};
+use melody_core::{UpdateChannel, UpdateState};
 
 use crate::app_state::AppState;
-use crate::settings::{setting_row, settings_group};
+use crate::services::AppServices;
+use crate::settings::{hint_line, setting_row, settings_group};
 
 /// 项目仓库地址（仓库尚未配置远端时的公开地址）。
 pub const REPOSITORY_URL: &str = "https://github.com/melody-alpha/melody-alpha";
@@ -64,10 +68,10 @@ fn target_vendor() -> &'static str {
 }
 
 /// 「复制诊断信息」写进剪贴板的内容。
-pub fn diagnostics_summary(appearance: &AppearanceSettings, dark: bool) -> String {
+pub fn diagnostics_summary(appearance: &melody_core::AppearanceSettings, dark: bool) -> String {
     let preset = appearance.resolved_preset();
-    let font = font_label(&appearance.font_family).unwrap_or(&appearance.font_family);
-    let accent = accent_name(&appearance.accent_hex).unwrap_or("自定义");
+    let font = melody_core::font_label(&appearance.font_family).unwrap_or(&appearance.font_family);
+    let accent = melody_core::accent_name(&appearance.accent_hex).unwrap_or("自定义");
     let mode_tone = if dark { "深色" } else { "浅色" };
     let vibrancy = if appearance.sidebar_vibrancy {
         format!(
@@ -89,7 +93,8 @@ pub fn diagnostics_summary(appearance: &AppearanceSettings, dark: bool) -> Strin
          背景色：{background}\n\
          前景色：{foreground}\n\
          字体：{font}\n\
-         侧栏毛玻璃：{vibrancy}",
+         侧栏毛玻璃：{vibrancy}\n\
+         更新后端：{backend}",
         version = env!("CARGO_PKG_VERSION"),
         target = build_target(),
         os = std::env::consts::OS,
@@ -103,36 +108,123 @@ pub fn diagnostics_summary(appearance: &AppearanceSettings, dark: bool) -> Strin
         foreground = appearance.foreground_hex,
         font = font,
         vibrancy = vibrancy,
+        backend = default_update_backend(),
     )
 }
 
-/// 关于页。
+/// 当前编译进来的默认更新后端名称（用于诊断信息与关于页展示）。
+pub fn default_update_backend() -> &'static str {
+    if cfg!(feature = "updater-velopack") {
+        "velopack"
+    } else {
+        "mock-updater"
+    }
+}
+
+/// 「关于」设置页。
 pub struct AboutPage {
     app_state: Entity<AppState>,
-    updater: Box<dyn UpdaterService>,
-    notice: Option<SharedString>,
-    _app_state_observation: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl AboutPage {
-    /// 构造关于页；Wave 3 使用占位更新服务。
+    /// 构造关于页；更新能力来自全局 `AppServices`。
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let app_state_observation = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let mut subscriptions = vec![cx.observe(&app_state, |_, _, cx| cx.notify())];
+
+        if let Some(services) = AppServices::get(cx) {
+            let controller = services.updater.clone();
+            subscriptions.push(cx.observe(&controller, |_, _, cx| cx.notify()));
+        }
 
         Self {
             app_state,
-            updater: Box::new(PlaceholderUpdater::new()),
-            notice: None,
-            _app_state_observation: app_state_observation,
+            _subscriptions: subscriptions,
         }
     }
 
-    /// 「检查更新」：Wave 3 只跑占位状态机，永远回报「当前已是最新版本」。
+    /// 取更新控制器实体。
+    fn controller(&self, cx: &App) -> Option<Entity<crate::services::UpdateController>> {
+        AppServices::get(cx).map(|services| services.updater.clone())
+    }
+
+    /// 更新状态快照。
+    fn update_snapshot(&self, cx: &App) -> UpdateSnapshot {
+        match self.controller(cx) {
+            Some(controller) => {
+                let controller = controller.read(cx);
+                UpdateSnapshot {
+                    backend: controller.backend_name(),
+                    state: controller.state().clone(),
+                    release: controller.release().cloned(),
+                    notice: controller.notice().cloned(),
+                    channel: controller.channel(),
+                }
+            }
+            None => UpdateSnapshot {
+                backend: default_update_backend(),
+                state: UpdateState::initial(),
+                release: None,
+                notice: None,
+                channel: UpdateChannel::default(),
+            },
+        }
+    }
+
+    /// 检查更新。
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        let state = self.updater.check_for_updates();
-        tracing::debug!(?state, "占位更新检查完成");
-        self.notice = None;
-        cx.notify();
+        if let Some(controller) = self.controller(cx) {
+            controller.update(cx, |controller, cx| controller.check(cx));
+        }
+    }
+
+    /// 下载更新包。
+    fn download(&mut self, cx: &mut Context<Self>) {
+        if let Some(controller) = self.controller(cx) {
+            controller.update(cx, |controller, cx| controller.download(cx));
+        }
+    }
+
+    /// 重启安装。
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(controller) = self.controller(cx) {
+            controller.update(cx, |controller, cx| controller.restart_to_install(cx));
+        }
+    }
+
+    /// 更新日志弹窗（`gpui-component` Dialog）。
+    fn show_update_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(release) = self.update_snapshot(cx).release else {
+            return;
+        };
+        let lines = release.note_lines();
+        let version = release.version.clone();
+        let published = release
+            .published_at
+            .clone()
+            .unwrap_or_else(|| "未知日期".to_string());
+        let size = release.size_label();
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let muted = cx.theme().muted_foreground;
+
+            dialog
+                .title(format!("更新日志 · v{version}"))
+                .w(px(520.))
+                .child(
+                    v_flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("发布：{published} · 安装包体积：{size}")),
+                        )
+                        .child(v_flex().gap(px(6.)).children(
+                            lines.iter().map(|line| div().text_sm().child(line.clone())),
+                        )),
+                )
+        });
     }
 
     /// 应用图标块（暂无 .icns 资源，用主题色 + 图标合成）。
@@ -169,46 +261,137 @@ impl AboutPage {
             .into_any_element()
     }
 
-    /// 操作行：检查更新 + 复制诊断信息。
-    fn render_actions(&self, diagnostics: String, cx: &mut Context<Self>) -> AnyElement {
+    /// 更新操作行：检查 / 下载 / 重启 / 更新日志。
+    fn render_update_actions(
+        &self,
+        snapshot: &UpdateSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = &snapshot.state;
+        let busy = state.is_busy();
+        let can_download = matches!(state, UpdateState::Available(_));
+        let can_restart = matches!(state, UpdateState::ReadyToRestart(_));
+        let has_release = snapshot.release.is_some();
         let page = cx.entity().downgrade();
-        let status = self.updater.state().message();
-        let checking = self.updater.state().is_checking();
-        let muted = cx.theme().muted_foreground;
 
-        let check_button = Button::new("about-check-updates")
-            .primary()
-            .small()
-            .label("检查更新")
-            .icon(Icon::new(IconName::RefreshCw).size_4())
-            .loading(checking)
-            .disabled(checking)
-            .on_click(move |_, _, cx| {
-                let _ = page.update(cx, |page, cx| page.check_for_updates(cx));
-            });
+        let check_button = {
+            let page = page.clone();
+            Button::new("about-check-updates")
+                .primary()
+                .small()
+                .label(if matches!(state, UpdateState::Idle) {
+                    "检查更新"
+                } else {
+                    "重新检查"
+                })
+                .icon(Icon::new(IconName::RefreshCw).size_4())
+                .loading(state.is_checking())
+                .disabled(busy)
+                .on_click(move |_, _, cx| {
+                    let _ = page.update(cx, |page, cx| page.check_for_updates(cx));
+                })
+        };
+
+        let download_button = {
+            let page = page.clone();
+            Button::new("about-download-update")
+                .outline()
+                .small()
+                .label("下载更新")
+                .icon(Icon::new(IconName::ArrowDown).size_4())
+                .disabled(!can_download || busy)
+                .on_click(move |_, _, cx| {
+                    let _ = page.update(cx, |page, cx| page.download(cx));
+                })
+        };
+
+        let restart_button = {
+            let page = page.clone();
+            Button::new("about-restart-update")
+                .primary()
+                .small()
+                .label("立即重启更新")
+                .icon(Icon::new(IconName::RotateCw).size_4())
+                .disabled(!can_restart)
+                .on_click(move |_, _, cx| {
+                    let _ = page.update(cx, |page, cx| page.restart(cx));
+                })
+        };
+
+        let notes_button = {
+            let page = page.clone();
+            Button::new("about-update-notes")
+                .ghost()
+                .small()
+                .label("查看更新日志")
+                .icon(Icon::new(IconName::FileText).size_4())
+                .disabled(!has_release)
+                .on_click(move |_, window, cx| {
+                    let _ = page.update(cx, |page, cx| page.show_update_notes(window, cx));
+                })
+        };
+
+        h_flex()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .child(check_button)
+            .when(
+                can_download || matches!(state, UpdateState::Downloading { .. }),
+                |this| this.child(download_button),
+            )
+            .when(can_restart, |this| this.child(restart_button))
+            .when(has_release, |this| this.child(notes_button))
+            .into_any_element()
+    }
+
+    /// 状态行 + 下载进度条。
+    fn render_update_status(&self, snapshot: &UpdateSnapshot, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let success = theme.success;
+        let warning = theme.warning;
+        let danger = theme.danger;
+
+        let color = match snapshot.state {
+            UpdateState::Error(_) => danger,
+            UpdateState::Available(_) | UpdateState::ReadyToRestart(_) => warning,
+            UpdateState::UpToDate { .. } => success,
+            _ => muted,
+        };
 
         v_flex()
+            .w_full()
             .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(check_button)
-                    .child(
-                        Clipboard::new("about-copy-diagnostics")
-                            .label("复制诊断信息")
-                            .value(diagnostics)
-                            .small()
-                            .tooltip("复制版本、系统、GPUI Kit 版本与当前主题配置"),
-                    ),
+                div()
+                    .text_xs()
+                    .text_color(color)
+                    .child(snapshot.state.message()),
             )
-            .child(div().text_xs().text_color(muted).child(status))
-            .when_some(self.notice.clone(), |this, notice| {
-                this.child(div().text_xs().text_color(muted).child(notice))
+            .when_some(snapshot.state.progress(), |this, progress| {
+                this.child(
+                    div()
+                        .w(px(320.))
+                        .child(Progress::new("about-update-progress").value(progress * 100.)),
+                )
+            })
+            .when_some(snapshot.notice.clone(), |this, notice| {
+                this.child(hint_line(notice, muted))
             })
             .into_any_element()
     }
+}
+
+/// 更新状态快照（渲染期一次性取好，避免长借用）。
+#[derive(Debug, Clone)]
+struct UpdateSnapshot {
+    backend: &'static str,
+    state: UpdateState,
+    release: Option<melody_core::ReleaseInfo>,
+    notice: Option<SharedString>,
+    channel: UpdateChannel,
 }
 
 impl Render for AboutPage {
@@ -218,9 +401,19 @@ impl Render for AboutPage {
         let diagnostics = diagnostics_summary(&appearance, dark);
         let theme_note = format!("主题预设：{}", appearance.resolved_preset().title);
 
+        let snapshot = self.update_snapshot(cx);
+        let backend = snapshot.backend;
+        let channel_title = snapshot.channel.title().to_string();
+        let release_version = snapshot
+            .release
+            .as_ref()
+            .map(|release| release.version.clone())
+            .unwrap_or_else(|| "—".to_string());
+
         let icon = self.render_icon(cx);
         let repository = self.render_repository_link(cx);
-        let actions = self.render_actions(diagnostics, cx);
+        let update_actions = self.render_update_actions(&snapshot, cx);
+        let update_status = self.render_update_status(&snapshot, cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
 
@@ -242,57 +435,85 @@ impl Render for AboutPage {
                             .text_color(muted)
                             .child(format!("{APP_TAGLINE} · v{}", env!("CARGO_PKG_VERSION"))),
                     )
-                    .child(actions),
+                    .child(update_actions)
+                    .child(update_status),
             )
+            .child(div().w_full().max_w(px(520.)).child(settings_group(
+                "自动更新",
+                Some("发现新版本后可查看更新日志、下载并在重启后完成安装"),
+                vec![
+                    setting_row(
+                        "更新后端",
+                        "由 Cargo feature 决定：mock-updater 仅用于离线演示",
+                        div().text_sm().child(backend).into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "更新通道",
+                        "可在「设置 → 常规」中切换",
+                        div().text_sm().child(channel_title).into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "最新可用版本",
+                        "检查更新后显示",
+                        div().text_sm().child(release_version).into_any_element(),
+                        cx,
+                    ),
+                ],
+                cx,
+            )))
             .child(div().w_full().max_w(px(520.)).child(settings_group(
                 "应用信息",
                 Some("用于反馈问题与排错的环境信息"),
                 vec![
-                        setting_row(
-                            "版本",
-                            "读取 Cargo 包版本号",
-                            div().text_sm().child(env!("CARGO_PKG_VERSION")).into_any_element(),
-                            cx,
-                        ),
-                        setting_row(
-                            "构建目标",
-                            "编译该二进制时的目标架构三元组",
-                            div().text_sm().child(build_target()).into_any_element(),
-                            cx,
-                        ),
-                        setting_row(
-                            "GPUI Kit",
-                            "界面组件库版本",
-                            div().text_sm().child(GPUI_KIT_VERSION).into_any_element(),
-                            cx,
-                        ),
-                        setting_row(
-                            "开源协议",
-                            "本项目以该协议开源发布",
-                            div().text_sm().child(LICENSE).into_any_element(),
-                            cx,
-                        ),
-                        setting_row(
-                            "仓库",
-                            "点击用系统默认浏览器打开项目主页",
-                            repository,
-                            cx,
-                        ),
-                        setting_row(
-                            "当前主题",
-                            "摘要会随复制诊断信息一起写入剪贴板",
-                            div().text_sm().child(theme_note).into_any_element(),
-                            cx,
-                        ),
-                    ],
+                    setting_row(
+                        "版本",
+                        "读取 Cargo 包版本号",
+                        div().text_sm().child(env!("CARGO_PKG_VERSION")).into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "构建目标",
+                        "编译该二进制时的目标架构三元组",
+                        div().text_sm().child(build_target()).into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "GPUI Kit",
+                        "界面组件库版本",
+                        div().text_sm().child(GPUI_KIT_VERSION).into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "开源协议",
+                        "本项目以该协议开源发布",
+                        div().text_sm().child(LICENSE).into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "仓库",
+                        "点击用系统默认浏览器打开项目主页",
+                        repository,
+                        cx,
+                    ),
+                    setting_row(
+                        "当前主题",
+                        "摘要会随复制诊断信息一起写入剪贴板",
+                        div().text_sm().child(theme_note).into_any_element(),
+                        cx,
+                    ),
+                ],
                 cx,
             )))
             .child(
-                div()
-                    .max_w(px(520.))
-                    .text_xs()
-                    .text_color(muted)
-                    .child("更新通道将在 Wave 4 接入真实 / Mock 更新流，当前为占位状态。"),
+                h_flex().items_center().child(
+                    Clipboard::new("about-copy-diagnostics")
+                        .label("复制诊断信息")
+                        .value(diagnostics)
+                        .small()
+                        .tooltip("复制版本、系统、GPUI Kit 版本、主题配置与更新后端"),
+                ),
             )
     }
 }
@@ -300,7 +521,10 @@ impl Render for AboutPage {
 /// 说明：逐个导入，避免把 gpui 的 `test` 属性宏带进测试模块。
 #[cfg(test)]
 mod tests {
-    use super::{build_target, diagnostics_summary, target_os, target_vendor, REPOSITORY_URL};
+    use super::{
+        build_target, default_update_backend, diagnostics_summary, target_os, target_vendor,
+        REPOSITORY_URL,
+    };
     use melody_core::AppearanceSettings;
 
     #[test]
@@ -338,6 +562,7 @@ mod tests {
         assert!(summary.contains("默认简约"));
         assert!(summary.contains("78%"), "默认侧栏透明度应写进摘要");
         assert!(summary.contains("浅色"));
+        assert!(summary.contains(default_update_backend()));
 
         let dark = diagnostics_summary(&appearance, true);
         assert!(dark.contains("深色"));
@@ -346,5 +571,15 @@ mod tests {
     #[test]
     fn repository_url_is_https() {
         assert!(REPOSITORY_URL.starts_with("https://"));
+    }
+
+    #[test]
+    fn default_backend_matches_enabled_feature() {
+        let backend = default_update_backend();
+        if cfg!(feature = "updater-velopack") {
+            assert_eq!(backend, "velopack");
+        } else {
+            assert_eq!(backend, "mock-updater");
+        }
     }
 }

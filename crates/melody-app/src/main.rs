@@ -1,17 +1,24 @@
 //! Melody Alpha 桌面壳层入口。
 //!
-//! Wave 1 只负责：工程骨架、窗口毛玻璃、三段式壳层（Icon Rail / 可调宽半透明
-//! 侧栏 / 不透明圆角主卡片）、红绿灯融合与宽度持久化。Dock、设置页、托盘与
-//! 自动更新分别在 Wave 2–4 接入。
+//! Wave 4 在启动链路上新增三件事（顺序有意义）：
+//!
+//! 1. `QuitMode::Explicit`：关窗不再自动结束进程，托盘才能常驻；
+//! 2. 先注册 [`services::AppServices`]（更新 / 通知控制器 + 窗口句柄），
+//!    再创建 `ShellView`——设置页的页头/回调会直接读这份全局状态；
+//! 3. 主窗口就绪后安装系统托盘，并按配置触发一次「启动时自动检查更新」。
 
 // gpui-component 的派生宏展开层级较深，测试构建需要更高的递归上限。
 #![recursion_limit = "512"]
 
 mod app_state;
+mod services;
 mod settings;
 mod shell;
 mod theme_bridge;
+mod tray;
 mod workspace;
+
+use std::cell::{Cell, RefCell};
 
 use gpui_kit::component as gpui_component;
 use gpui_kit::component::Root;
@@ -19,6 +26,7 @@ use gpui_kit::*;
 use melody_core::{AppConfig, ConfigStore};
 
 use app_state::AppState;
+use services::{AppServices, NotificationController, UpdateController};
 use shell::ShellView;
 
 gpui_kit::actions!(melody, [ToggleSidebar]);
@@ -33,6 +41,10 @@ const TRAFFIC_LIGHT_INSET_X: Pixels = px(9.);
 const TRAFFIC_LIGHT_INSET_Y: Pixels = px(13.);
 
 fn main() {
+    // 生产更新后端（Velopack）必须最先运行：`vpk` 安装/更新时进程会带
+    // `--veloapp-*` 参数，需要在任何 UI、配置加载之前处理完。
+    melody_core::bootstrap_velopack();
+
     init_logging();
 
     let store = match ConfigStore::for_platform() {
@@ -43,9 +55,13 @@ fn main() {
         }
     };
     let config = store.load();
+    let auto_check = config.updater.auto_check;
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
+        // 托盘常驻的前提：关掉最后一个窗口也不结束进程，只有托盘菜单的
+        // 「退出 Melody Alpha」才会真正 `cx.quit()`。
+        .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             // 全界面默认简体中文。
             gpui_component::set_locale("zh-CN");
@@ -56,8 +72,62 @@ fn main() {
             if let Err(error) = open_main_window(cx, store, config) {
                 tracing::error!(%error, "主窗口创建失败");
                 cx.quit();
+                return;
+            }
+
+            if let Err(error) = tray::install(cx) {
+                // 托盘失败不致命：主窗口仍可用，只是没有常驻入口。
+                tracing::warn!(%error, "系统托盘安装失败，本次运行不常驻菜单栏");
+            }
+
+            // 「关闭窗口时最小化到托盘」关闭时，窗口一旦关闭就退出进程。
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+
+            log_startup_environment(cx);
+
+            // 自动化自检入口：`MELODY_SEND_TEST_NOTIFICATION=1` 启动即发一条测试通知，
+            // 便于在没有 UI 自动化权限的环境里核对通知链路。
+            if std::env::var("MELODY_SEND_TEST_NOTIFICATION").is_ok_and(|value| value == "1") {
+                tracing::info!("按 MELODY_SEND_TEST_NOTIFICATION 触发启动自检通知");
+                services::send_test_notification(cx);
+            }
+
+            if auto_check {
+                start_background_update_check(cx);
             }
         });
+}
+
+/// 启动环境自检日志：托盘 / 通知 Bundle / 更新后端一次性打齐。
+///
+/// 排查「为什么没有托盘图标」「为什么没有弹系统通知」时先看这一行。
+fn log_startup_environment(cx: &mut App) {
+    let Some(services) = AppServices::get(cx) else {
+        return;
+    };
+    let tray_ready = services.tray.borrow().is_some();
+    let notification = services.notification.read(cx);
+    let bundle = notification.bundle_status();
+    let updater = services.updater.read(cx);
+
+    tracing::info!(
+        tray_ready,
+        notification_platform = notification.platform(),
+        bundle_ready = bundle.bundle_ready,
+        bundle_path = ?bundle.bundle_path,
+        updater_backend = updater.backend_name(),
+        update_state = %updater.state().message(),
+        "启动环境自检"
+    );
+}
+
+/// 启动时在后台检查一次更新（状态可在「关于」页查看）。
+fn start_background_update_check(cx: &mut App) {
+    let Some(updater) = AppServices::get(cx).map(|services| services.updater.clone()) else {
+        return;
+    };
+    tracing::debug!("启动时自动检查更新");
+    updater.update(cx, |controller, cx| controller.check(cx));
 }
 
 /// 初始化 `tracing`，失败时退回 `eprintln`，绝不 panic。
@@ -67,6 +137,9 @@ fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("warn,melody_app=debug,melody_core=debug,gpui_component=info")
     });
+
+    // `gpui-tray` 与 `mac-usernotifications` 走 `log` facade；`tracing-subscriber`
+    // 的 `tracing-log` feature 会把它们桥接进同一个日志管道。
 
     if let Err(error) = fmt().with_env_filter(filter).with_target(true).try_init() {
         eprintln!("无法初始化日志订阅器：{error}");
@@ -87,6 +160,7 @@ fn register_key_bindings(cx: &mut App) {
 /// 创建主窗口，并用 `gpui_component::Root` 包裹壳层视图。
 fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Result<(), String> {
     let appearance = config.appearance.clone();
+    let channel = config.updater.channel_kind();
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, WINDOW_INITIAL_SIZE, cx)),
@@ -109,11 +183,30 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             // 字体与侧栏 alpha）重新应用到组件库主题上，否则只恢复窗口材质。
             theme_bridge::apply_component_theme(&appearance, cx);
 
-            let app_state = cx.new(|_| AppState::new(store, config));
+            let app_state = cx.new(|_| AppState::new(store, config.clone()));
+            let updater = cx.new(|_| UpdateController::new(channel));
+            let notification = cx.new(|_| NotificationController::new());
 
-            let shell = cx.new(|cx| ShellView::new(app_state, window, cx));
+            // 先把服务注册成全局，再创建壳层：设置页构造时会订阅这两者。
+            cx.set_global(AppServices {
+                updater,
+                notification,
+                tray: RefCell::new(None),
+                main_window: Cell::new(Some(window.window_handle())),
+                window_hidden: Cell::new(false),
+                shell: RefCell::new(None),
+            });
+
+            let shell = cx.new(|cx| ShellView::new(app_state.clone(), window, cx));
             let focus_handle = shell.read(cx).focus_handle();
             window.focus(&focus_handle, cx);
+
+            if let Some(services) = cx.try_global::<AppServices>() {
+                services.shell.replace(Some(shell.downgrade()));
+            }
+
+            // 关闭主窗口 → 隐藏到托盘（而不是退出）。
+            tray::install_close_to_tray(window, cx, app_state);
 
             // 退出前补一次同步落盘：先把 Dock 布局刷回内存配置（避免防抖窗口内
             // 退出丢掉最后一次分屏改动），再原子写入磁盘。

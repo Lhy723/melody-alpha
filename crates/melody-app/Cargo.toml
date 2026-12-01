@@ -6,8 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# 生产更新后端（Velopack 1.2.x）。不开启时使用 melody-core 默认的 mock-updater。
+updater-velopack = ["melody-core/updater-velopack"]
+
 [dependencies]
 gpui-kit = { workspace = true }
+gpui-tray = { version = "0.3", default-features = false, features = [
+    "gpui-kit",
+    "menu-state",
+] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 melody-core = { path = "../melody-core" }

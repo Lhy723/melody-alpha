@@ -1,11 +1,12 @@
 //! Melody Alpha 核心层。
 //!
-//! 这里只放与 GPUI 无关的数据模型、约束与持久化逻辑，方便单元测试与后续
-//! Wave 的服务抽象复用。
+//! 这里只放与 GPUI 无关的数据模型、约束、持久化逻辑与平台服务抽象
+//! （系统通知、自动更新），方便单元测试与 UI 层复用。
 
 pub mod appearance;
 pub mod config;
 pub mod layout;
+pub mod notification;
 pub mod updater;
 
 pub use appearance::{
@@ -23,4 +24,15 @@ pub use layout::{
     clamp_sidebar_width, ContentViewMode, LayoutSettings, DOCK_LAYOUT_JSON_MAX_LEN,
     SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
 };
-pub use updater::{PlaceholderUpdater, UpdateState, UpdaterService, UP_TO_DATE_MESSAGE};
+pub use notification::{
+    bundle_path_from_exe, current_bundle_path, BundleStatus, FallbackReason, NotificationBackend,
+    NotificationDelivery, NotificationError, NotificationOutcome, NotificationPermission,
+    NotificationRequest, NotificationService, BUNDLE_READY_HINT, DELIVERY_FAILED_HINT,
+    DISABLED_HINT, NOT_BUNDLED_HINT, NO_BUNDLE_REQUIRED_HINT, PERMISSION_DENIED_HINT,
+    UNSUPPORTED_HINT,
+};
+pub use updater::{
+    bootstrap_velopack, create_updater, is_newer_version, PlaceholderUpdater, ReleaseInfo,
+    UpdateChannel, UpdateState, UpdaterService, BACKEND_ENV, CURRENT_VERSION, MOCK_APPCAST_ENV,
+    UPDATE_FEED_ENV, UP_TO_DATE_MESSAGE,
+};

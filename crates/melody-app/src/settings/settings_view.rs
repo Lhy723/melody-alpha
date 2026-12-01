@@ -4,8 +4,9 @@
 //! `ShellView` 收到 [`crate::settings::SettingsEntry`] 后调用
 //! [`SettingsView::set_entry`]，这里只负责渲染当前页。
 //!
-//! - 已落地页：外观（[`super::appearance_page`]）、布局与标签页
-//!   （[`super::layout_page`]）、关于（[`super::about_page`]）；
+//! - 已落地页：常规（[`super::general_page`]）、外观
+//!   （[`super::appearance_page`]）、通知（[`super::notification_page`]）、
+//!   布局与标签页（[`super::layout_page`]）、关于（[`super::about_page`]）；
 //! - 未落地页：显示 [`SettingsEntry::placeholder_hint`] 的中文占位说明，
 //!   不提前实现后续 Wave 的功能。
 
@@ -16,7 +17,9 @@ use gpui_kit::*;
 use crate::app_state::AppState;
 use crate::settings::about_page::AboutPage;
 use crate::settings::appearance_page::AppearancePage;
+use crate::settings::general_page::GeneralPage;
 use crate::settings::layout_page::LayoutPage;
+use crate::settings::notification_page::NotificationPage;
 use crate::settings::{
     LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
 };
@@ -27,13 +30,15 @@ const PAGE_PADDING_X: Pixels = px(24.);
 /// 设置页容器。
 pub struct SettingsView {
     entry: SettingsEntry,
+    general: Entity<GeneralPage>,
     appearance: Entity<AppearancePage>,
+    notifications: Entity<NotificationPage>,
     layout: Entity<LayoutPage>,
     about: Entity<AboutPage>,
 }
 
 impl SettingsView {
-    /// 构造三个已落地页，并默认停在「外观」。
+    /// 构造已落地页，并默认停在「外观」。
     pub fn new(
         app_state: Entity<AppState>,
         reset_workspace_layout: WorkspaceLayoutResetHandler,
@@ -42,9 +47,17 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let general = {
+            let app_state = app_state.clone();
+            cx.new(|cx| GeneralPage::new(app_state, cx))
+        };
         let appearance = {
             let app_state = app_state.clone();
             cx.new(|cx| AppearancePage::new(app_state, window, cx))
+        };
+        let notifications = {
+            let app_state = app_state.clone();
+            cx.new(|cx| NotificationPage::new(app_state, cx))
         };
         let layout = {
             let app_state = app_state.clone();
@@ -66,7 +79,9 @@ impl SettingsView {
 
         Self {
             entry: SettingsEntry::default(),
+            general,
             appearance,
+            notifications,
             layout,
             about,
         }
@@ -109,7 +124,7 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("当前 Wave 只提供外观、布局与标签页、关于三页。"),
+                    .child("已开放：常规、外观、通知、布局与标签页、关于。"),
             )
             .into_any_element()
     }
@@ -120,7 +135,9 @@ impl SettingsView {
             return self.render_placeholder(self.entry, cx);
         }
         match self.entry {
+            SettingsEntry::General => self.general.clone().into_any_element(),
             SettingsEntry::Appearance => self.appearance.clone().into_any_element(),
+            SettingsEntry::Notifications => self.notifications.clone().into_any_element(),
             SettingsEntry::LayoutAndTabs => self.layout.clone().into_any_element(),
             SettingsEntry::About => self.about.clone().into_any_element(),
             other => self.render_placeholder(other, cx),
