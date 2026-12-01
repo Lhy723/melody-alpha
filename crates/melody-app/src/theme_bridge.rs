@@ -130,8 +130,12 @@ impl ThemeColors {
         theme.colors.muted_foreground = self.muted_foreground;
         theme.colors.secondary = self.muted;
         theme.colors.secondary_foreground = self.foreground;
-        theme.colors.secondary_hover = self.muted.mix(self.foreground, 0.06);
-        theme.colors.secondary_active = self.muted.mix(self.foreground, 0.12);
+        // 注意 `Colorize::mix` 的 factor 是**第一个参数（self）的权重**：
+        // 想得到「muted 为主、掺一点前景色」的浅灰，必须传接近 1 的系数。
+        // 之前写成 0.06 会变成 94% 前景色（近黑），幽灵按钮的 hover / 选中
+        // 因此画成一块黑底，选中图标几乎看不见。
+        theme.colors.secondary_hover = self.muted.mix(self.foreground, 0.94);
+        theme.colors.secondary_active = self.muted.mix(self.foreground, 0.88);
 
         theme.colors.border = self.border;
         theme.colors.input = self.border;
@@ -204,7 +208,9 @@ pub fn theme_colors(appearance: &AppearanceSettings, dark: bool) -> ThemeColors 
         border: preset_color(palette.border, fallback.border),
         sidebar,
         sidebar_foreground: foreground,
-        sidebar_selection: muted.mix(foreground, if dark { 0.12 } else { 0.07 }),
+        // factor 是 `muted` 的权重：93% / 88% 的 muted 掺入少量主文字色，
+        // 浅色下得到比侧栏略深的浅灰，深色下得到略亮的深灰。
+        sidebar_selection: muted.mix(foreground, if dark { 0.88 } else { 0.93 }),
         list_hover: muted,
         list_active: accent,
         primary,

@@ -17,6 +17,8 @@ use gpui_kit::component::{
     v_flex, Collapsible, Icon, IconName, Sizable as _, StyledExt as _,
 };
 use gpui_kit::*;
+// 工作区主导航的三个入口用完整图标目录里的图标（组件内置枚举只是它的子集）。
+use gpui_kit::assets::IconName as AssetIconName;
 
 use crate::settings::{SettingsEntry, SettingsSection};
 use crate::shell::titlebar::SidebarTitleBar;
@@ -364,17 +366,20 @@ impl SidebarView {
 
     fn workspace_sections(&self) -> Vec<SidebarSection> {
         let nav_labels = [
-            (WorkspaceNav::All, "全部"),
-            (WorkspaceNav::Yours, "你的条目"),
-            (WorkspaceNav::Shared, "与你共享"),
+            (WorkspaceNav::All, "全部", AssetIconName::Layers2),
+            (WorkspaceNav::Yours, "你的条目", AssetIconName::UserRound),
+            (WorkspaceNav::Shared, "与你共享", AssetIconName::UsersRound),
         ];
 
         let nav_menu = nav_labels
             .iter()
-            .fold(SidebarMenu::new(), |menu, (nav, label)| {
+            .fold(SidebarMenu::new(), |menu, (nav, label, icon)| {
                 let nav = *nav;
                 menu.child(
                     SidebarMenuItem::new(*label)
+                        .icon(Icon::new(*icon).size_4())
+                        // 未选中项用次级文字色，选中态由主题的柔和中性高亮接管。
+                        .text_color(self.palette.muted_text)
                         .active(self.active_nav == nav)
                         .on_click(self.dispatch(SidebarAction::SelectNav(nav))),
                 )

@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     avatar::Avatar,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -29,12 +29,20 @@ use crate::app_state::AppState;
 use crate::shell::{RouteRequest, ShellRoute};
 use crate::theme_bridge::ShellPalette;
 use crate::workspace::element_id;
-use crate::workspace::library_data::{
-    filter_entries, LibraryCategory, LibraryEntry, LIBRARY_ENTRIES,
-};
+use crate::workspace::library_data::{filter_entries, LibraryCategory, LibraryEntry};
 
 /// 主区左右内边距。
 const CONTENT_PADDING_X: Pixels = px(24.);
+/// 胶囊搜索框宽度。
+const SEARCH_WIDTH: Pixels = px(248.);
+/// 胶囊控件统一高度（搜索框与「创建」按钮对齐）。
+const PILL_HEIGHT: Pixels = px(32.);
+/// 视图切换组的外框高度（与胶囊筛选标签等高）。
+const VIEW_TOGGLE_HEIGHT: Pixels = px(26.);
+/// 视图切换组内单个图标按钮的尺寸。
+const VIEW_TOGGLE_ITEM: Pixels = px(20.);
+/// 让任意尺寸的控件变成全圆角胶囊的半径（远大于高度的一半，由渲染器收敛）。
+const PILL_RADIUS: Pixels = px(999.);
 
 /// 「资料空间」主页。
 pub struct HomeView {
@@ -97,21 +105,44 @@ impl HomeView {
         cx.notify();
     }
 
-    /// 深色「创建 ⌄」下拉菜单。
+    /// 深色「创建 ⌄」胶囊按钮。
     fn render_create_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         // 浅色主题用近黑的主按钮，深色主题回落到强调色，两种模式都保持“深色主按钮”的视觉层级。
-        let (bg, fg) = if theme.mode.is_dark() {
-            (theme.primary, theme.primary_foreground)
+        let (bg, fg, hover_bg, active_bg) = if theme.mode.is_dark() {
+            (
+                theme.primary,
+                theme.primary_foreground,
+                theme.primary_hover,
+                theme.primary_active,
+            )
         } else {
-            (theme.foreground, theme.background)
+            (
+                theme.foreground,
+                theme.background,
+                theme.foreground.opacity(0.88),
+                theme.foreground.opacity(0.78),
+            )
         };
+        // 用自定义变体接管 hover/active 底色：`Button` 内部已经注册过 hover 样式，
+        // 外面再调一次 `.hover()` 会触发 GPUI 的 “hover style already set” 断言。
+        let variant = ButtonCustomVariant::new(cx)
+            .color(transparent_black())
+            .foreground(fg)
+            .hover(hover_bg)
+            .active(active_bg);
         let on_navigate = self.on_navigate.clone();
 
         Button::new("library-create")
+            .custom(variant)
             .small()
             .label("创建")
             .dropdown_caret(true)
+            .h(PILL_HEIGHT)
+            .px(px(14.))
+            .font_medium()
+            // 全圆角胶囊：与左侧搜索框同为 32px 高，视觉上成组。
+            .rounded(PILL_RADIUS)
             .bg(bg)
             .text_color(fg)
             .dropdown_menu(move |menu, _, _| {
@@ -138,7 +169,7 @@ impl HomeView {
             })
     }
 
-    /// 视图模式切换按钮。
+    /// 紧凑圆角切换组里的单个视图模式按钮。
     fn render_view_mode_button(
         &self,
         id: &'static str,
@@ -148,16 +179,69 @@ impl HomeView {
         current: ContentViewMode,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let theme = cx.theme();
+        let selected = current == mode;
+        // 选中段要比底槽“浮起来”：浅色用主卡片白比浅灰底槽亮一档，深色则
+        // 反过来需要比底槽再亮一档（直接用 background 会比底槽更暗，像凹陷）。
+        let selected_bg = if theme.mode.is_dark() {
+            theme.secondary_active
+        } else {
+            theme.background
+        };
         let shell = cx.entity().downgrade();
         Button::new(id)
             .ghost()
-            .small()
-            .selected(current == mode)
+            .xsmall()
+            .size(VIEW_TOGGLE_ITEM)
+            .rounded(PILL_RADIUS)
+            .selected(selected)
             .icon(Icon::new(icon).size_4())
             .tooltip(tooltip)
+            // 选中段比底槽浮起（深色用更亮的中性灰，浅色用主卡片白），
+            // 未选中段融入切换组底色。
+            .when(selected, |this| {
+                this.bg(selected_bg)
+                    .text_color(theme.foreground)
+                    .border_1()
+                    .border_color(theme.border)
+            })
+            .when(!selected, |this| this.text_color(theme.muted_foreground))
             .on_click(move |_, _, cx| {
                 let _ = shell.update(cx, |view, cx| view.set_view_mode(mode, cx));
             })
+    }
+
+    /// 网格 / 列表的紧凑圆角切换组（外层胶囊底槽 + 内层浮动胶囊段）。
+    fn render_view_mode_group(
+        &self,
+        current: ContentViewMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .h(VIEW_TOGGLE_HEIGHT)
+            .p(px(2.))
+            .rounded(PILL_RADIUS)
+            .bg(theme.muted)
+            .child(self.render_view_mode_button(
+                "library-view-grid",
+                ContentViewMode::Grid,
+                IconName::LayoutGrid,
+                "网格视图",
+                current,
+                cx,
+            ))
+            .child(self.render_view_mode_button(
+                "library-view-list",
+                ContentViewMode::List,
+                IconName::LayoutList,
+                "列表视图",
+                current,
+                cx,
+            ))
     }
 
     /// 列表视图的一行。
@@ -473,9 +557,12 @@ impl Render for HomeView {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                div().w(px(232.)).child(
+                                div().w(SEARCH_WIDTH).child(
                                     Input::new(&self.search)
                                         .small()
+                                        .h(PILL_HEIGHT)
+                                        .rounded(PILL_RADIUS)
+                                        .bg(palette.surface)
                                         .cleanable(true)
                                         .prefix(Icon::new(IconName::Search).size_4()),
                                 ),
@@ -510,28 +597,7 @@ impl Render for HomeView {
                                 })),
                         ),
                     )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(self.render_view_mode_button(
-                                "library-view-grid",
-                                ContentViewMode::Grid,
-                                IconName::LayoutGrid,
-                                "网格视图",
-                                view_mode,
-                                cx,
-                            ))
-                            .child(self.render_view_mode_button(
-                                "library-view-list",
-                                ContentViewMode::List,
-                                IconName::LayoutList,
-                                "列表视图",
-                                view_mode,
-                                cx,
-                            )),
-                    ),
+                    .child(self.render_view_mode_group(view_mode, cx)),
             )
             // 内容区
             .child(
@@ -544,18 +610,6 @@ impl Render for HomeView {
                     .pr(CONTENT_PADDING_X)
                     .pb(px(20.))
                     .child(content),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(CONTENT_PADDING_X)
-                    .pb(px(10.))
-                    .text_xs()
-                    .text_color(palette.muted_text)
-                    .child(format!(
-                        "示例数据 · 共 {} 条（接入真实数据源后改用 VirtualList 虚拟化）",
-                        LIBRARY_ENTRIES.len()
-                    )),
             )
     }
 }
