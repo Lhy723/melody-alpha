@@ -21,6 +21,7 @@ use gpui_kit::*;
 use melody_core::{UpdateChannel, UpdateState};
 
 use crate::app_state::AppState;
+use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{hint_line, setting_row, settings_group};
 
@@ -125,6 +126,23 @@ pub fn default_update_backend() -> &'static str {
         "velopack"
     } else {
         "mock-updater"
+    }
+}
+
+/// 更新状态的稳定阶段键（**不含**进度数值与文案）。
+///
+/// 状态条的淡入 id 只用它做键：下载进度从 12% 跳到 13% 时 id 不变，因此
+/// 每帧不会重播；而「检查中 → 已是最新 / 有新版本 / 失败」这类真正的阶段
+/// 跃迁会换 id，状态条重新轻柔浮现。
+fn update_stage_key(state: &UpdateState) -> &'static str {
+    match state {
+        UpdateState::Idle => "idle",
+        UpdateState::Checking => "checking",
+        UpdateState::UpToDate { .. } => "up-to-date",
+        UpdateState::Available(_) => "available",
+        UpdateState::Downloading { .. } => "downloading",
+        UpdateState::ReadyToRestart(_) => "ready-to-restart",
+        UpdateState::Error(_) => "error",
     }
 }
 
@@ -353,7 +371,15 @@ impl AboutPage {
     }
 
     /// 状态行 + 下载进度条。
-    fn render_update_status(&self, snapshot: &UpdateSnapshot, cx: &App) -> AnyElement {
+    ///
+    /// 整条状态以 [`animated_fade`] 浮现：检查更新、发现新版本、下载完成、
+    /// 失败等阶段跃迁都有一次 100ms 的轻量反馈，不推动周围布局。
+    fn render_update_status(
+        &self,
+        snapshot: &UpdateSnapshot,
+        motion_enabled: bool,
+        cx: &App,
+    ) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let success = theme.success;
@@ -367,7 +393,8 @@ impl AboutPage {
             _ => muted,
         };
 
-        v_flex()
+        let stage = update_stage_key(&snapshot.state);
+        let status = v_flex()
             .w_full()
             .items_center()
             .gap(px(6.))
@@ -386,8 +413,13 @@ impl AboutPage {
             })
             .when_some(snapshot.notice.clone(), |this, notice| {
                 this.child(hint_line(notice, muted))
-            })
-            .into_any_element()
+            });
+
+        animated_fade(
+            transition_id("about-update-status", stage, 0),
+            motion_enabled,
+            status,
+        )
     }
 }
 
@@ -421,7 +453,8 @@ impl Render for AboutPage {
         let icon = self.render_icon(cx);
         let repository = self.render_repository_link(cx);
         let update_actions = self.render_update_actions(&snapshot, cx);
-        let update_status = self.render_update_status(&snapshot, cx);
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let update_status = self.render_update_status(&snapshot, motion_enabled, cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
 
@@ -531,7 +564,7 @@ impl Render for AboutPage {
 mod tests {
     use super::{
         build_target, default_update_backend, diagnostics_summary, target_os, target_vendor,
-        REPOSITORY_URL,
+        update_stage_key, REPOSITORY_URL,
     };
     use melody_core::AppearanceSettings;
 
@@ -601,6 +634,42 @@ mod tests {
     #[test]
     fn repository_url_is_https() {
         assert!(REPOSITORY_URL.starts_with("https://"));
+    }
+
+    #[test]
+    fn update_stage_key_ignores_progress_and_messages() {
+        use melody_core::UpdateState;
+
+        assert_eq!(update_stage_key(&UpdateState::Idle), "idle");
+        assert_eq!(update_stage_key(&UpdateState::Checking), "checking");
+
+        // 同一阶段内的数值/文案变化不得换 key，否则下载进度每帧都会重播淡入。
+        assert_eq!(
+            update_stage_key(&UpdateState::Downloading { progress: 0.12 }),
+            update_stage_key(&UpdateState::Downloading { progress: 0.87 }),
+        );
+        assert_eq!(
+            update_stage_key(&UpdateState::Error("网络错误".to_string())),
+            update_stage_key(&UpdateState::Error("签名失败".to_string())),
+        );
+        assert_eq!(
+            update_stage_key(&UpdateState::UpToDate {
+                message: "已是最新".to_string()
+            }),
+            update_stage_key(&UpdateState::UpToDate {
+                message: UpdateState::initial().message()
+            }),
+        );
+
+        // 真正的阶段跃迁必须换 key，让状态条重新淡入一次。
+        assert_ne!(
+            update_stage_key(&UpdateState::Checking),
+            update_stage_key(&UpdateState::initial()),
+        );
+        assert_ne!(
+            update_stage_key(&UpdateState::Downloading { progress: 1.0 }),
+            update_stage_key(&UpdateState::Error("下载失败".to_string())),
+        );
     }
 
     #[test]

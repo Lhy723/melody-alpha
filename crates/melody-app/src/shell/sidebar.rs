@@ -20,6 +20,7 @@ use gpui_kit::*;
 // 工作区主导航的三个入口用完整图标目录里的图标（组件内置枚举只是它的子集）。
 use gpui_kit::assets::IconName as AssetIconName;
 
+use crate::motion::{animated_fade, transition_id};
 use crate::settings::{SettingsEntry, SettingsSection};
 use crate::shell::titlebar::SidebarTitleBar;
 use crate::shell::{ClickHandler, SidebarActionHandler};
@@ -91,6 +92,8 @@ pub struct SidebarView {
     pub active_settings: SettingsEntry,
     /// 设置模式的搜索框（非设置模式为 `None`）。
     pub settings_search: Option<Entity<InputState>>,
+    /// 是否开启微交互动效（`AppearanceSettings::reduce_motion` 取反）。
+    pub motion_enabled: bool,
     /// 壳层调色板。
     pub palette: ShellPalette,
     /// 统一的操作回调。
@@ -190,7 +193,14 @@ impl RenderOnce for SidebarView {
         };
 
         let body: AnyElement = match empty_state {
-            Some(empty) => empty,
+            // 空状态用轻量淡入（只动 opacity）：搜索从有结果变无结果时柔和浮现，
+            // 不会让上方搜索框与分组列表发生跳动。id 只带侧栏模式、不带搜索词，
+            // 因此继续输入同类无结果关键词不会反复重播。
+            Some(empty) => animated_fade(
+                transition_id("sidebar-empty", self.mode.key(), 0),
+                self.motion_enabled,
+                empty,
+            ),
             None => sidebar.into_any_element(),
         };
 

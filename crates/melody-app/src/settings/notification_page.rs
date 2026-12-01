@@ -18,6 +18,7 @@ use gpui_kit::*;
 use melody_core::{NotificationOutcome, NotificationRequest, NotificationSettings};
 
 use crate::app_state::AppState;
+use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{hint_line, setting_row, settings_group};
 
@@ -108,6 +109,7 @@ impl Render for NotificationPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.app_state.read(cx).notification_settings();
         let status = self.status(cx);
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let success = theme.success;
@@ -197,6 +199,14 @@ impl Render for NotificationPage {
             .as_ref()
             .map(|outcome| outcome.summary())
             .unwrap_or_else(|| "尚未发送过测试通知".to_string());
+        // 测试通知的反馈：结果文案一变就换一个动画 id，于是「重新发送成功 /
+        // 降级 / 失败」都会有一次性 100ms 淡入；文案不变（普通重绘、开关其他
+        // 选项）则完全不重播。
+        let failure_detail = status
+            .last
+            .as_ref()
+            .and_then(|outcome| outcome.detail.clone());
+        let last_result_id = transition_id("notification-last-result", &last_line, 0);
 
         let bundle_hint = status.bundle_hint;
         let bundle_path = status.bundle_path.clone();
@@ -263,11 +273,11 @@ impl Render for NotificationPage {
                     setting_row(
                         "最近一次结果",
                         "包含是否降级以及降级原因",
-                        div()
-                            .text_sm()
-                            .max_w(px(280.))
-                            .child(last_line)
-                            .into_any_element(),
+                        animated_fade(
+                            last_result_id,
+                            motion_enabled,
+                            div().text_sm().max_w(px(280.)).child(last_line),
+                        ),
                         cx,
                     ),
                 ],
@@ -297,9 +307,12 @@ impl Render for NotificationPage {
                     )
                     .child(test_button),
             )
-            .when_some(
-                status.last.as_ref().and_then(|o| o.detail.clone()),
-                |this, detail| this.child(hint_line(format!("投递失败详情：{detail}"), warning)),
-            )
+            .when_some(failure_detail, |this, detail| {
+                this.child(animated_fade(
+                    transition_id("notification-failure-detail", &detail, 0),
+                    motion_enabled,
+                    hint_line(format!("投递失败详情：{detail}"), warning),
+                ))
+            })
     }
 }

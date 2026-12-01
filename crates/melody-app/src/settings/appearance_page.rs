@@ -34,6 +34,7 @@ use melody_core::{
 };
 
 use crate::app_state::AppState;
+use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     apply_appearance, hint_line, setting_row, setting_row_stacked, settings_group,
 };
@@ -799,6 +800,7 @@ impl AppearancePage {
     fn render_import_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
 
         let apply_button = {
             let page = cx.entity().downgrade();
@@ -841,11 +843,22 @@ impl AppearancePage {
                 ),
             )
             .child(Input::new(&self.import_json).small().cleanable(true))
+            // 导入 / 导出的提示与错误：文案一变就换动画 id，因此「已导入主题」
+            // 「已恢复默认外观设置」、JSON 解析失败都会轻柔浮现一次；无关重绘
+            // （拖动滑块、切换开关）不会重播。
             .when_some(self.import_error.clone(), |this, message| {
-                this.child(hint_line(message, theme.danger))
+                this.child(animated_fade(
+                    transition_id("appearance-import-error", &message, 0),
+                    motion_enabled,
+                    hint_line(message, theme.danger),
+                ))
             })
             .when_some(self.import_notice.clone(), |this, message| {
-                this.child(hint_line(message, theme.success))
+                this.child(animated_fade(
+                    transition_id("appearance-import-notice", &message, 0),
+                    motion_enabled,
+                    hint_line(message, theme.success),
+                ))
             })
             .child(
                 h_flex()

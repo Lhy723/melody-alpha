@@ -34,9 +34,25 @@ pub const DURATION_SPATIAL: Duration = Duration::from_millis(210);
 /// 只动 `opacity` 与几像素的位移，避免大面积 Taffy 重排。
 pub const ENTER_OFFSET: f32 = 6.0;
 
+/// 错峰入场的步长：第 `index` 项比前一项晚这么多入场。
+pub const STAGGER_STEP: Duration = Duration::from_millis(18);
+
+/// 施加错峰的最大条目数（第 9 项起直接就位，不做动画）。
+///
+/// 与 [`STAGGER_STEP`] 一起决定总视觉完成时间：`(8 - 1) * 18ms + 100ms = 226ms`，
+/// 落在规范的 260ms 以内，轻快不拖沓。
+pub const STAGGER_LIMIT: usize = 8;
+
 /// 统一缓动曲线：快出慢收，适合所有入场与空间过渡。
 pub fn ease_out(delta: f32) -> f32 {
     ease_out_cubic(delta)
+}
+
+/// 第 `index` 项的错峰延迟；超出前 [`STAGGER_LIMIT`] 项时返回 `None`（直接就位）。
+///
+/// 纯函数，方便单测断言「只有前 8 项被错峰」这条规范。
+pub fn stagger_delay(index: usize) -> Option<Duration> {
+    (index < STAGGER_LIMIT).then(|| STAGGER_STEP.saturating_mul(index as u32))
 }
 
 /// 入场透明度：`0.0 → 1.0`（入参是已经缓动过的进度）。
@@ -179,9 +195,61 @@ pub fn animated_enter_flow(
     enter_wrapper(div().w_full(), id, enabled, content)
 }
 
+/// 轻量错峰入场：前 [`STAGGER_LIMIT`] 项按 [`STAGGER_STEP`] 依次晚到 18ms 淡入。
+///
+/// 只动 `opacity`（没有位移），因此不会每帧触发大面积重排；第 9 项起直接以
+/// `1.0` 就位，长列表的视觉完成时间不会随条目数线性膨胀。
+///
+/// 关键点：**动画作用在元素自身**（`with_animation` 是布局透明的包装元素），
+/// 不给条目套额外 `div`。列表行与网格卡片的 `flex_1` / `min_w` / `max_w`
+/// 全都原样生效，网格不会被挤成单列。
+///
+/// `enabled == false`（`reduce_motion == true`）或 `index >= STAGGER_LIMIT` 时
+/// 零开销直接返回原元素。
+pub fn staggered_enter<E>(
+    id: impl Into<ElementId>,
+    index: usize,
+    enabled: bool,
+    content: E,
+) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    if !enabled {
+        return content.into_any_element();
+    }
+    let Some(delay) = stagger_delay(index) else {
+        return content.into_any_element();
+    };
+
+    let total = delay + DURATION_MICRO;
+    let delay_secs = delay.as_secs_f32();
+    let fade_secs = DURATION_MICRO.as_secs_f32();
+    let total_secs = total.as_secs_f32();
+
+    // 用「线性进度 + 手动相位偏移」拼出延迟：gpui 的 `with_animation` 只有
+    // 一个总时长，直接给每项不同时长会让缓动曲线跟着变，视觉上快慢不一。
+    // 这里把线性时间换算成「扣掉延迟后的本地进度」再套 `ease_out`，
+    // 于是每一项都是同一条 100ms 曲线，只是起跑时刻不同。
+    let easing = move |delta: f32| {
+        let elapsed = delta.clamp(0.0, 1.0) * total_secs;
+        ease_out(((elapsed - delay_secs) / fade_secs).clamp(0.0, 1.0))
+    };
+
+    content
+        .with_animation(
+            id,
+            Animation::new(total).with_easing(easing),
+            |this, delta| this.opacity(enter_opacity(delta)),
+        )
+        .into_any_element()
+}
+
 /// 轻量淡入原语：只动 `opacity`，零布局抖动。
 ///
 /// 用于折叠态 38px 顶栏、反馈横幅、空状态这类「出现即完成」的元素。
+/// 包装层**不施加任何尺寸约束**：需要满宽的内容自己写 `.w_full()`，
+/// 需要贴合内容的反馈文案（设置行的右侧控件）就不会被撑成整行。
 pub fn animated_fade(
     id: impl Into<ElementId>,
     enabled: bool,
@@ -191,7 +259,6 @@ pub fn animated_fade(
         return content.into_any_element();
     }
     div()
-        .w_full()
         .child(content)
         .with_animation(
             id,
@@ -227,8 +294,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ease_out, enter_offset, enter_opacity, transition_id, InterruptibleTransition,
-        DURATION_MICRO, DURATION_SPATIAL, DURATION_STANDARD, ENTER_OFFSET,
+        ease_out, enter_offset, enter_opacity, stagger_delay, transition_id,
+        InterruptibleTransition, DURATION_MICRO, DURATION_SPATIAL, DURATION_STANDARD, ENTER_OFFSET,
+        STAGGER_LIMIT, STAGGER_STEP,
     };
 
     /// 采样步长（16ms ≈ 60fps）。
@@ -436,6 +504,71 @@ mod tests {
         assert!((ease_out(0.0) - 0.0).abs() < f32::EPSILON);
         assert!((ease_out(1.0) - 1.0).abs() < f32::EPSILON);
         assert!(ease_out(0.5) > 0.5);
+    }
+
+    #[test]
+    fn stagger_delays_cover_only_the_first_eight_items() {
+        assert_eq!(STAGGER_STEP, Duration::from_millis(18));
+        assert_eq!(STAGGER_LIMIT, 8);
+
+        // 前 8 项：0/18/36/…/126ms，严格递增。
+        for index in 0..STAGGER_LIMIT {
+            let delay = stagger_delay(index).unwrap_or_else(|| panic!("第 {index} 项应被错峰"));
+            assert_eq!(delay, STAGGER_STEP * index as u32);
+            if index > 0 {
+                let previous = stagger_delay(index - 1).unwrap_or_default();
+                assert_eq!(delay - previous, STAGGER_STEP, "错峰步长必须恒为 18ms");
+            }
+        }
+
+        // 第 9 项起直接就位，总时长不会随条目数线性膨胀。
+        assert_eq!(stagger_delay(STAGGER_LIMIT), None);
+        assert_eq!(stagger_delay(STAGGER_LIMIT + 1), None);
+        assert_eq!(stagger_delay(4096), None);
+    }
+
+    #[test]
+    fn staggered_enter_finishes_inside_the_260ms_budget() {
+        // 可视完成时间 = 最后一项的延迟 + 单条淡入时长，规范要求 ≤ 260ms。
+        let last = stagger_delay(STAGGER_LIMIT - 1).unwrap_or_default();
+        let total = last + DURATION_MICRO;
+
+        assert_eq!(last, Duration::from_millis(126));
+        assert_eq!(total, Duration::from_millis(226));
+        assert!(
+            total <= Duration::from_millis(260),
+            "错峰总时长 {total:?} 超出 260ms 预算"
+        );
+    }
+
+    #[test]
+    fn staggered_enter_reproduces_the_per_item_delay_curve() {
+        // 与 `staggered_enter` 内部一致的采样：每一项都是同一条 100ms
+        // ease_out 曲线，只是起跑时刻后移 `index * 18ms`。
+        let fade = DURATION_MICRO.as_secs_f32();
+        let sample = |index: usize, elapsed: Duration| -> f32 {
+            let delay = stagger_delay(index).unwrap_or_default().as_secs_f32();
+            let local = ((elapsed.as_secs_f32() - delay) / fade).clamp(0.0, 1.0);
+            ease_out(local)
+        };
+
+        // 延迟窗口内保持完全透明：第 3 项（54ms）在 0/36/53ms 都还没开始。
+        assert_eq!(sample(3, Duration::ZERO), 0.0);
+        assert_eq!(sample(3, Duration::from_millis(36)), 0.0);
+        assert!(sample(3, Duration::from_millis(53)) < 0.01);
+        // 过了延迟立刻起跑，并在 100ms 后精确就位。
+        assert!(sample(3, Duration::from_millis(54)) < 0.01);
+        assert!(sample(3, Duration::from_millis(104)) > 0.0);
+        assert!(sample(3, Duration::from_millis(130)) > 0.9);
+        assert!((sample(3, Duration::from_millis(154)) - 1.0).abs() < f32::EPSILON);
+
+        // 同一条曲线：越靠后的条目就位越晚（前 8 项内严格单调）。
+        let at = Duration::from_millis(60);
+        let early = sample(0, at);
+        let middle = sample(2, at);
+        let late = sample(5, at);
+        assert!(early > middle, "第 1 项必须先就位：{early} vs {middle}");
+        assert!(middle > late, "第 3 项必须先于第 6 项：{middle} vs {late}");
     }
 
     #[test]

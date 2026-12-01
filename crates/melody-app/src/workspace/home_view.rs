@@ -7,6 +7,16 @@
 //!
 //! 所有筛选都作用在 [`crate::workspace::library_data`] 的静态示例数据上：
 //! 搜索框的每次输入只触发一次 `cx.notify()`，过滤在渲染时完成。
+//!
+//! 动效接入（`docs/08-MOTION-SYSTEM-SPEC.md` Card M2）：
+//!
+//! - 分类筛选切换与列表 ↔ 网格切换：内容区整体 `animated_enter_flow`；
+//! - 列表行 / 网格卡片前 8 项 `staggered_enter` 轻量错峰淡入；
+//! - 搜索空状态 `animated_fade` 浮现。
+//!
+//! 所有入场 id 都由 [`crate::motion::transition_id`] 用「分类 + 视图模式 + 切换
+//! 代次」拼成，代次只在真正切换分类 / 视图模式时自增。因此输入搜索词、勾选
+//! 复选框、窗口失焦重绘都拿到同一个 id，**不会**重播整块列表的入场动画。
 
 use std::collections::BTreeSet;
 
@@ -26,6 +36,7 @@ use gpui_kit::*;
 use melody_core::ContentViewMode;
 
 use crate::app_state::AppState;
+use crate::motion::{animated_enter_flow, animated_fade, staggered_enter, transition_id};
 use crate::shell::{RouteRequest, ShellRoute};
 use crate::theme_bridge::ShellPalette;
 use crate::workspace::element_id;
@@ -49,6 +60,11 @@ pub struct HomeView {
     app_state: Entity<AppState>,
     search: Entity<InputState>,
     category: LibraryCategory,
+    /// 内容区入场动画的切换代次：只有分类筛选或视图模式真正变化时才自增。
+    ///
+    /// 搜索输入、勾选复选框、窗口失焦等普通重绘不会改变它，因此不会重播
+    /// 入场动画（参 `docs/08-MOTION-SYSTEM-SPEC.md` 红线 6）。
+    generation: u64,
     selected: BTreeSet<&'static str>,
     on_navigate: RouteRequest,
     _search_observation: Subscription,
@@ -71,6 +87,7 @@ impl HomeView {
             app_state,
             search,
             category: LibraryCategory::default(),
+            generation: 0,
             selected: BTreeSet::new(),
             on_navigate,
             _search_observation: search_observation,
@@ -88,12 +105,26 @@ impl HomeView {
             return;
         }
         self.category = category;
+        self.generation = self.generation.wrapping_add(1);
         cx.notify();
     }
 
     fn set_view_mode(&mut self, mode: ContentViewMode, cx: &mut Context<Self>) {
+        // 已经是该模式时不动代次：重复点击当前视图不应该重播入场动画。
+        if self.app_state.read(cx).view_mode() == mode {
+            return;
+        }
         self.app_state
             .update(cx, |state, cx| state.set_view_mode(mode, cx));
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// 内容区入场动画的 `ElementId` 键。
+    ///
+    /// 见 [`content_key`]：分类 + 视图模式任一变化都会换一个 id，配合代次
+    /// 确保「换内容才重播」。
+    fn content_key(&self, view_mode: ContentViewMode) -> String {
+        content_key(self.category, view_mode)
     }
 
     fn toggle_selection(&mut self, id: &'static str, checked: bool, cx: &mut Context<Self>) {
@@ -245,9 +276,13 @@ impl HomeView {
     }
 
     /// 列表视图的一行。
+    ///
+    /// `index` 是当前筛选结果里的下标：前 8 行按 18ms 错峰淡入，第 9 行起直接就位。
     fn render_row(
         &self,
         entry: &'static LibraryEntry,
+        index: usize,
+        motion_enabled: bool,
         palette: &ShellPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -258,7 +293,7 @@ impl HomeView {
         let on_navigate = self.on_navigate.clone();
         let entry_id: &'static str = entry.id;
 
-        h_flex()
+        let row = h_flex()
             .id(element_id("library-row", entry.id))
             .group("library-row")
             .w_full()
@@ -368,20 +403,32 @@ impl HomeView {
                                 }),
                         )
                     }),
-            )
-            .into_any_element()
+            );
+
+        // 动画作用在行元素自身（布局透明），不给列表塞额外的包裹层级。
+        staggered_enter(
+            transition_id("library-row-enter", entry.id, self.generation),
+            index,
+            motion_enabled,
+            row,
+        )
     }
 
     /// 网格视图的一张卡片。
+    ///
+    /// 同 [`Self::render_row`]：前 8 张按 18ms 错峰淡入，`flex_1` / `min_w` /
+    /// `max_w` 全部原样保留，网格不会被撑成单列。
     fn render_card(
         &self,
         entry: &'static LibraryEntry,
+        index: usize,
+        motion_enabled: bool,
         palette: &ShellPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
 
-        v_flex()
+        let card = v_flex()
             .id(element_id("library-card", entry.id))
             .flex_1()
             .min_w(px(172.))
@@ -435,9 +482,31 @@ impl HomeView {
                             .text_color(palette.muted_text)
                             .child(entry.meta),
                     ),
-            )
-            .into_any_element()
+            );
+
+        staggered_enter(
+            transition_id("library-card-enter", entry.id, self.generation),
+            index,
+            motion_enabled,
+            card,
+        )
     }
+}
+
+/// 视图模式的稳定键片段（用于入场动画的 `ElementId`）。
+fn view_mode_key(mode: ContentViewMode) -> &'static str {
+    match mode {
+        ContentViewMode::List => "list",
+        ContentViewMode::Grid => "grid",
+    }
+}
+
+/// 内容区入场动画的键：分类 + 视图模式。
+///
+/// 纯函数，方便单测断言「换分类 / 换视图模式才换键」；**不含搜索词**，
+/// 否则每敲一个字都会重播整块内容的入场动画。
+fn content_key(category: LibraryCategory, view_mode: ContentViewMode) -> String {
+    format!("{}-{}", category.index(), view_mode_key(view_mode))
 }
 
 /// 条目类型图标块（列表视图左侧）。
@@ -463,6 +532,8 @@ impl Render for HomeView {
         let appearance = self.app_state.read(cx).appearance().clone();
         let palette = ShellPalette::new(cx, &appearance);
         let view_mode = self.app_state.read(cx).view_mode();
+        // 「减弱动态效果」是全局总开关：关掉时下面所有原语都零开销直返原元素。
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let query = self.search.read(cx).value().to_string();
         let entries = filter_entries(self.category, &query);
 
@@ -478,46 +549,57 @@ impl Render for HomeView {
             .map(|category| Tab::new().label(category.label()));
 
         let content: AnyElement = if entries.is_empty() {
-            v_flex()
-                .w_full()
-                .py(px(56.))
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    Icon::new(IconName::SearchX)
-                        .size_8()
-                        .text_color(palette.muted_text),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.muted_text)
-                        .child("没有匹配的条目，试试换个关键词或分类"),
-                )
-                .into_any_element()
+            // 空状态用轻量淡入：只动 opacity，不推挤上方搜索框与筛选栏。
+            // id 只带代次（不带搜索词），因此同一分类下继续打字不会重播。
+            animated_fade(
+                transition_id("library-empty", "empty", self.generation),
+                motion_enabled,
+                v_flex()
+                    .w_full()
+                    .py(px(56.))
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Icon::new(IconName::SearchX)
+                            .size_8()
+                            .text_color(palette.muted_text),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.muted_text)
+                            .child("没有匹配的条目，试试换个关键词或分类"),
+                    ),
+            )
         } else {
             match view_mode {
                 ContentViewMode::List => v_flex()
                     .w_full()
                     .gap(px(1.))
-                    .children(
-                        entries
-                            .into_iter()
-                            .map(|entry| self.render_row(entry, &palette, cx)),
-                    )
+                    .children(entries.into_iter().enumerate().map(|(index, entry)| {
+                        self.render_row(entry, index, motion_enabled, &palette, cx)
+                    }))
                     .into_any_element(),
                 ContentViewMode::Grid => h_flex()
                     .w_full()
                     .flex_wrap()
                     .gap(px(12.))
-                    .children(
-                        entries
-                            .into_iter()
-                            .map(|entry| self.render_card(entry, &palette, cx)),
-                    )
+                    .children(entries.into_iter().enumerate().map(|(index, entry)| {
+                        self.render_card(entry, index, motion_enabled, &palette, cx)
+                    }))
                     .into_any_element(),
             }
         };
+
+        // 分类筛选 / 列表 ↔ 网格切换时整块内容区轻量入场（DURATION_STANDARD）。
+        // 用 `_flow` 变体而不是 `animated_enter`：内容在滚动容器里，不能被
+        // `size_full` 锁死成视口高度，否则长列表滚不动。
+        let content_key = self.content_key(view_mode);
+        let content = animated_enter_flow(
+            transition_id("library-content", &content_key, self.generation),
+            motion_enabled,
+            content,
+        );
 
         v_flex()
             .id("library-home")
@@ -611,5 +693,102 @@ impl Render for HomeView {
                     .pb(px(20.))
                     .child(content),
             )
+    }
+}
+
+/// 说明：逐个导入，避免 `use super::*` 把 gpui 的 `test` 属性宏带进来。
+#[cfg(test)]
+mod tests {
+    use super::{content_key, view_mode_key};
+    use crate::workspace::library_data::LibraryCategory;
+    use melody_core::ContentViewMode;
+
+    /// 本文件源码：用于源码守卫断言（与 `shell/mod.rs` 的守卫测试同一手法）。
+    const SOURCE: &str = include_str!("home_view.rs");
+
+    /// 守卫只看测试模块之前的源码，否则断言会匹配到自身的字符串字面量。
+    fn production_source() -> &'static str {
+        SOURCE.split("#[cfg(test)]").next().unwrap_or(SOURCE)
+    }
+
+    #[test]
+    fn view_mode_keys_are_stable_and_distinct() {
+        assert_eq!(view_mode_key(ContentViewMode::List), "list");
+        assert_eq!(view_mode_key(ContentViewMode::Grid), "grid");
+        assert_ne!(
+            content_key(LibraryCategory::Recommended, ContentViewMode::List),
+            content_key(LibraryCategory::Recommended, ContentViewMode::Grid),
+            "列表 ↔ 网格切换必须换键，否则视图模式切换没有过渡"
+        );
+        assert_ne!(
+            content_key(LibraryCategory::Pages, ContentViewMode::List),
+            content_key(LibraryCategory::Slides, ContentViewMode::List),
+            "分类筛选切换必须换键"
+        );
+        assert_eq!(
+            content_key(LibraryCategory::Slides, ContentViewMode::Grid),
+            content_key(LibraryCategory::Slides, ContentViewMode::Grid),
+            "同一分类 + 同一视图模式必须给出同一个键（普通重绘不换键）"
+        );
+    }
+
+    #[test]
+    fn entrance_ids_are_scoped_by_generation_and_never_by_the_query() {
+        // 入场 id 必须是「目标键（条目 id / 分类+视图模式 / 空状态）+ 切换代次」。
+        // 一旦把搜索词拼进 id，敲键盘就会重播整块列表的入场动画。
+        let pieces = production_source()
+            .split("transition_id(")
+            .skip(1)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pieces.len(),
+            4,
+            "首页应接入行 / 卡片 / 空状态 / 内容区四处入场动画"
+        );
+
+        for piece in pieces {
+            let window = piece.chars().take(160).collect::<String>();
+            assert!(
+                window.contains("self.generation"),
+                "入场 id 必须带切换代次：{window}"
+            );
+            assert!(
+                !window.contains("query"),
+                "入场 id 绝不能带搜索词，否则打字会重播动画：{window}"
+            );
+        }
+    }
+
+    #[test]
+    fn generation_only_advances_on_real_category_or_view_mode_switches() {
+        // 代次自增只能出现在 `set_category` 与 `set_view_mode` 两个收口里：
+        // 搜索输入、勾选复选框等路径一律不得推进代次。
+        assert_eq!(
+            production_source().matches("wrapping_add(1)").count(),
+            2,
+            "只允许分类筛选与视图模式切换推进代次"
+        );
+        assert!(production_source().contains("fn set_category("));
+        assert!(production_source().contains("fn set_view_mode("));
+    }
+
+    #[test]
+    fn rows_and_cards_are_staggered_instead_of_wrapped_in_extra_layout() {
+        // 错峰必须作用在行 / 卡片元素自身（`staggered_enter` 内部用
+        // `with_animation` 的布局透明包装），并且前 8 项之后直接就位。
+        let pieces = production_source()
+            .split("staggered_enter(")
+            .skip(1)
+            .collect::<Vec<_>>();
+        assert_eq!(pieces.len(), 2, "列表行与网格卡片各一处错峰入口");
+
+        for piece in pieces {
+            let window = piece.chars().take(200).collect::<String>();
+            assert!(window.contains("index"), "错峰必须传条目下标：{window}");
+            assert!(
+                window.contains("motion_enabled"),
+                "错峰必须尊重「减弱动态效果」开关：{window}"
+            );
+        }
     }
 }

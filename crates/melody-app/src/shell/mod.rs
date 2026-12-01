@@ -667,6 +667,7 @@ impl Render for ShellView {
                 } else {
                     None
                 },
+                motion_enabled,
                 palette: palette.clone(),
                 on_action: on_sidebar_action,
                 on_back,
