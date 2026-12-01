@@ -178,7 +178,14 @@ impl DockWorkspace {
         let log = build_panel_view(PanelKind::ActivityLog, &self.model, window, cx);
 
         self.dock_area.update(cx, |area, cx| {
-            area.remove_dock(DockPlacement::Bottom, window, cx);
+            // 重置必须彻底：先把四周 dock 全部移除，再装默认的两栏主区 + 底部标签组。
+            for placement in [
+                DockPlacement::Left,
+                DockPlacement::Right,
+                DockPlacement::Bottom,
+            ] {
+                area.remove_dock(placement, window, cx);
+            }
             area.set_center(
                 DockLayout::h_split()
                     .child(

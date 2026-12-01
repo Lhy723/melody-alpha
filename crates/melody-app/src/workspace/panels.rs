@@ -345,6 +345,8 @@ impl Render for WorkspaceListPanel {
             .min_h_0()
             .gap(px(2.))
             .p(px(6.))
+            // 底部 Dock 或小分屏下条目超出高度时可滚动。
+            .overflow_y_scroll()
             .children(rows)
     }
 }
@@ -395,6 +397,8 @@ impl Render for DetailPreviewPanel {
             .min_h_0()
             .gap(px(14.))
             .p(px(16.))
+            // 窄小分屏里预览内容可滚动，不被裁切。
+            .overflow_y_scroll()
             .child(
                 v_flex()
                     .gap(px(6.))
@@ -516,26 +520,32 @@ impl Render for QuickNotesPanel {
                             }),
                     ),
             )
-            .child(v_flex().flex_1().min_h_0().gap(px(6.)).children(
-                notes.into_iter().enumerate().map(|(index, note)| {
-                    h_flex()
-                        .id(("quick-note", index))
-                        .w_full()
-                        .items_start()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(theme.radius)
-                        .bg(theme.muted)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{}", index + 1)),
-                        )
-                        .child(div().flex_1().min_w_0().text_sm().child(note))
-                }),
-            ))
+            .child(
+                v_flex()
+                    .id("workbench-notes-list")
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(6.))
+                    .overflow_y_scroll()
+                    .children(notes.into_iter().enumerate().map(|(index, note)| {
+                        h_flex()
+                            .id(("quick-note", index))
+                            .w_full()
+                            .items_start()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{}", index + 1)),
+                            )
+                            .child(div().flex_1().min_w_0().text_sm().child(note))
+                    })),
+            )
             .into_any_element()
     }
 }
@@ -580,6 +590,8 @@ impl Render for ActivityLogPanel {
             .min_h_0()
             .gap(px(4.))
             .p(px(10.))
+            // 日志会持续增长，必须可滚动。
+            .overflow_y_scroll()
             .children(activity.into_iter().enumerate().map(|(index, item)| {
                 h_flex()
                     .id(("activity-item", index))

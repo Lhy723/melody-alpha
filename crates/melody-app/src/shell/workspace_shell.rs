@@ -12,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::shell::titlebar::{drag_area, TITLEBAR_HEIGHT};
+use crate::shell::titlebar::{drag_area, TITLEBAR_HEIGHT, TITLEBAR_LEADING_PADDING};
 use crate::shell::{
     ClickHandler, ResizeHandler, CARD_RADIUS, CONTENT_PADDING, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
 };
@@ -128,7 +128,9 @@ impl WorkspaceShell {
                         .w_full()
                         .flex_shrink_0()
                         .items_center()
-                        .pl(px(8.))
+                        // 与侧栏顶栏同一套 macOS 红绿灯避让量（约 0..76px），
+                        // 否则红绿灯会压住展开按钮。
+                        .pl(TITLEBAR_LEADING_PADDING)
                         .child(
                             Button::new("main-card-expand-sidebar")
                                 .ghost()
