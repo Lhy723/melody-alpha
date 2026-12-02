@@ -1,0 +1,195 @@
+name: CI
+
+# 双平台持续验证：macOS 与 Windows 各跑一遍 fmt / clippy / test，
+# 再分别产出可真机测试的 macOS `.app` 与 Windows `.zip`。
+#
+# 设计取舍：
+# - 检查与打包拆成两个 job：matrix 里的两个平台都必须先「全绿」才进入打包，
+#   避免在编译不过的提交上浪费两个平台的打包时间；
+# - 只用一个 workflow 文件：三个 job 共享同一份触发条件与并发策略，
+#   比拆成 ci.yml + package.yml 少一份需要同步维护的上下文；
+# - Linux 不在矩阵内：gpui-kit 的 Linux 后端（x11/wayland）在本工程未开启，
+#   本卡的目标平台只有 macOS 与 Windows（见 docs/11-WINDOWS-ADAPTATION-SPEC.md）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支的旧运行在推送新提交后自动取消，节省 macOS/Windows 分钟数。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # CI 日志里保留颜色，失败信息更好读；panic 时输出完整 backtrace。
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check-and-test:
+    name: Check & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      # 单平台失败不要立刻干掉另一个平台的诊断信息。
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 版本以 rust-toolchain.toml 为单一真源（当前 1.99.1），
+      # 这里按该文件安装，避免「CI 用 stable、本地用固定版本」的静默漂移；
+      # 文件缺失时回退 stable。rustfmt / clippy 组件与本地保持同一份清单。
+      - name: Install Rust (rust-toolchain.toml, rustfmt + clippy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | head -n1)"
+          rustup toolchain install "${TOOLCHAIN:-stable}" --profile minimal \
+            --component rustfmt --component clippy
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          # 两个平台的构建产物不通用，必须分开缓存。
+          key: ${{ matrix.os }}
+
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+  package-macos:
+    name: Package (macOS .app)
+    needs: check-and-test
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (rust-toolchain.toml, rustfmt + clippy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | head -n1)"
+          rustup toolchain install "${TOOLCHAIN:-stable}" --profile minimal \
+            --component rustfmt --component clippy
+
+      - name: Cache cargo & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-latest-package
+
+      - name: Check shell script syntax
+        run: bash -n scripts/bundle-macos.sh scripts/measure-macos-app.sh
+
+      - name: Bundle .app
+        run: ./scripts/bundle-macos.sh
+
+      - name: Verify signature, Info.plist and size
+        run: |
+          set -euo pipefail
+          APP="target/bundle/Melody Alpha.app"
+          test -d "$APP"
+
+          # ad-hoc 签名必须有效：UNUserNotificationCenter 与 Gatekeeper 会直接拒载无效签名。
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          test -x "$APP/Contents/MacOS/melody-app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" \
+            | grep -qx 'dev.melody.alpha'
+
+          # 体积闸门：Release 基线约 11.0 MB（docs/07-RELEASE-PROFILE-ACCEPTANCE.md）。
+          # 上限 40 MB 只用来抓「[profile.release] 被改坏 / 误用 debug 构建」这类回归，
+          # 不参与日常体积对比。
+          KB="$(du -sk "$APP" | cut -f1)"
+          BYTES="$(stat -f%z "$APP/Contents/MacOS/melody-app")"
+          echo "bundle: ${KB} KB"
+          echo "executable: ${BYTES} bytes"
+          test "$KB" -lt 40960
+          test "$BYTES" -lt 25000000
+
+  package-windows:
+    name: Package (Windows .zip)
+    needs: check-and-test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Windows 使用 MSVC 工具链（windows-latest 自带 VS Build Tools）。
+      - name: Install Rust (rust-toolchain.toml, rustfmt + clippy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' rust-toolchain.toml | head -n1)"
+          rustup toolchain install "${TOOLCHAIN:-stable}" --profile minimal \
+            --component rustfmt --component clippy
+          rustc --version
+
+      - name: Cache cargo & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-latest-package
+
+      # package-windows.ps1 自己负责「构建 → 组装 → 压缩 → 打印体积/SHA-256」，
+      # 失败时抛异常并以非零码退出，因此这里不需要额外判定。
+      # 先做 Windows PowerShell 5.1 方言检查：脚本声明兼容 5.1，但默认编码与语法
+      # 差异很容易被改坏（例如误用 `??` 或编辑器去掉 UTF-8 BOM 导致中文乱码）。
+      - name: Windows PowerShell 5.1 dialect check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $script = Join-Path $PWD "scripts\package-windows.ps1"
+          $bytes = [System.IO.File]::ReadAllBytes($script)
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+              throw "$script 必须保存为 UTF-8 with BOM，否则 Windows PowerShell 5.1 会把中文读成 ANSI 乱码。"
+          }
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host $_.Message }
+              throw "package-windows.ps1 存在 Windows PowerShell 5.1 不支持的语法（$($errors.Count) 处）。"
+          }
+          Write-Host "Windows PowerShell 5.1 方言检查通过（UTF-8 BOM + 语法均正常）。"
+
+      - name: Package Windows portable .zip
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/package-windows.ps1 -Profile release
+
+      - name: Verify artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = "target/bundle/melody-alpha-windows-x86_64.zip"
+          $dir = "target/bundle/melody-alpha-windows-x86_64"
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw "缺少 $zip" }
+          if (-not (Test-Path -LiteralPath "$dir/melody-app.exe" -PathType Leaf)) { throw "缺少 melody-app.exe" }
+          if (-not (Test-Path -LiteralPath "$dir/README-WINDOWS.txt" -PathType Leaf)) { throw "缺少 README-WINDOWS.txt" }
+          $size = (Get-Item -LiteralPath $zip).Length
+          if ($size -lt 1MB) { throw "zip 体积异常：$size bytes" }
+          Write-Host ("zip: {0:N0} bytes" -f $size)
+          (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+
+      # 供 Windows 真机下载实测（卡片验收项）。
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: melody-alpha-windows-x86_64
+          path: target/bundle/melody-alpha-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 14
