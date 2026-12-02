@@ -5,8 +5,10 @@
 //! - [`PluginCenter`]：把纯 Rust 的 [`PluginHost`] 包成 GPUI 实体，负责把启停
 //!   状态写回 `AppState`（唯一持久化真源）、把 `Path` 设置项同步成 `fs` 授权
 //!   目录、以及把 UI 事件转交插件；
-//! - [`PluginPageView`]：Icon Rail 上的插件页面。整页内容就是插件提交的
-//!   [`ViewNode`] 树，由 [`crate::plugins::renderer`] 渲染成原生组件；
+//! - [`PluginPageView`]：Icon Rail 右侧的主卡片。插件提交
+//!   `ViewNode::Page { sidebar: Some(..), content }` 时只渲染 `content`；
+//! - [`PluginSidebarView`]：Icon Rail 右侧的中间侧栏。插件声明侧栏时，壳层
+//!   把毛玻璃容器交给插件自己的 `sidebar` 子树，宿主不再注入任何假数据；
 //! - [`PluginManagerPage`] / [`PluginSettingsPage`]：「设置 → 插件」下的插件
 //!   管理页与按 `SettingField` 自动生成的专属设置子页（修改即时原子落盘并推送）。
 
@@ -30,7 +32,7 @@ use melody_core::{
 };
 use melody_plugin_api::{
     PermissionSpec, SettingField, SettingValue, SettingsSchema, SettingsValues, Spacing, TextSize,
-    UiEvent,
+    UiEvent, ViewNode,
 };
 
 use crate::app_state::AppState;
@@ -87,6 +89,23 @@ pub fn permission_badges(permissions: &PermissionSpec) -> Vec<String> {
     badges
 }
 
+/// 文本类输入框的显式宽度。
+///
+/// 设置行的右列是 `flex_shrink_0`，同一行左侧还有一个 `flex_1` 的标签列：
+/// 容器只写 `w_full()` 时宽度会退化成内容宽度（实测约 24px 的小方框），
+/// 因此文本类控件必须自带确定宽度，输入内容与 placeholder 才能完整可见。
+const TEXT_CONTROL_WIDTH: Pixels = px(260.);
+/// `Path` 字段的路径输入框宽度：右侧还要留给「选择目录 / 选择文件」按钮。
+const PATH_INPUT_WIDTH: Pixels = px(240.);
+/// `Path` 字段（目录）的选择器按钮文案。
+const PATH_PICK_DIRECTORY_LABEL: &str = "选择目录…";
+/// `Path` 字段（文件）的选择器按钮文案。
+const PATH_PICK_FILE_LABEL: &str = "选择文件…";
+/// 目录选择面板的标题。
+const PATH_PICK_DIRECTORY_PROMPT: &str = "选择文档目录";
+/// 文件选择面板的标题。
+const PATH_PICK_FILE_PROMPT: &str = "选择文件";
+
 /// 设置项对应的原生控件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingControl {
@@ -131,6 +150,53 @@ pub fn setting_control(field: &SettingField) -> SettingControl {
         SettingField::Path { .. } => SettingControl::Path,
         SettingField::Number { .. } => SettingControl::Number,
     }
+}
+
+/// 文本类控件（`Text` / `Secret` / `Path`）的显式宽度；其余控件由自身决定宽度。
+///
+/// 返回 `None` 表示该控件不在这里声明宽度（开关、标签栏、数值输入各自有
+/// 自己的尺寸策略）。
+pub fn text_control_width(control: SettingControl) -> Option<Pixels> {
+    match control {
+        SettingControl::Text | SettingControl::Secret => Some(TEXT_CONTROL_WIDTH),
+        SettingControl::Path => Some(PATH_INPUT_WIDTH),
+        SettingControl::Bool | SettingControl::Select | SettingControl::Number => None,
+    }
+}
+
+/// `Path` 字段原生选择器的按钮文案；其他字段没有选择器。
+pub fn path_picker_label(field: &SettingField) -> Option<&'static str> {
+    match field {
+        SettingField::Path { directory, .. } => Some(if *directory {
+            PATH_PICK_DIRECTORY_LABEL
+        } else {
+            PATH_PICK_FILE_LABEL
+        }),
+        _ => None,
+    }
+}
+
+/// `Path` 字段的系统原生选择面板参数；其他字段返回 `None`。
+///
+/// `directory == true` 只允许选目录，否则只允许选文件；一律单选。
+pub fn path_prompt_options(field: &SettingField) -> Option<PathPromptOptions> {
+    let prompt = match field {
+        SettingField::Path { directory, .. } => {
+            if *directory {
+                PATH_PICK_DIRECTORY_PROMPT
+            } else {
+                PATH_PICK_FILE_PROMPT
+            }
+        }
+        _ => return None,
+    };
+    let directory = field.path_is_directory();
+    Some(PathPromptOptions {
+        files: !directory,
+        directories: directory,
+        multiple: false,
+        prompt: Some(SharedString::from(prompt)),
+    })
 }
 
 /// 渲染预检：Schema 里每个字段都能映射到控件。
@@ -483,56 +549,47 @@ fn summary_of(plugin: &DiscoveredPlugin, settings: &PluginsSettings) -> PluginSu
 }
 
 // ---------------------------------------------------------------------------
-// 输入框缓存
+// 插件视图拆分与输入框缓存
 // ---------------------------------------------------------------------------
 
-/// 插件页面。
-pub struct PluginPageView {
-    plugin_id: String,
-    center: Entity<PluginCenter>,
-    registry: WidgetRegistry,
+/// 把插件提交的根视图拆成 `(侧边栏, 主内容区)`。
+///
+/// `ViewNode::Page { sidebar, content }` 拆成两部分；其余变体一律视为
+/// 「没有侧栏，整块交给主卡片」。壳层据此决定是否渲染中间侧栏（见
+/// [`crate::shell::route_has_sidebar`]）。
+pub fn split_page(view: &ViewNode) -> (Option<&ViewNode>, &ViewNode) {
+    match view {
+        ViewNode::Page { sidebar, content } => (sidebar.as_deref(), content.as_ref()),
+        other => (None, other),
+    }
+}
+
+/// 插件视图的输入框实体缓存。
+///
+/// 输入框是 GPUI 的持久实体，不能每帧重建（否则每敲一个字符就丢焦点）。
+/// 插件页面与插件侧栏各持一份、互不干扰；插件回传的值是权威值，渲染时
+/// 单向同步回实体。
+#[derive(Default)]
+pub struct PluginInputCache {
     inputs: HashMap<String, Entity<InputState>>,
     /// 输入框当前文本（订阅回调与渲染同步的共享权威值）。
     values: Rc<RefCell<HashMap<String, String>>>,
     textareas: HashMap<String, Entity<TextareaState>>,
+    /// 多行输入框当前文本（同上）。
+    textarea_values: Rc<RefCell<HashMap<String, String>>>,
     subscriptions: Vec<Subscription>,
-    _center_observation: Subscription,
 }
 
-impl PluginPageView {
-    /// 构造插件页面并订阅插件中心。
-    pub fn new(
-        plugin_id: impl Into<String>,
-        center: Entity<PluginCenter>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let registry = center.read(cx).registry().clone();
-        let observation = cx.observe(&center, |_, _, cx| cx.notify());
-        Self {
-            plugin_id: plugin_id.into(),
-            center,
-            registry,
-            inputs: HashMap::new(),
-            values: Rc::new(RefCell::new(HashMap::new())),
-            textareas: HashMap::new(),
-            subscriptions: Vec::new(),
-            _center_observation: observation,
-        }
+impl PluginInputCache {
+    /// 空缓存。
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// 事件回传闭包。
-    fn emitter(&self) -> ViewEventHandler {
-        let center = self.center.clone();
-        let plugin_id = self.plugin_id.clone();
-        Rc::new(move |event, _window, cx| {
-            center.update(cx, |center, cx| center.dispatch(&plugin_id, event, cx));
-        })
-    }
-}
-
-impl PluginInputHost for PluginPageView {
     fn input_entity(
         &mut self,
+        center: &Entity<PluginCenter>,
+        plugin_id: &str,
         node_id: &str,
         seed: InputSeed<'_>,
         window: &mut Window,
@@ -563,8 +620,8 @@ impl PluginInputHost for PluginPageView {
             let state = if secret { state.masked(true) } else { state };
             state.default_value(initial)
         });
-        let center = self.center.clone();
-        let plugin_id = self.plugin_id.clone();
+        let center = center.clone();
+        let plugin_id = plugin_id.to_string();
         let event_id = node_id.to_string();
         let values = self.values.clone();
         let subscription = cx.subscribe(&entity, move |entity, event: &InputEvent, cx| {
@@ -593,12 +650,29 @@ impl PluginInputHost for PluginPageView {
 
     fn textarea_entity(
         &mut self,
+        center: &Entity<PluginCenter>,
+        plugin_id: &str,
         node_id: &str,
         seed: InputSeed<'_>,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<TextareaState> {
         if let Some(entity) = self.textareas.get(node_id) {
+            // 与单行输入同一套单向同步：插件切换文档 / 丢弃编辑时，
+            // 多行输入框必须跟着换内容，而不是继续显示上一份草稿。
+            let current = self
+                .textarea_values
+                .borrow()
+                .get(node_id)
+                .cloned()
+                .unwrap_or_default();
+            if current != seed.value {
+                self.textarea_values
+                    .borrow_mut()
+                    .insert(node_id.to_string(), seed.value.to_string());
+                let value = seed.value.to_string();
+                entity.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
             return entity.clone();
         }
         let placeholder = seed.placeholder.unwrap_or_default().to_string();
@@ -610,12 +684,14 @@ impl PluginInputHost for PluginPageView {
                 .default_value(initial)
                 .rows(rows)
         });
-        let center = self.center.clone();
-        let plugin_id = self.plugin_id.clone();
+        let center = center.clone();
+        let plugin_id = plugin_id.to_string();
         let event_id = node_id.to_string();
+        let values = self.textarea_values.clone();
         let subscription = cx.subscribe(&entity, move |entity, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let value = entity.read(cx).value().to_string();
+                values.borrow_mut().insert(event_id.clone(), value.clone());
                 center.update(cx, |center, cx| {
                     center.dispatch(
                         &plugin_id,
@@ -629,8 +705,76 @@ impl PluginInputHost for PluginPageView {
             }
         });
         self.subscriptions.push(subscription);
+        self.textarea_values
+            .borrow_mut()
+            .insert(node_id.to_string(), seed.value.to_string());
         self.textareas.insert(node_id.to_string(), entity.clone());
         entity
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 插件页面（主卡片）
+// ---------------------------------------------------------------------------
+
+/// 插件页面。
+pub struct PluginPageView {
+    plugin_id: String,
+    center: Entity<PluginCenter>,
+    registry: WidgetRegistry,
+    cache: PluginInputCache,
+    _center_observation: Subscription,
+}
+
+impl PluginPageView {
+    /// 构造插件页面并订阅插件中心。
+    pub fn new(
+        plugin_id: impl Into<String>,
+        center: Entity<PluginCenter>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let registry = center.read(cx).registry().clone();
+        let observation = cx.observe(&center, |_, _, cx| cx.notify());
+        Self {
+            plugin_id: plugin_id.into(),
+            center,
+            registry,
+            cache: PluginInputCache::new(),
+            _center_observation: observation,
+        }
+    }
+
+    /// 事件回传闭包。
+    fn emitter(&self) -> ViewEventHandler {
+        let center = self.center.clone();
+        let plugin_id = self.plugin_id.clone();
+        Rc::new(move |event, _window, cx| {
+            center.update(cx, |center, cx| center.dispatch(&plugin_id, event, cx));
+        })
+    }
+}
+
+impl PluginInputHost for PluginPageView {
+    fn input_entity(
+        &mut self,
+        node_id: &str,
+        seed: InputSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<InputState> {
+        self.cache
+            .input_entity(&self.center, &self.plugin_id, node_id, seed, window, cx)
+    }
+
+    fn textarea_entity(
+        &mut self,
+        node_id: &str,
+        seed: InputSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TextareaState> {
+        self.cache
+            .textarea_entity(&self.center, &self.plugin_id, node_id, seed, window, cx)
     }
 }
 
@@ -670,14 +814,17 @@ impl Render for PluginPageView {
             motion_enabled,
             self.emitter(),
         );
-        let body = match view {
-            Some(view) => render_view(&view, &ctx, self, window, cx),
-            None => div()
-                .text_size(px(TextSize::Sm.value()))
-                .text_color(palette.muted)
-                .child("插件尚未产生视图")
-                .into_any_element(),
-        };
+        // 插件声明了侧栏时，插件名与重载 / 设置按钮已经由原生侧栏顶栏承载，
+        // 主卡片不再重复画一遍标题（否则就是「双重标题」）。
+        let has_sidebar = view
+            .as_ref()
+            .map(|view| split_page(view).0.is_some())
+            .unwrap_or(false);
+        let content_view = view
+            .as_ref()
+            .map(|view| split_page(view).1.clone())
+            .unwrap_or_else(|| ViewNode::text("插件尚未产生视图"));
+        let body = render_view(&content_view, &ctx, self, window, cx);
         let body = animated_enter_flow(
             transition_id("plugin-page", &self.plugin_id, revision),
             motion_enabled,
@@ -686,75 +833,72 @@ impl Render for PluginPageView {
 
         let center = self.center.clone();
         let plugin_id = self.plugin_id.clone();
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(px(Spacing::Md.value()))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(Spacing::Sm.value()))
-                    .child(
-                        Icon::new(gpui_kit::assets::IconName::Puzzle)
-                            .with_size(px(18.))
-                            .text_color(palette.primary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.foreground)
-                            .child(name),
-                    )
-                    .child(status_badge(&status, &palette))
-                    .child(
-                        div()
-                            .text_size(px(TextSize::Sm.value()))
-                            .text_color(palette.muted)
-                            .child(format!("v{version}")),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(Spacing::Xs.value()))
-                    .child(
-                        Button::new("plugin-page-reload")
-                            .ghost()
-                            .small()
-                            .label("重新加载")
-                            .on_click({
-                                let center = center.clone();
-                                let plugin_id = plugin_id.clone();
-                                move |_, _, cx| {
-                                    center.update(cx, |center, cx| {
-                                        center.reload(&plugin_id, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("plugin-page-dir")
-                            .ghost()
-                            .small()
-                            .label("打开插件目录")
-                            .on_click({
-                                let center = center.clone();
-                                move |_, _, cx| {
-                                    center.update(cx, |center, cx| {
-                                        center.open_plugins_dir(cx);
-                                    });
-                                }
-                            }),
-                    ),
-            );
-
-        v_flex()
-            .id("plugin-page")
-            .size_full()
-            .min_h_0()
-            .child(
+        let mut page = v_flex().id("plugin-page").size_full().min_h_0();
+        if !has_sidebar {
+            let header = h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(Spacing::Md.value()))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(Spacing::Sm.value()))
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::Puzzle)
+                                .with_size(px(18.))
+                                .text_color(palette.primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.foreground)
+                                .child(name),
+                        )
+                        .child(status_badge(&status, &palette))
+                        .child(
+                            div()
+                                .text_size(px(TextSize::Sm.value()))
+                                .text_color(palette.muted)
+                                .child(format!("v{version}")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(Spacing::Xs.value()))
+                        .child(
+                            Button::new("plugin-page-reload")
+                                .ghost()
+                                .small()
+                                .label("重新加载")
+                                .on_click({
+                                    let center = center.clone();
+                                    let plugin_id = plugin_id.clone();
+                                    move |_, _, cx| {
+                                        center.update(cx, |center, cx| {
+                                            center.reload(&plugin_id, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("plugin-page-dir")
+                                .ghost()
+                                .small()
+                                .label("打开插件目录")
+                                .on_click({
+                                    let center = center.clone();
+                                    move |_, _, cx| {
+                                        center.update(cx, |center, cx| {
+                                            center.open_plugins_dir(cx);
+                                        });
+                                    }
+                                }),
+                        ),
+                );
+            page = page.child(
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -763,17 +907,133 @@ impl Render for PluginPageView {
                     .pt(px(20.))
                     .pb(px(14.))
                     .child(header),
+            );
+        }
+        page.child(
+            div()
+                .id("plugin-page-content")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(PLUGIN_PAGE_PADDING)
+                .pt(if has_sidebar { px(20.) } else { px(0.) })
+                .pb(px(28.))
+                .child(body),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 插件侧栏（Icon Rail 右侧中间侧栏的插件内容）
+// ---------------------------------------------------------------------------
+
+/// 插件侧栏视图。
+///
+/// 壳层保留原生毛玻璃侧栏容器（`SidebarTitleBar` 折叠 / 前进后退 / 分割条），
+/// 只把内容换成插件自己的 `sidebar` 子树。输入框缓存独立于主卡片，避免
+/// 搜索框每帧重建丢焦点。
+pub struct PluginSidebarView {
+    plugin_id: String,
+    center: Entity<PluginCenter>,
+    registry: WidgetRegistry,
+    cache: PluginInputCache,
+    _center_observation: Subscription,
+}
+
+impl PluginSidebarView {
+    /// 构造插件侧栏并订阅插件中心。
+    pub fn new(
+        plugin_id: impl Into<String>,
+        center: Entity<PluginCenter>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let registry = center.read(cx).registry().clone();
+        let observation = cx.observe(&center, |_, _, cx| cx.notify());
+        Self {
+            plugin_id: plugin_id.into(),
+            center,
+            registry,
+            cache: PluginInputCache::new(),
+            _center_observation: observation,
+        }
+    }
+
+    /// 事件回传闭包。
+    fn emitter(&self) -> ViewEventHandler {
+        let center = self.center.clone();
+        let plugin_id = self.plugin_id.clone();
+        Rc::new(move |event, _window, cx| {
+            center.update(cx, |center, cx| center.dispatch(&plugin_id, event, cx));
+        })
+    }
+}
+
+impl PluginInputHost for PluginSidebarView {
+    fn input_entity(
+        &mut self,
+        node_id: &str,
+        seed: InputSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<InputState> {
+        self.cache
+            .input_entity(&self.center, &self.plugin_id, node_id, seed, window, cx)
+    }
+
+    fn textarea_entity(
+        &mut self,
+        node_id: &str,
+        seed: InputSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TextareaState> {
+        self.cache
+            .textarea_entity(&self.center, &self.plugin_id, node_id, seed, window, cx)
+    }
+}
+
+impl Render for PluginSidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (view, revision, motion_enabled) = {
+            let center = self.center.read(cx);
+            (
+                center.host().view(&self.plugin_id).cloned(),
+                center.revision(),
+                !center.reduce_motion(cx),
             )
-            .child(
-                div()
-                    .id("plugin-page-content")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(PLUGIN_PAGE_PADDING)
-                    .pb(px(28.))
-                    .child(body),
-            )
+        };
+        let palette = palette_from_app(cx);
+        let registry = self.registry.clone();
+        let ctx = crate::plugins::renderer::context_for(
+            palette,
+            &registry,
+            motion_enabled,
+            self.emitter(),
+        );
+        let sidebar_view = view.as_ref().and_then(|view| split_page(view).0.cloned());
+        let body = match sidebar_view {
+            Some(sidebar) => render_view(&sidebar, &ctx, self, window, cx),
+            None => div()
+                .w_full()
+                .text_size(px(TextSize::Sm.value()))
+                .text_color(palette.muted)
+                .child("插件没有提供侧边栏")
+                .into_any_element(),
+        };
+        let body = animated_enter_flow(
+            transition_id("plugin-sidebar", &self.plugin_id, revision),
+            motion_enabled,
+            body,
+        );
+
+        div()
+            .id("plugin-sidebar-body")
+            .size_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(12.))
+            .pb(px(12.))
+            .child(body)
     }
 }
 
@@ -1256,7 +1516,10 @@ impl PluginSettingsPage {
     ) -> Entity<InputState> {
         if let Some(entity) = self.inputs.get(key) {
             let current = self.values.borrow().get(key).cloned().unwrap_or_default();
-            if current != value && !secret {
+            // 输入框仍聚焦时不回写：手动输入路径的中间态会被 Schema 拒绝，
+            // 若这时候拿旧值覆盖输入框，用户会看到字符被“吃掉”。
+            let focused = entity.read(cx).focus_handle(cx).is_focused(window);
+            if current != value && !secret && !focused {
                 self.values
                     .borrow_mut()
                     .insert(key.to_string(), value.to_string());
@@ -1388,21 +1651,143 @@ impl PluginSettingsPage {
                     })
                     .into_any_element()
             }
-            SettingControl::Text | SettingControl::Secret | SettingControl::Path => {
+            SettingControl::Text | SettingControl::Secret => {
                 let secret = control == SettingControl::Secret;
-                let placeholder = match control {
-                    SettingControl::Path => "绝对路径（同时作为该插件的文件访问授权根）",
-                    _ => "未设置",
-                };
                 let text = value
                     .as_ref()
                     .and_then(SettingValue::as_text)
                     .unwrap_or_default()
                     .to_string();
-                let entity = self.text_input(field.key(), &text, secret, placeholder, window, cx);
-                div()
-                    .w_full()
-                    .child(Input::new(&entity).small())
+                let width = text_control_width(control).unwrap_or(TEXT_CONTROL_WIDTH);
+                let entity = self.text_input(field.key(), &text, secret, "未设置", window, cx);
+                Input::new(&entity).small().w(width).into_any_element()
+            }
+            SettingControl::Path => {
+                let directory = field.path_is_directory();
+                let text = value
+                    .as_ref()
+                    .and_then(SettingValue::as_text)
+                    .unwrap_or_default()
+                    .to_string();
+                let has_value = !text.trim().is_empty();
+                let placeholder = if directory {
+                    "点「选择目录…」或粘贴绝对路径"
+                } else {
+                    "点「选择文件…」或粘贴绝对路径"
+                };
+                let entity = self.text_input(field.key(), &text, false, placeholder, window, cx);
+                let key = field.key().to_string();
+                let width = text_control_width(SettingControl::Path).unwrap_or(PATH_INPUT_WIDTH);
+
+                // 原生选择器：选中后回填输入框并立即落盘（`update_setting`
+                // 内部会同步 `authorized_dirs`，插件随即看到新的授权根）。
+                let picker = {
+                    let center = self.center.clone();
+                    let plugin_id = self.plugin_id.clone();
+                    let values = self.values.clone();
+                    let input = entity.clone();
+                    let field_key = key.clone();
+                    let options = path_prompt_options(field);
+                    let label = path_picker_label(field).unwrap_or(PATH_PICK_FILE_LABEL);
+                    Button::new(SharedString::from(format!("plugin-field-pick-{key}")))
+                        .outline()
+                        .small()
+                        .label(label)
+                        .on_click(move |_, window, cx| {
+                            let Some(options) = options.clone() else {
+                                return;
+                            };
+                            let receiver = cx.prompt_for_paths(options);
+                            let center = center.clone();
+                            let plugin_id = plugin_id.clone();
+                            let values = values.clone();
+                            let input = input.clone();
+                            let field_key = field_key.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let Ok(Ok(Some(paths))) = receiver.await else {
+                                        return;
+                                    };
+                                    let Some(path) = paths.into_iter().next() else {
+                                        return;
+                                    };
+                                    let path_text = path.to_string_lossy().to_string();
+                                    let values_key = field_key.clone();
+                                    let write_key = field_key.clone();
+                                    let written = path_text.clone();
+                                    let result = cx.update(|window, cx| {
+                                        values.borrow_mut().insert(values_key, path_text.clone());
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(path_text, window, cx);
+                                        });
+                                        center.update(cx, |center, cx| {
+                                            if let Err(error) = center.update_setting(
+                                                &plugin_id,
+                                                &write_key,
+                                                SettingValue::Text(written),
+                                                cx,
+                                            ) {
+                                                tracing::warn!(
+                                                    plugin = %plugin_id,
+                                                    key = %write_key,
+                                                    %error,
+                                                    "插件设置写入失败"
+                                                );
+                                            }
+                                        });
+                                    });
+                                    if let Err(error) = result {
+                                        tracing::warn!(
+                                            plugin = %plugin_id,
+                                            %error,
+                                            "插件路径选择回调失败"
+                                        );
+                                    }
+                                })
+                                .detach();
+                        })
+                };
+
+                // 「清空」：写回空串（空串在 Schema 里表示「未设置」）。
+                let clear = {
+                    let center = self.center.clone();
+                    let plugin_id = self.plugin_id.clone();
+                    let values = self.values.clone();
+                    let input = entity.clone();
+                    let field_key = key.clone();
+                    Button::new(SharedString::from(format!("plugin-field-clear-{key}")))
+                        .ghost()
+                        .small()
+                        .label("清空")
+                        .on_click(move |_, window, cx| {
+                            values.borrow_mut().insert(field_key.clone(), String::new());
+                            input.update(cx, |state, cx| {
+                                state.set_value(String::new(), window, cx);
+                            });
+                            center.update(cx, |center, cx| {
+                                if let Err(error) = center.update_setting(
+                                    &plugin_id,
+                                    &field_key,
+                                    SettingValue::Text(String::new()),
+                                    cx,
+                                ) {
+                                    tracing::warn!(
+                                        plugin = %plugin_id,
+                                        key = %field_key,
+                                        %error,
+                                        "插件设置写入失败"
+                                    );
+                                }
+                            });
+                        })
+                };
+
+                h_flex()
+                    .items_center()
+                    .gap(px(Spacing::Xs.value()))
+                    .child(div().w(width).child(Input::new(&entity).small().w_full()))
+                    .child(picker)
+                    .when(has_value, |this| this.child(clear))
                     .into_any_element()
             }
             SettingControl::Select => {
@@ -1577,6 +1962,8 @@ impl Render for PluginSettingsPage {
                 .iter()
                 .map(|field| self.render_field(field, &values, &palette, window, cx))
                 .collect();
+            let row_count = rows.len();
+            let border = palette.border;
             content = content.child(
                 v_flex()
                     .w_full()
@@ -1585,10 +1972,16 @@ impl Render for PluginSettingsPage {
                     .border_1()
                     .border_color(palette.border)
                     .px(px(14.))
-                    .children(
-                        rows.into_iter()
-                            .map(|row| div().w_full().py(px(10.)).child(row)),
-                    ),
+                    .children(rows.into_iter().enumerate().map(move |(index, row)| {
+                        // 行间分隔线与 `settings_group` 一致：最后一行不画。
+                        div()
+                            .w_full()
+                            .py(px(10.))
+                            .when(index + 1 < row_count, |this| {
+                                this.border_b_1().border_color(border)
+                            })
+                            .child(row)
+                    })),
             );
             let center = self.center.clone();
             let plugin_id = self.plugin_id.clone();
@@ -1618,8 +2011,10 @@ impl Render for PluginSettingsPage {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_renderable, permission_badges, setting_control, setting_display_value, SettingControl,
+        check_renderable, path_picker_label, path_prompt_options, permission_badges,
+        setting_control, setting_display_value, text_control_width, SettingControl,
     };
+    use gpui_kit::px;
     use melody_plugin_api::{
         PermissionSpec, SelectOption, SettingField, SettingValue, SettingsSchema, SettingsValues,
     };
@@ -1758,6 +2153,79 @@ mod tests {
                 .and_then(SettingValue::as_text),
             Some("")
         );
+    }
+
+    #[test]
+    fn text_secret_and_path_controls_declare_explicit_width() {
+        // 回归：这三个控件在 `flex_shrink_0` 的行尾，只写 `w_full()` 会被左侧
+        // `flex_1` 标签列压扁成约 24px。任何“去掉显式宽度”的改动都必须让它失败。
+        for control in [
+            SettingControl::Text,
+            SettingControl::Secret,
+            SettingControl::Path,
+        ] {
+            let width = text_control_width(control);
+            let width = width.unwrap_or_else(|| panic!("{} 缺少显式宽度", control.key()));
+            assert!(
+                width >= px(200.),
+                "{} 的宽度 {width:?} 太窄，输入框会被压扁",
+                control.key()
+            );
+        }
+        // 开关 / 标签栏 / 数值输入由组件自身决定宽度。
+        for control in [
+            SettingControl::Bool,
+            SettingControl::Select,
+            SettingControl::Number,
+        ] {
+            assert_eq!(text_control_width(control), None);
+        }
+    }
+
+    #[test]
+    fn path_fields_expose_native_picker_options() {
+        let directory = SettingField::Path {
+            key: "vault".to_string(),
+            label: "文档目录".to_string(),
+            description: None,
+            directory: true,
+            default: String::new(),
+        };
+        assert_eq!(path_picker_label(&directory), Some("选择目录…"));
+        let options = path_prompt_options(&directory);
+        let options = options.unwrap_or_else(|| panic!("目录字段必须提供原生选择器"));
+        assert!(options.directories, "目录字段必须允许选目录");
+        assert!(!options.files, "目录字段不应允许选文件");
+        assert!(!options.multiple, "路径设置一律单选");
+        assert!(options.prompt.is_some(), "选择面板必须有标题");
+
+        let file = SettingField::Path {
+            key: "template".to_string(),
+            label: "新建文档模板".to_string(),
+            description: None,
+            directory: false,
+            default: String::new(),
+        };
+        assert_eq!(path_picker_label(&file), Some("选择文件…"));
+        let options = path_prompt_options(&file);
+        let options = options.unwrap_or_else(|| panic!("文件字段必须提供原生选择器"));
+        assert!(options.files, "文件字段必须允许选文件");
+        assert!(!options.directories, "文件字段不应允许选目录");
+        assert!(!options.multiple, "路径设置一律单选");
+
+        // 非 Path 字段不能被画上选择器按钮（否则会多出一个无效入口）。
+        for field in all_fields()
+            .iter()
+            .filter(|field| setting_control(field) != SettingControl::Path)
+        {
+            assert_eq!(
+                path_picker_label(field),
+                None,
+                "{} 不应有选择器",
+                field.key()
+            );
+            assert!(path_prompt_options(field).is_none());
+        }
     }
 
     #[test]

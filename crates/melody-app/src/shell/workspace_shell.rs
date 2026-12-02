@@ -49,6 +49,11 @@ pub struct WorkspaceShell {
     /// 「滑下去」、展开时「滑上来」，而不是瞬间跳 38px。结构上只按进度
     /// 判断（`progress > 0` 时仍算折叠态），所以两个方向的动画都不会被打断。
     pub collapse_progress: f32,
+    /// 当前路由是否真的拥有侧栏。
+    ///
+    /// 无侧栏的插件路由会被自动收起；此时顶栏不能出现“展开侧栏”按钮，
+    /// 否则用户对着一个没有侧栏的插件点展开只会空转。
+    pub can_expand_sidebar: bool,
     /// 折叠态下主卡片左上角的“展开侧栏”入口。
     pub on_expand_sidebar: ClickHandler,
     /// 右上角窗口控制按钮（最小化 / 最大化·还原 / 关闭）。
@@ -98,7 +103,9 @@ impl RenderOnce for WorkspaceShell {
                     self.collapse_progress,
                     self.motion_enabled,
                     self.drag_state.clone(),
-                    self.on_expand_sidebar.clone(),
+                    // 无侧栏的插件路由没有可展开的东西：不传回调即不出现按钮。
+                    self.can_expand_sidebar
+                        .then(|| self.on_expand_sidebar.clone()),
                     self.window_controls,
                 )),
         )
@@ -119,7 +126,7 @@ impl WorkspaceShell {
         collapse_progress: f32,
         motion_enabled: bool,
         drag_state: Rc<Cell<bool>>,
-        on_expand_sidebar: ClickHandler,
+        on_expand_sidebar: Option<ClickHandler>,
         window_controls: Option<AnyElement>,
     ) -> impl IntoElement {
         let card = v_flex()
@@ -177,9 +184,9 @@ impl WorkspaceShell {
                 // 否则红绿灯会压住展开按钮。
                 .pl(TITLEBAR_LEADING_PADDING);
 
-            // 展开按钮只在真的收起时出现：Windows 上顶栏常驻，侧栏展开时
-            // 它是无效入口，不能继续占位。
-            if progress > f32::EPSILON {
+            // 展开按钮只在真的收起、且当前路由真有侧栏时出现：Windows 上
+            // 顶栏常驻，侧栏展开时它是无效入口；无侧栏的插件更是无处可展开。
+            if let Some(on_expand_sidebar) = on_expand_sidebar.filter(|_| progress > f32::EPSILON) {
                 // 展开按钮归属侧栏（Sidebar）域，动效上跟随顶栏整体淡入。
                 titlebar = titlebar.child(
                     Button::new("main-card-expand-sidebar")

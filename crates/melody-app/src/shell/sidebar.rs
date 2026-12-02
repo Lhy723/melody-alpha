@@ -35,6 +35,8 @@ pub enum SidebarMode {
     Workspace,
     /// 设置导航。
     Settings,
+    /// 插件侧栏：内容完全由当前插件提交的 `ViewNode::Page::sidebar` 提供。
+    Plugin,
 }
 
 impl SidebarMode {
@@ -43,8 +45,24 @@ impl SidebarMode {
         match self {
             Self::Workspace => "workspace",
             Self::Settings => "settings",
+            Self::Plugin => "plugin",
         }
     }
+}
+
+/// 插件侧栏：顶部插件名 + 重载 / 设置入口，正文是插件自己的侧栏子树。
+///
+/// 壳层只负责摆放与毛玻璃容器（[`SidebarTitleBar`] 折叠 / 前进后退 / 分割条），
+/// 内容与事件全部归属插件，宿主不注入任何假数据。
+pub struct PluginSidebar {
+    /// 插件展示名（侧栏顶部标题）。
+    pub name: String,
+    /// 插件自己的侧栏子树（已渲染成原生元素）。
+    pub content: AnyElement,
+    /// 重新加载插件。
+    pub on_reload: ClickHandler,
+    /// 打开该插件的设置子页；插件没有声明设置项时为 `None`。
+    pub on_settings: Option<ClickHandler>,
 }
 
 /// 工作区主导航项。
@@ -98,6 +116,8 @@ pub struct SidebarView {
     pub plugins: Vec<PluginSummary>,
     /// 设置模式的搜索框（非设置模式为 `None`）。
     pub settings_search: Option<Entity<InputState>>,
+    /// 插件模式下的侧栏内容（其余模式为 `None`）。
+    pub plugin: Option<PluginSidebar>,
     /// 是否开启微交互动效（`AppearanceSettings::reduce_motion` 取反）。
     pub motion_enabled: bool,
     /// 壳层调色板。
@@ -160,8 +180,9 @@ impl SidebarItem for SidebarSection {
 }
 
 impl RenderOnce for SidebarView {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = self.palette.clone();
+        let mut plugin_panel = self.plugin.take();
         let mut sidebar = Sidebar::new("melody-sidebar")
             .collapsible(SidebarCollapsible::None)
             .w_full()
@@ -191,23 +212,41 @@ impl RenderOnce for SidebarView {
                     }
                 }
             }
+            // 插件模式不使用 `Sidebar` 的分组导航：正文就是插件自己的子树。
+            SidebarMode::Plugin => {}
         }
 
-        let header = match self.mode {
+        let header: AnyElement = match self.mode {
             SidebarMode::Workspace => self.render_workspace_header(),
             SidebarMode::Settings => self.render_settings_header(),
+            SidebarMode::Plugin => match plugin_panel.as_ref() {
+                Some(panel) => render_plugin_header(panel),
+                None => div().into_any_element(),
+            },
         };
 
-        let body: AnyElement = match empty_state {
-            // 空状态用轻量淡入（只动 opacity）：搜索从有结果变无结果时柔和浮现，
-            // 不会让上方搜索框与分组列表发生跳动。id 只带侧栏模式、不带搜索词，
-            // 因此继续输入同类无结果关键词不会反复重播。
-            Some(empty) => animated_fade(
-                transition_id("sidebar-empty", self.mode.key(), 0),
-                self.motion_enabled,
-                empty,
-            ),
-            None => sidebar.into_any_element(),
+        let body: AnyElement = match self.mode {
+            SidebarMode::Plugin => match plugin_panel.take() {
+                Some(panel) => div()
+                    .id("melody-sidebar-plugin-body")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(panel.content)
+                    .into_any_element(),
+                None => div().into_any_element(),
+            },
+            _ => match empty_state {
+                // 空状态用轻量淡入（只动 opacity）：搜索从有结果变无结果时柔和浮现，
+                // 不会让上方搜索框与分组列表发生跳动。id 只带侧栏模式、不带搜索词，
+                // 因此继续输入同类无结果关键词不会反复重播。
+                Some(empty) => animated_fade(
+                    transition_id("sidebar-empty", self.mode.key(), 0),
+                    self.motion_enabled,
+                    empty,
+                ),
+                None => sidebar.into_any_element(),
+            },
         };
 
         v_flex()
@@ -228,6 +267,47 @@ impl RenderOnce for SidebarView {
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
     }
+}
+
+/// 插件侧栏顶栏：插件名 + 重载 / 打开插件设置。
+fn render_plugin_header(panel: &PluginSidebar) -> AnyElement {
+    let on_reload = panel.on_reload.clone();
+    let mut actions = h_flex().gap(px(2.)).child(
+        Button::new("plugin-sidebar-reload")
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::RefreshCw).size_4())
+            .tooltip("重新加载插件")
+            .on_click(move |event, window, cx| on_reload(event, window, cx)),
+    );
+    if let Some(on_settings) = panel.on_settings.clone() {
+        actions = actions.child(
+            Button::new("plugin-sidebar-settings")
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::Settings).size_4())
+                .tooltip("打开插件设置")
+                .on_click(move |event, window, cx| on_settings(event, window, cx)),
+        );
+    }
+
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .px(px(14.))
+        .pt(px(2.))
+        .pb(px(8.))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(16.))
+                .font_semibold()
+                .child(panel.name.clone()),
+        )
+        .child(actions)
+        .into_any_element()
 }
 
 impl SidebarView {

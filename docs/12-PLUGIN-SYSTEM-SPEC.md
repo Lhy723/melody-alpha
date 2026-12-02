@@ -76,6 +76,9 @@ description = "在指定目录创建一篇新 Markdown 文档"
 
 - 支持字段类型：`Bool`（开关）、`Text`（单行输入）、`Secret`（掩码输入，适合 API Key）、`Select { options }`（下拉）、`Path { directory: bool }`（本机文件/目录路径，同时作为 `fs` 授权根目录）、`Number { min, max, step }`（数值滑块）。
 - 每次用户在「设置 → 插件 → \<插件名\>」修改字段，宿主原子写盘并立即向插件推送 `on_settings_changed(settings_json)`。
+- `Path` 字段额外渲染系统原生选择器（`cx.prompt_for_paths`）：`directory = true` 时为「选择目录…」，否则为「选择文件…」；选中后回填输入框、原子落盘并同步刷新 `authorized_dirs`，同时保留手动粘贴/编辑与「清空」入口。
+- 文本类控件（`Text` / `Secret` / `Path`）在设置行的 `flex_shrink_0` 右列里必须带显式宽度（`Text`/`Secret` 260px、路径输入框 240px），否则会被左侧 `flex_1` 标签列压扁成小方框；单元测试守住了这条约束。
+- 设置卡片内各行之间用 `border_b_1` 分隔（最后一行不画），与其它设置页的 `settings_group` 视觉一致。
 
 ### 2.3 跨插件能力总线（`CapabilityBus`）
 
@@ -93,8 +96,10 @@ description = "在指定目录创建一篇新 Markdown 文档"
 
 1. **常规组件（90%）**：
    - 布局：`VStack`、`HStack`、`Split`、`Scroll`、`Card`、`Divider`
+   - 页面级布局：`Page { sidebar: Option<Box<ViewNode>>, content: Box<ViewNode> }` —— 声明侧栏时壳层把 Icon Rail 右侧的中间侧栏整块交给插件渲染（保留原生毛玻璃容器 / 折叠 / 分割条），不声明时自动隐藏中间侧栏让 `content` 全宽铺满；`Page` 不允许嵌套 `Page`，侧栏与主内容区共享同一份交互 id 空间（见 `docs/13`）。
    - 展示：`Text`、`Badge`、`Icon`、`Progress`、`Empty`
    - 交互：`Button`、`Input`、`Textarea`、`Switch`、`Tabs`、`List`、`Tree`
+     - `Tree` 带可选 `selected`（必须是树内已有节点 id）：目录节点点击回传 `TreeNodeToggled`，叶子节点点击回传 `TreeNodeSelected`（选中态用 `primary.alpha(0.12)` 高亮，零硬编码色值）。
 2. **原生高阶组件槽（8% — `ViewNode::Widget`）**：
    - `ViewNode::Widget { kind: String, id: String, props: serde_json::Value }`
    - 宿主侧维护 `WidgetRegistry`，首批内置 `markdown-preview`（原生 Markdown 渲染）与 `code-block`（等宽代码块 + 复制按钮），后续可扩展 `markdown-editor` / `chat-stream`。
@@ -239,12 +244,12 @@ export_plugin!(Hello);
 | `context` | 解析宿主调用信封（`settings` / `payload.event` / `method` / `params` / `caller`） |
 | `host` | `host:kv` / `host:fs` / `host:bus` / `host:settings` / `host:notifications` 的安全封装（信封拆包 + 缓冲区扩容重试 + `code` 透传） |
 | `entry` | 线性内存缓冲（in/out 各一块，原地复用、零泄漏）、插件状态槽、8 个导出的实现 |
-| `ui` | `ViewNode` 语法糖（`vstack` / `card` / `input` / `list` / `markdown_preview` / `canvas` …），颜色一律 `ColorToken` |
+| `ui` | `ViewNode` 语法糖（`vstack` / `card` / `input` / `list` / `tree` / `page` / `markdown_preview` / `canvas` …），颜色一律 `ColorToken` |
 | `ffi` | 唯一的 `unsafe` 世界边界：`host:*` 导入声明 |
 
 **内存约定**：宿主每次调用的顺序是 `plugin_alloc(len)` → 写上下文 → `plugin_*` → 读返回值 → `plugin_dealloc`。SDK 用两块 `Vec<u8>` 承接，`plugin_alloc` 按需扩容并返回裸指针，`plugin_dealloc` 是 no-op（下次原地复用），因此长时间运行的界面不会泄漏线性内存。
 
-**节点 id 约束**：`ViewNode` 的交互 id / 列表项 id / 画布 `hit_id` 只能是 ASCII（`[A-Za-z0-9-_.:]`），而文件名可以含中文与空格 —— 插件必须在渲染时建立「节点 id → 业务 id」映射，事件回来时再翻译。两个示范插件都按这个模式实现（`note-{index}` / `graph-{index}` / `hit-{index}`）。
+**节点 id 约束**：`ViewNode` 的交互 id / 列表项 id / 画布 `hit_id` / 树节点 id 只能是 ASCII（`[A-Za-z0-9-_.:]`），而文件名可以含中文与空格 —— 插件必须在渲染时建立「节点 id → 业务 id」映射，事件回来时再翻译。两个示范插件都按这个模式实现（`graph-{index}` / `hit-{index}`；文档库的树节点用「路径的稳定 FNV-1a 哈希」作 id，增删文件后展开态与选中态不会串位）。
 
 ### 6.2 示范插件
 
@@ -253,7 +258,7 @@ export_plugin!(Hello);
 | `plugins/example-notes` | `melody.notes` | `fs_read` / `fs_write` / `kv` | `notes.list` / `notes.search` / `notes.create` / `notes.read` |
 | `plugins/example-assistant` | `melody.assistant` | `bus_invoke = ["melody.notes"]` | `assistant.tools` / `assistant.compose` |
 
-- `melody.notes`：`Path` 设置项（同时是 `fs` 授权根）+ 模板 + 关联图开关；UI 是「文件列表 + 搜索框 + 新建表单 + 原生 `markdown-preview` 预览 + `ViewNode::Canvas` 关联图（`[[wiki-link]]`）」。所有 I/O 走 `host:fs`，`fs` 的 `root` 下标通过 `host::fs::root_index(配置目录)` 解析，避免用户换目录后读写到旧的授权根。
+- `melody.notes`：`Path` 设置项（同时是 `fs` 授权根）+ 模板 + 关联图开关；UI 用 `ui::page(Some(sidebar), content)` 独占 Icon Rail 右侧：左侧插件侧栏是「搜索框 + 新建表单 + 递归文件夹树（最多 8 层、跳过隐藏目录、最多 200 篇 `.md`）」，右侧主内容是「相对路径 + 原生 `markdown-preview` 预览 / `Textarea` 编辑保存 + `ViewNode::Canvas` 关联图（`[[wiki-link]]`）」。所有 I/O 走 `host:fs`，`fs` 的 `root` 下标通过 `host::fs::root_index(配置目录)` 解析，避免用户换目录后读写到旧的授权根；`read` / `write` 允许安全的相对子路径，继续拒绝 `..`、前导 `/`、`\` 与隐藏段。
 - `melody.assistant`：独立 Icon Rail 入口（`sparkles`）、模型名 / `Secret` API Key / 保存前缀三个设置项；每次渲染都调 `host:bus` 的 `list_capabilities()` 展示工具清单，「搜索文档」「保存为文档」按 `method` 动态挑出目标插件 id 再 `invoke`，用返回的 `score` 画命中强度柱状图。`assistant.compose` 还能被宿主或第三方插件调用，形成 `宿主 → assistant → notes` 三段链路。
 
 ### 6.3 构建与验收

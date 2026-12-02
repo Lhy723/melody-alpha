@@ -63,6 +63,13 @@ pub enum UiEvent {
         /// 是否展开。
         expanded: bool,
     },
+    /// 树节点被点击选中（通常为叶子文件节点）。
+    TreeNodeSelected {
+        /// 节点 id。
+        id: String,
+        /// 被选中的树节点 id。
+        node_id: String,
+    },
     /// 画布点击；`hit_id` 为被点中的指令 `hit_id`，点空白处为 `None`。
     CanvasClick {
         /// 画布节点 id。
@@ -96,6 +103,7 @@ impl UiEvent {
             | Self::TabSelected { id, .. }
             | Self::ListItemSelected { id, .. }
             | Self::TreeNodeToggled { id, .. }
+            | Self::TreeNodeSelected { id, .. }
             | Self::CanvasClick { id, .. }
             | Self::WidgetEvent { id, .. } => id,
         }
@@ -111,6 +119,7 @@ impl UiEvent {
             Self::TabSelected { .. } => "tab_selected",
             Self::ListItemSelected { .. } => "list_item_selected",
             Self::TreeNodeToggled { .. } => "tree_node_toggled",
+            Self::TreeNodeSelected { .. } => "tree_node_selected",
             Self::CanvasClick { .. } => "canvas_click",
             Self::WidgetEvent { .. } => "widget_event",
         }
@@ -129,7 +138,9 @@ impl UiEvent {
             Self::SwitchToggled { .. } => {}
             Self::TabSelected { tab_id, .. } => validate_id(tab_id)?,
             Self::ListItemSelected { item_id, .. } => validate_id(item_id)?,
-            Self::TreeNodeToggled { node_id, .. } => validate_id(node_id)?,
+            Self::TreeNodeToggled { node_id, .. } | Self::TreeNodeSelected { node_id, .. } => {
+                validate_id(node_id)?
+            }
             Self::WidgetEvent {
                 kind,
                 event,
@@ -211,6 +222,10 @@ mod tests {
                 id: "tree".to_string(),
                 node_id: "root".to_string(),
                 expanded: false,
+            },
+            UiEvent::TreeNodeSelected {
+                id: "tree".to_string(),
+                node_id: "file".to_string(),
             },
             UiEvent::CanvasClick {
                 id: "canvas".to_string(),

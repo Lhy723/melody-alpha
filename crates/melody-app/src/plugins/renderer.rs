@@ -48,6 +48,8 @@ pub const MAX_CODE_BLOCK_LINES: usize = 512;
 const CARD_RADIUS: Pixels = px(10.);
 /// 控件圆角。
 const CONTROL_RADIUS: Pixels = px(7.);
+/// `ViewNode::Page` 兜底渲染时侧栏的固定宽度（真正的插件侧栏由壳层托管）。
+const PAGE_SIDEBAR_WIDTH: Pixels = px(240.);
 
 // ---------------------------------------------------------------------------
 // ColorToken → 主题映射
@@ -1114,10 +1116,14 @@ pub fn render_view(
             items,
             selected,
         } => render_list(id, items, selected, ctx),
-        ViewNode::Tree { id, nodes } => {
+        ViewNode::Tree {
+            id,
+            nodes,
+            selected,
+        } => {
             let mut rows = Vec::new();
             for node in nodes {
-                push_tree_rows(node, 0, id, ctx, &mut rows);
+                push_tree_rows(node, 0, id, selected.as_deref(), ctx, &mut rows);
             }
             v_flex()
                 .w_full()
@@ -1125,6 +1131,29 @@ pub fn render_view(
                 .children(rows)
                 .into_any_element()
         }
+        // 壳层会把 `Page` 拆成「原生侧栏容器 + 主卡片」；这里是单独渲染
+        // （例如设置页预览、测试）时的兜底：有侧栏就左右分栏，否则全宽。
+        ViewNode::Page { sidebar, content } => match sidebar {
+            Some(sidebar) => h_flex()
+                .w_full()
+                .items_stretch()
+                .gap(px(Spacing::Md.value()))
+                .child(
+                    div()
+                        .w(PAGE_SIDEBAR_WIDTH)
+                        .flex_shrink_0()
+                        .min_w_0()
+                        .child(render_view(sidebar, ctx, host, window, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_view(content, ctx, host, window, cx)),
+                )
+                .into_any_element(),
+            None => render_view(content, ctx, host, window, cx),
+        },
         ViewNode::Widget { kind, id, props } => render_widget(kind, id, props, ctx),
         ViewNode::Canvas {
             id,
@@ -1274,6 +1303,7 @@ fn push_tree_rows(
     node: &TreeNode,
     depth: usize,
     tree_id: &str,
+    selected: Option<&str>,
     ctx: &ViewRenderContext<'_>,
     rows: &mut Vec<AnyElement>,
 ) {
@@ -1283,6 +1313,7 @@ fn push_tree_rows(
     let node_id = node.id.clone();
     let expanded = node.expanded;
     let has_children = !node.children.is_empty();
+    let active = selected == Some(node.id.as_str());
 
     let mut row = h_flex()
         .id(SharedString::from(format!(
@@ -1295,9 +1326,12 @@ fn push_tree_rows(
         .pl(px(Spacing::Sm.value() + depth as f32 * Spacing::Md.value()))
         .py(px(4.))
         .rounded(CONTROL_RADIUS)
-        .when(has_children, |this| this.cursor_pointer())
-        .when(has_children, |this| {
-            this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        // 与 `List` 完全一致的高亮态：主题强调色淡底 + 主题正文色，零硬编码。
+        .when(active, |this| this.bg(palette.primary.alpha(0.12)));
+    if has_children {
+        row = row
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 on_event(
                     UiEvent::TreeNodeToggled {
                         id: event_id.clone(),
@@ -1307,8 +1341,22 @@ fn push_tree_rows(
                     window,
                     cx,
                 );
-            })
-        });
+            });
+    } else {
+        // 叶子节点（文件）：点击是「选中打开」，不是展开/收起。
+        row = row
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                on_event(
+                    UiEvent::TreeNodeSelected {
+                        id: event_id.clone(),
+                        node_id: node_id.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+    }
     if has_children {
         row = row.child(
             Icon::new(if node.expanded {
@@ -1324,20 +1372,29 @@ fn push_tree_rows(
         row = row.child(
             Icon::new(icon_for_name(icon))
                 .with_size(px(14.))
-                .text_color(palette.muted),
+                .text_color(if active {
+                    palette.primary
+                } else {
+                    palette.muted
+                }),
         );
     }
     row = row.child(
         div()
+            .min_w_0()
             .text_size(px(TextSize::Base.value()))
-            .text_color(palette.foreground)
+            .text_color(if active {
+                palette.primary
+            } else {
+                palette.foreground
+            })
             .child(node.label.clone()),
     );
     rows.push(row.into_any_element());
 
     if node.expanded {
         for child in &node.children {
-            push_tree_rows(child, depth + 1, tree_id, ctx, rows);
+            push_tree_rows(child, depth + 1, tree_id, selected, ctx, rows);
         }
     }
 }

@@ -5,7 +5,7 @@
 
 use melody_plugin_api::{
     ButtonStyle, ColorToken, DrawCmd, ListItem, Spacing, StackAlign, TextSize, TextStyle,
-    TextWeight, ViewNode,
+    TextWeight, TreeNode, ViewNode,
 };
 
 /// 正文文本。
@@ -157,6 +157,46 @@ pub fn input(
     }
 }
 
+/// 页面布局：可选左侧插件侧边栏 + 主内容区。
+///
+/// 传 `Some(sidebar)` 时宿主把 Icon Rail 右侧的中间侧栏整块交给插件渲染；
+/// 传 `None` 时宿主自动隐藏中间侧栏，让主内容区铺满 Icon Rail 右侧。
+pub fn page(sidebar: Option<ViewNode>, content: ViewNode) -> ViewNode {
+    ViewNode::Page {
+        sidebar: sidebar.map(Box::new),
+        content: Box::new(content),
+    }
+}
+
+/// 树（可携带选中节点 id）。
+pub fn tree(id: impl Into<String>, nodes: Vec<TreeNode>, selected: Option<String>) -> ViewNode {
+    ViewNode::Tree {
+        id: id.into(),
+        nodes,
+        selected,
+    }
+}
+
+/// 树节点。
+///
+/// `expanded` 只对含子节点的目录生效；叶子节点（`children` 为空）被点击时
+/// 宿主会回传 [`melody_plugin_api::UiEvent::TreeNodeSelected`]。
+pub fn tree_node(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    icon: Option<&str>,
+    expanded: bool,
+    children: Vec<TreeNode>,
+) -> TreeNode {
+    TreeNode {
+        id: id.into(),
+        label: label.into(),
+        icon: icon.map(str::to_string),
+        expanded,
+        children,
+    }
+}
+
 /// 列表。
 pub fn list(id: impl Into<String>, items: Vec<ListItem>) -> ViewNode {
     ViewNode::List {
@@ -282,6 +322,23 @@ mod tests {
         ]);
         view.validate()?;
         assert!(leftmost_ids(&view).contains(&"q".to_string()));
+
+        let page = page(
+            Some(vstack(vec![tree(
+                "tree",
+                vec![tree_node(
+                    "d",
+                    "目录",
+                    Some("folder"),
+                    true,
+                    vec![tree_node("f", "a.md", Some("file-text"), false, vec![])],
+                )],
+                Some("f".to_string()),
+            )])),
+            text("正文"),
+        );
+        page.validate()?;
+        assert_eq!(page.kind(), "page");
         Ok(())
     }
 
@@ -303,6 +360,12 @@ mod tests {
                 collect_ids(second, ids);
             }
             ViewNode::Scroll { child } | ViewNode::Card { child, .. } => collect_ids(child, ids),
+            ViewNode::Page { sidebar, content } => {
+                if let Some(sidebar) = sidebar {
+                    collect_ids(sidebar, ids);
+                }
+                collect_ids(content, ids);
+            }
             ViewNode::Button { id, .. }
             | ViewNode::Input { id, .. }
             | ViewNode::Textarea { id, .. }

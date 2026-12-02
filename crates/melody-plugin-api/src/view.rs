@@ -579,6 +579,21 @@ pub enum ViewNode {
         /// 根节点。
         #[serde(default)]
         nodes: Vec<TreeNode>,
+        /// 当前选中的节点 id（通常是叶子文件节点）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+    },
+    /// 页面布局：可选左侧插件侧边栏 + 主内容区。
+    ///
+    /// 声明了 `sidebar` 时，宿主把 Icon Rail 右侧的中间侧栏整块交给插件渲染；
+    /// 不声明时宿主自动隐藏中间侧栏，让 `content` 铺满 Icon Rail 右侧。
+    /// 该变体只允许作为根节点出现（不允许「侧栏套侧栏」）。
+    Page {
+        /// 可选侧边栏内容；为 `None` 时壳层自动隐藏中间侧栏。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidebar: Option<Box<ViewNode>>,
+        /// 主内容区。
+        content: Box<ViewNode>,
     },
     /// 宿主原生高阶组件槽。
     Widget {
@@ -646,6 +661,7 @@ impl ViewNode {
             Self::Tabs { .. } => "tabs",
             Self::List { .. } => "list",
             Self::Tree { .. } => "tree",
+            Self::Page { .. } => "page",
             Self::Widget { .. } => "widget",
             Self::Canvas { .. } => "canvas",
         }
@@ -700,17 +716,22 @@ impl ViewNode {
     /// 超大画布与非法 Widget props，避免插件用坏数据拖垮渲染器。
     pub fn validate(&self) -> Result<(), ViewError> {
         let mut ids = BTreeSet::new();
-        self.validate_node(1, &mut ids)
+        self.validate_node(1, false, &mut ids)
     }
 
-    fn validate_node(&self, depth: usize, ids: &mut BTreeSet<String>) -> Result<(), ViewError> {
+    fn validate_node(
+        &self,
+        depth: usize,
+        inside_page: bool,
+        ids: &mut BTreeSet<String>,
+    ) -> Result<(), ViewError> {
         if depth > MAX_VIEW_DEPTH {
             return Err(ViewError::TooDeep);
         }
         match self {
             Self::VStack { children, .. } | Self::HStack { children, .. } => {
                 for child in children {
-                    child.validate_node(depth + 1, ids)?;
+                    child.validate_node(depth + 1, inside_page, ids)?;
                 }
             }
             Self::Split {
@@ -721,15 +742,15 @@ impl ViewNode {
                 if !ratio.is_finite() || !(0.05..=0.95).contains(ratio) {
                     return Err(invalid("split", "ratio 必须在 0.05..=0.95"));
                 }
-                first.validate_node(depth + 1, ids)?;
-                second.validate_node(depth + 1, ids)?;
+                first.validate_node(depth + 1, inside_page, ids)?;
+                second.validate_node(depth + 1, inside_page, ids)?;
             }
-            Self::Scroll { child } => child.validate_node(depth + 1, ids)?,
+            Self::Scroll { child } => child.validate_node(depth + 1, inside_page, ids)?,
             Self::Card { title, child } => {
                 if let Some(title) = title {
                     check_text("card", title, 128)?;
                 }
-                child.validate_node(depth + 1, ids)?;
+                child.validate_node(depth + 1, inside_page, ids)?;
             }
             Self::Divider => {}
             Self::Text { content, style } => {
@@ -842,12 +863,34 @@ impl ViewNode {
                     }
                 }
             }
-            Self::Tree { id, nodes } => {
+            Self::Tree {
+                id,
+                nodes,
+                selected,
+            } => {
                 check_id("tree", id, ids)?;
                 let mut node_ids = BTreeSet::new();
                 for node in nodes {
                     validate_tree_node(node, 1, &mut node_ids)?;
                 }
+                if let Some(selected) = selected {
+                    if !node_ids.contains(selected) {
+                        return Err(invalid("tree", "selected 必须是已有树节点 id"));
+                    }
+                }
+            }
+            Self::Page { sidebar, content } => {
+                // 「侧栏套侧栏」在视觉上没有意义，只会让插件把布局责任推回宿主，
+                // 因此 Page 只允许出现一次（根节点）。
+                if inside_page {
+                    return Err(invalid("page", "Page 不允许嵌套在另一个 Page 内"));
+                }
+                // 侧栏与主内容区共享同一份 id 集合：跨区域的重复 id 会让事件
+                // 无法判断来源，必须在协议层就拒绝。
+                if let Some(sidebar) = sidebar {
+                    sidebar.validate_node(depth + 1, true, ids)?;
+                }
+                content.validate_node(depth + 1, true, ids)?;
             }
             Self::Widget { kind, id, props } => {
                 check_id("widget", id, ids)?;
@@ -1397,8 +1440,123 @@ mod tests {
                     children: Vec::new(),
                 }],
             }],
+            selected: None,
         };
         assert!(tree.validate().is_err());
+    }
+
+    fn tree_node(id: &str, label: &str, children: Vec<TreeNode>) -> TreeNode {
+        TreeNode {
+            id: id.to_string(),
+            label: label.to_string(),
+            icon: None,
+            expanded: true,
+            children,
+        }
+    }
+
+    #[test]
+    fn tree_selection_must_hit_an_existing_node() -> Result<(), serde_json::Error> {
+        let nodes = vec![tree_node(
+            "dir",
+            "目录",
+            vec![tree_node("file", "a.md", Vec::new())],
+        )];
+        let selected = ViewNode::Tree {
+            id: "tree".to_string(),
+            nodes: nodes.clone(),
+            selected: Some("file".to_string()),
+        };
+        selected
+            .validate()
+            .unwrap_or_else(|error| panic!("叶子节点选中必须合法：{error}"));
+        // 序列化往返：`selected` 为 `None` 时不出现在 JSON 里（向后兼容）。
+        let json = serde_json::to_string(&selected)?;
+        assert!(json.contains("\"selected\":\"file\""));
+        let decoded: ViewNode = serde_json::from_str(&json)?;
+        assert_eq!(decoded, selected);
+
+        let missing = ViewNode::Tree {
+            id: "tree".to_string(),
+            nodes,
+            selected: Some("nope".to_string()),
+        };
+        assert!(missing.validate().is_err());
+
+        let absent = ViewNode::Tree {
+            id: "tree".to_string(),
+            nodes: Vec::new(),
+            selected: None,
+        };
+        let json = serde_json::to_string(&absent)?;
+        assert!(!json.contains("selected"), "None 不应序列化出 selected");
+        assert_eq!(serde_json::from_str::<ViewNode>(&json)?, absent);
+        Ok(())
+    }
+
+    #[test]
+    fn page_roundtrips_and_shares_the_id_space() -> Result<(), serde_json::Error> {
+        let page = ViewNode::Page {
+            sidebar: Some(Box::new(ViewNode::vstack(vec![ViewNode::button(
+                "search", "搜索",
+            )]))),
+            content: Box::new(ViewNode::vstack(vec![ViewNode::text("正文")])),
+        };
+        page.validate()
+            .unwrap_or_else(|error| panic!("Page 必须合法：{error}"));
+        let json = serde_json::to_string(&page)?;
+        assert!(json.contains("\"type\":\"page\""));
+        assert_eq!(serde_json::from_str::<ViewNode>(&json)?, page);
+        assert_eq!(page.kind(), "page");
+
+        // 无侧栏的 Page 也必须合法（壳层据此自动全宽）。
+        let full_width = ViewNode::Page {
+            sidebar: None,
+            content: Box::new(ViewNode::text("全宽")),
+        };
+        full_width
+            .validate()
+            .unwrap_or_else(|error| panic!("无侧栏 Page 必须合法：{error}"));
+        let json = serde_json::to_string(&full_width)?;
+        assert!(!json.contains("sidebar"), "None 不应序列化出 sidebar");
+        Ok(())
+    }
+
+    #[test]
+    fn page_rejects_duplicate_ids_across_sidebar_and_content() {
+        let duplicate = ViewNode::Page {
+            sidebar: Some(Box::new(ViewNode::button("same", "A"))),
+            content: Box::new(ViewNode::button("same", "B")),
+        };
+        assert!(matches!(
+            duplicate.validate(),
+            Err(ViewError::DuplicateId(_))
+        ));
+    }
+
+    #[test]
+    fn page_cannot_be_nested_inside_another_page() {
+        let nested = ViewNode::Page {
+            sidebar: Some(Box::new(ViewNode::Page {
+                sidebar: None,
+                content: Box::new(ViewNode::text("内层")),
+            })),
+            content: Box::new(ViewNode::text("外层")),
+        };
+        assert!(nested.validate().is_err());
+
+        // 深层嵌套（藏在 Card 里）同样被拒绝。
+        let deep = ViewNode::Page {
+            sidebar: None,
+            content: Box::new(ViewNode::Card {
+                title: None,
+                child: Box::new(ViewNode::Page {
+                    sidebar: None,
+                    content: Box::new(ViewNode::text("内层")),
+                }),
+            }),
+        };
+        assert!(deep.validate().is_err());
     }
 
     #[test]

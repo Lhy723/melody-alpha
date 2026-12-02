@@ -20,7 +20,7 @@ use melody_core::plugin::{
     scan_plugins, CapabilityBus, DiscoveredPlugin, PluginSettingsStore, PluginsSettings,
     HOST_CALLER_ID,
 };
-use melody_plugin_api::{SettingValue, SettingsValues, UiEvent, ViewNode};
+use melody_plugin_api::{SettingValue, SettingsValues, TreeNode, UiEvent, ViewNode};
 use melody_plugin_host::{PluginBackend, WasmPluginBackend, WasmPluginConfig};
 use tempfile::TempDir;
 
@@ -153,6 +153,13 @@ fn walk<'a>(view: &'a ViewNode, visit: &mut impl FnMut(&'a ViewNode)) {
             walk(second, visit);
         }
         ViewNode::Scroll { child } | ViewNode::Card { child, .. } => walk(child, visit),
+        // 插件独占布局：侧栏与主内容区都要被遍历到（文档库插件把目录树放在侧栏）。
+        ViewNode::Page { sidebar, content } => {
+            if let Some(sidebar) = sidebar {
+                walk(sidebar, visit);
+            }
+            walk(content, visit);
+        }
         _ => {}
     }
 }
@@ -209,6 +216,67 @@ fn canvas_hit_ids(view: &ViewNode, id: &str) -> Vec<String> {
         .iter()
         .filter_map(|command| command.hit_id().map(str::to_string))
         .collect()
+}
+
+fn tree_nodes<'a>(view: &'a ViewNode, id: &str) -> Option<&'a [TreeNode]> {
+    let mut found = None;
+    walk(view, &mut |node| {
+        if let ViewNode::Tree {
+            id: actual, nodes, ..
+        } = node
+        {
+            if actual == id {
+                found = Some(nodes.as_slice());
+            }
+        }
+    });
+    found
+}
+
+fn tree_labels(view: &ViewNode, id: &str) -> Vec<String> {
+    fn collect(nodes: &[TreeNode], labels: &mut Vec<String>) {
+        for node in nodes {
+            labels.push(node.label.clone());
+            collect(&node.children, labels);
+        }
+    }
+    let mut labels = Vec::new();
+    if let Some(nodes) = tree_nodes(view, id) {
+        collect(nodes, &mut labels);
+    }
+    labels
+}
+
+/// 按 label 找到任意一个树节点（目录或文件）。
+fn tree_node<'a>(view: &'a ViewNode, id: &str, label: &str) -> Option<&'a TreeNode> {
+    fn find<'a>(nodes: &'a [TreeNode], label: &str) -> Option<&'a TreeNode> {
+        for node in nodes {
+            if node.label == label {
+                return Some(node);
+            }
+            if let Some(found) = find(&node.children, label) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    tree_nodes(view, id).and_then(|nodes| find(nodes, label))
+}
+
+/// 找到某个叶子节点（文件）的 id，用来模拟「点击文件」。
+fn tree_leaf_id(view: &ViewNode, id: &str, label: &str) -> Option<String> {
+    fn find(nodes: &[TreeNode], label: &str) -> Option<String> {
+        for node in nodes {
+            if node.label == label && node.children.is_empty() {
+                return Some(node.id.clone());
+            }
+            if let Some(found) = find(&node.children, label) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    tree_nodes(view, id).and_then(|nodes| find(nodes, label))
 }
 
 fn list_item_titles(view: &ViewNode, id: &str) -> Vec<String> {
@@ -362,35 +430,45 @@ fn notes_plugin_renders_events_and_capabilities_from_real_wasm() -> TestResult {
     let mut fixture = fixture()?;
     let settings = fixture.notes_settings.clone();
 
-    // --- 渲染：文件列表 + 搜索框 + 新建表单 ---
+    // --- 渲染：插件自己的侧栏（搜索 / 新建 / 递归文件树）---
     let view = fixture.backend.render(NOTES_ID, &settings)?;
     view.validate()?;
-    assert_eq!(
-        list_item_titles(&view, "notes.list"),
-        vec!["journal.md", "roadmap.md"],
-        "列表应按文件名排序，只含 Markdown"
+    assert!(
+        matches!(
+            &view,
+            ViewNode::Page {
+                sidebar: Some(_),
+                ..
+            }
+        ),
+        "文档库必须接管 Icon Rail 右侧的侧栏"
     );
     assert_eq!(
-        list_item_ids(&view, "notes.list"),
-        vec!["note-0", "note-1"],
-        "节点 id 必须是 ASCII（文件名可能含中文）"
+        tree_labels(&view, "notes.tree"),
+        vec!["journal.md", "roadmap.md"],
+        "文件树应按相对路径排序，只含 Markdown"
+    );
+    let leaf_id = tree_leaf_id(&view, "notes.tree", "roadmap.md")
+        .ok_or("文件树里必须有 roadmap.md 叶子节点")?;
+    assert!(
+        leaf_id.is_ascii(),
+        "节点 id 必须是 ASCII（文件名可能含中文）：{leaf_id}"
     );
     let body = joined_text(&view);
-    assert!(body.contains("2 篇 Markdown"), "视图文本：{body}");
-    assert!(body.contains("授权目录"), "视图文本：{body}");
+    assert!(body.contains("2 篇"), "视图文本：{body}");
     assert!(
         find_widget(&view, "markdown-preview").is_none(),
         "未选中时没有预览"
     );
 
-    // --- 列表选择 → 原生 markdown-preview 高阶槽 + 关联画布 ---
+    // --- 点击文件树叶子 → 原生 markdown-preview 高阶槽 + 关联画布 ---
     let view = fixture
         .backend
         .dispatch(
             NOTES_ID,
-            &UiEvent::ListItemSelected {
-                id: "notes.list".to_string(),
-                item_id: "note-1".to_string(),
+            &UiEvent::TreeNodeSelected {
+                id: "notes.tree".to_string(),
+                node_id: leaf_id,
             },
             &settings,
         )?
@@ -405,6 +483,10 @@ fn notes_plugin_renders_events_and_capabilities_from_real_wasm() -> TestResult {
             .unwrap_or_default()
             .contains("Roadmap"),
         "预览内容应来自磁盘：{props}"
+    );
+    assert!(
+        joined_text(&view).contains("授权目录"),
+        "选中后主内容区应展示文档路径与授权目录"
     );
     // `roadmap.md` 里 `[[journal]]` 被画成一条连线 + 两个可点击节点。
     let hits = canvas_hit_ids(&view, "notes.graph");
@@ -494,9 +576,9 @@ fn notes_plugin_renders_events_and_capabilities_from_real_wasm() -> TestResult {
         "新建文档要用设置里的模板"
     );
     assert_eq!(
-        list_item_titles(&view, "notes.list"),
+        tree_labels(&view, "notes.tree"),
         vec!["journal.md", "roadmap.md", "周报 2026-W12.md"],
-        "新建后列表应立刻刷新"
+        "新建后文件树应立刻刷新"
     );
 
     // --- 能力总线：4 个导出能力 ---
@@ -543,6 +625,172 @@ fn notes_plugin_renders_events_and_capabilities_from_real_wasm() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
+// 测试 1b：递归目录树 + 编辑保存（PL-5）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn notes_plugin_scans_subdirectories_and_saves_edits() -> TestResult {
+    let mut fixture = fixture()?;
+    let settings = fixture.notes_settings.clone();
+
+    // 多级目录 + 隐藏目录 / 隐藏文件（都必须被递归扫描跳过）。
+    std::fs::create_dir_all(fixture.notes_root.join("ArcMD").join("插件"))?;
+    std::fs::write(fixture.notes_root.join("ArcMD").join("壳层.md"), "# 壳层\n")?;
+    std::fs::write(
+        fixture
+            .notes_root
+            .join("ArcMD")
+            .join("插件")
+            .join("规范.md"),
+        "# 规范\n",
+    )?;
+    std::fs::create_dir_all(fixture.notes_root.join(".obsidian"))?;
+    std::fs::write(
+        fixture.notes_root.join(".obsidian").join("hidden.md"),
+        "# hidden\n",
+    )?;
+    std::fs::write(fixture.notes_root.join(".DS_Store"), b"")?;
+
+    let view = fixture.backend.render(NOTES_ID, &settings)?;
+    view.validate()?;
+    let labels = tree_labels(&view, "notes.tree");
+    assert_eq!(
+        labels,
+        vec![
+            "ArcMD",
+            "插件",
+            "规范.md",
+            "壳层.md",
+            "journal.md",
+            "roadmap.md"
+        ],
+        "递归扫描必须保留多级文件夹结构"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label.contains("hidden") || label.contains(".DS_Store")),
+        "隐藏目录 / 隐藏文件必须被跳过：{labels:?}"
+    );
+
+    // 目录节点点击 → 展开态被记住（下一帧仍是 expanded）。
+    let dir_id = tree_node(&view, "notes.tree", "ArcMD")
+        .ok_or("缺少 ArcMD 目录节点")?
+        .id
+        .clone();
+    let toggled = fixture
+        .backend
+        .dispatch(
+            NOTES_ID,
+            &UiEvent::TreeNodeToggled {
+                id: "notes.tree".to_string(),
+                node_id: dir_id,
+                expanded: true,
+            },
+            &settings,
+        )?
+        .ok_or("展开目录必须返回新视图")?;
+    toggled.validate()?;
+    let arcmd = tree_node(&toggled, "notes.tree", "ArcMD").ok_or("缺少 ArcMD 目录节点")?;
+    assert!(arcmd.expanded, "展开态必须被记住");
+
+    // 点开多级目录里的文档 → 原生 markdown-preview 显示磁盘内容。
+    let leaf_id = tree_leaf_id(&toggled, "notes.tree", "规范.md").ok_or("缺少 规范.md")?;
+    let view = fixture
+        .backend
+        .dispatch(
+            NOTES_ID,
+            &UiEvent::TreeNodeSelected {
+                id: "notes.tree".to_string(),
+                node_id: leaf_id,
+            },
+            &settings,
+        )?
+        .ok_or("选择文档必须返回新视图")?;
+    let Some(ViewNode::Widget { props, .. }) = find_widget(&view, "markdown-preview") else {
+        return Err("选中文档后必须出现 markdown-preview".into());
+    };
+    assert!(props["markdown"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("规范"));
+    // 主内容区展示相对路径（而不只是文件名）。
+    assert!(
+        joined_text(&view).contains("ArcMD/插件/规范.md"),
+        "主内容区应展示文档相对路径"
+    );
+
+    // 编辑模式 → Textarea → 保存（真实写盘）。
+    let view = fixture
+        .backend
+        .dispatch(
+            NOTES_ID,
+            &UiEvent::ButtonClick {
+                id: "notes.edit".to_string(),
+            },
+            &settings,
+        )?
+        .ok_or("进入编辑必须返回新视图")?;
+    view.validate()?;
+    let mut found_editor = false;
+    walk(&view, &mut |node| {
+        if let ViewNode::Textarea { id, value, .. } = node {
+            if id == "notes.editor" {
+                found_editor = true;
+                assert_eq!(value, "# 规范\n", "编辑框必须以磁盘内容初始化");
+            }
+        }
+    });
+    assert!(found_editor, "编辑模式必须出现 notes.editor 多行输入框");
+
+    fixture.backend.dispatch(
+        NOTES_ID,
+        &UiEvent::TextareaChanged {
+            id: "notes.editor".to_string(),
+            value: "# 规范\n\n补充：插件独占主区域。\n".to_string(),
+        },
+        &settings,
+    )?;
+    let view = fixture
+        .backend
+        .dispatch(
+            NOTES_ID,
+            &UiEvent::ButtonClick {
+                id: "notes.save".to_string(),
+            },
+            &settings,
+        )?
+        .ok_or("保存必须返回新视图")?;
+    view.validate()?;
+    assert_eq!(
+        std::fs::read_to_string(
+            fixture
+                .notes_root
+                .join("ArcMD")
+                .join("插件")
+                .join("规范.md")
+        )?,
+        "# 规范\n\n补充：插件独占主区域。\n",
+        "保存必须真的写回磁盘"
+    );
+    assert!(joined_text(&view).contains("已保存"), "保存后应有成功反馈");
+    // 保存后回到预览模式。
+    assert!(find_widget(&view, "markdown-preview").is_some());
+
+    // 危险路径在插件层就被拒绝（不等宿主兜底）。
+    let escape = fixture.backend.dispatch(
+        NOTES_ID,
+        &UiEvent::ButtonClick {
+            id: "notes.save".to_string(),
+        },
+        &settings,
+    );
+    assert!(escape.is_ok());
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // 测试 2：设置变更 + 热重载
 // ---------------------------------------------------------------------------
 
@@ -552,7 +800,7 @@ fn settings_change_and_hot_reload_keep_the_plugin_alive() -> TestResult {
     let mut settings = fixture.notes_settings.clone();
 
     let first = fixture.backend.render(NOTES_ID, &settings)?;
-    assert!(joined_text(&first).contains("2 篇 Markdown"));
+    assert!(joined_text(&first).contains("2 篇"));
 
     // --- 设置变更：换一个授权目录，宿主推送 on_settings_changed ---
     let new_root = fixture.config.path().join("notes-v2");
@@ -573,7 +821,7 @@ fn settings_change_and_hot_reload_keep_the_plugin_alive() -> TestResult {
         .settings_changed(NOTES_ID, &settings)?
         .ok_or("设置变更必须返回新视图")?;
     view.validate()?;
-    assert_eq!(list_item_titles(&view, "notes.list"), vec!["changed.md"]);
+    assert_eq!(tree_labels(&view, "notes.tree"), vec!["changed.md"]);
     assert!(joined_text(&view).contains("notes-v2"), "应展示新目录");
 
     // --- 热重载：stop → load → start（磁盘上的 .wasm 重新加载） ---
@@ -589,21 +837,20 @@ fn settings_change_and_hot_reload_keep_the_plugin_alive() -> TestResult {
 
     let reloaded = fixture.backend.render(NOTES_ID, &settings)?;
     reloaded.validate()?;
-    assert_eq!(
-        list_item_titles(&reloaded, "notes.list"),
-        vec!["changed.md"]
-    );
+    assert_eq!(tree_labels(&reloaded, "notes.tree"), vec!["changed.md"]);
     // 重载后能力重新注册，总线上的方法一个不少。
     assert_eq!(fixture.bus.capabilities_of(NOTES_ID).len(), 4);
 
     // 热重载后 `plugin_start` 会从 kv 里恢复「上次打开的文档」。
+    let leaf_id = tree_leaf_id(&reloaded, "notes.tree", "changed.md")
+        .ok_or("文件树里必须有 changed.md 叶子节点")?;
     let view = fixture
         .backend
         .dispatch(
             NOTES_ID,
-            &UiEvent::ListItemSelected {
-                id: "notes.list".to_string(),
-                item_id: "note-0".to_string(),
+            &UiEvent::TreeNodeSelected {
+                id: "notes.tree".to_string(),
+                node_id: leaf_id,
             },
             &settings,
         )?

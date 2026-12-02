@@ -30,7 +30,7 @@ use crate::command_palette::{
     PluginCommandSource,
 };
 use crate::motion::{animated_enter, transition_id, InterruptibleTransition, DURATION_SPATIAL};
-use crate::plugins::pages::{PluginCenter, PluginPageView, PluginSummary};
+use crate::plugins::pages::{PluginCenter, PluginPageView, PluginSidebarView, PluginSummary};
 use crate::settings::settings_view::SettingsView;
 use crate::settings::{
     LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
@@ -44,9 +44,10 @@ use crate::workspace::dock_workspace::DockWorkspace;
 use crate::workspace::home_view::HomeView;
 use crate::workspace::notifications_view::NotificationsView;
 use crate::workspace::theme_preview_view::ThemePreviewView;
+use melody_plugin_api::ViewNode;
 
 use icon_rail::IconRail;
-use sidebar::{SidebarAction, SidebarMode, SidebarView, WorkspaceNav};
+use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkspaceNav};
 use workspace_shell::WorkspaceShell;
 
 /// 通用点击回调。
@@ -176,9 +177,33 @@ impl ShellRoute {
     pub fn sidebar_mode(&self) -> SidebarMode {
         match self {
             Self::Settings => SidebarMode::Settings,
+            // 插件路由的侧栏内容完全由插件自己提供；宿主只保留毛玻璃容器。
+            Self::Plugin(_) => SidebarMode::Plugin,
             _ => SidebarMode::Workspace,
         }
     }
+}
+
+/// 当前路由是否拥有中间侧栏。
+///
+/// 内置路由全部有自己的侧栏；插件路由只有提交了
+/// `ViewNode::Page { sidebar: Some(..), .. }` 时才算「有侧栏」，否则壳层把
+/// Icon Rail 右侧整块交给插件主内容区（自动全宽）。
+pub fn route_has_sidebar(route: &ShellRoute, view: Option<&ViewNode>) -> bool {
+    match route {
+        ShellRoute::Plugin(_) => view
+            .map(|view| crate::plugins::pages::split_page(view).0.is_some())
+            .unwrap_or(false),
+        _ => true,
+    }
+}
+
+/// 有效折叠态：用户的折叠偏好 **或** 当前路由没有侧栏。
+///
+/// 这里只算「本次渲染怎么摆」，绝不回写 `AppState::sidebar_collapsed`：
+/// 切回设置 / 带侧栏的插件时，用户原来的展开/收起偏好必须原样恢复。
+pub fn effective_collapsed(stored_collapsed: bool, route_has_sidebar: bool) -> bool {
+    stored_collapsed || !route_has_sidebar
 }
 
 /// 壳层根视图。
@@ -214,6 +239,13 @@ pub struct ShellView {
     plugin_center: Entity<PluginCenter>,
     /// 已启用插件的页面（按插件 id 缓存，启停时整体重建）。
     plugin_pages: HashMap<String, Entity<PluginPageView>>,
+    /// 已启用插件的侧栏内容（与 `plugin_pages` 同步重建，输入框缓存独立）。
+    plugin_sidebars: HashMap<String, Entity<PluginSidebarView>>,
+    /// 最近一个「有侧栏」的插件路由。
+    ///
+    /// 切到无侧栏插件时，侧栏会平滑收起；收起动画期间继续渲染上一个插件的
+    /// 侧栏，避免面板在宽度还没收完时先闪成一块空白玻璃。
+    last_sidebar_plugin: Option<String>,
     /// 全局命令面板（`⌘K`）；只在可见时挂到壳层最上层的覆盖层里。
     command_palette: Entity<CommandPalette>,
     /// 跨帧复用的窗口拖动状态，避免重绘时拖动标志被重置。
@@ -386,6 +418,8 @@ impl ShellView {
             dock_workspace,
             plugin_center,
             plugin_pages: HashMap::new(),
+            plugin_sidebars: HashMap::new(),
+            last_sidebar_plugin: None,
             command_palette,
             sidebar_motion,
             generations: MotionGenerations::default(),
@@ -471,13 +505,19 @@ impl ShellView {
         let enabled: Vec<String> = summaries.into_iter().map(|summary| summary.id).collect();
         self.plugin_pages
             .retain(|plugin_id, _| enabled.iter().any(|id| id == plugin_id));
+        self.plugin_sidebars
+            .retain(|plugin_id, _| enabled.iter().any(|id| id == plugin_id));
         for plugin_id in enabled {
-            if self.plugin_pages.contains_key(&plugin_id) {
-                continue;
+            if !self.plugin_pages.contains_key(&plugin_id) {
+                let center = self.plugin_center.clone();
+                let page = cx.new(|cx| PluginPageView::new(plugin_id.clone(), center, cx));
+                self.plugin_pages.insert(plugin_id.clone(), page);
             }
-            let center = self.plugin_center.clone();
-            let page = cx.new(|cx| PluginPageView::new(plugin_id.clone(), center, cx));
-            self.plugin_pages.insert(plugin_id, page);
+            if !self.plugin_sidebars.contains_key(&plugin_id) {
+                let center = self.plugin_center.clone();
+                let sidebar = cx.new(|cx| PluginSidebarView::new(plugin_id.clone(), center, cx));
+                self.plugin_sidebars.insert(plugin_id, sidebar);
+            }
         }
         // 当前停在已被停用的插件页时退回资料空间，避免空白卡片。
         if let ShellRoute::Plugin(plugin_id) = &self.route {
@@ -881,7 +921,7 @@ impl ShellView {
 
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (appearance, collapsed, configured_width) = {
+        let (appearance, stored_collapsed, configured_width) = {
             let state = self.app_state.read(cx);
             (
                 state.appearance().clone(),
@@ -891,6 +931,19 @@ impl Render for ShellView {
         };
         // 「减弱动态效果」为全局总开关：所有过渡都在这里一次性退化。
         let motion_enabled = !appearance.reduce_motion;
+
+        // 当前路由是否拥有中间侧栏：只有声明了 `ViewNode::Page { sidebar: Some(..) }`
+        // 的插件路由才算「有侧栏」，其余一律自动全宽。这里不克隆视图树，
+        // 只在读锁范围内做一次判定。
+        let has_sidebar = match &self.route {
+            ShellRoute::Plugin(plugin_id) => {
+                let center = self.plugin_center.read(cx);
+                route_has_sidebar(&self.route, center.host().view(plugin_id))
+            }
+            _ => route_has_sidebar(&self.route, None),
+        };
+        // 有效折叠态：只影响本次渲染，**不写回** `AppState`（用户偏好原样保留）。
+        let collapsed = effective_collapsed(stored_collapsed, has_sidebar);
 
         // 侧栏宽度插值：每帧重试目标（目标未变则内部直接返回），正在途中就
         // 请求下一帧。动画中间值只活在这个状态机里，绝不回写 `AppState`。
@@ -1015,10 +1068,88 @@ impl Render for ShellView {
         };
 
         let mode = self.route.sidebar_mode();
-        // 侧栏模式切换（工作区 ↔ 设置）的入场动画：id 带模式代次，
-        // 因此在同一模式里打字 / 勾选不会重播。
+        // 侧栏模式切换（工作区 ↔ 设置 ↔ 插件）的入场动画：id 带模式代次，
+        // 因此在同一模式里打字 / 勾选不会重播；插件之间切换时用插件 id 作 key，
+        // 侧栏内容整体重新淡入。
+        let sidebar_anim_key = match &self.route {
+            ShellRoute::Plugin(plugin_id) => format!("plugin-{plugin_id}"),
+            _ => mode.key().to_string(),
+        };
+        // 收起动画期间沿用上一个插件的侧栏内容（见 `last_sidebar_plugin`）。
+        let sidebar_plugin_id = match &self.route {
+            ShellRoute::Plugin(plugin_id) if has_sidebar => Some(plugin_id.clone()),
+            ShellRoute::Plugin(_) if animated_width > 0.5 => self.last_sidebar_plugin.clone(),
+            _ => None,
+        };
+        if has_sidebar {
+            if let ShellRoute::Plugin(plugin_id) = &self.route {
+                self.last_sidebar_plugin = Some(plugin_id.clone());
+            }
+        }
+        let plugin_sidebar = sidebar_plugin_id.as_deref().and_then(|plugin_id| {
+            {
+                self.plugin_sidebars.get(plugin_id).map(|sidebar| {
+                    let plugin_id = plugin_id.to_string();
+                    let (name, has_settings) = {
+                        let center = self.plugin_center.read(cx);
+                        let plugin = center.host().plugin(&plugin_id);
+                        (
+                            plugin
+                                .map(|plugin| plugin.manifest.name.clone())
+                                .unwrap_or_else(|| plugin_id.clone()),
+                            plugin
+                                .map(|plugin| !plugin.manifest.settings.is_empty())
+                                .unwrap_or(false),
+                        )
+                    };
+                    let on_reload: ClickHandler = {
+                        let center = self.plugin_center.clone();
+                        let plugin_id = plugin_id.clone();
+                        Rc::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            center.update(cx, |center, cx| {
+                                center.reload(&plugin_id, cx);
+                            });
+                        })
+                    };
+                    let on_settings: Option<ClickHandler> = has_settings.then(|| {
+                        let shell = shell.clone();
+                        let plugin_id = plugin_id.clone();
+                        let handler: ClickHandler =
+                            Rc::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let _ = shell.update(cx, |this, cx| {
+                                    let name = this
+                                        .plugin_center
+                                        .read(cx)
+                                        .host()
+                                        .plugin(&plugin_id)
+                                        .map(|plugin| plugin.manifest.name.clone())
+                                        .unwrap_or_else(|| plugin_id.clone());
+                                    this.open_settings_entry(
+                                        SettingsEntry::PluginSettings {
+                                            id: plugin_id.clone(),
+                                            name,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            });
+                        handler
+                    });
+                    PluginSidebar {
+                        name,
+                        content: sidebar.clone().into_any_element(),
+                        on_reload,
+                        on_settings,
+                    }
+                })
+            }
+        });
         let sidebar_content = animated_enter(
-            transition_id("sidebar-mode", mode.key(), self.generations.sidebar_mode),
+            transition_id(
+                "sidebar-mode",
+                &sidebar_anim_key,
+                self.generations.sidebar_mode,
+            ),
             motion_enabled,
             SidebarView {
                 mode,
@@ -1035,6 +1166,7 @@ impl Render for ShellView {
                 } else {
                     None
                 },
+                plugin: plugin_sidebar,
                 motion_enabled,
                 palette: palette.clone(),
                 on_action: on_sidebar_action,
@@ -1100,6 +1232,9 @@ impl Render for ShellView {
                 divider,
                 card,
                 collapse_progress,
+                // 无侧栏的插件没有可展开的东西：折叠态顶栏不能出现空转的
+                // “展开侧栏”按钮。
+                can_expand_sidebar: has_sidebar,
                 on_expand_sidebar: on_toggle_sidebar,
                 palette,
                 motion_enabled,
@@ -1161,7 +1296,7 @@ mod tests {
         let route = ShellRoute::Plugin("melody.notes".to_string());
         assert_eq!(route.key(), "plugin-melody.notes");
         assert!(route.title().contains("melody.notes"));
-        assert_eq!(route.sidebar_mode(), super::SidebarMode::Workspace);
+        assert_eq!(route.sidebar_mode(), super::SidebarMode::Plugin);
         assert_ne!(route, ShellRoute::Library);
 
         // 内置路由保持五项；插件入口由 `ShellView::rail_entries` 动态插入。
@@ -1170,6 +1305,63 @@ mod tests {
             .iter()
             .all(|route| !matches!(route, ShellRoute::Plugin(_))));
         assert!(ShellRoute::BUILTIN.contains(&ShellRoute::Settings));
+    }
+
+    #[test]
+    fn plugin_routes_without_sidebar_fill_the_rail_and_keep_the_stored_preference() {
+        use melody_plugin_api::ViewNode;
+
+        use super::{effective_collapsed, route_has_sidebar};
+
+        let with_sidebar = ViewNode::Page {
+            sidebar: Some(Box::new(ViewNode::text("插件侧栏"))),
+            content: Box::new(ViewNode::text("正文")),
+        };
+        let full_width = ViewNode::Page {
+            sidebar: None,
+            content: Box::new(ViewNode::text("正文")),
+        };
+        let plain = ViewNode::vstack(vec![ViewNode::text("助手")]);
+        let plugin = ShellRoute::Plugin("melody.notes".to_string());
+
+        // 只有 `Page { sidebar: Some(..) }` 才算「该路由有侧栏」。
+        assert!(route_has_sidebar(&plugin, Some(&with_sidebar)));
+        assert!(!route_has_sidebar(&plugin, Some(&full_width)));
+        assert!(!route_has_sidebar(&plugin, Some(&plain)));
+        assert!(
+            !route_has_sidebar(&plugin, None),
+            "插件还没产出视图时不能假设有侧栏"
+        );
+        // 内置路由永远有自己的侧栏。
+        for route in ShellRoute::BUILTIN {
+            assert!(route_has_sidebar(&route, None));
+        }
+
+        // 无侧栏插件：有效折叠态自动为「收起」（主卡片全宽），
+        // 但存储的偏好完全不受影响（切回设置时原样恢复）。
+        assert!(effective_collapsed(false, false));
+        assert!(effective_collapsed(true, false));
+        assert!(!effective_collapsed(false, true));
+        assert!(effective_collapsed(true, true));
+
+        // 源码守卫：`render` 绝不能把「当前路由没有侧栏」写回持久化偏好。
+        let render_impl = include_str!("mod.rs")
+            .split("impl Render for ShellView")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(test)]").next())
+            .unwrap_or_default();
+        assert!(
+            !render_impl.is_empty(),
+            "找不到 ShellView::render，守卫失效"
+        );
+        assert!(
+            !render_impl.contains("set_sidebar_collapsed"),
+            "无侧栏插件不得覆盖 AppState::sidebar_collapsed 偏好"
+        );
+        assert!(
+            render_impl.contains("effective_collapsed"),
+            "有效折叠态必须由 effective_collapsed 统一计算"
+        );
     }
 
     #[test]

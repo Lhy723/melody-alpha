@@ -1,7 +1,7 @@
 id = "melody.notes"
 name = "本地文档库"
 version = "0.1.0"
-description = "类 Obsidian 的本地 Markdown 知识库：文件列表、正文搜索、新建文档、原生 Markdown 预览与文档关联图"
+description = "类 Obsidian 的本地 Markdown 知识库：递归目录树、正文搜索、新建文档、原生 Markdown 预览、就地编辑与文档关联图"
 entry = "plugin.wasm"
 
 [navigation]
