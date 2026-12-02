@@ -21,6 +21,9 @@ directories = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 velopack = { version = "1.2.161", optional = true }
+# 插件市场索引拉取（`https://` / `file://`）。只保留 rustls 传输，不引入
+# cookies / multipart 等宿主用不到的能力；请求始终跑在后台线程里。
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # macOS 走现代 UNUserNotificationCenter 后端（底层 mac-usernotifications）。
 [target.'cfg(target_os = "macos")'.dependencies]

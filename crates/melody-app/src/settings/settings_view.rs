@@ -4,21 +4,23 @@
 //! `ShellView` 收到 [`crate::settings::SettingsEntry`] 后调用
 //! [`SettingsView::set_entry`]，这里只负责渲染当前页。
 //!
-//! - 全部 8 个入口均已落地：常规（[`super::general_page`]）、外观
+//! - 全部静态入口均已落地：常规（[`super::general_page`]）、外观
 //!   （[`super::appearance_page`]）、通知（[`super::notification_page`]）、
 //!   布局与标签页（[`super::layout_page`]）、快捷键（[`super::shortcuts_page`]）、
 //!   关于（[`super::about_page`]）、配置导入导出（[`super::config_io_page`]）、
-//!   重置与清理（[`super::reset_page`]）。
+//!   重置与清理（[`super::reset_page`]）；
+//! - 插件分组只剩「按 `SettingField` 自动生成的插件子页」：插件本身的启停与
+//!   市场浏览在独立的一级「插件中心」（[`crate::shell::ShellRoute::PluginHub`]）。
 
 use gpui_kit::component::{v_flex, ActiveTheme as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use std::{collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
-use crate::plugins::pages::{OpenPluginPage, PluginCenter, PluginManagerPage, PluginSettingsPage};
+use crate::plugins::pages::{PluginCenter, PluginSettingsPage};
 use crate::settings::about_page::AboutPage;
 use crate::settings::appearance_page::AppearancePage;
 use crate::settings::config_io_page::ConfigIoPage;
@@ -49,7 +51,6 @@ pub struct SettingsView {
     layout: Entity<LayoutPage>,
     shortcuts: Entity<ShortcutsPage>,
     about: Entity<AboutPage>,
-    plugins: Entity<PluginManagerPage>,
     /// 按插件 id 缓存的设置子页（首次进入时创建）。
     plugin_settings: HashMap<String, Entity<PluginSettingsPage>>,
     plugin_center: Entity<PluginCenter>,
@@ -63,7 +64,6 @@ impl SettingsView {
     pub fn new(
         app_state: Entity<AppState>,
         plugin_center: Entity<PluginCenter>,
-        on_open_plugin_page: OpenPluginPage,
         reset_workspace_layout: WorkspaceLayoutResetHandler,
         lock_layout: LayoutLockHandler,
         set_sidebar_width: SidebarWidthHandler,
@@ -114,21 +114,6 @@ impl SettingsView {
             let app_state = app_state.clone();
             cx.new(|cx| ResetPage::new(app_state, reset_workspace_layout, set_sidebar_width, cx))
         };
-        // 插件管理页：打开插件页面跳回 Icon Rail，打开设置子页由本视图自己切页。
-        let settings_center = plugin_center.clone();
-        let plugins = {
-            let center = plugin_center.clone();
-            let on_open_page = on_open_plugin_page.clone();
-            let on_open_settings: crate::plugins::pages::OpenPluginSettings = {
-                let view = cx.weak_entity();
-                Rc::new(move |plugin_id, _window, cx| {
-                    let _ = view.update(cx, |view: &mut SettingsView, cx| {
-                        view.open_plugin_settings(plugin_id, cx);
-                    });
-                })
-            };
-            cx.new(move |cx| PluginManagerPage::new(center, on_open_page, on_open_settings, cx))
-        };
         Self {
             app_state,
             entry: SettingsEntry::default(),
@@ -139,33 +124,11 @@ impl SettingsView {
             layout,
             shortcuts,
             about,
-            plugins,
             plugin_settings: HashMap::new(),
-            plugin_center: settings_center,
+            plugin_center,
             config_io,
             reset,
         }
-    }
-
-    /// 切到某个插件的设置子页（不存在时先创建）。
-    fn open_plugin_settings(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
-        let Some(page) = self.plugin_settings_page(plugin_id, cx) else {
-            return;
-        };
-        let name = self
-            .plugin_center
-            .read(cx)
-            .host()
-            .plugin(plugin_id)
-            .map(|plugin| plugin.manifest.name.clone())
-            .unwrap_or_else(|| plugin_id.to_string());
-        self.entry = SettingsEntry::PluginSettings {
-            id: plugin_id.to_string(),
-            name,
-        };
-        let _ = page;
-        self.generation = self.generation.wrapping_add(1);
-        cx.notify();
     }
 
     fn plugin_settings_page(
@@ -211,7 +174,6 @@ impl SettingsView {
             SettingsEntry::LayoutAndTabs => self.layout.clone().into_any_element(),
             SettingsEntry::Shortcuts => self.shortcuts.clone().into_any_element(),
             SettingsEntry::About => self.about.clone().into_any_element(),
-            SettingsEntry::Plugins => self.plugins.clone().into_any_element(),
             SettingsEntry::PluginSettings { id, .. } => self
                 .plugin_settings
                 .get(id)

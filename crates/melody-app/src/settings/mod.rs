@@ -195,7 +195,8 @@ pub(crate) fn hint_line(message: impl Into<SharedString>, color: Hsla) -> AnyEle
 pub enum SettingsSection {
     /// 应用级设置。
     Application,
-    /// 插件（管理页 + 每个已安装插件自动生成的设置子页）。
+    /// 插件（只有已安装且声明了设置项的插件才有子页；插件本身的管理与市场
+    /// 浏览已经搬到独立的一级「插件中心」页面）。
     Plugins,
     /// 数据与隐私。
     DataPrivacy,
@@ -213,8 +214,9 @@ impl SettingsSection {
 
     /// 该分组下的入口，顺序即侧栏顺序。
     ///
-    /// 插件分组是动态的：`插件管理` 永远存在，其余条目由已发现的插件按
-    /// 「声明了设置项」自动生成（插件启停不影响设置入口，禁用后仍可改配置）。
+    /// 插件分组是**纯动态**的：没有任何插件声明设置项时返回空列表，侧栏会
+    /// 自动隐藏整个分组（见 [`crate::shell::sidebar`] 的 `filtered_settings`）。
+    /// 插件启停不影响设置入口：禁用后仍可以先改配置再启用。
     pub fn entries(self, plugins: &[PluginSummary]) -> Vec<SettingsEntry> {
         match self {
             Self::Application => vec![
@@ -225,19 +227,14 @@ impl SettingsSection {
                 SettingsEntry::Shortcuts,
                 SettingsEntry::About,
             ],
-            Self::Plugins => {
-                let mut entries = vec![SettingsEntry::Plugins];
-                entries.extend(
-                    plugins
-                        .iter()
-                        .filter(|plugin| plugin.has_settings)
-                        .map(|plugin| SettingsEntry::PluginSettings {
-                            id: plugin.id.clone(),
-                            name: plugin.name.clone(),
-                        }),
-                );
-                entries
-            }
+            Self::Plugins => plugins
+                .iter()
+                .filter(|plugin| plugin.has_settings)
+                .map(|plugin| SettingsEntry::PluginSettings {
+                    id: plugin.id.clone(),
+                    name: plugin.name.clone(),
+                })
+                .collect(),
             Self::DataPrivacy => vec![
                 SettingsEntry::ConfigImportExport,
                 SettingsEntry::ResetAndCleanup,
@@ -266,8 +263,6 @@ pub enum SettingsEntry {
     Shortcuts,
     /// 关于。
     About,
-    /// 插件管理。
-    Plugins,
     /// 某个插件的专属设置子页（参数是插件 id 与展示名）。
     PluginSettings {
         /// 插件 id。
@@ -284,14 +279,13 @@ pub enum SettingsEntry {
 impl SettingsEntry {
     /// 静态入口（不含插件动态子页；单测用来校验分组与标题的完整性）。
     #[cfg(test)]
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::Notifications,
         Self::LayoutAndTabs,
         Self::Shortcuts,
         Self::About,
-        Self::Plugins,
         Self::ConfigImportExport,
         Self::ResetAndCleanup,
     ];
@@ -305,7 +299,6 @@ impl SettingsEntry {
             Self::LayoutAndTabs => "布局与标签页".to_string(),
             Self::Shortcuts => "快捷键".to_string(),
             Self::About => "关于".to_string(),
-            Self::Plugins => "插件管理".to_string(),
             Self::PluginSettings { name, .. } => name.clone(),
             Self::ConfigImportExport => "配置导入导出".to_string(),
             Self::ResetAndCleanup => "重置与清理".to_string(),
@@ -321,7 +314,6 @@ impl SettingsEntry {
             Self::LayoutAndTabs => "默认视图、侧栏宽度与工作区布局".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
             Self::About => "版本信息、诊断与更新".to_string(),
-            Self::Plugins => "发现、启用与重载插件，查看权限声明".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),
             Self::ConfigImportExport => "导入或导出当前配置".to_string(),
             Self::ResetAndCleanup => "恢复出厂设置与清理缓存".to_string(),
@@ -399,9 +391,6 @@ impl SettingsEntry {
                 "菜单栏",
             ],
             Self::About => &["关于", "版本", "架构", "更新", "诊断", "协议", "仓库"],
-            Self::Plugins => &[
-                "插件", "plugin", "扩展", "启用", "停用", "重载", "权限", "WASM", "目录",
-            ],
             Self::PluginSettings { .. } => &["插件", "plugin", "设置", "配置", "参数"],
             Self::ConfigImportExport => &["配置", "导入", "导出", "备份", "JSON"],
             Self::ResetAndCleanup => &["重置", "清理", "缓存", "恢复默认", "出厂"],
@@ -413,7 +402,7 @@ impl SettingsEntry {
     pub fn section(&self) -> SettingsSection {
         match self {
             Self::ConfigImportExport | Self::ResetAndCleanup => SettingsSection::DataPrivacy,
-            Self::Plugins | Self::PluginSettings { .. } => SettingsSection::Plugins,
+            Self::PluginSettings { .. } => SettingsSection::Plugins,
             _ => SettingsSection::Application,
         }
     }
@@ -427,7 +416,6 @@ impl SettingsEntry {
             Self::LayoutAndTabs => "layout-tabs".to_string(),
             Self::Shortcuts => "shortcuts".to_string(),
             Self::About => "about".to_string(),
-            Self::Plugins => "plugins".to_string(),
             Self::PluginSettings { id, .. } => format!("plugin-settings-{id}"),
             Self::ConfigImportExport => "config-io".to_string(),
             Self::ResetAndCleanup => "reset-cleanup".to_string(),
@@ -517,32 +505,33 @@ mod tests {
         assert_eq!(
             seen.len(),
             SettingsEntry::ALL.len() + 1,
-            "插件子页是动态多出来的一条"
+            "插件子页是动态多出来的一条（静态页已全部登记在 SettingsEntry::ALL）"
         );
+        // 插件管理页本身已经不是设置入口：它迁到了独立的一级插件中心。
+        assert!(!seen.iter().any(|key| key == "plugins"));
     }
 
     #[test]
-    fn plugin_group_lists_manager_and_dynamic_settings_pages() {
+    fn plugin_group_only_lists_plugins_with_declared_settings() {
         let plugins = plugin_summaries();
         let entries = SettingsSection::Plugins.entries(&plugins);
-        // 插件管理永远在第一位；只有声明了设置项的插件才生成子页。
-        assert_eq!(entries.first(), Some(&SettingsEntry::Plugins));
+        // 插件分组是纯动态的：没有「插件管理」这条固定入口，只有声明了设置项
+        // 的插件才生成子页。
+        assert!(
+            !entries.iter().any(|entry| entry.key() == "plugins"),
+            "插件管理页已迁到独立插件中心，设置分组里不允许再出现它"
+        );
         assert_eq!(
             entries,
-            vec![
-                SettingsEntry::Plugins,
-                SettingsEntry::PluginSettings {
-                    id: "melody.notes".to_string(),
-                    name: "本地文档库".to_string(),
-                },
-            ]
+            vec![SettingsEntry::PluginSettings {
+                id: "melody.notes".to_string(),
+                name: "本地文档库".to_string(),
+            }]
         );
         // 禁用状态的插件也要有设置入口（用户可以先改配置再启用）。
         assert!(entries
             .iter()
             .any(|entry| entry.key() == "plugin-settings-melody.notes"));
-        assert!(SettingsEntry::Plugins.matches_query("插件"));
-        assert!(SettingsEntry::Plugins.matches_query("wasm"));
         assert!(
             SettingsEntry::PluginSettings {
                 id: "melody.notes".to_string(),
@@ -551,6 +540,13 @@ mod tests {
             .matches_query("本地文档库"),
             "插件子页必须能被插件名搜索到"
         );
+        // 没有任何插件声明设置项时，整个分组为空（侧栏据此隐藏分组标题）。
+        let no_settings: Vec<PluginSummary> = plugins
+            .into_iter()
+            .filter(|plugin| !plugin.has_settings)
+            .collect();
+        assert!(SettingsSection::Plugins.entries(&no_settings).is_empty());
+        assert!(SettingsSection::Plugins.entries(&[]).is_empty());
     }
 
     #[test]

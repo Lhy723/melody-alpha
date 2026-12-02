@@ -12,12 +12,13 @@
 
 use std::{
     cell::Cell,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use melody_plugin_api::{
@@ -430,7 +431,7 @@ pub enum PluginError {
 /// - `disabled` 优先于 `enabled`，`normalize` 会消除矛盾；
 /// - `authorized_dirs` 是按插件 id 归档的用户授权目录（来自 `Path` 设置项或
 ///   手动授权），`fs` 能力的所有访问都必须先经过这些根目录。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginsSettings {
     /// 显式启用的插件 id。
@@ -439,6 +440,23 @@ pub struct PluginsSettings {
     pub disabled: Vec<String>,
     /// 用户授权目录（插件 id → 目录列表）。
     pub authorized_dirs: BTreeMap<String, Vec<PathBuf>>,
+    /// 插件市场索引地址（`https://` / `http://127.0.0.1` / `file://`）。
+    ///
+    /// 旧版配置没有这个键，`#[serde(default = ..)]` 会补上官方默认源；
+    /// 用户清空后同样回退默认源（见 [`PluginsSettings::marketplace_url`]）。
+    #[serde(default = "default_marketplace_url")]
+    pub marketplace_url: String,
+}
+
+impl Default for PluginsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: Vec::new(),
+            disabled: Vec::new(),
+            authorized_dirs: BTreeMap::new(),
+            marketplace_url: default_marketplace_url(),
+        }
+    }
 }
 
 impl PluginsSettings {
@@ -541,6 +559,31 @@ impl PluginsSettings {
         Ok(())
     }
 
+    /// 插件市场索引地址：空串回退官方默认源。
+    ///
+    /// 这里只做「读」的兜底，绝不校验/改写用户填写的值：非法地址由插件
+    /// 中心在拉取时给出明确错误，而不是被静默改回默认源。
+    pub fn marketplace_url(&self) -> &str {
+        let trimmed = self.marketplace_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_MARKETPLACE_URL
+        } else {
+            trimmed
+        }
+    }
+
+    /// 设置市场索引地址（空串表示恢复默认源），并校验协议。
+    pub fn set_marketplace_url(&mut self, url: &str) -> Result<(), MarketplaceUrlError> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            self.marketplace_url = default_marketplace_url();
+            return Ok(());
+        }
+        validate_marketplace_url(trimmed)?;
+        self.marketplace_url = trimmed.to_string();
+        Ok(())
+    }
+
     /// 去掉非法 id、重复项、矛盾状态与无效路径，并排序保证落盘稳定。
     pub fn normalize(&mut self) {
         self.enabled.retain(|id| is_valid_plugin_id(id));
@@ -604,6 +647,453 @@ pub fn path_setting_roots(manifest: &PluginManifest, values: &SettingsValues) ->
     roots.sort();
     roots.dedup();
     roots
+}
+
+// ---------------------------------------------------------------------------
+// 插件市场索引（面向未来官方仓库的静态 JSON 协议）
+// ---------------------------------------------------------------------------
+
+/// 插件市场索引的官方默认源。
+///
+/// 仓库尚未上线时 `raw.githubusercontent.com` 会返回 404：此时插件中心展示
+/// 「市场仓库尚未上线」的引导卡，绝不伪造可下载数据。
+pub const DEFAULT_MARKETPLACE_URL: &str =
+    "https://raw.githubusercontent.com/Lhy723/melody-plugins/main/index.json";
+/// 宿主当前支持的索引协议版本（更高的版本会被明确拒绝）。
+pub const MARKETPLACE_SCHEMA_VERSION: u32 = 1;
+/// 索引响应体大小上限（2 MiB）。
+pub const MAX_MARKETPLACE_INDEX_BYTES: usize = 2 * 1024 * 1024;
+/// 索引拉取超时（8 秒，覆盖连接 + 读取）。
+pub const MARKETPLACE_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 官方默认源的地址字符串（`#[serde(default = ..)]` 需要一个函数路径）。
+fn default_marketplace_url() -> String {
+    DEFAULT_MARKETPLACE_URL.to_string()
+}
+
+/// 市场索引的根：一份静态 JSON（未来由 GitHub 仓库直接托管）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarketplaceIndex {
+    /// 协议版本，高于 [`MARKETPLACE_SCHEMA_VERSION`] 时宿主拒绝解析。
+    pub schema_version: u32,
+    /// 索引更新时间（ISO-8601 字符串，纯展示）。
+    pub updated_at: String,
+    /// 全部上架插件。
+    pub plugins: Vec<MarketplaceEntry>,
+}
+
+/// 市场里的一个插件条目（纯数据，不含任何可执行内容）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarketplaceEntry {
+    /// 插件 id（与 `plugin.toml` 的 `id` 一致）。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+    /// 最新版本。
+    pub version: String,
+    /// 作者。
+    pub author: String,
+    /// 一句话简介。
+    pub description: String,
+    /// 语义图标名（与 `navigation.icon` 同一套命名）。
+    pub icon: String,
+    /// 分类（见 [`MarketplaceCategory`]）。
+    pub category: String,
+    /// 检索标签。
+    pub tags: Vec<String>,
+    /// 权限声明（与插件清单同构，界面直接复用权限徽章）。
+    pub permissions: PermissionSpec,
+    /// 项目主页（可空）。
+    pub homepage: String,
+    /// 安装包下载地址（可空；仓库未上线时为空）。
+    pub download_url: String,
+    /// 安装包 SHA-256（可空，仅在提供 `download_url` 时校验）。
+    pub sha256: String,
+    /// 宿主最低版本要求（可空）。
+    pub min_host_version: String,
+}
+
+impl MarketplaceIndex {
+    /// 丢弃 id 非法的条目、按 id 去重（保留首个），并补全缺失的协议版本。
+    ///
+    /// 索引来自网络，属于不可信输入：任何一条脏数据都只影响它自己，
+    /// 不会让整份索引不可用。
+    pub fn normalize(&mut self) {
+        if self.schema_version == 0 {
+            self.schema_version = MARKETPLACE_SCHEMA_VERSION;
+        }
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        self.plugins
+            .retain(|entry| is_valid_plugin_id(&entry.id) && seen.insert(entry.id.clone()));
+    }
+
+    /// 按 id 查找条目。
+    pub fn find(&self, plugin_id: &str) -> Option<&MarketplaceEntry> {
+        self.plugins.iter().find(|entry| entry.id == plugin_id)
+    }
+}
+
+/// 市场分类（索引里的 `category` 是自由字符串，这里只定义筛选胶囊里固定
+/// 展示的几个；其余分类归入「全部」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketplaceCategory {
+    /// 全部。
+    All,
+    /// 知识管理。
+    Knowledge,
+    /// 效率工具。
+    Productivity,
+    /// AI 助手。
+    Assistant,
+    /// 开发者。
+    Developer,
+}
+
+impl MarketplaceCategory {
+    /// 胶囊按钮上的文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Knowledge => "知识管理",
+            Self::Productivity => "效率工具",
+            Self::Assistant => "AI 助手",
+            Self::Developer => "开发者",
+        }
+    }
+
+    /// 稳定 id（组件 id / 测试）。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Knowledge => "knowledge",
+            Self::Productivity => "productivity",
+            Self::Assistant => "assistant",
+            Self::Developer => "developer",
+        }
+    }
+
+    /// 筛选胶囊的固定顺序。
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Knowledge,
+        Self::Productivity,
+        Self::Assistant,
+        Self::Developer,
+    ];
+
+    /// 某个索引条目的 `category` 是否命中本分类。
+    ///
+    /// 中英文都认：仓库既可能写 `knowledge`，也可能写 `知识管理`；
+    /// `All` 永远命中。
+    pub fn matches(self, category: &str) -> bool {
+        let aliases: &[&str] = match self {
+            Self::All => return true,
+            Self::Knowledge => &["knowledge", "notes", "知识管理"],
+            Self::Productivity => &["productivity", "效率工具"],
+            Self::Assistant => &["assistant", "ai", "ai 助手"],
+            Self::Developer => &["developer", "dev", "开发者"],
+        };
+        let category = category.trim().to_lowercase();
+        aliases.iter().any(|alias| *alias == category)
+    }
+}
+
+/// 市场条目相对本地安装态的对比结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarketplaceInstallState {
+    /// 本地没有安装。
+    NotInstalled,
+    /// 已安装且版本不低于市场版本。
+    Installed,
+    /// 已安装，但市场上有更新版本。
+    UpdateAvailable {
+        /// 本地版本。
+        installed: String,
+        /// 市场版本。
+        available: String,
+    },
+}
+
+impl MarketplaceInstallState {
+    /// 徽章文案。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NotInstalled => "未安装",
+            Self::Installed => "已安装",
+            Self::UpdateAvailable { .. } => "可更新",
+        }
+    }
+
+    /// 稳定 id（组件 id / 测试）。
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::NotInstalled => "not-installed",
+            Self::Installed => "installed",
+            Self::UpdateAvailable { .. } => "update-available",
+        }
+    }
+}
+
+/// 计算市场条目相对本地版本的安装态。
+///
+/// `installed_version` 为本地清单里的版本号；`None` 表示本地没有该插件。
+/// 版本号按「点分数字 + 预发布后缀」比较，本地更旧才算「可更新」。
+pub fn install_state_for(
+    entry: &MarketplaceEntry,
+    installed_version: Option<&str>,
+) -> MarketplaceInstallState {
+    let Some(installed) = installed_version else {
+        return MarketplaceInstallState::NotInstalled;
+    };
+    if compare_versions(&entry.version, installed) == Ordering::Greater {
+        MarketplaceInstallState::UpdateAvailable {
+            installed: installed.to_string(),
+            available: entry.version.clone(),
+        }
+    } else {
+        MarketplaceInstallState::Installed
+    }
+}
+
+/// 比较两个版本号：数字段逐段比较，`-` 之后是预发布标记（低于正式版）。
+///
+/// 解析失败时退化成字符串比较，保证「无法解析」也不会误判成可更新。
+pub fn compare_versions(left: &str, right: &str) -> Ordering {
+    fn core_and_pre(version: &str) -> (Vec<u64>, Option<String>) {
+        let version = version.trim();
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre.to_string())),
+            None => (version, None),
+        };
+        let numbers = core
+            .split('.')
+            .map(|part| part.trim().parse::<u64>().unwrap_or_default())
+            .collect::<Vec<u64>>();
+        (numbers, pre)
+    }
+
+    let (left_core, left_pre) = core_and_pre(left);
+    let (right_core, right_pre) = core_and_pre(right);
+    if left_core.is_empty() || right_core.is_empty() {
+        return left.cmp(right);
+    }
+    for index in 0..left_core.len().max(right_core.len()) {
+        let left_part = left_core.get(index).copied().unwrap_or_default();
+        let right_part = right_core.get(index).copied().unwrap_or_default();
+        match left_part.cmp(&right_part) {
+            Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    // 数字段相同：正式版高于同号的预发布版（`1.0.0` > `1.0.0-beta`）。
+    match (left_pre, right_pre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => left.cmp(&right),
+    }
+}
+
+/// 市场索引地址被拒绝的原因。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MarketplaceUrlError {
+    /// 空地址。
+    #[error("市场索引地址不能为空")]
+    Empty,
+    /// 协议不受支持（含公网明文 `http://` 与 `javascript:` 等）。
+    #[error(
+        "市场索引地址协议不受支持：`{0}`（只允许 https://、http://127.0.0.1、http://localhost 或 file://）"
+    )]
+    UnsupportedScheme(String),
+    /// 缺少主机名。
+    #[error("市场索引地址缺少主机名：`{0}`")]
+    MissingHost(String),
+    /// `file://` 不是绝对路径。
+    #[error("file:// 索引地址必须是绝对路径：`{0}`")]
+    RelativeFilePath(String),
+}
+
+/// 校验市场索引地址：只允许 `https://`、本机回环明文 `http://` 与 `file://`。
+///
+/// 拒绝 `javascript:` 等伪协议和任何公网明文 `http://`：索引内容会被渲染成
+/// 可点击入口，明文传输等于让中间人决定用户装什么。
+pub fn validate_marketplace_url(url: &str) -> Result<&str, MarketplaceUrlError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(MarketplaceUrlError::Empty);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://") {
+        if host_of(rest).is_empty() {
+            return Err(MarketplaceUrlError::MissingHost(trimmed.to_string()));
+        }
+        return Ok(trimmed);
+    }
+    if let Some(rest) = lower.strip_prefix("http://") {
+        let host = host_of(rest);
+        if host.is_empty() {
+            return Err(MarketplaceUrlError::MissingHost(trimmed.to_string()));
+        }
+        if host == "127.0.0.1" || host == "localhost" {
+            return Ok(trimmed);
+        }
+        return Err(MarketplaceUrlError::UnsupportedScheme(trimmed.to_string()));
+    }
+    if let Some(rest) = lower.strip_prefix("file://") {
+        if !rest.starts_with('/') {
+            return Err(MarketplaceUrlError::RelativeFilePath(trimmed.to_string()));
+        }
+        return Ok(trimmed);
+    }
+    Err(MarketplaceUrlError::UnsupportedScheme(trimmed.to_string()))
+}
+
+/// 取出 `scheme://host[:port]/...` 里的主机名（不含端口）。
+fn host_of(after_scheme: &str) -> &str {
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    host.split(':').next().unwrap_or_default()
+}
+
+/// 插件市场索引的加载错误。
+///
+/// 全部变体都带可展示的中文说明：插件中心直接把 `to_string()` 画在引导卡上，
+/// 用户据此判断「仓库没上线 / 网络不通 / 源写错了」。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MarketplaceError {
+    /// 地址非法。
+    #[error(transparent)]
+    Url(#[from] MarketplaceUrlError),
+    /// 本地文件读取失败。
+    #[error("读取本地市场索引失败：{0}")]
+    ReadFile(String),
+    /// 网络请求失败（含 404 / 超时 / DNS）。
+    #[error("拉取插件市场索引失败：{0}")]
+    Network(String),
+    /// 响应体超过上限。
+    #[error("插件市场索引超过 {MAX_MARKETPLACE_INDEX_BYTES} 字节上限")]
+    TooLarge,
+    /// JSON 解析失败。
+    #[error("插件市场索引格式非法：{0}")]
+    Parse(String),
+    /// 协议版本高于宿主支持的上限。
+    #[error("插件市场索引版本 {found} 高于宿主支持的版本 {supported}，请升级 Melody Alpha")]
+    UnsupportedSchema {
+        /// 索引声明的版本。
+        found: u32,
+        /// 宿主支持的最高版本。
+        supported: u32,
+    },
+}
+
+/// 解析索引字节流（含大小上限与协议版本校验）。
+pub fn parse_marketplace_index(bytes: &[u8]) -> Result<MarketplaceIndex, MarketplaceError> {
+    if bytes.len() > MAX_MARKETPLACE_INDEX_BYTES {
+        return Err(MarketplaceError::TooLarge);
+    }
+    let mut index: MarketplaceIndex = serde_json::from_slice(bytes)
+        .map_err(|error| MarketplaceError::Parse(error.to_string()))?;
+    if index.schema_version > MARKETPLACE_SCHEMA_VERSION {
+        return Err(MarketplaceError::UnsupportedSchema {
+            found: index.schema_version,
+            supported: MARKETPLACE_SCHEMA_VERSION,
+        });
+    }
+    index.normalize();
+    Ok(index)
+}
+
+/// 拉取并解析市场索引（**阻塞**，必须在后台线程 / 后台执行器里调用）。
+///
+/// - `file://`：直接读本地 JSON（离线调试索引格式）；
+/// - `https://` / 本机回环 `http://`：8 秒超时，响应体上限 2 MiB。
+///
+/// GPUI 渲染线程绝不能直接调用它：插件中心走
+/// [`spawn_marketplace_fetch`] 或 `cx.background_executor()`。
+pub fn load_marketplace_index(url: &str) -> Result<MarketplaceIndex, MarketplaceError> {
+    let url = validate_marketplace_url(url)?;
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        // 用原始字符串切片而不是 `lower`：路径大小写必须保留。
+        let path = Path::new(&url["file://".len()..]);
+        let metadata = fs::metadata(path)
+            .map_err(|error| MarketplaceError::ReadFile(format!("{}：{error}", path.display())))?;
+        if metadata.len() > MAX_MARKETPLACE_INDEX_BYTES as u64 {
+            return Err(MarketplaceError::TooLarge);
+        }
+        let bytes = fs::read(path)
+            .map_err(|error| MarketplaceError::ReadFile(format!("{}：{error}", path.display())))?;
+        return parse_marketplace_index(&bytes);
+    }
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(MARKETPLACE_FETCH_TIMEOUT))
+        .build()
+        .new_agent();
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|error| MarketplaceError::Network(describe_network_error(&error)))?;
+    let bytes = match response
+        .body_mut()
+        .with_config()
+        .limit(MAX_MARKETPLACE_INDEX_BYTES as u64 + 1)
+        .read_to_vec()
+    {
+        Ok(bytes) => bytes,
+        // 传输层自己在超限时中断读取：直接映射成「索引过大」，不把整块 body
+        // 读进内存，也不把英文的底层错误漏到界面上。
+        Err(ureq::Error::BodyExceedsLimit(_)) => return Err(MarketplaceError::TooLarge),
+        Err(error) => {
+            return Err(MarketplaceError::Network(describe_network_error(&error)));
+        }
+    };
+    if bytes.len() > MAX_MARKETPLACE_INDEX_BYTES {
+        return Err(MarketplaceError::TooLarge);
+    }
+    parse_marketplace_index(&bytes)
+}
+
+/// 拉取索引的**非阻塞**入口：立刻返回接收端，结果由后台线程写入。
+///
+/// 线程启动失败时接收端也会收到一条明确错误，调用方不会永远等下去。
+pub fn spawn_marketplace_fetch(
+    url: impl Into<String>,
+) -> mpsc::Receiver<Result<MarketplaceIndex, MarketplaceError>> {
+    let (sender, receiver) = mpsc::channel();
+    let url = url.into();
+    let thread_sender = sender.clone();
+    let spawned = std::thread::Builder::new()
+        .name("melody-marketplace-index".to_string())
+        .spawn(move || {
+            let _ = thread_sender.send(load_marketplace_index(&url));
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "插件市场索引拉取线程启动失败");
+        let _ = sender.send(Err(MarketplaceError::Network(format!(
+            "后台线程启动失败：{error}"
+        ))));
+    }
+    receiver
+}
+
+/// 把 `ureq` 的错误压成一句中文：状态码错误保留 HTTP 语义，其余带上原文。
+fn describe_network_error(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::StatusCode(code) if *code == 404 => {
+            "索引地址返回 404（市场仓库尚未上线或路径已变更）".to_string()
+        }
+        ureq::Error::StatusCode(code) => format!("索引地址返回 HTTP {code}"),
+        ureq::Error::Timeout(_) => format!(
+            "请求超时（上限 {} 秒）",
+            MARKETPLACE_FETCH_TIMEOUT.as_secs()
+        ),
+        other => other.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,6 +2109,7 @@ default = true
                 ("..bad".to_string(), vec![dir.path().to_path_buf()]),
                 ("melody.c".to_string(), vec![PathBuf::from("relative")]),
             ]),
+            ..PluginsSettings::default()
         };
         settings.normalize();
 
@@ -2111,5 +2602,347 @@ default = true
         }
         assert_eq!(bus.running_plugin_count()?, 1);
         Ok(())
+    }
+
+    // ----------------------------- 插件市场索引 -----------------------------
+
+    fn sample_index() -> MarketplaceIndex {
+        MarketplaceIndex {
+            schema_version: MARKETPLACE_SCHEMA_VERSION,
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            plugins: vec![MarketplaceEntry {
+                id: "melody.notes".to_string(),
+                name: "本地文档库".to_string(),
+                version: "1.2.0".to_string(),
+                author: "Melody".to_string(),
+                description: "纯本地 Markdown 文档库".to_string(),
+                icon: "book-open".to_string(),
+                category: "knowledge".to_string(),
+                tags: vec!["markdown".to_string(), "笔记".to_string()],
+                permissions: PermissionSpec {
+                    fs_read: true,
+                    fs_write: true,
+                    ..PermissionSpec::default()
+                },
+                homepage: "https://github.com/Lhy723/melody-plugins".to_string(),
+                download_url: "https://github.com/Lhy723/melody-plugins/releases/notes-1.2.0.zip"
+                    .to_string(),
+                sha256: "a".repeat(64),
+                min_host_version: "0.1.0".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn marketplace_index_round_trips_through_json() -> TestResult {
+        let index = sample_index();
+        let json = serde_json::to_string_pretty(&index)?;
+        let parsed: MarketplaceIndex = serde_json::from_str(&json)?;
+        assert_eq!(parsed, index);
+        // 缺省字段全部有默认值（旧索引 / 手写索引不会解析失败）。
+        let minimal: MarketplaceIndex = serde_json::from_str(r#"{"plugins":[]}"#)?;
+        assert_eq!(minimal.schema_version, 0);
+        assert!(minimal.plugins.is_empty());
+        let entry: MarketplaceEntry = serde_json::from_str(r#"{"id":"melody.plain"}"#)?;
+        assert_eq!(entry.id, "melody.plain");
+        assert!(!entry.permissions.fs_read);
+        Ok(())
+    }
+
+    #[test]
+    fn marketplace_index_normalizes_untrusted_entries() -> TestResult {
+        let mut index = MarketplaceIndex {
+            schema_version: 0,
+            updated_at: String::new(),
+            plugins: vec![
+                sample_index().plugins.remove(0),
+                // 重复 id：只保留首个。
+                MarketplaceEntry {
+                    id: "melody.notes".to_string(),
+                    version: "9.9.9".to_string(),
+                    ..MarketplaceEntry::default()
+                },
+                // 非法 id：直接丢弃（远程索引不可信）。
+                MarketplaceEntry {
+                    id: "../escape".to_string(),
+                    ..MarketplaceEntry::default()
+                },
+            ],
+        };
+        index.normalize();
+        assert_eq!(index.schema_version, MARKETPLACE_SCHEMA_VERSION);
+        assert_eq!(index.plugins.len(), 1);
+        assert_eq!(index.plugins[0].version, "1.2.0");
+        assert!(index.find("melody.notes").is_some());
+        assert!(index.find("../escape").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn marketplace_install_state_compares_local_and_remote_versions() {
+        let mut entry = sample_index().plugins.remove(0);
+        assert_eq!(
+            install_state_for(&entry, None),
+            MarketplaceInstallState::NotInstalled
+        );
+        assert_eq!(
+            install_state_for(&entry, Some("1.2.0")),
+            MarketplaceInstallState::Installed
+        );
+        assert_eq!(
+            install_state_for(&entry, Some("1.3.0")),
+            MarketplaceInstallState::Installed,
+            "本地比市场新时不算「可更新」"
+        );
+        assert_eq!(
+            install_state_for(&entry, Some("1.1.9")),
+            MarketplaceInstallState::UpdateAvailable {
+                installed: "1.1.9".to_string(),
+                available: "1.2.0".to_string(),
+            }
+        );
+        // 两条状态的徽章文案与 key 各不相同。
+        assert_eq!(MarketplaceInstallState::NotInstalled.label(), "未安装");
+        assert_eq!(MarketplaceInstallState::Installed.key(), "installed");
+        assert_ne!(
+            MarketplaceInstallState::Installed.key(),
+            MarketplaceInstallState::UpdateAvailable {
+                installed: String::new(),
+                available: String::new(),
+            }
+            .key()
+        );
+
+        // 版本比较：数字段优先，正式版高于同号预发布版，位数不同按补零。
+        assert_eq!(compare_versions("1.2.0", "1.1.9"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0.0-beta", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("2.0.0", "10.0.0"), Ordering::Less);
+        entry.version = "2.0".to_string();
+        assert_eq!(
+            install_state_for(&entry, Some("2.0.0-rc1")),
+            MarketplaceInstallState::UpdateAvailable {
+                installed: "2.0.0-rc1".to_string(),
+                available: "2.0".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn marketplace_url_validation_rejects_unsafe_schemes() {
+        for allowed in [
+            DEFAULT_MARKETPLACE_URL,
+            "https://example.com/index.json",
+            "http://127.0.0.1:8765/index.json",
+            "http://localhost/index.json",
+            "file:///tmp/index.json",
+        ] {
+            assert_eq!(
+                validate_marketplace_url(allowed),
+                Ok(allowed),
+                "应当允许：{allowed}"
+            );
+        }
+        for rejected in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "http://example.com/index.json",
+            "ftp://example.com/index.json",
+            "file://relative/index.json",
+            "https://",
+        ] {
+            assert!(
+                validate_marketplace_url(rejected).is_err(),
+                "应当拒绝：{rejected}"
+            );
+        }
+        assert!(matches!(
+            validate_marketplace_url("javascript:alert(1)"),
+            Err(MarketplaceUrlError::UnsupportedScheme(_))
+        ));
+
+        // 配置层：空串恢复默认源，非法地址不会被写进配置。
+        let mut settings = PluginsSettings::default();
+        assert_eq!(settings.marketplace_url(), DEFAULT_MARKETPLACE_URL);
+        settings
+            .set_marketplace_url("file:///tmp/index.json")
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(settings.marketplace_url, "file:///tmp/index.json");
+        assert!(settings.set_marketplace_url("javascript:alert(1)").is_err());
+        assert_eq!(settings.marketplace_url, "file:///tmp/index.json");
+        settings
+            .set_marketplace_url("   ")
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(settings.marketplace_url(), DEFAULT_MARKETPLACE_URL);
+    }
+
+    #[test]
+    fn legacy_config_picks_up_the_default_marketplace_url() -> TestResult {
+        // 旧版 `config.json` 没有 `plugins.marketplace_url` 键：必须零破坏迁移。
+        let settings: PluginsSettings = serde_json::from_str(r#"{"enabled":["melody.notes"]}"#)?;
+        assert_eq!(settings.marketplace_url(), DEFAULT_MARKETPLACE_URL);
+        assert!(settings.is_enabled("melody.notes"));
+        // 显式写空串同样回退默认源（用户点了「清空」也不会把市场弄没了）。
+        let cleared: PluginsSettings = serde_json::from_str(r#"{"marketplace_url":""}"#)?;
+        assert_eq!(cleared.marketplace_url(), DEFAULT_MARKETPLACE_URL);
+        // 自定义源原样保留。
+        let custom: PluginsSettings =
+            serde_json::from_str(r#"{"marketplace_url":"file:///tmp/index.json"}"#)?;
+        assert_eq!(custom.marketplace_url(), "file:///tmp/index.json");
+        Ok(())
+    }
+
+    #[test]
+    fn file_url_marketplace_index_loads_from_disk() -> TestResult {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("index.json");
+        fs::write(&path, serde_json::to_vec_pretty(&sample_index())?)?;
+
+        let url = format!("file://{}", path.display());
+        let index = load_marketplace_index(&url)?;
+        assert_eq!(index, sample_index());
+        assert_eq!(index.schema_version, MARKETPLACE_SCHEMA_VERSION);
+
+        // 后台入口必须立刻返回并把结果写回接收端（渲染线程绝不阻塞）。
+        let received =
+            spawn_marketplace_fetch(url.clone()).recv_timeout(Duration::from_secs(8))??;
+        assert_eq!(received.plugins.len(), 1);
+
+        // 文件缺失 / JSON 损坏 / 协议非法都要给出可展示的中文错误。
+        let missing = load_marketplace_index(&format!(
+            "file://{}",
+            dir.path().join("missing.json").display()
+        ));
+        assert!(matches!(missing, Err(MarketplaceError::ReadFile(_))));
+        fs::write(&path, b"not json")?;
+        assert!(matches!(
+            load_marketplace_index(&url),
+            Err(MarketplaceError::Parse(_))
+        ));
+        assert!(matches!(
+            load_marketplace_index("https://"),
+            Err(MarketplaceError::Url(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn marketplace_index_rejects_oversized_and_newer_schemas() {
+        let oversized = vec![b' '; MAX_MARKETPLACE_INDEX_BYTES + 1];
+        assert_eq!(
+            parse_marketplace_index(&oversized),
+            Err(MarketplaceError::TooLarge)
+        );
+
+        let newer = serde_json::json!({
+            "schema_version": MARKETPLACE_SCHEMA_VERSION + 1,
+            "plugins": [],
+        });
+        assert!(matches!(
+            parse_marketplace_index(newer.to_string().as_bytes()),
+            Err(MarketplaceError::UnsupportedSchema { .. })
+        ));
+
+        // `schema_version` 缺省视为当前版本，条目被 normalize 后可用。
+        let minimal = serde_json::json!({ "plugins": [{ "id": "melody.notes" }] });
+        let index = parse_marketplace_index(minimal.to_string().as_bytes())
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(index.schema_version, MARKETPLACE_SCHEMA_VERSION);
+        assert_eq!(index.plugins.len(), 1);
+    }
+
+    /// 起一个只服务一次请求的本地 HTTP 服务，返回 `(url, 服务线程)`。
+    ///
+    /// 用来验证 `ureq` 的实际接线（状态码映射、响应体上限、UTF-8 JSON 解析），
+    /// 同时顺带覆盖「本机回环 `http://` 允许」这条协议白名单。
+    fn serve_once(
+        status_line: &str,
+        body: Vec<u8>,
+    ) -> std::io::Result<(String, std::thread::JoinHandle<()>)> {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let status_line = status_line.to_string();
+        let handle = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(clone) => clone,
+                Err(_) => return,
+            });
+            // 读掉请求头（空行结束），否则客户端会等不到响应。
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or_default() > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let mut stream = stream;
+            let header = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+        Ok((format!("http://127.0.0.1:{port}/index.json"), handle))
+    }
+
+    #[test]
+    fn marketplace_index_loads_over_loopback_http_and_maps_404() -> TestResult {
+        let body = serde_json::to_vec(&sample_index())?;
+        let (url, server) = serve_once("HTTP/1.1 200 OK", body)?;
+        let index = load_marketplace_index(&url)?;
+        assert_eq!(index.plugins.len(), 1);
+        assert_eq!(index.plugins[0].id, "melody.notes");
+        let _ = server.join();
+
+        // 404 → 明确的中文原因（市场仓库未上线），而不是裸 HTTP 错误。
+        let (url, server) = serve_once("HTTP/1.1 404 Not Found", b"not found".to_vec())?;
+        let error = load_marketplace_index(&url).err();
+        let message = error.map(|error| error.to_string()).unwrap_or_default();
+        assert!(
+            message.contains("404"),
+            "404 必须被翻译成可展示的中文原因：{message}"
+        );
+        let _ = server.join();
+
+        // 响应体超过 2 MiB 上限 → TooLarge（不把整块 body 读进内存）。
+        let oversized = vec![b' '; MAX_MARKETPLACE_INDEX_BYTES + 16];
+        let (url, server) = serve_once("HTTP/1.1 200 OK", oversized)?;
+        assert_eq!(
+            load_marketplace_index(&url),
+            Err(MarketplaceError::TooLarge),
+            "超过 2 MiB 的响应必须以「索引过大」被拒绝"
+        );
+        let _ = server.join();
+        Ok(())
+    }
+
+    #[test]
+    fn marketplace_categories_match_chinese_and_english_labels() {
+        assert!(MarketplaceCategory::All.matches("anything"));
+        assert!(MarketplaceCategory::Knowledge.matches("knowledge"));
+        assert!(MarketplaceCategory::Knowledge.matches("知识管理"));
+        assert!(MarketplaceCategory::Productivity.matches("productivity"));
+        assert!(MarketplaceCategory::Assistant.matches("AI"));
+        assert!(MarketplaceCategory::Assistant.matches("ai 助手"));
+        assert!(MarketplaceCategory::Developer.matches("开发者"));
+        assert!(!MarketplaceCategory::Developer.matches("knowledge"));
+        let labels: BTreeSet<&str> = MarketplaceCategory::ALL
+            .iter()
+            .map(|category| category.label())
+            .collect();
+        let keys: BTreeSet<&str> = MarketplaceCategory::ALL
+            .iter()
+            .map(|category| category.key())
+            .collect();
+        assert_eq!(labels.len(), MarketplaceCategory::ALL.len());
+        assert_eq!(keys.len(), MarketplaceCategory::ALL.len());
     }
 }

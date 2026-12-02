@@ -12,8 +12,11 @@
 //!   `markdown-preview` / `code-block`）与 `ViewNode::Canvas` 矢量绘制 + 命中
 //!   回传；
 //! - [`pages`]：插件中心（GPUI 实体，把启停状态写回 `AppState`）、Icon Rail 上的
-//!   插件页面、以及「设置 → 插件」的管理页与按 `SettingField` 自动生成的设置页。
+//!   插件页面、以及按 `SettingField` 自动生成的插件设置页；
+//! - [`hub`]：独立的一级「插件中心」页面（Icon Rail 底部系统区）：已安装插件的
+//!   运行时管理 + 插件市场（可配置静态索引源，后台拉取）。
 
+pub mod hub;
 pub mod manager;
 pub mod pages;
 pub mod renderer;

@@ -2169,7 +2169,11 @@ mod tests {
     fn renderer_has_no_hard_coded_colors() {
         // 硬约束：颜色只允许来自 ColorToken → 主题映射。源码里出现 Hex / 主题
         // 之外的色值构造时，主题一致性立刻被破坏，这里直接拦下。
-        let sources = [include_str!("renderer.rs"), include_str!("pages.rs")];
+        let sources = [
+            include_str!("renderer.rs"),
+            include_str!("pages.rs"),
+            include_str!("hub.rs"),
+        ];
         for source in sources {
             let production = source.split("#[cfg(test)]").next().unwrap_or(source);
             for forbidden in [

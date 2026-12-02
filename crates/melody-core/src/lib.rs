@@ -34,13 +34,17 @@ pub use notification::{
     UNSUPPORTED_HINT,
 };
 pub use plugin::{
-    is_path_within, load_plugin_package, path_setting_roots, plugins_dir, resolve_authorized_path,
-    sanitize_relative_path, scan_plugins, BusError, CapabilityBus, CapabilityHandler,
-    CapabilityRequest, DiscoveredPlugin, ExportedCapability, PathError, PluginError,
-    PluginScanResult, PluginSettingsStore, PluginsSettings, RejectedPlugin, HOST_CALLER_ID,
-    MAX_AUTHORIZED_PATH_LEN, MAX_CALL_DEPTH, MAX_PLUGIN_ENTRY_BYTES, MAX_PLUGIN_SETTINGS_BYTES,
-    PLUGINS_DIR_NAME, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SETTINGS_FILE_NAME,
-    PLUGIN_SETTINGS_TMP_FILE_NAME,
+    compare_versions, install_state_for, is_path_within, load_marketplace_index,
+    load_plugin_package, parse_marketplace_index, path_setting_roots, plugins_dir,
+    resolve_authorized_path, sanitize_relative_path, scan_plugins, spawn_marketplace_fetch,
+    validate_marketplace_url, BusError, CapabilityBus, CapabilityHandler, CapabilityRequest,
+    DiscoveredPlugin, ExportedCapability, MarketplaceCategory, MarketplaceEntry, MarketplaceError,
+    MarketplaceIndex, MarketplaceInstallState, MarketplaceUrlError, PathError, PluginError,
+    PluginScanResult, PluginSettingsStore, PluginsSettings, RejectedPlugin,
+    DEFAULT_MARKETPLACE_URL, HOST_CALLER_ID, MARKETPLACE_FETCH_TIMEOUT, MARKETPLACE_SCHEMA_VERSION,
+    MAX_AUTHORIZED_PATH_LEN, MAX_CALL_DEPTH, MAX_MARKETPLACE_INDEX_BYTES, MAX_PLUGIN_ENTRY_BYTES,
+    MAX_PLUGIN_SETTINGS_BYTES, PLUGINS_DIR_NAME, PLUGIN_MANIFEST_FILE_NAME,
+    PLUGIN_SETTINGS_FILE_NAME, PLUGIN_SETTINGS_TMP_FILE_NAME,
 };
 pub use updater::{
     bootstrap_velopack, create_updater, is_newer_version, PlaceholderUpdater, ReleaseInfo,

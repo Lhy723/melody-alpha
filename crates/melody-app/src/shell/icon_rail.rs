@@ -2,7 +2,13 @@
 //!
 //! macOS 顶部 38px 是红绿灯安全区，禁止放置任何可点击图标；Windows 的窗口按钮
 //! 在右上角，顶部只留一条紧凑的拖动留白（见 [`TRAFFIC_LIGHT_SAFE_HEIGHT`]）。
-//! 中部是主导航，底部是状态指示与用户头像。
+//!
+//! Rail 分三段（自上而下）：
+//!
+//! 1. 顶部工作区入口（`flex_1`）：内置路由（资料空间、工作台、通知历史、主题
+//!    预览）+ 动态挂载的已启用插件；
+//! 2. 底部系统区（贴底固定）：「插件中心」与「设置」；
+//! 3. 状态区：1px 细分割线 +「本地就绪」状态图标与用户头像。
 
 use std::{cell::Cell, rc::Rc};
 
@@ -33,9 +39,9 @@ pub const TRAFFIC_LIGHT_SAFE_HEIGHT: Pixels = px(10.);
 
 /// Rail 上的一个入口。
 ///
-/// 静态五项由 [`RailEntry::builtin`] 生成，插件入口由壳层按
-/// `PluginSummary::navigation` 动态追加（插在「设置」之前）。文案同时用作
-/// Tooltip 与无障碍标签。
+/// 工作区入口由 [`RailEntry::builtin`] 生成，插件入口由壳层按
+/// `PluginSummary::navigation` 动态追加到顶部区（排在「插件中心」之前）。
+/// 文案同时用作 Tooltip 与无障碍标签。
 #[derive(Clone)]
 pub struct RailEntry {
     /// 点击后跳转的路由。
@@ -47,13 +53,14 @@ pub struct RailEntry {
 }
 
 impl RailEntry {
-    /// 内置五项之一（顺序由 `ShellRoute::BUILTIN` 决定）。
+    /// 内置入口之一（顺序由 `ShellRoute::BUILTIN` 决定）。
     pub fn builtin(route: &ShellRoute) -> Self {
         let (icon, label) = match route {
             ShellRoute::Library => (IconName::BookOpen, "资料空间"),
             ShellRoute::Workbench => (IconName::LayoutDashboard, "工作台"),
             ShellRoute::Notifications => (IconName::Bell, "通知历史"),
             ShellRoute::ThemePreview => (IconName::Palette, "主题预览"),
+            ShellRoute::PluginHub => (IconName::Puzzle, "插件中心"),
             ShellRoute::Settings => (IconName::Settings, "设置"),
             ShellRoute::Plugin(_) => (IconName::Puzzle, "插件"),
         };
@@ -68,8 +75,10 @@ impl RailEntry {
 /// 最左侧固定图标栏。
 #[derive(IntoElement)]
 pub struct IconRail {
-    /// 全部入口（静态 + 已启用插件，插件插在「设置」之前）。
-    pub entries: Vec<RailEntry>,
+    /// 顶部工作区入口（内置工作区路由 + 已启用插件）。
+    pub top_entries: Vec<RailEntry>,
+    /// 底部系统区入口（插件中心 / 设置），贴底固定。
+    pub bottom_entries: Vec<RailEntry>,
     /// 当前激活的路由。
     pub active: ShellRoute,
     /// 壳层调色板。
@@ -85,21 +94,34 @@ pub struct IconRail {
     pub drag_state: Rc<Cell<bool>>,
 }
 
+impl IconRail {
+    /// 一颗导航按钮（顶部 / 底部共用同一套视觉）。
+    fn nav_button(&self, scope: &'static str, index: usize, entry: &RailEntry) -> Button {
+        let route = entry.route.clone();
+        let on_select = self.on_select.clone();
+        let selected = self.active == entry.route;
+        Button::new((scope, index))
+            .ghost()
+            .small()
+            .selected(selected)
+            .icon(Icon::new(entry.icon).size_4())
+            .tooltip(entry.label.clone())
+            .on_click(move |event, window, cx| on_select(route.clone(), event, window, cx))
+    }
+}
+
 impl RenderOnce for IconRail {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let nav_buttons = self.entries.iter().enumerate().map(|(index, entry)| {
-            let route = entry.route.clone();
-            let on_select = self.on_select.clone();
-            let selected = self.active == entry.route;
-
-            Button::new(("rail-item", index))
-                .ghost()
-                .small()
-                .selected(selected)
-                .icon(Icon::new(entry.icon).size_4())
-                .tooltip(entry.label.clone())
-                .on_click(move |event, window, cx| on_select(route.clone(), event, window, cx))
-        });
+        let nav_buttons = self
+            .top_entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| self.nav_button("rail-top", index, entry));
+        let system_buttons = self
+            .bottom_entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| self.nav_button("rail-bottom", index, entry));
 
         let mut rail = v_flex()
             .id("icon-rail")
@@ -124,6 +146,7 @@ impl RenderOnce for IconRail {
                     .w_full()
                     .flex_shrink_0(),
             )
+            // 顶部工作区：占满剩余高度，插件入口多了也只会把系统区挤到贴底。
             .child(
                 v_flex()
                     .flex_1()
@@ -135,13 +158,26 @@ impl RenderOnce for IconRail {
                     .px(px(8.))
                     .children(nav_buttons),
             )
+            // 底部系统区 + 状态区：贴底固定，不参与 `flex_1` 的分配。
             .child(
                 v_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(6.))
                     .px(px(8.))
                     .pb(px(12.))
+                    .children(system_buttons)
+                    // 1px 细分割线：把「插件中心 / 设置」与状态图标、头像分开。
+                    // 宽度收窄到按钮图标宽度，不横贯整条 Rail，避免看起来像
+                    // 又一条页面级分割线。
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .h(px(1.))
+                            .my(px(2.))
+                            .bg(self.palette.rail_border),
+                    )
                     .child(
                         Button::new("rail-status")
                             .ghost()
@@ -178,5 +214,28 @@ mod tests {
         let plugin = RailEntry::builtin(&ShellRoute::Plugin("melody.notes".to_string()));
         assert_eq!(plugin.label, "插件");
         assert_eq!(plugin.route.key(), "plugin-melody.notes");
+    }
+
+    #[test]
+    fn plugin_hub_and_settings_are_bottom_system_entries() {
+        // 系统区两个入口的图标与文案是界面契约，单测直接钉死。
+        let hub = RailEntry::builtin(&ShellRoute::PluginHub);
+        assert_eq!(hub.label, "插件中心");
+        assert_eq!(hub.icon, gpui_kit::assets::IconName::Puzzle);
+        let settings = RailEntry::builtin(&ShellRoute::Settings);
+        assert_eq!(settings.label, "设置");
+        assert_eq!(settings.icon, gpui_kit::assets::IconName::Settings);
+        assert!(crate::shell::is_system_rail_route(&ShellRoute::PluginHub));
+        assert!(crate::shell::is_system_rail_route(&ShellRoute::Settings));
+        // 工作区入口与插件入口都不属于系统区。
+        for route in [
+            ShellRoute::Library,
+            ShellRoute::Workbench,
+            ShellRoute::Notifications,
+            ShellRoute::ThemePreview,
+            ShellRoute::Plugin("melody.notes".to_string()),
+        ] {
+            assert!(!crate::shell::is_system_rail_route(&route));
+        }
     }
 }

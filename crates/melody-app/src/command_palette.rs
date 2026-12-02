@@ -114,8 +114,8 @@ pub enum CommandId {
     OpenSettingsConfigIo,
     /// 打开「设置 → 重置与清理」。
     OpenSettingsReset,
-    /// 打开「设置 → 插件管理」。
-    OpenSettingsPlugins,
+    /// 打开独立的一级「插件中心」（已安装插件管理 + 插件市场）。
+    OpenPluginHub,
     /// 打开某个插件的 Icon Rail 页面。
     OpenPluginPage(String),
     /// 打开某个插件的设置子页。
@@ -291,11 +291,20 @@ pub static COMMANDS: [CommandItem; 25] = [
         shortcut: None,
     },
     CommandItem {
-        id: CommandId::OpenSettingsPlugins,
-        title: Cow::Borrowed("设置：插件管理"),
-        subtitle: Cow::Borrowed("发现、启用与重载插件，查看权限声明"),
+        id: CommandId::OpenPluginHub,
+        title: Cow::Borrowed("插件中心"),
+        subtitle: Cow::Borrowed("管理已安装插件与浏览插件市场"),
         category: CommandCategory::Navigation,
-        keywords: &["plugin", "插件", "扩展", "wasm", "权限"],
+        keywords: &[
+            "plugin",
+            "plugins",
+            "插件",
+            "扩展",
+            "市场",
+            "marketplace",
+            "wasm",
+            "权限",
+        ],
         shortcut: None,
     },
     CommandItem {
@@ -1029,7 +1038,7 @@ mod tests {
             CommandId::OpenSettingsAbout,
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
-            CommandId::OpenSettingsPlugins,
+            CommandId::OpenPluginHub,
             CommandId::ToggleSidebar,
             CommandId::ThemeLight,
             CommandId::ThemeDark,
@@ -1062,7 +1071,6 @@ mod tests {
             (SettingsEntry::About, "设置：关于"),
             (SettingsEntry::ConfigImportExport, "设置：配置导入导出"),
             (SettingsEntry::ResetAndCleanup, "设置：重置与清理"),
-            (SettingsEntry::Plugins, "设置：插件管理"),
         ];
         assert_eq!(expected.len(), SettingsEntry::ALL.len());
         for entry in SettingsEntry::ALL {
@@ -1096,6 +1104,17 @@ mod tests {
             COMMANDS[index_of(CommandId::OpenSettingsReset)].title,
             "设置：重置与清理"
         );
+        // 插件中心已经从「设置」里解耦成独立一级页面：命令文案与关键词同步。
+        let hub = &COMMANDS[index_of(CommandId::OpenPluginHub)];
+        assert_eq!(hub.title, "插件中心");
+        assert_eq!(hub.subtitle, "管理已安装插件与浏览插件市场");
+        for keyword in ["plugin", "插件", "市场", "marketplace"] {
+            assert!(
+                hub.keywords.contains(&keyword),
+                "插件中心命令缺少关键词：{keyword}"
+            );
+        }
+        assert!(filter_commands("市场", &COMMANDS).contains(&index_of(CommandId::OpenPluginHub)));
     }
 
     #[test]
@@ -1191,7 +1210,6 @@ mod tests {
             CommandId::OpenSettingsAbout,
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
-            CommandId::OpenSettingsPlugins,
         ];
         // 前八位按目录顺序就是八个设置页（同分 → 稳定排序保持目录顺序）。
         let expected: Vec<usize> = settings_ids.iter().map(|id| index_of(id.clone())).collect();

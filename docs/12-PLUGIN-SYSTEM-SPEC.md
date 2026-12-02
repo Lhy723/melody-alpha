@@ -109,6 +109,8 @@ description = "在指定目录创建一篇新 Markdown 文档"
 
 ## 3. 分阶段落地计划（4 张顺序看板卡）
 
+> PL-5 ~ PL-7 的界面与架构演进分别见 `docs/13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md`、`docs/14-PLUGIN-UI-POLISH-SPEC.md`、`docs/15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md`。其中 PL-7 把插件管理从「设置」解耦为独立的一级「插件中心」页面，并定义了插件市场静态索引协议。
+
 ### Card PL-1：协议底座 `melody-plugin-api`、插件发现与持久化、能力总线
 - 新建 `crates/melody-plugin-api`（纯数据协议、TOML 清单解析校验、设置 Schema、能力定义、分层 `ViewNode` / `DrawCmd` / `UiEvent`）。
 - 在 `crates/melody-core` 新增 `plugin.rs`：插件目录扫描（`<config_root>/plugins/`）、启用/禁用状态持久化（`AppConfig::plugins` 向后兼容旧配置）、每插件独立 `settings.json` 原子读写、以及纯 Rust 线程安全 `CapabilityBus`（注册/注销/权限校验/防环深度检查/工具发现）。
