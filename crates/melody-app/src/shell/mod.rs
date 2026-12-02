@@ -15,7 +15,7 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui_kit::component::{
     input::{InputEvent, InputState},
-    v_flex, ActiveTheme as _, StyledExt as _,
+    ActiveTheme as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -37,6 +37,8 @@ use crate::shortcuts::{
 use crate::theme_bridge::ShellPalette;
 use crate::workspace::dock_workspace::DockWorkspace;
 use crate::workspace::home_view::HomeView;
+use crate::workspace::notifications_view::NotificationsView;
+use crate::workspace::theme_preview_view::ThemePreviewView;
 
 use icon_rail::IconRail;
 use sidebar::{SidebarAction, SidebarMode, SidebarView, WorkspaceNav};
@@ -137,7 +139,7 @@ impl ShellRoute {
         Self::Settings,
     ];
 
-    /// 中文标题。
+    /// 中文标题（主路由页面的标题栏与测试共用这一份文案）。
     pub fn title(self) -> &'static str {
         match self {
             Self::Library => "资料空间",
@@ -166,18 +168,6 @@ impl ShellRoute {
             _ => SidebarMode::Workspace,
         }
     }
-
-    /// 尚未实现的占位路由的说明文案。
-    fn placeholder_hint(self) -> &'static str {
-        match self {
-            Self::Notifications => "通知历史将在 Wave 4 接入系统通知后展示真实推送记录。",
-            Self::ThemePreview => "主题预览将在 Wave 3 随外观设置页一起提供实时切换。",
-            Self::Settings => {
-                "设置页已接入外观（颜色模式 / 主题预设 / 强调色 / 字体）、布局与标签页、关于三页。"
-            }
-            Self::Library | Self::Workbench => "",
-        }
-    }
 }
 
 /// 壳层根视图。
@@ -195,6 +185,8 @@ pub struct ShellView {
     /// 右侧设置内容总入口。
     settings_view: Entity<SettingsView>,
     home_view: Entity<HomeView>,
+    notifications_view: Entity<NotificationsView>,
+    theme_preview_view: Entity<ThemePreviewView>,
     dock_workspace: Entity<DockWorkspace>,
     /// 侧栏宽度的可打断插值（`0 ↔ sidebar_width`）。
     ///
@@ -245,6 +237,8 @@ impl ShellView {
         });
 
         let home_view = cx.new(|cx| HomeView::new(app_state.clone(), on_navigate, window, cx));
+        let notifications_view = cx.new(|cx| NotificationsView::new(app_state.clone(), cx));
+        let theme_preview_view = cx.new(|cx| ThemePreviewView::new(app_state.clone(), window, cx));
         let dock_workspace = cx.new(|cx| DockWorkspace::new(app_state.clone(), window, cx));
 
         // 设置侧栏搜索框：输入即过滤，`Esc` 由侧栏负责清空。
@@ -339,6 +333,8 @@ impl ShellView {
             settings_search,
             settings_view,
             home_view,
+            notifications_view,
+            theme_preview_view,
             dock_workspace,
             command_palette,
             sidebar_motion,
@@ -517,7 +513,7 @@ impl ShellView {
             }
             SidebarAction::ManageWorkspace => self.navigate_to(ShellRoute::Workbench, cx),
             SidebarAction::Trash => {
-                tracing::debug!("回收站将在 Wave 3 接入");
+                tracing::debug!("回收站功能尚未接入数据源，本次不做跳转");
             }
         }
     }
@@ -721,17 +717,13 @@ impl ShellView {
     ///
     /// 入场动画 id 由「路由 key + 切换代次」拼成：同一路由内的普通重绘（输入
     /// 搜索词、勾选列表项、窗口失焦）拿到的 id 不变，动画不会重播。
-    fn render_card(
-        &self,
-        route: ShellRoute,
-        palette: &ShellPalette,
-        motion_enabled: bool,
-    ) -> AnyElement {
+    fn render_card(&self, route: ShellRoute, motion_enabled: bool) -> AnyElement {
         let content = match route {
             ShellRoute::Library => self.home_view.clone().into_any_element(),
             ShellRoute::Workbench => self.dock_workspace.clone().into_any_element(),
+            ShellRoute::Notifications => self.notifications_view.clone().into_any_element(),
+            ShellRoute::ThemePreview => self.theme_preview_view.clone().into_any_element(),
             ShellRoute::Settings => self.settings_view.clone().into_any_element(),
-            other => card_placeholder(other, palette),
         };
 
         animated_enter(
@@ -913,7 +905,7 @@ impl Render for ShellView {
             .into_any_element();
 
         let rail_select = on_switch_route.clone();
-        let card = self.render_card(self.route, &palette, motion_enabled);
+        let card = self.render_card(self.route, motion_enabled);
         // 命令面板是窗口最上层的覆盖层：只有可见时才挂进来（关闭后不留隐形
         // 输入框，空闲时不会因为光标闪烁请求重绘）。
         let command_palette = self
@@ -964,43 +956,6 @@ impl Render for ShellView {
             })
             .when_some(command_palette, |this, palette| this.child(palette))
     }
-}
-
-/// 尚未实现的路由占位卡片（Wave 1 的联调占位在 Wave 2 收敛成这一段）。
-fn card_placeholder(route: ShellRoute, palette: &ShellPalette) -> AnyElement {
-    let theme_text = palette.text;
-    let muted = palette.muted_text;
-
-    v_flex()
-        .id(crate::workspace::element_id(
-            "route-placeholder",
-            route.key(),
-        ))
-        .size_full()
-        .min_h_0()
-        .gap(px(8.))
-        .px(px(24.))
-        .pt(px(20.))
-        .child(
-            div()
-                .text_size(px(24.))
-                .font_semibold()
-                .text_color(theme_text)
-                .child(route.title()),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(muted)
-                .child(route.placeholder_hint()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("提示：顶栏 < > 可在「资料空间 / 工作台 / 设置」之间前进后退。"),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]

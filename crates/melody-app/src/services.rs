@@ -4,16 +4,17 @@
 //! GPUI Entity，满足 Wave 4 的硬性约束：**绝不在渲染线程同步等待网络或系统调用**。
 //!
 //! - [`UpdateController`]：自动更新状态机的 UI 侧驱动（检查 / 下载进度 / 重启）；
-//! - [`NotificationController`]：系统通知发送与降级（裸二进制 → 应用内 Toast）；
+//! - [`NotificationController`]：系统通知发送与降级（裸二进制 → 应用内 Toast），
+//!   同时保留最近 100 条投递历史（通知历史页的数据源）；
 //! - [`AppServices`]：进程级 `Global`，托盘菜单与各设置页共享同一份实例。
 
 use std::{
     cell::{Cell, RefCell},
     sync::{
         mpsc::{self, TryRecvError},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gpui_kit::component::{
@@ -31,6 +32,9 @@ use crate::shell::ShellView;
 
 /// 后台任务结果轮询间隔（不阻塞渲染线程，只是轻量定时器）。
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
+
+/// 通知历史最多保留的条数（最新在前，超出后裁掉最旧的一条）。
+pub const NOTIFICATION_HISTORY_LIMIT: usize = 100;
 
 /// 后台检查结果。
 type CheckResult = Result<(UpdateState, Option<ReleaseInfo>), String>;
@@ -355,12 +359,190 @@ impl UpdateController {
     }
 }
 
+/// 一条通知投递历史。
+///
+/// 只存在于内存：这里记录的是「本次运行期间真正尝试过的投递」，包含原始请求
+/// 文案、投递渠道、时间与失败详情，供通知历史页回看。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationRecord {
+    /// 单调递增的内部 id（单条已读 / 选中态用）。
+    pub id: u64,
+    /// 原始请求标题。
+    pub title: String,
+    /// 原始请求正文。
+    pub body: String,
+    /// 本地时分秒标签（`HH:MM:SS`）。
+    pub timestamp_label: String,
+    /// 完整投递结果（渠道 / 权限 / Bundle / 失败详情）。
+    pub outcome: NotificationOutcome,
+    /// 是否已读。
+    pub read: bool,
+}
+
+impl NotificationRecord {
+    /// 渠道标签（`系统通知` / `应用内降级` / `已跳过`）。
+    pub fn channel_label(&self) -> &'static str {
+        match self.outcome.delivery {
+            NotificationDelivery::System => "系统通知",
+            NotificationDelivery::InApp(_) => "应用内降级",
+            NotificationDelivery::Skipped(_) => "已跳过",
+        }
+    }
+
+    /// 是否通过系统通知中心投递。
+    pub fn is_system(&self) -> bool {
+        self.outcome.delivery.is_system()
+    }
+
+    /// 是否降级为应用内提示。
+    pub fn is_in_app(&self) -> bool {
+        matches!(self.outcome.delivery, NotificationDelivery::InApp(_))
+    }
+
+    /// 失败详情（无失败时为 `None`）。
+    pub fn detail(&self) -> Option<&str> {
+        self.outcome.detail.as_deref()
+    }
+}
+
+/// 通知历史的胶囊筛选。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotificationFilter {
+    /// 全部记录。
+    #[default]
+    All,
+    /// 仅未读。
+    Unread,
+    /// 仅系统通知。
+    System,
+    /// 仅应用内降级。
+    InApp,
+}
+
+impl NotificationFilter {
+    /// 全部筛选项（胶囊顺序即这个顺序）。
+    pub const ALL: [Self; 4] = [Self::All, Self::Unread, Self::System, Self::InApp];
+
+    /// 中文标题。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Unread => "未读",
+            Self::System => "系统通知",
+            Self::InApp => "应用内降级",
+        }
+    }
+
+    /// 稳定 id 片段。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Unread => "unread",
+            Self::System => "system",
+            Self::InApp => "in-app",
+        }
+    }
+
+    /// 单条记录是否命中该筛选。
+    pub fn matches(self, record: &NotificationRecord) -> bool {
+        match self {
+            Self::All => true,
+            Self::Unread => !record.read,
+            Self::System => record.is_system(),
+            Self::InApp => record.is_in_app(),
+        }
+    }
+}
+
+/// 按筛选条件过滤历史记录（纯函数，单测直接覆盖）。
+pub fn filter_notification_records(
+    records: &[NotificationRecord],
+    filter: NotificationFilter,
+) -> Vec<&NotificationRecord> {
+    records
+        .iter()
+        .filter(|record| filter.matches(record))
+        .collect()
+}
+
+/// 通知历史的内存存储（最新在前，固定上限）。
+///
+/// 抽成独立状态机而不是直接写在 [`NotificationController`] 里：所有上限裁剪、
+/// 未读计数与已读标记都能脱离 GPUI `Context` 单测。
+#[derive(Debug, Default)]
+struct NotificationHistory {
+    records: Vec<NotificationRecord>,
+    next_id: u64,
+}
+
+impl NotificationHistory {
+    fn push(
+        &mut self,
+        request: &NotificationRequest,
+        outcome: &NotificationOutcome,
+        timestamp_label: String,
+    ) {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.records.insert(
+            0,
+            NotificationRecord {
+                id: self.next_id,
+                title: request.title.clone(),
+                body: request.body.clone(),
+                timestamp_label,
+                outcome: outcome.clone(),
+                read: false,
+            },
+        );
+        self.records.truncate(NOTIFICATION_HISTORY_LIMIT);
+    }
+
+    fn records(&self) -> &[NotificationRecord] {
+        &self.records
+    }
+
+    fn unread_count(&self) -> usize {
+        self.records.iter().filter(|record| !record.read).count()
+    }
+
+    fn mark_read(&mut self, id: u64) -> bool {
+        let Some(record) = self.records.iter_mut().find(|record| record.id == id) else {
+            return false;
+        };
+        if record.read {
+            return false;
+        }
+        record.read = true;
+        true
+    }
+
+    fn mark_all_read(&mut self) -> bool {
+        let mut changed = false;
+        for record in self.records.iter_mut().filter(|record| !record.read) {
+            record.read = true;
+            changed = true;
+        }
+        changed
+    }
+
+    fn clear(&mut self) -> bool {
+        if self.records.is_empty() {
+            return false;
+        }
+        self.records.clear();
+        true
+    }
+}
+
 /// 系统通知控制器（UI 侧）。
 pub struct NotificationController {
     service: Arc<NotificationService>,
     last: Option<NotificationOutcome>,
     sending: bool,
     task: Option<Task<()>>,
+    history: NotificationHistory,
+    /// 正在后台投递的那条请求：`finish` 时用它补全历史记录。
+    pending_request: Option<NotificationRequest>,
 }
 
 impl Default for NotificationController {
@@ -372,11 +554,15 @@ impl Default for NotificationController {
 impl NotificationController {
     /// 使用当前平台后端构造控制器。
     pub fn new() -> Self {
+        // 预热本地时区偏移探测：第一次投递时就不用再拉起子进程。
+        let _ = local_utc_offset_seconds();
         Self {
             service: Arc::new(NotificationService::new()),
             last: None,
             sending: false,
             task: None,
+            history: NotificationHistory::default(),
+            pending_request: None,
         }
     }
 
@@ -405,6 +591,37 @@ impl NotificationController {
         self.sending
     }
 
+    /// 通知历史（最新在前，最多 [`NOTIFICATION_HISTORY_LIMIT`] 条）。
+    pub fn history(&self) -> &[NotificationRecord] {
+        self.history.records()
+    }
+
+    /// 未读条数。
+    pub fn unread_count(&self) -> usize {
+        self.history.unread_count()
+    }
+
+    /// 把单条标为已读（记录不存在时静默忽略）。
+    pub fn mark_read(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.history.mark_read(id) {
+            cx.notify();
+        }
+    }
+
+    /// 全部标为已读。
+    pub fn mark_all_read(&mut self, cx: &mut Context<Self>) {
+        if self.history.mark_all_read() {
+            cx.notify();
+        }
+    }
+
+    /// 清空历史记录。
+    pub fn clear_history(&mut self, cx: &mut Context<Self>) {
+        if self.history.clear() {
+            cx.notify();
+        }
+    }
+
     /// 发送一条通知（后台线程执行；需要时先请求系统权限）。
     ///
     /// 降级到应用内时会在当前活动窗口弹出 `gpui-component` Toast，
@@ -420,6 +637,8 @@ impl NotificationController {
             return;
         }
         self.sending = true;
+        // 历史记录要用原始请求文案：后台只回传 `NotificationOutcome`。
+        self.pending_request = Some(request.clone());
         cx.notify();
 
         let service = self.service.clone();
@@ -461,9 +680,74 @@ impl NotificationController {
             push_in_app_toast(reason.hint(), cx);
         }
 
+        if let Some(request) = self.pending_request.take() {
+            let label = timestamp_label(SystemTime::now());
+            self.history.push(&request, &outcome, label);
+        }
+
         self.last = Some(outcome);
         cx.notify();
     }
+}
+
+/// 本地时区偏移（秒）；进程内只探测一次，失败退化为 UTC。
+///
+/// 本工程约束「零新增外部依赖」，因此不走任何时间库：`date +%z` 是唯一
+/// 无需 unsafe 与第三方 crate 的本地偏移来源。探测在控制器构造时预热，
+/// 投递完成时只做一次查表。
+fn local_utc_offset_seconds() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let output = std::process::Command::new("date").arg("+%z").output();
+        match output {
+            Ok(output) if output.status.success() => {
+                parse_utc_offset(&String::from_utf8_lossy(&output.stdout))
+            }
+            _ => 0,
+        }
+    })
+}
+
+/// 解析 `date +%z` 的输出（`+0800` / `-0700`）；非法输入返回 0（UTC）。
+fn parse_utc_offset(text: &str) -> i64 {
+    let bytes = text.trim().as_bytes();
+    if bytes.len() < 5 {
+        return 0;
+    }
+    let sign = match bytes[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return 0,
+    };
+    let digits = &bytes[1..5];
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return 0;
+    }
+    let hours = i64::from(digits[0] - b'0') * 10 + i64::from(digits[1] - b'0');
+    let minutes = i64::from(digits[2] - b'0') * 10 + i64::from(digits[3] - b'0');
+    sign * (hours * 3600 + minutes * 60)
+}
+
+/// 把「Unix 秒 + 本地偏移」格式化为 `HH:MM:SS`（跨日按 24 小时回绕）。
+fn format_clock(seconds_since_epoch: i64, offset_seconds: i64) -> String {
+    let local = seconds_since_epoch
+        .saturating_add(offset_seconds)
+        .rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        local / 3600,
+        (local % 3600) / 60,
+        local % 60
+    )
+}
+
+/// 一条历史记录的时间标签。
+fn timestamp_label(now: SystemTime) -> String {
+    let seconds = match now.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    };
+    format_clock(seconds, local_utc_offset_seconds())
 }
 
 /// 发送一条测试通知。
@@ -536,5 +820,205 @@ impl AppServices {
     /// 取当前 Shell 实体。
     pub fn shell_entity(&self) -> Option<Entity<ShellView>> {
         self.shell.borrow().clone()?.upgrade()
+    }
+}
+
+// 说明：逐项导入，避免 `use super::*` 把 gpui 的 `test` 属性宏带进来，
+// 遮蔽标准库的 `#[test]`。
+#[cfg(test)]
+mod tests {
+    use super::{
+        filter_notification_records, format_clock, parse_utc_offset, NotificationFilter,
+        NotificationHistory, NotificationRecord, NOTIFICATION_HISTORY_LIMIT,
+    };
+    use melody_core::{
+        BundleStatus, FallbackReason, NotificationDelivery, NotificationOutcome,
+        NotificationPermission, NotificationRequest,
+    };
+
+    const TEST_BUNDLE: BundleStatus = BundleStatus {
+        platform: "test",
+        requires_bundle: false,
+        bundle_ready: true,
+        bundle_path: None,
+        hint: "测试后端",
+    };
+
+    fn outcome(delivery: NotificationDelivery, detail: Option<&str>) -> NotificationOutcome {
+        NotificationOutcome {
+            delivery,
+            bundle: TEST_BUNDLE,
+            permission: NotificationPermission::Granted,
+            detail: detail.map(str::to_string),
+        }
+    }
+
+    fn request(index: usize) -> NotificationRequest {
+        NotificationRequest::new(format!("标题 {index}"), format!("正文 {index}"))
+    }
+
+    /// 按投递渠道构造一条历史记录（不经过 GPUI）。
+    fn push(
+        history: &mut NotificationHistory,
+        index: usize,
+        delivery: NotificationDelivery,
+    ) -> u64 {
+        history.push(
+            &request(index),
+            &outcome(delivery, None),
+            format!("12:00:{:02}", index % 60),
+        );
+        history
+            .records()
+            .first()
+            .map(|record| record.id)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn history_keeps_newest_first_and_trims_beyond_the_limit() {
+        let mut history = NotificationHistory::default();
+        let total = NOTIFICATION_HISTORY_LIMIT + 12;
+        let mut last_id = 0;
+        for index in 0..total {
+            last_id = push(&mut history, index, NotificationDelivery::System);
+        }
+
+        assert_eq!(
+            history.records().len(),
+            NOTIFICATION_HISTORY_LIMIT,
+            "历史记录必须截断到上限"
+        );
+        let Some(newest) = history.records().first() else {
+            panic!("必须还有记录");
+        };
+        assert_eq!(
+            newest.title,
+            format!("标题 {}", total - 1),
+            "最新一条必须排在最前"
+        );
+        assert_eq!(newest.id, last_id, "id 必须单调递增");
+        let Some(oldest) = history.records().last() else {
+            panic!("必须还有记录");
+        };
+        assert_eq!(
+            oldest.title,
+            format!("标题 {}", total - NOTIFICATION_HISTORY_LIMIT),
+            "裁掉的必须是最旧的记录"
+        );
+    }
+
+    #[test]
+    fn unread_count_tracks_single_and_bulk_read() {
+        let mut history = NotificationHistory::default();
+        let first = push(&mut history, 0, NotificationDelivery::System);
+        let second = push(
+            &mut history,
+            1,
+            NotificationDelivery::InApp(FallbackReason::NotBundled),
+        );
+        push(&mut history, 2, NotificationDelivery::System);
+
+        assert_eq!(history.unread_count(), 3);
+
+        assert!(history.mark_read(first), "首次标记必须真的改变状态");
+        assert!(!history.mark_read(first), "重复标记不应重复触发重绘");
+        assert_eq!(history.unread_count(), 2);
+
+        assert!(history.mark_all_read());
+        assert_eq!(history.unread_count(), 0);
+        assert!(!history.mark_all_read(), "全部已读后再标记不应产生变化");
+        assert!(!history.mark_read(9999), "未知 id 必须安全忽略");
+
+        assert_eq!(second, first + 1, "id 必须连续递增");
+        assert!(history.records()[1].read);
+        assert!(history.records()[2].read);
+    }
+
+    #[test]
+    fn clear_history_empties_the_buffer_and_reports_changes() {
+        let mut history = NotificationHistory::default();
+        push(&mut history, 0, NotificationDelivery::System);
+        assert!(history.unread_count() > 0);
+
+        assert!(history.clear());
+        assert!(history.records().is_empty());
+        assert_eq!(history.unread_count(), 0);
+        assert!(!history.clear(), "空列表再清空不应产生变化");
+    }
+
+    #[test]
+    fn filters_split_records_by_read_state_and_channel() {
+        let mut history = NotificationHistory::default();
+        let system_read = push(&mut history, 0, NotificationDelivery::System);
+        push(
+            &mut history,
+            1,
+            NotificationDelivery::InApp(FallbackReason::NotBundled),
+        );
+        push(
+            &mut history,
+            2,
+            NotificationDelivery::InApp(FallbackReason::PermissionDenied),
+        );
+        push(
+            &mut history,
+            3,
+            NotificationDelivery::Skipped(FallbackReason::Disabled),
+        );
+        assert!(history.mark_read(system_read));
+
+        let records: Vec<NotificationRecord> = history.records().to_vec();
+        let count = |filter| filter_notification_records(&records, filter).len();
+
+        assert_eq!(count(NotificationFilter::All), 4, "全部筛选不过滤任何记录");
+        assert_eq!(count(NotificationFilter::Unread), 3, "只有 1 条已读");
+        assert_eq!(
+            count(NotificationFilter::System),
+            1,
+            "只有 1 条走了系统通知"
+        );
+        assert_eq!(count(NotificationFilter::InApp), 2, "2 条降级为应用内提示");
+        // 筛选结果保持「最新在前」的原顺序。
+        assert!(
+            filter_notification_records(&records, NotificationFilter::System)[0].read,
+            "筛选结果必须沿用原始顺序（同一条已读系统通知）"
+        );
+
+        // 渠道标签与失败详情都能从记录直接取到。
+        let detail = NotificationRecord {
+            outcome: outcome(
+                NotificationDelivery::InApp(FallbackReason::DeliveryFailed),
+                Some("超时"),
+            ),
+            ..records[0].clone()
+        };
+        assert_eq!(detail.channel_label(), "应用内降级");
+        assert_eq!(detail.detail(), Some("超时"));
+        assert!(detail.is_in_app() && !detail.is_system());
+    }
+
+    #[test]
+    fn clock_labels_use_the_local_offset_and_wrap_around_midnight() {
+        assert_eq!(format_clock(0, 0), "00:00:00");
+        assert_eq!(format_clock(3_661, 0), "01:01:01");
+        // 东八区：UTC 00:00:00 即本地 08:00:00。
+        assert_eq!(format_clock(0, 8 * 3600), "08:00:00");
+        // 西五区：UTC 02:00:00 落到前一天 21:00:00，必须回绕而不是负数。
+        assert_eq!(format_clock(7_200, -5 * 3600), "21:00:00");
+        // 跨日：本地多出来的一整天必须折回 24 小时内。
+        assert_eq!(format_clock(86_400 * 3 + 5, 0), "00:00:05");
+    }
+
+    #[test]
+    fn utc_offset_parser_accepts_the_date_output_and_rejects_garbage() {
+        assert_eq!(parse_utc_offset("+0800\n"), 8 * 3600);
+        assert_eq!(parse_utc_offset("-0530"), -(5 * 3600 + 30 * 60));
+        assert_eq!(parse_utc_offset("+0000"), 0);
+        assert_eq!(parse_utc_offset(""), 0);
+        assert_eq!(parse_utc_offset("UTC"), 0);
+        assert_eq!(parse_utc_offset("+08"), 0);
+        assert_eq!(parse_utc_offset("+ab00"), 0);
+        assert_eq!(parse_utc_offset("08:00"), 0);
     }
 }

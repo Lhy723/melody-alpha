@@ -4,14 +4,13 @@
 //! `ShellView` 收到 [`crate::settings::SettingsEntry`] 后调用
 //! [`SettingsView::set_entry`]，这里只负责渲染当前页。
 //!
-//! - 已落地页：常规（[`super::general_page`]）、外观
+//! - 全部 8 个入口均已落地：常规（[`super::general_page`]）、外观
 //!   （[`super::appearance_page`]）、通知（[`super::notification_page`]）、
 //!   布局与标签页（[`super::layout_page`]）、快捷键（[`super::shortcuts_page`]）、
-//!   关于（[`super::about_page`]）；
-//! - 未落地页：显示 [`SettingsEntry::placeholder_hint`] 的中文占位说明，
-//!   不提前实现后续 Wave 的功能。
+//!   关于（[`super::about_page`]）、配置导入导出（[`super::config_io_page`]）、
+//!   重置与清理（[`super::reset_page`]）。
 
-use gpui_kit::component::{v_flex, ActiveTheme as _, Icon, IconName, StyledExt as _};
+use gpui_kit::component::{v_flex, ActiveTheme as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -19,9 +18,11 @@ use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
 use crate::settings::about_page::AboutPage;
 use crate::settings::appearance_page::AppearancePage;
+use crate::settings::config_io_page::ConfigIoPage;
 use crate::settings::general_page::GeneralPage;
 use crate::settings::layout_page::LayoutPage;
 use crate::settings::notification_page::NotificationPage;
+use crate::settings::reset_page::ResetPage;
 use crate::settings::shortcuts_page::ShortcutsPage;
 use crate::settings::{
     LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
@@ -45,6 +46,8 @@ pub struct SettingsView {
     layout: Entity<LayoutPage>,
     shortcuts: Entity<ShortcutsPage>,
     about: Entity<AboutPage>,
+    config_io: Entity<ConfigIoPage>,
+    reset: Entity<ResetPage>,
 }
 
 impl SettingsView {
@@ -69,14 +72,17 @@ impl SettingsView {
             let app_state = app_state.clone();
             cx.new(|cx| NotificationPage::new(app_state, cx))
         };
+        // 布局页与重置页共用同一对壳层回调，都是 `Rc`，克隆后各持一份。
+        let layout_reset = reset_workspace_layout.clone();
+        let layout_sidebar_width = set_sidebar_width.clone();
         let layout = {
             let app_state = app_state.clone();
             cx.new(|cx| {
                 LayoutPage::new(
                     app_state,
-                    reset_workspace_layout,
+                    layout_reset,
                     lock_layout,
-                    set_sidebar_width,
+                    layout_sidebar_width,
                     window,
                     cx,
                 )
@@ -90,7 +96,14 @@ impl SettingsView {
             let app_state = app_state.clone();
             cx.new(|cx| AboutPage::new(app_state, cx))
         };
-
+        let config_io = {
+            let app_state = app_state.clone();
+            cx.new(|cx| ConfigIoPage::new(app_state, window, cx))
+        };
+        let reset = {
+            let app_state = app_state.clone();
+            cx.new(|cx| ResetPage::new(app_state, reset_workspace_layout, set_sidebar_width, cx))
+        };
         Self {
             app_state,
             entry: SettingsEntry::default(),
@@ -101,6 +114,8 @@ impl SettingsView {
             layout,
             shortcuts,
             about,
+            config_io,
+            reset,
         }
     }
 
@@ -114,44 +129,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// 尚未落地页面的中文占位内容。
-    fn render_placeholder(&self, entry: SettingsEntry, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-
-        v_flex()
-            .id(crate::workspace::element_id(
-                "settings-placeholder",
-                entry.key(),
-            ))
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .py(px(48.))
-            .child(
-                Icon::new(IconName::Info)
-                    .size_8()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(entry.placeholder_hint()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("已开放：常规、外观、通知、布局与标签页、快捷键、关于。"),
-            )
-            .into_any_element()
-    }
-
     /// 当前页的内容。
-    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.entry.is_implemented() {
-            return self.render_placeholder(self.entry, cx);
-        }
+    fn render_body(&self, _cx: &mut Context<Self>) -> AnyElement {
         match self.entry {
             SettingsEntry::General => self.general.clone().into_any_element(),
             SettingsEntry::Appearance => self.appearance.clone().into_any_element(),
@@ -159,7 +138,8 @@ impl SettingsView {
             SettingsEntry::LayoutAndTabs => self.layout.clone().into_any_element(),
             SettingsEntry::Shortcuts => self.shortcuts.clone().into_any_element(),
             SettingsEntry::About => self.about.clone().into_any_element(),
-            other => self.render_placeholder(other, cx),
+            SettingsEntry::ConfigImportExport => self.config_io.clone().into_any_element(),
+            SettingsEntry::ResetAndCleanup => self.reset.clone().into_any_element(),
         }
     }
 }

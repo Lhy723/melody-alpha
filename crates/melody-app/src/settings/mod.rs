@@ -7,16 +7,20 @@
 //!   强调色 / 前背景色 / 字体 / 高级毛玻璃区）；
 //! - [`layout_page`]：「布局与标签页」子页；
 //! - [`shortcuts_page`]：「快捷键」子页（数据来自 [`crate::shortcuts::SHORTCUT_SPECS`]）；
-//! - [`about_page`]：独立关于页（版本、构建架构、检查更新、复制诊断信息）。
+//! - [`about_page`]：独立关于页（版本、构建架构、检查更新、复制诊断信息）；
+//! - [`config_io_page`]：「配置导入导出」子页（路径 / 访达定位 / 复制 JSON / 校验并导入）；
+//! - [`reset_page`]：「重置与清理」子页（分级重置 + 残留备份清理）。
 //!
 //! 左侧侧栏的搜索框与分组导航由 [`crate::shell::sidebar`] 渲染，本模块只提供
 //! 数据（分组、标题、关键词、过滤结果）。
 
 pub mod about_page;
 pub mod appearance_page;
+pub mod config_io_page;
 pub mod general_page;
 pub mod layout_page;
 pub mod notification_page;
+pub mod reset_page;
 pub mod settings_view;
 pub mod shortcuts_page;
 
@@ -385,35 +389,6 @@ impl SettingsEntry {
         }
     }
 
-    /// 该页是否已落地。
-    pub fn is_implemented(self) -> bool {
-        matches!(
-            self,
-            Self::General
-                | Self::Appearance
-                | Self::Notifications
-                | Self::LayoutAndTabs
-                | Self::Shortcuts
-                | Self::About
-        )
-    }
-
-    /// 尚未落地页面的说明文案。
-    pub fn placeholder_hint(self) -> &'static str {
-        match self {
-            Self::ConfigImportExport => {
-                "配置导入导出将在后续 Wave 开放；外观主题 JSON 已可在外观页导入与复制。"
-            }
-            Self::ResetAndCleanup => "重置与清理将在后续 Wave 开放；外观默认值已可在外观页重置。",
-            Self::General
-            | Self::Appearance
-            | Self::Notifications
-            | Self::LayoutAndTabs
-            | Self::Shortcuts
-            | Self::About => "",
-        }
-    }
-
     /// 该页是否命中搜索关键词。
     pub fn matches_query(self, query: &str) -> bool {
         settings_query_matches(query, self.title(), self.keywords().iter().copied())
@@ -484,23 +459,32 @@ mod tests {
     }
 
     #[test]
-    fn implemented_entries_have_no_placeholder_hint() {
+    fn no_entry_is_left_as_a_placeholder() {
+        // 占位页清零后：8 个入口全部落地，源码里不能再保留「后续 Wave 开放」
+        // 之类的占位文案。
         for entry in SettingsEntry::ALL {
-            if entry.is_implemented() {
+            assert!(!entry.title().is_empty());
+            assert!(!entry.page_description().is_empty());
+        }
+
+        let sources = [
+            include_str!("mod.rs"),
+            include_str!("settings_view.rs"),
+            include_str!("config_io_page.rs"),
+            include_str!("reset_page.rs"),
+            include_str!("../shell/mod.rs"),
+            include_str!("../workspace/notifications_view.rs"),
+            include_str!("../workspace/theme_preview_view.rs"),
+        ];
+        for source in sources {
+            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+            for placeholder in ["后续 Wave 开放", "将在 Wave", "尚未实现", "尚未落地"]
+            {
                 assert!(
-                    entry.placeholder_hint().is_empty(),
-                    "{} 已落地，不应再有占位说明",
-                    entry.title()
-                );
-            } else {
-                assert!(
-                    !entry.placeholder_hint().is_empty(),
-                    "{} 未落地，必须有占位说明",
-                    entry.title()
+                    !production.contains(placeholder),
+                    "占位文案清零后不能残留：{placeholder}"
                 );
             }
         }
-        // 快捷键页已随原生体验 Card N1 落地。
-        assert!(SettingsEntry::Shortcuts.is_implemented());
     }
 }

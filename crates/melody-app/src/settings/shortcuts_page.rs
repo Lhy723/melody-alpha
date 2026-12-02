@@ -255,15 +255,14 @@ mod tests {
     use crate::shortcuts::{filter_shortcuts, SHORTCUT_SPECS};
 
     #[test]
-    fn shortcuts_entry_is_implemented_and_searchable() {
+    fn shortcuts_entry_is_searchable() {
         assert!(
-            SettingsEntry::Shortcuts.is_implemented(),
-            "快捷键页已落地，必须在设置侧栏可点开"
+            SettingsEntry::Shortcuts.matches_query("快捷键"),
+            "快捷键页必须能在设置侧栏搜到"
         );
-        assert!(SettingsEntry::Shortcuts.matches_query("快捷键"));
         assert!(SettingsEntry::Shortcuts.matches_query("cmd"));
         assert!(SettingsEntry::Shortcuts.matches_query("键盘"));
-        assert!(SettingsEntry::Shortcuts.placeholder_hint().is_empty());
+        assert!(!SettingsEntry::Shortcuts.matches_query("毛玻璃"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use melody_core::{
     apply_sidebar_width, clamp_sidebar_width, sanitize_window_bounds, AppConfig,
-    AppearanceSettings, ConfigError, ConfigStore, ContentViewMode, DisplayWorkArea,
+    AppearanceSettings, ConfigError, ConfigStore, ContentViewMode, DisplayWorkArea, LayoutSettings,
     NotificationSettings, UpdateChannel, WindowBoundsConfig,
 };
 
@@ -132,6 +132,46 @@ impl AppState {
     /// 当前外观设置。
     pub fn appearance(&self) -> &AppearanceSettings {
         &self.config.appearance
+    }
+
+    /// 当前配置的完整快照（配置导入导出页序列化用）。
+    ///
+    /// 磁盘写入仍然是 `AppState` 的唯一职责：页面只拿快照做展示 / 序列化，
+    /// 不直接碰 `ConfigStore`。
+    pub fn config_snapshot(&self) -> AppConfig {
+        self.config.clone()
+    }
+
+    /// `config.json` 的完整路径。
+    pub fn config_path(&self) -> std::path::PathBuf {
+        self.store.config_path()
+    }
+
+    /// 配置根目录（清理备份文件时要用）。
+    pub fn config_root(&self) -> std::path::PathBuf {
+        self.store.root().to_path_buf()
+    }
+
+    /// 用一份外部配置整体替换当前配置（导入 / 恢复出厂设置）。
+    ///
+    /// 先 `normalize()` 钳制越界字段再覆盖内存配置，然后走常规的防抖写盘：
+    /// 非法或越界的输入不会原样落盘。主题 / 毛玻璃 / 侧栏等视图侧同步由调用方
+    /// 负责（见设置页的 `apply_appearance`）。
+    pub fn replace_config(&mut self, mut config: AppConfig, cx: &mut Context<Self>) {
+        config.normalize();
+        self.config = config;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 只重置布局与工作台分组（其佘分组保持不变）。
+    ///
+    /// 侧栏宽度与 Dock 布局的视图侧同步由调用方完成：这里只负责配置本身，
+    /// 避免 `AppState` 反向持有壳层实体。
+    pub fn reset_layout_settings(&mut self, cx: &mut Context<Self>) {
+        self.config.layout = LayoutSettings::default();
+        self.schedule_save(cx);
+        cx.notify();
     }
 
     /// 用新的外观设置替换当前值（自动修正越界字段），并安排防抖写盘。
@@ -450,6 +490,30 @@ mod tests {
         assert!((config.layout.sidebar_width - SIDEBAR_WIDTH_MAX).abs() < f32::EPSILON);
         apply_sidebar_width(&mut config, 1.0);
         assert!((config.layout.sidebar_width - SIDEBAR_WIDTH_MIN).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn config_paths_and_snapshot_come_from_the_store() {
+        // 配置导入导出页只读这两个入口：路径必须来自 `ConfigStore`，快照必须
+        // 是当前内存配置的副本（改快照不能回写到 `AppState`）。
+        let store = temp_store("app-state-config-io");
+        let mut config = AppConfig::default();
+        config.layout.sidebar_width = 300.0;
+        let state = AppState::new(store.clone(), config);
+
+        assert_eq!(state.config_path(), store.config_path());
+        assert_eq!(state.config_root(), store.root().to_path_buf());
+        assert!(
+            (state.config_snapshot().layout.sidebar_width - 300.0).abs() < f32::EPSILON,
+            "快照必须反映当前配置"
+        );
+
+        let mut snapshot = state.config_snapshot();
+        snapshot.layout.sidebar_width = 200.0;
+        assert!(
+            (state.config_snapshot().layout.sidebar_width - 300.0).abs() < f32::EPSILON,
+            "快照必须是副本，修改它不能影响 AppState"
+        );
     }
 
     #[test]

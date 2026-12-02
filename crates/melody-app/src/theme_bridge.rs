@@ -262,8 +262,10 @@ pub fn parse_hex(value: &str) -> Option<Hsla> {
     Some(rgba(u32::from_be_bytes([rgb.r, rgb.g, rgb.b, 0xFF])).into())
 }
 
-/// 把颜色格式化成 `#RRGGBB`（忽略 alpha）。仅测试使用，用于断言调色板取值。
-#[cfg(test)]
+/// 把颜色格式化成 `#RRGGBB`（忽略 alpha）。
+///
+/// 主题预览画廊用它把语义 Token 显示成可核对的色值；只做展示，不参与主题
+/// 计算，因此不存在「视图层写死色值」的问题。
 pub fn color_to_hex(color: Hsla) -> String {
     let rgb: Rgba = color.into();
     let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
@@ -273,6 +275,48 @@ pub fn color_to_hex(color: Hsla) -> String {
         channel(rgb.g),
         channel(rgb.b)
     )
+}
+
+/// 把带 alpha 的颜色合成到不透明的 `base` 上（结果 alpha 恒为 1）。
+///
+/// 侧栏等 Token 在开启毛玻璃时带 alpha，计算对比度前必须先合成，否则把
+/// 半透明色当成实色会把对比度算虚。
+pub fn flatten(color: Hsla, base: Hsla) -> Hsla {
+    let foreground: Rgba = color.into();
+    let background: Rgba = base.into();
+    let alpha = foreground.a.clamp(0., 1.);
+    let mix = |foreground: f32, background: f32| foreground * alpha + background * (1. - alpha);
+    Rgba {
+        r: mix(foreground.r, background.r),
+        g: mix(foreground.g, background.g),
+        b: mix(foreground.b, background.b),
+        a: 1.0,
+    }
+    .into()
+}
+
+/// WCAG 相对亮度（输入应为不透明颜色）。
+fn relative_luminance(color: Hsla) -> f32 {
+    let rgb: Rgba = color.into();
+    let channel = |value: f32| {
+        if value <= 0.039_28 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b)
+}
+
+/// 两个不透明颜色的 WCAG 对比度（`1.0` = 完全相同，`21.0` = 黑白）。
+///
+/// 主题预览画廊用它给每个语义 Token 标出对比度状态；输入若带 alpha，应先
+/// 用 [`flatten`] 合成到同一明暗的底板上。
+pub fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let a = relative_luminance(a);
+    let b = relative_luminance(b);
+    let (light, dark) = if a >= b { (a, b) } else { (b, a) };
+    (light + 0.05) / (dark + 0.05)
 }
 
 /// 字体标识到 GPUI 家族名的映射。
@@ -1026,5 +1070,52 @@ mod tests {
         );
         assert_theme_is_readable(&dark, true, "旧默认配置/深色");
         Ok(())
+    }
+}
+
+/// 对比度工具的独立单测模块：避免与上面测试模块里的同名局部辅助函数冲突。
+#[cfg(test)]
+mod contrast_tests {
+    use super::{color_to_hex, contrast_ratio, flatten};
+    use gpui_kit::{hsla, Hsla};
+
+    const BLACK: Hsla = Hsla {
+        h: 0.,
+        s: 0.,
+        l: 0.,
+        a: 1.,
+    };
+    const WHITE: Hsla = Hsla {
+        h: 0.,
+        s: 0.,
+        l: 1.,
+        a: 1.,
+    };
+
+    #[test]
+    fn contrast_matches_the_wcag_endpoints() {
+        assert!((contrast_ratio(BLACK, WHITE) - 21.0).abs() < 0.01);
+        assert!(
+            (contrast_ratio(WHITE, BLACK) - 21.0).abs() < 0.01,
+            "对比度与参数顺序无关"
+        );
+        assert!((contrast_ratio(WHITE, WHITE) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn flatten_composites_alpha_onto_the_base_and_becomes_opaque() {
+        let half_black = hsla(0., 0., 0., 0.5);
+        let flattened = flatten(half_black, WHITE);
+        assert_eq!(flattened.a, 1.0, "合成结果必须不透明");
+        assert!(
+            flattened.l > 0.3 && flattened.l < 0.7,
+            "50% 黑叠在白色上应得到中灰，实际 l={}",
+            flattened.l
+        );
+        assert_eq!(color_to_hex(flattened), "#808080");
+
+        // 半透明侧栏叠到底板上后与完全不透明一致。
+        let opaque = hsla(0., 0., 0.5, 1.);
+        assert_eq!(flatten(opaque, WHITE), opaque);
     }
 }

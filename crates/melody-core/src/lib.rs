@@ -18,7 +18,7 @@ pub use appearance::{
 };
 pub use config::{
     apply_sidebar_width, AppConfig, ConfigError, ConfigStore, NotificationSettings, TraySettings,
-    UpdaterSettings,
+    UpdaterSettings, CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME, CONFIG_VERSION,
 };
 pub use layout::{
     clamp_sidebar_width, sanitize_window_bounds, ContentViewMode, DisplayWorkArea, LayoutSettings,
