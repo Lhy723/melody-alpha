@@ -245,11 +245,11 @@ impl ShortcutSpec {
 
         let mac_keycaps = self
             .mac_keystroke
-            .map(|keystroke| keycap_labels(keystroke, true).join(""))
+            .map(|keystroke| keycaps_text(&keycap_labels(keystroke, true), true))
             .unwrap_or_default();
         let other_keycaps = self
             .other_keystroke
-            .map(|keystroke| keycap_labels(keystroke, false).join(""))
+            .map(|keystroke| keycaps_text(&keycap_labels(keystroke, false), false))
             .unwrap_or_default();
         let haystack = format!(
             "{id}\n{title}\n{description}\n{group}\n{mac}\n{other}\n{mac_keycaps}\n{other_keycaps}",
@@ -435,15 +435,15 @@ pub fn filter_shortcuts(query: &str) -> Vec<&'static ShortcutSpec> {
 /// 键位仍然只有 [`SHORTCUT_SPECS`] 一份（通过 [`ShortcutSpec::keycaps`] 渲染），
 /// 侧栏顶栏与折叠态顶栏的 Tooltip 只拼前缀文案，不另写一份快捷键。
 pub fn sidebar_toggle_hint() -> String {
-    let keycaps = SHORTCUT_SPECS
+    let hint = SHORTCUT_SPECS
         .iter()
         .find(|spec| spec.id == "toggle-sidebar")
-        .map(ShortcutSpec::keycaps)
+        .map(|spec| keycaps_text(&spec.keycaps(), spec.uses_mac_symbols()))
         .unwrap_or_default();
-    if keycaps.is_empty() {
+    if hint.is_empty() {
         String::new()
     } else {
-        format!("({})", keycaps.join(""))
+        format!("({hint})")
     }
 }
 
@@ -459,6 +459,24 @@ pub fn sidebar_toggle_tooltip(collapsed: bool) -> String {
         action.to_string()
     } else {
         format!("{action} {hint}")
+    }
+}
+
+/// 把键帽列表拼成一行展示文案。
+///
+/// 两个平台的连接符不同，不能简单 `join("")`：
+///
+/// - macOS 的修饰键是单字符符号，键盘上也没有 `+` 的习惯，直接相连（`⌘⇧D`）；
+/// - 非 macOS 的修饰键是单词（`Ctrl` / `Shift` / `Alt`），只能以 `+` 连接，
+///   否则会渲染出键盘上并不存在的 `CtrlB`、`CtrlShiftD`。
+///
+/// `macos` 由调用方显式传入（平台真源始终是 [`ShortcutSpec::uses_mac_symbols`]），
+/// 这样两套写法都能在单测里直接断言。
+pub fn keycaps_text(keycaps: &[String], macos: bool) -> String {
+    if macos {
+        keycaps.concat()
+    } else {
+        keycaps.join("+")
     }
 }
 
@@ -538,8 +556,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        filter_shortcuts, keycap_labels, search_terms, sidebar_toggle_hint, sidebar_toggle_tooltip,
-        ShortcutGroup, ShortcutSpec, SHORTCUT_SPECS,
+        filter_shortcuts, keycap_labels, keycaps_text, search_terms, sidebar_toggle_hint,
+        sidebar_toggle_tooltip, ShortcutGroup, ShortcutSpec, SHORTCUT_SPECS,
     };
 
     #[test]
@@ -560,6 +578,40 @@ mod tests {
             .find(|spec| spec.id == "open-command-palette")
             .unwrap_or_else(|| panic!("快捷键表缺少命令面板条目"));
         assert_eq!(palette.description, "打开全局命令面板");
+    }
+
+    #[test]
+    fn keycaps_join_with_the_platform_separator() {
+        // macOS 用符号直接相连，非 macOS 用单词加 `+`（Windows 上 `CtrlB` 是错的）。
+        let mac = keycap_labels("cmd-shift-d", true);
+        assert_eq!(keycaps_text(&mac, true), "⌘⇧D");
+
+        let other = keycap_labels("ctrl-shift-d", false);
+        assert_eq!(keycaps_text(&other, false), "Ctrl+Shift+D");
+        assert_eq!(
+            keycaps_text(&keycap_labels("ctrl-b", false), false),
+            "Ctrl+B"
+        );
+        assert_eq!(
+            keycaps_text(&keycap_labels("ctrl-,", false), false),
+            "Ctrl+,"
+        );
+
+        // 空列表拼出空串，调用方据此隐藏键位提示。
+        assert!(keycaps_text(&[], true).is_empty());
+        assert!(keycaps_text(&[], false).is_empty());
+
+        // 两个平台的真实键帽都不允许拼出 "CtrlB" 这种连写。
+        for spec in SHORTCUT_SPECS.iter() {
+            let text = keycaps_text(
+                &keycap_labels(spec.other_keystroke.unwrap_or(""), false),
+                false,
+            );
+            assert!(!text.contains("CtrlCtrl"), "{} 拼出了重复的 Ctrl", spec.id);
+            if !text.is_empty() && text.matches("Ctrl").count() > 1 {
+                panic!("{} 拼出了多个 Ctrl：{text}", spec.id);
+            }
+        }
     }
 
     #[test]
@@ -824,6 +876,24 @@ mod tests {
             } else {
                 assert_eq!(keycaps[0], "Ctrl", "{} 必须以 Ctrl 起头", spec.id);
             }
+        }
+    }
+
+    #[test]
+    fn every_non_mac_spec_joins_its_keycaps_with_plus() {
+        // 回归守线：曾经一律 `join("")`，在 Windows 上渲染出 `CtrlB` / `CtrlShiftD`。
+        for spec in SHORTCUT_SPECS.iter() {
+            let Some(keystroke) = spec.other_keystroke else {
+                continue;
+            };
+            let labels = keycap_labels(keystroke, false);
+            let text = keycaps_text(&labels, false);
+            assert_eq!(
+                text.split('+').count(),
+                labels.len(),
+                "{} 的键帽没有用 + 逐个分隔：{text}",
+                spec.id
+            );
         }
     }
 

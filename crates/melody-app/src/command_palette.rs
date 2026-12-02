@@ -151,11 +151,14 @@ pub struct CommandItem {
 
 impl CommandItem {
     /// 快捷键展示文案（`⌘B` / `Ctrl+B`）；没有快捷键时为 `None`。
+    ///
+    /// 拼接规则与侧栏提示同源（[`crate::shortcuts::keycaps_text`]）：macOS 符号直连，
+    /// 非 macOS 用 `+` 分隔，避免 Windows 上渲染成 `CtrlB`。
     pub fn shortcut_hint(&self) -> Option<String> {
         let spec_id = self.shortcut?;
         let spec = SHORTCUT_SPECS.iter().find(|spec| spec.id == spec_id)?;
-        let labels = spec.keycaps();
-        (!labels.is_empty()).then(|| labels.join(""))
+        let text = crate::shortcuts::keycaps_text(&spec.keycaps(), spec.uses_mac_symbols());
+        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -1043,8 +1046,13 @@ mod tests {
         assert!(!hint.is_empty());
         if cfg!(target_os = "macos") {
             assert!(hint.starts_with('⌘'), "macOS 键位必须以 ⌘ 起头：{hint}");
+            assert!(!hint.contains('+'), "macOS 键位不用 + 分隔：{hint}");
         } else {
-            assert!(hint.starts_with("Ctrl"));
+            assert!(
+                hint.starts_with("Ctrl"),
+                "非 macOS 键位必须以 Ctrl 起头：{hint}"
+            );
+            assert!(hint.contains("Ctrl+"), "非 macOS 键位必须用 + 分隔：{hint}");
         }
         // 无快捷键的命令不显示提示。
         assert_eq!(
