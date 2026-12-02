@@ -7,12 +7,101 @@ use std::time::Duration;
 
 use gpui_kit::*;
 use melody_core::{
-    apply_sidebar_width, clamp_sidebar_width, AppConfig, AppearanceSettings, ConfigError,
-    ConfigStore, ContentViewMode, NotificationSettings, UpdateChannel,
+    apply_sidebar_width, clamp_sidebar_width, sanitize_window_bounds, AppConfig,
+    AppearanceSettings, ConfigError, ConfigStore, ContentViewMode, DisplayWorkArea,
+    NotificationSettings, UpdateChannel, WindowBoundsConfig,
 };
 
 /// 侧边栏宽度写盘防抖时长：拖动结束后静置这么久才落盘。
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// 当前已连接显示器的**可见工作区**快照（逻辑像素，已扣除菜单栏与 Dock）。
+///
+/// 窗口几何的钳制是 `melody-core` 里的纯函数，这里只负责把平台的
+/// `PlatformDisplay` 转成最小的纯数据，绝不在 UI 线程里算几何。
+/// 尺寸非法或拿不到显示器时返回空列表，调用方据此退回居中打开。
+pub fn display_work_areas(cx: &App) -> Vec<DisplayWorkArea> {
+    cx.displays()
+        .iter()
+        .filter_map(|display| {
+            let bounds = display.visible_bounds();
+            DisplayWorkArea::new(
+                bounds.origin.x.as_f32(),
+                bounds.origin.y.as_f32(),
+                bounds.size.width.as_f32(),
+                bounds.size.height.as_f32(),
+            )
+        })
+        .collect()
+}
+
+/// 把持久化的窗口几何转成 GPUI 的 [`WindowBounds`]。
+fn window_bounds_from_config(bounds: WindowBoundsConfig) -> WindowBounds {
+    let inner = Bounds::new(
+        point(px(bounds.x), px(bounds.y)),
+        size(px(bounds.width), px(bounds.height)),
+    );
+    if bounds.maximized {
+        WindowBounds::Maximized(inner)
+    } else {
+        WindowBounds::Windowed(inner)
+    }
+}
+
+/// 启动时的窗口几何：优先恢复上次退出时的位置与尺寸。
+///
+/// 恢复前必须经过 [`sanitize_window_bounds`] 的多屏安全钳制：外接屏拔掉、
+/// 分辨率变化或配置里的坐标越界时，宁可回到可见区域（或直接居中），
+/// 也不能把窗口恢复到屏幕之外。
+pub fn initial_window_bounds(
+    config: &AppConfig,
+    min_size: Size<Pixels>,
+    initial_size: Size<Pixels>,
+    cx: &App,
+) -> WindowBounds {
+    let areas = display_work_areas(cx);
+    let restored = sanitize_window_bounds(
+        config.layout.window_bounds,
+        min_size.width.as_f32(),
+        min_size.height.as_f32(),
+        &areas,
+    );
+
+    match restored {
+        Some(bounds) => {
+            tracing::debug!(
+                x = bounds.x,
+                y = bounds.y,
+                width = bounds.width,
+                height = bounds.height,
+                maximized = bounds.maximized,
+                displays = areas.len(),
+                "恢复上次退出时的窗口几何"
+            );
+            window_bounds_from_config(bounds)
+        }
+        None => {
+            tracing::debug!("没有可恢复的窗口几何，居中打开");
+            WindowBounds::centered(None, initial_size, cx)
+        }
+    }
+}
+
+/// 读取当前窗口几何，转成可直接落盘的配置。
+///
+/// 全屏时保存的是「全屏前的还原尺寸」而不是铺满屏幕后的尺寸，并且不会
+/// 把 `fullscreen` 记成最大化——下次启动仍然按窗口模式打开。
+pub fn window_bounds_snapshot(window: &Window) -> Option<WindowBoundsConfig> {
+    let inner = window.window_bounds().get_bounds();
+    let snapshot = WindowBoundsConfig {
+        x: inner.origin.x.as_f32(),
+        y: inner.origin.y.as_f32(),
+        width: inner.size.width.as_f32(),
+        height: inner.size.height.as_f32(),
+        maximized: window.is_maximized(),
+    };
+    snapshot.is_valid().then_some(snapshot)
+}
 
 /// 应用级状态。
 pub struct AppState {
@@ -66,6 +155,37 @@ impl AppState {
     /// 是否减弱界面动态效果（关闭过渡动画，改为即时切换）。
     pub fn reduce_motion(&self) -> bool {
         self.config.appearance.reduce_motion
+    }
+
+    /// 记录窗口几何并安排防抖写盘。
+    ///
+    /// 窗口移动 / 缩放的每一帧都会调用这里（[`SAVE_DEBOUNCE`] 静置后才真正
+    /// 落盘）。存的就是平台上报的真实几何：亚像素抖动由
+    /// [`WindowBoundsConfig::is_close_to`] 过滤，因此拖动过程中不会反复重置
+    /// 写盘定时器；非法值（`NaN` / 非正尺寸）直接丢弃，不会污染配置。
+    pub fn set_window_bounds(&mut self, bounds: WindowBoundsConfig, cx: &mut Context<Self>) {
+        if !bounds.is_valid() {
+            return;
+        }
+        if self
+            .config
+            .layout
+            .window_bounds
+            .is_some_and(|existing| existing.is_close_to(&bounds))
+        {
+            return;
+        }
+
+        self.config.layout.window_bounds = Some(bounds);
+        tracing::debug!(
+            x = bounds.x,
+            y = bounds.y,
+            width = bounds.width,
+            height = bounds.height,
+            maximized = bounds.maximized,
+            "记录新的窗口几何"
+        );
+        self.schedule_save(cx);
     }
 
     /// 开 / 关「减弱动态效果」并安排防抖写盘。
@@ -305,13 +425,17 @@ impl AppState {
 mod tests {
     use super::{apply_sidebar_width, AppState};
     use melody_core::{
-        AppConfig, ConfigStore, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
+        AppConfig, ConfigStore, WindowBoundsConfig, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX,
+        SIDEBAR_WIDTH_MIN,
     };
+
+    fn temp_store(name: &str) -> ConfigStore {
+        ConfigStore::new(std::env::temp_dir().join(format!("melody-alpha-test-{name}")))
+    }
 
     #[test]
     fn width_and_collapsed_state_are_exposed_as_read_only_snapshots() {
-        let store = ConfigStore::new(std::env::temp_dir().join("melody-alpha-test-app-state"));
-        let state = AppState::new(store, AppConfig::default());
+        let state = AppState::new(temp_store("app-state"), AppConfig::default());
 
         assert!((state.sidebar_width() - SIDEBAR_WIDTH_DEFAULT).abs() < f32::EPSILON);
         assert!(!state.sidebar_collapsed());
@@ -326,5 +450,34 @@ mod tests {
         assert!((config.layout.sidebar_width - SIDEBAR_WIDTH_MAX).abs() < f32::EPSILON);
         apply_sidebar_width(&mut config, 1.0);
         assert!((config.layout.sidebar_width - SIDEBAR_WIDTH_MIN).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn saved_window_bounds_survive_a_reload() {
+        // 落盘再读回：位置 / 尺寸 / 最大化标记一项都不能丢。
+        let store = temp_store("app-state-bounds");
+        let mut config = AppConfig::default();
+        config.layout.window_bounds = Some(WindowBoundsConfig {
+            x: 240.0,
+            y: 120.0,
+            width: 1024.0,
+            height: 720.0,
+            maximized: false,
+        });
+        store
+            .save(&config)
+            .unwrap_or_else(|error| panic!("临时目录必须可写：{error}"));
+
+        let loaded = store.load();
+        assert_eq!(
+            loaded.layout.window_bounds,
+            Some(WindowBoundsConfig {
+                x: 240.0,
+                y: 120.0,
+                width: 1024.0,
+                height: 720.0,
+                maximized: false,
+            })
+        );
     }
 }

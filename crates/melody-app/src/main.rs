@@ -20,6 +20,7 @@
 #![recursion_limit = "512"]
 
 mod app_state;
+mod command_palette;
 mod menus;
 mod motion;
 mod services;
@@ -186,12 +187,22 @@ fn register_global_actions(cx: &mut App) {
 }
 
 /// 创建主窗口，并用 `gpui_component::Root` 包裹壳层视图。
+///
+/// 窗口几何来自上次退出时的保存值（`config.layout.window_bounds`）：
+/// 先过 [`app_state::initial_window_bounds`] 的多屏安全钳制，再交给窗口选项。
+/// 窗口创建后挂一个 bounds 观察者，把用户拖拽 / 缩放后的几何交回
+/// `AppState`（内部 400ms 防抖写盘，退出前 `save_now` 同步落盘）。
 fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Result<(), String> {
     let appearance = config.appearance.clone();
     let channel = config.updater.channel_kind();
+    let window_bounds =
+        app_state::initial_window_bounds(&config, WINDOW_MIN_SIZE, WINDOW_INITIAL_SIZE, cx);
+    // 先建实体再开窗：窗口就绪后需要它来接收 bounds 观察者回调。
+    let app_state = cx.new(|_| AppState::new(store, config.clone()));
+    let bounds_state = app_state.clone();
 
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, WINDOW_INITIAL_SIZE, cx)),
+        window_bounds: Some(window_bounds),
         window_min_size: Some(WINDOW_MIN_SIZE),
         titlebar: Some(TitlebarOptions {
             title: Some("Melody".into()),
@@ -211,7 +222,6 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             // 字体与侧栏 alpha）重新应用到组件库主题上，否则只恢复窗口材质。
             theme_bridge::apply_component_theme(&appearance, cx);
 
-            let app_state = cx.new(|_| AppState::new(store, config.clone()));
             let updater = cx.new(|_| UpdateController::new(channel));
             let notification = cx.new(|_| NotificationController::new());
 
@@ -270,6 +280,21 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
         cx.activate(true);
     }) {
         tracing::warn!(%error, "窗口激活失败");
+    }
+
+    // 窗口几何变化（拖动 / 缩放 / 最大化）→ `AppState` 防抖落盘。
+    // 观察者挂在根视图的上下文中，并且 `detach` 到窗口生命周期上：
+    // 主窗口一直在，写的又是同一份配置，关窗驻留后再唤起也不会漏记。
+    if let Err(error) = handle.update(cx, move |_, window, cx| {
+        cx.observe_window_bounds(window, move |_, window, cx| {
+            let Some(bounds) = app_state::window_bounds_snapshot(window) else {
+                return;
+            };
+            bounds_state.update(cx, |state, cx| state.set_window_bounds(bounds, cx));
+        })
+        .detach();
+    }) {
+        tracing::warn!(%error, "挂载窗口几何观察者失败，本次运行不会持久化窗口位置");
     }
 
     Ok(())

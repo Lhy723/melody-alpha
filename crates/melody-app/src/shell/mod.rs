@@ -17,10 +17,14 @@ use gpui_kit::component::{
     input::{InputEvent, InputState},
     v_flex, ActiveTheme as _, StyledExt as _,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode};
+use melody_core::{
+    clamp_sidebar_width, ConfigError, ContentViewMode, NotificationSettings, ThemeMode,
+};
 
 use crate::app_state::AppState;
+use crate::command_palette::{CommandId, CommandPalette, CommandRunner, PaletteDismissed};
 use crate::motion::{animated_enter, transition_id, InterruptibleTransition, DURATION_SPATIAL};
 use crate::settings::settings_view::SettingsView;
 use crate::settings::{
@@ -204,6 +208,8 @@ pub struct ShellView {
     /// 宽度必须在这里记一份：拖拽过程中 `AppState` 会不断被写成本次拖拽的
     /// 新宽度，若用「当前宽度 + 累计位移」会一路累加漂移。
     sidebar_drag_origin: Option<(f32, f32)>,
+    /// 全局命令面板（`⌘K`）；只在可见时挂到壳层最上层的覆盖层里。
+    command_palette: Entity<CommandPalette>,
     /// 跨帧复用的窗口拖动状态，避免重绘时拖动标志被重置。
     drag_state: Rc<Cell<bool>>,
     focus_handle: FocusHandle,
@@ -303,6 +309,26 @@ impl ShellView {
             })
         };
 
+        // 命令面板只负责「显示 / 搜索 / 高亮」，执行与收尾都交回壳层：
+        // 面板因此不依赖路由、托盘与服务层，单测也不需要启动窗口。
+        let palette_target = cx.weak_entity();
+        let on_run: CommandRunner = {
+            let target = palette_target.clone();
+            Rc::new(move |id, window, cx| {
+                let _ = target.update(cx, |shell, cx| shell.run_command(id, window, cx));
+            })
+        };
+        let on_dismissed: PaletteDismissed = Rc::new(move |window, cx| {
+            let _ = palette_target.update(cx, |shell, cx| {
+                let focus_handle = shell.focus_handle.clone();
+                window.focus(&focus_handle, cx);
+            });
+        });
+        let command_palette = {
+            let app_state = app_state.clone();
+            cx.new(|cx| CommandPalette::new(app_state, on_run, on_dismissed, window, cx))
+        };
+
         Self {
             app_state,
             route: ShellRoute::default(),
@@ -314,6 +340,7 @@ impl ShellView {
             settings_view,
             home_view,
             dock_workspace,
+            command_palette,
             sidebar_motion,
             generations: MotionGenerations::default(),
             sidebar_drag_origin: None,
@@ -504,17 +531,101 @@ impl ShellView {
         self.toggle_sidebar(cx);
     }
 
-    /// `⌘K`：Card N1 只声明绑定与菜单项，弹窗由 Card N2 挂载。
-    ///
-    /// 仍然注册处理器，原因是：macOS 菜单栏会调用 `is_action_available` 来
-    /// 决定菜单项是否可点，没有监听器的 Action 会被置灰。
+    /// `⌘K` / 菜单栏「视图 → 命令面板…」：呼出或收起命令面板。
     fn on_open_command_palette_action(
         &mut self,
         _: &OpenCommandPalette,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        tracing::debug!("已触发命令面板快捷键：弹窗将在 Card N2 挂载");
+        self.toggle_command_palette(window, cx);
+    }
+
+    /// 呼出 / 收起命令面板，并在收起时把键盘焦点还给壳层。
+    fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette
+            .update(cx, |palette, cx| palette.toggle(window, cx));
+
+        if !self.command_palette.read(cx).is_visible() {
+            // 输入框已随面板卸载，焦点必须落回壳层，否则后续快捷键会失去
+            // 分发目标（`track_focus` 在壳层根容器上）。
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// 执行命令面板里的命令。
+    ///
+    /// `CommandPalette` 已经把调用推迟到它自己的更新结束之后，因此这里可以
+    /// 安全地改壳层状态；仍会回读壳层实体的接口（托盘 / 服务层）再各自推迟
+    /// 一拍，避免在 `ShellView` 更新期间重入。
+    fn run_command(&mut self, id: CommandId, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::debug!(?id, "执行命令");
+        // 面板关掉了，先把焦点收回壳层。
+        window.focus(&self.focus_handle, cx);
+
+        match id {
+            CommandId::OpenLibrary => self.navigate_to(ShellRoute::Library, cx),
+            CommandId::OpenWorkbench => self.navigate_to(ShellRoute::Workbench, cx),
+            CommandId::OpenNotifications => self.navigate_to(ShellRoute::Notifications, cx),
+            CommandId::OpenThemePreview => self.navigate_to(ShellRoute::ThemePreview, cx),
+            CommandId::OpenSettingsGeneral => {
+                self.open_settings_entry(SettingsEntry::General, cx);
+            }
+            CommandId::OpenSettingsAppearance => {
+                self.open_settings_entry(SettingsEntry::Appearance, cx);
+            }
+            CommandId::OpenSettingsNotifications => {
+                self.open_settings_entry(SettingsEntry::Notifications, cx);
+            }
+            CommandId::OpenSettingsLayout => {
+                self.open_settings_entry(SettingsEntry::LayoutAndTabs, cx);
+            }
+            CommandId::OpenSettingsShortcuts => {
+                self.open_settings_entry(SettingsEntry::Shortcuts, cx);
+            }
+            CommandId::OpenSettingsAbout => self.open_settings_entry(SettingsEntry::About, cx),
+            CommandId::ToggleSidebar => self.toggle_sidebar(cx),
+            CommandId::ThemeLight => self.set_theme_mode(ThemeMode::Light, window, cx),
+            CommandId::ThemeDark => self.set_theme_mode(ThemeMode::Dark, window, cx),
+            CommandId::ThemeSystem => self.set_theme_mode(ThemeMode::System, window, cx),
+            CommandId::ToggleVibrancy => {
+                let mut appearance = self.app_state.read(cx).appearance().clone();
+                appearance.sidebar_vibrancy = !appearance.sidebar_vibrancy;
+                crate::settings::apply_appearance(&self.app_state, appearance, Some(window), cx);
+            }
+            CommandId::ToggleReduceMotion => {
+                let next = !self.app_state.read(cx).reduce_motion();
+                self.app_state
+                    .update(cx, |state, cx| state.set_reduce_motion(next, cx));
+            }
+            CommandId::ViewList => self.app_state.update(cx, |state, cx| {
+                state.set_view_mode(ContentViewMode::List, cx)
+            }),
+            CommandId::ViewGrid => self.app_state.update(cx, |state, cx| {
+                state.set_view_mode(ContentViewMode::Grid, cx)
+            }),
+            CommandId::ResetWorkspaceLayout => {
+                self.dock_workspace
+                    .update(cx, |workspace, cx| workspace.reset_layout(window, cx));
+            }
+            // 下面三条会回读壳层实体（落盘 / 跳设置页 / 发通知），在当前
+            // `update` 里直接调用会触发 GPUI 的重入保护，统一推迟一拍。
+            CommandId::CheckForUpdates => cx.defer(crate::tray::check_for_updates),
+            CommandId::SendTestNotification => {
+                cx.defer(crate::services::send_test_notification);
+            }
+            CommandId::Quit => cx.defer(crate::tray::quit),
+        }
+    }
+
+    /// 显式设置明暗模式（命令面板的「浅色 / 深色 / 跟随系统」）。
+    fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+        let mut appearance = self.app_state.read(cx).appearance().clone();
+        if appearance.mode == mode {
+            return;
+        }
+        appearance.mode = mode;
+        crate::settings::apply_appearance(&self.app_state, appearance, Some(window), cx);
     }
 
     /// `⌘F`：回到资料空间并聚焦搜索框。
@@ -803,10 +914,18 @@ impl Render for ShellView {
 
         let rail_select = on_switch_route.clone();
         let card = self.render_card(self.route, &palette, motion_enabled);
+        // 命令面板是窗口最上层的覆盖层：只有可见时才挂进来（关闭后不留隐形
+        // 输入框，空闲时不会因为光标闪烁请求重绘）。
+        let command_palette = self
+            .command_palette
+            .read(cx)
+            .is_visible()
+            .then(|| self.command_palette.clone());
 
         div()
             .id("melody-shell-root")
             .size_full()
+            .relative()
             .role(Role::Group)
             .bg(palette.chrome_bg())
             .track_focus(&self.focus_handle)
@@ -843,6 +962,7 @@ impl Render for ShellView {
                 motion_enabled,
                 drag_state: self.drag_state.clone(),
             })
+            .when_some(command_palette, |this, palette| this.child(palette))
     }
 }
 

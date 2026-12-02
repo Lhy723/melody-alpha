@@ -1,0 +1,1146 @@
+//! 全局命令面板（`⌘K`）。
+//!
+//! 设计规范见 `docs/09-NATIVE-EXPERIENCE-SPEC.md` §4.2。三块内容各自独立：
+//!
+//! 1. **命令目录**（[`COMMANDS`]）：分类、中文标题、副标题、英文别名与可选的
+//!    快捷键提示（键位来自 [`crate::shortcuts::SHORTCUT_SPECS`]，不另写一份）；
+//! 2. **匹配引擎**（[`filter_commands`]）：纯函数，空查询按分类顺序返回全部，
+//!    非空查询按「标题前缀 > 标题包含 > 副标题 > 关键字/别名」评分排序；
+//! 3. **视图**（[`CommandPalette`]）：`⌘K` 切换、`Esc` / 点遮罩关闭、
+//!    `↑`/`↓` 循环移动高亮、`Enter` 执行，动效统一走 [`crate::motion`]。
+//!
+//! 键盘操作的关键点：`↑`/`↓`/`Enter`/`Esc` 在输入框里有自己的绑定
+//! （移动光标、提交、清空），因此这里用 `capture_action` 在**捕获阶段**截获，
+//! 只有面板打开时才吃掉这些键，输入框的文本编辑行为不受影响。
+
+use std::rc::Rc;
+
+use gpui_kit::component::{
+    box_shadow, h_flex,
+    input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
+    v_flex, ActiveTheme as _, Icon, IconName,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::app_state::AppState;
+use crate::motion::{animated_enter_flow, animated_fade_overlay, transition_id};
+use crate::shortcuts::SHORTCUT_SPECS;
+
+/// 面板宽度（规范固定 540px）。
+pub const PALETTE_WIDTH: Pixels = px(540.);
+/// 面板圆角（与规范一致）。
+pub const PALETTE_RADIUS: Pixels = px(12.);
+/// 面板距窗口顶部的距离：居上弹出，视线不用来回跳。
+const PALETTE_TOP: Pixels = px(88.);
+/// 结果区最大高度。
+const RESULTS_MAX_HEIGHT: Pixels = px(340.);
+/// 单行高度。
+const ROW_HEIGHT: Pixels = px(44.);
+/// 遮罩不透明度（半透明暗色）。
+const SCRIM_OPACITY: f32 = 0.3;
+
+/// 命令分类；顺序即 [`COMMANDS`] 的分组顺序与设置页展示顺序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CommandCategory {
+    /// 导航（页面与设置子页）。
+    Navigation,
+    /// 外观与视图。
+    AppearanceAndView,
+    /// 工具与系统。
+    ToolsAndSystem,
+}
+
+impl CommandCategory {
+    /// 全部分类，顺序即命令目录顺序（面板与单测共用）。
+    #[cfg(test)]
+    pub const ALL: [Self; 3] = [
+        Self::Navigation,
+        Self::AppearanceAndView,
+        Self::ToolsAndSystem,
+    ];
+
+    /// 中文分组标题。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Navigation => "导航",
+            Self::AppearanceAndView => "外观与视图",
+            Self::ToolsAndSystem => "工具与系统",
+        }
+    }
+
+    /// 稳定 id 片段（用作动画 / 元素 id 一环）。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Navigation => "navigation",
+            Self::AppearanceAndView => "appearance",
+            Self::ToolsAndSystem => "tools",
+        }
+    }
+}
+
+/// 命令标识。执行逻辑在 [`crate::shell::ShellView::run_command`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CommandId {
+    /// 切换到「资料空间」。
+    OpenLibrary,
+    /// 切换到「工作台」。
+    OpenWorkbench,
+    /// 切换到「通知历史」。
+    OpenNotifications,
+    /// 切换到「主题预览」。
+    OpenThemePreview,
+    /// 打开「设置 → 常规」。
+    OpenSettingsGeneral,
+    /// 打开「设置 → 外观」。
+    OpenSettingsAppearance,
+    /// 打开「设置 → 通知」。
+    OpenSettingsNotifications,
+    /// 打开「设置 → 布局与标签页」。
+    OpenSettingsLayout,
+    /// 打开「设置 → 快捷键」。
+    OpenSettingsShortcuts,
+    /// 打开「设置 → 关于」。
+    OpenSettingsAbout,
+    /// 折叠 / 展开侧边栏。
+    ToggleSidebar,
+    /// 切到浅色模式。
+    ThemeLight,
+    /// 切到深色模式。
+    ThemeDark,
+    /// 跟随系统外观。
+    ThemeSystem,
+    /// 开 / 关侧栏毛玻璃。
+    ToggleVibrancy,
+    /// 开 / 关减弱动态效果。
+    ToggleReduceMotion,
+    /// 主内容区切到列表视图。
+    ViewList,
+    /// 主内容区切到网格视图。
+    ViewGrid,
+    /// 检查更新。
+    CheckForUpdates,
+    /// 发送一条测试通知。
+    SendTestNotification,
+    /// 重置工作区布局。
+    ResetWorkspaceLayout,
+    /// 退出 Melody Alpha。
+    Quit,
+}
+
+/// 一条命令。
+#[derive(Clone, Copy, Debug)]
+pub struct CommandItem {
+    /// 命令标识。
+    pub id: CommandId,
+    /// 中文标题（面板主文案，也是搜索权重最高的字段）。
+    pub title: &'static str,
+    /// 中文副标题（灰色小字）。
+    pub subtitle: &'static str,
+    /// 所属分类。
+    pub category: CommandCategory,
+    /// 搜索关键字 / 英文别名。
+    pub keywords: &'static [&'static str],
+    /// 可选的快捷键提示：存 [`SHORTCUT_SPECS`] 里的 id，键位由静态表提供。
+    pub shortcut: Option<&'static str>,
+}
+
+impl CommandItem {
+    /// 快捷键展示文案（`⌘B` / `Ctrl+B`）；没有快捷键时为 `None`。
+    pub fn shortcut_hint(&self) -> Option<String> {
+        let spec_id = self.shortcut?;
+        let spec = SHORTCUT_SPECS.iter().find(|spec| spec.id == spec_id)?;
+        let labels = spec.keycaps();
+        (!labels.is_empty()).then(|| labels.join(""))
+    }
+}
+
+/// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
+pub static COMMANDS: [CommandItem; 22] = [
+    CommandItem {
+        id: CommandId::OpenLibrary,
+        title: "资料空间",
+        subtitle: "回到资料空间主页",
+        category: CommandCategory::Navigation,
+        keywords: &["library", "home", "资料", "主页"],
+        shortcut: Some("switch-library"),
+    },
+    CommandItem {
+        id: CommandId::OpenWorkbench,
+        title: "工作台",
+        subtitle: "打开 Dock 自定义布局工作台",
+        category: CommandCategory::Navigation,
+        keywords: &["workbench", "dock", "分屏", "工作区"],
+        shortcut: Some("switch-workbench"),
+    },
+    CommandItem {
+        id: CommandId::OpenNotifications,
+        title: "通知历史",
+        subtitle: "查看已推送的系统通知记录",
+        category: CommandCategory::Navigation,
+        keywords: &["notifications", "通知", "消息", "提醒"],
+        shortcut: Some("switch-notifications"),
+    },
+    CommandItem {
+        id: CommandId::OpenThemePreview,
+        title: "主题预览",
+        subtitle: "实时预览配色与字体",
+        category: CommandCategory::Navigation,
+        keywords: &["theme", "preview", "配色", "预览"],
+        shortcut: Some("switch-theme-preview"),
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsGeneral,
+        title: "设置：常规",
+        subtitle: "启动行为、托盘与更新通道",
+        category: CommandCategory::Navigation,
+        keywords: &["settings", "general", "偏好", "托盘"],
+        shortcut: Some("open-settings"),
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsAppearance,
+        title: "设置：外观",
+        subtitle: "颜色模式、主题预设、字体与侧栏透明度",
+        category: CommandCategory::Navigation,
+        keywords: &["appearance", "颜色", "主题", "字体", "毛玻璃"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsNotifications,
+        title: "设置：通知",
+        subtitle: "系统通知开关、静默与测试通知",
+        category: CommandCategory::Navigation,
+        keywords: &["notifications", "通知", "提示音", "权限"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsLayout,
+        title: "设置：布局与标签页",
+        subtitle: "默认视图、侧栏宽度与布局锁定",
+        category: CommandCategory::Navigation,
+        keywords: &["layout", "tabs", "布局", "标签页", "分屏"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsShortcuts,
+        title: "设置：快捷键",
+        subtitle: "查看全部全局快捷键与键位",
+        category: CommandCategory::Navigation,
+        keywords: &["shortcuts", "keyboard", "快捷键", "键盘", "键位", "cmd"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsAbout,
+        title: "设置：关于",
+        subtitle: "版本信息、诊断与更新",
+        category: CommandCategory::Navigation,
+        keywords: &["about", "关于", "版本", "检查更新", "诊断"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ToggleSidebar,
+        title: "折叠 / 展开侧边栏",
+        subtitle: "给主内容区腾出更多空间",
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["sidebar", "侧栏", "侧边栏", "折叠", "展开"],
+        shortcut: Some("toggle-sidebar"),
+    },
+    CommandItem {
+        id: CommandId::ThemeLight,
+        title: "切换到浅色模式",
+        subtitle: "固定使用浅色外观",
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["light", "浅色", "明亮", "主题", "外观"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ThemeDark,
+        title: "切换到深色模式",
+        subtitle: "固定使用深色外观",
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["dark", "深色", "暗色", "夜间", "主题"],
+        shortcut: Some("toggle-theme-mode"),
+    },
+    CommandItem {
+        id: CommandId::ThemeSystem,
+        title: "跟随系统外观",
+        subtitle: "随 macOS 明暗自动切换",
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["system", "跟随系统", "自动", "主题"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ToggleVibrancy,
+        title: "开关侧栏毛玻璃",
+        subtitle: "切换侧边栏半透明模糊效果",
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["vibrancy", "blur", "毛玻璃", "透明", "模糊"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ToggleReduceMotion,
+        title: "开关减弱动态效果",
+        subtitle: "关闭全部过渡动画，改为即时切换",
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["motion", "reduce", "动效", "动画", "无障碍"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ViewList,
+        title: "切换到列表视图",
+        subtitle: "资料空间按行展示",
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["list", "列表", "视图模式"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ViewGrid,
+        title: "切换到网格视图",
+        subtitle: "资料空间按卡片展示",
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["grid", "网格", "卡片", "视图模式"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::CheckForUpdates,
+        title: "检查更新",
+        subtitle: "后台检查新版本并跳到关于页",
+        category: CommandCategory::ToolsAndSystem,
+        keywords: &["update", "upgrade", "更新", "升级"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::SendTestNotification,
+        title: "发送测试通知",
+        subtitle: "验证系统通知链路是否可用",
+        category: CommandCategory::ToolsAndSystem,
+        keywords: &["notification", "test", "通知", "测试"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ResetWorkspaceLayout,
+        title: "重置工作区布局",
+        subtitle: "工作台回到默认分屏布局",
+        category: CommandCategory::ToolsAndSystem,
+        keywords: &["reset", "layout", "重置", "布局", "恢复默认"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::Quit,
+        title: "退出 Melody Alpha",
+        subtitle: "同步保存配置后退出应用",
+        category: CommandCategory::ToolsAndSystem,
+        keywords: &["quit", "exit", "退出", "关闭"],
+        shortcut: Some("quit-app"),
+    },
+];
+
+/// 匹配得分档位：标题前缀 > 标题包含 > 副标题 > 关键字 / 别名。
+const SCORE_TITLE_PREFIX: u32 = 100;
+const SCORE_TITLE_CONTAINS: u32 = 70;
+const SCORE_SUBTITLE_CONTAINS: u32 = 40;
+const SCORE_KEYWORD_CONTAINS: u32 = 20;
+
+/// 模糊搜索：返回命中命令在 `commands` 里的下标，按得分从高到低排列。
+///
+/// - 空查询（或纯空白）按原顺序返回全部命令——目录本身就是分类顺序；
+/// - 非空查询先按空白分词，**每个词都必须命中**（AND 语义）；
+/// - 每个词的得分取「命中字段」的档位，总分相加；
+/// - 同分时保持目录顺序（稳定排序），因此各组内仍是人工排好的顺序。
+pub fn filter_commands(query: &str, commands: &[CommandItem]) -> Vec<usize> {
+    let terms = query_terms(query);
+    if terms.is_empty() {
+        return (0..commands.len()).collect();
+    }
+
+    let mut scored: Vec<(usize, u32)> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| command_score(command, &terms).map(|score| (index, score)))
+        .collect();
+    // `sort_by` 是稳定排序：同分时保留目录顺序（分类顺序）。
+    scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    scored.into_iter().map(|(index, _)| index).collect()
+}
+
+/// 单条命令的匹配得分；任一词完全没命中时返回 `None`。
+fn command_score(command: &CommandItem, terms: &[String]) -> Option<u32> {
+    let title = command.title.to_lowercase();
+    let subtitle = command.subtitle.to_lowercase();
+    let keywords: Vec<String> = command
+        .keywords
+        .iter()
+        .map(|keyword| keyword.to_lowercase())
+        .collect();
+
+    let mut total = 0;
+    for term in terms {
+        let score = if title.starts_with(term.as_str()) {
+            SCORE_TITLE_PREFIX
+        } else if title.contains(term.as_str()) {
+            SCORE_TITLE_CONTAINS
+        } else if subtitle.contains(term.as_str()) {
+            SCORE_SUBTITLE_CONTAINS
+        } else if keywords
+            .iter()
+            .any(|keyword| keyword.contains(term.as_str()))
+        {
+            SCORE_KEYWORD_CONTAINS
+        } else {
+            return None;
+        };
+        total += score;
+    }
+    Some(total)
+}
+
+/// 查询串分词：小写、按空白切分、丢弃空串。
+fn query_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect()
+}
+
+/// 高亮项移动一步（`delta` 为 `±1` 时循环，列表为空时恒为 0）。
+///
+/// 纯函数：`↑` / `↓` 的循环语义可以直接单测，不必启动窗口。
+pub fn step_highlight(current: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let len = len as isize;
+    let next = (current as isize + delta).rem_euclid(len);
+    next as usize
+}
+
+/// 把高亮下标夹进当前命中列表范围。
+///
+/// 查询变化会让命中数瞬间变小（22 条 → 1 条），此时旧高亮可能已经越界；
+/// 渲染与执行都先过一遍这个纯函数，越界时自然落到最后一条，不会出现
+/// 「列表空着但按 `Enter` 什么都不发生」。
+pub fn clamp_highlight(highlighted: usize, len: usize) -> Option<usize> {
+    (len > 0).then(|| highlighted.min(len - 1))
+}
+
+/// 命令在「分类标题 + 行」摊平后的真实行号（`ScrollHandle::scroll_to_item` 用）。
+///
+/// 渲染时每个分类前会插一条分组标题，因此命令下标与容器子元素下标不一致；
+/// 这里显式算一遍，避免键盘翻到列表底部时高亮项滚不进视野。
+pub fn rendered_row_index(matched: &[&'static CommandItem], command_index: usize) -> usize {
+    let mut offset = 0;
+    let mut previous: Option<CommandCategory> = None;
+    for (index, command) in matched.iter().enumerate() {
+        if previous != Some(command.category) {
+            offset += 1;
+            previous = Some(command.category);
+        }
+        if index == command_index {
+            break;
+        }
+    }
+    command_index + offset
+}
+
+/// 执行命令的回调（由 `ShellView` 提供，避免面板直接依赖路由 / 服务层）。
+pub type CommandRunner = Rc<dyn Fn(CommandId, &mut Window, &mut App)>;
+/// 面板关闭后的收尾回调（把键盘焦点还给壳层）。
+pub type PaletteDismissed = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 全局命令面板。
+pub struct CommandPalette {
+    app_state: Entity<AppState>,
+    /// 是否可见：`ShellView` 只在可见时把它挂到覆盖层上。
+    visible: bool,
+    /// 每次打开自增：入场动画 id 带它，关掉再开必须重播。
+    generation: u64,
+    query: Entity<InputState>,
+    /// 当前高亮项在**命中列表**中的下标（不是命令目录下标）。
+    highlighted: usize,
+    /// 结果区滚动句柄（键盘翻页时把高亮行滚进视野）。
+    scroll: ScrollHandle,
+    on_run: CommandRunner,
+    on_dismissed: PaletteDismissed,
+    _query_observation: Subscription,
+}
+
+impl CommandPalette {
+    /// 构造面板（默认关闭）。
+    pub fn new(
+        app_state: Entity<AppState>,
+        on_run: CommandRunner,
+        on_dismissed: PaletteDismissed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索命令、页面或设置项"));
+        // 输入即过滤：查询一变就把高亮拉回第一条，避免高亮停在越界位置。
+        let query_observation = cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.highlighted = 0;
+                cx.notify();
+            }
+        });
+
+        Self {
+            app_state,
+            visible: false,
+            generation: 0,
+            query,
+            highlighted: 0,
+            scroll: ScrollHandle::new(),
+            on_run,
+            on_dismissed,
+            _query_observation: query_observation,
+        }
+    }
+
+    /// 面板是否正在显示。
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// 打开面板：清空上次的查询、高亮回到第一条，并把焦点交给输入框。
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.visible = true;
+        self.generation = self.generation.wrapping_add(1);
+        self.highlighted = 0;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        let query = self.query.clone();
+        query.update(cx, |input, cx| input.clean(window, cx));
+        self.query.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// 关闭面板（焦点由调用方收回壳层）。
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        self.visible = false;
+        cx.notify();
+    }
+
+    /// `⌘K`：呼出 / 收起。
+    pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible {
+            self.close(cx);
+        } else {
+            self.open(window, cx);
+        }
+    }
+
+    /// 当前查询串。
+    fn query_text(&self, cx: &App) -> String {
+        self.query.read(cx).value().to_string()
+    }
+
+    /// 命中的命令（保持 [`filter_commands`] 的顺序）。
+    pub fn matched_commands(&self, cx: &App) -> Vec<&'static CommandItem> {
+        filter_commands(&self.query_text(cx), &COMMANDS)
+            .into_iter()
+            .map(|index| &COMMANDS[index])
+            .collect()
+    }
+
+    /// 移动高亮（`↑` / `↓` 循环），并把目标行滚进视野。
+    fn move_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let matched = self.matched_commands(cx);
+        self.highlighted = step_highlight(self.highlighted, delta, matched.len());
+        if !matched.is_empty() {
+            self.scroll
+                .scroll_to_item(rendered_row_index(&matched, self.highlighted));
+        }
+        cx.notify();
+    }
+
+    /// 执行第 `index` 条命中项（键盘 `Enter` 与鼠标点击共用）。
+    fn run_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let matched = self.matched_commands(cx);
+        let Some(index) = clamp_highlight(index, matched.len()) else {
+            return;
+        };
+        let Some(command) = matched.get(index).copied() else {
+            return;
+        };
+        self.highlighted = index;
+        self.visible = false;
+        cx.notify();
+        tracing::debug!(command = ?command.id, "执行命令面板命令");
+        let on_run = self.on_run.clone();
+        // 推迟到本次更新结束：命令处理器会导航 / 写配置 / 调托盘，直接在当前
+        // `Entity::update` 里做会触发 GPUI 的重入保护。
+        let command_id = command.id;
+        cx.defer_in(window, move |_, window, cx| on_run(command_id, window, cx));
+    }
+
+    /// 关闭面板并把焦点还给壳层。
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(cx);
+        let on_dismissed = self.on_dismissed.clone();
+        on_dismissed(window, cx);
+    }
+
+    fn on_move_down(&mut self, _: &MoveDown, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_highlight(1, cx);
+        cx.stop_propagation();
+    }
+
+    fn on_move_up(&mut self, _: &MoveUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.move_highlight(-1, cx);
+        cx.stop_propagation();
+    }
+
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(window, cx);
+        cx.stop_propagation();
+    }
+
+    fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.highlighted;
+        self.run_at(index, window, cx);
+        cx.stop_propagation();
+    }
+
+    /// 遮罩 / 空白处点击关闭。面板本体自己 `stop_propagation`，不会误触。
+    fn on_scrim_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(window, cx);
+    }
+
+    /// 一条命令。`index` 是高亮列表下标，鼠标点击时先落到高亮再执行。
+    fn render_row(
+        &self,
+        index: usize,
+        selected: bool,
+        command: &'static CommandItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let title_color = theme.foreground;
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        let shortcut = command.shortcut_hint();
+        let category = command.category.title();
+
+        h_flex()
+            .id(("command-palette-row", index))
+            .w_full()
+            .h(ROW_HEIGHT)
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .cursor_pointer()
+            .when(selected, |this| this.bg(theme.accent.alpha(0.14)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.run_at(index, window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(div().text_sm().text_color(title_color).child(command.title))
+                    .child(div().text_xs().text_color(muted).child(command.subtitle)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted.opacity(0.8))
+                    .child(category),
+            )
+            .when_some(shortcut, |this, hint| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .font_family(mono.clone())
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .child(hint),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 分类标题（列表内的小灰字，不参与高亮）。
+    fn render_category_header(category: CommandCategory, cx: &App) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .id(crate::workspace::element_id(
+                "command-palette-category",
+                category.key(),
+            ))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(14.))
+            .pt(px(8.))
+            .pb(px(2.))
+            .text_xs()
+            .text_color(muted)
+            .child(category.title())
+            .into_any_element()
+    }
+
+    /// 结果区（分类标题 + 命令行；无结果时显示中文空状态）。
+    fn render_results(
+        &self,
+        matched: &[&'static CommandItem],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+
+        if matched.is_empty() {
+            let query = self.query_text(cx);
+            return v_flex()
+                .w_full()
+                .items_center()
+                .gap(px(4.))
+                .py(px(36.))
+                .child(
+                    Icon::new(IconName::Info)
+                        .size_6()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("没有匹配「{}」的命令", query.trim())),
+                )
+                .child(
+                    div().text_xs().text_color(theme.muted_foreground).child(
+                        "试试「资料空间」「深色」「快捷键」或英文别名（grid / theme / quit）。",
+                    ),
+                )
+                .into_any_element();
+        }
+
+        let highlighted = clamp_highlight(self.highlighted, matched.len());
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(matched.len() + 3);
+        let mut previous: Option<CommandCategory> = None;
+        for (index, command) in matched.iter().enumerate() {
+            if previous != Some(command.category) {
+                rows.push(Self::render_category_header(command.category, cx));
+                previous = Some(command.category);
+            }
+            rows.push(self.render_row(index, Some(index) == highlighted, command, cx));
+        }
+
+        v_flex()
+            .id("command-palette-results")
+            .w_full()
+            .max_h(RESULTS_MAX_HEIGHT)
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .py(px(4.))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// 底部操作提示。
+    fn render_footer(&self, count: usize, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("↑↓ 选择 · ↩ 执行 · esc 关闭"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("{count} 条命令")),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for CommandPalette {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let generation = self.generation;
+        let theme = cx.theme();
+        let matched = self.matched_commands(cx);
+        let count = matched.len();
+
+        // ── 遮罩：半透明暗色，点击关闭，走 `motion::animated_fade_overlay` ──
+        let scrim = animated_fade_overlay(
+            transition_id("command-palette", "scrim", generation),
+            motion_enabled,
+            div()
+                .id("command-palette-scrim")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(black().opacity(SCRIM_OPACITY)),
+        );
+
+        // ── 面板：宽 540 / 圆角 12 / 居上弹出，走 `motion::animated_enter_flow` ──
+        let panel = v_flex()
+            .id("command-palette-panel")
+            .w(PALETTE_WIDTH)
+            .rounded(PALETTE_RADIUS)
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .shadow(vec![box_shadow(0., 18., 48., 0., black().opacity(0.22))])
+            .overflow_hidden()
+            // 点击面板内部不关闭；只阻断冒泡，不影响行自己的点击。
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // `↑`/`↓`/`Enter`/`Esc` 在捕获阶段截获：输入框里这些键有自己的
+            // 绑定（移动光标 / 提交 / 清空），捕获阶段先拿到才不会打架。
+            .capture_action(cx.listener(Self::on_move_down))
+            .capture_action(cx.listener(Self::on_move_up))
+            .capture_action(cx.listener(Self::on_escape))
+            .capture_action(cx.listener(Self::on_enter))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size_4()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.query).appearance(false).bordered(false)),
+                    ),
+            )
+            .child(self.render_results(&matched, cx))
+            .child(self.render_footer(count, cx));
+
+        let panel = animated_enter_flow(
+            transition_id("command-palette", "panel", generation),
+            motion_enabled,
+            div().w_full().flex().justify_center().child(panel),
+        );
+
+        div()
+            .id("command-palette-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(PALETTE_TOP)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_scrim_click))
+            .child(scrim)
+            .child(panel)
+    }
+}
+
+// 说明：逐个导入，避免 `use super::*` 把 gpui 的 `test` 属性宏带进来。
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{
+        clamp_highlight, filter_commands, rendered_row_index, step_highlight, CommandCategory,
+        CommandId, CommandItem, COMMANDS, PALETTE_RADIUS, PALETTE_WIDTH,
+    };
+
+    fn index_of(id: CommandId) -> usize {
+        COMMANDS
+            .iter()
+            .position(|command| command.id == id)
+            .unwrap_or_else(|| panic!("命令目录里缺少 {id:?}"))
+    }
+
+    #[test]
+    fn catalog_is_grouped_and_has_no_duplicate_ids() {
+        let mut ids = BTreeSet::new();
+        let mut previous: Option<CommandCategory> = None;
+        let mut seen_categories = BTreeSet::new();
+
+        for command in COMMANDS.iter() {
+            assert!(ids.insert(command.id), "命令 id 重复：{:?}", command.id);
+            assert!(!command.title.trim().is_empty());
+            assert!(
+                !command.title.is_ascii(),
+                "{} 的标题必须是中文",
+                command.title
+            );
+            assert!(
+                !command.subtitle.is_ascii(),
+                "{} 的副标题必须是中文",
+                command.subtitle
+            );
+            assert!(
+                !command.keywords.is_empty(),
+                "{} 缺少搜索别名",
+                command.title
+            );
+
+            // 分类必须是连续段，且顺序与 `CommandCategory::ALL` 一致。
+            if previous != Some(command.category) {
+                assert!(
+                    !seen_categories.contains(&command.category),
+                    "分类 {} 出现了两段",
+                    command.category.title()
+                );
+                seen_categories.insert(command.category);
+                previous = Some(command.category);
+            }
+        }
+
+        assert_eq!(seen_categories.len(), CommandCategory::ALL.len());
+        for category in CommandCategory::ALL {
+            assert!(!category.title().is_empty());
+            assert!(!category.key().is_empty());
+        }
+    }
+
+    #[test]
+    fn catalog_covers_the_spec_high_frequency_commands() {
+        for required in [
+            CommandId::OpenLibrary,
+            CommandId::OpenWorkbench,
+            CommandId::OpenNotifications,
+            CommandId::OpenThemePreview,
+            CommandId::OpenSettingsGeneral,
+            CommandId::OpenSettingsAppearance,
+            CommandId::OpenSettingsNotifications,
+            CommandId::OpenSettingsLayout,
+            CommandId::OpenSettingsShortcuts,
+            CommandId::OpenSettingsAbout,
+            CommandId::ToggleSidebar,
+            CommandId::ThemeLight,
+            CommandId::ThemeDark,
+            CommandId::ThemeSystem,
+            CommandId::ToggleVibrancy,
+            CommandId::ToggleReduceMotion,
+            CommandId::ViewList,
+            CommandId::ViewGrid,
+            CommandId::CheckForUpdates,
+            CommandId::SendTestNotification,
+            CommandId::ResetWorkspaceLayout,
+            CommandId::Quit,
+        ] {
+            assert!(COMMANDS.iter().any(|command| command.id == required));
+        }
+        assert_eq!(COMMANDS.len(), 22);
+    }
+
+    #[test]
+    fn shortcut_hints_come_from_the_single_shortcut_table() {
+        let sidebar = COMMANDS[index_of(CommandId::ToggleSidebar)];
+        let hint = sidebar
+            .shortcut_hint()
+            .unwrap_or_else(|| panic!("侧边栏命令必须带快捷键提示"));
+        assert!(!hint.is_empty());
+        if cfg!(target_os = "macos") {
+            assert!(hint.starts_with('⌘'), "macOS 键位必须以 ⌘ 起头：{hint}");
+        } else {
+            assert!(hint.starts_with("Ctrl"));
+        }
+        // 无快捷键的命令不显示提示。
+        assert_eq!(
+            COMMANDS[index_of(CommandId::ViewGrid)].shortcut_hint(),
+            None
+        );
+        // 提示的 id 必须真的存在于静态表里（拼错时这里会失败）。
+        for command in COMMANDS.iter() {
+            if let Some(spec_id) = command.shortcut {
+                assert!(
+                    crate::shortcuts::SHORTCUT_SPECS
+                        .iter()
+                        .any(|spec| spec.id == spec_id),
+                    "{} 引用了不存在的快捷键 {spec_id}",
+                    command.title
+                );
+                assert!(command.shortcut_hint().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn empty_query_returns_the_catalog_in_category_order() {
+        assert_eq!(
+            filter_commands("", &COMMANDS),
+            (0..COMMANDS.len()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            filter_commands("   \t ", &COMMANDS),
+            (0..COMMANDS.len()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn title_prefix_beats_contains_which_beats_keywords() {
+        // 「主题预览」标题前缀命中；三个配色命令只有关键字「主题」命中。
+        let matched = filter_commands("主题", &COMMANDS);
+        assert_eq!(
+            matched.first().copied(),
+            Some(index_of(CommandId::OpenThemePreview)),
+            "标题前缀必须排在关键字命中之前"
+        );
+        for id in [
+            CommandId::ThemeLight,
+            CommandId::ThemeDark,
+            CommandId::ThemeSystem,
+        ] {
+            assert!(matched.contains(&index_of(id)), "{id:?} 应被关键字命中");
+        }
+        assert!(matched.len() >= 4);
+
+        // 标题包含（70）> 关键字（20）：「检查更新」标题含「更新」，
+        // 「设置：关于」只在别名里写了「检查更新」。
+        let updates = filter_commands("更新", &COMMANDS);
+        let check = index_of(CommandId::CheckForUpdates);
+        let about = index_of(CommandId::OpenSettingsAbout);
+        let check_position = updates.iter().position(|index| *index == check);
+        let about_position = updates.iter().position(|index| *index == about);
+        assert!(
+            check_position < about_position,
+            "标题包含必须排在关键字命中之前：{updates:?}"
+        );
+    }
+
+    #[test]
+    fn all_settings_commands_rank_by_prefix_before_others() {
+        let matched = filter_commands("设置", &COMMANDS);
+        let settings_ids = [
+            CommandId::OpenSettingsGeneral,
+            CommandId::OpenSettingsAppearance,
+            CommandId::OpenSettingsNotifications,
+            CommandId::OpenSettingsLayout,
+            CommandId::OpenSettingsShortcuts,
+            CommandId::OpenSettingsAbout,
+        ];
+        // 前六位按目录顺序就是六个设置页（同分 → 稳定排序保持目录顺序）。
+        let expected: Vec<usize> = settings_ids.iter().map(|id| index_of(*id)).collect();
+        assert_eq!(&matched[..expected.len()], expected.as_slice());
+    }
+
+    #[test]
+    fn multiple_terms_are_anded_and_split_on_whitespace() {
+        let matched = filter_commands("设置 快捷键", &COMMANDS);
+        assert_eq!(
+            matched,
+            vec![index_of(CommandId::OpenSettingsShortcuts)],
+            "两个词都必须在同一条命令里命中"
+        );
+        // 「设置：外观」确实带「毛玻璃」别名，所以这两个词必须能一起命中。
+        assert_eq!(
+            filter_commands("设置 毛玻璃", &COMMANDS),
+            vec![index_of(CommandId::OpenSettingsAppearance)]
+        );
+        // 两边各命中一半、但没有任何一条命令同时命中 → 空结果。
+        assert!(filter_commands("设置 网格", &COMMANDS).is_empty());
+        // 多余的空白不影响分词。
+        assert_eq!(
+            filter_commands("  设置   快捷键  ", &COMMANDS),
+            vec![index_of(CommandId::OpenSettingsShortcuts)]
+        );
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        assert_eq!(
+            filter_commands("GRID", &COMMANDS),
+            filter_commands("grid", &COMMANDS)
+        );
+        assert_eq!(
+            filter_commands("Theme", &COMMANDS),
+            filter_commands("theme", &COMMANDS)
+        );
+        assert!(!filter_commands("GRID", &COMMANDS).is_empty());
+        assert_eq!(
+            filter_commands("QUIT", &COMMANDS),
+            vec![index_of(CommandId::Quit)]
+        );
+    }
+
+    #[test]
+    fn unmatched_query_returns_nothing() {
+        assert!(filter_commands("zzzz", &COMMANDS).is_empty());
+        assert!(filter_commands("不存在的命令", &COMMANDS).is_empty());
+        assert!(filter_commands("grid zzzz", &COMMANDS).is_empty());
+    }
+
+    #[test]
+    fn results_are_unique_and_within_bounds() {
+        for query in ["", "a", "设置", "通知", "cmd", "主题 预览"] {
+            let matched = filter_commands(query, &COMMANDS);
+            let unique: BTreeSet<usize> = matched.iter().copied().collect();
+            assert_eq!(unique.len(), matched.len(), "查询 {query} 出现重复结果");
+            assert!(matched.iter().all(|index| *index < COMMANDS.len()));
+        }
+    }
+
+    #[test]
+    fn highlight_steps_wrap_around_both_ends() {
+        assert_eq!(step_highlight(0, 1, 3), 1);
+        assert_eq!(step_highlight(2, 1, 3), 0, "到底部必须回卷到第一条");
+        assert_eq!(step_highlight(0, -1, 3), 2, "到顶部必须回卷到最后一条");
+        assert_eq!(step_highlight(1, -1, 3), 0);
+        assert_eq!(step_highlight(0, 1, 0), 0, "空列表不能越界");
+        assert_eq!(step_highlight(0, -1, 0), 0);
+        // 大幅移动也只落在范围内。
+        assert_eq!(step_highlight(1, 10, 4), 3);
+        assert_eq!(step_highlight(1, -10, 4), 3);
+    }
+
+    #[test]
+    fn highlight_is_clamped_when_the_result_set_shrinks() {
+        // 22 条时高亮在 5，查询缩小到 1 条：夹到 0，按 Enter 仍然有东西可执行。
+        assert_eq!(clamp_highlight(0, 22), Some(0));
+        assert_eq!(clamp_highlight(5, 2), Some(1));
+        assert_eq!(clamp_highlight(usize::MAX, 1), Some(0));
+        assert_eq!(clamp_highlight(3, 0), None, "空结果没有可执行的命令");
+    }
+
+    #[test]
+    fn rendered_row_index_accounts_for_category_headers() {
+        let matched: Vec<&'static CommandItem> = COMMANDS.iter().collect();
+        // 目录从「导航」开始：第一行前有一条分类标题。
+        assert_eq!(rendered_row_index(&matched, 0), 1);
+        // 导航有 10 条命令：第 11 条（外观与视图的第一条）前又插一条标题。
+        assert_eq!(rendered_row_index(&matched, 9), 10);
+        assert_eq!(rendered_row_index(&matched, 10), 12);
+        // 工具与系统从第 18 条开始：前 10 条 + 8 条 + 两条标题。
+        assert_eq!(rendered_row_index(&matched, 18), 21);
+        // 过滤到只剩一个分类时只有一条标题。
+        let subset = vec![&COMMANDS[index_of(CommandId::Quit)]];
+        assert_eq!(rendered_row_index(&subset, 0), 1);
+    }
+
+    #[test]
+    fn layout_tokens_match_the_spec() {
+        assert!((PALETTE_WIDTH.as_f32() - 540.0).abs() < f32::EPSILON);
+        assert!((PALETTE_RADIUS.as_f32() - 12.0).abs() < f32::EPSILON);
+    }
+}

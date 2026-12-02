@@ -268,6 +268,28 @@ pub fn animated_fade(
         .into_any_element()
 }
 
+/// 覆盖层淡入：曲线与时长同 [`animated_fade`]，但动画作用于**元素自身**。
+///
+/// [`animated_fade`] 多包一层零高度的 `div`，只适合放在正常流里的内容；
+/// 命令面板的遮罩用 `absolute + inset 0` 铺满窗口，额外的包装盒会把百分百
+/// 尺寸吃掉（变成零高）。这里与 [`staggered_enter`] 一样把动画直接施加在
+/// 调用方给的元素上，`absolute` / `size_full` 等布局属性全部原样生效。
+pub fn animated_fade_overlay<E>(id: impl Into<ElementId>, enabled: bool, content: E) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    if !enabled {
+        return content.into_any_element();
+    }
+    content
+        .with_animation(
+            id,
+            Animation::new(DURATION_MICRO).with_easing(ease_out_cubic),
+            |this, delta| this.opacity(enter_opacity(delta)),
+        )
+        .into_any_element()
+}
+
 fn enter_wrapper(
     wrapper: Div,
     id: impl Into<ElementId>,

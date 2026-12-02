@@ -21,8 +21,9 @@ pub use config::{
     UpdaterSettings,
 };
 pub use layout::{
-    clamp_sidebar_width, ContentViewMode, LayoutSettings, DOCK_LAYOUT_JSON_MAX_LEN,
-    SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
+    clamp_sidebar_width, sanitize_window_bounds, ContentViewMode, DisplayWorkArea, LayoutSettings,
+    WindowBoundsConfig, DOCK_LAYOUT_JSON_MAX_LEN, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX,
+    SIDEBAR_WIDTH_MIN, WINDOW_TITLEBAR_MIN_VISIBLE_WIDTH, WINDOW_TITLEBAR_SAFE_HEIGHT,
 };
 pub use notification::{
     bundle_path_from_exe, current_bundle_path, BundleStatus, FallbackReason, NotificationBackend,
