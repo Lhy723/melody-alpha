@@ -161,3 +161,21 @@ target/bundle/Melody Alpha.app（codesign 由脚本内部校验）  ✅ valid on
 ```
 
 读数约定：**用 `phys_footprint` 做版本间比较，RSS 只用于判断量级**；启动延迟请用 3 次以上的 warm 中位数，单次首启含磁盘冷缓存不可比。
+
+## 10. PL-3 复测：引入 Wasmtime 后的体积与空闲 CPU
+
+PL-3 把插件运行时从「进程内示范后端」换成真正的 Wasmtime 微内核（`crates/melody-plugin-host`）。`wasmtime` 只开启 `cranelift + runtime + std` 三个 feature，关闭 `component-model / async / cache / profiling / pooling-allocator` 等重依赖，但 JIT 编译器本身仍是可观测的体积增量。
+
+| 指标 | PL-2（无 wasmtime） | PL-3（引入 wasmtime） | 变化 |
+| :--- | ---: | ---: | ---: |
+| `.app` 体积（`du -sk`） | 11,252 KB（11.0 MB） | **15,296 KB（14.9 MB）** | +4,040 KB / +35.9% |
+| 可执行文件（签名后） | 11,403,920 B（10.9 MB） | **15,544,352 B（14.8 MB）** | +4,140,400 B / +36.3% |
+| 空闲 CPU | 0.0% | **0.0%** | 无变化 |
+| 空闲 `phys_footprint` | 87 MB | **103–104 MB** | +16–17 MB（JIT 代码页与引擎元数据） |
+| 线程数 | 5–6 | **7** | +1（`host:http` 工作线程**懒启动**，空闲时阻塞在 `mpsc::recv`，不 spin） |
+
+结论与处置：
+
+1. 体积增量几乎全部来自 cranelift JIT 的代码段，属于「插件系统必须付的固定成本」；`.github/workflows/ci.yml` 的 macOS 体积闸门同步放宽到 **55 MB / 56320 KB**（可执行文件 `< 36,700,160 B`），仍能在「误用 debug 构建 / profile 被改坏 / 误引入重依赖」时报警。
+2. 空闲 CPU 仍是 **0.0%**：不使用 epoch interruption（那需要一个周期性 `increment_epoch` 的后台线程），改用确定性的 fuel 计量 + 调用前后墙钟校验；HTTP 工作线程只在第一次 `host:http` 请求时创建。
+3. 复测命令不变（`./scripts/bundle-macos.sh` → `./scripts/measure-macos-app.sh`），读数约定同 §9。

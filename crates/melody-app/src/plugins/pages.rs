@@ -10,7 +10,7 @@
 //! - [`PluginManagerPage`] / [`PluginSettingsPage`]：「设置 → 插件」下的插件
 //!   管理页与按 `SettingField` 自动生成的专属设置子页（修改即时原子落盘并推送）。
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -24,7 +24,10 @@ use gpui_kit::prelude::{
     FluentBuilder as _, InteractiveElement as _, StatefulInteractiveElement as _,
 };
 use gpui_kit::*;
-use melody_core::plugin::{DiscoveredPlugin, PluginsSettings, RejectedPlugin};
+use melody_core::{
+    plugin::{DiscoveredPlugin, PluginsSettings, RejectedPlugin},
+    NotificationRequest,
+};
 use melody_plugin_api::{
     PermissionSpec, SettingField, SettingValue, SettingsSchema, SettingsValues, Spacing, TextSize,
     UiEvent,
@@ -32,11 +35,12 @@ use melody_plugin_api::{
 
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
-use crate::plugins::manager::{BuiltinDemoBackend, PluginHost, PluginStatus};
+use crate::plugins::manager::{BuiltinDemoBackend, PluginBackend, PluginHost, PluginStatus};
 use crate::plugins::renderer::{
     palette_from_app, render_view, InputSeed, PluginInputHost, TokenPalette, ViewEventHandler,
     WidgetRegistry,
 };
+use crate::services::AppServices;
 
 /// 插件页面的内容内边距。
 const PLUGIN_PAGE_PADDING: Pixels = px(24.);
@@ -188,6 +192,9 @@ pub struct PluginCenter {
     host: PluginHost,
     app_state: Entity<AppState>,
     registry: WidgetRegistry,
+    /// 插件 `host:notifications` 的入队缓冲：每帧操作结束后交给
+    /// [`crate::services::NotificationController`] 走宿主通知链路。
+    plugin_notifications: Arc<melody_plugin_host::QueueNotificationSink>,
     /// 每次启停/重载/重扫都自增：壳层据此重建 Icon Rail 与命令目录。
     revision: u64,
     /// 最近一次操作失败的原因（管理页顶部提示）。
@@ -196,10 +203,26 @@ pub struct PluginCenter {
 }
 
 impl PluginCenter {
-    /// 构造插件中心：扫描目录、按配置恢复启停状态，并订阅配置变化。
+    /// 构造插件中心：装配 WASM 运行时、扫描目录、按配置恢复启停，并订阅配置变化。
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let config_root = app_state.read(cx).config_root();
-        let mut host = PluginHost::new(config_root, Box::new(BuiltinDemoBackend::default()));
+        let plugin_notifications = Arc::new(melody_plugin_host::QueueNotificationSink::default());
+        let (backend, last_error) = match melody_plugin_host::WasmPluginBackend::new(
+            melody_plugin_host::WasmPluginConfig::new(&config_root)
+                .with_notifications(plugin_notifications.clone()),
+        ) {
+            Ok(backend) => (Box::new(backend) as Box<dyn PluginBackend>, None),
+            Err(error) => {
+                // 引擎初始化失败（例如内存耗尽）不允许拖垮宿主：降级到进程内示范
+                // 后端，并把原因写进管理页提示，用户仍能看到「重新加载」入口。
+                tracing::error!(%error, "WASM 运行时初始化失败，插件降级为进程内示范后端");
+                (
+                    Box::new(BuiltinDemoBackend::default()) as Box<dyn PluginBackend>,
+                    Some(format!("WASM 运行时不可用：{error}")),
+                )
+            }
+        };
+        let mut host = PluginHost::new(config_root, backend);
         let settings = app_state.read(cx).plugins_settings().clone();
         host.apply_enabled(&settings);
         let observation = cx.observe(&app_state, |this, _, cx| this.sync_from_config(cx));
@@ -207,8 +230,9 @@ impl PluginCenter {
             host,
             app_state,
             registry: WidgetRegistry::builtin(),
+            plugin_notifications,
             revision: 0,
-            last_error: None,
+            last_error,
             _app_state_observation: observation,
         };
         // 构造期不直接改 `AppState`（此时 `cx.new` 还没返回）：把「Path 设置项
@@ -279,6 +303,7 @@ impl PluginCenter {
             tracing::warn!(plugin = %plugin_id, %error, "插件启停状态写入配置失败");
         }
         self.revision = self.revision.wrapping_add(1);
+        self.drain_plugin_notifications(cx);
         cx.notify();
     }
 
@@ -298,6 +323,7 @@ impl PluginCenter {
             self.host.set_enabled(plugin_id, false);
         }
         self.revision = self.revision.wrapping_add(1);
+        self.drain_plugin_notifications(cx);
         cx.notify();
     }
 
@@ -308,6 +334,7 @@ impl PluginCenter {
         let settings = self.app_state.read(cx).plugins_settings().clone();
         self.host.apply_enabled(&settings);
         self.revision = self.revision.wrapping_add(1);
+        self.drain_plugin_notifications(cx);
         cx.notify();
     }
 
@@ -319,19 +346,20 @@ impl PluginCenter {
         value: SettingValue,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        match self.host.update_setting(plugin_id, key, value) {
+        let result = match self.host.update_setting(plugin_id, key, value) {
             Ok(_) => {
                 self.last_error = None;
                 self.sync_authorized_dirs(cx);
-                cx.notify();
                 Ok(())
             }
             Err(error) => {
                 self.last_error = Some(error.to_string());
-                cx.notify();
                 Err(error.to_string())
             }
-        }
+        };
+        self.drain_plugin_notifications(cx);
+        cx.notify();
+        result
     }
 
     /// 恢复插件设置默认值。
@@ -340,19 +368,20 @@ impl PluginCenter {
         plugin_id: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        match self.host.reset_settings(plugin_id) {
+        let result = match self.host.reset_settings(plugin_id) {
             Ok(_) => {
                 self.last_error = None;
                 self.sync_authorized_dirs(cx);
-                cx.notify();
                 Ok(())
             }
             Err(error) => {
                 self.last_error = Some(error.to_string());
-                cx.notify();
                 Err(error.to_string())
             }
-        }
+        };
+        self.drain_plugin_notifications(cx);
+        cx.notify();
+        result
     }
 
     /// 把 UI 事件转交插件（插件返回的新视图已经缓存进 `PluginHost`）。
@@ -360,6 +389,7 @@ impl PluginCenter {
         if let Err(error) = self.host.dispatch(plugin_id, event) {
             self.last_error = Some(error.to_string());
         }
+        self.drain_plugin_notifications(cx);
         cx.notify();
     }
 
@@ -372,6 +402,37 @@ impl PluginCenter {
         cx.reveal_path(&dir);
     }
 
+    /// 把插件通过 `host:notifications` 入队的通知交给宿主通知链路。
+    ///
+    /// 插件调用发生在渲染线程，因此这里只做「取走队列 + 交给
+    /// [`crate::services::NotificationController`]」：后者自己把阻塞的系统调用
+    /// 丢到后台线程，既保序又不掉帧。
+    fn drain_plugin_notifications(&mut self, cx: &mut Context<Self>) {
+        let queued = self.plugin_notifications.drain();
+        if queued.is_empty() {
+            return;
+        }
+        let Some(notification) = AppServices::get(cx).map(|services| services.notification.clone())
+        else {
+            tracing::debug!(count = queued.len(), "宿主通知服务不可用，丢弃插件通知");
+            return;
+        };
+        let settings = self.app_state.read(cx).notification_settings();
+        for item in queued {
+            let mut request = NotificationRequest::new(
+                item.title,
+                format!("{}\n\n—— {}", item.body, item.plugin_name),
+            )
+            .with_silent(item.silent);
+            if let Some(subtitle) = item.subtitle {
+                request = request.with_subtitle(subtitle);
+            }
+            notification.update(cx, |controller, cx| {
+                controller.send(settings.clone(), request, false, cx);
+            });
+        }
+    }
+
     /// 配置被外部整体替换（导入 / 恢复出厂）后按新配置恢复启停。
     fn sync_from_config(&mut self, cx: &mut Context<Self>) {
         let settings = self.app_state.read(cx).plugins_settings().clone();
@@ -379,6 +440,7 @@ impl PluginCenter {
         if !changed.is_empty() {
             self.revision = self.revision.wrapping_add(1);
         }
+        self.drain_plugin_notifications(cx);
         cx.notify();
     }
 
@@ -401,6 +463,9 @@ impl PluginCenter {
                 tracing::warn!(plugin = %plugin_id, %error, "同步插件授权目录失败");
             }
         }
+        // 运行中的 WASM 插件必须立刻看到新的授权根（`host:fs` 的唯一真源）。
+        let settings = self.app_state.read(cx).plugins_settings().clone();
+        self.host.sync_authorized_dirs(&settings);
     }
 }
 

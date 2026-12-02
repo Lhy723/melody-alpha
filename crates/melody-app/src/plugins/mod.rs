@@ -2,10 +2,11 @@
 //!
 //! 三块职责分开、互不反向依赖：
 //!
-//! - [`manager`]：**纯 Rust** 的插件运行后端抽象（[`PluginBackend`]）、宿主插件
-//!   注册表（[`PluginHost`]）与内置示范后端，负责加载/启用/停用/重载、设置
-//!   变更推送、UI 事件分发与 `CapabilityBus` 联动。PL-3 的 Wasmtime 后端直接
-//!   实现 [`PluginBackend`] 即可替换示范后端；
+//! - [`manager`]：**纯 Rust** 的宿主插件注册表（[`PluginHost`]），负责加载/启用/
+//!   停用/重载、设置变更推送、UI 事件分发与 `CapabilityBus` 联动。运行后端抽象
+//!   [`PluginBackend`] 由 `melody-plugin-host` 定义：PL-3 起 `PluginCenter` 默认
+//!   挂载 Wasmtime 的 `WasmPluginBackend`，进程内 `BuiltinDemoBackend` 退居
+//!   「WASM 引擎不可用时的降级后端」与测试替身；
 //! - [`renderer`]：把 `melody_plugin_api::ViewNode` 树渲染成原生 `gpui-kit`
 //!   组件（响应式输入框由宿主缓存），并提供 `WidgetRegistry`（首批
 //!   `markdown-preview` / `code-block`）与 `ViewNode::Canvas` 矢量绘制 + 命中

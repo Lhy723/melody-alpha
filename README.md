@@ -23,7 +23,8 @@
 - **统一动效底座（`motion.rs`）**：时长阶梯（`100 / 160 / 210 ms`）、可打断插值状态机（连按 `⌘B` 无缝反向折返）、列表/网格前 8 项轻量错峰入场，支持一键「减弱动态效果」。
 - **系统集成与极致轻量化**：
   - 系统托盘常驻（`gpui-tray`）、原生系统通知（macOS `UNUserNotificationCenter` / Windows WinRT Toast，未打包时优雅降级为应用内 Toast）、自动更新（`mock-updater` 离线演示 + 可选 `updater-velopack` 生产后端）；
-  - Release Profile 深度瘦身（`opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`）：macOS `.app` 实测约 **11.2 MB**，空闲 CPU **0.0%**，冷启动约 **313 ms**。
+  - Release Profile 深度瘦身（`opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`）：macOS `.app` 实测约 **14.9 MB**（含 Wasmtime 微内核），空闲 CPU **0.0%**，冷启动约 **313 ms**。
+- **WASM 微内核插件平台（PL-1 ~ PL-3）**：`plugin.toml` 清单 + 分层声明式 UI（`ViewNode`）+ 跨插件能力总线；插件运行在 `melody-plugin-host` 的 Wasmtime 沙箱内，支持运行期热加载 / 热重载 / 卸载，单插件 trap、panic 或死循环（fuel 耗尽）只让它自己进入 `Faulted`，宿主照常运行；`host:kv` / `host:fs` / `host:http` / `host:notifications` / `host:bus` / `host:settings` 全部按 `PermissionSpec` 校验。
 - **严格工程纪律**：工作区强制 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`，配置写入采用 `.tmp + fsync + rename` 原子落盘，损坏配置自动备份为 `config.json.bak`。
 
 ## 目录结构
@@ -33,6 +34,7 @@ melody-alpha/
 ├── crates/
 │   ├── melody-plugin-api/  # 插件纯数据协议：清单/设置 Schema/能力契约/声明式 UI（零 GPUI、零 Wasmtime）
 │   ├── melody-core/        # 纯 Rust 配置模型、原子持久化、插件发现与能力总线、通知与更新服务
+│   ├── melody-plugin-host/ # WASM 微内核运行时：Wasmtime 沙箱、热插拔、Host API 权限桥接
 │   └── melody-app/         # GPUI 桌面壳层、主题桥接、动效系统、命令面板、菜单与全部视图
 ├── scripts/
 │   ├── bundle-macos.sh     # macOS .app 组装 + Info.plist + ad-hoc 签名

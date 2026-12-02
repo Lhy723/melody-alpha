@@ -2,12 +2,13 @@
 //!
 //! 这一层是**纯 Rust**（不依赖 GPUI），因此可以直接单测：
 //!
-//! - [`PluginBackend`]：插件运行后端的统一抽象。PL-2 只内置
-//!   [`BuiltinDemoBackend`]（进程内示范后端，用来验证「启用 → 渲染 → 交互 →
-//!   设置推送 → 能力总线」完整闭环），PL-3 用 `WasmPluginBackend` 无缝替换；
+//! - [`PluginBackend`]：插件运行后端的统一抽象（由 `melody-plugin-host` 定义）。
+//!   `PluginCenter` 在 PL-3 起默认挂载 Wasmtime 的 `WasmPluginBackend`；
+//!   `BuiltinDemoBackend` 保留为「WASM 引擎初始化失败」时的降级后端与测试替身；
 //! - [`PluginHost`]：插件注册表（`<config_root>/plugins/` 扫描结果 + 运行状态 +
 //!   每插件设置 + 当前视图缓存），负责加载/启用/停用/重载、设置变更推送、
-//!   UI 事件分发与 [`CapabilityBus`] 注册/注销；
+//!   UI 事件分发与 [`CapabilityBus`] 注册/注销，并把
+//!   `PluginsSettings::authorized_dirs` 同步给后端（`host:fs` 的唯一真源）；
 //! - 启用/禁用与授权目录的**唯一持久化真源**仍然是 `AppConfig::plugins`
 //!   （[`PluginsSettings`]），宿主只按这份配置启停，写盘交给 `AppState`
 //!   的防抖原子写。
@@ -25,14 +26,13 @@ use melody_core::{
     load_plugin_package, path_setting_roots,
     plugin::{
         scan_plugins, BusError, CapabilityBus, CapabilityHandler, CapabilityRequest,
-        DiscoveredPlugin, PluginError, PluginScanResult, PluginSettingsStore, PluginsSettings,
-        RejectedPlugin,
+        DiscoveredPlugin, PluginScanResult, PluginSettingsStore, PluginsSettings, RejectedPlugin,
     },
 };
 use melody_plugin_api::{
     ButtonStyle, ColorToken, DrawCmd, ListItem, PluginManifest, Point, SettingField, SettingValue,
-    SettingsError, SettingsSchema, SettingsValues, Spacing, StackAlign, TextSize, TextStyle,
-    TextWeight, UiEvent, ViewNode,
+    SettingsSchema, SettingsValues, Spacing, StackAlign, TextSize, TextStyle, TextWeight, UiEvent,
+    ViewNode,
 };
 
 /// 内置示范后端的标识。
@@ -48,139 +48,12 @@ pub const DEMO_QUERY_INPUT: &str = "demo-query";
 /// 示范面板的画布 id。
 pub const DEMO_CANVAS: &str = "demo-canvas";
 
-/// 插件运行状态。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PluginStatus {
-    /// 未启用（或已停用）。
-    Disabled,
-    /// 运行中，可以渲染视图与响应事件。
-    Running,
-    /// 加载/运行失败。宿主保留错误原因，UI 显示「重新加载」。
-    Faulted {
-        /// 面向用户的失败原因。
-        reason: String,
-    },
-}
-
-impl PluginStatus {
-    /// 中文状态标签（插件管理页的徽章文案）。
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Disabled => "未启用",
-            Self::Running => "运行中",
-            Self::Faulted { .. } => "异常",
-        }
-    }
-
-    /// 稳定 id 片段（元素 id / 测试用）。
-    pub fn key(&self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Running => "running",
-            Self::Faulted { .. } => "faulted",
-        }
-    }
-
-    /// 是否处于运行状态。
-    pub fn is_running(&self) -> bool {
-        matches!(self, Self::Running)
-    }
-
-    /// 失败原因（非 `Faulted` 为 `None`）。
-    pub fn fault_reason(&self) -> Option<&str> {
-        match self {
-            Self::Faulted { reason } => Some(reason),
-            Self::Disabled | Self::Running => None,
-        }
-    }
-}
-
-/// 插件管理器错误。
-#[derive(Debug, thiserror::Error)]
-pub enum PluginHostError {
-    /// 未发现的插件 id。
-    #[error("未找到插件：`{0}`")]
-    UnknownPlugin(String),
-    /// 插件未启用却请求了只有运行态才能做的事。
-    #[error("插件未启用：`{0}`")]
-    NotRunning(String),
-    /// 后端实现出错。
-    #[error("插件后端错误：{0}")]
-    Backend(String),
-    /// 核心层错误（扫描 / 设置读写 / 授权路径）。
-    #[error(transparent)]
-    Core(#[from] PluginError),
-    /// 设置 Schema 错误。
-    #[error(transparent)]
-    Settings(#[from] SettingsError),
-    /// 视图协议错误。
-    #[error(transparent)]
-    View(#[from] melody_plugin_api::ViewError),
-    /// 能力总线错误。
-    #[error(transparent)]
-    Bus(#[from] BusError),
-    /// 事件协议错误。
-    #[error(transparent)]
-    Event(#[from] melody_plugin_api::UiEventError),
-}
-
-/// 插件运行后端。
-///
-/// 生命周期：`load` → `start` →（`render` / `dispatch` / `settings_changed`）*
-/// → `stop` → `unload`。`reload` 由 [`PluginHost`] 组合 `stop` + `load` + `start`。
-///
-/// PL-3 的 Wasmtime 后端只需实现这个 trait：把 `start` 映射为实例化 + 调用
-/// `render` 导出，把 `dispatch` 映射为事件导出，把崩溃/trap 映射为
-/// [`PluginHostError::Backend`]（宿主会把插件标成 [`PluginStatus::Faulted`]）。
-pub trait PluginBackend {
-    /// 后端类型标识（`builtin` / `wasm`），只用于日志与诊断。
-    fn kind(&self) -> &'static str {
-        BUILTIN_BACKEND_KIND
-    }
-
-    /// 加载插件资源（不注册能力总线）。
-    fn load(
-        &mut self,
-        plugin: &DiscoveredPlugin,
-        settings: &SettingsValues,
-    ) -> Result<(), PluginHostError>;
-
-    /// 卸载插件资源；插件不存在时视为成功。
-    fn unload(&mut self, plugin_id: &str) -> Result<(), PluginHostError>;
-
-    /// 启动插件：注册能力总线并产出首帧视图所需的状态。
-    fn start(
-        &mut self,
-        plugin: &DiscoveredPlugin,
-        settings: &SettingsValues,
-        bus: &CapabilityBus,
-    ) -> Result<(), PluginHostError>;
-
-    /// 停用插件：注销能力总线。插件不存在时视为成功。
-    fn stop(&mut self, plugin_id: &str, bus: &CapabilityBus) -> Result<(), PluginHostError>;
-
-    /// 渲染当前视图。
-    fn render(
-        &mut self,
-        plugin_id: &str,
-        settings: &SettingsValues,
-    ) -> Result<ViewNode, PluginHostError>;
-
-    /// 分发一个 UI 事件；返回新的视图树（`None` 表示视图不变）。
-    fn dispatch(
-        &mut self,
-        plugin_id: &str,
-        event: &UiEvent,
-        settings: &SettingsValues,
-    ) -> Result<Option<ViewNode>, PluginHostError>;
-
-    /// 设置变更推送；返回新的视图树（`None` 表示视图不变）。
-    fn settings_changed(
-        &mut self,
-        plugin_id: &str,
-        settings: &SettingsValues,
-    ) -> Result<Option<ViewNode>, PluginHostError>;
-}
+// 运行状态、管理器错误与后端抽象由 `melody-plugin-host` 定义（PL-3）。
+//
+// PL-2 时它们住在 `melody-app`，因为只有进程内示范后端；PL-3 的 Wasmtime 后端
+// 属于微内核 crate，trait 必须跟着下沉，否则会出现 `melody-app → host` 与
+// `host → app` 的双向依赖。这里重新导出，调用方（`pages.rs` / 测试）的路径不变。
+pub use melody_plugin_host::{PluginBackend, PluginHostError, PluginStatus};
 
 struct PluginRuntime {
     status: PluginStatus,
@@ -304,6 +177,8 @@ impl PluginHost {
     ///
     /// 返回状态真正发生变化的插件 id（UI 据此重建 Icon Rail 与页面）。
     pub fn apply_enabled(&mut self, settings: &PluginsSettings) -> Vec<String> {
+        // 授权目录是 `host:fs` 的唯一可信来源，必须在启停前同步给后端。
+        self.backend.set_authorized_dirs(&settings.authorized_dirs);
         let mut changed = Vec::new();
         let ids: Vec<String> = self.runtime.keys().cloned().collect();
         for plugin_id in ids {
@@ -330,6 +205,13 @@ impl PluginHost {
             tracing::info!(plugins = ?changed, "插件启停状态已同步");
         }
         changed
+    }
+
+    /// 只同步用户授权目录（不改启停状态）。
+    ///
+    /// `Path` 设置项变更后调用：运行中的插件立刻看到新的 `host:fs` 授权根。
+    pub fn sync_authorized_dirs(&mut self, settings: &PluginsSettings) {
+        self.backend.set_authorized_dirs(&settings.authorized_dirs);
     }
 
     /// 重新扫描插件目录。
@@ -688,6 +570,10 @@ struct DemoState {
 }
 
 impl PluginBackend for BuiltinDemoBackend {
+    fn kind(&self) -> &'static str {
+        BUILTIN_BACKEND_KIND
+    }
+
     fn load(
         &mut self,
         plugin: &DiscoveredPlugin,
@@ -708,7 +594,7 @@ impl PluginBackend for BuiltinDemoBackend {
         &mut self,
         plugin: &DiscoveredPlugin,
         _settings: &SettingsValues,
-        bus: &CapabilityBus,
+        bus: &Arc<CapabilityBus>,
     ) -> Result<(), PluginHostError> {
         if plugin.manifest.settings.len() > 24 {
             return Err(PluginHostError::Backend(
@@ -727,7 +613,7 @@ impl PluginBackend for BuiltinDemoBackend {
         Ok(())
     }
 
-    fn stop(&mut self, plugin_id: &str, bus: &CapabilityBus) -> Result<(), PluginHostError> {
+    fn stop(&mut self, plugin_id: &str, bus: &Arc<CapabilityBus>) -> Result<(), PluginHostError> {
         self.states.remove(plugin_id);
         let _ = bus.unregister_plugin(plugin_id)?;
         Ok(())
@@ -1378,6 +1264,10 @@ step = 0.5
         struct FailingBackend;
 
         impl PluginBackend for FailingBackend {
+            fn kind(&self) -> &'static str {
+                "failing"
+            }
+
             fn load(
                 &mut self,
                 _plugin: &melody_core::DiscoveredPlugin,
@@ -1394,7 +1284,7 @@ step = 0.5
                 &mut self,
                 _plugin: &melody_core::DiscoveredPlugin,
                 _settings: &SettingsValues,
-                _bus: &melody_core::CapabilityBus,
+                _bus: &Arc<melody_core::CapabilityBus>,
             ) -> Result<(), PluginHostError> {
                 Err(PluginHostError::Backend("boom".to_string()))
             }
@@ -1402,7 +1292,7 @@ step = 0.5
             fn stop(
                 &mut self,
                 _plugin_id: &str,
-                _bus: &melody_core::CapabilityBus,
+                _bus: &Arc<melody_core::CapabilityBus>,
             ) -> Result<(), PluginHostError> {
                 Ok(())
             }
@@ -1508,6 +1398,123 @@ step = 0.5
         assert!(json.contains("primary"));
         assert_eq!(ButtonStyle::Primary, ButtonStyle::Primary);
         Ok(())
+    }
+
+    /// PL-3：Wasmtime 后端必须能无缝替换进程内示范后端——UI / 设置 / 路由
+    /// 一行都不用改。这里用一个真实的最小 WAT 插件把整条生命周期跑一遍。
+    #[test]
+    fn wasm_backend_plugs_into_the_same_host_lifecycle() -> TestResult {
+        use melody_plugin_host::{WasmPluginBackend, WasmPluginConfig};
+
+        fn wat_module(view: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let escaped = view.replace('"', "\\\"");
+            let text = format!(
+                r#"(module
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 100000))
+  (data (i32.const 1024) "{escaped}")
+  (func (export "plugin_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (local.get $ptr) (i32.add (local.get $len) (i32.const 16))))
+    (local.get $ptr))
+  (func (export "plugin_render") (param i32) (param i32) (result i64)
+    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {len})))
+)"#,
+                len = view.len()
+            );
+            Ok(wat::parse_str(text)?)
+        }
+
+        const WASM_MANIFEST: &str = r#"
+id = "melody.wasm"
+name = "WASM 演示"
+version = "0.1.0"
+
+[navigation]
+icon = "puzzle"
+label = "WASM"
+order = 130
+
+[permissions]
+kv = true
+
+[[settings]]
+type = "text"
+key = "title"
+label = "标题"
+default = "未命名"
+"#;
+
+        let dir = TempDir::new()?;
+        let package = dir.path().join("plugins").join("melody.wasm");
+        std::fs::create_dir_all(&package)?;
+        std::fs::write(package.join("plugin.toml"), WASM_MANIFEST)?;
+        std::fs::write(
+            package.join("plugin.wasm"),
+            wat_module(r#"{"type":"empty","title":"wasm v1"}"#)?,
+        )?;
+
+        let backend = WasmPluginBackend::new(WasmPluginConfig::new(dir.path()))?;
+        let mut host = PluginHost::new(dir.path(), Box::new(backend));
+        assert_eq!(host.backend_kind(), melody_plugin_host::WASM_BACKEND_KIND);
+        assert_eq!(
+            host.apply_enabled(&enabled_settings_for("melody.wasm")),
+            vec!["melody.wasm".to_string()]
+        );
+        assert_eq!(host.status("melody.wasm"), Some(&PluginStatus::Running));
+        let view = host.view("melody.wasm").cloned().ok_or("缺少视图")?;
+        view.validate()?;
+        assert!(serde_json::to_string(&view)?.contains("wasm v1"));
+
+        // 设置变更走同一条链路：原子落盘 + 推送插件，插件没有导出
+        // `plugin_settings_changed` 时视图保持不变，但绝不报错。
+        host.update_setting(
+            "melody.wasm",
+            "title",
+            SettingValue::Text("新标题".to_string()),
+        )?;
+        assert_eq!(host.status("melody.wasm"), Some(&PluginStatus::Running));
+
+        // 换成会 trap 的模块 → 热重载后进入 Faulted，宿主仍可用。
+        std::fs::write(
+            package.join("plugin.wasm"),
+            wat::parse_str(
+                r#"(module
+  (memory (export "memory") 1)
+  (func (export "plugin_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "plugin_render") (param i32) (param i32) (result i64) unreachable)
+)"#,
+            )?,
+        )?;
+        host.reload("melody.wasm")?;
+        let status = host.status("melody.wasm").ok_or("状态必须存在")?;
+        assert_eq!(status.key(), "faulted", "trap 必须被隔离：{status:?}");
+        assert!(!host.bus().is_running("melody.wasm")?);
+        // 错误占位视图仍然合法，并且带上原因。
+        host.view("melody.wasm")
+            .cloned()
+            .ok_or("缺少视图")?
+            .validate()?;
+
+        // 「重新加载」在一个健康模块上恢复运行。
+        std::fs::write(
+            package.join("plugin.wasm"),
+            wat_module(r#"{"type":"empty","title":"wasm v2"}"#)?,
+        )?;
+        host.reload("melody.wasm")?;
+        assert_eq!(host.status("melody.wasm"), Some(&PluginStatus::Running));
+        let view = host.view("melody.wasm").cloned().ok_or("缺少视图")?;
+        assert!(serde_json::to_string(&view)?.contains("wasm v2"));
+        Ok(())
+    }
+
+    fn enabled_settings_for(plugin_id: &str) -> PluginsSettings {
+        let mut settings = PluginsSettings::default();
+        if let Err(error) = settings.set_enabled(plugin_id, true) {
+            panic!("{error}");
+        }
+        settings
     }
 
     #[test]

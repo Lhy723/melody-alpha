@@ -120,7 +120,9 @@ description = "在指定目录创建一篇新 Markdown 文档"
 - 新建 `crates/melody-plugin-host`（仅宿主依赖 `wasmtime` 稳定版 safe API，严格遵守 `unsafe_code = "forbid"`）：
   - 实现 `WasmPluginBackend`：支持运行期热加载、卸载、重载 `plugin.wasm`；单插件 trap/panic/超时自动转为 `PluginStatus::Faulted` 并在 UI 显示错误与「重新加载」按钮，绝不崩溃宿主。
   - 桥接核心 Host API：`host:kv`、`host:fs`（限定在用户授权目录内，防路径穿越 `..`）、`host:http`（域名白名单校验）、`host:notifications`（复接 `NotificationController`）、`host:bus`（跨插件能力调用）、`host:settings`。
-- 更新 `.github/workflows/ci.yml` 的 macOS 体积闸门（引入 `wasmtime` 后 `.app` 预期 ~25–35 MB，闸门同步调整到 50 MB）并复测空闲 CPU 维持 `0.0%`。
+- 更新 `.github/workflows/ci.yml` 的 macOS 体积闸门（实测 `.app` 15,296 KB / 14.9 MB，闸门调整到 **55 MB / 56320 KB**，留足 JIT 代码段与后续插件 SDK 的余量）并复测空闲 CPU 维持 `0.0%`（实测 0.0%，见 `docs/07-RELEASE-PROFILE-ACCEPTANCE.md` §10）。
+
+> **PL-3 交付说明**：`melody-plugin-host` 由 `abi` / `host_api` / `kv` / `http` / `notifications` / `wasm_runtime` / `wasm_backend` 七块组成；`PluginBackend` trait 与 `PluginHostError` / `PluginStatus` 随之下沉到该 crate（`melody-app` 重新导出，调用方路径不变），避免 `melody-app ↔ melody-plugin-host` 的双向依赖。插件 ABI 见 `crates/melody-plugin-host/src/abi.rs` 的模块文档。
 
 ### Card PL-4：双示范 Rust `.wasm` 插件端到端联动验证
 - 新建 `plugins/example-notes`（Rust → `.wasm`）：管理授权目录下的 Markdown 文档，提供文件列表 + `markdown-preview` 预览 + 新建/搜索界面，向能力总线导出 `notes.list`、`notes.search`、`notes.create`、`notes.read`。

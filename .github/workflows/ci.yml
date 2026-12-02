@@ -133,15 +133,16 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" \
             | grep -qx 'dev.melody.alpha'
 
-          # 体积闸门：Release 基线约 11.0 MB（docs/07-RELEASE-PROFILE-ACCEPTANCE.md）。
-          # 上限 40 MB 只用来抓「[profile.release] 被改坏 / 误用 debug 构建」这类回归，
+          # 体积闸门：PL-3 引入 Wasmtime（cranelift JIT）后，Release 基线从约 11 MB
+          # 上升到 ~20 MB 量级；上限 55 MB / 56320 KB 只用来抓
+          # 「[profile.release] 被改坏 / 误用 debug 构建 / 意外引入重依赖」这类回归，
           # 不参与日常体积对比。
           KB="$(du -sk "$APP" | cut -f1)"
           BYTES="$(stat -f%z "$APP/Contents/MacOS/melody-app")"
           echo "bundle: ${KB} KB"
           echo "executable: ${BYTES} bytes"
-          test "$KB" -lt 40960
-          test "$BYTES" -lt 25000000
+          test "$KB" -lt 56320
+          test "$BYTES" -lt 36700160
 
   package-windows:
     name: Package (Windows .zip)

@@ -21,11 +21,14 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 melody-core = { path = "../melody-core" }
 melody-plugin-api = { workspace = true }
+melody-plugin-host = { path = "../melody-plugin-host" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# 最小 WAT 插件：验证 Wasmtime 后端与宿主编排器的接线（PL-3）。
+wat = "1"
 
 [lints]
 workspace = true

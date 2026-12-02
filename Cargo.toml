@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/melody-plugin-api",
     "crates/melody-core",
+    "crates/melody-plugin-host",
     "crates/melody-app",
 ]
 
