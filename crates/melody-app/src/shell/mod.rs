@@ -26,6 +26,10 @@ use crate::settings::settings_view::SettingsView;
 use crate::settings::{
     LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
 };
+use crate::shortcuts::{
+    FocusSearch, NavigateBack, NavigateForward, OpenCommandPalette, SwitchToLibrary,
+    SwitchToNotifications, SwitchToThemePreview, SwitchToWorkbench, ToggleSidebar, ToggleThemeMode,
+};
 use crate::theme_bridge::ShellPalette;
 use crate::workspace::dock_workspace::DockWorkspace;
 use crate::workspace::home_view::HomeView;
@@ -342,6 +346,15 @@ impl ShellView {
         cx.notify();
     }
 
+    /// 关闭主窗口时是否应该隐藏到托盘（与红点关闭同一套判定）。
+    ///
+    /// `⌘W` / 菜单栏「关闭窗口」走全局 Action 处理器，拿不到 `AppState`，
+    /// 因此由壳层转出一个只读快照：托盘开关 + 关闭时驻留配置。
+    pub fn hides_on_close(&self, cx: &App) -> bool {
+        let state = self.app_state.read(cx);
+        state.tray_enabled() && state.close_to_tray()
+    }
+
     /// 退出前的最终落盘：先把 Dock 布局刷进内存配置，再同步写盘。
     pub fn save_now(&self, cx: &mut App) -> Result<(), ConfigError> {
         self.dock_workspace
@@ -484,11 +497,113 @@ impl ShellView {
 
     fn on_toggle_sidebar_action(
         &mut self,
-        _: &crate::ToggleSidebar,
+        _: &ToggleSidebar,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.toggle_sidebar(cx);
+    }
+
+    /// `⌘K`：Card N1 只声明绑定与菜单项，弹窗由 Card N2 挂载。
+    ///
+    /// 仍然注册处理器，原因是：macOS 菜单栏会调用 `is_action_available` 来
+    /// 决定菜单项是否可点，没有监听器的 Action 会被置灰。
+    fn on_open_command_palette_action(
+        &mut self,
+        _: &OpenCommandPalette,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        tracing::debug!("已触发命令面板快捷键：弹窗将在 Card N2 挂载");
+    }
+
+    /// `⌘F`：回到资料空间并聚焦搜索框。
+    fn on_focus_search_action(
+        &mut self,
+        _: &FocusSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Library, cx);
+        self.home_view
+            .update(cx, |view, cx| view.focus_search(window, cx));
+    }
+
+    fn on_switch_library_action(
+        &mut self,
+        _: &SwitchToLibrary,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Library, cx);
+    }
+
+    fn on_switch_workbench_action(
+        &mut self,
+        _: &SwitchToWorkbench,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Workbench, cx);
+    }
+
+    fn on_switch_notifications_action(
+        &mut self,
+        _: &SwitchToNotifications,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Notifications, cx);
+    }
+
+    fn on_switch_theme_preview_action(
+        &mut self,
+        _: &SwitchToThemePreview,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::ThemePreview, cx);
+    }
+
+    fn on_navigate_back_action(
+        &mut self,
+        _: &NavigateBack,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_back(cx);
+    }
+
+    fn on_navigate_forward_action(
+        &mut self,
+        _: &NavigateForward,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_forward(cx);
+    }
+
+    /// `⌘⇧D`：按**当前实际渲染**的明暗切到另一种显式模式。
+    ///
+    /// 「跟随系统」时先解析系统明暗，再落到相反的显式模式：用户按快捷键
+    /// 就是想马上看到颜色变化，不能继续依赖系统。
+    fn on_toggle_theme_mode_action(
+        &mut self,
+        _: &ToggleThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use melody_core::ThemeMode;
+
+        let mut appearance = self.app_state.read(cx).appearance().clone();
+        let dark = crate::theme_bridge::resolve_component_mode(appearance.mode, cx).is_dark();
+        appearance.mode = if dark {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        // 统一收口：写 `AppState`（防抖落盘）+ 刷新组件主题与窗口材质。
+        crate::settings::apply_appearance(&self.app_state, appearance, Some(window), cx);
     }
 
     /// 当前路由对应的主卡片内容。
@@ -695,6 +810,15 @@ impl Render for ShellView {
             .role(Role::Group)
             .bg(palette.chrome_bg())
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_open_command_palette_action))
+            .on_action(cx.listener(Self::on_focus_search_action))
+            .on_action(cx.listener(Self::on_switch_library_action))
+            .on_action(cx.listener(Self::on_switch_workbench_action))
+            .on_action(cx.listener(Self::on_switch_notifications_action))
+            .on_action(cx.listener(Self::on_switch_theme_preview_action))
+            .on_action(cx.listener(Self::on_navigate_back_action))
+            .on_action(cx.listener(Self::on_navigate_forward_action))
+            .on_action(cx.listener(Self::on_toggle_theme_mode_action))
             .on_action(cx.listener(Self::on_toggle_sidebar_action))
             .on_drag_move(cx.listener(Self::drag_sidebar))
             .child(WorkspaceShell {

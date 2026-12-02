@@ -15,21 +15,14 @@ use gpui_tray::{Icon as TrayIcon, Tray};
 use crate::app_state::AppState;
 use crate::services::AppServices;
 use crate::settings::SettingsEntry;
+use crate::shortcuts::{CheckForUpdates, OpenSettings, QuitApp};
 
 /// 托盘图标（22pt 模板图，@2x 位图）。
 const TRAY_ICON_2X: &[u8] = include_bytes!("../../../assets/icons/tray-template@2x.png");
 
-// 托盘菜单触发的 GPUI Action。
-gpui_kit::actions!(
-    melody_tray,
-    [
-        ToggleMainWindow,
-        OpenSettings,
-        SendTestNotification,
-        CheckForUpdates,
-        QuitApp
-    ]
-);
+// 托盘自己独有的 Action。设置 / 检查更新 / 退出与原生菜单栏共用
+// `crate::shortcuts` 里的同一批 Action，处理器只在 `main.rs` 里注册一份。
+gpui_kit::actions!(melody_tray, [ToggleMainWindow, SendTestNotification]);
 
 /// 托盘安装错误。
 #[derive(Debug, thiserror::Error)]
@@ -69,13 +62,14 @@ pub fn install(cx: &mut App) -> Result<(), TrayError> {
     Ok(())
 }
 
-/// 注册托盘菜单对应的全局动作监听。
+/// 注册托盘菜单独有的全局动作监听。
+///
+/// 「设置…」「检查更新…」「退出」直接复用原生菜单栏那批 Action，处理器在
+/// `main.rs::register_global_actions` 里统一注册，这里不再重复挂一份（重复
+/// 注册会让同一个动作跑两遍，例如重复检查更新）。
 fn register_actions(cx: &mut App) {
     cx.on_action(|_: &ToggleMainWindow, cx: &mut App| toggle_main_window(cx))
-        .on_action(|_: &OpenSettings, cx: &mut App| open_settings(cx))
-        .on_action(|_: &SendTestNotification, cx: &mut App| send_test_notification(cx))
-        .on_action(|_: &CheckForUpdates, cx: &mut App| check_for_updates(cx))
-        .on_action(|_: &QuitApp, cx: &mut App| quit(cx));
+        .on_action(|_: &SendTestNotification, cx: &mut App| send_test_notification(cx));
 }
 
 /// 构造模板托盘图标；PNG 解码失败时退回程序化绘制的等价图形。
@@ -232,7 +226,7 @@ pub fn set_tray_visible(visible: bool, cx: &mut App) {
 }
 
 /// 唤醒窗口并路由到设置页。
-fn open_settings(cx: &mut App) {
+pub fn open_settings(cx: &mut App) {
     show_main_window(cx);
     let Some(shell) = shell_entity(cx) else {
         tracing::warn!("Shell 尚未就绪，无法跳转到设置页");
@@ -244,13 +238,26 @@ fn open_settings(cx: &mut App) {
     });
 }
 
+/// 唤醒窗口并路由到「设置 → 关于」（原生菜单栏「关于 Melody Alpha」）。
+pub fn open_about(cx: &mut App) {
+    show_main_window(cx);
+    let Some(shell) = shell_entity(cx) else {
+        tracing::warn!("Shell 尚未就绪，无法跳转到关于页");
+        return;
+    };
+
+    shell.update(cx, |shell, cx| {
+        shell.open_settings_entry(SettingsEntry::About, cx);
+    });
+}
+
 /// 发送一条测试通知（打包环境走系统通知中心，裸二进制降级为应用内 Toast）。
 fn send_test_notification(cx: &mut App) {
     crate::services::send_test_notification(cx);
 }
 
 /// 检查更新：唤起窗口 → 跳到关于页 → 触发检查。
-fn check_for_updates(cx: &mut App) {
+pub fn check_for_updates(cx: &mut App) {
     show_main_window(cx);
 
     let Some(services) = cx.try_global::<AppServices>() else {
@@ -273,8 +280,19 @@ fn shell_entity(cx: &App) -> Option<Entity<crate::shell::ShellView>> {
     AppServices::get(cx)?.shell_entity()
 }
 
-/// 真正退出：先关掉托盘图标，再结束进程。
-fn quit(cx: &mut App) {
+/// 真正退出：同步落盘 → 关托盘图标 → 结束进程。
+///
+/// 落盘先做一次同步写入（配置 + Dock 布局立即写盘），不依赖退出回调里的
+/// 异步刷新；`main.rs` 的 `on_app_quit` 仍作为第二道保险。
+pub fn quit(cx: &mut App) {
+    if let Some(shell) = shell_entity(cx) {
+        match shell.downgrade().update(cx, |shell, cx| shell.save_now(cx)) {
+            Ok(Ok(())) => tracing::debug!("退出前配置已同步写入磁盘"),
+            Ok(Err(error)) => tracing::warn!(%error, "退出前保存配置失败"),
+            Err(_) => tracing::debug!("壳层已释放，跳过退出前落盘"),
+        }
+    }
+
     let tray = cx
         .try_global::<AppServices>()
         .and_then(|services| services.tray.borrow_mut().take());
@@ -285,8 +303,45 @@ fn quit(cx: &mut App) {
         }
     }
 
-    tracing::info!("从托盘菜单退出 Melody Alpha");
+    tracing::info!("退出 Melody Alpha");
     cx.quit();
+}
+
+/// `⌘W` / 菜单栏「关闭窗口」：按托盘配置隐藏到托盘或真正关窗。
+///
+/// 判定与红点关闭完全一致（`install_close_to_tray`）：只有「配置允许隐藏 +
+/// 托盘启用且确实存在」时才隐藏，否则真的关窗（`on_window_closed` 随后
+/// 退出进程），避免养出一个既没窗口也没入口的后台孤儿进程。
+pub fn hide_or_close_window(cx: &mut App) {
+    // 先把需要的句柄拷出来，避开对全局 `AppServices` 的长期借用。
+    let handle = cx
+        .try_global::<AppServices>()
+        .and_then(|services| services.main_window.get());
+    let shell = shell_entity(cx);
+    let tray_available = cx
+        .try_global::<AppServices>()
+        .map(|services| services.tray.borrow().is_some())
+        .unwrap_or(false);
+    let wants_hide = shell
+        .map(|shell| shell.update(cx, |shell, cx| shell.hides_on_close(cx)))
+        .unwrap_or(false);
+
+    if wants_hide && tray_available {
+        hide_main_window(cx);
+        tracing::debug!("关闭窗口已按配置隐藏到托盘");
+        return;
+    }
+
+    let Some(handle) = handle else {
+        tracing::debug!("没有主窗口可关，直接退出应用");
+        quit(cx);
+        return;
+    };
+
+    if let Err(error) = handle.update(cx, |_, window, _| window.remove_window()) {
+        tracing::warn!(%error, "关闭主窗口失败，改为直接退出");
+        quit(cx);
+    }
 }
 
 /// 注册「关闭窗口时最小化到托盘」拦截器。

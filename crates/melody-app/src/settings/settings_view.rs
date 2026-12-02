@@ -6,7 +6,8 @@
 //!
 //! - 已落地页：常规（[`super::general_page`]）、外观
 //!   （[`super::appearance_page`]）、通知（[`super::notification_page`]）、
-//!   布局与标签页（[`super::layout_page`]）、关于（[`super::about_page`]）；
+//!   布局与标签页（[`super::layout_page`]）、快捷键（[`super::shortcuts_page`]）、
+//!   关于（[`super::about_page`]）；
 //! - 未落地页：显示 [`SettingsEntry::placeholder_hint`] 的中文占位说明，
 //!   不提前实现后续 Wave 的功能。
 
@@ -21,6 +22,7 @@ use crate::settings::appearance_page::AppearancePage;
 use crate::settings::general_page::GeneralPage;
 use crate::settings::layout_page::LayoutPage;
 use crate::settings::notification_page::NotificationPage;
+use crate::settings::shortcuts_page::ShortcutsPage;
 use crate::settings::{
     LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
 };
@@ -41,6 +43,7 @@ pub struct SettingsView {
     appearance: Entity<AppearancePage>,
     notifications: Entity<NotificationPage>,
     layout: Entity<LayoutPage>,
+    shortcuts: Entity<ShortcutsPage>,
     about: Entity<AboutPage>,
 }
 
@@ -79,6 +82,10 @@ impl SettingsView {
                 )
             })
         };
+        let shortcuts = {
+            let app_state = app_state.clone();
+            cx.new(|cx| ShortcutsPage::new(app_state, window, cx))
+        };
         let about = {
             let app_state = app_state.clone();
             cx.new(|cx| AboutPage::new(app_state, cx))
@@ -92,6 +99,7 @@ impl SettingsView {
             appearance,
             notifications,
             layout,
+            shortcuts,
             about,
         }
     }
@@ -134,7 +142,7 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("已开放：常规、外观、通知、布局与标签页、关于。"),
+                    .child("已开放：常规、外观、通知、布局与标签页、快捷键、关于。"),
             )
             .into_any_element()
     }
@@ -149,6 +157,7 @@ impl SettingsView {
             SettingsEntry::Appearance => self.appearance.clone().into_any_element(),
             SettingsEntry::Notifications => self.notifications.clone().into_any_element(),
             SettingsEntry::LayoutAndTabs => self.layout.clone().into_any_element(),
+            SettingsEntry::Shortcuts => self.shortcuts.clone().into_any_element(),
             SettingsEntry::About => self.about.clone().into_any_element(),
             other => self.render_placeholder(other, cx),
         }

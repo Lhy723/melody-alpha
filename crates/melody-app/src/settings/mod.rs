@@ -6,6 +6,7 @@
 //! - [`appearance_page`]：图二同款外观面板（颜色模式三连预览卡 / 主题预设 /
 //!   强调色 / 前背景色 / 字体 / 高级毛玻璃区）；
 //! - [`layout_page`]：「布局与标签页」子页；
+//! - [`shortcuts_page`]：「快捷键」子页（数据来自 [`crate::shortcuts::SHORTCUT_SPECS`]）；
 //! - [`about_page`]：独立关于页（版本、构建架构、检查更新、复制诊断信息）。
 //!
 //! 左侧侧栏的搜索框与分组导航由 [`crate::shell::sidebar`] 渲染，本模块只提供
@@ -17,6 +18,7 @@ pub mod general_page;
 pub mod layout_page;
 pub mod notification_page;
 pub mod settings_view;
+pub mod shortcuts_page;
 
 use std::rc::Rc;
 
@@ -277,7 +279,7 @@ impl SettingsEntry {
             Self::Appearance => "选择应用中显示的颜色和字体",
             Self::Notifications => "系统通知、免打扰时段与提示音",
             Self::LayoutAndTabs => "默认视图、侧栏宽度与工作区布局",
-            Self::Shortcuts => "查看与自定义全局快捷键",
+            Self::Shortcuts => "查看全局快捷键与键位",
             Self::About => "版本信息、诊断与更新",
             Self::ConfigImportExport => "导入或导出当前配置",
             Self::ResetAndCleanup => "恢复出厂设置与清理缓存",
@@ -344,7 +346,16 @@ impl SettingsEntry {
                 "锁定",
                 "重置布局",
             ],
-            Self::Shortcuts => &["快捷键", "键盘", "组合键", "绑定"],
+            Self::Shortcuts => &[
+                "快捷键",
+                "键盘",
+                "组合键",
+                "绑定",
+                "键位",
+                "cmd",
+                "⌘",
+                "菜单栏",
+            ],
             Self::About => &["关于", "版本", "架构", "更新", "诊断", "协议", "仓库"],
             Self::ConfigImportExport => &["配置", "导入", "导出", "备份", "JSON"],
             Self::ResetAndCleanup => &["重置", "清理", "缓存", "恢复默认", "出厂"],
@@ -382,6 +393,7 @@ impl SettingsEntry {
                 | Self::Appearance
                 | Self::Notifications
                 | Self::LayoutAndTabs
+                | Self::Shortcuts
                 | Self::About
         )
     }
@@ -389,7 +401,6 @@ impl SettingsEntry {
     /// 尚未落地页面的说明文案。
     pub fn placeholder_hint(self) -> &'static str {
         match self {
-            Self::Shortcuts => "快捷键自定义将在后续 Wave 开放，目前仅支持 ⌘B 折叠侧边栏。",
             Self::ConfigImportExport => {
                 "配置导入导出将在后续 Wave 开放；外观主题 JSON 已可在外观页导入与复制。"
             }
@@ -398,6 +409,7 @@ impl SettingsEntry {
             | Self::Appearance
             | Self::Notifications
             | Self::LayoutAndTabs
+            | Self::Shortcuts
             | Self::About => "",
         }
     }
@@ -463,8 +475,32 @@ mod tests {
         assert!(SettingsEntry::Appearance.matches_query("字体"));
         assert!(SettingsEntry::Appearance.matches_query("毛玻璃"));
         assert!(SettingsEntry::LayoutAndTabs.matches_query("网格"));
+        assert!(SettingsEntry::Shortcuts.matches_query("快捷键"));
+        assert!(SettingsEntry::Shortcuts.matches_query("cmd"));
+        assert!(SettingsEntry::Shortcuts.matches_query("⌘"));
         assert!(!SettingsEntry::About.matches_query("毛玻璃"));
         assert!(SettingsEntry::Appearance.matches_query("   "));
         assert!(!settings_query_matches("不存在", "外观", ["字体"]));
+    }
+
+    #[test]
+    fn implemented_entries_have_no_placeholder_hint() {
+        for entry in SettingsEntry::ALL {
+            if entry.is_implemented() {
+                assert!(
+                    entry.placeholder_hint().is_empty(),
+                    "{} 已落地，不应再有占位说明",
+                    entry.title()
+                );
+            } else {
+                assert!(
+                    !entry.placeholder_hint().is_empty(),
+                    "{} 未落地，必须有占位说明",
+                    entry.title()
+                );
+            }
+        }
+        // 快捷键页已随原生体验 Card N1 落地。
+        assert!(SettingsEntry::Shortcuts.is_implemented());
     }
 }

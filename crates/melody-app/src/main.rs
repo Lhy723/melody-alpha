@@ -6,15 +6,26 @@
 //! 2. 先注册 [`services::AppServices`]（更新 / 通知控制器 + 窗口句柄），
 //!    再创建 `ShellView`——设置页的页头/回调会直接读这份全局状态；
 //! 3. 主窗口就绪后安装系统托盘，并按配置触发一次「启动时自动检查更新」。
+//!
+//! 原生体验（`docs/09-NATIVE-EXPERIENCE-SPEC.md`）在同一个闭包里补上三步前置
+//! 注册，顺序不能换：
+//!
+//! 1. [`shortcuts::register_key_bindings`]：把 [`shortcuts::SHORTCUT_SPECS`] 绑进 keymap；
+//! 2. [`menus::install`]：注册原生菜单栏——AppKit 从 keymap 反查 Action 的绑定
+//!    来展示菜单项右侧的快捷键，因此必须在绑键之后；
+//! 3. [`register_global_actions`]：挂上窗口外也能响应的处理器（退出 / 设置 /
+//!    关于 / 检查更新 / 关闭窗口），供菜单栏与托盘菜单派发。
 
 // gpui-component 的派生宏展开层级较深，测试构建需要更高的递归上限。
 #![recursion_limit = "512"]
 
 mod app_state;
+mod menus;
 mod motion;
 mod services;
 mod settings;
 mod shell;
+mod shortcuts;
 mod theme_bridge;
 mod tray;
 mod workspace;
@@ -29,8 +40,7 @@ use melody_core::{AppConfig, ConfigStore};
 use app_state::AppState;
 use services::{AppServices, NotificationController, UpdateController};
 use shell::ShellView;
-
-gpui_kit::actions!(melody, [ToggleSidebar]);
+use shortcuts::{CheckForUpdates, HideOrCloseWindow, OpenAbout, OpenSettings, QuitApp};
 
 /// 窗口初始尺寸（逻辑像素）。
 const WINDOW_INITIAL_SIZE: Size<Pixels> = size(px(1280.), px(800.));
@@ -70,7 +80,11 @@ fn main() {
             gpui_component::set_locale("zh-CN");
             gpui_kit::init(cx);
             theme_bridge::apply_theme(cx, &config.appearance);
-            register_key_bindings(cx);
+            // 顺序有意义：先绑快捷键，再注册原生菜单栏（AppKit 从 keymap 反查
+            // Action 的绑定来展示菜单项右侧键位），最后挂全局 Action 处理器。
+            shortcuts::register_key_bindings(cx);
+            menus::install(cx);
+            register_global_actions(cx);
 
             if let Err(error) = open_main_window(cx, store, config) {
                 tracing::error!(%error, "主窗口创建失败");
@@ -159,15 +173,16 @@ fn init_logging() {
     }
 }
 
-/// 注册全局快捷键：`Cmd+B` / `Ctrl+B` 折叠或展开侧边栏。
-fn register_key_bindings(cx: &mut App) {
-    let toggle_keystroke = if cfg!(target_os = "macos") {
-        "cmd-b"
-    } else {
-        "ctrl-b"
-    };
-
-    cx.bind_keys([KeyBinding::new(toggle_keystroke, ToggleSidebar, None)]);
+/// 注册全局快捷键：全部键位来自 [`shortcuts::SHORTCUT_SPECS`]。
+///
+/// 这些 Action 不只在窗口内触发：窗口失焦、隐藏到托盘或被关掉后，
+/// 菜单栏 / 托盘菜单仍会派发它们，所以必须挂在应用级监听上。
+fn register_global_actions(cx: &mut App) {
+    cx.on_action(|_: &QuitApp, cx: &mut App| tray::quit(cx))
+        .on_action(|_: &OpenSettings, cx: &mut App| tray::open_settings(cx))
+        .on_action(|_: &OpenAbout, cx: &mut App| tray::open_about(cx))
+        .on_action(|_: &CheckForUpdates, cx: &mut App| tray::check_for_updates(cx))
+        .on_action(|_: &HideOrCloseWindow, cx: &mut App| tray::hide_or_close_window(cx));
 }
 
 /// 创建主窗口，并用 `gpui_component::Root` 包裹壳层视图。
