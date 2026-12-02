@@ -7,6 +7,7 @@ pub mod appearance;
 pub mod config;
 pub mod layout;
 pub mod notification;
+pub mod plugin;
 pub mod updater;
 
 pub use appearance::{
@@ -31,6 +32,15 @@ pub use notification::{
     NotificationRequest, NotificationService, BUNDLE_READY_HINT, DELIVERY_FAILED_HINT,
     DISABLED_HINT, NOT_BUNDLED_HINT, NO_BUNDLE_REQUIRED_HINT, PERMISSION_DENIED_HINT,
     UNSUPPORTED_HINT,
+};
+pub use plugin::{
+    is_path_within, load_plugin_package, path_setting_roots, plugins_dir, resolve_authorized_path,
+    sanitize_relative_path, scan_plugins, BusError, CapabilityBus, CapabilityHandler,
+    CapabilityRequest, DiscoveredPlugin, ExportedCapability, PathError, PluginError,
+    PluginScanResult, PluginSettingsStore, PluginsSettings, RejectedPlugin, HOST_CALLER_ID,
+    MAX_AUTHORIZED_PATH_LEN, MAX_CALL_DEPTH, MAX_PLUGIN_ENTRY_BYTES, MAX_PLUGIN_SETTINGS_BYTES,
+    PLUGINS_DIR_NAME, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SETTINGS_FILE_NAME,
+    PLUGIN_SETTINGS_TMP_FILE_NAME,
 };
 pub use updater::{
     bootstrap_velopack, create_updater, is_newer_version, PlaceholderUpdater, ReleaseInfo,

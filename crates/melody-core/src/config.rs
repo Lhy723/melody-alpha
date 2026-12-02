@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     appearance::AppearanceSettings,
     layout::{clamp_sidebar_width, LayoutSettings},
+    plugin::PluginsSettings,
     updater::UpdateChannel,
 };
 
@@ -114,6 +115,11 @@ pub struct AppConfig {
     pub updater: UpdaterSettings,
     /// 托盘设置。
     pub tray: TraySettings,
+    /// 插件系统设置（启用/禁用、用户授权目录）。
+    ///
+    /// `#[serde(default)]` 保证旧版 `config.json` 没有该字段时也能正常载入。
+    #[serde(default)]
+    pub plugins: PluginsSettings,
 }
 
 impl Default for AppConfig {
@@ -125,6 +131,7 @@ impl Default for AppConfig {
             notifications: NotificationSettings::default(),
             updater: UpdaterSettings::default(),
             tray: TraySettings::default(),
+            plugins: PluginsSettings::default(),
         }
     }
 }
@@ -137,6 +144,7 @@ impl AppConfig {
         }
         self.appearance.sanitize();
         self.layout.sanitize();
+        self.plugins.normalize();
         // 未知通道一律回退到稳定版，避免更新服务读到脏数据。
         if UpdateChannel::from_id(&self.updater.channel).is_none() {
             self.updater.channel = UpdateChannel::Stable.id().to_string();

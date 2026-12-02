@@ -31,7 +31,8 @@
 ```text
 melody-alpha/
 ├── crates/
-│   ├── melody-core/        # 纯 Rust 配置模型、原子持久化、多屏窗口钳制、通知与更新服务
+│   ├── melody-plugin-api/  # 插件纯数据协议：清单/设置 Schema/能力契约/声明式 UI（零 GPUI、零 Wasmtime）
+│   ├── melody-core/        # 纯 Rust 配置模型、原子持久化、插件发现与能力总线、通知与更新服务
 │   └── melody-app/         # GPUI 桌面壳层、主题桥接、动效系统、命令面板、菜单与全部视图
 ├── scripts/
 │   ├── bundle-macos.sh     # macOS .app 组装 + Info.plist + ad-hoc 签名

@@ -1,0 +1,2115 @@
+//! 插件发现、设置持久化与跨插件能力总线。
+//!
+//! 本模块是 PL-1 的宿主侧底座，**完全不依赖 WASM**：
+//! - [`scan_plugins`] 扫描 `<config_root>/plugins/`，只接受「`plugin.toml` 合法 +
+//!   入口文件存在且位于包内」的插件包，其余进入 [`PluginScanResult::rejected`]；
+//! - [`PluginsSettings`] 挂在 [`crate::AppConfig`] 上，记录启用/禁用与用户授权目录，
+//!   `#[serde(default)]` 保证旧版配置无痛升级；
+//! - [`PluginSettingsStore`] 负责 `<config_root>/plugins/<id>/settings.json` 的
+//!   原子读写与默认值合并；
+//! - [`CapabilityBus`] 是线程安全的能力注册表：权限白名单、调用深度上限
+//!   （[`MAX_CALL_DEPTH`]）与工具发现都在这里收口。
+
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{ErrorKind, Write},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use melody_plugin_api::{
+    is_safe_relative_path, is_valid_plugin_id, CapabilitySpec, PermissionSpec, PluginManifest,
+    SettingField, SettingsValues,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::config::ConfigStore;
+
+/// 配置根目录下的插件目录名。
+pub const PLUGINS_DIR_NAME: &str = "plugins";
+/// 插件清单文件名（与协议 crate 保持一致）。
+pub const PLUGIN_MANIFEST_FILE_NAME: &str = melody_plugin_api::MANIFEST_FILE_NAME;
+/// 每个插件独立的设置文件名。
+pub const PLUGIN_SETTINGS_FILE_NAME: &str = "settings.json";
+/// 插件设置原子写盘使用的临时文件名。
+pub const PLUGIN_SETTINGS_TMP_FILE_NAME: &str = "settings.json.tmp";
+/// 单个插件入口文件大小上限（64 MiB）。
+pub const MAX_PLUGIN_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// 单插件设置文件大小上限（512 KiB）。
+pub const MAX_PLUGIN_SETTINGS_BYTES: usize = 512 * 1024;
+/// 能力调用深度上限，用于切断 `A → B → A` 的无限递归。
+pub const MAX_CALL_DEPTH: usize = 8;
+/// 宿主自身的调用方标识。
+///
+/// 以 `@` 开头，**不是合法的插件 id**，因此插件无法冒充宿主绕过白名单。
+pub const HOST_CALLER_ID: &str = "@host";
+/// 授权路径字符串长度上限。
+pub const MAX_AUTHORIZED_PATH_LEN: usize = 4096;
+
+// ---------------------------------------------------------------------------
+// 插件发现
+// ---------------------------------------------------------------------------
+
+/// 磁盘上的一个合法插件包。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscoveredPlugin {
+    /// 已通过校验的清单。
+    pub manifest: PluginManifest,
+    /// 插件包目录（`<config_root>/plugins/<id>/`）。
+    pub package_dir: PathBuf,
+    /// 入口文件的绝对/规范化路径。
+    pub entry_path: PathBuf,
+    /// 入口文件字节数。
+    pub entry_bytes: u64,
+}
+
+impl DiscoveredPlugin {
+    /// 插件 id。
+    pub fn id(&self) -> &str {
+        &self.manifest.id
+    }
+}
+
+/// 被拒绝的插件目录（保留原因，供「插件管理」页显示诊断）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedPlugin {
+    /// 目录名。
+    pub dir_name: String,
+    /// 目录路径。
+    pub package_dir: PathBuf,
+    /// 拒绝原因。
+    pub reason: String,
+}
+
+/// 一次扫描的结果。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginScanResult {
+    /// 合法插件（按 id 排序）。
+    pub plugins: Vec<DiscoveredPlugin>,
+    /// 被拒绝的目录（按目录名排序）。
+    pub rejected: Vec<RejectedPlugin>,
+}
+
+impl PluginScanResult {
+    /// 按 id 查找插件。
+    pub fn find(&self, plugin_id: &str) -> Option<&DiscoveredPlugin> {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id)
+    }
+
+    /// 全部合法插件 id。
+    pub fn ids(&self) -> Vec<&str> {
+        self.plugins
+            .iter()
+            .map(|plugin| plugin.manifest.id.as_str())
+            .collect()
+    }
+
+    /// 按 Icon Rail 顺序（`navigation.order` 升序，同序按 id）排列的插件。
+    pub fn sorted_for_navigation(&self) -> Vec<&DiscoveredPlugin> {
+        let mut plugins: Vec<&DiscoveredPlugin> = self.plugins.iter().collect();
+        plugins.sort_by(|left, right| {
+            left.manifest
+                .navigation
+                .order
+                .cmp(&right.manifest.navigation.order)
+                .then_with(|| left.manifest.id.cmp(&right.manifest.id))
+        });
+        plugins
+    }
+}
+
+/// `<config_root>/plugins/` 路径。
+pub fn plugins_dir(config_root: &Path) -> PathBuf {
+    config_root.join(PLUGINS_DIR_NAME)
+}
+
+/// 扫描 `<config_root>/plugins/` 下的全部插件包。
+///
+/// 目录不存在、无权限等 I/O 问题不会 panic：记录日志后返回已发现的部分。
+/// 单个插件包损坏只影响它自己，绝不会中断整次扫描。
+pub fn scan_plugins(config_root: &Path) -> PluginScanResult {
+    let root = plugins_dir(config_root);
+    let mut result = PluginScanResult::default();
+
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return result,
+        Err(error) => {
+            tracing::warn!(%error, path = %root.display(), "读取插件目录失败");
+            return result;
+        }
+    };
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let package_dir = entry.path();
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                tracing::warn!(%error, path = %package_dir.display(), "读取插件目录项失败");
+                continue;
+            }
+        };
+        // 不跟随符号链接：插件包必须是用户配置目录内的真实目录。
+        if file_type.is_symlink() {
+            result.rejected.push(RejectedPlugin {
+                dir_name,
+                package_dir,
+                reason: "插件目录不能是符号链接".to_string(),
+            });
+            continue;
+        }
+        if !file_type.is_dir() {
+            continue;
+        }
+        match load_plugin_package(&package_dir) {
+            Ok(plugin) => result.plugins.push(plugin),
+            Err(error) => {
+                tracing::warn!(%error, path = %package_dir.display(), "插件包未通过校验");
+                result.rejected.push(RejectedPlugin {
+                    dir_name,
+                    package_dir,
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+
+    result
+        .plugins
+        .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+    result
+        .rejected
+        .sort_by(|left, right| left.dir_name.cmp(&right.dir_name));
+    result
+}
+
+/// 加载并校验单个插件包。
+pub fn load_plugin_package(package_dir: &Path) -> Result<DiscoveredPlugin, PluginError> {
+    let dir_name = package_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .ok_or_else(|| PluginError::InvalidPluginId(package_dir.display().to_string()))?;
+    if !is_valid_plugin_id(&dir_name) {
+        return Err(PluginError::InvalidPluginId(dir_name));
+    }
+
+    let manifest_path = package_dir.join(PLUGIN_MANIFEST_FILE_NAME);
+    let manifest_metadata = fs::symlink_metadata(&manifest_path).map_err(|source| {
+        if source.kind() == ErrorKind::NotFound {
+            PluginError::MissingManifest {
+                path: manifest_path.clone(),
+            }
+        } else {
+            PluginError::ReadManifest {
+                path: manifest_path.clone(),
+                source,
+            }
+        }
+    })?;
+    if manifest_metadata.file_type().is_symlink() || !manifest_metadata.is_file() {
+        return Err(PluginError::InvalidManifestFile {
+            path: manifest_path,
+        });
+    }
+    let text = fs::read_to_string(&manifest_path).map_err(|source| PluginError::ReadManifest {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    let manifest = PluginManifest::from_toml(&text).map_err(|source| PluginError::Manifest {
+        path: manifest_path,
+        source,
+    })?;
+
+    if manifest.id != dir_name {
+        return Err(PluginError::IdDirMismatch {
+            id: manifest.id,
+            dir: dir_name,
+        });
+    }
+
+    if !is_safe_relative_path(&manifest.entry) {
+        return Err(PluginError::UnsafeEntry {
+            entry: manifest.entry,
+        });
+    }
+
+    let entry_path = package_dir.join(&manifest.entry);
+    let entry_metadata =
+        fs::symlink_metadata(&entry_path).map_err(|source| PluginError::MissingEntry {
+            path: entry_path.clone(),
+            source,
+        })?;
+    if entry_metadata.file_type().is_symlink() {
+        return Err(PluginError::UnsafeEntry {
+            entry: manifest.entry,
+        });
+    }
+    if !entry_metadata.is_file() {
+        return Err(PluginError::MissingEntry {
+            path: entry_path,
+            source: std::io::Error::new(ErrorKind::NotFound, "入口不是普通文件"),
+        });
+    }
+    let entry_bytes = entry_metadata.len();
+    if entry_bytes == 0 {
+        return Err(PluginError::EmptyEntry { path: entry_path });
+    }
+    if entry_bytes > MAX_PLUGIN_ENTRY_BYTES {
+        return Err(PluginError::EntryTooLarge {
+            path: entry_path,
+            size: entry_bytes,
+        });
+    }
+
+    // 纵深防御：即使前面的相对路径校验被绕过，也再次确认入口文件真实落在包内
+    // （这一步会解析符号链接，堵住「包内 symlink 指向包外」的绕过方式）。
+    let canonical_dir =
+        fs::canonicalize(package_dir).map_err(|source| PluginError::ReadManifest {
+            path: package_dir.to_path_buf(),
+            source,
+        })?;
+    let canonical_entry =
+        fs::canonicalize(&entry_path).map_err(|source| PluginError::MissingEntry {
+            path: entry_path.clone(),
+            source,
+        })?;
+    if !canonical_entry.starts_with(&canonical_dir) {
+        return Err(PluginError::PathTraversal {
+            path: canonical_entry,
+        });
+    }
+
+    Ok(DiscoveredPlugin {
+        manifest,
+        package_dir: package_dir.to_path_buf(),
+        entry_path: canonical_entry,
+        entry_bytes,
+    })
+}
+
+/// 插件相关错误。
+#[derive(Debug, thiserror::Error)]
+pub enum PluginError {
+    /// 插件 id 非法。
+    #[error("插件 id 非法：`{0}`")]
+    InvalidPluginId(String),
+    /// 缺少 `plugin.toml`。
+    #[error("缺少插件清单：{path}")]
+    MissingManifest {
+        /// 期望路径。
+        path: PathBuf,
+    },
+    /// 清单文件不是普通文件。
+    #[error("插件清单不是普通文件（可能是符号链接）：{path}")]
+    InvalidManifestFile {
+        /// 路径。
+        path: PathBuf,
+    },
+    /// 读取清单失败。
+    #[error("读取插件清单失败：{path}")]
+    ReadManifest {
+        /// 路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// 清单内容非法。
+    #[error("插件清单非法：{path}：{source}")]
+    Manifest {
+        /// 路径。
+        path: PathBuf,
+        /// 协议层错误。
+        #[source]
+        source: melody_plugin_api::ManifestError,
+    },
+    /// 清单 id 与目录名不一致。
+    #[error("插件清单 id `{id}` 与目录名 `{dir}` 不一致")]
+    IdDirMismatch {
+        /// 清单 id。
+        id: String,
+        /// 目录名。
+        dir: String,
+    },
+    /// 入口路径非法。
+    #[error("插件入口路径非法：`{entry}`")]
+    UnsafeEntry {
+        /// 清单声明的入口。
+        entry: String,
+    },
+    /// 入口文件缺失。
+    #[error("插件入口文件缺失或不可读：{path}")]
+    MissingEntry {
+        /// 路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// 入口文件为空。
+    #[error("插件入口文件为空：{path}")]
+    EmptyEntry {
+        /// 路径。
+        path: PathBuf,
+    },
+    /// 入口文件过大。
+    #[error("插件入口文件过大：{path}（{size} 字节，上限 {MAX_PLUGIN_ENTRY_BYTES}）")]
+    EntryTooLarge {
+        /// 路径。
+        path: PathBuf,
+        /// 字节数。
+        size: u64,
+    },
+    /// 入口真实路径越出插件包。
+    #[error("插件包路径越界：{path}")]
+    PathTraversal {
+        /// 越界路径。
+        path: PathBuf,
+    },
+    /// 读取设置失败。
+    #[error("读取插件设置失败：{path}")]
+    ReadSettings {
+        /// 路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// 设置文件过大。
+    #[error("插件设置文件过大：{size} 字节（上限 {MAX_PLUGIN_SETTINGS_BYTES}）")]
+    SettingsTooLarge {
+        /// 字节数。
+        size: usize,
+    },
+    /// 解析设置失败。
+    #[error("解析插件设置失败：{path}")]
+    ParseSettings {
+        /// 路径。
+        path: PathBuf,
+        /// 底层 JSON 错误。
+        #[source]
+        source: serde_json::Error,
+    },
+    /// 写入设置失败。
+    #[error("写入插件设置失败：{path}")]
+    WriteSettings {
+        /// 路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// 设置 Schema 非法。
+    #[error("插件设置 Schema 非法：{0}")]
+    Settings(#[from] melody_plugin_api::SettingsError),
+    /// 授权目录非法。
+    #[error("授权目录非法：{path}（必须是绝对路径，`..` 会被归一化）")]
+    InvalidAuthorizedDir {
+        /// 被拒绝的路径。
+        path: PathBuf,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// 启用/禁用与用户授权目录
+// ---------------------------------------------------------------------------
+
+/// 插件系统设置，挂在 [`crate::AppConfig::plugins`] 上。
+///
+/// 语义：
+/// - 已安装插件**默认禁用**（最小权限）；用户必须在插件管理页显式启用；
+/// - `disabled` 优先于 `enabled`，`normalize` 会消除矛盾；
+/// - `authorized_dirs` 是按插件 id 归档的用户授权目录（来自 `Path` 设置项或
+///   手动授权），`fs` 能力的所有访问都必须先经过这些根目录。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsSettings {
+    /// 显式启用的插件 id。
+    pub enabled: Vec<String>,
+    /// 显式禁用的插件 id。
+    pub disabled: Vec<String>,
+    /// 用户授权目录（插件 id → 目录列表）。
+    pub authorized_dirs: BTreeMap<String, Vec<PathBuf>>,
+}
+
+impl PluginsSettings {
+    /// 插件是否启用。
+    pub fn is_enabled(&self, plugin_id: &str) -> bool {
+        self.enabled.iter().any(|id| id == plugin_id)
+            && !self.disabled.iter().any(|id| id == plugin_id)
+    }
+
+    /// 启用/禁用一个插件；非法 id 返回错误。
+    pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool) -> Result<(), PluginError> {
+        if !is_valid_plugin_id(plugin_id) {
+            return Err(PluginError::InvalidPluginId(plugin_id.to_string()));
+        }
+        if enabled {
+            if !self.enabled.iter().any(|id| id == plugin_id) {
+                self.enabled.push(plugin_id.to_string());
+            }
+            self.disabled.retain(|id| id != plugin_id);
+        } else {
+            if !self.disabled.iter().any(|id| id == plugin_id) {
+                self.disabled.push(plugin_id.to_string());
+            }
+            self.enabled.retain(|id| id != plugin_id);
+        }
+        self.normalize();
+        Ok(())
+    }
+
+    /// 确保插件已启用（安装后首次启用）。
+    pub fn enable(&mut self, plugin_id: &str) -> Result<(), PluginError> {
+        self.set_enabled(plugin_id, true)
+    }
+
+    /// 确保插件已禁用。
+    pub fn disable(&mut self, plugin_id: &str) -> Result<(), PluginError> {
+        self.set_enabled(plugin_id, false)
+    }
+
+    /// 某个插件的授权目录。
+    pub fn authorized_dirs_for(&self, plugin_id: &str) -> &[PathBuf] {
+        self.authorized_dirs
+            .get(plugin_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// 授予某个插件一个目录。
+    pub fn grant_dir(&mut self, plugin_id: &str, dir: &Path) -> Result<(), PluginError> {
+        if !is_valid_plugin_id(plugin_id) {
+            return Err(PluginError::InvalidPluginId(plugin_id.to_string()));
+        }
+        let Some(normalized) = normalize_authorized_dir(dir) else {
+            return Err(PluginError::InvalidAuthorizedDir {
+                path: dir.to_path_buf(),
+            });
+        };
+        let entry = self
+            .authorized_dirs
+            .entry(plugin_id.to_string())
+            .or_default();
+        if !entry.contains(&normalized) {
+            entry.push(normalized);
+            entry.sort();
+        }
+        Ok(())
+    }
+
+    /// 撤销某个插件的一个目录；返回是否真的删除了记录。
+    pub fn revoke_dir(&mut self, plugin_id: &str, dir: &Path) -> bool {
+        let Some(normalized) = normalize_authorized_dir(dir) else {
+            return false;
+        };
+        let Some(entry) = self.authorized_dirs.get_mut(plugin_id) else {
+            return false;
+        };
+        let before = entry.len();
+        entry.retain(|existing| existing != &normalized);
+        let removed = entry.len() != before;
+        if entry.is_empty() {
+            self.authorized_dirs.remove(plugin_id);
+        }
+        removed
+    }
+
+    /// 把插件当前 `Path` 设置值同步为 `fs` 授权根目录。
+    ///
+    /// 只增不减：用户此前手动授予/历史授权的目录保留，撤销请走 [`Self::revoke_dir`]。
+    pub fn sync_path_roots(
+        &mut self,
+        manifest: &PluginManifest,
+        values: &SettingsValues,
+    ) -> Result<(), PluginError> {
+        if !is_valid_plugin_id(&manifest.id) {
+            return Err(PluginError::InvalidPluginId(manifest.id.clone()));
+        }
+        for root in path_setting_roots(manifest, values) {
+            self.grant_dir(&manifest.id, &root)?;
+        }
+        Ok(())
+    }
+
+    /// 去掉非法 id、重复项、矛盾状态与无效路径，并排序保证落盘稳定。
+    pub fn normalize(&mut self) {
+        self.enabled.retain(|id| is_valid_plugin_id(id));
+        self.disabled.retain(|id| is_valid_plugin_id(id));
+        let enabled: BTreeSet<String> = self.enabled.drain(..).collect();
+        let disabled: BTreeSet<String> = self.disabled.drain(..).collect();
+        // 禁用优先：同时出现在两个列表里说明配置被手工改坏，按禁用处理。
+        self.enabled = enabled.difference(&disabled).cloned().collect();
+        self.disabled = disabled.into_iter().collect();
+
+        let mut authorized: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for (plugin_id, dirs) in std::mem::take(&mut self.authorized_dirs) {
+            if !is_valid_plugin_id(&plugin_id) {
+                continue;
+            }
+            let mut normalized: Vec<PathBuf> = dirs
+                .into_iter()
+                .filter_map(|dir| normalize_authorized_dir(&dir))
+                .collect();
+            normalized.sort();
+            normalized.dedup();
+            if !normalized.is_empty() {
+                authorized.insert(plugin_id, normalized);
+            }
+        }
+        self.authorized_dirs = authorized;
+    }
+}
+
+fn normalize_authorized_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    lexical_normalize(dir)
+}
+
+/// 从插件设置值中提取全部非空 `Path` 字段，作为 `fs` 授权根目录。
+///
+/// 协议约定 `SettingField::Path` 既是「设置项」也是「授权根」：PL-2 的设置页
+/// 在字段变化后调用 [`PluginsSettings::sync_path_roots`] 即可把新目录写入
+/// `config.json` 的 `plugins.authorized_dirs`。
+pub fn path_setting_roots(manifest: &PluginManifest, values: &SettingsValues) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = manifest
+        .settings
+        .iter()
+        .filter_map(|field| match field {
+            SettingField::Path { key, .. } => values
+                .get(key)
+                .and_then(|value| value.as_text())
+                .and_then(|text| {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        normalize_authorized_dir(Path::new(trimmed))
+                    }
+                }),
+            _ => None,
+        })
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+// ---------------------------------------------------------------------------
+// 每插件设置持久化
+// ---------------------------------------------------------------------------
+
+/// `<config_root>/plugins/<id>/settings.json` 的读写入口。
+#[derive(Debug, Clone)]
+pub struct PluginSettingsStore {
+    config_root: PathBuf,
+}
+
+impl PluginSettingsStore {
+    /// 以配置根目录构造。
+    pub fn new(config_root: impl Into<PathBuf>) -> Self {
+        Self {
+            config_root: config_root.into(),
+        }
+    }
+
+    /// 从 [`ConfigStore`] 构造（保证与 `config.json` 同根）。
+    pub fn for_config(store: &ConfigStore) -> Self {
+        Self::new(store.root())
+    }
+
+    /// 配置根目录。
+    pub fn config_root(&self) -> &Path {
+        &self.config_root
+    }
+
+    /// 插件包目录。
+    pub fn plugin_dir(&self, plugin_id: &str) -> Result<PathBuf, PluginError> {
+        if !is_valid_plugin_id(plugin_id) {
+            return Err(PluginError::InvalidPluginId(plugin_id.to_string()));
+        }
+        Ok(plugins_dir(&self.config_root).join(plugin_id))
+    }
+
+    /// 插件设置文件路径。
+    pub fn settings_path(&self, plugin_id: &str) -> Result<PathBuf, PluginError> {
+        Ok(self.plugin_dir(plugin_id)?.join(PLUGIN_SETTINGS_FILE_NAME))
+    }
+
+    /// 严格读取：文件不存在返回默认值；损坏/超大返回错误。
+    pub fn read(&self, manifest: &PluginManifest) -> Result<SettingsValues, PluginError> {
+        let schema = manifest.settings_schema()?;
+        let path = self.settings_path(&manifest.id)?;
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(schema.defaults()),
+            Err(source) => return Err(PluginError::ReadSettings { path, source }),
+        };
+        if text.len() > MAX_PLUGIN_SETTINGS_BYTES {
+            return Err(PluginError::SettingsTooLarge { size: text.len() });
+        }
+        let saved: SettingsValues =
+            serde_json::from_str(&text).map_err(|source| PluginError::ParseSettings {
+                path: path.clone(),
+                source,
+            })?;
+        Ok(schema.merge(&saved))
+    }
+
+    /// 宽松读取：任何失败都回退默认值并记录日志，绝不阻断宿主启动。
+    pub fn load(&self, manifest: &PluginManifest) -> SettingsValues {
+        match self.read(manifest) {
+            Ok(values) => values,
+            Err(error) => {
+                tracing::warn!(%error, plugin = %manifest.id, "插件设置读取失败，已回退默认值");
+                manifest
+                    .settings_schema()
+                    .map(|schema| schema.defaults())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    /// 归一化后原子写盘（`.tmp` + `fsync` + `rename`），返回真正落盘的值。
+    pub fn save(
+        &self,
+        manifest: &PluginManifest,
+        values: &SettingsValues,
+    ) -> Result<SettingsValues, PluginError> {
+        let schema = manifest.settings_schema()?;
+        let normalized = schema.merge(values);
+        let path = self.settings_path(&manifest.id)?;
+        let mut json = serde_json::to_vec_pretty(&normalized).map_err(|source| {
+            PluginError::WriteSettings {
+                path: path.clone(),
+                source: std::io::Error::new(ErrorKind::InvalidData, source),
+            }
+        })?;
+        json.push(b'\n');
+        write_atomic(&path, &json)?;
+        tracing::debug!(path = %path.display(), plugin = %manifest.id, "插件设置已原子写入");
+        Ok(normalized)
+    }
+
+    /// 删除设置文件并返回默认值。
+    pub fn reset(&self, manifest: &PluginManifest) -> Result<SettingsValues, PluginError> {
+        let path = self.settings_path(&manifest.id)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(source) => return Err(PluginError::WriteSettings { path, source }),
+        }
+        let _ = fs::remove_file(
+            self.plugin_dir(&manifest.id)?
+                .join(PLUGIN_SETTINGS_TMP_FILE_NAME),
+        );
+        manifest
+            .settings_schema()
+            .map(|schema| schema.defaults())
+            .map_err(PluginError::from)
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PluginError> {
+    let Some(parent) = path.parent() else {
+        return Err(PluginError::WriteSettings {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(ErrorKind::InvalidInput, "设置文件缺少父目录"),
+        });
+    };
+    fs::create_dir_all(parent).map_err(|source| PluginError::WriteSettings {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let tmp_path = parent.join(PLUGIN_SETTINGS_TMP_FILE_NAME);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(source) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PluginError::WriteSettings {
+            path: tmp_path,
+            source,
+        });
+    }
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PluginError::WriteSettings {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 路径授权（防穿越）
+// ---------------------------------------------------------------------------
+
+/// 路径授权错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    /// 路径超长。
+    #[error("路径长度超过上限 {0}")]
+    TooLong(usize),
+    /// 含 NUL。
+    #[error("路径包含 NUL 字符")]
+    Nul,
+    /// 含反斜杠（跨平台歧义）。
+    #[error("路径不能包含反斜杠：{0}")]
+    Backslash(String),
+    /// 绝对路径。
+    #[error("路径必须是相对路径：{0}")]
+    Absolute(String),
+    /// `..` 越界。
+    #[error("路径包含越界的 `..`：{0}")]
+    ParentTraversal(String),
+    /// 越出授权根目录。
+    #[error("路径越出授权目录：{0}")]
+    Outside(String),
+    /// 授权根目录不可用。
+    #[error("授权目录不可用：{0}")]
+    RootUnavailable(String),
+}
+
+/// 把插件请求的相对路径归一化为安全的相对路径。
+///
+/// 空串表示授权根目录本身；`.` 段被忽略；任何 `..`、绝对路径、盘符、反斜杠
+/// 与 NUL 一律拒绝。
+pub fn sanitize_relative_path(requested: &str) -> Result<PathBuf, PathError> {
+    if requested.len() > MAX_AUTHORIZED_PATH_LEN {
+        return Err(PathError::TooLong(requested.len()));
+    }
+    if requested.contains('\0') {
+        return Err(PathError::Nul);
+    }
+    if requested.contains('\\') {
+        return Err(PathError::Backslash(requested.to_string()));
+    }
+    let mut normalized = PathBuf::new();
+    for component in Path::new(requested).components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(PathError::ParentTraversal(requested.to_string()));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(PathError::Absolute(requested.to_string()));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+/// 把插件请求的路径解析到授权根目录内，并做符号链接逃逸检查。
+///
+/// 这是 `host:fs` 桥接的唯一入口：先做字面归一化（拒绝 `..`），再对「已存在的
+/// 最近祖先」做 `canonicalize`，确保符号链接也不会把访问带出授权目录。
+pub fn resolve_authorized_path(root: &Path, requested: &str) -> Result<PathBuf, PathError> {
+    let relative = sanitize_relative_path(requested)?;
+    let root_normalized = lexical_normalize(root)
+        .ok_or_else(|| PathError::RootUnavailable(root.display().to_string()))?;
+    let candidate = root_normalized.join(&relative);
+    if !candidate.starts_with(&root_normalized) {
+        return Err(PathError::Outside(candidate.display().to_string()));
+    }
+
+    let canonical_root = fs::canonicalize(&root_normalized)
+        .map_err(|_| PathError::RootUnavailable(root_normalized.display().to_string()))?;
+    // `candidate` 可能尚不存在（插件准备新建文件）；对最近的存在祖先做检查即可。
+    let existing = candidate
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .ok_or_else(|| PathError::RootUnavailable(root_normalized.display().to_string()))?;
+    let canonical_existing = fs::canonicalize(existing)
+        .map_err(|_| PathError::RootUnavailable(existing.display().to_string()))?;
+    if !canonical_existing.starts_with(&canonical_root) {
+        return Err(PathError::Outside(candidate.display().to_string()));
+    }
+    Ok(candidate)
+}
+
+/// 字面判断 `candidate` 是否落在 `root` 内（会折叠 `.` 与 `..`）。
+pub fn is_path_within(root: &Path, candidate: &Path) -> bool {
+    let Some(root) = lexical_normalize(root) else {
+        return false;
+    };
+    let Some(candidate) = lexical_normalize(candidate) else {
+        return false;
+    };
+    candidate.starts_with(root)
+}
+
+fn lexical_normalize(path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Some(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// 跨插件能力总线
+// ---------------------------------------------------------------------------
+
+/// 一次能力调用的上下文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityRequest<'a> {
+    /// 调用方（插件 id 或 [`HOST_CALLER_ID`]）。
+    pub caller_id: &'a str,
+    /// 目标插件 id。
+    pub plugin_id: &'a str,
+    /// 目标插件展示名。
+    pub plugin_name: &'a str,
+    /// 目标方法名（清单里的原始写法，如 `notes.search`）。
+    pub method: &'a str,
+    /// 参数 JSON 字符串。
+    pub params_json: &'a str,
+    /// 当前调用深度（最外层为 1）。
+    pub depth: usize,
+}
+
+/// 能力执行器。
+///
+/// PL-1 用闭包在测试与内置后端中实现；PL-3 由 Wasmtime 后端实现（把调用转发
+/// 进沙箱并做超时/崩溃隔离）。
+pub trait CapabilityHandler: Send + Sync {
+    /// 执行一次能力调用。
+    fn invoke(&self, request: &CapabilityRequest<'_>) -> Result<String, BusError>;
+}
+
+impl<F> CapabilityHandler for F
+where
+    F: Fn(&CapabilityRequest<'_>) -> Result<String, BusError> + Send + Sync,
+{
+    fn invoke(&self, request: &CapabilityRequest<'_>) -> Result<String, BusError> {
+        self(request)
+    }
+}
+
+/// 工具发现返回的一条能力描述（可直接转成大模型工具定义）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportedCapability {
+    /// 所属插件 id。
+    pub plugin_id: String,
+    /// 所属插件名。
+    pub plugin_name: String,
+    /// 方法名。
+    pub method: String,
+    /// 总线全名：`<plugin_id>::<method>`。
+    pub qualified_name: String,
+    /// 标题。
+    pub title: String,
+    /// 描述。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// 参数 JSON Schema。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+}
+
+impl ExportedCapability {
+    fn new(plugin_id: &str, plugin_name: &str, spec: &CapabilitySpec) -> Self {
+        Self {
+            plugin_id: plugin_id.to_string(),
+            plugin_name: plugin_name.to_string(),
+            method: spec.method.clone(),
+            qualified_name: spec.qualified_name(plugin_id),
+            title: spec.title.clone(),
+            description: spec.description.clone(),
+            input_schema: spec.input_schema.clone(),
+        }
+    }
+}
+
+/// 能力总线错误。
+#[derive(Debug, thiserror::Error)]
+pub enum BusError {
+    /// 互斥锁已中毒（某个持有者 panic）。
+    #[error("能力总线锁已中毒")]
+    LockPoisoned,
+    /// 调用方插件未运行。
+    #[error("调用方插件未运行：{0}")]
+    CallerNotRunning(String),
+    /// 目标插件未运行。
+    #[error("目标插件未运行：{0}")]
+    TargetNotRunning(String),
+    /// 目标能力不存在。
+    #[error("能力不存在：`{target}::{method}`")]
+    CapabilityNotFound {
+        /// 目标插件 id。
+        target: String,
+        /// 方法名。
+        method: String,
+    },
+    /// 短名解析不到任何能力。
+    #[error("未找到能力：`{0}`")]
+    UnknownCapability(String),
+    /// 短名在多个插件间有歧义。
+    #[error("能力短名有歧义：`{name}` → {candidates:?}")]
+    AmbiguousCapability {
+        /// 请求的短名。
+        name: String,
+        /// 候选全名。
+        candidates: Vec<String>,
+    },
+    /// 权限白名单拒绝。
+    #[error("调用方 `{caller}` 无权调用 `{target}::{method}`")]
+    PermissionDenied {
+        /// 调用方。
+        caller: String,
+        /// 目标插件。
+        target: String,
+        /// 目标方法。
+        method: String,
+    },
+    /// 调用深度超限。
+    #[error("能力调用深度超过上限 {MAX_CALL_DEPTH}（疑似递归循环）")]
+    DepthExceeded,
+    /// 执行器失败。
+    #[error("能力执行失败：{0}")]
+    HandlerFailed(String),
+    /// 注册时清单非法。
+    #[error("插件清单非法：{0}")]
+    InvalidManifest(String),
+}
+
+struct RegisteredPlugin {
+    name: String,
+    permissions: PermissionSpec,
+    capabilities: Vec<CapabilitySpec>,
+    handler: Arc<dyn CapabilityHandler>,
+}
+
+#[derive(Default)]
+struct BusState {
+    plugins: BTreeMap<String, RegisteredPlugin>,
+}
+
+/// 线程安全的跨插件能力总线。
+///
+/// - 注册/注销以插件为单位，注册即代表「运行中」；
+/// - 调用时先校验调用方与目标状态、白名单与深度，再释放锁去执行 handler，
+///   因此 handler 内部可以安全地再次调用 `invoke`（A → B → A 由深度上限截断）；
+/// - 宿主以 [`HOST_CALLER_ID`] 调用时跳过白名单（宿主本身是权限来源）。
+#[derive(Default)]
+pub struct CapabilityBus {
+    state: Mutex<BusState>,
+}
+
+impl CapabilityBus {
+    /// 新建空总线。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, BusState>, BusError> {
+        self.state.lock().map_err(|_| BusError::LockPoisoned)
+    }
+
+    /// 注册（或重新注册）一个运行中的插件及其全部导出能力。
+    pub fn register_plugin(
+        &self,
+        manifest: &PluginManifest,
+        handler: Arc<dyn CapabilityHandler>,
+    ) -> Result<(), BusError> {
+        manifest
+            .validate()
+            .map_err(|error| BusError::InvalidManifest(error.to_string()))?;
+        let capability_count = manifest.exports.len();
+        {
+            let mut state = self.lock()?;
+            state.plugins.insert(
+                manifest.id.clone(),
+                RegisteredPlugin {
+                    name: manifest.name.clone(),
+                    permissions: manifest.permissions.clone(),
+                    capabilities: manifest.exports.clone(),
+                    handler,
+                },
+            );
+        }
+        tracing::info!(
+            plugin = %manifest.id,
+            capabilities = capability_count,
+            "插件能力已注册"
+        );
+        Ok(())
+    }
+
+    /// 注销插件（停用/卸载/崩溃后调用），返回是否曾经注册过。
+    pub fn unregister_plugin(&self, plugin_id: &str) -> Result<bool, BusError> {
+        let removed = self.lock()?.plugins.remove(plugin_id).is_some();
+        if removed {
+            tracing::info!(plugin = %plugin_id, "插件能力已注销");
+        }
+        Ok(removed)
+    }
+
+    /// 插件是否处于运行（已注册）状态。
+    pub fn is_running(&self, plugin_id: &str) -> Result<bool, BusError> {
+        Ok(self.lock()?.plugins.contains_key(plugin_id))
+    }
+
+    /// 当前运行中的插件数量。
+    pub fn running_plugin_count(&self) -> Result<usize, BusError> {
+        Ok(self.lock()?.plugins.len())
+    }
+
+    /// 工具发现：列出全部运行中插件导出的能力。
+    ///
+    /// 按 `qualified_name` 排序；锁中毒时记录错误并返回空列表（遵循规范签名
+    /// `list_capabilities() -> Vec<ExportedCapability>`，不让发现流程崩溃）。
+    pub fn list_capabilities(&self) -> Vec<ExportedCapability> {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::error!(%error, "能力总线锁中毒，工具发现返回空列表");
+                return Vec::new();
+            }
+        };
+        let mut capabilities: Vec<ExportedCapability> = state
+            .plugins
+            .iter()
+            .flat_map(|(plugin_id, plugin)| {
+                plugin
+                    .capabilities
+                    .iter()
+                    .map(move |spec| ExportedCapability::new(plugin_id, &plugin.name, spec))
+            })
+            .collect();
+        capabilities.sort_by(|left, right| left.qualified_name.cmp(&right.qualified_name));
+        capabilities
+    }
+
+    /// 某个插件导出的能力。
+    pub fn capabilities_of(&self, plugin_id: &str) -> Vec<ExportedCapability> {
+        self.list_capabilities()
+            .into_iter()
+            .filter(|capability| capability.plugin_id == plugin_id)
+            .collect()
+    }
+
+    /// 调用指定插件的指定能力。
+    ///
+    /// `method` 必须是清单里声明的方法名（如 `notes.search`）。
+    pub fn invoke(
+        &self,
+        caller_id: &str,
+        target_plugin: &str,
+        method: &str,
+        params_json: &str,
+    ) -> Result<String, BusError> {
+        let guard = DepthGuard::enter()?;
+        let started = Instant::now();
+        let result = self.invoke_inner(caller_id, target_plugin, method, params_json, guard.depth);
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        match &result {
+            Ok(output) => tracing::debug!(
+                caller = %caller_id,
+                target = %target_plugin,
+                method = %method,
+                depth = guard.depth,
+                elapsed_us,
+                output_bytes = output.len(),
+                "能力调用完成"
+            ),
+            Err(error) => tracing::warn!(
+                caller = %caller_id,
+                target = %target_plugin,
+                method = %method,
+                depth = guard.depth,
+                elapsed_us,
+                %error,
+                "能力调用失败"
+            ),
+        }
+        result
+    }
+
+    fn invoke_inner(
+        &self,
+        caller_id: &str,
+        target_plugin: &str,
+        method: &str,
+        params_json: &str,
+        depth: usize,
+    ) -> Result<String, BusError> {
+        let (handler, plugin_name) = {
+            let state = self.lock()?;
+            let Some(target) = state.plugins.get(target_plugin) else {
+                return Err(BusError::TargetNotRunning(target_plugin.to_string()));
+            };
+            if caller_id != HOST_CALLER_ID {
+                let Some(caller) = state.plugins.get(caller_id) else {
+                    return Err(BusError::CallerNotRunning(caller_id.to_string()));
+                };
+                if !caller.permissions.allows_bus_target(target_plugin, method) {
+                    return Err(BusError::PermissionDenied {
+                        caller: caller_id.to_string(),
+                        target: target_plugin.to_string(),
+                        method: method.to_string(),
+                    });
+                }
+            }
+            if !target
+                .capabilities
+                .iter()
+                .any(|capability| capability.method == method)
+            {
+                return Err(BusError::CapabilityNotFound {
+                    target: target_plugin.to_string(),
+                    method: method.to_string(),
+                });
+            }
+            (Arc::clone(&target.handler), target.name.clone())
+        };
+
+        let request = CapabilityRequest {
+            caller_id,
+            plugin_id: target_plugin,
+            plugin_name: &plugin_name,
+            method,
+            params_json,
+            depth,
+        };
+        handler.invoke(&request)
+    }
+
+    /// 用短名调用：既接受 `melody.notes::notes.search`，也接受唯一的 `notes.search`。
+    pub fn invoke_short(
+        &self,
+        caller_id: &str,
+        name: &str,
+        params_json: &str,
+    ) -> Result<String, BusError> {
+        if let Some((plugin_id, method)) = name.split_once("::") {
+            return self.invoke(caller_id, plugin_id, method, params_json);
+        }
+        let (plugin_id, method) = self.resolve_short_name(name)?;
+        self.invoke(caller_id, &plugin_id, &method, params_json)
+    }
+
+    /// 用全名（`<plugin_id>::<method>`）调用。
+    pub fn invoke_qualified(
+        &self,
+        caller_id: &str,
+        qualified_name: &str,
+        params_json: &str,
+    ) -> Result<String, BusError> {
+        match qualified_name.split_once("::") {
+            Some((plugin_id, method)) => self.invoke(caller_id, plugin_id, method, params_json),
+            None => self.invoke_short(caller_id, qualified_name, params_json),
+        }
+    }
+
+    fn resolve_short_name(&self, name: &str) -> Result<(String, String), BusError> {
+        let state = self.lock()?;
+        let exact: Vec<(String, String)> = state
+            .plugins
+            .iter()
+            .flat_map(|(plugin_id, plugin)| {
+                plugin
+                    .capabilities
+                    .iter()
+                    .filter(|capability| capability.method == name)
+                    .map(move |capability| (plugin_id.clone(), capability.method.clone()))
+            })
+            .collect();
+        let candidates = if exact.is_empty() {
+            // 再尝试「方法名后缀」：`search` 命中唯一一个 `notes.search`。
+            let suffix = format!(".{name}");
+            state
+                .plugins
+                .iter()
+                .flat_map(|(plugin_id, plugin)| {
+                    plugin
+                        .capabilities
+                        .iter()
+                        .filter(|capability| capability.method.ends_with(&suffix))
+                        .map(move |capability| (plugin_id.clone(), capability.method.clone()))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            exact
+        };
+
+        match candidates.len() {
+            0 => Err(BusError::UnknownCapability(name.to_string())),
+            1 => candidates
+                .into_iter()
+                .next()
+                .ok_or_else(|| BusError::UnknownCapability(name.to_string())),
+            _ => Err(BusError::AmbiguousCapability {
+                name: name.to_string(),
+                candidates: candidates
+                    .iter()
+                    .map(|(plugin_id, method)| format!("{plugin_id}::{method}"))
+                    .collect(),
+            }),
+        }
+    }
+}
+
+thread_local! {
+    static CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// 线程局部调用深度守卫。
+///
+/// 能力调用是同步的（Wasmtime 后端同样同步执行），同一线程上的 A → B → A
+/// 会逐层递增；handler 若把调用甩到另一线程，等价于开启一条新的调用链，
+/// 这是刻意行为：新线程没有可继承的同步栈上下文。
+struct DepthGuard {
+    depth: usize,
+}
+
+impl DepthGuard {
+    fn enter() -> Result<Self, BusError> {
+        CALL_DEPTH.with(|cell| {
+            let depth = cell.get().saturating_add(1);
+            if depth > MAX_CALL_DEPTH {
+                return Err(BusError::DepthExceeded);
+            }
+            cell.set(depth);
+            Ok(Self { depth })
+        })
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        CALL_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melody_plugin_api::{NavigationSpec, SettingValue};
+    use tempfile::TempDir;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    // ----------------------------- 测试辅助 -----------------------------
+
+    fn minimal_manifest(id: &str) -> String {
+        format!("id = \"{id}\"\nname = \"插件 {id}\"\n\n[navigation]\nlabel = \"{id}\"\n")
+    }
+
+    fn write_package(
+        root: &Path,
+        dir: &str,
+        manifest_text: &str,
+        entry_name: &str,
+        entry_bytes: &[u8],
+    ) -> std::io::Result<PathBuf> {
+        let package = plugins_dir(root).join(dir);
+        fs::create_dir_all(&package)?;
+        fs::write(package.join(PLUGIN_MANIFEST_FILE_NAME), manifest_text)?;
+        if !entry_name.is_empty() {
+            fs::write(package.join(entry_name), entry_bytes)?;
+        }
+        Ok(package)
+    }
+
+    fn bus_manifest(id: &str, methods: &[&str]) -> PluginManifest {
+        PluginManifest {
+            id: id.to_string(),
+            name: format!("插件 {id}"),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            entry: melody_plugin_api::DEFAULT_ENTRY_FILE_NAME.to_string(),
+            navigation: NavigationSpec {
+                icon: "puzzle".to_string(),
+                label: id.to_string(),
+                order: 100,
+            },
+            permissions: PermissionSpec::default(),
+            exports: methods
+                .iter()
+                .map(|method| CapabilitySpec {
+                    method: (*method).to_string(),
+                    title: (*method).to_string(),
+                    description: String::new(),
+                    input_schema: None,
+                })
+                .collect(),
+            settings: Vec::new(),
+        }
+    }
+
+    fn bus_manifest_with_rules(id: &str, methods: &[&str], bus_rules: &[&str]) -> PluginManifest {
+        let mut manifest = bus_manifest(id, methods);
+        manifest.permissions.bus_invoke =
+            bus_rules.iter().map(|rule| (*rule).to_string()).collect();
+        manifest
+    }
+
+    fn echo_handler() -> Arc<dyn CapabilityHandler> {
+        let handler = |request: &CapabilityRequest<'_>| -> Result<String, BusError> {
+            Ok(format!("{}:{}", request.method, request.params_json))
+        };
+        Arc::new(handler)
+    }
+
+    fn settings_manifest() -> Result<PluginManifest, melody_plugin_api::ManifestError> {
+        PluginManifest::from_toml(
+            r#"
+id = "melody.settings"
+name = "设置插件"
+
+[navigation]
+label = "设置"
+
+[[settings]]
+key = "root"
+label = "文档目录"
+type = "path"
+directory = true
+
+[[settings]]
+key = "limit"
+label = "条数上限"
+type = "number"
+min = 1
+max = 100
+step = 1
+default = 10
+
+[[settings]]
+key = "title"
+label = "标题"
+type = "text"
+default = "默认标题"
+
+[[settings]]
+key = "mode"
+label = "模式"
+type = "select"
+options = [{ value = "a", label = "A" }, { value = "b", label = "B" }]
+default = "a"
+
+[[settings]]
+key = "notify"
+label = "通知"
+type = "bool"
+default = true
+"#,
+        )
+    }
+
+    // ----------------------------- 插件发现 -----------------------------
+
+    #[test]
+    fn scan_discovers_valid_plugins_sorted_by_id() -> TestResult {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        write_package(
+            root,
+            "melody.notes",
+            &minimal_manifest("melody.notes"),
+            "plugin.wasm",
+            b"\0asm-notes",
+        )?;
+        write_package(
+            root,
+            "melody.assistant",
+            &minimal_manifest("melody.assistant"),
+            "plugin.wasm",
+            b"\0asm-assistant",
+        )?;
+
+        let result = scan_plugins(root);
+        assert!(result.rejected.is_empty(), "不应有被拒绝的插件");
+        assert_eq!(result.ids(), vec!["melody.assistant", "melody.notes"]);
+
+        let notes = result.find("melody.notes").ok_or("缺少 melody.notes")?;
+        assert_eq!(notes.id(), "melody.notes");
+        assert_eq!(notes.entry_bytes, 10);
+        assert!(notes.entry_path.is_absolute());
+        assert!(notes.entry_path.ends_with("plugin.wasm"));
+        assert!(notes.package_dir.ends_with("melody.notes"));
+        Ok(())
+    }
+
+    #[test]
+    fn scan_ignores_missing_plugins_dir() -> TestResult {
+        let dir = TempDir::new()?;
+        let result = scan_plugins(&dir.path().join("does-not-exist"));
+        assert!(result.plugins.is_empty());
+        assert!(result.rejected.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_rejects_broken_packages_and_keeps_valid_ones() -> TestResult {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+
+        // 合法插件：必须留下来。
+        write_package(
+            root,
+            "melody.good",
+            &minimal_manifest("melody.good"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        // 缺少清单。
+        fs::create_dir_all(plugins_dir(root).join("melody.nomanifest"))?;
+        // 清单存在但入口缺失。
+        write_package(
+            root,
+            "melody.noentry",
+            &minimal_manifest("melody.noentry"),
+            "",
+            b"",
+        )?;
+        // 入口越界（清单校验阶段就会被拒绝）。
+        write_package(
+            root,
+            "melody.escape",
+            "id = \"melody.escape\"\nname = \"逃逸\"\nentry = \"../evil.wasm\"\n\n[navigation]\nlabel = \"逃逸\"\n",
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        // 目录名与清单 id 不一致。
+        write_package(
+            root,
+            "melody.dir",
+            &minimal_manifest("melody.other"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        // 入口是空文件。
+        write_package(
+            root,
+            "melody.empty",
+            &minimal_manifest("melody.empty"),
+            "plugin.wasm",
+            b"",
+        )?;
+        // 普通文件不是插件目录。
+        fs::write(plugins_dir(root).join("notes.txt"), b"not a plugin")?;
+
+        let result = scan_plugins(root);
+        assert_eq!(result.ids(), vec!["melody.good"]);
+        assert_eq!(result.rejected.len(), 5);
+
+        let reasons: Vec<&str> = result
+            .rejected
+            .iter()
+            .map(|rejected| rejected.reason.as_str())
+            .collect();
+        assert!(
+            reasons.iter().any(|reason| reason.contains("缺少插件清单")),
+            "必须报告缺少清单：{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|reason| reason.contains("入口文件缺失")),
+            "必须报告入口缺失：{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|reason| reason.contains("入口路径非法")),
+            "必须报告入口越界：{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|reason| reason.contains("不一致")),
+            "必须报告 id 与目录不一致：{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|reason| reason.contains("为空")),
+            "必须报告空入口：{reasons:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_plugin_package_rejects_invalid_dir_name() {
+        let dir = TempDir::new().unwrap_or_else(|error| panic!("临时目录创建失败：{error}"));
+        let package = plugins_dir(dir.path()).join("Bad Name");
+        let result = fs::create_dir_all(&package);
+        assert!(result.is_ok());
+        assert!(matches!(
+            load_plugin_package(&package),
+            Err(PluginError::InvalidPluginId(_))
+        ));
+    }
+
+    // ----------------------- 启用/禁用与配置持久化 -----------------------
+
+    #[test]
+    fn plugins_settings_enable_disable_and_authorize() -> TestResult {
+        let mut settings = PluginsSettings::default();
+        assert!(
+            !settings.is_enabled("melody.notes"),
+            "默认必须禁用，等用户显式授权"
+        );
+
+        settings.enable("melody.notes")?;
+        assert!(settings.is_enabled("melody.notes"));
+        settings.disable("melody.notes")?;
+        assert!(!settings.is_enabled("melody.notes"));
+        assert!(settings.disabled.contains(&"melody.notes".to_string()));
+
+        settings.enable("melody.notes")?;
+        assert!(settings.is_enabled("melody.notes"));
+        assert!(settings.disabled.is_empty(), "启用必须清掉禁用记录");
+
+        assert!(settings.enable("../evil").is_err());
+        assert!(settings.disable("a/b").is_err());
+
+        let dir = TempDir::new()?;
+        settings.grant_dir("melody.notes", dir.path())?;
+        settings.grant_dir("melody.notes", dir.path())?;
+        assert_eq!(settings.authorized_dirs_for("melody.notes").len(), 1);
+        assert!(settings
+            .grant_dir("melody.notes", Path::new("relative/dir"))
+            .is_err());
+        assert!(settings.revoke_dir("melody.notes", dir.path()));
+        assert!(settings.authorized_dirs_for("melody.notes").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn plugins_settings_normalize_drops_junk_and_contradictions() -> TestResult {
+        let dir = TempDir::new()?;
+        let absolute = dir.path().join("ok");
+        let with_parent = dir
+            .path()
+            .join("..")
+            .join(dir.path().file_name().ok_or("临时目录缺少文件名")?)
+            .join("ok");
+
+        let mut settings = PluginsSettings {
+            enabled: vec![
+                "melody.a".to_string(),
+                "melody.a".to_string(),
+                "../bad".to_string(),
+                "melody.b".to_string(),
+            ],
+            disabled: vec!["melody.b".to_string(), "melody.b".to_string()],
+            authorized_dirs: BTreeMap::from([
+                ("melody.a".to_string(), vec![with_parent, absolute.clone()]),
+                ("..bad".to_string(), vec![dir.path().to_path_buf()]),
+                ("melody.c".to_string(), vec![PathBuf::from("relative")]),
+            ]),
+        };
+        settings.normalize();
+
+        assert_eq!(settings.enabled, vec!["melody.a".to_string()]);
+        assert_eq!(settings.disabled, vec!["melody.b".to_string()]);
+        assert!(!settings.is_enabled("melody.b"));
+        assert_eq!(settings.authorized_dirs_for("melody.a"), &[absolute]);
+        assert!(settings.authorized_dirs_for("melody.c").is_empty());
+        assert!(!settings.authorized_dirs.contains_key("..bad"));
+        Ok(())
+    }
+
+    #[test]
+    fn app_config_persists_plugins_and_reads_legacy_config() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+
+        // 旧版配置完全没有 plugins 字段。
+        fs::write(
+            store.config_path(),
+            br#"{"version":1,"layout":{"sidebar_width":300.0}}"#,
+        )?;
+        let legacy = store.read()?;
+        assert_eq!(legacy.plugins, PluginsSettings::default());
+        assert!(!legacy.plugins.is_enabled("melody.notes"));
+
+        let mut config = legacy;
+        config.plugins.enable("melody.notes")?;
+        config.plugins.grant_dir("melody.notes", dir.path())?;
+        store.save(&config)?;
+
+        let loaded = store.read()?;
+        assert!(loaded.plugins.is_enabled("melody.notes"));
+        assert_eq!(loaded.plugins.authorized_dirs_for("melody.notes").len(), 1);
+        let raw = fs::read_to_string(store.config_path())?;
+        assert!(raw.contains("\"plugins\""), "配置必须落盘 plugins 段");
+
+        // 手工改坏：同一个插件同时出现在启用与禁用列表 → 禁用优先。
+        fs::write(
+            store.config_path(),
+            br#"{"plugins":{"enabled":["melody.notes"],"disabled":["melody.notes","melody.other"]}}"#,
+        )?;
+        let normalized = store.read()?;
+        assert!(!normalized.plugins.is_enabled("melody.notes"));
+        assert_eq!(
+            normalized.plugins.disabled,
+            vec!["melody.notes".to_string(), "melody.other".to_string()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn path_settings_become_authorized_roots() -> TestResult {
+        let dir = TempDir::new()?;
+        let manifest = settings_manifest()?;
+        let mut values = manifest
+            .settings_schema()
+            .map_err(|error| error.to_string())?
+            .defaults();
+        values.insert("root", SettingValue::Text(dir.path().display().to_string()));
+
+        let roots = path_setting_roots(&manifest, &values);
+        assert_eq!(roots, vec![dir.path().to_path_buf()]);
+
+        let mut settings = PluginsSettings::default();
+        settings.sync_path_roots(&manifest, &values)?;
+        assert_eq!(settings.authorized_dirs_for(&manifest.id), roots.as_slice());
+        Ok(())
+    }
+
+    // -------------------------- 每插件设置持久化 --------------------------
+
+    #[test]
+    fn plugin_settings_defaults_roundtrip_and_write_is_atomic() -> TestResult {
+        let dir = TempDir::new()?;
+        let manifest = settings_manifest()?;
+        let store = PluginSettingsStore::new(dir.path());
+
+        let defaults = store.read(&manifest)?;
+        assert_eq!(defaults.get("limit"), Some(&SettingValue::Number(10.0)));
+        assert_eq!(
+            defaults.get("title"),
+            Some(&SettingValue::Text("默认标题".to_string()))
+        );
+        assert_eq!(defaults.get("notify"), Some(&SettingValue::Bool(true)));
+        assert_eq!(
+            defaults.get("mode"),
+            Some(&SettingValue::Text("a".to_string()))
+        );
+
+        let mut values = defaults.clone();
+        values.insert("title", SettingValue::Text("自定义标题".to_string()));
+        values.insert("limit", SettingValue::Number(999.0));
+        values.insert("unknown_key", SettingValue::Bool(true));
+
+        let saved = store.save(&manifest, &values)?;
+        assert_eq!(
+            saved.get("title").and_then(SettingValue::as_text),
+            Some("自定义标题")
+        );
+        assert_eq!(
+            saved.get("limit"),
+            Some(&SettingValue::Number(100.0)),
+            "保存前必须钳制越界值"
+        );
+        assert_eq!(saved.get("unknown_key"), None, "未知键不得落盘");
+
+        let path = store.settings_path(&manifest.id)?;
+        assert!(path.exists());
+        assert!(path.starts_with(plugins_dir(dir.path()).join(&manifest.id)));
+        assert!(
+            !store
+                .plugin_dir(&manifest.id)?
+                .join(PLUGIN_SETTINGS_TMP_FILE_NAME)
+                .exists(),
+            "原子写盘不得留下 .tmp"
+        );
+
+        let reloaded = store.read(&manifest)?;
+        assert_eq!(reloaded, saved);
+
+        // 部分设置文件：缺失字段回退默认值。
+        fs::write(&path, r#"{"title":"部分","limit":5}"#.as_bytes())?;
+        let merged = store.read(&manifest)?;
+        assert_eq!(
+            merged.get("title").and_then(SettingValue::as_text),
+            Some("部分")
+        );
+        assert_eq!(merged.get("limit"), Some(&SettingValue::Number(5.0)));
+        assert_eq!(merged.get("notify"), Some(&SettingValue::Bool(true)));
+
+        // reset 删除文件并回到默认值。
+        let reset = store.reset(&manifest)?;
+        assert_eq!(reset, defaults);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_settings_fall_back_to_defaults_on_load() -> TestResult {
+        let dir = TempDir::new()?;
+        let manifest = settings_manifest()?;
+        let store = PluginSettingsStore::new(dir.path());
+        let defaults = store.read(&manifest)?;
+
+        fs::create_dir_all(store.plugin_dir(&manifest.id)?)?;
+        fs::write(store.settings_path(&manifest.id)?, b"{ this is not json")?;
+        assert!(matches!(
+            store.read(&manifest),
+            Err(PluginError::ParseSettings { .. })
+        ));
+
+        // `load` 是宿主启动路径：必须优雅降级。
+        assert_eq!(store.load(&manifest), defaults);
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_settings_paths_are_scoped_and_validated() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = PluginSettingsStore::new(dir.path());
+        let path = store.settings_path("melody.notes")?;
+        assert!(path.ends_with("plugins/melody.notes/settings.json"));
+
+        for bad in ["../evil", "melody/../evil", "a/b", "", "Melody.Notes"] {
+            assert!(
+                matches!(
+                    store.settings_path(bad),
+                    Err(PluginError::InvalidPluginId(_))
+                ),
+                "非法插件 id 必须被拒绝：{bad}"
+            );
+        }
+        Ok(())
+    }
+
+    // --------------------------- 路径防穿越 ---------------------------
+
+    #[test]
+    fn sanitize_relative_path_rejects_traversal() -> TestResult {
+        assert_eq!(sanitize_relative_path("")?, PathBuf::new());
+        assert_eq!(sanitize_relative_path(".")?, PathBuf::new());
+        assert_eq!(
+            sanitize_relative_path("notes/a.md")?,
+            PathBuf::from("notes/a.md")
+        );
+        assert_eq!(
+            sanitize_relative_path("./notes/./a.md")?,
+            PathBuf::from("notes/a.md")
+        );
+
+        for bad in [
+            "../etc/passwd",
+            "notes/../../secret",
+            "/etc/passwd",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(
+                sanitize_relative_path(bad).is_err(),
+                "越界路径必须被拒绝：{bad:?}"
+            );
+        }
+        let too_long = "a".repeat(MAX_AUTHORIZED_PATH_LEN + 1);
+        assert!(matches!(
+            sanitize_relative_path(&too_long),
+            Err(PathError::TooLong(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_authorized_path_stays_inside_root() -> TestResult {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+
+        assert_eq!(resolve_authorized_path(root, "")?, root);
+        assert_eq!(
+            resolve_authorized_path(root, "notes/a.md")?,
+            root.join("notes/a.md")
+        );
+        assert!(matches!(
+            resolve_authorized_path(root, "../outside.md"),
+            Err(PathError::ParentTraversal(_))
+        ));
+        assert!(matches!(
+            resolve_authorized_path(root, "/etc/passwd"),
+            Err(PathError::Absolute(_))
+        ));
+        assert!(matches!(
+            resolve_authorized_path(&root.join("missing-root"), "a.md"),
+            Err(PathError::RootUnavailable(_))
+        ));
+
+        assert!(is_path_within(root, &root.join("a/b")));
+        assert!(!is_path_within(root, &root.join("../a")));
+        assert!(!is_path_within(root, Path::new("/etc")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_authorized_path_rejects_symlink_escape() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let root = dir.path().join("allowed");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("secret.txt"), b"top secret")?;
+        symlink(&outside, root.join("link"))?;
+
+        assert!(matches!(
+            resolve_authorized_path(&root, "link/secret.txt"),
+            Err(PathError::Outside(_))
+        ));
+        assert!(matches!(
+            resolve_authorized_path(&root, "link"),
+            Err(PathError::Outside(_))
+        ));
+        Ok(())
+    }
+
+    // --------------------------- 能力总线 ---------------------------
+
+    #[test]
+    fn bus_registers_lists_and_unregisters() -> TestResult {
+        let bus = CapabilityBus::new();
+        bus.register_plugin(
+            &bus_manifest("melody.notes", &["notes.search", "notes.create"]),
+            echo_handler(),
+        )?;
+        bus.register_plugin(
+            &bus_manifest("melody.assistant", &["assistant.chat"]),
+            echo_handler(),
+        )?;
+
+        assert!(bus.is_running("melody.notes")?);
+        assert_eq!(bus.running_plugin_count()?, 2);
+
+        let capabilities = bus.list_capabilities();
+        let names: Vec<&str> = capabilities
+            .iter()
+            .map(|capability| capability.qualified_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "melody.assistant::assistant.chat",
+                "melody.notes::notes.create",
+                "melody.notes::notes.search"
+            ]
+        );
+        assert_eq!(capabilities[0].plugin_name, "插件 melody.assistant");
+        assert_eq!(capabilities[0].title, "assistant.chat");
+        assert_eq!(bus.capabilities_of("melody.notes").len(), 2);
+
+        assert!(bus.unregister_plugin("melody.notes")?);
+        assert!(!bus.unregister_plugin("melody.notes")?);
+        assert!(!bus.is_running("melody.notes")?);
+        assert_eq!(bus.list_capabilities().len(), 1);
+
+        assert!(matches!(
+            bus.invoke(HOST_CALLER_ID, "melody.notes", "notes.search", "{}"),
+            Err(BusError::TargetNotRunning(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn bus_enforces_permissions_and_caller_state() -> TestResult {
+        let bus = CapabilityBus::new();
+        bus.register_plugin(
+            &bus_manifest_with_rules("melody.assistant", &["assistant.chat"], &["melody.notes"]),
+            echo_handler(),
+        )?;
+        bus.register_plugin(
+            &bus_manifest("melody.notes", &["notes.search"]),
+            echo_handler(),
+        )?;
+        bus.register_plugin(
+            &bus_manifest("melody.secrets", &["secrets.read"]),
+            echo_handler(),
+        )?;
+
+        let allowed = bus.invoke("melody.assistant", "melody.notes", "notes.search", "{}")?;
+        assert_eq!(allowed, "notes.search:{}");
+
+        assert!(matches!(
+            bus.invoke("melody.assistant", "melody.secrets", "secrets.read", "{}"),
+            Err(BusError::PermissionDenied { .. })
+        ));
+        // 宿主不受插件白名单约束（宿主本身是权限授予方）。
+        assert!(bus
+            .invoke(HOST_CALLER_ID, "melody.secrets", "secrets.read", "{}")
+            .is_ok());
+        // 未注册的调用方没有权限来源。
+        assert!(matches!(
+            bus.invoke("melody.ghost", "melody.notes", "notes.search", "{}"),
+            Err(BusError::CallerNotRunning(_))
+        ));
+        // 能力未声明。
+        assert!(matches!(
+            bus.invoke(HOST_CALLER_ID, "melody.notes", "notes.delete", "{}"),
+            Err(BusError::CapabilityNotFound { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn bus_supports_exact_short_and_qualified_invocation() -> TestResult {
+        let bus = CapabilityBus::new();
+        bus.register_plugin(
+            &bus_manifest("melody.notes", &["notes.search"]),
+            echo_handler(),
+        )?;
+
+        assert_eq!(
+            bus.invoke_short(HOST_CALLER_ID, "notes.search", "q")?,
+            "notes.search:q"
+        );
+        assert_eq!(
+            bus.invoke_short(HOST_CALLER_ID, "search", "q")?,
+            "notes.search:q"
+        );
+        assert_eq!(
+            bus.invoke_qualified(HOST_CALLER_ID, "melody.notes::notes.search", "q")?,
+            "notes.search:q"
+        );
+
+        bus.register_plugin(
+            &bus_manifest("melody.docs", &["notes.search"]),
+            echo_handler(),
+        )?;
+        assert!(matches!(
+            bus.invoke_short(HOST_CALLER_ID, "notes.search", "q"),
+            Err(BusError::AmbiguousCapability { .. })
+        ));
+        assert!(matches!(
+            bus.invoke_short(HOST_CALLER_ID, "missing.method", "q"),
+            Err(BusError::UnknownCapability(_))
+        ));
+        // 全名调用不受同名影响。
+        assert_eq!(
+            bus.invoke_qualified(HOST_CALLER_ID, "melody.notes::notes.search", "q")?,
+            "notes.search:q"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bus_depth_limit_breaks_cycles_and_resets() -> TestResult {
+        let bus = Arc::new(CapabilityBus::new());
+
+        let weak_a = Arc::downgrade(&bus);
+        let handler_a: Arc<dyn CapabilityHandler> =
+            Arc::new(move |request: &CapabilityRequest<'_>| {
+                let bus = weak_a
+                    .upgrade()
+                    .ok_or_else(|| BusError::HandlerFailed("能力总线已释放".to_string()))?;
+                bus.invoke("melody.a", "melody.b", "b.ping", request.params_json)
+            });
+        let weak_b = Arc::downgrade(&bus);
+        let handler_b: Arc<dyn CapabilityHandler> =
+            Arc::new(move |request: &CapabilityRequest<'_>| {
+                let bus = weak_b
+                    .upgrade()
+                    .ok_or_else(|| BusError::HandlerFailed("能力总线已释放".to_string()))?;
+                bus.invoke("melody.b", "melody.a", "a.ping", request.params_json)
+            });
+
+        bus.register_plugin(
+            &bus_manifest_with_rules("melody.a", &["a.ping"], &["*"]),
+            handler_a,
+        )?;
+        bus.register_plugin(
+            &bus_manifest_with_rules("melody.b", &["b.ping"], &["*"]),
+            handler_b,
+        )?;
+        bus.register_plugin(&bus_manifest("melody.echo", &["echo.run"]), echo_handler())?;
+
+        assert!(matches!(
+            bus.invoke(HOST_CALLER_ID, "melody.a", "a.ping", "{}"),
+            Err(BusError::DepthExceeded)
+        ));
+
+        // 错误路径必须把线程局部深度计数归零，否则后续调用会被误伤。
+        assert_eq!(
+            bus.invoke(HOST_CALLER_ID, "melody.echo", "echo.run", "ok")?,
+            "echo.run:ok"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bus_propagates_handler_errors_and_isolates_plugins() -> TestResult {
+        let bus = CapabilityBus::new();
+        let failing: Arc<dyn CapabilityHandler> = Arc::new(|_: &CapabilityRequest<'_>| {
+            Err(BusError::HandlerFailed("插件崩溃".to_string()))
+        });
+        bus.register_plugin(&bus_manifest("melody.bad", &["bad.run"]), failing)?;
+        bus.register_plugin(&bus_manifest("melody.good", &["good.run"]), echo_handler())?;
+
+        assert!(matches!(
+            bus.invoke(HOST_CALLER_ID, "melody.bad", "bad.run", "{}"),
+            Err(BusError::HandlerFailed(_))
+        ));
+        assert_eq!(
+            bus.invoke(HOST_CALLER_ID, "melody.good", "good.run", "{}")?,
+            "good.run:{}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bus_rejects_invalid_manifest_registration() {
+        let bus = CapabilityBus::new();
+        let mut invalid = bus_manifest("melody.bad", &["bad.run"]);
+        invalid.navigation.label = String::new();
+        assert!(matches!(
+            bus.register_plugin(&invalid, echo_handler()),
+            Err(BusError::InvalidManifest(_))
+        ));
+        assert_eq!(bus.running_plugin_count().unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn bus_is_thread_safe() -> TestResult {
+        let bus = Arc::new(CapabilityBus::new());
+        bus.register_plugin(&bus_manifest("melody.echo", &["echo.run"]), echo_handler())?;
+
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let bus = Arc::clone(&bus);
+            handles.push(std::thread::spawn(move || -> Result<usize, BusError> {
+                let mut total = 0;
+                for iteration in 0..25 {
+                    let params = format!("{worker}-{iteration}");
+                    total += bus
+                        .invoke(HOST_CALLER_ID, "melody.echo", "echo.run", &params)?
+                        .len();
+                }
+                Ok(total)
+            }));
+        }
+        for handle in handles {
+            let total = handle.join().map_err(|_| "工作线程 panic")??;
+            assert!(total > 0);
+        }
+        assert_eq!(bus.running_plugin_count()?, 1);
+        Ok(())
+    }
+}

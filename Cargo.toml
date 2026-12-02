@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/melody-core", "crates/melody-app"]
+members = [
+    "crates/melody-plugin-api",
+    "crates/melody-core",
+    "crates/melody-app",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +28,8 @@ directories = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
+toml = "0.8"
+melody-plugin-api = { path = "crates/melody-plugin-api" }
 
 # Release 瘦身配置。每一项都有实测数据支撑，完整矩阵见
 # docs/07-RELEASE-PROFILE-ACCEPTANCE.md：

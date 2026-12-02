@@ -3682,6 +3682,7 @@ name = "melody-core"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "melody-plugin-api",
  "notify-rust",
  "serde",
  "serde_json",
@@ -3689,6 +3690,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "velopack",
+]
+
+[[package]]
+name = "melody-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]

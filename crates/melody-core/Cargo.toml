@@ -14,6 +14,7 @@ mock-updater = []
 updater-velopack = ["dep:velopack"]
 
 [dependencies]
+melody-plugin-api = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 directories = { workspace = true }
