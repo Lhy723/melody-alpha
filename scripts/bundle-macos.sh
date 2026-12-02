@@ -28,7 +28,7 @@ PROFILE="release"
 SKIP_BUILD=0
 
 for arg in "$@"; do
-    case "$arg" in
+    case "${arg}" in
         --debug)
             PROFILE="debug"
             ;;
@@ -43,59 +43,59 @@ for arg in "$@"; do
             exit 0
             ;;
         *)
-            echo "未知参数：$arg（可用：--debug / --release / --skip-build）" >&2
+            echo "未知参数：${arg}（可用：--debug / --release / --skip-build）" >&2
             exit 2
             ;;
     esac
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-TARGET_DIR="$ROOT_DIR/target"
-BUNDLE_DIR="$TARGET_DIR/bundle"
-APP_DIR="$BUNDLE_DIR/$APP_NAME.app"
-CONTENTS_DIR="$APP_DIR/Contents"
-MACOS_DIR="$CONTENTS_DIR/MacOS"
-RESOURCES_DIR="$CONTENTS_DIR/Resources"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TARGET_DIR="${ROOT_DIR}/target"
+BUNDLE_DIR="${TARGET_DIR}/bundle"
+APP_DIR="${BUNDLE_DIR}/${APP_NAME}.app"
+CONTENTS_DIR="${APP_DIR}/Contents"
+MACOS_DIR="${CONTENTS_DIR}/MacOS"
+RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "错误：bundle-macos.sh 只能在 macOS 上运行。" >&2
     exit 1
 fi
 
-SHORT_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-if [[ -z "$SHORT_VERSION" ]]; then
+SHORT_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "${ROOT_DIR}/Cargo.toml" | head -n 1)"
+if [[ -z "${SHORT_VERSION}" ]]; then
     SHORT_VERSION="0.0.0"
 fi
 
-if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    echo "==> 构建 melody-app（$PROFILE）"
-    if [[ "$PROFILE" == "release" ]]; then
+if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+    echo "==> 构建 melody-app（${PROFILE}）"
+    if [[ "${PROFILE}" == "release" ]]; then
         cargo build --release -p melody-app
     else
         cargo build -p melody-app
     fi
 fi
 
-BIN_PATH="$TARGET_DIR/$PROFILE/$EXECUTABLE_NAME"
-if [[ ! -x "$BIN_PATH" ]]; then
-    echo "错误：找不到可执行文件 $BIN_PATH（先去掉 --skip-build 重新构建）" >&2
+BIN_PATH="${TARGET_DIR}/${PROFILE}/${EXECUTABLE_NAME}"
+if [[ ! -x "${BIN_PATH}" ]]; then
+    echo "错误：找不到可执行文件 ${BIN_PATH}（先去掉 --skip-build 重新构建）" >&2
     exit 1
 fi
 
-echo "==> 组装 $APP_NAME.app"
-rm -rf "$APP_DIR"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
-cp "$BIN_PATH" "$MACOS_DIR/$EXECUTABLE_NAME"
-chmod +x "$MACOS_DIR/$EXECUTABLE_NAME"
+echo "==> 组装 ${APP_NAME}.app"
+rm -rf "${APP_DIR}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
+cp "${BIN_PATH}" "${MACOS_DIR}/${EXECUTABLE_NAME}"
+chmod +x "${MACOS_DIR}/${EXECUTABLE_NAME}"
 
 # Mock 更新 Feed：packaged .app 里也能通过「关于 → 检查更新」演示完整状态机。
-if [[ -f "$ROOT_DIR/assets/mock-appcast.json" ]]; then
-    cp "$ROOT_DIR/assets/mock-appcast.json" "$RESOURCES_DIR/mock-appcast.json"
+if [[ -f "${ROOT_DIR}/assets/mock-appcast.json" ]]; then
+    cp "${ROOT_DIR}/assets/mock-appcast.json" "${RESOURCES_DIR}/mock-appcast.json"
 fi
 
 echo "==> 生成 Info.plist"
-cat >"$CONTENTS_DIR/Info.plist" <<PLIST
+cat >"${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -103,25 +103,25 @@ cat >"$CONTENTS_DIR/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
-    <string>$EXECUTABLE_NAME</string>
+    <string>${EXECUTABLE_NAME}</string>
     <key>CFBundleIdentifier</key>
-    <string>$BUNDLE_ID</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>$APP_NAME</string>
+    <string>${APP_NAME}</string>
     <key>CFBundleDisplayName</key>
-    <string>$APP_NAME</string>
+    <string>${APP_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>$SHORT_VERSION</string>
+    <string>${SHORT_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>$BUNDLE_VERSION</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
-    <string>$MIN_MACOS_VERSION</string>
+    <string>${MIN_MACOS_VERSION}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key>
@@ -133,9 +133,9 @@ cat >"$CONTENTS_DIR/Info.plist" <<PLIST
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 Melody Alpha. MIT License.</string>
     <key>SUFeedURL</key>
-    <string>$SU_FEED_URL</string>
+    <string>${SU_FEED_URL}</string>
     <key>SUPublicEDKey</key>
-    <string>$SU_PUBLIC_ED_KEY</string>
+    <string>${SU_PUBLIC_ED_KEY}</string>
     <key>SUEnableAutomaticChecks</key>
     <true/>
 </dict>
@@ -143,41 +143,41 @@ cat >"$CONTENTS_DIR/Info.plist" <<PLIST
 PLIST
 
 # 应用图标：assets/icons/app-icon.png → AppIcon.icns
-ICON_SOURCE="$ROOT_DIR/assets/icons/app-icon.png"
-if [[ -f "$ICON_SOURCE" ]]; then
+ICON_SOURCE="${ROOT_DIR}/assets/icons/app-icon.png"
+if [[ -f "${ICON_SOURCE}" ]]; then
     echo "==> 生成 AppIcon.icns"
     ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
-    mkdir -p "$ICONSET_DIR"
+    mkdir -p "${ICONSET_DIR}"
     for size in 16 32 128 256 512; do
         double=$((size * 2))
-        sips -z "$size" "$size" "$ICON_SOURCE" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
-        sips -z "$double" "$double" "$ICON_SOURCE" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+        sips -z "${size}" "${size}" "${ICON_SOURCE}" --out "${ICONSET_DIR}/icon_${size}x${size}.png" >/dev/null
+        sips -z "${double}" "${double}" "${ICON_SOURCE}" --out "${ICONSET_DIR}/icon_${size}x${size}@2x.png" >/dev/null
     done
-    if iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns" >/dev/null; then
+    if iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns" >/dev/null; then
         echo "    AppIcon.icns 已生成"
     else
         echo "    警告：iconutil 生成 .icns 失败，继续使用默认图标" >&2
     fi
-    rm -rf "$(dirname "$ICONSET_DIR")"
+    rm -rf "$(dirname "${ICONSET_DIR}")"
 fi
 
 echo "==> ad-hoc 签名（UNUserNotificationCenter 的签名门槛）"
-codesign --force --deep --sign - "$APP_DIR"
-codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+codesign --force --deep --sign - "${APP_DIR}"
+codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 
 echo "==> 校验 Info.plist 关键键值"
 PLIST_BUDDY="/usr/libexec/PlistBuddy"
 for key in CFBundleIdentifier CFBundleName CFBundleShortVersionString SUFeedURL; do
-    value="$("$PLIST_BUDDY" -c "Print :$key" "$CONTENTS_DIR/Info.plist")"
-    echo "    $key = $value"
+    value="$("${PLIST_BUDDY}" -c "Print :${key}" "${CONTENTS_DIR}/Info.plist")"
+    echo "    ${key} = ${value}"
 done
 
-APP_SIZE="$(du -sh "$APP_DIR" | cut -f1)"
-APP_SIZE_KB="$(du -sk "$APP_DIR" | cut -f1)"
-APP_BIN_BYTES="$(stat -f%z "$MACOS_DIR/$EXECUTABLE_NAME")"
+APP_SIZE="$(du -sh "${APP_DIR}" | cut -f1)"
+APP_SIZE_KB="$(du -sk "${APP_DIR}" | cut -f1)"
+APP_BIN_BYTES="$(stat -f%z "${MACOS_DIR}/${EXECUTABLE_NAME}")"
 echo
-echo "✅ 打包完成：$APP_DIR（$APP_SIZE / $APP_SIZE_KB KB，$PROFILE 构建）"
-echo "   可执行文件：$APP_BIN_BYTES bytes"
+echo "✅ 打包完成：${APP_DIR}（${APP_SIZE} / ${APP_SIZE_KB} KB，${PROFILE} 构建）"
+echo "   可执行文件：${APP_BIN_BYTES} bytes"
 echo "   体积与空闲内存基线：./scripts/measure-macos-app.sh"
-echo "   启动命令：open \"$APP_DIR\""
+echo "   启动命令：open \"${APP_DIR}\""
 echo "   注意：首次启动请在「系统设置 → 隐私与安全性」允许本机 ad-hoc 签名的应用。"

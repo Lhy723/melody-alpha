@@ -95,7 +95,24 @@ jobs:
           key: macos-latest-package
 
       - name: Check shell script syntax
-        run: bash -n scripts/bundle-macos.sh scripts/measure-macos-app.sh
+        run: |
+          set -euo pipefail
+          # 用 runner 的 /bin/bash（macOS 上仍是 3.2）做语法检查：本地 homebrew bash 5
+          # 会把不少 3.2 的坑放过，这里的失败才是 CI 真实的失败。
+          /bin/bash -n scripts/bundle-macos.sh scripts/measure-macos-app.sh
+
+          # 守卫：`$VAR` 紧跟非 ASCII 字符（如全角括号「）」，或中文标点）时，
+          # bash 3.2 会把这些字节吞进变量名，运行期报
+          #   `bundle-macos.sh: line 72: PROFILE）: unbound variable`
+          # （实测踩过：本地 bash 5 正常、CI 直接死在第一步）。
+          # 规则：变量后接非 ASCII 字符时一律写 ${VAR}。
+          if perl -ne 'exit 1 if /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/' scripts/*.sh; then
+            echo "OK: no bare \$VAR immediately followed by a non-ASCII character"
+          else
+            echo "ERROR: 变量后接非 ASCII 字符时请写 \${VAR}：" >&2
+            perl -ne 'print "$ARGV:$.: $_" if /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/' scripts/*.sh >&2
+            exit 1
+          fi
 
       - name: Bundle .app
         run: ./scripts/bundle-macos.sh
