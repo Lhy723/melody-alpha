@@ -75,7 +75,11 @@ jobs:
   package-macos:
     name: Package (macOS .app)
     needs: check-and-test
-    runs-on: macos-latest
+    # 显式固定镜像而不是 `macos-latest`：别名会随 GitHub 升级镜像而漂移，
+    # 且实测 `macos-latest`（arm64 池）在高峰期会长时间拿不到机器，
+    # 15 分钟后以 `The job was not acquired by Runner of type hosted` 被取消；
+    # 显式标签申请到的是可预期的镜像与容量池。macos-14 已于 2026-11 退役。
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - name: Checkout
