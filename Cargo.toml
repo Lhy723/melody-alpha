@@ -2,10 +2,14 @@
 resolver = "2"
 members = [
     "crates/melody-plugin-api",
+    "crates/melody-plugin-sdk",
     "crates/melody-core",
     "crates/melody-plugin-host",
     "crates/melody-app",
 ]
+# 示范插件是**独立工作区**（`plugins/`）：它们只编译到 `wasm32-unknown-unknown`，
+# 宿主的 fmt / clippy / test 不应该把它们编进本机目标。
+exclude = ["plugins"]
 
 [workspace.package]
 version = "0.1.0"

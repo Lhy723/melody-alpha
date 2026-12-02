@@ -57,6 +57,11 @@ jobs:
           rustc --version
           cargo --version
 
+      # 示范插件只编译到 wasm32：端到端测试会在测试进程里真实执行
+      # `cargo build --target wasm32-unknown-unknown`，因此这个目标必须预装。
+      - name: Install wasm32 target (example plugins)
+        run: rustup target add wasm32-unknown-unknown
+
       - name: Cache cargo & target
         uses: Swatinem/rust-cache@v2
         with:
@@ -65,6 +70,17 @@ jobs:
 
       - name: cargo fmt --check
         run: cargo fmt --check
+
+      # plugins/ 是独立工作区（见 plugins/Cargo.toml），需要用 --manifest-path
+      # 单独检查；否则插件代码永远进不了 CI。
+      - name: cargo fmt --check (example plugins)
+        run: cargo fmt --all --manifest-path plugins/Cargo.toml --check
+
+      - name: cargo clippy (example plugins -> wasm32)
+        run: cargo clippy --all --manifest-path plugins/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+      - name: cargo test (example plugins unit tests)
+        run: cargo test --manifest-path plugins/Cargo.toml
 
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

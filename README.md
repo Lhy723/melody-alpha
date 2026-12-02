@@ -24,7 +24,9 @@
 - **系统集成与极致轻量化**：
   - 系统托盘常驻（`gpui-tray`）、原生系统通知（macOS `UNUserNotificationCenter` / Windows WinRT Toast，未打包时优雅降级为应用内 Toast）、自动更新（`mock-updater` 离线演示 + 可选 `updater-velopack` 生产后端）；
   - Release Profile 深度瘦身（`opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`）：macOS `.app` 实测约 **14.9 MB**（含 Wasmtime 微内核），空闲 CPU **0.0%**，冷启动约 **313 ms**。
-- **WASM 微内核插件平台（PL-1 ~ PL-3）**：`plugin.toml` 清单 + 分层声明式 UI（`ViewNode`）+ 跨插件能力总线；插件运行在 `melody-plugin-host` 的 Wasmtime 沙箱内，支持运行期热加载 / 热重载 / 卸载，单插件 trap、panic 或死循环（fuel 耗尽）只让它自己进入 `Faulted`，宿主照常运行；`host:kv` / `host:fs` / `host:http` / `host:notifications` / `host:bus` / `host:settings` 全部按 `PermissionSpec` 校验。
+- **WASM 微内核插件平台（PL-1 ~ PL-4）**：`plugin.toml` 清单 + 分层声明式 UI（`ViewNode`）+ 跨插件能力总线；插件运行在 `melody-plugin-host` 的 Wasmtime 沙箱内，支持运行期热加载 / 热重载 / 卸载，单插件 trap、panic 或死循环（fuel 耗尽）只让它自己进入 `Faulted`，宿主照常运行；`host:kv` / `host:fs` / `host:http` / `host:notifications` / `host:bus` / `host:settings` 全部按 `PermissionSpec` 校验。
+  - 插件侧用 `melody-plugin-sdk` 写纯 Rust（`cargo build --target wasm32-unknown-unknown` 一份产物跨 macOS / Windows）；
+  - `plugins/` 内含两份示范插件：**本地文档库**（`fs` 读写 + `markdown-preview` 预览 + `ViewNode::Canvas` 关联图，导出 `notes.list/search/create/read`）与**联动助手**（独立 Icon Rail + 设置项，通过 `host:bus` 动态发现并调用文档库的能力），`./scripts/build-example-plugins.sh` 一键构建并安装到 `<config_root>/plugins/`。
 - **严格工程纪律**：工作区强制 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`，配置写入采用 `.tmp + fsync + rename` 原子落盘，损坏配置自动备份为 `config.json.bak`。
 
 ## 目录结构
@@ -33,10 +35,15 @@
 melody-alpha/
 ├── crates/
 │   ├── melody-plugin-api/  # 插件纯数据协议：清单/设置 Schema/能力契约/声明式 UI（零 GPUI、零 Wasmtime）
+│   ├── melody-plugin-sdk/  # 插件侧薄 SDK：Plugin trait、host:* 能力封装、UI 语法糖、WASM 导出宏
 │   ├── melody-core/        # 纯 Rust 配置模型、原子持久化、插件发现与能力总线、通知与更新服务
 │   ├── melody-plugin-host/ # WASM 微内核运行时：Wasmtime 沙箱、热插拔、Host API 权限桥接
 │   └── melody-app/         # GPUI 桌面壳层、主题桥接、动效系统、命令面板、菜单与全部视图
+├── plugins/                # 示范插件（独立工作区，只编译到 wasm32-unknown-unknown）
+│   ├── example-notes/      # 本地 Markdown 文档库：fs 读写 + 搜索 + 新建 + 原生预览 + 关联画布
+│   └── example-assistant/  # 联动助手：host:bus 动态发现并调用文档库的 notes.search / notes.create
 ├── scripts/
+│   ├── build-example-plugins.sh # 构建两份示范插件并安装到 <config_root>/plugins/
 │   ├── bundle-macos.sh     # macOS .app 组装 + Info.plist + ad-hoc 签名
 │   ├── measure-macos-app.sh# macOS 体积与空闲 phys_footprint / CPU 基线采集
 │   └── package-windows.ps1 # Windows x86_64 便携版目录 + .zip 打包与 SHA-256 校验
@@ -63,6 +70,22 @@ cargo run -p melody-app
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+```
+
+### 示范插件（独立工作区）
+
+```bash
+# 构建两份示范插件（Rust → wasm32-unknown-unknown）并安装到 <config_root>/plugins/
+# 可用 --config-dir DIR 指定临时配置目录，--build-only 只构建不安装
+./scripts/build-example-plugins.sh
+
+# 插件工作区自己的格式 / 静态检查 / 单测（需 wasm32 目标：rustup target add wasm32-unknown-unknown）
+cargo fmt --all --manifest-path plugins/Cargo.toml --check
+cargo clippy --all --manifest-path plugins/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo test --manifest-path plugins/Cargo.toml
+
+# 真实 .wasm 端到端（测试进程内会重新构建两份插件）
+cargo test -p melody-plugin-host --test example_plugins
 ```
 
 ### 打包与基线复测

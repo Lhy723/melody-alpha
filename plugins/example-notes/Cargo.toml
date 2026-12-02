@@ -1,0 +1,18 @@
+[package]
+name = "example-notes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# 插件产物必须是 cdylib：只有它才会导出 `plugin_*` 符号与线性内存。
+crate-type = ["cdylib"]
+
+[dependencies]
+melody-plugin-sdk = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

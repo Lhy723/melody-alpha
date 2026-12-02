@@ -1,0 +1,57 @@
+id = "melody.assistant"
+name = "联动助手"
+version = "0.1.0"
+description = "通过能力总线发现并调用其他插件的工具：搜索本地文档库、把主题保存成文档"
+entry = "plugin.wasm"
+
+[navigation]
+icon = "sparkles"
+label = "联动助手"
+order = 110
+
+[permissions]
+fs_read = false
+fs_write = false
+http_domains = []
+kv = false
+notifications = false
+process_exec = false
+# 只允许调用文档库插件的能力。目标插件 id 仍然是**动态发现**来的
+# （`host:bus` 的 `list_capabilities`），这里只是权限白名单。
+bus_invoke = ["melody.notes"]
+
+[[settings]]
+type = "text"
+key = "model"
+label = "模型名称"
+description = "仅用于界面展示与文档标题，插件本身不发起网络请求"
+default = "melody-default"
+
+[[settings]]
+type = "secret"
+key = "api_key"
+label = "API Key"
+description = "掩码保存；示范插件不联网，因此不会使用这个值"
+default = ""
+
+[[settings]]
+type = "text"
+key = "prefix"
+label = "默认保存前缀"
+description = "「保存为文档」时拼在标题前面"
+default = "AI 笔记"
+
+[[exports]]
+method = "assistant.tools"
+title = "列出可用工具"
+description = "返回能力总线上发现的工具清单（含是否已授权）"
+
+[[exports]]
+method = "assistant.compose"
+title = "联动创建文档"
+description = "把标题转发给文档库插件创建一篇 Markdown 文档"
+
+[exports.input_schema]
+type = "object"
+[exports.input_schema.properties.title]
+type = "string"

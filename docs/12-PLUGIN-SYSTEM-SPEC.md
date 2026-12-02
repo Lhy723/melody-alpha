@@ -128,9 +128,12 @@ description = "在指定目录创建一篇新 Markdown 文档"
 - 新建 `plugins/example-notes`（Rust → `.wasm`）：管理授权目录下的 Markdown 文档，提供文件列表 + `markdown-preview` 预览 + 新建/搜索界面，向能力总线导出 `notes.list`、`notes.search`、`notes.create`、`notes.read`。
 - 新建 `plugins/example-assistant`（Rust → `.wasm`）：带独立 Icon Rail 页面与设置项，通过 `host:bus` 动态拉取工具清单并真实调用 `example-notes` 的 `notes.search` 与 `notes.create`，验证**热插拔 + 统一设置 + 跨插件联动 + 声明式 UI + 矢量画布**完整闭环。
 
+> **PL-4 交付说明**：插件侧薄封装落在 `crates/melody-plugin-sdk`（见 §6），示范插件在独立的 `plugins/` 工作区（根 `Cargo.toml` 用 `exclude = ["plugins"]` 隔离，只编译到 `wasm32-unknown-unknown`），一键构建/安装脚本为 `scripts/build-example-plugins.sh`，端到端测试为 `crates/melody-plugin-host/tests/example_plugins.rs`（在测试里真实构建两份 `.wasm` 再走完整生命周期）。
+
 ## 4. 验收红线
 
 - 每张卡完成后独立 commit，零 `unsafe`、零 `unwrap`/`expect`；
+  - 唯一例外（PL-4）：`crates/melody-plugin-sdk` 的 `src/ffi.rs` —— Rust 没有任何安全的 `extern "C"` 调用方式，WASM 插件要调宿主能力就绕不开它。该 crate 因此不继承 workspace 的 `forbid(unsafe_code)`，改为 crate 级 `deny` + 仅 `ffi` 模块内 `allow`，并把全部导入调用收敛在单个 `call_raw` 里；其余所有 crate 仍是 workspace 级 `forbid`。
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；
 - `CapabilityBus`、权限路径防穿越、`SettingField` 校验、`ViewNode` 序列化、WASM 崩溃隔离均有自动化单测；
 - 空闲态 CPU 保持 `0.0%`，macOS / Windows 双平台 CI 持续通过。
@@ -208,3 +211,67 @@ description = "在指定目录创建一篇新 Markdown 文档"
 4. 提供一键构建并安装示范插件到 `<config_root>/plugins/` 的脚本（如 `scripts/build-example-plugins.sh`）及端到端集成测试（在临时目录编译/加载两份真实 `.wasm`，验证设置变更、UI 渲染、热重载与 `example-assistant -> example-notes` 跨插件调用全绿）。
 5. 跑通 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`，确保 macOS / Windows CI 全绿。
 ```
+
+## 6. 插件 SDK（`crates/melody-plugin-sdk`）与示范插件落位
+
+### 6.1 为什么需要 SDK
+
+`melody-plugin-api` 是协议，`melody-plugin-host` 是宿主运行时；插件作者还差一层「把 trait 实现粘成 8 个 WASM 导出」的胶水。SDK 就是这层胶水，且只依赖 `melody-plugin-api` + `serde` / `serde_json`：
+
+```rust
+use melody_plugin_sdk::{export_plugin, ui, Context, Plugin, ViewNode};
+
+#[derive(Default)]
+struct Hello;
+
+impl Plugin for Hello {
+    fn render(&mut self, context: &Context) -> ViewNode {
+        ui::vstack(vec![ui::heading("你好"), ui::muted(context.setting_text("name"))])
+    }
+}
+
+export_plugin!(Hello);
+```
+
+| 模块 | 职责 |
+| --- | --- |
+| `plugin` | `Plugin` trait（`on_start` / `render` / `dispatch` / `on_settings_changed` / `invoke` / `on_stop`）与 `CapabilityError` |
+| `context` | 解析宿主调用信封（`settings` / `payload.event` / `method` / `params` / `caller`） |
+| `host` | `host:kv` / `host:fs` / `host:bus` / `host:settings` / `host:notifications` 的安全封装（信封拆包 + 缓冲区扩容重试 + `code` 透传） |
+| `entry` | 线性内存缓冲（in/out 各一块，原地复用、零泄漏）、插件状态槽、8 个导出的实现 |
+| `ui` | `ViewNode` 语法糖（`vstack` / `card` / `input` / `list` / `markdown_preview` / `canvas` …），颜色一律 `ColorToken` |
+| `ffi` | 唯一的 `unsafe` 世界边界：`host:*` 导入声明 |
+
+**内存约定**：宿主每次调用的顺序是 `plugin_alloc(len)` → 写上下文 → `plugin_*` → 读返回值 → `plugin_dealloc`。SDK 用两块 `Vec<u8>` 承接，`plugin_alloc` 按需扩容并返回裸指针，`plugin_dealloc` 是 no-op（下次原地复用），因此长时间运行的界面不会泄漏线性内存。
+
+**节点 id 约束**：`ViewNode` 的交互 id / 列表项 id / 画布 `hit_id` 只能是 ASCII（`[A-Za-z0-9-_.:]`），而文件名可以含中文与空格 —— 插件必须在渲染时建立「节点 id → 业务 id」映射，事件回来时再翻译。两个示范插件都按这个模式实现（`note-{index}` / `graph-{index}` / `hit-{index}`）。
+
+### 6.2 示范插件
+
+| 目录 | 插件 id | 权限 | 导出能力 |
+| --- | --- | --- | --- |
+| `plugins/example-notes` | `melody.notes` | `fs_read` / `fs_write` / `kv` | `notes.list` / `notes.search` / `notes.create` / `notes.read` |
+| `plugins/example-assistant` | `melody.assistant` | `bus_invoke = ["melody.notes"]` | `assistant.tools` / `assistant.compose` |
+
+- `melody.notes`：`Path` 设置项（同时是 `fs` 授权根）+ 模板 + 关联图开关；UI 是「文件列表 + 搜索框 + 新建表单 + 原生 `markdown-preview` 预览 + `ViewNode::Canvas` 关联图（`[[wiki-link]]`）」。所有 I/O 走 `host:fs`，`fs` 的 `root` 下标通过 `host::fs::root_index(配置目录)` 解析，避免用户换目录后读写到旧的授权根。
+- `melody.assistant`：独立 Icon Rail 入口（`sparkles`）、模型名 / `Secret` API Key / 保存前缀三个设置项；每次渲染都调 `host:bus` 的 `list_capabilities()` 展示工具清单，「搜索文档」「保存为文档」按 `method` 动态挑出目标插件 id 再 `invoke`，用返回的 `score` 画命中强度柱状图。`assistant.compose` 还能被宿主或第三方插件调用，形成 `宿主 → assistant → notes` 三段链路。
+
+### 6.3 构建与验收
+
+```bash
+# 一键构建并安装到 <config_root>/plugins/（macOS 默认 ~/Library/Application Support/melody-alpha）
+./scripts/build-example-plugins.sh
+./scripts/build-example-plugins.sh --config-dir /tmp/melody-dev --build-only
+
+# 构件级别的检查（plugins/ 是独立工作区）
+cargo fmt --all --manifest-path plugins/Cargo.toml --check
+cargo clippy --all --manifest-path plugins/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo test --manifest-path plugins/Cargo.toml            # 插件内部逻辑单测（宿主目标）
+cargo test -p melody-plugin-host --test example_plugins  # 真实 .wasm 端到端
+```
+
+`example_plugins` 的三条测试分别覆盖：
+
+1. `notes_plugin_renders_events_and_capabilities_from_real_wasm`：列表 / 搜索 / 新建表单 / `markdown-preview`（内容来自磁盘）/ 关联画布（`[[wiki-link]]` 连线、`hit_id` 回传后打开对应文档）/ 四个能力在总线上真实可调用；
+2. `settings_change_and_hot_reload_keep_the_plugin_alive`：设置变更（换授权目录）立即反映到视图、`stop → load → start` 热重载后能力重新注册、`kv` 里的「上次打开文档」在重启后恢复；
+3. `assistant_discovers_and_calls_notes_through_the_capability_bus`：动态工具发现 → `notes.search` → `notes.create`（断言磁盘上真实出现文件）→ `宿主 → assistant.compose → notes.create` 三段链路。

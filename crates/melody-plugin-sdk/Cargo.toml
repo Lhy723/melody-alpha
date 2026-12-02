@@ -1,0 +1,24 @@
+[package]
+name = "melody-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+melody-plugin-api = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# 插件 SDK 是唯一需要手写 WASM 导入的世界边界（Rust 语言层面没有安全的
+# `extern "C"` 调用方式），因此这里**不继承 workspace 的 `forbid(unsafe_code)`**，
+# 而是把红线收紧为 `deny`，并只在 `src/ffi.rs` 里放一处带注释的 `allow`。
+# 其余 lint 与 workspace 完全一致，`unsafe` 也不可能溜到 ffi 之外的模块。
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"

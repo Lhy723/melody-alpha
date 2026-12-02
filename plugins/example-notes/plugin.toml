@@ -1,0 +1,80 @@
+id = "melody.notes"
+name = "本地文档库"
+version = "0.1.0"
+description = "类 Obsidian 的本地 Markdown 知识库：文件列表、正文搜索、新建文档、原生 Markdown 预览与文档关联图"
+entry = "plugin.wasm"
+
+[navigation]
+icon = "book-open"
+label = "文档库"
+order = 100
+
+[permissions]
+fs_read = true
+fs_write = true
+http_domains = []
+kv = true
+notifications = false
+process_exec = false
+bus_invoke = []
+
+# `Path` 字段既是设置项，也是 `host:fs` 的授权根目录：
+# 用户在设置页选中目录后，宿主会把它写进 `AppConfig::plugins.authorized_dirs`。
+[[settings]]
+type = "path"
+key = "root"
+label = "文档目录"
+description = "插件只在这个目录内读写 Markdown 文件；留空表示尚未选择"
+directory = true
+default = ""
+
+[[settings]]
+type = "text"
+key = "template"
+label = "新建文档模板"
+description = "新建文档时的初始内容，`{title}` 会被替换成标题"
+default = "# {title}\n\n"
+
+[[settings]]
+type = "bool"
+key = "show_graph"
+label = "显示文档关联图"
+description = "用 `[[wiki-link]]` 语法展示文档之间的引用关系"
+default = true
+
+[[exports]]
+method = "notes.list"
+title = "列出文档"
+description = "列出授权目录下的全部 Markdown 文档"
+
+[[exports]]
+method = "notes.search"
+title = "搜索文档"
+description = "按关键词搜索文件名与正文内容，返回命中片段"
+
+[exports.input_schema]
+type = "object"
+[exports.input_schema.properties.query]
+type = "string"
+
+[[exports]]
+method = "notes.create"
+title = "创建文档"
+description = "在授权目录下新建一篇 Markdown 文档（同名时自动追加序号）"
+
+[exports.input_schema]
+type = "object"
+[exports.input_schema.properties.title]
+type = "string"
+[exports.input_schema.properties.content]
+type = "string"
+
+[[exports]]
+method = "notes.read"
+title = "读取文档"
+description = "读取一篇 Markdown 文档的全文"
+
+[exports.input_schema]
+type = "object"
+[exports.input_schema.properties.name]
+type = "string"
