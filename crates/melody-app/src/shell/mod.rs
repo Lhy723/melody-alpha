@@ -9,6 +9,7 @@
 pub mod icon_rail;
 pub mod sidebar;
 pub mod titlebar;
+pub mod window_controls;
 pub mod workspace_shell;
 
 use std::{cell::Cell, rc::Rc, time::Instant};
@@ -580,6 +581,12 @@ impl ShellView {
                 self.open_settings_entry(SettingsEntry::Shortcuts, cx);
             }
             CommandId::OpenSettingsAbout => self.open_settings_entry(SettingsEntry::About, cx),
+            CommandId::OpenSettingsConfigIo => {
+                self.open_settings_entry(SettingsEntry::ConfigImportExport, cx);
+            }
+            CommandId::OpenSettingsReset => {
+                self.open_settings_entry(SettingsEntry::ResetAndCleanup, cx);
+            }
             CommandId::ToggleSidebar => self.toggle_sidebar(cx),
             CommandId::ThemeLight => self.set_theme_mode(ThemeMode::Light, window, cx),
             CommandId::ThemeDark => self.set_theme_mode(ThemeMode::Dark, window, cx),
@@ -953,6 +960,8 @@ impl Render for ShellView {
                 palette,
                 motion_enabled,
                 drag_state: self.drag_state.clone(),
+                // Windows 才自绘窗口按钮；macOS 保持系统红绿灯（零回归）。
+                window_controls: window_controls::controls_for_platform(),
             })
             .when_some(command_palette, |this, palette| this.child(palette))
     }
@@ -1199,6 +1208,25 @@ mod tests {
         assert!(
             render_impl.contains("sidebar_motion.value_at"),
             "侧栏宽度必须由可打断插值状态机采样"
+        );
+    }
+
+    #[test]
+    fn window_controls_are_mounted_only_where_the_system_draws_none() {
+        // macOS 由系统在左上角画红绿灯，DOM 里不能多出任何窗口按钮节点；
+        // Windows 才把自绘按钮挂到顶栏最右侧。模块本身保持全平台编译。
+        assert!(
+            include_str!("mod.rs").contains("window_controls::controls_for_platform()"),
+            "窗口控制按钮必须走单一挂载点 controls_for_platform()"
+        );
+        assert!(
+            include_str!("window_controls.rs").contains("cfg!(target_os = \"windows\").then("),
+            "controls_for_platform() 必须按平台判定是否挂载"
+        );
+        assert_eq!(
+            crate::shell::window_controls::controls_for_platform().is_some(),
+            cfg!(target_os = "windows"),
+            "只有 Windows 才自绘窗口控制按钮"
         );
     }
 

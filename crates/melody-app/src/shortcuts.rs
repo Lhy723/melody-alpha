@@ -274,7 +274,7 @@ pub static SHORTCUT_SPECS: [ShortcutSpec; 15] = [
         id: "open-command-palette",
         group: ShortcutGroup::Efficiency,
         title: "命令面板",
-        description: "打开全局命令面板（弹窗将在后续卡片挂载）",
+        description: "打开全局命令面板",
         mac_keystroke: Some("cmd-k"),
         other_keystroke: Some("ctrl-k"),
         action: ShortcutAction::OpenCommandPalette,
@@ -430,6 +430,38 @@ pub fn filter_shortcuts(query: &str) -> Vec<&'static ShortcutSpec> {
         .collect()
 }
 
+/// 侧栏「折叠 / 展开」提示里的键位括号：macOS `(⌘B)`，非 macOS `(Ctrl+B)`。
+///
+/// 键位仍然只有 [`SHORTCUT_SPECS`] 一份（通过 [`ShortcutSpec::keycaps`] 渲染），
+/// 侧栏顶栏与折叠态顶栏的 Tooltip 只拼前缀文案，不另写一份快捷键。
+pub fn sidebar_toggle_hint() -> String {
+    let keycaps = SHORTCUT_SPECS
+        .iter()
+        .find(|spec| spec.id == "toggle-sidebar")
+        .map(ShortcutSpec::keycaps)
+        .unwrap_or_default();
+    if keycaps.is_empty() {
+        String::new()
+    } else {
+        format!("({})", keycaps.join(""))
+    }
+}
+
+/// 侧栏折叠 / 展开按钮的 Tooltip 文案（按平台显示键位）。
+pub fn sidebar_toggle_tooltip(collapsed: bool) -> String {
+    let action = if collapsed {
+        "展开侧边栏"
+    } else {
+        "折叠侧边栏"
+    };
+    let hint = sidebar_toggle_hint();
+    if hint.is_empty() {
+        action.to_string()
+    } else {
+        format!("{action} {hint}")
+    }
+}
+
 /// 把 keystroke 字符串拆成键帽文案。
 ///
 /// `keycap_labels("cmd-shift-d", true)` → `["⌘", "⇧", "D"]`；
@@ -506,8 +538,47 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        filter_shortcuts, keycap_labels, search_terms, ShortcutGroup, ShortcutSpec, SHORTCUT_SPECS,
+        filter_shortcuts, keycap_labels, search_terms, sidebar_toggle_hint, sidebar_toggle_tooltip,
+        ShortcutGroup, ShortcutSpec, SHORTCUT_SPECS,
     };
+
+    #[test]
+    fn descriptions_describe_shipped_behaviour_only() {
+        // 命令面板已在 N2 挂载完成，说明里再写「后续卡片挂载」会误导用户。
+        for spec in SHORTCUT_SPECS.iter() {
+            for stale in ["后续", "待接入", "尚未", "TODO", "占位", "暂不"] {
+                assert!(
+                    !spec.description.contains(stale),
+                    "{} 的说明里还有过时的占位描述（{stale}）：{}",
+                    spec.id,
+                    spec.description
+                );
+            }
+        }
+        let palette = SHORTCUT_SPECS
+            .iter()
+            .find(|spec| spec.id == "open-command-palette")
+            .unwrap_or_else(|| panic!("快捷键表缺少命令面板条目"));
+        assert_eq!(palette.description, "打开全局命令面板");
+    }
+
+    #[test]
+    fn sidebar_hint_follows_the_platform_keycaps() {
+        // 侧栏折叠提示的键位与快捷键表同源：macOS `(⌘B)`，非 macOS `(Ctrl+B)`。
+        let hint = sidebar_toggle_hint();
+        if cfg!(target_os = "macos") {
+            assert_eq!(hint, "(⌘B)");
+        } else {
+            assert_eq!(hint, "(Ctrl+B)");
+        }
+
+        assert_eq!(sidebar_toggle_tooltip(true), format!("展开侧边栏 {hint}"));
+        assert_eq!(sidebar_toggle_tooltip(false), format!("折叠侧边栏 {hint}"));
+        // 不得再出现写死的 macOS 键位符号（Windows 上那是错误的提示）。
+        if !cfg!(target_os = "macos") {
+            assert!(!sidebar_toggle_tooltip(false).contains('⌘'));
+        }
+    }
 
     #[test]
     fn every_spec_has_a_unique_id() {

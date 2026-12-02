@@ -3,7 +3,8 @@
 //! 三个分组：
 //!
 //! 1. **配置文件**：`config.json` 的完整路径与配置版本，支持「复制路径」与
-//!    「在访达中显示」（后台线程拉起 `open -R`，绝不阻塞渲染线程）；
+//!    「在系统文件管理器中显示」（后台线程拉起 `open -R` / `explorer /select,`，
+//!    绝不阻塞渲染线程；按钮文案按平台显示「在访达中显示」/「在资源管理器中显示」）；
 //! 2. **导出配置**：一键把当前完整配置序列化成美化 JSON 复制到剪贴板；
 //! 3. **导入配置**：粘贴完整 JSON → [`parse_and_normalize_config`] 先校验并
 //!    钳制越界字段，非法输入只显示中文提示，**绝不**动现有配置。
@@ -33,8 +34,37 @@ use crate::settings::{
     apply_appearance, hint_line, setting_row, setting_row_stacked, settings_group,
 };
 
-/// 后台「在访达中显示」结果的轮询间隔。
+/// 后台「在文件管理器中显示」结果的轮询间隔。
 const REVEAL_POLL_INTERVAL: Duration = Duration::from_millis(30);
+
+/// 「在系统文件管理器中显示」的按钮文案（按平台显示系统叫法）。
+#[cfg(target_os = "macos")]
+pub const REVEAL_LABEL: &str = "在访达中显示";
+#[cfg(target_os = "windows")]
+pub const REVEAL_LABEL: &str = "在资源管理器中显示";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const REVEAL_LABEL: &str = "在文件管理器中显示";
+
+/// 定位成功的回执文案。
+#[cfg(target_os = "macos")]
+pub const REVEAL_SUCCESS: &str = "已在访达中定位配置文件";
+#[cfg(target_os = "windows")]
+pub const REVEAL_SUCCESS: &str = "已在资源管理器中定位配置文件";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const REVEAL_SUCCESS: &str = "已在文件管理器中定位配置文件";
+
+/// Windows 资源管理器「选中这个文件」的命令行参数：`/select,<path>`。
+///
+/// `/select,` 与路径之间**不能**有空格，否则 explorer 会把路径当成另一个
+/// 待打开的目录。路径一律加双引号：`C:\\Users\\Melody Name\\config.json`
+/// 这类带空格的路径不加引号会被 explorer 拆成两段参数。
+///
+/// 纯函数：不涉及子进程，因此在任何平台（包含 macOS 开发机）都能直接单测。
+// macOS 上这条分支不参与编译，函数只被 Windows 分支与单测使用。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
 
 /// 校验并归一一段完整配置 JSON。
 ///
@@ -52,8 +82,11 @@ pub fn parse_and_normalize_config(json: &str) -> Result<AppConfig, String> {
 
 /// 在系统文件管理器里定位配置文件。
 ///
-/// macOS 用 `open -R` 在访达中选中文件；其他平台给出明确的中文说明而不是
-/// 静默失败。调用方必须放到后台线程（这里会阻塞到子进程退出）。
+/// macOS 用 `open -R` 在访达中选中文件，Windows 用
+/// `explorer /select,<path>` 在资源管理器中选中文件；两者的退出码都不可靠
+/// （`explorer.exe` 成功时也经常返回 1），因此只把「进程拉不起来」当失败，
+/// 并把失败原因翻成中文。调用方统一放到后台线程执行（macOS 的 `open -R`
+/// 会阻塞到子进程退出）。
 fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -63,14 +96,23 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
             .status()
         {
             Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(format!("「在访达中显示」调用失败（退出码 {status}）")),
+            Ok(status) => Err(format!("「{REVEAL_LABEL}」调用失败（退出码 {status}）")),
             Err(error) => Err(format!("无法调用 open：{error}")),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // `explorer.exe` 成功时也常以 1 退出，退出码在这里不能当判据。
+        std::process::Command::new("explorer")
+            .arg(explorer_select_arg(path))
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法调用 explorer：{error}"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = path;
-        Err("当前平台暂不支持「在访达中显示」".to_string())
+        Err(format!("当前平台暂不支持「{REVEAL_LABEL}」"))
     }
 }
 
@@ -142,7 +184,7 @@ impl ConfigIoPage {
                 Ok(Ok(())) => {
                     let _ = this.update(cx, |page, cx| {
                         page.error = None;
-                        page.notice = Some(SharedString::from("已在访达中定位配置文件"));
+                        page.notice = Some(SharedString::from(REVEAL_SUCCESS));
                         cx.notify();
                     });
                     break;
@@ -159,7 +201,9 @@ impl ConfigIoPage {
                 Err(TryRecvError::Disconnected) => {
                     let _ = this.update(cx, |page, cx| {
                         page.notice = None;
-                        page.error = Some(SharedString::from("「在访达中显示」任务意外退出"));
+                        page.error = Some(SharedString::from(format!(
+                            "「{REVEAL_LABEL}」任务意外退出"
+                        )));
                         cx.notify();
                     });
                     break;
@@ -191,9 +235,11 @@ impl ConfigIoPage {
             Button::new("config-reveal-in-finder")
                 .outline()
                 .small()
-                .label("在访达中显示")
+                .label(REVEAL_LABEL)
                 .icon(Icon::new(IconName::FolderOpen).size_4())
-                .tooltip("在系统文件管理器中选中 config.json")
+                .tooltip(format!(
+                    "{REVEAL_LABEL}：在系统文件管理器中选中 config.json"
+                ))
                 .on_click(move |_, _, cx| {
                     let _ = page.update(cx, |page, cx| page.reveal_config(cx));
                 })
@@ -376,10 +422,52 @@ impl Render for ConfigIoPage {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_and_normalize_config;
+    use std::path::Path;
+
+    use super::{explorer_select_arg, parse_and_normalize_config, REVEAL_LABEL, REVEAL_SUCCESS};
     use melody_core::{
         AppConfig, SIDEBAR_OPACITY_MAX, SIDEBAR_OPACITY_MIN, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN,
     };
+
+    #[test]
+    fn explorer_select_argument_targets_the_exact_file() {
+        // `/select,` 与路径之间不能有空格，否则 explorer 会把路径当成另一个目录。
+        let plain = explorer_select_arg(Path::new(r"C:\Users\melody\config.json"));
+        assert_eq!(plain, "/select,\"C:\\Users\\melody\\config.json\"");
+        assert!(
+            plain.starts_with("/select,") && !plain.starts_with("/select, "),
+            "/select, 与路径之间不能有空格：{plain}"
+        );
+
+        // 带空格的路径必须整体加引号，否则会被 explorer 拆成两段参数。
+        let spaced = explorer_select_arg(Path::new(r"C:\Users\Melody Alpha\config.json"));
+        assert_eq!(spaced, "/select,\"C:\\Users\\Melody Alpha\\config.json\"");
+        assert!(
+            spaced.matches('"').count() == 2,
+            "路径必须恰好被一对双引号包住：{spaced}"
+        );
+
+        // 非 Windows 路径也能构造参数（纯函数，不读平台）。
+        assert_eq!(
+            explorer_select_arg(Path::new("/tmp/melody/config.json")),
+            "/select,\"/tmp/melody/config.json\""
+        );
+    }
+
+    #[test]
+    fn reveal_copy_is_localized_per_platform() {
+        // 按钮与回执文案必须说的是**当前平台**的文件管理器名字。
+        assert!(!REVEAL_LABEL.trim().is_empty());
+        assert!(!REVEAL_SUCCESS.trim().is_empty());
+        if cfg!(target_os = "macos") {
+            assert_eq!(REVEAL_LABEL, "在访达中显示");
+            assert!(REVEAL_SUCCESS.contains("访达"));
+        }
+        if cfg!(target_os = "windows") {
+            assert_eq!(REVEAL_LABEL, "在资源管理器中显示");
+            assert!(REVEAL_SUCCESS.contains("资源管理器"));
+        }
+    }
 
     #[test]
     fn valid_json_imports_every_group() {

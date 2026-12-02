@@ -1,7 +1,8 @@
 //! 最左侧固定宽度的 Icon Rail（52px）。
 //!
-//! 顶部 38px 是 macOS 红绿灯安全区，禁止放置任何可点击图标；中部是主导航，
-//! 底部是状态指示与用户头像。
+//! macOS 顶部 38px 是红绿灯安全区，禁止放置任何可点击图标；Windows 的窗口按钮
+//! 在右上角，顶部只留一条紧凑的拖动留白（见 [`TRAFFIC_LIGHT_SAFE_HEIGHT`]）。
+//! 中部是主导航，底部是状态指示与用户头像。
 
 use std::{cell::Cell, rc::Rc};
 
@@ -18,8 +19,16 @@ use crate::theme_bridge::ShellPalette;
 
 /// Icon Rail 固定宽度。
 pub const ICON_RAIL_WIDTH: Pixels = px(52.);
-/// 顶部为 macOS 红绿灯预留的安全区高度。
+/// 顶部拖动 / 红绿灯安全区高度。
+///
+/// macOS 的红绿灯占据窗口左上角，Rail 顶部必须让出整条 38px 顶栏的高度；
+/// Windows 的窗口按钮在右上角（见 [`crate::shell::window_controls`]），Rail
+/// 顶部只需要一条可供拖动的紧凑留白，否则导航图标会被白白压下去 38px。
+#[cfg(target_os = "macos")]
 pub const TRAFFIC_LIGHT_SAFE_HEIGHT: Pixels = px(38.);
+/// 非 macOS：紧凑顶部留白（仍可按住拖动窗口）。
+#[cfg(not(target_os = "macos"))]
+pub const TRAFFIC_LIGHT_SAFE_HEIGHT: Pixels = px(10.);
 
 /// Rail 上的主要入口图标（中文文案用作 Tooltip 与无障碍标签）。
 const RAIL_ENTRIES: [(ShellRoute, IconName, &str); 5] = [
@@ -82,7 +91,8 @@ impl RenderOnce for IconRail {
             // 把左侧玻璃和右侧区域劈开的竖线。
             .border_color(self.palette.rail_divider(self.collapsed))
             .text_color(self.palette.text)
-            // 红绿灯安全区：不放可点击图标，但仍可按住拖动窗口。
+            // 顶部安全区：不放可点击图标，但仍可按住拖动窗口。
+            // macOS = 38px 红绿灯避让，Windows = 10px 紧凑留白。
             .child(
                 drag_area("icon-rail-drag", self.drag_state.clone())
                     .h(TRAFFIC_LIGHT_SAFE_HEIGHT)

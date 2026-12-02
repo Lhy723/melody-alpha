@@ -235,7 +235,11 @@ pub struct FontChoice {
 }
 
 /// 字体下拉的内置选项。
-pub const FONT_CHOICES: [FontChoice; 5] = [
+///
+/// 前 5 项是 macOS 上最常见的选择（顺序与 id 保持不变，旧配置回照能命中）；
+/// 后两项补齐 Windows 的系统字体：`Microsoft YaHei UI` 就是 Windows 下
+/// 「系统默认」所映射的字族，方便用户从默认值切到具体字族而不必手输。
+pub const FONT_CHOICES: [FontChoice; 7] = [
     FontChoice {
         id: SYSTEM_FONT_ID,
         label: "系统默认",
@@ -255,6 +259,14 @@ pub const FONT_CHOICES: [FontChoice; 5] = [
     FontChoice {
         id: "Menlo",
         label: "Menlo",
+    },
+    FontChoice {
+        id: "Microsoft YaHei UI",
+        label: "Microsoft YaHei UI",
+    },
+    FontChoice {
+        id: "Segoe UI",
+        label: "Segoe UI",
     },
 ];
 
@@ -1090,6 +1102,32 @@ mod tests {
             FONT_CHOICES.iter().any(|font| font.id == SYSTEM_FONT_ID),
             "字体列表必须包含「系统默认」项"
         );
+    }
+
+    #[test]
+    fn font_choices_keep_the_macos_prefix_and_add_windows_families() {
+        // 兼容性：前 5 项的 id 与顺序不能动（旧配置里存的字体名必须仍能
+        // 命中下拉项，下拉的默认选中项也不能跑位）。
+        let ids: Vec<&str> = FONT_CHOICES.iter().map(|font| font.id).collect();
+        assert_eq!(
+            &ids[..5],
+            &[
+                SYSTEM_FONT_ID,
+                "PingFang SC",
+                "SF Pro",
+                "JetBrains Mono",
+                "Menlo"
+            ]
+        );
+        // Windows 常见字体：微软雅黑 UI 就是 Windows 下「系统默认」映射到的
+        // 字族（见 `melody-app::theme_bridge::WINDOWS_SYSTEM_UI_FONT`）。
+        for windows_font in ["Microsoft YaHei UI", "Segoe UI"] {
+            assert!(
+                ids.contains(&windows_font),
+                "字体列表缺少 Windows 字体：{windows_font}"
+            );
+            assert_eq!(font_label(windows_font), Some(windows_font));
+        }
     }
 
     #[test]

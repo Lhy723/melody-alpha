@@ -102,6 +102,10 @@ pub enum CommandId {
     OpenSettingsShortcuts,
     /// 打开「设置 → 关于」。
     OpenSettingsAbout,
+    /// 打开「设置 → 配置导入导出」。
+    OpenSettingsConfigIo,
+    /// 打开「设置 → 重置与清理」。
+    OpenSettingsReset,
     /// 折叠 / 展开侧边栏。
     ToggleSidebar,
     /// 切到浅色模式。
@@ -156,7 +160,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 22] = [
+pub static COMMANDS: [CommandItem; 24] = [
     CommandItem {
         id: CommandId::OpenLibrary,
         title: "资料空间",
@@ -235,6 +239,30 @@ pub static COMMANDS: [CommandItem; 22] = [
         subtitle: "版本信息、诊断与更新",
         category: CommandCategory::Navigation,
         keywords: &["about", "关于", "版本", "检查更新", "诊断"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsConfigIo,
+        title: "设置：配置导入导出",
+        subtitle: "定位 config.json、导出备份与粘贴导入",
+        category: CommandCategory::Navigation,
+        keywords: &["config", "import", "export", "配置", "导入", "导出", "备份"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsReset,
+        title: "设置：重置与清理",
+        subtitle: "恢复默认设置、清理本地缓存与诊断日志",
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "reset",
+            "cleanup",
+            "重置",
+            "清理",
+            "恢复默认",
+            "缓存",
+            "日志",
+        ],
         shortcut: None,
     },
     CommandItem {
@@ -871,6 +899,7 @@ mod tests {
         clamp_highlight, filter_commands, rendered_row_index, step_highlight, CommandCategory,
         CommandId, CommandItem, COMMANDS, PALETTE_RADIUS, PALETTE_WIDTH,
     };
+    use crate::settings::SettingsEntry;
 
     fn index_of(id: CommandId) -> usize {
         COMMANDS
@@ -936,6 +965,8 @@ mod tests {
             CommandId::OpenSettingsLayout,
             CommandId::OpenSettingsShortcuts,
             CommandId::OpenSettingsAbout,
+            CommandId::OpenSettingsConfigIo,
+            CommandId::OpenSettingsReset,
             CommandId::ToggleSidebar,
             CommandId::ThemeLight,
             CommandId::ThemeDark,
@@ -951,7 +982,56 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 22);
+        assert_eq!(COMMANDS.len(), 24);
+    }
+
+    #[test]
+    fn catalog_covers_every_settings_page() {
+        // `⌘K` / `Ctrl+K` 必须能直接跳到全部 8 个设置页（侧栏分组里的每一项）。
+        // 期望值逐一列出、并与 `SettingsEntry::ALL` 对账：新增设置页而忘了
+        // 补命令时，这里会先失败。
+        let expected = [
+            (SettingsEntry::General, "设置：常规"),
+            (SettingsEntry::Appearance, "设置：外观"),
+            (SettingsEntry::Notifications, "设置：通知"),
+            (SettingsEntry::LayoutAndTabs, "设置：布局与标签页"),
+            (SettingsEntry::Shortcuts, "设置：快捷键"),
+            (SettingsEntry::About, "设置：关于"),
+            (SettingsEntry::ConfigImportExport, "设置：配置导入导出"),
+            (SettingsEntry::ResetAndCleanup, "设置：重置与清理"),
+        ];
+        assert_eq!(expected.len(), SettingsEntry::ALL.len());
+        for entry in SettingsEntry::ALL {
+            assert!(
+                expected.iter().any(|(expected, _)| *expected == entry),
+                "测试表漏了设置页：{}（{}）",
+                entry.title(),
+                entry.key()
+            );
+        }
+
+        for (entry, title) in expected {
+            let matches: Vec<&'static CommandItem> = filter_commands(title, &COMMANDS)
+                .into_iter()
+                .map(|index| &COMMANDS[index])
+                .collect();
+            assert!(
+                matches
+                    .first()
+                    .is_some_and(|command| command.title == title),
+                "命令面板缺少「{title}」（设置页：{}）",
+                entry.title()
+            );
+        }
+        // 两条新增命令的 id 必须真的接通（执行逻辑在 `shell/mod.rs`）。
+        assert_eq!(
+            COMMANDS[index_of(CommandId::OpenSettingsConfigIo)].title,
+            "设置：配置导入导出"
+        );
+        assert_eq!(
+            COMMANDS[index_of(CommandId::OpenSettingsReset)].title,
+            "设置：重置与清理"
+        );
     }
 
     #[test]
@@ -1039,8 +1119,10 @@ mod tests {
             CommandId::OpenSettingsLayout,
             CommandId::OpenSettingsShortcuts,
             CommandId::OpenSettingsAbout,
+            CommandId::OpenSettingsConfigIo,
+            CommandId::OpenSettingsReset,
         ];
-        // 前六位按目录顺序就是六个设置页（同分 → 稳定排序保持目录顺序）。
+        // 前八位按目录顺序就是八个设置页（同分 → 稳定排序保持目录顺序）。
         let expected: Vec<usize> = settings_ids.iter().map(|id| index_of(*id)).collect();
         assert_eq!(&matched[..expected.len()], expected.as_slice());
     }
@@ -1116,8 +1198,8 @@ mod tests {
 
     #[test]
     fn highlight_is_clamped_when_the_result_set_shrinks() {
-        // 22 条时高亮在 5，查询缩小到 1 条：夹到 0，按 Enter 仍然有东西可执行。
-        assert_eq!(clamp_highlight(0, 22), Some(0));
+        // 24 条时高亮在 5，查询缩小到 1 条：夹到 0，按 Enter 仍然有东西可执行。
+        assert_eq!(clamp_highlight(0, 24), Some(0));
         assert_eq!(clamp_highlight(5, 2), Some(1));
         assert_eq!(clamp_highlight(usize::MAX, 1), Some(0));
         assert_eq!(clamp_highlight(3, 0), None, "空结果没有可执行的命令");
@@ -1128,11 +1210,12 @@ mod tests {
         let matched: Vec<&'static CommandItem> = COMMANDS.iter().collect();
         // 目录从「导航」开始：第一行前有一条分类标题。
         assert_eq!(rendered_row_index(&matched, 0), 1);
-        // 导航有 10 条命令：第 11 条（外观与视图的第一条）前又插一条标题。
-        assert_eq!(rendered_row_index(&matched, 9), 10);
-        assert_eq!(rendered_row_index(&matched, 10), 12);
-        // 工具与系统从第 18 条开始：前 10 条 + 8 条 + 两条标题。
-        assert_eq!(rendered_row_index(&matched, 18), 21);
+        // 导航有 12 条命令（4 个主路由 + 8 个设置页）：第 13 条（外观与视图
+        // 的第一条）前又插一条标题。
+        assert_eq!(rendered_row_index(&matched, 11), 12);
+        assert_eq!(rendered_row_index(&matched, 12), 14);
+        // 工具与系统从第 20 条开始：前 12 条 + 7 条 + 两条标题。
+        assert_eq!(rendered_row_index(&matched, 20), 23);
         // 过滤到只剩一个分类时只有一条标题。
         let subset = vec![&COMMANDS[index_of(CommandId::Quit)]];
         assert_eq!(rendered_row_index(&subset, 0), 1);

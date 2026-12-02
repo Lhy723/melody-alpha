@@ -23,6 +23,13 @@ use crate::theme_bridge::ShellPalette;
 /// 侧栏宽度低于这个值时不再渲染侧栏（完全收起）。
 const SIDEBAR_VISIBLE_MIN: f32 = 0.5;
 
+/// 右侧主列顶部的窗口带是否常驻。
+///
+/// Windows 的窗口控制按钮（最小化 / 最大化·还原 / 关闭）就挂在这条带子的
+/// 最右侧，必须无论侧栏展开还是折叠都随时可达；macOS 的红绿灯在左上角
+/// Icon Rail 顶部，这条带子只在折叠态出现，布局与像素保持零回归。
+pub const TITLEBAR_ALWAYS_VISIBLE: bool = cfg!(target_os = "windows");
+
 /// 三段式壳层。
 #[derive(IntoElement)]
 pub struct WorkspaceShell {
@@ -44,6 +51,11 @@ pub struct WorkspaceShell {
     pub collapse_progress: f32,
     /// 折叠态下主卡片左上角的“展开侧栏”入口。
     pub on_expand_sidebar: ClickHandler,
+    /// 右上角窗口控制按钮（最小化 / 最大化·还原 / 关闭）。
+    ///
+    /// 只有 Windows 会传入 `Some`：macOS 由系统在左上角画红绿灯，传入
+    /// `None` 时顶栏的子节点与像素完全不变（零回归）。
+    pub window_controls: Option<AnyElement>,
     /// 壳层调色板。
     pub palette: ShellPalette,
     /// 是否播放过渡动画（`reduce_motion == true` 时为 `false`）。
@@ -87,6 +99,7 @@ impl RenderOnce for WorkspaceShell {
                     self.motion_enabled,
                     self.drag_state.clone(),
                     self.on_expand_sidebar.clone(),
+                    self.window_controls,
                 )),
         )
     }
@@ -107,6 +120,7 @@ impl WorkspaceShell {
         motion_enabled: bool,
         drag_state: Rc<Cell<bool>>,
         on_expand_sidebar: ClickHandler,
+        window_controls: Option<AnyElement>,
     ) -> impl IntoElement {
         let card = v_flex()
             .id("melody-main-card")
@@ -138,36 +152,54 @@ impl WorkspaceShell {
 
         let column = v_flex().id("melody-main-column").size_full();
 
-        // 只要还「看起来折叠着」（进度 > 0）就保留顶栏占位，展开动画跑到
-        // 0px 时才真正卸载：两个方向的过渡都不会有 38px 的瞬时跳动。
-        if progress > f32::EPSILON {
+        // 顶栏是否常驻：Windows 的窗口控制按钮就在这条带子的最右侧，必须
+        // 无论侧栏展开 / 折叠都随时可达；macOS 的红绿灯在 Icon Rail 顶部，
+        // 这条带子只在折叠态才需要（行为与像素与之前完全一致）。
+        if TITLEBAR_ALWAYS_VISIBLE || progress > f32::EPSILON {
+            // 常驻顶栏（Windows）高度恒为 38px，否则按收起进度长出来。
+            let height_scale = if TITLEBAR_ALWAYS_VISIBLE {
+                1.0
+            } else {
+                progress
+            };
+
             // 拖动带在卡片上方：0..38px 是纯窗口 chrome，卡片从 38px 开始。
-            // 顶栏只在折叠态存在，高度跟着收起进度从 0 长到 38px，内容再用
+            // 顶栏在折叠态存在时高度跟着收起进度从 0 长到 38px，内容再用
             // [`animated_fade`] 轻柔浮现；`reduce_motion` 打开时原语直接返回
             // 原元素，零额外开销。
-            let titlebar = h_flex()
-                .h(TITLEBAR_HEIGHT * progress)
+            let mut titlebar = h_flex()
+                .h(TITLEBAR_HEIGHT * height_scale)
                 .w_full()
                 .flex_shrink_0()
                 .overflow_hidden()
                 .items_center()
                 // 与侧栏顶栏同一套 macOS 红绿灯避让量（约 0..76px），
                 // 否则红绿灯会压住展开按钮。
-                .pl(TITLEBAR_LEADING_PADDING)
-                .child(
-                    // 展开按钮归属侧栏（Sidebar）域，动效上跟随顶栏整体淡入。
+                .pl(TITLEBAR_LEADING_PADDING);
+
+            // 展开按钮只在真的收起时出现：Windows 上顶栏常驻，侧栏展开时
+            // 它是无效入口，不能继续占位。
+            if progress > f32::EPSILON {
+                // 展开按钮归属侧栏（Sidebar）域，动效上跟随顶栏整体淡入。
+                titlebar = titlebar.child(
                     Button::new("main-card-expand-sidebar")
                         .ghost()
                         .small()
                         .icon(Icon::new(IconName::PanelLeftOpen).size_4())
-                        .tooltip("展开侧边栏 (⌘B)")
+                        .tooltip(crate::shortcuts::sidebar_toggle_tooltip(true))
                         .on_click(move |event, window, cx| on_expand_sidebar(event, window, cx)),
-                )
-                .child(
-                    drag_area("melody-collapsed-window-drag", drag_state)
-                        .flex_1()
-                        .h_full(),
                 );
+            }
+
+            titlebar = titlebar.child(
+                drag_area("melody-collapsed-window-drag", drag_state)
+                    .flex_1()
+                    .h_full(),
+            );
+
+            // Windows：右上角窗口控制按钮紧贴窗口右边缘（系统标题栏位置）。
+            // macOS：`window_controls` 恒为 `None`，不会多出任何子节点。
+            let titlebar = titlebar.children(window_controls);
 
             column
                 .child(animated_fade(
@@ -178,6 +210,35 @@ impl WorkspaceShell {
                 .child(body)
         } else {
             column.child(body)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TITLEBAR_ALWAYS_VISIBLE;
+    use crate::shell::icon_rail::TRAFFIC_LIGHT_SAFE_HEIGHT;
+
+    #[test]
+    fn top_band_is_permanent_only_where_the_system_has_no_traffic_lights() {
+        // Windows 的窗口按钮挂在这条带子的最右侧，必须常驻；其余平台只在
+        // 折叠态出现（macOS 的红绿灯在 Icon Rail 顶部，主卡片不能被整体
+        // 压低 38px）。
+        assert_eq!(TITLEBAR_ALWAYS_VISIBLE, cfg!(target_os = "windows"));
+
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                TRAFFIC_LIGHT_SAFE_HEIGHT.as_f32(),
+                38.0,
+                "macOS 必须保留 38px 红绿灯安全区"
+            );
+        }
+        if cfg!(target_os = "windows") {
+            assert_eq!(
+                TRAFFIC_LIGHT_SAFE_HEIGHT.as_f32(),
+                10.0,
+                "Windows 没有左上角红绿灯，Icon Rail 顶部只留紧凑拖动留白"
+            );
         }
     }
 }

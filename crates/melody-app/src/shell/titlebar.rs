@@ -83,11 +83,9 @@ impl RenderOnce for SidebarTitleBar {
         } else {
             IconName::PanelLeftClose
         };
-        let toggle_tooltip = if self.collapsed {
-            "展开侧边栏 (⌘B)"
-        } else {
-            "折叠侧边栏 (⌘B)"
-        };
+        // 键位按平台显示：macOS `(⌘B)`，Windows / Linux `(Ctrl+B)`；
+        // 键位本身仍然只有 `shortcuts::SHORTCUT_SPECS` 一份。
+        let toggle_tooltip = crate::shortcuts::sidebar_toggle_tooltip(self.collapsed);
 
         let back_button = history_button(
             "sidebar-history-back",

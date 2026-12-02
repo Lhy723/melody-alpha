@@ -36,8 +36,12 @@ pub const RAIL_ALPHA_FACTOR: f32 = 1.0;
 /// Icon Rail 右侧描边相对主文字色的混合比例（极淡，只用来分层）。
 const RAIL_HAIRLINE_MIX: f32 = 0.08;
 
-/// GPUI 的系统字体虚拟家族名。
-const SYSTEM_UI_FONT: &str = ".SystemUIFont";
+/// macOS 的系统 UI 虚拟字族名（`NSFont` 的 `.SystemUIFont`）。
+pub const MACOS_SYSTEM_UI_FONT: &str = ".SystemUIFont";
+/// Windows 的系统默认中文 UI 字体（Win10/11 自带的微软雅黑 UI）。
+pub const WINDOWS_SYSTEM_UI_FONT: &str = "Microsoft YaHei UI";
+/// 其余平台（Linux / BSD）的字体回退名。
+pub const FALLBACK_SYSTEM_UI_FONT: &str = "Sans";
 
 /// 窗口底层材质。
 ///
@@ -319,13 +323,30 @@ pub fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
     (light + 0.05) / (dark + 0.05)
 }
 
-/// 字体标识到 GPUI 家族名的映射。
+/// 字体标识到 GPUI 家族名的映射（按目标平台解析系统字体）。
 pub fn resolve_font_family(font_family: &str) -> SharedString {
+    resolve_font_family_for_platform(font_family, std::env::consts::OS)
+}
+
+/// 字体标识到 GPUI 家族名的映射，平台由调用方显式传入。
+///
+/// 抽成纯函数的目的：系统字体是**平台相关**的——macOS 的 `.SystemUIFont`
+/// 在 Windows 上并不存在（会静默回退到某个不可控字族），Windows 必须显式
+/// 请求 `Microsoft YaHei UI` 才有正确的中文渲染。`os` 与
+/// `std::env::consts::OS` 同名（`macos` / `windows` / `linux`），因此在 macOS
+/// 上也能对三个平台的解析结果做断言。
+///
+/// 用户显式指定的字体名原样透传：只有「系统默认」与空串才走平台映射。
+pub fn resolve_font_family_for_platform(font_family: &str, os: &str) -> SharedString {
     let trimmed = font_family.trim();
-    if trimmed.is_empty() || trimmed == SYSTEM_FONT_ID {
-        SYSTEM_UI_FONT.into()
-    } else {
-        trimmed.to_string().into()
+    if !trimmed.is_empty() && trimmed != SYSTEM_FONT_ID {
+        return trimmed.to_string().into();
+    }
+
+    match os {
+        "macos" => MACOS_SYSTEM_UI_FONT.into(),
+        "windows" => WINDOWS_SYSTEM_UI_FONT.into(),
+        _ => FALLBACK_SYSTEM_UI_FONT.into(),
     }
 }
 
@@ -538,8 +559,8 @@ mod tests {
 
     use super::{
         backdrop_appearance, color_to_hex, component_mode_for, parse_hex, preview_palette,
-        rail_alpha, resolve_font_family, theme_colors, ShellPalette, ThemeColors,
-        RAIL_HAIRLINE_MIX,
+        rail_alpha, resolve_font_family, resolve_font_family_for_platform, theme_colors,
+        ShellPalette, ThemeColors, RAIL_HAIRLINE_MIX,
     };
     use gpui_kit::{hsla, Hsla, Rgba, WindowAppearance, WindowBackgroundAppearance};
     use melody_core::{
@@ -733,13 +754,68 @@ mod tests {
     }
 
     #[test]
-    fn system_font_maps_to_gpui_virtual_family() {
+    fn system_font_maps_to_the_platform_family() {
+        // 当前平台与显式平台两条路径必须一致。
         assert_eq!(
-            resolve_font_family(SYSTEM_FONT_ID).as_ref(),
+            resolve_font_family(SYSTEM_FONT_ID),
+            resolve_font_family_for_platform(SYSTEM_FONT_ID, std::env::consts::OS)
+        );
+        assert_eq!(
+            resolve_font_family(""),
+            resolve_font_family_for_platform("", std::env::consts::OS)
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                resolve_font_family(SYSTEM_FONT_ID).as_ref(),
+                ".SystemUIFont"
+            );
+        }
+        assert_eq!(resolve_font_family("PingFang SC").as_ref(), "PingFang SC");
+    }
+
+    #[test]
+    fn system_font_family_follows_each_platform() {
+        // 三平台全覆盖：macOS 的 `.SystemUIFont` 在 Windows 上并不存在，
+        // Linux 也没有这个虚拟字族名，各自必须映射到真实可用的字体。
+        assert_eq!(
+            resolve_font_family_for_platform(SYSTEM_FONT_ID, "macos").as_ref(),
             ".SystemUIFont"
         );
-        assert_eq!(resolve_font_family("").as_ref(), ".SystemUIFont");
-        assert_eq!(resolve_font_family("PingFang SC").as_ref(), "PingFang SC");
+        assert_eq!(
+            resolve_font_family_for_platform(SYSTEM_FONT_ID, "windows").as_ref(),
+            "Microsoft YaHei UI"
+        );
+        assert_eq!(
+            resolve_font_family_for_platform(SYSTEM_FONT_ID, "linux").as_ref(),
+            "Sans"
+        );
+        // 空串与纯空白同样落到平台默认字体（旧配置里字体字段可能为空）。
+        for blank in ["", "   ", "\t"] {
+            assert_eq!(
+                resolve_font_family_for_platform(blank, "windows").as_ref(),
+                "Microsoft YaHei UI"
+            );
+        }
+        // 未知平台名走通用回退，不能回退到 macOS 的虚拟字族。
+        assert_eq!(
+            resolve_font_family_for_platform(SYSTEM_FONT_ID, "freebsd").as_ref(),
+            "Sans"
+        );
+    }
+
+    #[test]
+    fn explicit_font_choices_pass_through_on_every_platform() {
+        // 用户显式选的字体不受平台影响（两侧平台都原样透传，不改写也不报错）。
+        for os in ["macos", "windows", "linux"] {
+            for font in ["Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Menlo"] {
+                assert_eq!(resolve_font_family_for_platform(font, os).as_ref(), font);
+            }
+            // 前后空白会被裁掉：字体名带空格时仍然能命中真实字族。
+            assert_eq!(
+                resolve_font_family_for_platform("  Segoe UI ", os).as_ref(),
+                "Segoe UI"
+            );
+        }
     }
 
     #[test]

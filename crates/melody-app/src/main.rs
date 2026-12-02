@@ -16,6 +16,12 @@
 //! 3. [`register_global_actions`]：挂上窗口外也能响应的处理器（退出 / 设置 /
 //!    关于 / 检查更新 / 关闭窗口），供菜单栏与托盘菜单派发。
 
+// Windows 的 Release 构建隐藏控制台黑框：双击 `melody-app.exe` 不应弹出终端。
+// Debug 构建保留终端，`tracing` 日志照常输出。
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 // gpui-component 的派生宏展开层级较深，测试构建需要更高的递归上限。
 #![recursion_limit = "512"]
 
@@ -48,8 +54,10 @@ const WINDOW_INITIAL_SIZE: Size<Pixels> = size(px(1280.), px(800.));
 /// 窗口最小尺寸。
 const WINDOW_MIN_SIZE: Size<Pixels> = size(px(960.), px(640.));
 /// 红绿灯相对窗口左上角的水平内缩，落在 52px Icon Rail 内。
+#[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_INSET_X: Pixels = px(9.);
 /// 红绿灯垂直内缩：`12px 按钮 + 2 × 13px = 38px`，与顶栏安全区等高。
+#[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_INSET_Y: Pixels = px(13.);
 
 fn main() {
@@ -186,6 +194,23 @@ fn register_global_actions(cx: &mut App) {
         .on_action(|_: &HideOrCloseWindow, cx: &mut App| tray::hide_or_close_window(cx));
 }
 
+/// 系统红绿灯 / 窗口按钮的位置。
+///
+/// macOS 由系统在左上角画红绿灯，必须显式给一个落在 52px Icon Rail 内的坐标；
+/// Windows / Linux 的无边框窗口没有红绿灯（右上角的最小化 / 最大化 / 关闭由
+/// [`shell::window_controls`] 自绘），这里传给平台层的必须是 `None`——否则系统
+/// 会按 macOS 的标题栏几何预留一块多余的内边距。
+fn traffic_light_position() -> Option<Point<Pixels>> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(point(TRAFFIC_LIGHT_INSET_X, TRAFFIC_LIGHT_INSET_Y))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// 创建主窗口，并用 `gpui_component::Root` 包裹壳层视图。
 ///
 /// 窗口几何来自上次退出时的保存值（`config.layout.window_bounds`）：
@@ -207,7 +232,7 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
         titlebar: Some(TitlebarOptions {
             title: Some("Melody".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(TRAFFIC_LIGHT_INSET_X, TRAFFIC_LIGHT_INSET_Y)),
+            traffic_light_position: traffic_light_position(),
         }),
         // 壳层自绘顶栏，拖拽由 `SidebarTitleBar` 显式发起。
         app_owns_titlebar_drag: true,
