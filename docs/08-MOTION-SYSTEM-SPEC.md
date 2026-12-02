@@ -1,5 +1,7 @@
 # Melody Alpha 全界面动效系统设计规范（Motion System）
 
+> **部分过时**：文中 `workspace/home_view.rs` 的列表/网格错峰入场示例已随演示页移除（`staggered_enter` 仅保留纯函数单测）；动效底座、时长阶梯与可打断插值仍为当前实现。
+
 > **定位**：继 [01-ARCHITECTURE-AND-DESIGN-SPEC.md](./01-ARCHITECTURE-AND-DESIGN-SPEC.md) 的视觉与配色体系之后，补齐 Melody Alpha 的统一动效底座（`motion.rs`）与全界面交互过渡规范。
 > **原则**：像 `theme_bridge.rs` 统一管理颜色一样，所有时长、缓动曲线、可打断状态机与入场原语集中收口到 `crates/melody-app/src/motion.rs`，禁止在业务视图中散落硬编码时长与临时补间逻辑。
 

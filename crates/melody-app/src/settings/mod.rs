@@ -34,12 +34,6 @@ use melody_core::AppearanceSettings;
 use crate::app_state::AppState;
 use crate::plugins::pages::PluginSummary;
 
-/// 重置工作区布局的跨视图回调（由 `ShellView` 提供，内部操作 Dock 布局）。
-pub type WorkspaceLayoutResetHandler = Rc<dyn Fn(&mut Window, &mut App)>;
-
-/// 应用 / 取消「锁定布局」的跨视图回调（由 `ShellView` 转发给 `DockWorkspace`）。
-pub type LayoutLockHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
-
 /// 设置页拖动「侧栏宽度」滑块时的跨视图回调。
 ///
 /// 由 `ShellView` 提供：它会把侧栏的动画状态**立即**落到新宽度（拖动过程不
@@ -311,7 +305,7 @@ impl SettingsEntry {
             Self::General => "启动行为、默认语言与基础偏好".to_string(),
             Self::Appearance => "选择应用中显示的颜色和字体".to_string(),
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
-            Self::LayoutAndTabs => "默认视图、侧栏宽度与工作区布局".to_string(),
+            Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
             Self::About => "版本信息、诊断与更新".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),
@@ -368,18 +362,7 @@ impl SettingsEntry {
                 "打包",
                 "Bundle",
             ],
-            Self::LayoutAndTabs => &[
-                "布局",
-                "标签页",
-                "视图模式",
-                "列表",
-                "网格",
-                "侧栏宽度",
-                "分屏",
-                "Dock",
-                "锁定",
-                "重置布局",
-            ],
+            Self::LayoutAndTabs => &["布局", "侧栏宽度", "侧边栏", "折叠", "展开"],
             Self::Shortcuts => &[
                 "快捷键",
                 "键盘",
@@ -553,7 +536,7 @@ mod tests {
     fn search_keywords_filter_entries() {
         assert!(SettingsEntry::Appearance.matches_query("字体"));
         assert!(SettingsEntry::Appearance.matches_query("毛玻璃"));
-        assert!(SettingsEntry::LayoutAndTabs.matches_query("网格"));
+        assert!(SettingsEntry::LayoutAndTabs.matches_query("侧栏宽度"));
         assert!(SettingsEntry::Shortcuts.matches_query("快捷键"));
         assert!(SettingsEntry::Shortcuts.matches_query("cmd"));
         assert!(SettingsEntry::Shortcuts.matches_query("⌘"));
@@ -575,8 +558,6 @@ mod tests {
             include_str!("config_io_page.rs"),
             include_str!("reset_page.rs"),
             include_str!("../shell/mod.rs"),
-            include_str!("../workspace/notifications_view.rs"),
-            include_str!("../workspace/theme_preview_view.rs"),
         ];
         for source in sources {
             let production = source.split("#[cfg(test)]").next().unwrap_or(source);

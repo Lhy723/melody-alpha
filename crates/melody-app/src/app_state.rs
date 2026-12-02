@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use melody_core::{
     apply_sidebar_width, clamp_sidebar_width, sanitize_window_bounds, AppConfig,
-    AppearanceSettings, ConfigError, ConfigStore, ContentViewMode, DisplayWorkArea, LayoutSettings,
+    AppearanceSettings, ConfigError, ConfigStore, DisplayWorkArea, LayoutSettings,
     NotificationSettings, PluginError, PluginsSettings, UpdateChannel, WindowBoundsConfig,
 };
 
@@ -164,10 +164,11 @@ impl AppState {
         cx.notify();
     }
 
-    /// 只重置布局与工作台分组（其佘分组保持不变）。
+    /// 只重置布局分组（其余分组保持不变）。
     ///
-    /// 侧栏宽度与 Dock 布局的视图侧同步由调用方完成：这里只负责配置本身，
-    /// 避免 `AppState` 反向持有壳层实体。
+    /// 这里只重置 `LayoutSettings`（侧栏宽度 / 折叠状态等；旧配置里的 Dock 与
+    /// 视图模式字段一并回到默认值，但宿主已经不再读取）；视图侧的侧栏同步
+    /// 由调用方完成，避免 `AppState` 反向持有壳层实体。
     pub fn reset_layout_settings(&mut self, cx: &mut Context<Self>) {
         self.config.layout = LayoutSettings::default();
         self.schedule_save(cx);
@@ -241,20 +242,6 @@ impl AppState {
         cx.notify();
     }
 
-    /// 启动时是否恢复上次的 Dock 布局。
-    pub fn restore_dock_layout(&self) -> bool {
-        self.config.layout.restore_dock_layout
-    }
-
-    /// 更新「启动时恢复 Dock 布局」开关。
-    pub fn set_restore_dock_layout(&mut self, restore: bool, cx: &mut Context<Self>) {
-        if self.config.layout.restore_dock_layout == restore {
-            return;
-        }
-        self.config.layout.restore_dock_layout = restore;
-        self.schedule_save(cx);
-    }
-
     /// 侧边栏宽度（已钳制）。
     pub fn sidebar_width(&self) -> f32 {
         clamp_sidebar_width(self.config.layout.sidebar_width)
@@ -293,51 +280,6 @@ impl AppState {
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         let collapsed = !self.config.layout.sidebar_collapsed;
         self.set_sidebar_collapsed(collapsed, cx);
-    }
-
-    /// 主内容区当前视图模式（列表 / 网格）。
-    pub fn view_mode(&self) -> ContentViewMode {
-        self.config.layout.view_mode
-    }
-
-    /// 记录新的视图模式并安排防抖写盘。
-    pub fn set_view_mode(&mut self, mode: ContentViewMode, cx: &mut Context<Self>) {
-        if self.config.layout.view_mode == mode {
-            return;
-        }
-        self.config.layout.view_mode = mode;
-        self.schedule_save(cx);
-        cx.notify();
-    }
-
-    /// Dock 布局的 JSON 快照（尚未持久化时为 `None`）。
-    pub fn dock_layout_json(&self) -> Option<&str> {
-        self.config.layout.dock_layout_json.as_deref()
-    }
-
-    /// 写入 Dock 布局快照，并安排防抖写盘。
-    ///
-    /// `None` 表示清除已保存的布局（下次启动回到默认布局）。
-    pub fn set_dock_layout_json(&mut self, json: Option<String>, cx: &mut Context<Self>) {
-        if self.config.layout.dock_layout_json == json {
-            return;
-        }
-        self.config.layout.dock_layout_json = json;
-        self.schedule_save(cx);
-    }
-
-    /// 当前布局是否锁定（禁止拖拽重排）。
-    pub fn layout_locked(&self) -> bool {
-        self.config.layout.layout_locked
-    }
-
-    /// 更新布局锁定状态并安排防抖写盘。
-    pub fn set_layout_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
-        if self.config.layout.layout_locked == locked {
-            return;
-        }
-        self.config.layout.layout_locked = locked;
-        self.schedule_save(cx);
     }
 
     /// 立即把配置写入磁盘（退出前或需要确定性落盘时使用）。

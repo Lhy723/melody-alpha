@@ -24,11 +24,6 @@ gpui_kit::actions!(
     melody,
     [
         OpenCommandPalette,
-        FocusSearch,
-        SwitchToLibrary,
-        SwitchToWorkbench,
-        SwitchToNotifications,
-        SwitchToThemePreview,
         OpenSettings,
         NavigateBack,
         NavigateForward,
@@ -77,7 +72,7 @@ impl ShortcutGroup {
     pub fn description(self) -> &'static str {
         match self {
             Self::Efficiency => "键盘优先的高频入口",
-            Self::Navigation => "在资料空间、工作台与设置之间跳转",
+            Self::Navigation => "在设置、插件页面与插件中心之间跳转",
             Self::ViewAppearance => "布局与明暗的即时切换",
             Self::WindowAndApp => "窗口生命周期与应用级动作",
         }
@@ -104,16 +99,6 @@ impl ShortcutGroup {
 pub enum ShortcutAction {
     /// 打开全局命令面板（N1 声明绑定，N2 挂载弹窗）。
     OpenCommandPalette,
-    /// 聚焦资料空间搜索框。
-    FocusSearch,
-    /// 切换到「资料空间」。
-    SwitchToLibrary,
-    /// 切换到「工作台」。
-    SwitchToWorkbench,
-    /// 切换到「通知历史」。
-    SwitchToNotifications,
-    /// 切换到「主题预览」。
-    SwitchToThemePreview,
     /// 打开「设置」。
     OpenSettings,
     /// 导航后退。
@@ -139,11 +124,6 @@ impl ShortcutAction {
     pub fn boxed(self) -> Box<dyn Action> {
         match self {
             Self::OpenCommandPalette => Box::new(OpenCommandPalette),
-            Self::FocusSearch => Box::new(FocusSearch),
-            Self::SwitchToLibrary => Box::new(SwitchToLibrary),
-            Self::SwitchToWorkbench => Box::new(SwitchToWorkbench),
-            Self::SwitchToNotifications => Box::new(SwitchToNotifications),
-            Self::SwitchToThemePreview => Box::new(SwitchToThemePreview),
             Self::OpenSettings => Box::new(OpenSettings),
             Self::NavigateBack => Box::new(NavigateBack),
             Self::NavigateForward => Box::new(NavigateForward),
@@ -160,11 +140,6 @@ impl ShortcutAction {
     fn binding(self, keystroke: &'static str) -> KeyBinding {
         match self {
             Self::OpenCommandPalette => KeyBinding::new(keystroke, OpenCommandPalette, None),
-            Self::FocusSearch => KeyBinding::new(keystroke, FocusSearch, None),
-            Self::SwitchToLibrary => KeyBinding::new(keystroke, SwitchToLibrary, None),
-            Self::SwitchToWorkbench => KeyBinding::new(keystroke, SwitchToWorkbench, None),
-            Self::SwitchToNotifications => KeyBinding::new(keystroke, SwitchToNotifications, None),
-            Self::SwitchToThemePreview => KeyBinding::new(keystroke, SwitchToThemePreview, None),
             Self::OpenSettings => KeyBinding::new(keystroke, OpenSettings, None),
             Self::NavigateBack => KeyBinding::new(keystroke, NavigateBack, None),
             Self::NavigateForward => KeyBinding::new(keystroke, NavigateForward, None),
@@ -269,7 +244,7 @@ impl ShortcutSpec {
 /// 全局快捷键静态表——**唯一真源**。
 ///
 /// 顺序 = 设置页顺序：先分组（[`ShortcutGroup::ALL`]），组内保持本表顺序。
-pub static SHORTCUT_SPECS: [ShortcutSpec; 15] = [
+pub static SHORTCUT_SPECS: [ShortcutSpec; 10] = [
     ShortcutSpec {
         id: "open-command-palette",
         group: ShortcutGroup::Efficiency,
@@ -278,51 +253,6 @@ pub static SHORTCUT_SPECS: [ShortcutSpec; 15] = [
         mac_keystroke: Some("cmd-k"),
         other_keystroke: Some("ctrl-k"),
         action: ShortcutAction::OpenCommandPalette,
-    },
-    ShortcutSpec {
-        id: "focus-search",
-        group: ShortcutGroup::Efficiency,
-        title: "聚焦搜索",
-        description: "聚焦资料空间搜索框",
-        mac_keystroke: Some("cmd-f"),
-        other_keystroke: Some("ctrl-f"),
-        action: ShortcutAction::FocusSearch,
-    },
-    ShortcutSpec {
-        id: "switch-library",
-        group: ShortcutGroup::Navigation,
-        title: "资料空间",
-        description: "切换到「资料空间」",
-        mac_keystroke: Some("cmd-1"),
-        other_keystroke: Some("ctrl-1"),
-        action: ShortcutAction::SwitchToLibrary,
-    },
-    ShortcutSpec {
-        id: "switch-workbench",
-        group: ShortcutGroup::Navigation,
-        title: "工作台",
-        description: "切换到「工作台」",
-        mac_keystroke: Some("cmd-2"),
-        other_keystroke: Some("ctrl-2"),
-        action: ShortcutAction::SwitchToWorkbench,
-    },
-    ShortcutSpec {
-        id: "switch-notifications",
-        group: ShortcutGroup::Navigation,
-        title: "通知历史",
-        description: "切换到「通知历史」",
-        mac_keystroke: Some("cmd-3"),
-        other_keystroke: Some("ctrl-3"),
-        action: ShortcutAction::SwitchToNotifications,
-    },
-    ShortcutSpec {
-        id: "switch-theme-preview",
-        group: ShortcutGroup::Navigation,
-        title: "主题预览",
-        description: "切换到「主题预览」",
-        mac_keystroke: Some("cmd-4"),
-        other_keystroke: Some("ctrl-4"),
-        action: ShortcutAction::SwitchToThemePreview,
     },
     ShortcutSpec {
         id: "open-settings",
@@ -706,9 +636,9 @@ mod tests {
         }
 
         assert_eq!(mac.len(), other.len(), "两个平台的绑定数量必须一致");
-        // 15 条里只有「关于」「检查更新」是纯菜单项。
+        // 10 条里只有「关于」「检查更新」是纯菜单项。
         let with_shortcut = SHORTCUT_SPECS.iter().filter(|s| !s.is_menu_only()).count();
-        assert_eq!(with_shortcut, 13);
+        assert_eq!(with_shortcut, 8);
         assert_eq!(mac.len(), with_shortcut);
     }
 
@@ -779,12 +709,12 @@ mod tests {
         assert_eq!(sidebar.len(), 1);
         assert_eq!(sidebar[0].id, "toggle-sidebar");
 
-        // 分组名：四个导航项 + 设置 + 后退/前进。
+        // 分组名：设置 + 后退/前进。
         let navigation: BTreeSet<&str> = filter_shortcuts("导航")
             .iter()
             .map(|spec| spec.id)
             .collect();
-        assert!(navigation.contains("switch-library"));
+        assert!(navigation.contains("open-settings"));
         assert!(navigation.contains("navigate-back"));
         assert!(!navigation.contains("toggle-sidebar"));
 
@@ -798,17 +728,17 @@ mod tests {
             .collect();
         assert_eq!(shift_theme, BTreeSet::from(["toggle-theme-mode"]));
         // `cmd` 命中所有带键位的条目。
-        assert_eq!(filter_shortcuts("cmd").len(), 13);
+        assert_eq!(filter_shortcuts("cmd").len(), 8);
         // 键帽符号也能搜。
-        assert_eq!(filter_shortcuts("⌘").len(), 13);
+        assert_eq!(filter_shortcuts("⌘").len(), 8);
         assert!(filter_shortcuts("⇧")
             .iter()
             .any(|spec| spec.id == "toggle-theme-mode"));
 
         // 单个按键字符。
-        assert!(filter_shortcuts("4")
+        assert!(filter_shortcuts("[")
             .iter()
-            .any(|spec| spec.id == "switch-theme-preview"));
+            .any(|spec| spec.id == "navigate-back"));
         assert!(filter_shortcuts("Q")
             .iter()
             .any(|spec| spec.id == "quit-app"));

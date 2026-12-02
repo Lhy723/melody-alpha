@@ -5,7 +5,7 @@
 
 ## 1. 现状与目标
 
-当前壳层已经具备三段式毛玻璃布局、Dock 工作台、设置中心、系统托盘、系统通知、自动更新和统一动效底座，但作为日常高频使用的 macOS 桌面应用仍存在四处明显缺口：
+当前壳层已经具备三段式毛玻璃布局、纯插件宿主路由、设置中心、系统托盘、系统通知、自动更新和统一动效底座，但作为日常高频使用的 macOS 桌面应用仍存在四处明显缺口：
 
 1. **快捷键几乎为空**：全仓目前只有 `⌘B` 折叠侧边栏一个快捷键，且 `SettingsEntry::Shortcuts` 仍为占位页。
 2. **缺少 macOS 原生顶部菜单栏**：未调用 `cx.set_menus`，左上角系统菜单栏无法触发「设置…」「切换侧边栏」「检查更新」「退出」等标准动作。
@@ -31,11 +31,6 @@
 | 分组 | Action | macOS 快捷键 | 非 macOS | 中文说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | 效率与搜索 | `OpenCommandPalette` | `⌘K` (`cmd-k`) | `ctrl-k` | 打开全局命令面板（N1 声明绑定，N2 挂载弹窗） |
-| 效率与搜索 | `FocusSearch` | `⌘F` (`cmd-f`) | `ctrl-f` | 聚焦资料空间搜索框 |
-| 导航 | `SwitchToLibrary` | `⌘1` (`cmd-1`) | `ctrl-1` | 切换到「资料空间」 |
-| 导航 | `SwitchToWorkbench` | `⌘2` (`cmd-2`) | `ctrl-2` | 切换到「工作台」 |
-| 导航 | `SwitchToNotifications` | `⌘3` (`cmd-3`) | `ctrl-3` | 切换到「通知历史」 |
-| 导航 | `SwitchToThemePreview` | `⌘4` (`cmd-4`) | `ctrl-4` | 切换到「主题预览」 |
 | 导航 | `OpenSettings` | `⌘,` (`cmd-,`) | `ctrl-,` | 打开「设置」 |
 | 导航 | `NavigateBack` | `⌘[` (`cmd-[`) | `ctrl-[` | 导航后退 |
 | 导航 | `NavigateForward` | `⌘]` (`cmd-]`) | `ctrl-]` | 导航前进 |
@@ -58,8 +53,10 @@
 新建 `menus.rs`，在启动阶段调用 `cx.set_menus(build_app_menus())` 注册标准桌面应用菜单：
 
 - **Melody Alpha**：关于 Melody Alpha / 分隔线 / 设置… (`⌘,`) / 检查更新… / 分隔线 / 退出 Melody Alpha (`⌘Q`)
-- **文件**：切换到工作台 (`⌘2`) / 分隔线 / 关闭窗口 (`⌘W`)
-- **视图**：切换侧边栏 (`⌘B`) / 命令面板… (`⌘K`) / 聚焦搜索 (`⌘F`) / 分隔线 / 资料空间 (`⌘1`) / 工作台 (`⌘2`) / 通知历史 (`⌘3`) / 主题预览 (`⌘4`) / 分隔线 / 后退 (`⌘[`) / 前进 (`⌘]`) / 分隔线 / 切换深浅色 (`⌘⇧D`)
+- **文件**：关闭窗口 (`⌘W`)
+- **视图**：切换侧边栏 (`⌘B`) / 命令面板… (`⌘K`) / 分隔线 / 后退 (`⌘[`) / 前进 (`⌘]`) / 分隔线 / 切换深浅色 (`⌘⇧D`)
+
+> PL-8 已移除指向演示页的 `⌘1`–`⌘4` 与 `⌘F`：Icon Rail、`⌘K` 与原生菜单只保留真实存在的入口（设置 / 插件中心 / 已启用插件）。
 
 所有菜单项绑定到 `shortcuts.rs` 中对应的 Action，确保系统菜单栏自动展示对应快捷键并触发同一套处理逻辑。
 
@@ -105,9 +102,10 @@
      - 空查询按分类顺序返回全部命令；
      - 非空查询按标题前缀 > 标题包含 > 关键词/别名包含评分排序，支持大小写不敏感与空格分词。
    - 覆盖命令至少包含：
-     - 导航：资料空间 / 工作台 / 通知历史 / 主题预览 / 设置（常规 / 外观 / 通知 / 布局与标签页 / 快捷键 / 关于）
-     - 外观与视图：折叠或展开侧边栏 / 切换浅色·深色·跟随系统 / 开关毛玻璃 / 开关减弱动态效果 / 切换列表·网格视图
-     - 工具与系统：检查更新 / 发送测试通知 / 重置工作区布局 / 退出 Melody Alpha
+     - 导航：插件中心 / 设置（常规 / 外观 / 通知 / 布局与标签页 / 快捷键 / 关于）
+     - 插件：每个已启用插件的页面入口 + 声明了设置项的插件的设置子页（动态产出）
+     - 外观与视图：折叠或展开侧边栏 / 切换浅色·深色·跟随系统 / 开关毛玻璃 / 开关减弱动态效果
+     - 工具与系统：检查更新 / 发送测试通知 / 退出 Melody Alpha
 2. **交互与视觉**：
    - 按 `⌘K`（或点击菜单栏「视图 → 命令面板…」）在窗口顶层居上弹出居中命令面板（宽 `540px`，圆角 `12px`，带半透明暗色遮罩），自动聚焦输入框；再按 `⌘K`、`Esc` 或点击遮罩关闭。
    - 键盘完整支持：`↑` / `↓` 循环移动高亮项、`Enter` 执行高亮命令并关闭面板。
@@ -133,7 +131,7 @@
 ```markdown
 请严格按 `docs/09-NATIVE-EXPERIENCE-SPEC.md` 的 Card N1 规范执行：
 
-1. 新建 `crates/melody-app/src/shortcuts.rs`，集中声明全局 Actions（`OpenCommandPalette`、`FocusSearch`、`SwitchToLibrary`、`SwitchToWorkbench`、`SwitchToNotifications`、`SwitchToThemePreview`、`OpenSettings`、`NavigateBack`、`NavigateForward`、`ToggleSidebar`、`ToggleThemeMode`、`HideOrCloseWindow`、`OpenAbout`、`CheckForUpdates`、`QuitApp`）与唯一真源静态表 `SHORTCUT_SPECS`，提供 `register_key_bindings(cx)` 与纯函数 `filter_shortcuts(query)`，并在 `main.rs` 与 `shell/mod.rs` 接通全部 Action 处理器。
+1. 新建 `crates/melody-app/src/shortcuts.rs`，集中声明全局 Actions（`OpenCommandPalette`、`OpenSettings`、`NavigateBack`、`NavigateForward`、`ToggleSidebar`、`ToggleThemeMode`、`HideOrCloseWindow`、`OpenAbout`、`CheckForUpdates`、`QuitApp`）与唯一真源静态表 `SHORTCUT_SPECS`，提供 `register_key_bindings(cx)` 与纯函数 `filter_shortcuts(query)`，并在 `main.rs` 与 `shell/mod.rs` 接通全部 Action 处理器。
 2. 新建 `crates/melody-app/src/menus.rs`，在启动时调用 `cx.set_menus` 注册标准 macOS 顶部应用菜单栏（Melody Alpha / 文件 / 视图），菜单项统一绑定 `shortcuts.rs` 中的 Action。
 3. 新建 `crates/melody-app/src/settings/shortcuts_page.rs`，将 `SettingsEntry::Shortcuts` 落地为可搜索的分组快捷键列表页（等宽键帽徽章 + `motion::animated_fade` 空状态），更新 `SettingsEntry::is_implemented()` 与 `SettingsView`。
 4. 零新增外部依赖，补齐快捷键唯一性与过滤单测，跑通 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。

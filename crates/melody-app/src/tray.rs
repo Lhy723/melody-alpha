@@ -282,8 +282,8 @@ fn shell_entity(cx: &App) -> Option<Entity<crate::shell::ShellView>> {
 
 /// 真正退出：同步落盘 → 关托盘图标 → 结束进程。
 ///
-/// 落盘先做一次同步写入（配置 + Dock 布局立即写盘），不依赖退出回调里的
-/// 异步刷新；`main.rs` 的 `on_app_quit` 仍作为第二道保险。
+/// 落盘先做一次同步写入（配置立即写盘），不依赖退出回调里的异步刷新；
+/// `main.rs` 的 `on_app_quit` 仍作为第二道保险。
 pub fn quit(cx: &mut App) {
     if let Some(shell) = shell_entity(cx) {
         match shell.downgrade().update(cx, |shell, cx| shell.save_now(cx)) {

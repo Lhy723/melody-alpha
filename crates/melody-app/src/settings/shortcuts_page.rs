@@ -206,7 +206,7 @@ impl Render for ShortcutsPage {
                 }
                 Some(
                     div()
-                        .id(crate::workspace::element_id("shortcuts-group", group.key()))
+                        .id(crate::ui::element_id("shortcuts-group", group.key()))
                         .w_full()
                         .child(settings_group(
                             group.title(),

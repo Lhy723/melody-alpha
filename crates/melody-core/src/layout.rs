@@ -1,4 +1,9 @@
-//! 布局设置：侧边栏宽度/折叠状态、主内容视图模式、Dock 布局快照与窗口几何。
+//! 布局设置：侧边栏宽度/折叠状态、旧演示页遗留字段（仅向后兼容）与窗口几何。
+//!
+//! PL-8 收口为微内核插件宿主后，`view_mode` / `dock_layout_json` /
+//! `layout_locked` / `restore_dock_layout` 已经没有任何宿主视图消费；它们
+//! 仍保留在结构体里并带 `#[serde(default)]`，用于无缝载入旧用户的
+//! `config.json`（丢弃字段会让整份配置被判损坏）。
 //!
 //! 窗口几何（[`WindowBoundsConfig`]）的恢复逻辑刻意做成**纯函数**
 //! （[`sanitize_window_bounds`]）：多屏钳制必须能在不启动窗口的情况下单测，
@@ -137,13 +142,16 @@ pub struct LayoutSettings {
     pub sidebar_width: f32,
     /// 侧边栏是否折叠。
     pub sidebar_collapsed: bool,
-    /// 主内容区视图模式。
+    /// 旧「资料空间」视图模式。
+    ///
+    /// PL-8 之后宿主不再读取；结构体级 `#[serde(default)]` 让它随旧配置一起
+    /// 静默载入（缺字段时用 `LayoutSettings::default()` 的值）。
     pub view_mode: ContentViewMode,
-    /// DockArea 序列化布局快照（Wave 2 使用）。
+    /// 旧 DockArea 序列化布局快照（仅向后兼容）。
     pub dock_layout_json: Option<String>,
-    /// 是否锁定当前布局。
+    /// 旧布局锁定状态（仅向后兼容）。
     pub layout_locked: bool,
-    /// 启动时是否恢复上次保存的 Dock 分屏布局。
+    /// 旧「启动时恢复 Dock 分屏布局」开关（仅向后兼容）。
     pub restore_dock_layout: bool,
     /// 上次退出时的窗口几何（缺失时居中打开，见 [`sanitize_window_bounds`]）。
     #[serde(default)]
@@ -423,6 +431,38 @@ mod tests {
         assert!((legacy.sidebar_width - 300.0).abs() < f32::EPSILON);
         assert!(legacy.sidebar_collapsed);
         assert_eq!(legacy.window_bounds, None);
+    }
+
+    #[test]
+    fn legacy_demo_fields_still_parse_for_backward_compatibility() {
+        // PL-8 已移除资料空间 / 工作台等演示页，但旧用户的 `config.json` 里
+        // 仍然会带着这些字段。`#[serde(default)]` 必须让它们静默载入，
+        // 而不是把整份配置判为损坏。
+        let legacy: LayoutSettings = serde_json::from_str(
+            r#"{
+                "sidebar_width": 260.0,
+                "sidebar_collapsed": false,
+                "view_mode": "Grid",
+                "dock_layout_json": "{\"center\":{}}",
+                "layout_locked": true,
+                "restore_dock_layout": false
+            }"#,
+        )
+        .unwrap_or_else(|error| panic!("旧配置必须能解析：{error}"));
+
+        assert!((legacy.sidebar_width - 260.0).abs() < f32::EPSILON);
+        assert_eq!(legacy.view_mode, ContentViewMode::Grid);
+        assert_eq!(legacy.dock_layout_json.as_deref(), Some("{\"center\":{}}"));
+        assert!(legacy.layout_locked);
+        assert!(!legacy.restore_dock_layout);
+
+        // 缺字段同样不报错：全部回退默认值。
+        let minimal: LayoutSettings = serde_json::from_str(r#"{"sidebar_width":300.0}"#)
+            .unwrap_or_else(|error| panic!("缺字段必须兼容：{error}"));
+        assert_eq!(minimal.view_mode, ContentViewMode::List);
+        assert_eq!(minimal.dock_layout_json, None);
+        assert!(!minimal.layout_locked);
+        assert!(minimal.restore_dock_layout);
     }
 
     #[test]

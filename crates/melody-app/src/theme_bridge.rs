@@ -268,8 +268,8 @@ pub fn parse_hex(value: &str) -> Option<Hsla> {
 
 /// 把颜色格式化成 `#RRGGBB`（忽略 alpha）。
 ///
-/// 主题预览画廊用它把语义 Token 显示成可核对的色值；只做展示，不参与主题
-/// 计算，因此不存在「视图层写死色值」的问题。
+/// 仅供颜色相关的单测核对色值，不参与生产渲染；因此只在测试构建里存在。
+#[cfg(test)]
 pub fn color_to_hex(color: Hsla) -> String {
     let rgb: Rgba = color.into();
     let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
@@ -283,8 +283,8 @@ pub fn color_to_hex(color: Hsla) -> String {
 
 /// 把带 alpha 的颜色合成到不透明的 `base` 上（结果 alpha 恒为 1）。
 ///
-/// 侧栏等 Token 在开启毛玻璃时带 alpha，计算对比度前必须先合成，否则把
-/// 半透明色当成实色会把对比度算虚。
+/// 仅供颜色相关的单测核对对比度，不参与生产渲染。
+#[cfg(test)]
 pub fn flatten(color: Hsla, base: Hsla) -> Hsla {
     let foreground: Rgba = color.into();
     let background: Rgba = base.into();
@@ -300,6 +300,7 @@ pub fn flatten(color: Hsla, base: Hsla) -> Hsla {
 }
 
 /// WCAG 相对亮度（输入应为不透明颜色）。
+#[cfg(test)]
 fn relative_luminance(color: Hsla) -> f32 {
     let rgb: Rgba = color.into();
     let channel = |value: f32| {
@@ -314,8 +315,9 @@ fn relative_luminance(color: Hsla) -> f32 {
 
 /// 两个不透明颜色的 WCAG 对比度（`1.0` = 完全相同，`21.0` = 黑白）。
 ///
-/// 主题预览画廊用它给每个语义 Token 标出对比度状态；输入若带 alpha，应先
+/// 仅供颜色对比度单测使用；输入若带 alpha，应先
 /// 用 [`flatten`] 合成到同一明暗的底板上。
+#[cfg(test)]
 pub fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
     let a = relative_luminance(a);
     let b = relative_luminance(b);
@@ -469,7 +471,8 @@ pub struct ShellPalette {
     pub text: Hsla,
     /// 次级文字颜色。
     pub muted_text: Hsla,
-    /// 壳层内浮起的浅色块（例如占位信息卡）。
+    /// 壳层内浮起的浅色块（仅供单元测试核对色板同源）。
+    #[cfg(test)]
     pub surface: Hsla,
 }
 
@@ -515,6 +518,7 @@ impl ShellPalette {
             card_shadow: box_shadow(0., 4., 18., 0., colors.foreground.alpha(0.06)),
             text: colors.foreground,
             muted_text: colors.muted_foreground,
+            #[cfg(test)]
             surface: colors.muted,
         }
     }

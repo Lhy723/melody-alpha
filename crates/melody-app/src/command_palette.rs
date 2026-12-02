@@ -90,14 +90,6 @@ impl CommandCategory {
 /// 每次执行克隆一份即可。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CommandId {
-    /// 切换到「资料空间」。
-    OpenLibrary,
-    /// 切换到「工作台」。
-    OpenWorkbench,
-    /// 切换到「通知历史」。
-    OpenNotifications,
-    /// 切换到「主题预览」。
-    OpenThemePreview,
     /// 打开「设置 → 常规」。
     OpenSettingsGeneral,
     /// 打开「设置 → 外观」。
@@ -137,16 +129,10 @@ pub enum CommandId {
     ToggleVibrancy,
     /// 开 / 关减弱动态效果。
     ToggleReduceMotion,
-    /// 主内容区切到列表视图。
-    ViewList,
-    /// 主内容区切到网格视图。
-    ViewGrid,
     /// 检查更新。
     CheckForUpdates,
     /// 发送一条测试通知。
     SendTestNotification,
-    /// 重置工作区布局。
-    ResetWorkspaceLayout,
     /// 退出 Melody Alpha。
     Quit,
 }
@@ -185,39 +171,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 25] = [
-    CommandItem {
-        id: CommandId::OpenLibrary,
-        title: Cow::Borrowed("资料空间"),
-        subtitle: Cow::Borrowed("回到资料空间主页"),
-        category: CommandCategory::Navigation,
-        keywords: &["library", "home", "资料", "主页"],
-        shortcut: Some("switch-library"),
-    },
-    CommandItem {
-        id: CommandId::OpenWorkbench,
-        title: Cow::Borrowed("工作台"),
-        subtitle: Cow::Borrowed("打开 Dock 自定义布局工作台"),
-        category: CommandCategory::Navigation,
-        keywords: &["workbench", "dock", "分屏", "工作区"],
-        shortcut: Some("switch-workbench"),
-    },
-    CommandItem {
-        id: CommandId::OpenNotifications,
-        title: Cow::Borrowed("通知历史"),
-        subtitle: Cow::Borrowed("查看已推送的系统通知记录"),
-        category: CommandCategory::Navigation,
-        keywords: &["notifications", "通知", "消息", "提醒"],
-        shortcut: Some("switch-notifications"),
-    },
-    CommandItem {
-        id: CommandId::OpenThemePreview,
-        title: Cow::Borrowed("主题预览"),
-        subtitle: Cow::Borrowed("实时预览配色与字体"),
-        category: CommandCategory::Navigation,
-        keywords: &["theme", "preview", "配色", "预览"],
-        shortcut: Some("switch-theme-preview"),
-    },
+pub static COMMANDS: [CommandItem; 18] = [
     CommandItem {
         id: CommandId::OpenSettingsGeneral,
         title: Cow::Borrowed("设置：常规"),
@@ -245,9 +199,9 @@ pub static COMMANDS: [CommandItem; 25] = [
     CommandItem {
         id: CommandId::OpenSettingsLayout,
         title: Cow::Borrowed("设置：布局与标签页"),
-        subtitle: Cow::Borrowed("默认视图、侧栏宽度与布局锁定"),
+        subtitle: Cow::Borrowed("侧栏宽度与折叠状态"),
         category: CommandCategory::Navigation,
-        keywords: &["layout", "tabs", "布局", "标签页", "分屏"],
+        keywords: &["layout", "布局", "侧栏", "侧边栏", "宽度", "折叠"],
         shortcut: None,
     },
     CommandItem {
@@ -356,22 +310,6 @@ pub static COMMANDS: [CommandItem; 25] = [
         shortcut: None,
     },
     CommandItem {
-        id: CommandId::ViewList,
-        title: Cow::Borrowed("切换到列表视图"),
-        subtitle: Cow::Borrowed("资料空间按行展示"),
-        category: CommandCategory::AppearanceAndView,
-        keywords: &["list", "列表", "视图模式"],
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::ViewGrid,
-        title: Cow::Borrowed("切换到网格视图"),
-        subtitle: Cow::Borrowed("资料空间按卡片展示"),
-        category: CommandCategory::AppearanceAndView,
-        keywords: &["grid", "网格", "卡片", "视图模式"],
-        shortcut: None,
-    },
-    CommandItem {
         id: CommandId::CheckForUpdates,
         title: Cow::Borrowed("检查更新"),
         subtitle: Cow::Borrowed("后台检查新版本并跳到关于页"),
@@ -385,14 +323,6 @@ pub static COMMANDS: [CommandItem; 25] = [
         subtitle: Cow::Borrowed("验证系统通知链路是否可用"),
         category: CommandCategory::ToolsAndSystem,
         keywords: &["notification", "test", "通知", "测试"],
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::ResetWorkspaceLayout,
-        title: Cow::Borrowed("重置工作区布局"),
-        subtitle: Cow::Borrowed("工作台回到默认分屏布局"),
-        category: CommandCategory::ToolsAndSystem,
-        keywords: &["reset", "layout", "重置", "布局", "恢复默认"],
         shortcut: None,
     },
     CommandItem {
@@ -773,7 +703,7 @@ impl CommandPalette {
     fn render_category_header(category: CommandCategory, cx: &App) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         div()
-            .id(crate::workspace::element_id(
+            .id(crate::ui::element_id(
                 "command-palette-category",
                 category.key(),
             ))
@@ -810,11 +740,9 @@ impl CommandPalette {
                         .text_color(theme.muted_foreground)
                         .child(format!("没有匹配「{}」的命令", query.trim())),
                 )
-                .child(
-                    div().text_xs().text_color(theme.muted_foreground).child(
-                        "试试「资料空间」「深色」「快捷键」或英文别名（grid / theme / quit）。",
-                    ),
-                )
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "试试「插件中心」「深色」「快捷键」或英文别名（plugin / theme / quit）。",
+                ))
                 .into_any_element();
         }
 
@@ -1026,10 +954,6 @@ mod tests {
     #[test]
     fn catalog_covers_the_spec_high_frequency_commands() {
         for required in [
-            CommandId::OpenLibrary,
-            CommandId::OpenWorkbench,
-            CommandId::OpenNotifications,
-            CommandId::OpenThemePreview,
             CommandId::OpenSettingsGeneral,
             CommandId::OpenSettingsAppearance,
             CommandId::OpenSettingsNotifications,
@@ -1045,16 +969,13 @@ mod tests {
             CommandId::ThemeSystem,
             CommandId::ToggleVibrancy,
             CommandId::ToggleReduceMotion,
-            CommandId::ViewList,
-            CommandId::ViewGrid,
             CommandId::CheckForUpdates,
             CommandId::SendTestNotification,
-            CommandId::ResetWorkspaceLayout,
             CommandId::Quit,
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 25);
+        assert_eq!(COMMANDS.len(), 18);
     }
 
     #[test]
@@ -1136,7 +1057,7 @@ mod tests {
         }
         // 无快捷键的命令不显示提示。
         assert_eq!(
-            COMMANDS[index_of(CommandId::ViewGrid)].shortcut_hint(),
+            COMMANDS[index_of(CommandId::OpenSettingsAppearance)].shortcut_hint(),
             None
         );
         // 提示的 id 必须真的存在于静态表里（拼错时这里会失败）。
@@ -1168,22 +1089,26 @@ mod tests {
 
     #[test]
     fn title_prefix_beats_contains_which_beats_keywords() {
-        // 「主题预览」标题前缀命中；三个配色命令只有关键字「主题」命中。
-        let matched = filter_commands("主题", &COMMANDS);
+        // 「插件中心」标题前缀命中且只有它一条。
+        let matched = filter_commands("插件", &COMMANDS);
         assert_eq!(
             matched.first().copied(),
-            Some(index_of(CommandId::OpenThemePreview)),
+            Some(index_of(CommandId::OpenPluginHub)),
             "标题前缀必须排在关键字命中之前"
         );
+        assert_eq!(matched.len(), 1, "「插件」现在只能命中插件中心");
+
+        // 三个配色命令与「设置：外观」只有关键字「主题」命中。
+        let themed = filter_commands("主题", &COMMANDS);
         for id in [
             CommandId::ThemeLight,
             CommandId::ThemeDark,
             CommandId::ThemeSystem,
+            CommandId::OpenSettingsAppearance,
         ] {
             let index = index_of(id.clone());
-            assert!(matched.contains(&index), "{id:?} 应被关键字命中");
+            assert!(themed.contains(&index), "{id:?} 应被关键字命中");
         }
-        assert!(matched.len() >= 4);
 
         // 标题包含（70）> 关键字（20）：「检查更新」标题含「更新」，
         // 「设置：关于」只在别名里写了「检查更新」。
@@ -1241,14 +1166,14 @@ mod tests {
     #[test]
     fn matching_is_case_insensitive() {
         assert_eq!(
-            filter_commands("GRID", &COMMANDS),
-            filter_commands("grid", &COMMANDS)
+            filter_commands("PLUGIN", &COMMANDS),
+            filter_commands("plugin", &COMMANDS)
         );
         assert_eq!(
-            filter_commands("Theme", &COMMANDS),
-            filter_commands("theme", &COMMANDS)
+            filter_commands("Sidebar", &COMMANDS),
+            filter_commands("sidebar", &COMMANDS)
         );
-        assert!(!filter_commands("GRID", &COMMANDS).is_empty());
+        assert!(!filter_commands("PLUGIN", &COMMANDS).is_empty());
         assert_eq!(
             filter_commands("QUIT", &COMMANDS),
             vec![index_of(CommandId::Quit)]
@@ -1264,7 +1189,7 @@ mod tests {
 
     #[test]
     fn results_are_unique_and_within_bounds() {
-        for query in ["", "a", "设置", "通知", "cmd", "主题 预览"] {
+        for query in ["", "a", "设置", "通知", "cmd", "插件 设置"] {
             let matched = filter_commands(query, &COMMANDS);
             let unique: BTreeSet<usize> = matched.iter().copied().collect();
             assert_eq!(unique.len(), matched.len(), "查询 {query} 出现重复结果");
@@ -1288,7 +1213,7 @@ mod tests {
     #[test]
     fn highlight_is_clamped_when_the_result_set_shrinks() {
         // 24 条时高亮在 5，查询缩小到 1 条：夹到 0，按 Enter 仍然有东西可执行。
-        assert_eq!(clamp_highlight(0, 24), Some(0));
+        assert_eq!(clamp_highlight(0, 18), Some(0));
         assert_eq!(clamp_highlight(5, 2), Some(1));
         assert_eq!(clamp_highlight(usize::MAX, 1), Some(0));
         assert_eq!(clamp_highlight(3, 0), None, "空结果没有可执行的命令");
@@ -1299,12 +1224,13 @@ mod tests {
         let matched: Vec<CommandItem> = COMMANDS.to_vec();
         // 目录从「导航」开始：第一行前有一条分类标题。
         assert_eq!(rendered_row_index(&matched, 0), 1);
-        // 导航有 13 条命令（4 个主路由 + 9 个设置页）：第 14 条（外观与视图
+        // 导航有 9 条命令（8 个设置页 + 插件中心）：第 10 条（外观与视图
         // 的第一条）前又插一条标题。
-        assert_eq!(rendered_row_index(&matched, 12), 13);
-        assert_eq!(rendered_row_index(&matched, 13), 15);
-        // 工具与系统从第 22 条开始：前 13 条 + 8 条 + 三条标题。
-        assert_eq!(rendered_row_index(&matched, 21), 24);
+        assert_eq!(rendered_row_index(&matched, 8), 9);
+        assert_eq!(rendered_row_index(&matched, 9), 11);
+        // 工具与系统从第 16 条开始：前 9 条 + 6 条 + 三条标题。
+        assert_eq!(rendered_row_index(&matched, 14), 16);
+        assert_eq!(rendered_row_index(&matched, 15), 18);
         // 过滤到只剩一个分类时只有一条标题。
         let subset = vec![COMMANDS[index_of(CommandId::Quit)].clone()];
         assert_eq!(rendered_row_index(&subset, 0), 1);

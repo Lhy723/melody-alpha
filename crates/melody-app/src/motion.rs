@@ -35,12 +35,16 @@ pub const DURATION_SPATIAL: Duration = Duration::from_millis(210);
 pub const ENTER_OFFSET: f32 = 6.0;
 
 /// 错峰入场的步长：第 `index` 项比前一项晚这么多入场。
+///
+/// 宿主壳层目前不再有列表页，这里保留纯函数与预算断言，供未来视图复用。
+#[cfg(test)]
 pub const STAGGER_STEP: Duration = Duration::from_millis(18);
 
 /// 施加错峰的最大条目数（第 9 项起直接就位，不做动画）。
 ///
 /// 与 [`STAGGER_STEP`] 一起决定总视觉完成时间：`(8 - 1) * 18ms + 100ms = 226ms`，
 /// 落在规范的 260ms 以内，轻快不拖沓。
+#[cfg(test)]
 pub const STAGGER_LIMIT: usize = 8;
 
 /// 统一缓动曲线：快出慢收，适合所有入场与空间过渡。
@@ -51,6 +55,7 @@ pub fn ease_out(delta: f32) -> f32 {
 /// 第 `index` 项的错峰延迟；超出前 [`STAGGER_LIMIT`] 项时返回 `None`（直接就位）。
 ///
 /// 纯函数，方便单测断言「只有前 8 项被错峰」这条规范。
+#[cfg(test)]
 pub fn stagger_delay(index: usize) -> Option<Duration> {
     (index < STAGGER_LIMIT).then(|| STAGGER_STEP.saturating_mul(index as u32))
 }
@@ -195,56 +200,6 @@ pub fn animated_enter_flow(
     enter_wrapper(div().w_full(), id, enabled, content)
 }
 
-/// 轻量错峰入场：前 [`STAGGER_LIMIT`] 项按 [`STAGGER_STEP`] 依次晚到 18ms 淡入。
-///
-/// 只动 `opacity`（没有位移），因此不会每帧触发大面积重排；第 9 项起直接以
-/// `1.0` 就位，长列表的视觉完成时间不会随条目数线性膨胀。
-///
-/// 关键点：**动画作用在元素自身**（`with_animation` 是布局透明的包装元素），
-/// 不给条目套额外 `div`。列表行与网格卡片的 `flex_1` / `min_w` / `max_w`
-/// 全都原样生效，网格不会被挤成单列。
-///
-/// `enabled == false`（`reduce_motion == true`）或 `index >= STAGGER_LIMIT` 时
-/// 零开销直接返回原元素。
-pub fn staggered_enter<E>(
-    id: impl Into<ElementId>,
-    index: usize,
-    enabled: bool,
-    content: E,
-) -> AnyElement
-where
-    E: IntoElement + Styled + 'static,
-{
-    if !enabled {
-        return content.into_any_element();
-    }
-    let Some(delay) = stagger_delay(index) else {
-        return content.into_any_element();
-    };
-
-    let total = delay + DURATION_MICRO;
-    let delay_secs = delay.as_secs_f32();
-    let fade_secs = DURATION_MICRO.as_secs_f32();
-    let total_secs = total.as_secs_f32();
-
-    // 用「线性进度 + 手动相位偏移」拼出延迟：gpui 的 `with_animation` 只有
-    // 一个总时长，直接给每项不同时长会让缓动曲线跟着变，视觉上快慢不一。
-    // 这里把线性时间换算成「扣掉延迟后的本地进度」再套 `ease_out`，
-    // 于是每一项都是同一条 100ms 曲线，只是起跑时刻不同。
-    let easing = move |delta: f32| {
-        let elapsed = delta.clamp(0.0, 1.0) * total_secs;
-        ease_out(((elapsed - delay_secs) / fade_secs).clamp(0.0, 1.0))
-    };
-
-    content
-        .with_animation(
-            id,
-            Animation::new(total).with_easing(easing),
-            |this, delta| this.opacity(enter_opacity(delta)),
-        )
-        .into_any_element()
-}
-
 /// 轻量淡入原语：只动 `opacity`，零布局抖动。
 ///
 /// 用于折叠态 38px 顶栏、反馈横幅、空状态这类「出现即完成」的元素。
@@ -272,7 +227,7 @@ pub fn animated_fade(
 ///
 /// [`animated_fade`] 多包一层零高度的 `div`，只适合放在正常流里的内容；
 /// 命令面板的遮罩用 `absolute + inset 0` 铺满窗口，额外的包装盒会把百分百
-/// 尺寸吃掉（变成零高）。这里与 [`staggered_enter`] 一样把动画直接施加在
+/// 尺寸吃掉（变成零高）。这里把动画直接施加在
 /// 调用方给的元素上，`absolute` / `size_full` 等布局属性全部原样生效。
 pub fn animated_fade_overlay<E>(id: impl Into<ElementId>, enabled: bool, content: E) -> AnyElement
 where

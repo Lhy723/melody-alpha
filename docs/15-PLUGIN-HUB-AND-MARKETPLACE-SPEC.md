@@ -8,11 +8,9 @@
 
 ```
 ┌──────────┐ 38px 窗 chrome（macOS 红绿灯安全区）
-│ 📖 资料空间 │
-│ ▦ 工作台   │  ← 顶部工作区区（flex_1）：内置工作区路由
-│ 🔔 通知历史 │     + 已启用插件（navigation.order 排序）
-│ 🎨 主题预览 │
-│ 🧩 插件 A   │
+│ 🧩 插件 A   │  ← 顶部工作区（flex_1）：只放已启用插件
+│ 🧩 插件 B   │     （navigation.order 排序；没有启用插件时留白）
+│            │
 │ ─────────  │
 │ 🧩 插件中心 │  ← 底部系统区（贴底固定）
 │ ⚙ 设置     │
@@ -22,9 +20,11 @@
 └──────────┘
 ```
 
-- `IconRail` 拆成 `top_entries` / `bottom_entries`，分区规则由纯函数 `shell::is_system_rail_route` 定义：`PluginHub` 与 `Settings` 属于系统区，其余（含 `ShellRoute::Plugin(_)`）属于顶部区。
+- `IconRail` 拆成 `top_entries` / `bottom_entries`，分区规则由纯函数 `shell::is_system_rail_route` 定义：`PluginHub` 与 `Settings` 属于系统区，`ShellRoute::Plugin(_)` 属于顶部区。
+- `ShellRoute::BUILTIN` 只包含 `[PluginHub, Settings]`；顶部区不再有任何内置演示页。
+- 启动默认路由由纯函数 `shell::start_route_for(&[PluginSummary])` 决定：排序第一的已启用插件，否则插件中心；当前浏览的插件被停用时通过 `shell::fallback_route_for` 回退到插件中心，并清理历史栈里的失效插件页。
 - `ShellRoute::PluginHub`（`title() = "插件中心"`、`key() = "plugin-hub"`）没有中间侧栏：`route_has_sidebar` 返回 `false`，因此复用 `effective_collapsed` 让主卡片自动全宽铺满 Icon Rail 右侧，**且绝不写回** `AppState::sidebar_collapsed`（用户偏好原样保留）。
-- 组装入口是 `shell::rail_entries_for(&[PluginSummary])`，纯函数、可单测：插件入口永远排在顶部区末尾，插件再多也不会把系统区挤走。
+- 组装入口是 `shell::rail_entries_for(&[PluginSummary])`，纯函数、可单测：顶部区就是已启用插件，插件再多也不会把系统区挤走。
 
 ## 2. 从「设置」解耦插件管理
 

@@ -8,9 +8,12 @@
 
 ## 1. 架构目标：Icon Rail 右侧完全属于插件
 
-现状问题：
+现状问题（PL-8 之前）：
 - `ShellRoute::sidebar_mode()` 把非 `Settings` 的所有路由（含 `ShellRoute::Plugin`）都硬映射到 `SidebarMode::Workspace`，导致切到任意插件时左侧仍然常驻「资料空间」的硬编码演示列表，把插件挤在右侧。
 - `PluginPageView` 顶部自绘了标题栏，而插件正文里又画了一遍 `heading`，形成双重标题。
+
+> PL-8 已彻底移除 `SidebarMode::Workspace` 与 Wave 1–2 的四个演示页：
+> `SidebarMode` 只剩 `Settings` / `Plugin`，Icon Rail 顶部只放已启用插件。
 
 目标模型：
 - **最左侧 Icon Rail** 是壳层的唯一「应用切换器」。
@@ -91,10 +94,12 @@ Page {
   - 当插件无侧栏时（如 `melody.assistant`），保留紧凑单行工具栏（插件名 + 状态徽章 + 重新加载 / 设置图标按钮）+ 全宽 `content`。
 
 ### 3.3 壳层路由与侧栏自动隐藏（`crates/melody-app/src/shell/mod.rs` & `sidebar.rs`）
-- `SidebarMode` 新增 `Plugin` 变体（`key() -> "plugin"`）。
-- `ShellRoute::Plugin(_)` 的 `sidebar_mode()` 返回 `SidebarMode::Plugin`。
+- `ShellRoute` 只保留 `PluginHub`（默认）/ `Settings` / `Plugin(String)`；`BUILTIN = [PluginHub, Settings]`。
+- `SidebarMode` 只保留 `Settings` 与 `Plugin` 两个变体；`ShellRoute::Plugin(_)` 与 `ShellRoute::PluginHub` 都返回 `SidebarMode::Plugin`（插件中心没有侧栏，内容为空）。
+- 启动默认路由由纯函数 `start_route_for(&[PluginSummary])` 决定：排序第一的已启用插件，否则 `PluginHub`。
 - 在 `ShellView::render` 中计算当前路由是否拥有侧栏：
-  - 非插件路由（`Library` / `Workbench` / `Notifications` / `ThemePreview` / `Settings`）：`route_has_sidebar = true`；
+  - `PluginHub`：`route_has_sidebar = false`；
+  - `Settings`：`route_has_sidebar = true`；
   - 插件路由：`route_has_sidebar = plugin_has_sidebar(plugin_id)`（即当前视图为 `ViewNode::Page { sidebar: Some(_), .. }`）。
 - `effective_collapsed = collapsed || !route_has_sidebar`：
   - 驱动 `sidebar_motion` 插值目标与 `WorkspaceShell` 的 `collapse_progress`；

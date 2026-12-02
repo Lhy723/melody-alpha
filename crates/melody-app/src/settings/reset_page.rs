@@ -4,9 +4,9 @@
 //!
 //! 1. **分级重置**（每次都要经 `window.open_alert_dialog` 二次确认）：
 //!    - 仅重置外观：`AppearanceSettings::default()`，同步刷新主题与窗口毛玻璃；
-//!    - 仅重置布局与工作台：`LayoutSettings::default()`，同步侧栏宽度与 Dock 布局；
-//!    - 恢复全部出厂设置：`AppConfig::default()`，同步主题 / 毛玻璃 / 侧栏宽度 /
-//!      Dock 布局并立即写盘；
+//!    - 仅重置布局：`LayoutSettings::default()`，同步侧栏宽度与折叠状态；
+//!    - 恢复全部出厂设置：`AppConfig::default()`，同步主题 / 毛玻璃 / 侧栏宽度
+//!      并立即写盘；
 //! 2. **备份与清理**：检测配置目录下由「损坏配置自动备份」留下的
 //!    `config.json.bak`，展示体积并支持一键清理（不存在时按钮禁用）。
 //!
@@ -29,7 +29,6 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     apply_appearance, hint_line, setting_row, settings_group, SidebarWidthHandler,
-    WorkspaceLayoutResetHandler,
 };
 
 /// 残留备份的完整路径。
@@ -67,7 +66,7 @@ fn format_size(bytes: u64) -> String {
 enum ResetScope {
     /// 只恢复外观设置。
     Appearance,
-    /// 只恢复布局与工作台设置。
+    /// 只恢复布局与侧边栏设置。
     Layout,
     /// 恢复整份 `AppConfig`。
     Everything,
@@ -77,7 +76,7 @@ impl ResetScope {
     fn title(self) -> &'static str {
         match self {
             Self::Appearance => "仅重置外观？",
-            Self::Layout => "仅重置布局与工作台？",
+            Self::Layout => "仅重置布局？",
             Self::Everything => "恢复全部出厂设置？",
         }
     }
@@ -87,9 +86,7 @@ impl ResetScope {
             Self::Appearance => {
                 "颜色模式、主题预设、强调色、前背景色、字体与毛玻璃都会恢复默认，其他设置保持不变。"
             }
-            Self::Layout => {
-                "侧栏宽度与折叠状态、列表 / 网格视图模式、Dock 分屏布局与锁定状态都会恢复默认。"
-            }
+            Self::Layout => "侧栏宽度与折叠状态会恢复默认，其他设置保持不变。",
             Self::Everything => {
                 "外观、布局、通知、更新与托盘在内的一切设置都会恢复出厂值，并立即写入配置文件。"
             }
@@ -108,7 +105,6 @@ impl ResetScope {
 /// 「重置与清理」页。
 pub struct ResetPage {
     app_state: Entity<AppState>,
-    reset_workspace_layout: WorkspaceLayoutResetHandler,
     set_sidebar_width: SidebarWidthHandler,
     notice: Option<SharedString>,
     error: Option<SharedString>,
@@ -116,10 +112,9 @@ pub struct ResetPage {
 }
 
 impl ResetPage {
-    /// 构造页面：订阅配置变化，并接上壳层的侧栏 / Dock 重置回调。
+    /// 构造页面：订阅配置变化，并接上壳层的侧栏宽度回调。
     pub fn new(
         app_state: Entity<AppState>,
-        reset_workspace_layout: WorkspaceLayoutResetHandler,
         set_sidebar_width: SidebarWidthHandler,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -127,7 +122,6 @@ impl ResetPage {
 
         Self {
             app_state,
-            reset_workspace_layout,
             set_sidebar_width,
             notice: None,
             error: None,
@@ -179,8 +173,7 @@ impl ResetPage {
                 self.app_state
                     .update(cx, |state, cx| state.reset_layout_settings(cx));
                 (self.set_sidebar_width)(SIDEBAR_WIDTH_DEFAULT, window, cx);
-                (self.reset_workspace_layout)(window, cx);
-                self.set_notice("已重置布局与工作台：侧栏宽度、视图模式与 Dock 布局回到默认");
+                self.set_notice("已重置布局：侧栏宽度与折叠状态回到默认");
             }
             ResetScope::Everything => {
                 let config = AppConfig::default();
@@ -189,7 +182,6 @@ impl ResetPage {
                     .update(cx, |state, cx| state.replace_config(config, cx));
                 apply_appearance(&self.app_state, appearance, Some(&mut *window), cx);
                 (self.set_sidebar_width)(SIDEBAR_WIDTH_DEFAULT, window, cx);
-                (self.reset_workspace_layout)(window, cx);
                 match self.app_state.read(cx).save_now() {
                     Ok(()) => self.set_notice("已恢复全部出厂设置并写入配置文件"),
                     Err(error) => {
@@ -290,8 +282,8 @@ impl Render for ResetPage {
                         cx,
                     ),
                     setting_row(
-                        "仅重置布局与工作台",
-                        "侧栏宽度与折叠状态、视图模式、Dock 分屏布局",
+                        "仅重置布局",
+                        "侧栏宽度与折叠状态",
                         self.render_reset_button(ResetScope::Layout, cx),
                         cx,
                     ),

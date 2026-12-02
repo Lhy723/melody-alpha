@@ -1,5 +1,7 @@
 # Wave 1：工程初始化 + 半透明可调宽三段式壳层
 
+> **历史文档（Wave 1）**：文中「资料空间 / 工作台 / 通知历史 / 主题预览」演示页与工作区假侧栏已在 PL-8 移除；当前壳层为纯微内核插件宿主，路由与 Icon Rail 规则见 `docs/15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md`。
+
 > **目标**：从零初始化 `melody-alpha` Cargo Workspace，搭建与截图高度一致的“最左 Icon Rail + 半透明可调宽侧边栏 + 右侧纯白圆角主卡片”桌面壳层，打通标题栏红绿灯融合、侧边栏折叠与宽度持久化。
 > **前序必读**：`00-MASTER-ROADMAP.md`、`01-ARCHITECTURE-AND-DESIGN-SPEC.md`。
 

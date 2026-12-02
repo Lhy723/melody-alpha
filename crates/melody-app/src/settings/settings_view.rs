@@ -29,9 +29,7 @@ use crate::settings::layout_page::LayoutPage;
 use crate::settings::notification_page::NotificationPage;
 use crate::settings::reset_page::ResetPage;
 use crate::settings::shortcuts_page::ShortcutsPage;
-use crate::settings::{
-    LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
-};
+use crate::settings::{SettingsEntry, SidebarWidthHandler};
 
 /// 主卡片内的左右内边距。
 const PAGE_PADDING_X: Pixels = px(24.);
@@ -60,12 +58,9 @@ pub struct SettingsView {
 
 impl SettingsView {
     /// 构造已落地页，并默认停在「外观」。
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app_state: Entity<AppState>,
         plugin_center: Entity<PluginCenter>,
-        reset_workspace_layout: WorkspaceLayoutResetHandler,
-        lock_layout: LayoutLockHandler,
         set_sidebar_width: SidebarWidthHandler,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -82,21 +77,11 @@ impl SettingsView {
             let app_state = app_state.clone();
             cx.new(|cx| NotificationPage::new(app_state, cx))
         };
-        // 布局页与重置页共用同一对壳层回调，都是 `Rc`，克隆后各持一份。
-        let layout_reset = reset_workspace_layout.clone();
+        // 布局页与重置页共用同一条侧栏宽度回调，都是 `Rc`，克隆后各持一份。
         let layout_sidebar_width = set_sidebar_width.clone();
         let layout = {
             let app_state = app_state.clone();
-            cx.new(|cx| {
-                LayoutPage::new(
-                    app_state,
-                    layout_reset,
-                    lock_layout,
-                    layout_sidebar_width,
-                    window,
-                    cx,
-                )
-            })
+            cx.new(|cx| LayoutPage::new(app_state, layout_sidebar_width, window, cx))
         };
         let shortcuts = {
             let app_state = app_state.clone();
@@ -112,7 +97,7 @@ impl SettingsView {
         };
         let reset = {
             let app_state = app_state.clone();
-            cx.new(|cx| ResetPage::new(app_state, reset_workspace_layout, set_sidebar_width, cx))
+            cx.new(|cx| ResetPage::new(app_state, set_sidebar_width, cx))
         };
         Self {
             app_state,

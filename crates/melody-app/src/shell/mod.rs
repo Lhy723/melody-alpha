@@ -20,9 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use melody_core::{
-    clamp_sidebar_width, ConfigError, ContentViewMode, NotificationSettings, ThemeMode,
-};
+use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode};
 
 use crate::app_state::AppState;
 use crate::command_palette::{
@@ -33,30 +31,21 @@ use crate::motion::{animated_enter, transition_id, InterruptibleTransition, DURA
 use crate::plugins::hub::PluginHubView;
 use crate::plugins::pages::{PluginCenter, PluginPageView, PluginSidebarView, PluginSummary};
 use crate::settings::settings_view::SettingsView;
-use crate::settings::{
-    LayoutLockHandler, SettingsEntry, SidebarWidthHandler, WorkspaceLayoutResetHandler,
-};
+use crate::settings::{SettingsEntry, SidebarWidthHandler};
 use crate::shortcuts::{
-    FocusSearch, NavigateBack, NavigateForward, OpenCommandPalette, SwitchToLibrary,
-    SwitchToNotifications, SwitchToThemePreview, SwitchToWorkbench, ToggleSidebar, ToggleThemeMode,
+    NavigateBack, NavigateForward, OpenCommandPalette, ToggleSidebar, ToggleThemeMode,
 };
 use crate::theme_bridge::ShellPalette;
-use crate::workspace::dock_workspace::DockWorkspace;
-use crate::workspace::home_view::HomeView;
-use crate::workspace::notifications_view::NotificationsView;
-use crate::workspace::theme_preview_view::ThemePreviewView;
 use melody_plugin_api::ViewNode;
 
 use icon_rail::IconRail;
-use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkspaceNav};
+use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView};
 use workspace_shell::WorkspaceShell;
 
 /// 通用点击回调。
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 /// 路由切换回调（来自 Icon Rail 的点击）。
 pub type RouteHandler = Rc<dyn Fn(ShellRoute, &ClickEvent, &mut Window, &mut App)>;
-/// 路由跳转请求（卡片内部主动请求跳转，例如“预览 → 工作台”）。
-pub type RouteRequest = Rc<dyn Fn(ShellRoute, &mut Window, &mut App)>;
 /// 侧边栏动作回调。
 pub type SidebarActionHandler = Rc<dyn Fn(SidebarAction, &ClickEvent, &mut Window, &mut App)>;
 
@@ -121,48 +110,33 @@ pub const CONTENT_PADDING: Pixels = px(6.);
 
 /// 壳层路由。
 ///
-/// `Plugin(String)` 是 PL-2 新增的动态路由：已启用插件会把自己的页面挂到
-/// Icon Rail 上，路由里携带插件 id（打开页面前先由插件中心校验存活）。
+/// 壳层只保留三件事：已启用插件的动态页面、一级「插件中心」与「设置」。
+/// 早期 Wave 1–2 的硬编码演示页（资料空间 / 工作台 / 通知历史 / 主题预览）
+/// 已经全部移除，Icon Rail 顶部只会出现已启用插件。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ShellRoute {
-    /// 资料空间（图一主视图）。
-    #[default]
-    Library,
-    /// 工作台（Dock 自定义布局）。
-    Workbench,
-    /// 通知历史。
-    Notifications,
-    /// 主题预览。
-    ThemePreview,
     /// 插件中心（已安装插件管理 + 插件市场；无中间侧栏，自动全宽）。
+    #[default]
     PluginHub,
-    /// 设置（Wave 3 接入设置页）。
+    /// 设置。
     Settings,
     /// 插件页面（参数是插件 id）。
     Plugin(String),
 }
 
 impl ShellRoute {
-    /// 内置路由（Icon Rail 的固定入口）。
+    /// 内置路由（Icon Rail 底部系统区的固定入口）。
     ///
-    /// 顺序即 Rail 自上而下的顺序；[`Self::PluginHub`] 与 [`Self::Settings`]
-    /// 属于底部系统区，已启用插件由壳层动态插在它们之前。
-    pub const BUILTIN: [Self; 6] = [
-        Self::Library,
-        Self::Workbench,
-        Self::Notifications,
-        Self::ThemePreview,
-        Self::PluginHub,
-        Self::Settings,
-    ];
+    /// 顺序即 Rail 底部系统区自上而下的固定入口顺序；顶部工作区由已启用插件动态填充。
+    pub const BUILTIN: [Self; 2] = [Self::PluginHub, Self::Settings];
 
-    /// 中文标题（主路由页面的标题栏与测试共用这一份文案）。
+    /// 中文标题（当前仅由单测校验路由标题的唯一性）。
+    ///
+    /// 宿主界面直接使用 `SettingsEntry` / 插件清单里的文案，不再从路由取标题；
+    /// 这里保留成测试契约，避免内置路由新增时漏掉可读名称。
+    #[cfg(test)]
     pub fn title(&self) -> String {
         match self {
-            Self::Library => "资料空间".to_string(),
-            Self::Workbench => "工作台".to_string(),
-            Self::Notifications => "通知历史".to_string(),
-            Self::ThemePreview => "主题预览".to_string(),
             Self::PluginHub => "插件中心".to_string(),
             Self::Settings => "设置".to_string(),
             Self::Plugin(id) => format!("插件：{id}"),
@@ -172,10 +146,6 @@ impl ShellRoute {
     /// 稳定 id 片段。
     pub fn key(&self) -> String {
         match self {
-            Self::Library => "library".to_string(),
-            Self::Workbench => "workbench".to_string(),
-            Self::Notifications => "notifications".to_string(),
-            Self::ThemePreview => "theme-preview".to_string(),
             Self::PluginHub => "plugin-hub".to_string(),
             Self::Settings => "settings".to_string(),
             Self::Plugin(id) => format!("plugin-{id}"),
@@ -184,37 +154,63 @@ impl ShellRoute {
 
     /// 该路由对应的侧边栏模式。
     ///
-    /// 插件中心没有侧栏（宽度恒为 0），因此这里沿用工作区模式：侧栏内容
-    /// 不可见，动画也没必要为一次「本来就没有的东西」重新淡入。
+    /// 插件中心没有侧栏（宽度恒为 0），这里沿用插件模式：侧栏内容为空，
+    /// 动画也没必要为一次「本来就没有的东西」重新淡入。
     pub fn sidebar_mode(&self) -> SidebarMode {
         match self {
             Self::Settings => SidebarMode::Settings,
             // 插件路由的侧栏内容完全由插件自己提供；宿主只保留毛玻璃容器。
-            Self::Plugin(_) => SidebarMode::Plugin,
-            _ => SidebarMode::Workspace,
+            Self::PluginHub | Self::Plugin(_) => SidebarMode::Plugin,
         }
     }
 }
 
 /// 当前路由是否拥有中间侧栏。
 ///
-/// 绝大多数内置路由都有自己的侧栏，但「插件中心」是一个**一级全宽页面**：
-/// 它复用 [`effective_collapsed`] 让 Icon Rail 右侧整块交给插件中心内容区。
-/// 插件路由只有提交了 `ViewNode::Page { sidebar: Some(..), .. }` 时才算
-/// 「有侧栏」，否则同样自动全宽。
+/// 「插件中心」是一个**一级全宽页面**：它复用 [`effective_collapsed`] 让
+/// Icon Rail 右侧整块交给插件中心内容区。插件路由只有提交了
+/// `ViewNode::Page { sidebar: Some(..), .. }` 时才算「有侧栏」，否则同样自动全宽。
 pub fn route_has_sidebar(route: &ShellRoute, view: Option<&ViewNode>) -> bool {
     match route {
         ShellRoute::PluginHub => false,
+        ShellRoute::Settings => true,
         ShellRoute::Plugin(_) => view
             .map(|view| crate::plugins::pages::split_page(view).0.is_some())
             .unwrap_or(false),
-        _ => true,
+    }
+}
+
+/// 启动默认路由：优先打开排序第一的已启用插件，没有插件时停在插件中心。
+///
+/// `plugins` 必须已经是「已启用 + 按 `navigation.order` 排序」的快照
+/// （[`PluginCenter::enabled_summaries`] 的返回值）。
+pub fn start_route_for(plugins: &[PluginSummary]) -> ShellRoute {
+    plugins
+        .first()
+        .map(|plugin| ShellRoute::Plugin(plugin.id.clone()))
+        .unwrap_or(ShellRoute::PluginHub)
+}
+
+/// 当前插件页被停用 / 卸载后的回退路由。
+///
+/// 返回 `Some` 时调用方必须把路由切到该值（插件中心），避免主卡片停留在
+/// 一个已经不存在的插件上；其余路由返回 `None`。
+pub fn fallback_route_for(route: &ShellRoute, enabled_plugin_ids: &[String]) -> Option<ShellRoute> {
+    match route {
+        ShellRoute::Plugin(plugin_id)
+            if !enabled_plugin_ids
+                .iter()
+                .any(|enabled| enabled == plugin_id) =>
+        {
+            Some(ShellRoute::PluginHub)
+        }
+        _ => None,
     }
 }
 
 /// 该路由是否属于 Icon Rail 的**底部系统区**。
 ///
-/// 系统区贴底固定，与顶部工作区入口（内置工作区路由 + 已启用插件）分开：
+/// 系统区贴底固定，与顶部工作区（只放已启用插件）分开：
 /// 插件开关再多也不会把「插件中心 / 设置」挤走。
 pub fn is_system_rail_route(route: &ShellRoute) -> bool {
     matches!(route, ShellRoute::PluginHub | ShellRoute::Settings)
@@ -222,29 +218,27 @@ pub fn is_system_rail_route(route: &ShellRoute) -> bool {
 
 /// 生成 Icon Rail 的上下两个分区。
 ///
-/// - 顶部区（`flex_1`）：内置工作区路由 + 已启用插件（按
-///   `navigation.order` 排序，插在系统区之前）；
+/// - 顶部区（`flex_1`）：只放已启用插件（按 `navigation.order` 排序），
+///   没有启用插件时留白；
 /// - 底部系统区（贴底固定）：插件中心 + 设置。
 ///
 /// 这是一个纯函数：不碰 GPUI，单测可以直接校验分区结果。
 pub fn rail_entries_for(
     plugins: &[PluginSummary],
 ) -> (Vec<icon_rail::RailEntry>, Vec<icon_rail::RailEntry>) {
-    let mut top: Vec<icon_rail::RailEntry> = Vec::with_capacity(4 + plugins.len());
-    let mut bottom: Vec<icon_rail::RailEntry> = Vec::with_capacity(2);
-    for route in ShellRoute::BUILTIN {
-        if is_system_rail_route(&route) {
-            bottom.push(icon_rail::RailEntry::builtin(&route));
-            continue;
-        }
-        top.push(icon_rail::RailEntry::builtin(&route));
-    }
-    // 插件入口插在顶部区的末尾：紧挨着它们的是一级「插件中心」。
-    top.extend(plugins.iter().map(|plugin| icon_rail::RailEntry {
-        route: ShellRoute::Plugin(plugin.id.clone()),
-        icon: crate::plugins::renderer::icon_for_name(&plugin.icon),
-        label: plugin.label.clone(),
-    }));
+    let top: Vec<icon_rail::RailEntry> = plugins
+        .iter()
+        .map(|plugin| icon_rail::RailEntry {
+            route: ShellRoute::Plugin(plugin.id.clone()),
+            icon: crate::plugins::renderer::icon_for_name(&plugin.icon),
+            label: plugin.label.clone(),
+        })
+        .collect();
+    let bottom = ShellRoute::BUILTIN
+        .iter()
+        .filter(|route| is_system_rail_route(route))
+        .map(icon_rail::RailEntry::builtin)
+        .collect();
     (top, bottom)
 }
 
@@ -264,17 +258,12 @@ pub struct ShellView {
     history: Vec<ShellRoute>,
     /// 当前在历史栈中的位置。
     history_index: usize,
-    active_nav: WorkspaceNav,
     /// 设置模式左侧栏的搜索框（跨切换保留查询串）。
     settings_search: Entity<InputState>,
     /// 右侧设置内容总入口。
     settings_view: Entity<SettingsView>,
-    home_view: Entity<HomeView>,
     /// 独立的一级「插件中心」（已安装插件管理 + 插件市场）。
     plugin_hub_view: Entity<PluginHubView>,
-    notifications_view: Entity<NotificationsView>,
-    theme_preview_view: Entity<ThemePreviewView>,
-    dock_workspace: Entity<DockWorkspace>,
     /// 侧栏宽度的可打断插值（`0 ↔ sidebar_width`）。
     ///
     /// 这里存的只是动画中的瞬时值，**不会**回写到 `AppState`：动画期间
@@ -330,11 +319,6 @@ impl ShellView {
             DURATION_SPATIAL,
         );
 
-        let navigation_target = cx.weak_entity();
-        let on_navigate: RouteRequest = Rc::new(move |route, _window, cx| {
-            let _ = navigation_target.update(cx, |this, cx| this.navigate_to(route, cx));
-        });
-
         // 插件中心必须先于设置页与命令面板构造：设置页的「插件」分组、
         // Icon Rail 的动态入口与 `⌘K` 的插件命令都要读它的快照。
         let plugin_center = {
@@ -342,10 +326,11 @@ impl ShellView {
             cx.new(|cx| PluginCenter::new(app_state, cx))
         };
 
-        let home_view = cx.new(|cx| HomeView::new(app_state.clone(), on_navigate, window, cx));
-        let notifications_view = cx.new(|cx| NotificationsView::new(app_state.clone(), cx));
-        let theme_preview_view = cx.new(|cx| ThemePreviewView::new(app_state.clone(), window, cx));
-        let dock_workspace = cx.new(|cx| DockWorkspace::new(app_state.clone(), window, cx));
+        // 启动默认页：排序第一的已启用插件；一个插件都没启用时落到插件中心。
+        let start_route = {
+            let summaries = plugin_center.read(cx).enabled_summaries(cx);
+            start_route_for(&summaries)
+        };
 
         // 设置侧栏搜索框：输入即过滤，`Esc` 由侧栏负责清空。
         let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置项"));
@@ -366,24 +351,6 @@ impl ShellView {
             });
         });
 
-        // 布局页的两个跨视图动作：都转发给工作台的 DockArea。
-        let reset_workspace_layout: WorkspaceLayoutResetHandler = {
-            let dock_workspace = dock_workspace.clone();
-            Rc::new(move |window, cx| {
-                dock_workspace.update(cx, |workspace, cx| {
-                    workspace.reset_layout(window, cx);
-                });
-            })
-        };
-        let lock_layout: LayoutLockHandler = {
-            let dock_workspace = dock_workspace.clone();
-            Rc::new(move |locked, window, cx| {
-                dock_workspace.update(cx, |workspace, cx| {
-                    workspace.set_layout_locked(locked, window, cx);
-                });
-            })
-        };
-
         // 布局页拖动「侧栏宽度」滑块：直接把侧栏拉到该宽度（不播过渡动画），
         // 同时写 `AppState`（防抖落盘）。滑块本身是连续拖动，插值反而会拖尾。
         let set_sidebar_width: SidebarWidthHandler = {
@@ -395,7 +362,7 @@ impl ShellView {
             })
         };
 
-        // 「打开插件页面」：设置页的插件管理卡与插件设置页都要跳回 Icon Rail 页面。
+        // 「打开插件页面」：插件中心的插件卡片与插件设置页都要跳回 Icon Rail 页面。
         let open_plugin_page: crate::plugins::pages::OpenPluginPage = {
             let shell = cx.weak_entity();
             Rc::new(move |plugin_id, _window, cx| {
@@ -411,8 +378,6 @@ impl ShellView {
                 SettingsView::new(
                     app_state,
                     plugin_center_for_settings,
-                    reset_workspace_layout,
-                    lock_layout,
                     set_sidebar_width,
                     window,
                     cx,
@@ -497,17 +462,12 @@ impl ShellView {
 
         let mut shell = Self {
             app_state,
-            route: ShellRoute::default(),
-            history: vec![ShellRoute::default()],
+            route: start_route.clone(),
+            history: vec![start_route],
             history_index: 0,
-            active_nav: WorkspaceNav::default(),
             settings_search,
             settings_view,
-            home_view,
             plugin_hub_view,
-            notifications_view,
-            theme_preview_view,
-            dock_workspace,
             plugin_center,
             plugin_pages: HashMap::new(),
             plugin_sidebars: HashMap::new(),
@@ -556,10 +516,8 @@ impl ShellView {
         state.tray_enabled() && state.close_to_tray()
     }
 
-    /// 退出前的最终落盘：先把 Dock 布局刷进内存配置，再同步写盘。
+    /// 退出前的最终落盘。
     pub fn save_now(&self, cx: &mut App) -> Result<(), ConfigError> {
-        self.dock_workspace
-            .update(cx, |workspace, cx| workspace.flush_layout(cx));
         self.app_state.read(cx).save_now()
     }
 
@@ -576,7 +534,8 @@ impl ShellView {
     /// 让缓存的插件页面与「已启用插件」保持一致。
     ///
     /// 启停 / 重扫 / 配置导入都会走到这里：新启用的插件补建页面，已停用的
-    /// 插件页面连同输入框缓存一起丢弃，避免残留事件回传给已停用的插件。
+    /// 插件页面连同输入框缓存一起丢弃，避免残留事件回传给已停用的插件；
+    /// 当前停留的插件被停用时，路由回退到「插件中心」。
     fn sync_plugin_pages(&mut self, cx: &mut Context<Self>) {
         let summaries = self.plugin_summaries(cx);
         let enabled: Vec<String> = summaries.into_iter().map(|summary| summary.id).collect();
@@ -584,22 +543,64 @@ impl ShellView {
             .retain(|plugin_id, _| enabled.iter().any(|id| id == plugin_id));
         self.plugin_sidebars
             .retain(|plugin_id, _| enabled.iter().any(|id| id == plugin_id));
-        for plugin_id in enabled {
-            if !self.plugin_pages.contains_key(&plugin_id) {
+        for plugin_id in &enabled {
+            if !self.plugin_pages.contains_key(plugin_id) {
                 let center = self.plugin_center.clone();
                 let page = cx.new(|cx| PluginPageView::new(plugin_id.clone(), center, cx));
                 self.plugin_pages.insert(plugin_id.clone(), page);
             }
-            if !self.plugin_sidebars.contains_key(&plugin_id) {
+            if !self.plugin_sidebars.contains_key(plugin_id) {
                 let center = self.plugin_center.clone();
                 let sidebar = cx.new(|cx| PluginSidebarView::new(plugin_id.clone(), center, cx));
-                self.plugin_sidebars.insert(plugin_id, sidebar);
+                self.plugin_sidebars.insert(plugin_id.clone(), sidebar);
             }
         }
-        // 当前停在已被停用的插件页时退回资料空间，避免空白卡片。
-        if let ShellRoute::Plugin(plugin_id) = &self.route {
-            if !self.plugin_pages.contains_key(plugin_id) {
-                self.route = ShellRoute::Library;
+        self.reconcile_route_with_enabled_plugins(&enabled);
+    }
+
+    /// 插件启停后修正当前路由与历史栈。
+    ///
+    /// 当前插件已经不可用时回退到「插件中心」；历史里失效的插件页也要一并
+    /// 剔除，否则前进 / 后退会跳回一张不可用的空白卡片。
+    fn reconcile_route_with_enabled_plugins(&mut self, enabled: &[String]) {
+        let fallback = fallback_route_for(&self.route, enabled);
+        let previous_route = self.route.clone();
+        let previous_index = self.history_index;
+
+        // 重建历史：只保留仍然有效的插件页，并记下旧游标在新栈里的位置。
+        let mut new_history = Vec::with_capacity(self.history.len());
+        let mut new_index = None;
+        for (index, route) in self.history.iter().enumerate() {
+            let keep = match route {
+                ShellRoute::Plugin(plugin_id) => enabled.iter().any(|id| id == plugin_id),
+                _ => true,
+            };
+            if keep {
+                if index == previous_index {
+                    new_index = Some(new_history.len());
+                }
+                new_history.push(route.clone());
+            }
+        }
+        self.history = new_history;
+        self.history_index = new_index.unwrap_or_else(|| self.history.len().saturating_sub(1));
+
+        match fallback {
+            Some(hub) => {
+                self.route = hub.clone();
+                // 回退后丢弃“未来”分支，并把回退目标落到当前游标处。
+                self.history.truncate(self.history_index + 1);
+                if self.history.last() != Some(&hub) {
+                    self.history.push(hub);
+                }
+                self.history_index = self.history.len() - 1;
+                self.enter_route(previous_route);
+            }
+            None => {
+                if self.history.is_empty() {
+                    self.history.push(self.route.clone());
+                    self.history_index = 0;
+                }
             }
         }
     }
@@ -731,30 +732,15 @@ impl ShellView {
     fn handle_sidebar_action(
         &mut self,
         action: SidebarAction,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
             SidebarAction::Toggle => self.toggle_sidebar(cx),
-            SidebarAction::SelectNav(nav) => {
-                self.active_nav = nav;
-                self.navigate_to(ShellRoute::Library, cx);
-            }
             SidebarAction::SelectSettings(entry) => {
                 self.settings_view
                     .update(cx, |view, cx| view.set_entry(entry, cx));
                 self.navigate_to(ShellRoute::Settings, cx);
-            }
-            SidebarAction::Notifications => self.navigate_to(ShellRoute::Notifications, cx),
-            SidebarAction::Create => self.navigate_to(ShellRoute::Library, cx),
-            SidebarAction::Search => {
-                self.navigate_to(ShellRoute::Library, cx);
-                self.home_view
-                    .update(cx, |view, cx| view.focus_search(window, cx));
-            }
-            SidebarAction::ManageWorkspace => self.navigate_to(ShellRoute::Workbench, cx),
-            SidebarAction::Trash => {
-                tracing::debug!("回收站功能尚未接入数据源，本次不做跳转");
             }
         }
     }
@@ -801,10 +787,6 @@ impl ShellView {
         window.focus(&self.focus_handle, cx);
 
         match id {
-            CommandId::OpenLibrary => self.navigate_to(ShellRoute::Library, cx),
-            CommandId::OpenWorkbench => self.navigate_to(ShellRoute::Workbench, cx),
-            CommandId::OpenNotifications => self.navigate_to(ShellRoute::Notifications, cx),
-            CommandId::OpenThemePreview => self.navigate_to(ShellRoute::ThemePreview, cx),
             CommandId::OpenSettingsGeneral => {
                 self.open_settings_entry(SettingsEntry::General, cx);
             }
@@ -849,16 +831,6 @@ impl ShellView {
                 self.app_state
                     .update(cx, |state, cx| state.set_reduce_motion(next, cx));
             }
-            CommandId::ViewList => self.app_state.update(cx, |state, cx| {
-                state.set_view_mode(ContentViewMode::List, cx)
-            }),
-            CommandId::ViewGrid => self.app_state.update(cx, |state, cx| {
-                state.set_view_mode(ContentViewMode::Grid, cx)
-            }),
-            CommandId::ResetWorkspaceLayout => {
-                self.dock_workspace
-                    .update(cx, |workspace, cx| workspace.reset_layout(window, cx));
-            }
             // 下面三条会回读壳层实体（落盘 / 跳设置页 / 发通知），在当前
             // `update` 里直接调用会触发 GPUI 的重入保护，统一推迟一拍。
             CommandId::CheckForUpdates => cx.defer(crate::tray::check_for_updates),
@@ -879,54 +851,7 @@ impl ShellView {
         crate::settings::apply_appearance(&self.app_state, appearance, Some(window), cx);
     }
 
-    /// `⌘F`：回到资料空间并聚焦搜索框。
-    fn on_focus_search_action(
-        &mut self,
-        _: &FocusSearch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_to(ShellRoute::Library, cx);
-        self.home_view
-            .update(cx, |view, cx| view.focus_search(window, cx));
-    }
-
-    fn on_switch_library_action(
-        &mut self,
-        _: &SwitchToLibrary,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_to(ShellRoute::Library, cx);
-    }
-
-    fn on_switch_workbench_action(
-        &mut self,
-        _: &SwitchToWorkbench,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_to(ShellRoute::Workbench, cx);
-    }
-
-    fn on_switch_notifications_action(
-        &mut self,
-        _: &SwitchToNotifications,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_to(ShellRoute::Notifications, cx);
-    }
-
-    fn on_switch_theme_preview_action(
-        &mut self,
-        _: &SwitchToThemePreview,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate_to(ShellRoute::ThemePreview, cx);
-    }
-
+    /// `⌘[`：后退。
     fn on_navigate_back_action(
         &mut self,
         _: &NavigateBack,
@@ -974,10 +899,6 @@ impl ShellView {
     /// 搜索词、勾选列表项、窗口失焦）拿到的 id 不变，动画不会重播。
     fn render_card(&self, route: &ShellRoute, motion_enabled: bool, cx: &App) -> AnyElement {
         let content = match route {
-            ShellRoute::Library => self.home_view.clone().into_any_element(),
-            ShellRoute::Workbench => self.dock_workspace.clone().into_any_element(),
-            ShellRoute::Notifications => self.notifications_view.clone().into_any_element(),
-            ShellRoute::ThemePreview => self.theme_preview_view.clone().into_any_element(),
             ShellRoute::PluginHub => self.plugin_hub_view.clone().into_any_element(),
             ShellRoute::Settings => self.settings_view.clone().into_any_element(),
             ShellRoute::Plugin(plugin_id) => self
@@ -1230,7 +1151,6 @@ impl Render for ShellView {
             SidebarView {
                 mode,
                 collapsed,
-                active_nav: self.active_nav,
                 // 插件管理页自己也会切到插件设置子页，侧栏高亮必须读设置视图
                 // 的当前入口，而不是壳层里那份可能过期的副本。
                 active_settings: self.settings_view.read(cx).entry().clone(),
@@ -1281,11 +1201,6 @@ impl Render for ShellView {
             .bg(palette.chrome_bg())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_command_palette_action))
-            .on_action(cx.listener(Self::on_focus_search_action))
-            .on_action(cx.listener(Self::on_switch_library_action))
-            .on_action(cx.listener(Self::on_switch_workbench_action))
-            .on_action(cx.listener(Self::on_switch_notifications_action))
-            .on_action(cx.listener(Self::on_switch_theme_preview_action))
             .on_action(cx.listener(Self::on_navigate_back_action))
             .on_action(cx.listener(Self::on_navigate_forward_action))
             .on_action(cx.listener(Self::on_toggle_theme_mode_action))
@@ -1366,8 +1281,24 @@ mod tests {
         SIDEBAR_OPACITY_MIN, THEME_PRESETS,
     };
 
-    use super::{sidebar_content_opacity, MotionGenerations, ShellRoute};
+    use super::{
+        fallback_route_for, sidebar_content_opacity, start_route_for, MotionGenerations, ShellRoute,
+    };
+    use crate::plugins::pages::PluginSummary;
     use crate::theme_bridge::ShellPalette;
+
+    fn plugin_summary(id: &str, order: i32) -> PluginSummary {
+        PluginSummary {
+            id: id.to_string(),
+            name: format!("插件 {id}"),
+            label: format!("入口 {id}"),
+            icon: "puzzle".to_string(),
+            order,
+            enabled: true,
+            has_settings: false,
+            exports: 0,
+        }
+    }
 
     #[test]
     fn plugin_routes_are_dynamic_and_stay_out_of_the_builtin_set() {
@@ -1375,15 +1306,59 @@ mod tests {
         assert_eq!(route.key(), "plugin-melody.notes");
         assert!(route.title().contains("melody.notes"));
         assert_eq!(route.sidebar_mode(), super::SidebarMode::Plugin);
-        assert_ne!(route, ShellRoute::Library);
+        assert_ne!(route, ShellRoute::PluginHub);
 
-        // 内置路由六项；插件入口由 `ShellView::rail_entries` 动态插入。
-        assert_eq!(ShellRoute::BUILTIN.len(), 6);
+        // 内置路由只剩系统区两项；插件入口由 `ShellView::rail_entries` 动态插入。
+        assert_eq!(ShellRoute::BUILTIN.len(), 2);
         assert!(ShellRoute::BUILTIN
             .iter()
             .all(|route| !matches!(route, ShellRoute::Plugin(_))));
-        assert!(ShellRoute::BUILTIN.contains(&ShellRoute::PluginHub));
-        assert!(ShellRoute::BUILTIN.contains(&ShellRoute::Settings));
+        assert_eq!(
+            ShellRoute::BUILTIN,
+            [ShellRoute::PluginHub, ShellRoute::Settings]
+        );
+    }
+
+    #[test]
+    fn start_route_prefers_the_first_enabled_plugin_and_falls_back_to_the_hub() {
+        // 排序第一的已启用插件就是启动页（排序已在 `enabled_summaries` 里完成）。
+        let plugins = [
+            plugin_summary("melody.notes", 100),
+            plugin_summary("melody.assistant", 200),
+        ];
+        assert_eq!(
+            start_route_for(&plugins),
+            ShellRoute::Plugin("melody.notes".to_string())
+        );
+
+        // 没有启用插件：落到插件中心。
+        assert_eq!(start_route_for(&[]), ShellRoute::PluginHub);
+        assert_eq!(ShellRoute::default(), ShellRoute::PluginHub);
+    }
+
+    #[test]
+    fn disabling_the_current_plugin_falls_back_to_the_hub() {
+        let current = ShellRoute::Plugin("melody.notes".to_string());
+        let enabled = vec!["melody.assistant".to_string()];
+
+        // 当前插件已不在启用列表：回退到插件中心。
+        assert_eq!(
+            fallback_route_for(&current, &enabled),
+            Some(ShellRoute::PluginHub)
+        );
+        // 仍然启用时不需要回退。
+        assert_eq!(
+            fallback_route_for(&current, &["melody.notes".to_string()]),
+            None
+        );
+        // 系统页永远不需要回退。
+        assert_eq!(fallback_route_for(&ShellRoute::PluginHub, &enabled), None);
+        assert_eq!(fallback_route_for(&ShellRoute::Settings, &enabled), None);
+        // 一个插件都没启用时也回退。
+        assert_eq!(
+            fallback_route_for(&current, &[]),
+            Some(ShellRoute::PluginHub)
+        );
     }
 
     #[test]
@@ -1411,12 +1386,12 @@ mod tests {
             !route_has_sidebar(&plugin, None),
             "插件还没产出视图时不能假设有侧栏"
         );
-        // 内置路由里除了「插件中心」都有自己的侧栏。
+        // 内置路由里只有「设置」有侧栏，插件中心是一级全宽页面。
         for route in ShellRoute::BUILTIN {
             assert_eq!(
                 route_has_sidebar(&route, None),
-                route != ShellRoute::PluginHub,
-                "只有插件中心是没有侧栏的一级全宽页面：{}",
+                route == ShellRoute::Settings,
+                "只有设置页有侧栏：{}",
                 route.key()
             );
         }
@@ -1517,14 +1492,16 @@ mod tests {
         }
 
         assert_eq!(titles.len(), ShellRoute::BUILTIN.len());
-        assert_eq!(ShellRoute::default(), ShellRoute::Library);
+        assert_eq!(ShellRoute::default(), ShellRoute::PluginHub);
     }
 
     #[test]
     fn history_stack_walks_back_and_forward_like_a_cursor() {
         // 复刻 `ShellView::navigate_to / go_back / go_forward` 的游标语义：
         // 后退后再选新路由会截断“未来”分支。
-        let mut history = vec![ShellRoute::Library];
+        let notes = ShellRoute::Plugin("melody.notes".to_string());
+        let assistant = ShellRoute::Plugin("melody.assistant".to_string());
+        let mut history = vec![ShellRoute::PluginHub];
         let mut index = 0usize;
 
         let push = |route: ShellRoute, history: &mut Vec<ShellRoute>, index: &mut usize| {
@@ -1533,25 +1510,18 @@ mod tests {
             *index = history.len() - 1;
         };
 
-        push(ShellRoute::Workbench, &mut history, &mut index);
+        push(notes.clone(), &mut history, &mut index);
         push(ShellRoute::Settings, &mut history, &mut index);
         assert_eq!(index, 2);
 
         // 后退一步后，前进可用。
         index -= 1;
-        assert_eq!(history[index], ShellRoute::Workbench);
+        assert_eq!(history[index], notes);
         assert!(index + 1 < history.len());
 
         // 在中间位置选新路由：截断前进分支。
-        push(ShellRoute::Library, &mut history, &mut index);
-        assert_eq!(
-            history,
-            vec![
-                ShellRoute::Library,
-                ShellRoute::Workbench,
-                ShellRoute::Library
-            ]
-        );
+        push(assistant.clone(), &mut history, &mut index);
+        assert_eq!(history, vec![ShellRoute::PluginHub, notes, assistant]);
         assert!(!(index + 1 < history.len()), "截断后不应还能前进");
     }
 
@@ -1669,18 +1639,21 @@ mod tests {
         assert_eq!(generations.card, 0);
         assert_eq!(generations.sidebar_mode, 0);
 
-        // 资料空间 → 工作台：同一侧栏模式，只推动主卡片代次。
-        assert!(!generations.enter_route(&ShellRoute::Library, &ShellRoute::Workbench));
+        // 插件中心 → 设置：跨模式，两个代次都推进。
+        assert!(generations.enter_route(&ShellRoute::PluginHub, &ShellRoute::Settings));
         assert_eq!(generations.card, 1);
-        assert_eq!(generations.sidebar_mode, 0);
-
-        // 工作台 → 设置：跨模式，两个代次都推进。
-        assert!(generations.enter_route(&ShellRoute::Workbench, &ShellRoute::Settings));
-        assert_eq!(generations.card, 2);
         assert_eq!(generations.sidebar_mode, 1);
 
-        // 设置 → 主题预览：又回到工作区模式。
-        assert!(generations.enter_route(&ShellRoute::Settings, &ShellRoute::ThemePreview));
+        let notes = ShellRoute::Plugin("melody.notes".to_string());
+        let assistant = ShellRoute::Plugin("melody.assistant".to_string());
+
+        // 设置 → 插件页：跨模式，两个代次都推进。
+        assert!(generations.enter_route(&ShellRoute::Settings, &notes));
+        assert_eq!(generations.card, 2);
+        assert_eq!(generations.sidebar_mode, 2);
+
+        // 插件页 → 插件页：同一侧栏模式，只推动主卡片代次。
+        assert!(!generations.enter_route(&notes, &assistant));
         assert_eq!(generations.card, 3);
         assert_eq!(generations.sidebar_mode, 2);
     }
@@ -1691,7 +1664,7 @@ mod tests {
         // 只要代次不变，入场动画的 `ElementId` 就必须完全一致，否则
         // `with_animation` 会把动画从头播一遍。
         let mut generations = MotionGenerations::default();
-        assert!(generations.enter_route(&ShellRoute::Library, &ShellRoute::Settings));
+        assert!(generations.enter_route(&ShellRoute::PluginHub, &ShellRoute::Settings));
         let entered = generations;
 
         // 模拟「同一页面内的普通重绘」：没有新的路由切换，代次原样保留。
@@ -1806,7 +1779,7 @@ mod tests {
     }
 
     #[test]
-    fn icon_rail_splits_workspace_and_system_entries() {
+    fn icon_rail_splits_plugin_entries_and_system_entries() {
         use crate::plugins::pages::PluginSummary;
 
         use super::{is_system_rail_route, rail_entries_for};
@@ -1822,18 +1795,11 @@ mod tests {
             exports: 0,
         };
 
-        // 没有插件时：顶部是四个工作区路由，底部是插件中心 + 设置。
+        // 没有插件时：顶部留白，底部固定是插件中心 + 设置。
         let (top, bottom) = rail_entries_for(&[]);
-        assert_eq!(
-            top.iter()
-                .map(|entry| entry.route.clone())
-                .collect::<Vec<_>>(),
-            vec![
-                ShellRoute::Library,
-                ShellRoute::Workbench,
-                ShellRoute::Notifications,
-                ShellRoute::ThemePreview,
-            ]
+        assert!(
+            top.is_empty(),
+            "没有任何已启用插件时，Icon Rail 顶部必须留白"
         );
         assert_eq!(
             bottom
@@ -1858,19 +1824,27 @@ mod tests {
             assert!(!is_system_rail_route(&entry.route));
         }
 
-        // 挂上插件后：插件进顶部区（排在系统区之前），系统区保持不变。
-        let plugins = [summary("melody.notes", "文档库", 100)];
+        // 挂上插件后：插件全部进顶部区，系统区保持不变。
+        let plugins = [
+            summary("melody.notes", "文档库", 100),
+            summary("melody.assistant", "助手", 200),
+        ];
         let (top, bottom) = rail_entries_for(&plugins);
         assert_eq!(
-            top.last().map(|entry| entry.route.clone()),
-            Some(ShellRoute::Plugin("melody.notes".to_string()))
+            top.iter()
+                .map(|entry| entry.route.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                ShellRoute::Plugin("melody.notes".to_string()),
+                ShellRoute::Plugin("melody.assistant".to_string()),
+            ]
         );
-        assert_eq!(top.last().map(|entry| entry.label.as_str()), Some("文档库"));
-        assert_eq!(top.len(), 5);
+        assert_eq!(top[0].label, "文档库");
+        assert_eq!(top.len(), 2);
         assert_eq!(bottom.len(), 2);
         assert!(bottom
             .iter()
-            .all(|entry| entry.route != ShellRoute::Plugin("melody.notes".to_string())));
+            .all(|entry| !matches!(entry.route, ShellRoute::Plugin(_))));
     }
 
     #[test]

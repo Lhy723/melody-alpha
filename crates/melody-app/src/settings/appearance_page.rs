@@ -439,7 +439,7 @@ impl AppearancePage {
         let page = cx.entity().downgrade();
 
         v_flex()
-            .id(crate::workspace::element_id("appearance-mode", mode.key()))
+            .id(crate::ui::element_id("appearance-mode", mode.key()))
             .w(MODE_CARD_WIDTH)
             .gap(px(6.))
             .p(px(6.))

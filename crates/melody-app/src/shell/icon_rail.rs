@@ -5,8 +5,8 @@
 //!
 //! Rail 分三段（自上而下）：
 //!
-//! 1. 顶部工作区入口（`flex_1`）：内置路由（资料空间、工作台、通知历史、主题
-//!    预览）+ 动态挂载的已启用插件；
+//! 1. 顶部工作区入口（`flex_1`）：只放已启用插件（按 `navigation.order` 排序），
+//!    没有启用插件时留白；
 //! 2. 底部系统区（贴底固定）：「插件中心」与「设置」；
 //! 3. 状态区：1px 细分割线 +「本地就绪」状态图标与用户头像。
 
@@ -39,8 +39,8 @@ pub const TRAFFIC_LIGHT_SAFE_HEIGHT: Pixels = px(10.);
 
 /// Rail 上的一个入口。
 ///
-/// 工作区入口由 [`RailEntry::builtin`] 生成，插件入口由壳层按
-/// `PluginSummary::navigation` 动态追加到顶部区（排在「插件中心」之前）。
+/// 系统区入口由 [`RailEntry::builtin`] 生成，插件入口由壳层按
+/// `PluginSummary::navigation` 动态追加到顶部区。
 /// 文案同时用作 Tooltip 与无障碍标签。
 #[derive(Clone)]
 pub struct RailEntry {
@@ -56,10 +56,6 @@ impl RailEntry {
     /// 内置入口之一（顺序由 `ShellRoute::BUILTIN` 决定）。
     pub fn builtin(route: &ShellRoute) -> Self {
         let (icon, label) = match route {
-            ShellRoute::Library => (IconName::BookOpen, "资料空间"),
-            ShellRoute::Workbench => (IconName::LayoutDashboard, "工作台"),
-            ShellRoute::Notifications => (IconName::Bell, "通知历史"),
-            ShellRoute::ThemePreview => (IconName::Palette, "主题预览"),
             ShellRoute::PluginHub => (IconName::Puzzle, "插件中心"),
             ShellRoute::Settings => (IconName::Settings, "设置"),
             ShellRoute::Plugin(_) => (IconName::Puzzle, "插件"),
@@ -75,7 +71,7 @@ impl RailEntry {
 /// 最左侧固定图标栏。
 #[derive(IntoElement)]
 pub struct IconRail {
-    /// 顶部工作区入口（内置工作区路由 + 已启用插件）。
+    /// 顶部插件入口（只放已启用插件）。
     pub top_entries: Vec<RailEntry>,
     /// 底部系统区入口（插件中心 / 设置），贴底固定。
     pub bottom_entries: Vec<RailEntry>,
@@ -227,15 +223,9 @@ mod tests {
         assert_eq!(settings.icon, gpui_kit::assets::IconName::Settings);
         assert!(crate::shell::is_system_rail_route(&ShellRoute::PluginHub));
         assert!(crate::shell::is_system_rail_route(&ShellRoute::Settings));
-        // 工作区入口与插件入口都不属于系统区。
-        for route in [
-            ShellRoute::Library,
-            ShellRoute::Workbench,
-            ShellRoute::Notifications,
-            ShellRoute::ThemePreview,
-            ShellRoute::Plugin("melody.notes".to_string()),
-        ] {
-            assert!(!crate::shell::is_system_rail_route(&route));
-        }
+        // 插件入口不属于系统区。
+        assert!(!crate::shell::is_system_rail_route(&ShellRoute::Plugin(
+            "melody.notes".to_string()
+        )));
     }
 }

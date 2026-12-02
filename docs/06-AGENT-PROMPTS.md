@@ -1,5 +1,7 @@
 # Melody Alpha — Coding Agent 执行 Prompt 集合与纠偏模板
 
+> **历史文档**：文中的 Wave 1–2 Prompt 会要求实现已移除的资料空间 / 工作台演示页；新任务请以 `docs/13` / `docs/15` 的插件宿主规范为准。
+
 > **使用方式**：按顺序每次只复制**一个 Wave 的完整 Prompt** 发给外部 Coding Agent（Claude Code / Codex 等）。Agent 到达对应 Checkpoint 停机并输出验收汇报后，将汇报粘贴给 Tech Lead（我）进行逐行代码检查；若有问题，使用第 6 节的“返工纠偏 Prompt 模板”发回修正；验收通过后再发下一个 Wave。
 
 ---

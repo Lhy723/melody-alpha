@@ -36,7 +36,7 @@ mod shell;
 mod shortcuts;
 mod theme_bridge;
 mod tray;
-mod workspace;
+mod ui;
 
 use std::cell::{Cell, RefCell};
 
@@ -276,8 +276,8 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             // 关闭主窗口 → 隐藏到托盘（而不是退出）。
             tray::install_close_to_tray(window, cx, app_state);
 
-            // 退出前补一次同步落盘：先把 Dock 布局刷回内存配置（避免防抖窗口内
-            // 退出丢掉最后一次分屏改动），再原子写入磁盘。
+            // 退出前补一次同步落盘：把内存里的最新配置原子写入磁盘，
+            // 避免防抖窗口内退出丢掉最后一次改动。
             let flush_state = shell.clone();
             cx.on_app_quit(move |cx| {
                 let flush = flush_state.update(cx, |shell, cx| shell.save_now(cx));

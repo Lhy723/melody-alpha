@@ -76,20 +76,10 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::separator(),
             item(format!("退出 {APP_MENU}"), A::QuitApp),
         ]),
-        Menu::new(FILE_MENU).items([
-            item("切换到工作台", A::SwitchToWorkbench),
-            MenuItem::separator(),
-            item("关闭窗口", A::HideOrCloseWindow),
-        ]),
+        Menu::new(FILE_MENU).items([item("关闭窗口", A::HideOrCloseWindow)]),
         Menu::new(VIEW_MENU).items([
             item("切换侧边栏", A::ToggleSidebar),
             item("命令面板…", A::OpenCommandPalette),
-            item("聚焦搜索", A::FocusSearch),
-            MenuItem::separator(),
-            item("资料空间", A::SwitchToLibrary),
-            item("工作台", A::SwitchToWorkbench),
-            item("通知历史", A::SwitchToNotifications),
-            item("主题预览", A::SwitchToThemePreview),
             MenuItem::separator(),
             item("后退", A::NavigateBack),
             item("前进", A::NavigateForward),
@@ -162,7 +152,6 @@ mod tests {
             "关闭窗口",
             "切换侧边栏",
             "命令面板…",
-            "聚焦搜索",
             "切换深浅色",
         ] {
             assert!(
