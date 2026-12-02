@@ -39,8 +39,8 @@ default = "# {title}\n\n"
 type = "bool"
 key = "show_graph"
 label = "显示文档关联图"
-description = "用 `[[wiki-link]]` 语法展示文档之间的引用关系"
-default = true
+description = "用 `[[wiki-link]]` 语法展示文档之间的引用关系（目录内没有连线时只给一句提示）"
+default = false
 
 [[exports]]
 method = "notes.list"

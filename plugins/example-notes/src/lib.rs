@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use melody_plugin_sdk::{
     export_plugin, host, ui, CapabilityError, ColorToken, Context, DrawCmd, Plugin, Point,
-    TreeNode, UiEvent, ViewNode,
+    TextSize, TextStyle, TreeNode, UiEvent, ViewNode,
 };
 
 /// 单次列举的文档数量上限（与宿主 `host:fs` 的列举上限对齐）。
@@ -40,6 +40,11 @@ const GRAPH_NODE_LIMIT: usize = 6;
 /// 关联图画布尺寸。
 const CANVAS_WIDTH: f32 = 480.0;
 const CANVAS_HEIGHT: f32 = 180.0;
+/// 关联图节点的圆角与高度。
+const GRAPH_NODE_RADIUS: f32 = 6.0;
+const GRAPH_NODE_HEIGHT: f32 = 28.0;
+/// 关联图节点文字字号（用于垂直居中计算）。
+const GRAPH_LABEL_SIZE: f32 = 11.0;
 /// 文档名的最大字符数。
 const MAX_NAME_CHARS: usize = 64;
 /// 新建文档的默认模板（`{title}` 会被替换成标题）。
@@ -91,6 +96,8 @@ struct NotesPlugin {
     draft: String,
     /// 当前选中的文档相对路径。
     selected: Option<String>,
+    /// 是否展开了「新建文档」输入条（默认收起，侧栏不常驻第二个输入框）。
+    creating: bool,
     /// 是否处于编辑模式。
     editing: bool,
     /// 编辑缓冲区（只在编辑模式有意义）。
@@ -516,13 +523,32 @@ fn note_stem(path: &str) -> &str {
     name.strip_suffix(".md").unwrap_or(name)
 }
 
-/// 把前 N 篇文档 + 它们之间的 `[[链接]]` 画成一张小型关联图。
+/// 文档之间的 `[[wiki-link]]` 连线：`(from, to)` 下标对（双向去重）。
 ///
 /// `nodes` 是 `(命中区 id, 相对路径)`：协议要求 `hit_id` 只能是 ASCII。
+fn relation_links(context: &Context, nodes: &[(String, String)]) -> BTreeSet<(usize, usize)> {
+    let mut links = BTreeSet::new();
+    for (index, (_, path)) in nodes.iter().enumerate() {
+        let contents = read_note(context, path).unwrap_or_default();
+        for target in wikilinks(&contents) {
+            if let Some(other) = nodes
+                .iter()
+                .position(|(_, candidate)| note_stem(candidate) == target)
+            {
+                if other != index {
+                    links.insert((index.min(other), index.max(other)));
+                }
+            }
+        }
+    }
+    links
+}
+
+/// 把前 N 篇文档 + 它们之间的 `[[链接]]` 画成一张小型关联图。
 fn relation_canvas(
-    context: &Context,
     nodes: &[(String, String)],
     selected: Option<&str>,
+    links: &BTreeSet<(usize, usize)>,
 ) -> Vec<DrawCmd> {
     if nodes.is_empty() {
         return Vec::new();
@@ -538,56 +564,47 @@ fn relation_canvas(
         })
         .collect();
 
-    let mut links: BTreeSet<(usize, usize)> = BTreeSet::new();
-    for (index, (_, path)) in nodes.iter().enumerate() {
-        let contents = read_note(context, path).unwrap_or_default();
-        for target in wikilinks(&contents) {
-            if let Some(other) = nodes
-                .iter()
-                .position(|(_, candidate)| note_stem(candidate) == target)
-            {
-                if other != index {
-                    links.insert((index.min(other), index.max(other)));
-                }
-            }
-        }
-    }
-
     let mut commands = Vec::new();
     for (from, to) in links {
+        let (Some(from), Some(to)) = (centers.get(*from), centers.get(*to)) else {
+            continue;
+        };
         commands.push(DrawCmd::Line {
-            from: centers[from],
-            to: centers[to],
+            from: *from,
+            to: *to,
             color: ColorToken::Border,
             width: 1.0,
             hit_id: None,
         });
     }
     for (index, (hit_id, path)) in nodes.iter().enumerate() {
-        let center = centers[index];
+        let Some(center) = centers.get(index) else {
+            continue;
+        };
         let width = (cell_width - 24.0).clamp(60.0, 132.0);
-        let height = 28.0;
         let x = (center.x - width / 2.0).clamp(0.0, CANVAS_WIDTH - width);
-        let y = (center.y - height / 2.0).clamp(0.0, CANVAS_HEIGHT - height);
+        let y = (center.y - GRAPH_NODE_HEIGHT / 2.0).clamp(0.0, CANVAS_HEIGHT - GRAPH_NODE_HEIGHT);
         let active = selected == Some(path.as_str());
         commands.push(DrawCmd::Rect {
             x,
             y,
             width,
-            height,
+            height: GRAPH_NODE_HEIGHT,
             fill: Some(ColorToken::Surface),
             stroke: Some(if active {
                 ColorToken::Primary
             } else {
                 ColorToken::Border
             }),
-            corner_radius: 6.0,
+            corner_radius: GRAPH_NODE_RADIUS,
             hit_id: Some(hit_id.clone()),
         });
+        // 文字垂直居中：按字号估算行高（`size * 1.4`），而不是偏上贴边。
+        let label_height = GRAPH_LABEL_SIZE * 1.4;
         commands.push(DrawCmd::Text {
             position: Point {
                 x: x + 8.0,
-                y: y + 9.0,
+                y: y + (GRAPH_NODE_HEIGHT - label_height) / 2.0,
             },
             text: note_stem(path).chars().take(14).collect(),
             color: if active {
@@ -595,11 +612,34 @@ fn relation_canvas(
             } else {
                 ColorToken::Foreground
             },
-            size: 11.0,
+            size: GRAPH_LABEL_SIZE,
             hit_id: None,
         });
     }
     commands
+}
+
+/// 关联图区域：没有任何 `[[wiki-link]]` 连线时只给一句轻提示，
+/// 有连线时才真的画布（并让画布水平居中）。
+fn graph_section(
+    nodes: &[(String, String)],
+    links: &BTreeSet<(usize, usize)>,
+    selected: Option<&str>,
+) -> ViewNode {
+    if links.is_empty() {
+        return ui::muted(
+            "目录里还没有 [[wiki-link]] 引用；在任意文档里写下 [[另一篇]] 就会出现在这里",
+        );
+    }
+    ui::vstack_tight(vec![
+        ui::canvas(
+            "notes.graph",
+            CANVAS_WIDTH,
+            CANVAS_HEIGHT,
+            relation_canvas(nodes, selected, links),
+        ),
+        ui::muted("点击节点可打开对应文档；连线表示 A 文档里引用了 B 文档"),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +654,126 @@ fn editor_node(value: &str) -> ViewNode {
         label: None,
         placeholder: Some("在这里写 Markdown 正文…".to_string()),
         rows: 18,
+    }
+}
+
+/// 侧栏渲染输入的只读快照。
+///
+/// 把视图构造从宿主 `Context`（设置 / 文件系统）里解耦出来：侧栏只关心
+/// 「当前插件状态 + 已经算好的文档列表」，因此可以纯函数单测。
+struct SidebarState<'a> {
+    query: &'a str,
+    draft: &'a str,
+    creating: bool,
+    status: Option<&'a Status>,
+    notes: &'a [NoteMeta],
+    selected: Option<&'a str>,
+    expanded: &'a BTreeSet<String>,
+    hits: &'a [Hit],
+}
+
+/// 侧栏视图 + 两张「视图节点 id → 相对路径」映射。
+struct SidebarView {
+    view: ViewNode,
+    tree: Vec<(String, String)>,
+    hits: Vec<(String, String)>,
+}
+
+/// 把相对路径变成柔和的面包屑：`工作 / 从这里开始.md`。
+fn breadcrumb(path: &str) -> String {
+    path.split('/').collect::<Vec<_>>().join(" / ")
+}
+
+/// 在「id → 路径」映射里找出某个路径对应的节点 id（用于选中态）。
+fn node_id_for(mapping: &[(String, String)], path: Option<&str>) -> Option<String> {
+    let path = path?;
+    mapping
+        .iter()
+        .find(|(_, candidate)| candidate == path)
+        .map(|(id, _)| id.clone())
+}
+
+/// 侧栏的唯一构造入口：顶部单行搜索框 + 轻量「新建」，下面是干净的树 / 命中列表。
+///
+/// 新建输入条默认收起：只有点了「+ 新建」才展开，创建或取消后自动收起，
+/// 侧栏因此不再常驻两个堆叠输入框。
+fn sidebar_view(state: &SidebarState<'_>) -> SidebarView {
+    let mut children = vec![ui::hstack(vec![
+        ui::input(
+            "notes.query",
+            state.query.to_string(),
+            None,
+            Some("搜索文档…"),
+        ),
+        ui::ghost_button("notes.create-toggle", "+ 新建"),
+    ])];
+    if state.creating {
+        children.push(ui::hstack(vec![
+            ui::input(
+                "notes.draft",
+                state.draft.to_string(),
+                None,
+                Some("新建文档标题"),
+            ),
+            ui::primary_button("notes.create", "创建"),
+            ui::ghost_button("notes.create-cancel", "取消"),
+        ]));
+    }
+    if let Some(status) = state.status {
+        children.push(if status.ok {
+            ui::muted(status.text.clone())
+        } else {
+            ui::error_text(status.text.clone())
+        });
+    }
+    children.push(ui::divider());
+
+    let mut tree = Vec::new();
+    let mut hits = Vec::new();
+    if state.query.trim().is_empty() {
+        let nodes = build_tree_nodes(&note_tree(state.notes), "", state.expanded, &mut tree);
+        let selected_id = node_id_for(&tree, state.selected);
+        if nodes.is_empty() {
+            children.push(ui::empty(
+                "目录里还没有 Markdown",
+                Some("点上面的「+ 新建」写第一篇"),
+            ));
+        } else {
+            children.push(ui::tree("notes.tree", nodes, selected_id));
+        }
+    } else {
+        let mut items = Vec::new();
+        for (index, hit) in state.hits.iter().enumerate() {
+            let id = format!("hit-{index}");
+            hits.push((id.clone(), hit.path.clone()));
+            items.push(ui::item(
+                id,
+                hit.path.clone(),
+                (!hit.snippet.is_empty()).then_some(hit.snippet.as_str()),
+                Some("file-text"),
+            ));
+        }
+        let selected_id = node_id_for(&hits, state.selected);
+        if items.is_empty() {
+            children.push(ui::empty("没有匹配的文档", Some("换个关键词试试")));
+        } else {
+            let mut view = ui::list("notes.list", items);
+            if let ViewNode::List { selected, .. } = &mut view {
+                // 只标记仍在本列表里出现的条目：过滤后 `selected` 可能已经
+                // 被筛掉，而宿主会拒绝「selected 不在 items 里」的视图。
+                *selected = selected_id;
+            }
+            children.push(view);
+        }
+    }
+
+    // 底部只留一句轻量计数，不再裸挂绝对路径长串。
+    children.push(ui::muted(format!("共 {} 篇文档", state.notes.len())));
+
+    SidebarView {
+        view: ui::vstack_tight(children),
+        tree,
+        hits,
     }
 }
 
@@ -640,100 +800,31 @@ impl NotesPlugin {
                 Err(error) => return error_view(context, &error),
             }
         };
-        let sidebar = self.render_sidebar(context, &notes, &hits);
+        let sidebar = self.render_sidebar(&notes, &hits);
         let content = self.render_content(context, &notes);
         ui::page(Some(sidebar), content)
     }
 
-    /// 左侧插件侧栏：搜索框 + 新建表单 + 目录树 / 命中列表。
-    fn render_sidebar(&mut self, context: &Context, notes: &[NoteMeta], hits: &[Hit]) -> ViewNode {
-        let root = context.setting_text("root").trim().to_string();
-        let mut children = vec![
-            ui::input(
-                "notes.query",
-                self.query.clone(),
-                None,
-                Some("搜索路径或正文…"),
-            ),
-            ui::hstack(vec![
-                ui::input(
-                    "notes.draft",
-                    self.draft.clone(),
-                    None,
-                    Some("新建文档标题"),
-                ),
-                ui::primary_button("notes.create", "新建"),
-            ]),
-        ];
-        if let Some(status) = &self.status {
-            children.push(if status.ok {
-                ui::muted(status.text.clone())
-            } else {
-                ui::error_text(status.text.clone())
-            });
-        }
-        children.push(ui::divider());
-
-        if self.query.trim().is_empty() {
-            let mut mapping = Vec::new();
-            let nodes = build_tree_nodes(&note_tree(notes), "", &self.expanded, &mut mapping);
-            let selected_id = self.selected.as_ref().and_then(|path| {
-                mapping
-                    .iter()
-                    .find(|(_, candidate)| candidate == path)
-                    .map(|(id, _)| id.clone())
-            });
-            self.tree = mapping;
-            self.hits.clear();
-            if nodes.is_empty() {
-                children.push(ui::empty(
-                    "目录里还没有 Markdown",
-                    Some("在上面输入标题新建第一篇"),
-                ));
-            } else {
-                children.push(ui::tree("notes.tree", nodes, selected_id));
-            }
-            children.push(ui::muted(format!("{} 篇 · {}", notes.len(), root)));
-        } else {
-            let mut mapping = Vec::new();
-            let mut items = Vec::new();
-            for (index, hit) in hits.iter().enumerate() {
-                let id = format!("hit-{index}");
-                mapping.push((id.clone(), hit.path.clone()));
-                items.push(ui::item(
-                    id,
-                    hit.path.clone(),
-                    (!hit.snippet.is_empty()).then_some(hit.snippet.as_str()),
-                    Some("file-text"),
-                ));
-            }
-            let selected_id = self.selected.as_ref().and_then(|path| {
-                mapping
-                    .iter()
-                    .find(|(_, candidate)| candidate == path)
-                    .map(|(id, _)| id.clone())
-            });
-            self.hits = mapping;
-            self.tree.clear();
-            if items.is_empty() {
-                children.push(ui::empty("没有匹配的文档", Some("换个关键词试试")));
-            } else {
-                let mut view = ui::list("notes.list", items);
-                if let ViewNode::List { selected, .. } = &mut view {
-                    // 只标记仍在本列表里出现的条目：过滤后 `selected` 可能已经
-                    // 被筛掉，而宿主会拒绝「selected 不在 items 里」的视图。
-                    *selected = selected_id;
-                }
-                children.push(view);
-            }
-        }
-
-        ui::vstack_tight(children)
+    /// 左侧插件侧栏：单行搜索 + 按需展开的新建输入条 + 递归目录树。
+    fn render_sidebar(&mut self, notes: &[NoteMeta], hits: &[Hit]) -> ViewNode {
+        let state = SidebarState {
+            query: &self.query,
+            draft: &self.draft,
+            creating: self.creating,
+            status: self.status.as_ref(),
+            notes,
+            selected: self.selected.as_deref(),
+            expanded: &self.expanded,
+            hits,
+        };
+        let sidebar = sidebar_view(&state);
+        self.tree = sidebar.tree;
+        self.hits = sidebar.hits;
+        sidebar.view
     }
 
-    /// 右侧主内容区：文档信息条 + 预览 / 编辑 + 关联画布。
+    /// 右侧主内容区：单行工具栏（面包屑 + 字节数 + 编辑/保存）+ 正文。
     fn render_content(&mut self, context: &Context, notes: &[NoteMeta]) -> ViewNode {
-        let root = context.setting_text("root").trim().to_string();
         let mut children = Vec::new();
 
         match self.selected.clone() {
@@ -744,17 +835,25 @@ impl NotesPlugin {
                     .map(|note| note.size)
                     .unwrap_or(0);
                 let mut header = vec![
-                    ui::section(path.clone()),
+                    ViewNode::Text {
+                        content: breadcrumb(&path),
+                        style: TextStyle {
+                            color: ColorToken::Muted,
+                            size: TextSize::Base,
+                            ..TextStyle::default()
+                        },
+                    },
                     ui::badge(format!("{size} 字节"), ColorToken::Muted),
                 ];
                 if self.editing {
-                    header.push(ui::primary_button("notes.save", "保存"));
                     header.push(ui::ghost_button("notes.cancel", "取消"));
+                    header.push(ui::primary_button("notes.save", "保存"));
                 } else {
                     header.push(ui::ghost_button("notes.edit", "编辑"));
                 }
                 children.push(ui::hstack(header));
-                children.push(ui::muted(format!("授权目录：{root}")));
+                // 工具栏与正文之间用一条分割线拉开层级。
+                children.push(ui::divider());
 
                 if self.editing {
                     let editor = editor_node(&self.editor);
@@ -790,15 +889,10 @@ impl NotesPlugin {
                 .enumerate()
                 .map(|(index, note)| (format!("graph-{index}"), note.path.clone()))
                 .collect();
-            let commands = relation_canvas(context, &graph, self.selected.as_deref());
+            let links = relation_links(context, &graph);
+            let body = graph_section(&graph, &links, self.selected.as_deref());
             self.graph = graph;
-            children.push(ui::card(
-                "文档关联（[[wiki-link]]）",
-                ui::vstack_tight(vec![
-                    ui::canvas("notes.graph", CANVAS_WIDTH, CANVAS_HEIGHT, commands),
-                    ui::muted("点击节点可打开对应文档；连线表示 A 文档里引用了 B 文档"),
-                ]),
-            ));
+            children.push(ui::card("文档关联（[[wiki-link]]）", body));
         } else {
             self.graph.clear();
         }
@@ -863,6 +957,8 @@ impl NotesPlugin {
             Ok(note) => {
                 self.draft.clear();
                 self.query.clear();
+                // 创建成功后输入条自动收起，侧栏回到干净的文件树。
+                self.creating = false;
                 self.set_status(Status::ok(format!("已创建 {}", note.path)));
                 self.open_note(note.path);
             }
@@ -898,6 +994,14 @@ impl NotesPlugin {
             }
             UiEvent::TextareaChanged { id, value } if id == "notes.editor" => {
                 self.editor = value.clone();
+            }
+            UiEvent::ButtonClick { id } if id == "notes.create-toggle" => {
+                self.creating = true;
+                self.status = None;
+            }
+            UiEvent::ButtonClick { id } if id == "notes.create-cancel" => {
+                self.creating = false;
+                self.draft.clear();
             }
             UiEvent::ButtonClick { id } if id == "notes.create" => self.create(context),
             UiEvent::ButtonClick { id } if id == "notes.edit" => self.start_edit(context),
@@ -1064,10 +1168,12 @@ export_plugin!(NotesPlugin);
 #[cfg(test)]
 mod tests {
     use super::{
-        build_tree_nodes, current_dir, file_name_for, insert_note_path, is_markdown, note_stem,
-        note_tree, query_param, snippet, title_param, tree_node_id, validate_relative_path,
-        wikilinks, DirTree, NoteMeta,
+        breadcrumb, build_tree_nodes, current_dir, file_name_for, graph_section, insert_note_path,
+        is_markdown, note_stem, note_tree, query_param, relation_canvas, sidebar_view, snippet,
+        title_param, tree_node_id, validate_relative_path, wikilinks, DirTree, Hit, NoteMeta,
+        SidebarState,
     };
+    use melody_plugin_sdk::{DrawCmd, ViewNode};
     use std::collections::BTreeSet;
 
     fn note(path: &str) -> NoteMeta {
@@ -1075,6 +1181,92 @@ mod tests {
             path: path.to_string(),
             size: 12,
         }
+    }
+
+    /// 收集视图树里所有带 id 的控件（输入框 / 按钮 / 列表 / 树 / 画布）。
+    fn control_ids(view: &ViewNode) -> Vec<String> {
+        let mut ids = Vec::new();
+        collect_control_ids(view, &mut ids);
+        ids
+    }
+
+    fn collect_control_ids(view: &ViewNode, ids: &mut Vec<String>) {
+        match view {
+            ViewNode::VStack { children, .. } | ViewNode::HStack { children, .. } => {
+                for child in children {
+                    collect_control_ids(child, ids);
+                }
+            }
+            ViewNode::Split { first, second, .. } => {
+                collect_control_ids(first, ids);
+                collect_control_ids(second, ids);
+            }
+            ViewNode::Scroll { child } | ViewNode::Card { child, .. } => {
+                collect_control_ids(child, ids)
+            }
+            ViewNode::Page { sidebar, content } => {
+                if let Some(sidebar) = sidebar {
+                    collect_control_ids(sidebar, ids);
+                }
+                collect_control_ids(content, ids);
+            }
+            ViewNode::Button { id, .. }
+            | ViewNode::Input { id, .. }
+            | ViewNode::Textarea { id, .. }
+            | ViewNode::Switch { id, .. }
+            | ViewNode::Tabs { id, .. }
+            | ViewNode::List { id, .. }
+            | ViewNode::Tree { id, .. }
+            | ViewNode::Widget { id, .. }
+            | ViewNode::Canvas { id, .. } => ids.push(id.clone()),
+            _ => {}
+        }
+    }
+
+    /// 收集视图树里所有文本节点的内容。
+    fn texts(view: &ViewNode) -> Vec<String> {
+        let mut texts = Vec::new();
+        collect_texts(view, &mut texts);
+        texts
+    }
+
+    fn collect_texts(view: &ViewNode, out: &mut Vec<String>) {
+        match view {
+            ViewNode::Text { content, .. } | ViewNode::Badge { label: content, .. } => {
+                out.push(content.clone())
+            }
+            ViewNode::VStack { children, .. } | ViewNode::HStack { children, .. } => {
+                for child in children {
+                    collect_texts(child, out);
+                }
+            }
+            ViewNode::Split { first, second, .. } => {
+                collect_texts(first, out);
+                collect_texts(second, out);
+            }
+            ViewNode::Scroll { child } | ViewNode::Card { child, .. } => collect_texts(child, out),
+            ViewNode::Page { sidebar, content } => {
+                if let Some(sidebar) = sidebar {
+                    collect_texts(sidebar, out);
+                }
+                collect_texts(content, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn sidebar_for(creating: bool, notes: &[NoteMeta], expanded: &BTreeSet<String>) -> ViewNode {
+        sidebar_view(&SidebarState {
+            query: "",
+            draft: "周报",
+            creating,
+            status: None,
+            notes,
+            selected: None,
+            expanded,
+            hits: &[],
+        })
+        .view
     }
 
     #[test]
@@ -1256,5 +1448,141 @@ mod tests {
             Some("周报")
         );
         assert!(title_param(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn breadcrumbs_join_relative_path_segments() {
+        assert_eq!(breadcrumb("工作/从这里开始.md"), "工作 / 从这里开始.md");
+        assert_eq!(breadcrumb("a/b/c.md"), "a / b / c.md");
+        assert_eq!(breadcrumb("从这里开始.md"), "从这里开始.md");
+    }
+
+    #[test]
+    fn sidebar_keeps_the_create_form_collapsed_until_asked() {
+        let notes = vec![note("工作/从这里开始.md")];
+        let expanded = BTreeSet::new();
+
+        // 默认：只有一行搜索框，不常驻第二个输入框。
+        let collapsed = sidebar_for(false, &notes, &expanded);
+        let ids = control_ids(&collapsed);
+        assert!(ids.contains(&"notes.query".to_string()), "搜索框常驻");
+        assert!(ids.contains(&"notes.create-toggle".to_string()));
+        assert!(
+            !ids.contains(&"notes.draft".to_string()),
+            "默认收起时不应展示新建输入框：{ids:?}"
+        );
+        assert!(!ids.contains(&"notes.create".to_string()));
+        assert!(!ids.contains(&"notes.create-cancel".to_string()));
+
+        // 点了「+ 新建」才展开单行「输入标题 + 创建 / 取消」。
+        let opened = sidebar_for(true, &notes, &expanded);
+        let ids = control_ids(&opened);
+        assert!(ids.contains(&"notes.draft".to_string()));
+        assert!(ids.contains(&"notes.create".to_string()));
+        assert!(ids.contains(&"notes.create-cancel".to_string()));
+
+        // 取消 / 创建完成后回到收起态：输入条与创建按钮一起消失。
+        let closed = sidebar_for(false, &notes, &expanded);
+        let ids = control_ids(&closed);
+        assert!(!ids.contains(&"notes.draft".to_string()));
+        assert!(!ids.contains(&"notes.create".to_string()));
+    }
+
+    #[test]
+    fn sidebar_footer_is_a_light_count_without_absolute_paths() {
+        let notes = vec![note("a.md"), note("b.md")];
+        let expanded = BTreeSet::new();
+        let view = sidebar_for(false, &notes, &expanded);
+        let texts = texts(&view);
+        assert!(
+            texts.iter().any(|text| text == "共 2 篇文档"),
+            "侧栏底部应当只展示轻量计数：{texts:?}"
+        );
+        for text in texts {
+            assert!(!text.contains("授权目录"), "侧栏不应当裸挂调试行：{text}");
+            assert!(!text.starts_with('/'), "侧栏不应当裸挂绝对路径：{text}");
+        }
+    }
+
+    #[test]
+    fn graph_section_stays_quiet_until_a_wikilink_exists() {
+        let nodes = vec![
+            ("graph-0".to_string(), "a.md".to_string()),
+            ("graph-1".to_string(), "b.md".to_string()),
+        ];
+        let no_links = BTreeSet::new();
+        let quiet = graph_section(&nodes, &no_links, None);
+        assert!(
+            !control_ids(&quiet).contains(&"notes.graph".to_string()),
+            "没有连线时不应硬画画布"
+        );
+        assert!(texts(&quiet).iter().any(|text| text.contains("wiki-link")));
+
+        let mut links = BTreeSet::new();
+        links.insert((0usize, 1usize));
+        let drawn = graph_section(&nodes, &links, Some("a.md"));
+        assert!(control_ids(&drawn).contains(&"notes.graph".to_string()));
+    }
+
+    #[test]
+    fn graph_node_labels_are_vertically_centered() {
+        let nodes = vec![
+            ("graph-0".to_string(), "a.md".to_string()),
+            ("graph-1".to_string(), "b.md".to_string()),
+        ];
+        let mut links = BTreeSet::new();
+        links.insert((0usize, 1usize));
+        let commands = relation_canvas(&nodes, Some("a.md"), &links);
+        assert_eq!(
+            commands.len(),
+            1 + nodes.len() * 2,
+            "一条连线 + 每个节点一个矩形与一段文字"
+        );
+
+        let mut rect: Option<(f32, f32)> = None;
+        let mut checked = 0;
+        for command in &commands {
+            match command {
+                DrawCmd::Rect { y, height, .. } => rect = Some((*y, *height)),
+                DrawCmd::Text { position, size, .. } => {
+                    let Some((top, height)) = rect else {
+                        continue;
+                    };
+                    let centered = top + (height - size * 1.4) / 2.0;
+                    assert!(
+                        (position.y - centered).abs() < 0.01,
+                        "节点文字必须按字号垂直居中"
+                    );
+                    checked += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(checked, nodes.len());
+    }
+
+    #[test]
+    fn hit_results_keep_their_own_ids() {
+        // 搜索态下侧栏展示命中列表，树映射必须清空（否则事件会串到旧树上）。
+        let notes = vec![note("a.md")];
+        let expanded = BTreeSet::new();
+        let hits = vec![Hit {
+            path: "a.md".to_string(),
+            snippet: "正文".to_string(),
+            score: 3,
+        }];
+        let view = sidebar_view(&SidebarState {
+            query: "a",
+            draft: "",
+            creating: false,
+            status: None,
+            notes: &notes,
+            selected: Some("a.md"),
+            expanded: &expanded,
+            hits: &hits,
+        });
+        assert!(view.tree.is_empty());
+        assert_eq!(view.hits.len(), 1);
+        assert!(control_ids(&view.view).contains(&"notes.list".to_string()));
     }
 }

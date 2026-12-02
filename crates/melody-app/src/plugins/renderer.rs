@@ -50,6 +50,28 @@ const CARD_RADIUS: Pixels = px(10.);
 const CONTROL_RADIUS: Pixels = px(7.);
 /// `ViewNode::Page` 兜底渲染时侧栏的固定宽度（真正的插件侧栏由壳层托管）。
 const PAGE_SIDEBAR_WIDTH: Pixels = px(240.);
+/// Markdown 正文的最大阅读宽度：可读性优先于铺满整块内容区。
+const MARKDOWN_READING_WIDTH: Pixels = px(720.);
+/// Markdown 正文字号。
+const MARKDOWN_BODY_SIZE: f32 = 14.;
+/// Markdown 正文行高（相对字号的倍数）。
+const MARKDOWN_LINE_HEIGHT: f32 = 1.65;
+/// 树 / 列表行与壳层原生侧栏一致的紧凑字号。
+const SIDEBAR_ROW_TEXT_SIZE: f32 = 13.;
+/// 侧栏行的左右内边距。
+const SIDEBAR_ROW_PADDING_X: f32 = 8.;
+/// 侧栏行的上下内边距。
+const SIDEBAR_ROW_PADDING_Y: f32 = 5.;
+/// 侧栏行内图标与文字之间的间距。
+const SIDEBAR_ROW_GAP: f32 = 6.;
+/// 树形每一级的缩进量。
+const TREE_INDENT_STEP: f32 = 12.;
+/// 叶子节点补齐的展开箭头占位宽度（让文件图标与目录图标纵向对齐）。
+const TREE_CHEVRON_WIDTH: f32 = 13.;
+/// 树选中行的中性高亮透明度（不再用低对比度的蓝底蓝字）。
+const ROW_SELECTED_ALPHA: f32 = 0.10;
+/// 树 / 列表行的悬停高亮透明度。
+const ROW_HOVER_ALPHA: f32 = 0.05;
 
 // ---------------------------------------------------------------------------
 // ColorToken → 主题映射
@@ -418,8 +440,10 @@ pub enum MarkdownBlock {
         /// 文本。
         text: String,
     },
-    /// 引用块。
-    Quote(String),
+    /// 引用块：连续多行 `>` 合并成一个块，渲染为一整条连续竖线。
+    Quote(Vec<String>),
+    /// `<summary>` 降级出来的次级小标题。
+    Summary(String),
     /// 代码围栏。
     CodeFence {
         /// 语言。
@@ -451,6 +475,8 @@ pub struct InlineSpan {
 pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
+    // 连续的 `>` 行先攒在这里，遇到别的块再一次性收成一个引用块。
+    let mut quote: Vec<String> = Vec::new();
     let mut in_fence = false;
     let mut fence_language: Option<String> = None;
     let mut fence_lines: Vec<String> = Vec::new();
@@ -476,6 +502,7 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
 
         if trimmed.trim_start().starts_with("```") {
             flush_paragraph(&mut paragraph, &mut blocks);
+            flush_quote(&mut quote, &mut blocks);
             in_fence = true;
             let language = trimmed.trim_start().trim_start_matches("```").trim();
             fence_language = (!language.is_empty()).then(|| language.to_string());
@@ -484,11 +511,13 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
 
         if trimmed.trim().is_empty() {
             flush_paragraph(&mut paragraph, &mut blocks);
+            flush_quote(&mut quote, &mut blocks);
             continue;
         }
 
         if let Some(level) = heading_level(trimmed) {
             flush_paragraph(&mut paragraph, &mut blocks);
+            flush_quote(&mut quote, &mut blocks);
             blocks.push(MarkdownBlock::Heading {
                 level,
                 text: trimmed.trim_start_matches('#').trim().to_string(),
@@ -498,33 +527,70 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
 
         if trimmed.trim() == "---" || trimmed.trim() == "***" {
             flush_paragraph(&mut paragraph, &mut blocks);
+            flush_quote(&mut quote, &mut blocks);
             blocks.push(MarkdownBlock::Rule);
             continue;
         }
 
         let stripped = trimmed.trim_start();
+
+        // 引用行先剥掉 `>` 标记，再按正文规则做 HTML 降级；连续的引用行
+        // 累积到同一个块里，渲染时才会是一条连续竖线而不是断线。
+        if let Some(rest) = stripped.strip_prefix('>') {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            let rest = rest.trim_start();
+            if let Some(summary) = summary_text(rest) {
+                flush_quote(&mut quote, &mut blocks);
+                blocks.push(MarkdownBlock::Summary(summary));
+            } else {
+                match strip_embedded_html(rest) {
+                    Some(cleaned) if cleaned.is_empty() => {} // 纯 `<details>` 之类的容器标签行
+                    Some(cleaned) => quote.push(cleaned),
+                    None => quote.push(rest.to_string()),
+                }
+            }
+            continue;
+        }
+
+        if let Some(summary) = summary_text(stripped) {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            flush_quote(&mut quote, &mut blocks);
+            blocks.push(MarkdownBlock::Summary(summary));
+            continue;
+        }
+
+        // `<details>` / `<summary>` 等 Markdown 里嵌 HTML 的写法：保留内部文字、
+        // 丢掉裸标签，避免把尖括号原文拍在正文上。
+        let stripped: String = match strip_embedded_html(stripped) {
+            Some(cleaned) if cleaned.is_empty() => {
+                flush_paragraph(&mut paragraph, &mut blocks);
+                flush_quote(&mut quote, &mut blocks);
+                continue;
+            }
+            Some(cleaned) => cleaned,
+            None => stripped.to_string(),
+        };
+        let stripped = stripped.as_str();
+
         if let Some(rest) = stripped
             .strip_prefix("- ")
             .or_else(|| stripped.strip_prefix("* "))
             .or_else(|| stripped.strip_prefix("+ "))
         {
             flush_paragraph(&mut paragraph, &mut blocks);
+            flush_quote(&mut quote, &mut blocks);
             blocks.push(MarkdownBlock::Bullet(rest.trim().to_string()));
             continue;
         }
 
         if let Some((number, rest)) = ordered_item(stripped) {
             flush_paragraph(&mut paragraph, &mut blocks);
+            flush_quote(&mut quote, &mut blocks);
             blocks.push(MarkdownBlock::Ordered { number, text: rest });
             continue;
         }
 
-        if let Some(rest) = stripped.strip_prefix("> ") {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            blocks.push(MarkdownBlock::Quote(rest.trim().to_string()));
-            continue;
-        }
-
+        flush_quote(&mut quote, &mut blocks);
         paragraph.push(stripped.to_string());
         if blocks.len() >= MAX_MARKDOWN_BLOCKS {
             break;
@@ -538,8 +604,73 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
         });
     }
     flush_paragraph(&mut paragraph, &mut blocks);
+    flush_quote(&mut quote, &mut blocks);
     blocks.truncate(MAX_MARKDOWN_BLOCKS);
     blocks
+}
+
+fn flush_quote(quote: &mut Vec<String>, blocks: &mut Vec<MarkdownBlock>) {
+    if quote.is_empty() {
+        return;
+    }
+    blocks.push(MarkdownBlock::Quote(std::mem::take(quote)));
+}
+
+/// Markdown 里可以安全降级的嵌入 HTML 标签名。
+const EMBEDDED_HTML_TAGS: [&str; 6] = ["details", "summary", "div", "p", "br", "blockquote"];
+
+/// 一个标签名（忽略 `/` 与属性）是否属于可降级的嵌入 HTML。
+fn embedded_html_tag(tag: &str) -> Option<&str> {
+    let tag = tag.trim();
+    let tag = tag.strip_prefix('/').unwrap_or(tag).trim_start();
+    let name = tag
+        .split(|character: char| character.is_whitespace() || character == '/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    EMBEDDED_HTML_TAGS
+        .iter()
+        .find(|candidate| **candidate == name)
+        .copied()
+}
+
+/// `<summary>标题</summary>` → `标题`（作为柔和的次级小标题）。
+fn summary_text(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix('<')?;
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let rest = rest.strip_prefix("summary")?;
+    let rest = rest.trim_start().strip_prefix('>')?;
+    let text = rest.split("</summary>").next().unwrap_or(rest).trim();
+    (!text.is_empty()).then(|| text.trim_matches('<').trim().to_string())
+}
+
+/// 剥掉可降级的嵌入 HTML 标签，保留内部文字。
+///
+/// 返回 `None` 表示这一行根本没有嵌入标签（调用方原样使用）；返回 `Some("")`
+/// 表示整行只有一个容器标签（如 `<details>`），渲染时直接跳过。
+fn strip_embedded_html(line: &str) -> Option<String> {
+    if !line.contains('<') {
+        return None;
+    }
+    let mut output = String::new();
+    let mut rest = line;
+    let mut stripped = false;
+    while let Some(start) = rest.find('<') {
+        let Some(offset) = rest[start..].find('>') else {
+            break;
+        };
+        let tag = &rest[start + 1..start + offset];
+        if embedded_html_tag(tag).is_some() {
+            output.push_str(&rest[..start]);
+            stripped = true;
+        } else {
+            // 不认识的标签原样保留（可能本来就是文档正文要展示的代码片段）。
+            output.push_str(&rest[..start + offset + 1]);
+        }
+        rest = &rest[start + offset + 1..];
+    }
+    output.push_str(rest);
+    stripped.then(|| output.trim().to_string())
 }
 
 fn flush_paragraph(paragraph: &mut Vec<String>, blocks: &mut Vec<MarkdownBlock>) {
@@ -841,11 +972,17 @@ pub fn render_view(
             let mut stack = h_flex().w_full().gap(px(gap.value()));
             stack = apply_align(stack, *align);
             stack
-                .children(
-                    children
-                        .iter()
-                        .map(|child| render_view(child, ctx, host, window, cx)),
-                )
+                .children(children.iter().map(|child| {
+                    let rendered = render_view(child, ctx, host, window, cx);
+                    // 「输入框 / 文本 + 紧致控件」并排时，前者占满剩余宽度、后者贴右；
+                    // 其余控件（Button / Badge / Icon / Switch）保持自然宽度不被拉伸。
+                    match child {
+                        ViewNode::Input { .. } | ViewNode::Text { .. } => {
+                            div().flex_1().min_w_0().child(rendered).into_any_element()
+                        }
+                        _ => rendered,
+                    }
+                }))
                 .into_any_element()
         }
         ViewNode::Split {
@@ -992,6 +1129,10 @@ pub fn render_view(
             disabled,
         } => {
             let mut button = Button::new(SharedString::from(format!("plugin-btn-{id}")))
+                // 与 `Input`（已用 `.small()`）保持同一 28px 视觉高度，
+                // `flex_shrink_0` 防止并排时被挤压缩变形。
+                .small()
+                .flex_shrink_0()
                 .label(label.clone())
                 .disabled(*disabled);
             button = match style {
@@ -1248,12 +1389,18 @@ fn render_list(
             .id(SharedString::from(format!("plugin-list-{id}-{}", item.id)))
             .w_full()
             .items_center()
-            .gap(px(Spacing::Sm.value()))
-            .px(px(Spacing::Sm.value()))
-            .py(px(6.))
+            .gap(px(SIDEBAR_ROW_GAP))
+            .px(px(SIDEBAR_ROW_PADDING_X))
+            .py(px(SIDEBAR_ROW_PADDING_Y))
             .rounded(CONTROL_RADIUS)
             .cursor_pointer()
-            .when(active, |this| this.bg(palette.primary.alpha(0.12)))
+            // 克制的中性高亮：与壳层原生侧栏一致，深色主题下也不会蓝底蓝字。
+            .when(active, |this| {
+                this.bg(palette.foreground.alpha(ROW_SELECTED_ALPHA))
+            })
+            .when(!active, |this| {
+                this.hover(move |this| this.bg(palette.foreground.alpha(ROW_HOVER_ALPHA)))
+            })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 on_event(
                     UiEvent::ListItemSelected {
@@ -1267,8 +1414,12 @@ fn render_list(
         if let Some(icon) = &item.icon {
             row = row.child(
                 Icon::new(icon_for_name(icon))
-                    .with_size(px(14.))
-                    .text_color(palette.muted),
+                    .with_size(px(SIDEBAR_ROW_TEXT_SIZE))
+                    .text_color(if active {
+                        palette.foreground
+                    } else {
+                        palette.muted
+                    }),
             );
         }
         row = row.child(
@@ -1277,14 +1428,25 @@ fn render_list(
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(TextSize::Base.value()))
-                        .text_color(palette.foreground)
+                        .truncate()
+                        .text_size(px(SIDEBAR_ROW_TEXT_SIZE))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            palette.foreground
+                        } else {
+                            palette.foreground.alpha(0.85)
+                        })
                         .child(item.title.clone()),
                 )
                 .when_some(item.subtitle.clone(), |this, subtitle| {
                     this.child(
                         div()
-                            .text_size(px(TextSize::Sm.value()))
+                            .truncate()
+                            .text_size(px(11.))
                             .text_color(palette.muted)
                             .child(subtitle),
                     )
@@ -1322,12 +1484,18 @@ fn push_tree_rows(
         )))
         .w_full()
         .items_center()
-        .gap(px(Spacing::Xs.value()))
-        .pl(px(Spacing::Sm.value() + depth as f32 * Spacing::Md.value()))
-        .py(px(4.))
+        .gap(px(SIDEBAR_ROW_GAP))
+        .pl(px(SIDEBAR_ROW_PADDING_X + depth as f32 * TREE_INDENT_STEP))
+        .pr(px(SIDEBAR_ROW_PADDING_X))
+        .py(px(SIDEBAR_ROW_PADDING_Y))
         .rounded(CONTROL_RADIUS)
-        // 与 `List` 完全一致的高亮态：主题强调色淡底 + 主题正文色，零硬编码。
-        .when(active, |this| this.bg(palette.primary.alpha(0.12)));
+        // 与 `List` 完全一致的中性高亮：主题前景色淡底 + 深色字，零硬编码。
+        .when(active, |this| {
+            this.bg(palette.foreground.alpha(ROW_SELECTED_ALPHA))
+        })
+        .when(!active, |this| {
+            this.hover(move |this| this.bg(palette.foreground.alpha(ROW_HOVER_ALPHA)))
+        });
     if has_children {
         row = row
             .cursor_pointer()
@@ -1364,16 +1532,29 @@ fn push_tree_rows(
             } else {
                 IconName::ChevronRight
             })
-            .with_size(px(13.))
-            .text_color(palette.muted),
+            .with_size(px(TREE_CHEVRON_WIDTH))
+            .text_color(if active {
+                palette.foreground
+            } else {
+                palette.muted
+            }),
+        );
+    } else {
+        // 叶子节点左侧补齐一个与展开箭头等宽的占位，让同级文件图标与
+        // 文件夹图标纵向严格对齐。
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .w(px(TREE_CHEVRON_WIDTH))
+                .h(px(TREE_CHEVRON_WIDTH)),
         );
     }
     if let Some(icon) = &node.icon {
         row = row.child(
             Icon::new(icon_for_name(icon))
-                .with_size(px(14.))
+                .with_size(px(SIDEBAR_ROW_TEXT_SIZE))
                 .text_color(if active {
-                    palette.primary
+                    palette.foreground
                 } else {
                     palette.muted
                 }),
@@ -1381,12 +1562,19 @@ fn push_tree_rows(
     }
     row = row.child(
         div()
+            .flex_1()
             .min_w_0()
-            .text_size(px(TextSize::Base.value()))
-            .text_color(if active {
-                palette.primary
+            .truncate()
+            .text_size(px(SIDEBAR_ROW_TEXT_SIZE))
+            .font_weight(if active {
+                FontWeight::MEDIUM
             } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
                 palette.foreground
+            } else {
+                palette.foreground.alpha(0.85)
             })
             .child(node.label.clone()),
     );
@@ -1452,56 +1640,92 @@ fn render_markdown(markdown: &str, wrap: bool, ctx: &ViewRenderContext<'_>) -> A
     for block in blocks {
         children.push(match block {
             MarkdownBlock::Heading { level, text } => {
-                let size = match level {
-                    1 => 22.0,
-                    2 => 18.0,
-                    3 => 16.0,
-                    _ => 14.0,
+                // 标题拉出上下呼吸间距：H1 居首收紧，H2/H3 靠上留白与前文分层。
+                let (size, padding_top, padding_bottom) = match level {
+                    1 => (24.0, 4.0, 4.0),
+                    2 => (19.0, 12.0, 2.0),
+                    3 => (16.0, 8.0, 0.0),
+                    _ => (MARKDOWN_BODY_SIZE, 8.0, 0.0),
                 };
                 div()
                     .w_full()
                     .text_size(px(size))
+                    .line_height(relative(1.3))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.foreground)
+                    .pt(px(padding_top))
+                    .pb(px(padding_bottom))
                     .child(text)
                     .into_any_element()
             }
+            MarkdownBlock::Summary(text) => div()
+                .w_full()
+                .text_size(px(13.))
+                .line_height(relative(1.4))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.muted)
+                .pt(px(4.))
+                .pb(px(2.))
+                .child(text)
+                .into_any_element(),
             MarkdownBlock::Paragraph(text) => inline_line(&text, palette),
             MarkdownBlock::Bullet(text) => h_flex()
                 .w_full()
-                .gap(px(Spacing::Xs.value()))
                 .items_start()
+                .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .flex_shrink_0()
+                        .text_size(px(MARKDOWN_BODY_SIZE))
+                        .line_height(relative(MARKDOWN_LINE_HEIGHT))
                         .text_color(palette.muted)
                         .child("•"),
                 )
-                .child(inline_line(&text, palette))
+                .child(div().flex_1().min_w_0().child(inline_line(&text, palette)))
                 .into_any_element(),
             MarkdownBlock::Ordered { number, text } => h_flex()
                 .w_full()
-                .gap(px(Spacing::Xs.value()))
                 .items_start()
+                .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .flex_shrink_0()
+                        .min_w(px(16.))
+                        .text_size(px(MARKDOWN_BODY_SIZE))
+                        .line_height(relative(MARKDOWN_LINE_HEIGHT))
                         .text_color(palette.muted)
                         .child(format!("{number}.")),
                 )
-                .child(inline_line(&text, palette))
+                .child(div().flex_1().min_w_0().child(inline_line(&text, palette)))
                 .into_any_element(),
-            MarkdownBlock::Quote(text) => h_flex()
+            // 一整条连续引用块：左侧一条不断开的竖线 + 整块浅底，不再每行一根断竖线。
+            MarkdownBlock::Quote(lines) => h_flex()
                 .w_full()
-                .gap(px(Spacing::Sm.value()))
-                .items_start()
-                .child(div().w(px(2.)).h_full().bg(palette.border))
+                .items_stretch()
+                .gap(px(10.))
                 .child(
                     div()
-                        .flex_1()
-                        .text_size(px(TextSize::Sm.value()))
-                        .text_color(palette.muted)
-                        .child(text),
+                        .flex_shrink_0()
+                        .w(px(2.))
+                        .rounded(px(1.))
+                        .bg(palette.border),
+                )
+                .child(
+                    v_flex().flex_1().min_w_0().gap(px(2.)).py(px(2.)).child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(2.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(palette.foreground.alpha(0.04))
+                            .children(
+                                lines
+                                    .iter()
+                                    .map(|line| inline_line(line, palette))
+                                    .collect::<Vec<_>>(),
+                            ),
+                    ),
                 )
                 .into_any_element(),
             MarkdownBlock::CodeFence { language, code } => {
@@ -1516,11 +1740,15 @@ fn render_markdown(markdown: &str, wrap: bool, ctx: &ViewRenderContext<'_>) -> A
         });
     }
 
+    // 块与块之间 10px 呼吸间距，正文限定在舒适阅读宽内并水平居中。
     let body = v_flex()
         .w_full()
-        .gap(px(Spacing::Sm.value()))
+        .max_w(MARKDOWN_READING_WIDTH)
+        .gap(px(10.))
+        .text_size(px(MARKDOWN_BODY_SIZE))
+        .line_height(relative(MARKDOWN_LINE_HEIGHT))
         .children(children);
-    if wrap {
+    let body = if wrap {
         body.into_any_element()
     } else {
         div()
@@ -1529,7 +1757,12 @@ fn render_markdown(markdown: &str, wrap: bool, ctx: &ViewRenderContext<'_>) -> A
             .overflow_x_scroll()
             .child(body)
             .into_any_element()
-    }
+    };
+    h_flex()
+        .w_full()
+        .justify_center()
+        .child(body)
+        .into_any_element()
 }
 
 fn inline_line(text: &str, palette: &TokenPalette) -> AnyElement {
@@ -1542,7 +1775,8 @@ fn inline_line(text: &str, palette: &TokenPalette) -> AnyElement {
         .gap(px(1.))
         .children(spans.into_iter().map(|span| {
             let mut element = div()
-                .text_size(px(13.))
+                .text_size(px(MARKDOWN_BODY_SIZE))
+                .line_height(relative(MARKDOWN_LINE_HEIGHT))
                 .text_color(palette.foreground)
                 .child(span.text);
             if span.bold {
@@ -1754,10 +1988,11 @@ fn render_canvas(
     }
 
     // 画布进场用统一动效原语（只淡入，不做位移动画，避免 GPU 图元抖动）。
+    // 外层水平居中：固定宽度画布不再在大卡片里偏左空出一大片。
     crate::motion::animated_fade_overlay(
         SharedString::from(format!("plugin-canvas-enter-{id}")),
         ctx.motion_enabled,
-        layer,
+        h_flex().w_full().justify_center().child(layer),
     )
 }
 
@@ -2051,7 +2286,7 @@ mod tests {
                     number: 1,
                     text: "有序".to_string()
                 },
-                MarkdownBlock::Quote("引用".to_string()),
+                MarkdownBlock::Quote(vec!["引用".to_string()]),
                 MarkdownBlock::CodeFence {
                     language: Some("rust".to_string()),
                     code: "fn main() {}".to_string()
@@ -2066,6 +2301,67 @@ mod tests {
                 language: None,
                 code: "unclosed".to_string()
             }]
+        );
+    }
+
+    #[test]
+    fn markdown_parser_merges_consecutive_quote_lines() {
+        // 回归：连续 `>` 行必须收成同一个引用块（一整条连续竖线），
+        // GitHub Callout 与引用内的空行也不能把它切断。
+        let blocks =
+            parse_markdown("> [!TIP]\n> 第一行\n>\n> 第二行\n\n正文\n\n> 另一个引用\n> 第二行\n");
+        assert_eq!(
+            blocks,
+            vec![
+                MarkdownBlock::Quote(vec![
+                    "[!TIP]".to_string(),
+                    "第一行".to_string(),
+                    String::new(),
+                    "第二行".to_string(),
+                ]),
+                MarkdownBlock::Paragraph("正文".to_string()),
+                MarkdownBlock::Quote(vec!["另一个引用".to_string(), "第二行".to_string()]),
+            ]
+        );
+        // 单个引用行仍是一个只有一个元素的引用块。
+        assert_eq!(
+            parse_markdown("> 只有一行"),
+            vec![MarkdownBlock::Quote(vec!["只有一行".to_string()])]
+        );
+    }
+
+    #[test]
+    fn markdown_parser_degrades_embedded_html_instead_of_leaking_tags() {
+        let blocks = parse_markdown(
+            "<details>\n<summary>展开看细节</summary>\n\n正文 **加粗**\n\n</details>\n",
+        );
+        assert_eq!(
+            blocks,
+            vec![
+                MarkdownBlock::Summary("展开看细节".to_string()),
+                MarkdownBlock::Paragraph("正文 **加粗**".to_string()),
+            ]
+        );
+        // 任何块都不能把裸尖括号拍在正文里。
+        let rendered = format!(
+            "{:?}",
+            parse_markdown("<details>\n<summary>标题</summary>\n</details>")
+        );
+        assert!(!rendered.contains('<'), "泄漏了裸标签：{rendered}");
+        // 行内嵌的容器标签只剥标签、保留文字。
+        assert_eq!(
+            parse_markdown("<div>一段话</div>"),
+            vec![MarkdownBlock::Paragraph("一段话".to_string())]
+        );
+        // `<br>` 之类的行内标签同样不会出现在正文里。
+        assert_eq!(
+            parse_markdown("上一行<br>下一行"),
+            vec![MarkdownBlock::Paragraph("上一行下一行".to_string())]
+        );
+        // 引用块里的 `<summary>` 也降级成小标题。
+        assert_eq!(
+            parse_markdown("> <summary>引用里的标题</summary>"),
+            vec![MarkdownBlock::Summary("引用里的标题".to_string())]
         );
     }
 

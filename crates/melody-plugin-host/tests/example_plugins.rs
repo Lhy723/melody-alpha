@@ -188,6 +188,22 @@ fn joined_text(view: &ViewNode) -> String {
     texts(view).join("\n")
 }
 
+/// 视图树里是否存在某个带 id 的输入控件或按钮。
+fn has_control(view: &ViewNode, control_id: &str) -> bool {
+    let mut found = false;
+    walk(view, &mut |node| match node {
+        ViewNode::Input { id, .. }
+        | ViewNode::Textarea { id, .. }
+        | ViewNode::Button { id, .. }
+            if id == control_id =>
+        {
+            found = true;
+        }
+        _ => {}
+    });
+    found
+}
+
 fn find_widget<'a>(view: &'a ViewNode, kind: &str) -> Option<&'a ViewNode> {
     let mut found = None;
     walk(view, &mut |node| {
@@ -425,6 +441,30 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
 // 测试 1：文档库插件（渲染 / 事件 / 设置变更 / 能力）
 // ---------------------------------------------------------------------------
 
+/// 模拟设置页里的「显示文档关联图」开关：存盘并让宿主把新设置推给插件。
+fn set_show_graph(
+    fixture: &mut Fixture,
+    enabled: bool,
+) -> Result<ViewNode, Box<dyn std::error::Error>> {
+    let mut settings = fixture.notes_settings.clone();
+    settings.insert("show_graph", SettingValue::Bool(enabled));
+    let settings = PluginSettingsStore::new(fixture.config.path())
+        .save(&fixture.notes_plugin.manifest, &settings)?;
+    fixture
+        .plugins_settings
+        .sync_path_roots(&fixture.notes_plugin.manifest, &settings)?;
+    fixture
+        .backend
+        .set_authorized_dirs(&fixture.plugins_settings.authorized_dirs);
+    fixture.notes_settings = settings.clone();
+    let view = fixture
+        .backend
+        .settings_changed(NOTES_ID, &settings)?
+        .ok_or("设置变更必须返回新视图")?;
+    view.validate()?;
+    Ok(view)
+}
+
 #[test]
 fn notes_plugin_renders_events_and_capabilities_from_real_wasm() -> TestResult {
     let mut fixture = fixture()?;
@@ -485,10 +525,24 @@ fn notes_plugin_renders_events_and_capabilities_from_real_wasm() -> TestResult {
         "预览内容应来自磁盘：{props}"
     );
     assert!(
-        joined_text(&view).contains("授权目录"),
-        "选中后主内容区应展示文档路径与授权目录"
+        joined_text(&view).contains("roadmap.md"),
+        "选中后主内容区应展示文档路径面包屑"
     );
-    // `roadmap.md` 里 `[[journal]]` 被画成一条连线 + 两个可点击节点。
+    assert!(
+        !joined_text(&view).contains("授权目录"),
+        "正文上方不应再有调试用的授权目录行"
+    );
+    // 关联图默认克制（`show_graph` 默认 false）：没有开关时不画关系画布。
+    assert!(
+        find_canvas(&view, "notes.graph").is_none(),
+        "关联图默认关闭时不应硬画画布"
+    );
+
+    // --- 打开设置页的「显示文档关联图」：`roadmap.md` 里的 `[[journal]]` ---
+    let view = set_show_graph(&mut fixture, true)?;
+    view.validate()?;
+    let settings = fixture.notes_settings.clone();
+    // 被画成一条连线 + 两个可点击节点。
     let hits = canvas_hit_ids(&view, "notes.graph");
     assert_eq!(hits, vec!["graph-0", "graph-1"]);
     let labels = canvas_texts(&view, "notes.graph");
@@ -546,19 +600,51 @@ fn notes_plugin_renders_events_and_capabilities_from_real_wasm() -> TestResult {
     view.validate()?;
     assert_eq!(list_item_titles(&view, "notes.list"), vec!["journal.md"]);
 
-    // --- 新建文档表单：真的写盘 ---
-    for event in [
-        UiEvent::InputChanged {
-            id: "notes.query".to_string(),
-            value: String::new(),
-        },
-        UiEvent::InputChanged {
+    // --- 新建文档表单：默认收起，点「+ 新建」才展开，真的写盘 ---
+    let view = fixture
+        .backend
+        .dispatch(
+            NOTES_ID,
+            &UiEvent::InputChanged {
+                id: "notes.query".to_string(),
+                value: String::new(),
+            },
+            &settings,
+        )?
+        .ok_or("清空搜索必须返回新视图")?;
+    assert!(
+        has_control(&view, "notes.create-toggle"),
+        "侧栏顶部应有单行的新建按钮"
+    );
+    assert!(
+        !has_control(&view, "notes.draft"),
+        "新建输入条默认收起，侧栏不常驻第二个输入框"
+    );
+
+    let view = fixture
+        .backend
+        .dispatch(
+            NOTES_ID,
+            &UiEvent::ButtonClick {
+                id: "notes.create-toggle".to_string(),
+            },
+            &settings,
+        )?
+        .ok_or("新建按钮必须返回新视图")?;
+    assert!(
+        has_control(&view, "notes.draft"),
+        "点「+ 新建」后展开输入条"
+    );
+    assert!(has_control(&view, "notes.create-cancel"));
+
+    fixture.backend.dispatch(
+        NOTES_ID,
+        &UiEvent::InputChanged {
             id: "notes.draft".to_string(),
             value: "周报 2026-W12".to_string(),
         },
-    ] {
-        fixture.backend.dispatch(NOTES_ID, &event, &settings)?;
-    }
+        &settings,
+    )?;
     let view = fixture
         .backend
         .dispatch(
@@ -570,6 +656,10 @@ fn notes_plugin_renders_events_and_capabilities_from_real_wasm() -> TestResult {
         )?
         .ok_or("创建按钮必须返回新视图")?;
     view.validate()?;
+    assert!(
+        !has_control(&view, "notes.draft"),
+        "创建完成后新建输入条自动收起"
+    );
     assert_eq!(
         std::fs::read_to_string(fixture.notes_root.join("周报 2026-W12.md"))?,
         "# 周报 2026-W12\n\n",
@@ -714,10 +804,11 @@ fn notes_plugin_scans_subdirectories_and_saves_edits() -> TestResult {
         .as_str()
         .unwrap_or_default()
         .contains("规范"));
-    // 主内容区展示相对路径（而不只是文件名）。
+    // 主内容区展示相对路径的面包屑（而不只是文件名）。
     assert!(
-        joined_text(&view).contains("ArcMD/插件/规范.md"),
-        "主内容区应展示文档相对路径"
+        joined_text(&view).contains("ArcMD / 插件 / 规范.md"),
+        "主内容区应展示文档相对路径面包屑：{}",
+        joined_text(&view)
     );
 
     // 编辑模式 → Textarea → 保存（真实写盘）。
@@ -822,7 +913,11 @@ fn settings_change_and_hot_reload_keep_the_plugin_alive() -> TestResult {
         .ok_or("设置变更必须返回新视图")?;
     view.validate()?;
     assert_eq!(tree_labels(&view, "notes.tree"), vec!["changed.md"]);
-    assert!(joined_text(&view).contains("notes-v2"), "应展示新目录");
+    assert!(
+        !joined_text(&view).contains("notes-v2"),
+        "侧栏不再裸挂绝对路径，目录只在设置页查看：{}",
+        joined_text(&view)
+    );
 
     // --- 热重载：stop → load → start（磁盘上的 .wasm 重新加载） ---
     fixture.backend.stop(NOTES_ID, &fixture.bus)?;
