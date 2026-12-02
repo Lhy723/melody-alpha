@@ -442,7 +442,7 @@ fn platform_backend() -> Box<dyn NotificationBackend> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Box::new(desktop::DesktopNotificationBackend::default())
+        Box::new(desktop::DesktopNotificationBackend)
     }
 }
 
@@ -572,6 +572,9 @@ mod desktop {
     };
 
     /// Linux / *BSD / Windows 的桌面通知后端。
+    ///
+    /// 无状态 unit struct：非 macOS 分支直接用包名构造，避免
+    /// `clippy::default_constructed_unit_structs`（`-D warnings` 下会升级为错误）。
     #[derive(Debug, Default)]
     pub struct DesktopNotificationBackend;
 
