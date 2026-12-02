@@ -150,6 +150,11 @@ jobs:
       # 失败时抛异常并以非零码退出，因此这里不需要额外判定。
       # 先做 Windows PowerShell 5.1 方言检查：脚本声明兼容 5.1，但默认编码与语法
       # 差异很容易被改坏（例如误用 `??` 或编辑器去掉 UTF-8 BOM 导致中文乱码）。
+      #
+      # 注意：本步骤必须全 ASCII。runner 把内联脚本落盘为「UTF-8 无 BOM」，而
+      # Windows PowerShell 5.1 按系统 ANSI 代码页读取无 BOM 脚本，内联文案里的
+      # 中文会变成乱码，甚至会吃掉引号导致解析报 "The string is missing the
+      # terminator"（实测踩过）。中文提示请留在仓库内的 .ps1 文件里（它有 BOM）。
       - name: Windows PowerShell 5.1 dialect check
         shell: powershell
         run: |
@@ -157,15 +162,15 @@ jobs:
           $script = Join-Path $PWD "scripts\package-windows.ps1"
           $bytes = [System.IO.File]::ReadAllBytes($script)
           if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
-              throw "$script 必须保存为 UTF-8 with BOM，否则 Windows PowerShell 5.1 会把中文读成 ANSI 乱码。"
+              throw "$script must be saved as UTF-8 with BOM; Windows PowerShell 5.1 would read it as ANSI and garble the Chinese text."
           }
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$errors) | Out-Null
           if ($errors.Count -gt 0) {
               $errors | ForEach-Object { Write-Host $_.Message }
-              throw "package-windows.ps1 存在 Windows PowerShell 5.1 不支持的语法（$($errors.Count) 处）。"
+              throw "package-windows.ps1 uses syntax that Windows PowerShell 5.1 cannot parse ($($errors.Count) error(s))."
           }
-          Write-Host "Windows PowerShell 5.1 方言检查通过（UTF-8 BOM + 语法均正常）。"
+          Write-Host "OK: package-windows.ps1 parses under Windows PowerShell 5.1 (UTF-8 BOM + syntax)."
 
       - name: Package Windows portable .zip
         shell: pwsh
