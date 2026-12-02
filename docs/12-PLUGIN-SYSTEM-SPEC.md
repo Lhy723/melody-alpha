@@ -165,3 +165,44 @@ description = "在指定目录创建一篇新 Markdown 文档"
 3. 在「设置」侧栏新增「插件」分组：落地「插件管理」页（展示已发现插件、权限声明徽章、启用/停用/重载开关、打开插件目录）以及按各插件 `SettingField` 自动生成的专属设置子页（修改即时原子落盘并推送插件）。
 4. 补齐 `ColorToken` 映射、设置 Schema 渲染校验与路由集成单元测试，跑通 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
 ```
+
+### 看板卡 PL-3（紧跟 PL-2 执行）
+
+```markdown
+插件系统（PL-3）：实现 Wasmtime 微内核热插拔运行时与 Host 能力桥接
+
+请在 PL-2 基础上严格按 `docs/12-PLUGIN-SYSTEM-SPEC.md` 的 Card PL-3 规范执行，完成后独立 commit：
+
+1. 新建工作区 crate `crates/melody-plugin-host`（仅宿主依赖 `wasmtime` 稳定版 safe API，严格遵守 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`）。
+2. 实现 `WasmPluginBackend`（对接 PL-2 定义的 `PluginBackend` trait）：
+   - 支持运行期从磁盘热加载、卸载、热重载 `plugin.wasm`；
+   - 启用指令配额 / 超时控制（fuel 或 epoch interruption），单个插件 trap、panic 或超时自动转为 `PluginStatus::Faulted` 并在 UI 显示错误原因与「重新加载」按钮，绝不拖垮宿主。
+3. 桥接核心 Host API（全部走 `PermissionSpec` 权限校验）：
+   - `host:kv`（按插件 id 隔离的键值持久化存储）；
+   - `host:fs`（限定在 `PluginsSettings::authorized_dirs` 内，强制走 `melody_core::plugin::resolve_authorized_path` 防路径穿越与 symlink 逃逸）；
+   - `host:http`（校验 `permissions.http_domains` 域名白名单，后台异步执行不阻塞渲染线程）；
+   - `host:notifications`（复接宿主通知链路）；
+   - `host:bus`（接通 `CapabilityBus::invoke` 与 `list_capabilities`）；
+   - `host:settings`（读取当前插件设置快照）。
+4. 在 `melody-app` 插件管理器中挂载 `WasmPluginBackend`，并同步更新 `.github/workflows/ci.yml` 的 macOS 体积闸门（引入 `wasmtime` 后允许 `.app` 体积上限调整至 `55 MB` / `56320 KB`）。
+5. 补齐 WASM 沙箱加载、trap/超时隔离、Host 权限拦截与热重载单元测试（可用最小 WAT/WASM 测试模块），跑通 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`，并用 `./scripts/bundle-macos.sh` 与 `./scripts/measure-macos-app.sh` 复测确认空闲 CPU 维持 0.0%。
+```
+
+### 看板卡 PL-4（紧跟 PL-3 执行）
+
+```markdown
+插件系统（PL-4）：实现双示范 Rust WASM 插件（本地文档库 + 联动助手）端到端闭环
+
+请在 PL-3 基础上严格按 `docs/12-PLUGIN-SYSTEM-SPEC.md` 的 Card PL-4 规范执行，完成后独立 commit：
+
+1. 新建轻量插件 SDK 或公共辅助模块（复用 `melody-plugin-api`），便于 Rust 插件编译到 `wasm32` 目标并清晰导出渲染、事件、设置变更与能力调用入口。
+2. 新建示范插件 1：`plugins/example-notes`（纯 Rust 编译为 `.wasm` + `plugin.toml`）：
+   - 声明 `Path` 目录设置项与 `fs_read` / `fs_write` / `kv` 权限；
+   - 通过声明式 UI 展示授权目录下的 Markdown 文件列表、搜索框、新建文档表单与原生 `markdown-preview` 高阶槽预览，并提供文档关联关系的小型 `ViewNode::Canvas` 预览；
+   - 向能力总线导出 `notes.list`、`notes.search`、`notes.create`、`notes.read`。
+3. 新建示范插件 2：`plugins/example-assistant`（纯 Rust 编译为 `.wasm` + `plugin.toml`）：
+   - 拥有独立 Icon Rail 入口与设置项（如模型名称、`Secret` API Key、默认保存前缀）；
+   - 通过 `host:bus` 动态发现 `list_capabilities()` 并真实调用 `example-notes` 的 `notes.search` 与 `notes.create`，验证跨插件联动。
+4. 提供一键构建并安装示范插件到 `<config_root>/plugins/` 的脚本（如 `scripts/build-example-plugins.sh`）及端到端集成测试（在临时目录编译/加载两份真实 `.wasm`，验证设置变更、UI 渲染、热重载与 `example-assistant -> example-notes` 跨插件调用全绿）。
+5. 跑通 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`，确保 macOS / Windows CI 全绿。
+```

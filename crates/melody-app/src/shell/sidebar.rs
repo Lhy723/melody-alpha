@@ -21,6 +21,7 @@ use gpui_kit::*;
 use gpui_kit::assets::IconName as AssetIconName;
 
 use crate::motion::{animated_fade, transition_id};
+use crate::plugins::pages::PluginSummary;
 use crate::settings::{SettingsEntry, SettingsSection};
 use crate::shell::titlebar::SidebarTitleBar;
 use crate::shell::{ClickHandler, SidebarActionHandler};
@@ -59,7 +60,10 @@ pub enum WorkspaceNav {
 }
 
 /// 侧边栏触发的操作，由 `ShellView` 统一处理。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// 不是 `Copy`：设置入口里的「插件设置」需要携带插件 id（`String`），
+/// 每次点击克隆一份 action 即可，语义仍然是值语义。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarAction {
     /// 折叠/展开侧边栏。
     Toggle,
@@ -90,6 +94,8 @@ pub struct SidebarView {
     pub active_nav: WorkspaceNav,
     /// 当前设置入口。
     pub active_settings: SettingsEntry,
+    /// 已启用插件（设置侧栏的「插件」分组与工作区插件入口都用它）。
+    pub plugins: Vec<PluginSummary>,
     /// 设置模式的搜索框（非设置模式为 `None`）。
     pub settings_search: Option<Entity<InputState>>,
     /// 是否开启微交互动效（`AppearanceSettings::reduce_motion` 取反）。
@@ -112,7 +118,7 @@ impl SidebarView {
         action: SidebarAction,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let on_action = self.on_action.clone();
-        move |event, window, cx| on_action(action, event, window, cx)
+        move |event, window, cx| on_action(action.clone(), event, window, cx)
     }
 }
 
@@ -319,21 +325,25 @@ impl SidebarView {
 
     /// 按搜索串过滤后的分组（空分组直接丢弃）。
     ///
-    /// 分组内容与顺序唯一来源是 [`SettingsSection::entries`]，视图层不再维护副本。
+    /// 分组内容与顺序唯一来源是 [`SettingsSection::entries`]：静态页与插件
+    /// 动态子页都由它产出，视图层不再维护副本。
     fn filtered_settings(&self, query: &str) -> Vec<(SettingsSection, Vec<SettingsEntry>)> {
-        [SettingsSection::Application, SettingsSection::DataPrivacy]
-            .into_iter()
-            .map(|section| {
-                let entries = section
-                    .entries()
-                    .iter()
-                    .copied()
-                    .filter(|entry| entry.matches_query(query))
-                    .collect::<Vec<_>>();
-                (section, entries)
-            })
-            .filter(|(_, entries)| !entries.is_empty())
-            .collect()
+        [
+            SettingsSection::Application,
+            SettingsSection::Plugins,
+            SettingsSection::DataPrivacy,
+        ]
+        .into_iter()
+        .map(|section| {
+            let entries = section
+                .entries(&self.plugins)
+                .into_iter()
+                .filter(|entry| entry.matches_query(query))
+                .collect::<Vec<_>>();
+            (section, entries)
+        })
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect()
     }
 
     /// 一个分组导航（标题 + 入口列表）。
@@ -345,8 +355,8 @@ impl SidebarView {
         SidebarSection::Group(
             SidebarGroup::new(section.title()).children(entries.iter().map(|entry| {
                 SidebarMenuItem::new(entry.title())
-                    .active(self.active_settings == *entry)
-                    .on_click(self.dispatch(SidebarAction::SelectSettings(*entry)))
+                    .active(&self.active_settings == entry)
+                    .on_click(self.dispatch(SidebarAction::SelectSettings(entry.clone())))
             })),
         )
     }

@@ -3670,6 +3670,7 @@ dependencies = [
  "gpui-kit",
  "gpui-tray",
  "melody-core",
+ "melody-plugin-api",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

@@ -29,6 +29,7 @@ mod app_state;
 mod command_palette;
 mod menus;
 mod motion;
+mod plugins;
 mod services;
 mod settings;
 mod shell;

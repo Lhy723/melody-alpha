@@ -20,6 +20,7 @@ gpui-tray = { version = "0.3", default-features = false, features = [
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 melody-core = { path = "../melody-core" }
+melody-plugin-api = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

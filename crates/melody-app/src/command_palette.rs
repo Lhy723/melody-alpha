@@ -13,7 +13,7 @@
 //! （移动光标、提交、清空），因此这里用 `capture_action` 在**捕获阶段**截获，
 //! 只有面板打开时才吃掉这些键，输入框的文本编辑行为不受影响。
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use gpui_kit::component::{
     box_shadow, h_flex,
@@ -45,6 +45,8 @@ const SCRIM_OPACITY: f32 = 0.3;
 pub enum CommandCategory {
     /// 导航（页面与设置子页）。
     Navigation,
+    /// 插件动态入口（每个已启用插件的页面与设置子页）。
+    Plugins,
     /// 外观与视图。
     AppearanceAndView,
     /// 工具与系统。
@@ -54,8 +56,9 @@ pub enum CommandCategory {
 impl CommandCategory {
     /// 全部分类，顺序即命令目录顺序（面板与单测共用）。
     #[cfg(test)]
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::Navigation,
+        Self::Plugins,
         Self::AppearanceAndView,
         Self::ToolsAndSystem,
     ];
@@ -64,6 +67,7 @@ impl CommandCategory {
     pub fn title(self) -> &'static str {
         match self {
             Self::Navigation => "导航",
+            Self::Plugins => "插件",
             Self::AppearanceAndView => "外观与视图",
             Self::ToolsAndSystem => "工具与系统",
         }
@@ -73,6 +77,7 @@ impl CommandCategory {
     pub fn key(self) -> &'static str {
         match self {
             Self::Navigation => "navigation",
+            Self::Plugins => "plugins",
             Self::AppearanceAndView => "appearance",
             Self::ToolsAndSystem => "tools",
         }
@@ -80,7 +85,10 @@ impl CommandCategory {
 }
 
 /// 命令标识。执行逻辑在 [`crate::shell::ShellView::run_command`]。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// 不是 `Copy`：插件入口要把插件 id 带进执行分支（`OpenPluginPage(String)`），
+/// 每次执行克隆一份即可。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CommandId {
     /// 切换到「资料空间」。
     OpenLibrary,
@@ -106,6 +114,17 @@ pub enum CommandId {
     OpenSettingsConfigIo,
     /// 打开「设置 → 重置与清理」。
     OpenSettingsReset,
+    /// 打开「设置 → 插件管理」。
+    OpenSettingsPlugins,
+    /// 打开某个插件的 Icon Rail 页面。
+    OpenPluginPage(String),
+    /// 打开某个插件的设置子页。
+    OpenPluginSettings {
+        /// 插件 id。
+        id: String,
+        /// 插件展示名。
+        name: String,
+    },
     /// 折叠 / 展开侧边栏。
     ToggleSidebar,
     /// 切到浅色模式。
@@ -133,14 +152,17 @@ pub enum CommandId {
 }
 
 /// 一条命令。
-#[derive(Clone, Copy, Debug)]
+///
+/// 静态目录用 `Cow::Borrowed`，插件动态命令用 `Cow::Owned`：两者共用同一套
+/// 匹配 / 渲染 / 执行管线，`⌘K` 里插件入口与内置页面的行为完全一致。
+#[derive(Clone, Debug)]
 pub struct CommandItem {
     /// 命令标识。
     pub id: CommandId,
     /// 中文标题（面板主文案，也是搜索权重最高的字段）。
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     /// 中文副标题（灰色小字）。
-    pub subtitle: &'static str,
+    pub subtitle: Cow<'static, str>,
     /// 所属分类。
     pub category: CommandCategory,
     /// 搜索关键字 / 英文别名。
@@ -163,99 +185,99 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 24] = [
+pub static COMMANDS: [CommandItem; 25] = [
     CommandItem {
         id: CommandId::OpenLibrary,
-        title: "资料空间",
-        subtitle: "回到资料空间主页",
+        title: Cow::Borrowed("资料空间"),
+        subtitle: Cow::Borrowed("回到资料空间主页"),
         category: CommandCategory::Navigation,
         keywords: &["library", "home", "资料", "主页"],
         shortcut: Some("switch-library"),
     },
     CommandItem {
         id: CommandId::OpenWorkbench,
-        title: "工作台",
-        subtitle: "打开 Dock 自定义布局工作台",
+        title: Cow::Borrowed("工作台"),
+        subtitle: Cow::Borrowed("打开 Dock 自定义布局工作台"),
         category: CommandCategory::Navigation,
         keywords: &["workbench", "dock", "分屏", "工作区"],
         shortcut: Some("switch-workbench"),
     },
     CommandItem {
         id: CommandId::OpenNotifications,
-        title: "通知历史",
-        subtitle: "查看已推送的系统通知记录",
+        title: Cow::Borrowed("通知历史"),
+        subtitle: Cow::Borrowed("查看已推送的系统通知记录"),
         category: CommandCategory::Navigation,
         keywords: &["notifications", "通知", "消息", "提醒"],
         shortcut: Some("switch-notifications"),
     },
     CommandItem {
         id: CommandId::OpenThemePreview,
-        title: "主题预览",
-        subtitle: "实时预览配色与字体",
+        title: Cow::Borrowed("主题预览"),
+        subtitle: Cow::Borrowed("实时预览配色与字体"),
         category: CommandCategory::Navigation,
         keywords: &["theme", "preview", "配色", "预览"],
         shortcut: Some("switch-theme-preview"),
     },
     CommandItem {
         id: CommandId::OpenSettingsGeneral,
-        title: "设置：常规",
-        subtitle: "启动行为、托盘与更新通道",
+        title: Cow::Borrowed("设置：常规"),
+        subtitle: Cow::Borrowed("启动行为、托盘与更新通道"),
         category: CommandCategory::Navigation,
         keywords: &["settings", "general", "偏好", "托盘"],
         shortcut: Some("open-settings"),
     },
     CommandItem {
         id: CommandId::OpenSettingsAppearance,
-        title: "设置：外观",
-        subtitle: "颜色模式、主题预设、字体与侧栏透明度",
+        title: Cow::Borrowed("设置：外观"),
+        subtitle: Cow::Borrowed("颜色模式、主题预设、字体与侧栏透明度"),
         category: CommandCategory::Navigation,
         keywords: &["appearance", "颜色", "主题", "字体", "毛玻璃"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenSettingsNotifications,
-        title: "设置：通知",
-        subtitle: "系统通知开关、静默与测试通知",
+        title: Cow::Borrowed("设置：通知"),
+        subtitle: Cow::Borrowed("系统通知开关、静默与测试通知"),
         category: CommandCategory::Navigation,
         keywords: &["notifications", "通知", "提示音", "权限"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenSettingsLayout,
-        title: "设置：布局与标签页",
-        subtitle: "默认视图、侧栏宽度与布局锁定",
+        title: Cow::Borrowed("设置：布局与标签页"),
+        subtitle: Cow::Borrowed("默认视图、侧栏宽度与布局锁定"),
         category: CommandCategory::Navigation,
         keywords: &["layout", "tabs", "布局", "标签页", "分屏"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenSettingsShortcuts,
-        title: "设置：快捷键",
-        subtitle: "查看全部全局快捷键与键位",
+        title: Cow::Borrowed("设置：快捷键"),
+        subtitle: Cow::Borrowed("查看全部全局快捷键与键位"),
         category: CommandCategory::Navigation,
         keywords: &["shortcuts", "keyboard", "快捷键", "键盘", "键位", "cmd"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenSettingsAbout,
-        title: "设置：关于",
-        subtitle: "版本信息、诊断与更新",
+        title: Cow::Borrowed("设置：关于"),
+        subtitle: Cow::Borrowed("版本信息、诊断与更新"),
         category: CommandCategory::Navigation,
         keywords: &["about", "关于", "版本", "检查更新", "诊断"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenSettingsConfigIo,
-        title: "设置：配置导入导出",
-        subtitle: "定位 config.json、导出备份与粘贴导入",
+        title: Cow::Borrowed("设置：配置导入导出"),
+        subtitle: Cow::Borrowed("定位 config.json、导出备份与粘贴导入"),
         category: CommandCategory::Navigation,
         keywords: &["config", "import", "export", "配置", "导入", "导出", "备份"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenSettingsReset,
-        title: "设置：重置与清理",
-        subtitle: "恢复默认设置、清理本地缓存与诊断日志",
+        title: Cow::Borrowed("设置：重置与清理"),
+        subtitle: Cow::Borrowed("恢复默认设置、清理本地缓存与诊断日志"),
         category: CommandCategory::Navigation,
         keywords: &[
             "reset",
@@ -269,97 +291,105 @@ pub static COMMANDS: [CommandItem; 24] = [
         shortcut: None,
     },
     CommandItem {
+        id: CommandId::OpenSettingsPlugins,
+        title: Cow::Borrowed("设置：插件管理"),
+        subtitle: Cow::Borrowed("发现、启用与重载插件，查看权限声明"),
+        category: CommandCategory::Navigation,
+        keywords: &["plugin", "插件", "扩展", "wasm", "权限"],
+        shortcut: None,
+    },
+    CommandItem {
         id: CommandId::ToggleSidebar,
-        title: "折叠 / 展开侧边栏",
-        subtitle: "给主内容区腾出更多空间",
+        title: Cow::Borrowed("折叠 / 展开侧边栏"),
+        subtitle: Cow::Borrowed("给主内容区腾出更多空间"),
         category: CommandCategory::AppearanceAndView,
         keywords: &["sidebar", "侧栏", "侧边栏", "折叠", "展开"],
         shortcut: Some("toggle-sidebar"),
     },
     CommandItem {
         id: CommandId::ThemeLight,
-        title: "切换到浅色模式",
-        subtitle: "固定使用浅色外观",
+        title: Cow::Borrowed("切换到浅色模式"),
+        subtitle: Cow::Borrowed("固定使用浅色外观"),
         category: CommandCategory::AppearanceAndView,
         keywords: &["light", "浅色", "明亮", "主题", "外观"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ThemeDark,
-        title: "切换到深色模式",
-        subtitle: "固定使用深色外观",
+        title: Cow::Borrowed("切换到深色模式"),
+        subtitle: Cow::Borrowed("固定使用深色外观"),
         category: CommandCategory::AppearanceAndView,
         keywords: &["dark", "深色", "暗色", "夜间", "主题"],
         shortcut: Some("toggle-theme-mode"),
     },
     CommandItem {
         id: CommandId::ThemeSystem,
-        title: "跟随系统外观",
-        subtitle: "随 macOS 明暗自动切换",
+        title: Cow::Borrowed("跟随系统外观"),
+        subtitle: Cow::Borrowed("随 macOS 明暗自动切换"),
         category: CommandCategory::AppearanceAndView,
         keywords: &["system", "跟随系统", "自动", "主题"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ToggleVibrancy,
-        title: "开关侧栏毛玻璃",
-        subtitle: "切换侧边栏半透明模糊效果",
+        title: Cow::Borrowed("开关侧栏毛玻璃"),
+        subtitle: Cow::Borrowed("切换侧边栏半透明模糊效果"),
         category: CommandCategory::AppearanceAndView,
         keywords: &["vibrancy", "blur", "毛玻璃", "透明", "模糊"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ToggleReduceMotion,
-        title: "开关减弱动态效果",
-        subtitle: "关闭全部过渡动画，改为即时切换",
+        title: Cow::Borrowed("开关减弱动态效果"),
+        subtitle: Cow::Borrowed("关闭全部过渡动画，改为即时切换"),
         category: CommandCategory::AppearanceAndView,
         keywords: &["motion", "reduce", "动效", "动画", "无障碍"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ViewList,
-        title: "切换到列表视图",
-        subtitle: "资料空间按行展示",
+        title: Cow::Borrowed("切换到列表视图"),
+        subtitle: Cow::Borrowed("资料空间按行展示"),
         category: CommandCategory::AppearanceAndView,
         keywords: &["list", "列表", "视图模式"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ViewGrid,
-        title: "切换到网格视图",
-        subtitle: "资料空间按卡片展示",
+        title: Cow::Borrowed("切换到网格视图"),
+        subtitle: Cow::Borrowed("资料空间按卡片展示"),
         category: CommandCategory::AppearanceAndView,
         keywords: &["grid", "网格", "卡片", "视图模式"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::CheckForUpdates,
-        title: "检查更新",
-        subtitle: "后台检查新版本并跳到关于页",
+        title: Cow::Borrowed("检查更新"),
+        subtitle: Cow::Borrowed("后台检查新版本并跳到关于页"),
         category: CommandCategory::ToolsAndSystem,
         keywords: &["update", "upgrade", "更新", "升级"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::SendTestNotification,
-        title: "发送测试通知",
-        subtitle: "验证系统通知链路是否可用",
+        title: Cow::Borrowed("发送测试通知"),
+        subtitle: Cow::Borrowed("验证系统通知链路是否可用"),
         category: CommandCategory::ToolsAndSystem,
         keywords: &["notification", "test", "通知", "测试"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::ResetWorkspaceLayout,
-        title: "重置工作区布局",
-        subtitle: "工作台回到默认分屏布局",
+        title: Cow::Borrowed("重置工作区布局"),
+        subtitle: Cow::Borrowed("工作台回到默认分屏布局"),
         category: CommandCategory::ToolsAndSystem,
         keywords: &["reset", "layout", "重置", "布局", "恢复默认"],
         shortcut: None,
     },
     CommandItem {
         id: CommandId::Quit,
-        title: "退出 Melody Alpha",
-        subtitle: "同步保存配置后退出应用",
+        title: Cow::Borrowed("退出 Melody Alpha"),
+        subtitle: Cow::Borrowed("同步保存配置后退出应用"),
         category: CommandCategory::ToolsAndSystem,
         keywords: &["quit", "exit", "退出", "关闭"],
         shortcut: Some("quit-app"),
@@ -459,7 +489,7 @@ pub fn clamp_highlight(highlighted: usize, len: usize) -> Option<usize> {
 ///
 /// 渲染时每个分类前会插一条分组标题，因此命令下标与容器子元素下标不一致；
 /// 这里显式算一遍，避免键盘翻到列表底部时高亮项滚不进视野。
-pub fn rendered_row_index(matched: &[&'static CommandItem], command_index: usize) -> usize {
+pub fn rendered_row_index(matched: &[CommandItem], command_index: usize) -> usize {
     let mut offset = 0;
     let mut previous: Option<CommandCategory> = None;
     for (index, command) in matched.iter().enumerate() {
@@ -476,12 +506,19 @@ pub fn rendered_row_index(matched: &[&'static CommandItem], command_index: usize
 
 /// 执行命令的回调（由 `ShellView` 提供，避免面板直接依赖路由 / 服务层）。
 pub type CommandRunner = Rc<dyn Fn(CommandId, &mut Window, &mut App)>;
+/// 插件动态命令来源（每次打开面板都读插件中心的当前快照）。
+///
+/// 面板只拿到一个「返回命令列表」的闭包，因此不依赖插件实体，也不会因为
+/// 插件启停而持有过期快照。
+pub type PluginCommandSource = Rc<dyn Fn(&App) -> Vec<CommandItem>>;
 /// 面板关闭后的收尾回调（把键盘焦点还给壳层）。
 pub type PaletteDismissed = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// 全局命令面板。
 pub struct CommandPalette {
     app_state: Entity<AppState>,
+    /// 插件动态命令来源。
+    plugin_commands: PluginCommandSource,
     /// 是否可见：`ShellView` 只在可见时把它挂到覆盖层上。
     visible: bool,
     /// 每次打开自增：入场动画 id 带它，关掉再开必须重播。
@@ -500,6 +537,7 @@ impl CommandPalette {
     /// 构造面板（默认关闭）。
     pub fn new(
         app_state: Entity<AppState>,
+        plugin_commands: PluginCommandSource,
         on_run: CommandRunner,
         on_dismissed: PaletteDismissed,
         window: &mut Window,
@@ -516,6 +554,7 @@ impl CommandPalette {
 
         Self {
             app_state,
+            plugin_commands,
             visible: false,
             generation: 0,
             query,
@@ -567,11 +606,19 @@ impl CommandPalette {
         self.query.read(cx).value().to_string()
     }
 
+    /// 当前完整命令目录（静态目录 + 插件动态入口）。
+    pub fn catalog(&self, cx: &App) -> Vec<CommandItem> {
+        let mut catalog: Vec<CommandItem> = COMMANDS.to_vec();
+        catalog.extend((self.plugin_commands)(cx));
+        catalog
+    }
+
     /// 命中的命令（保持 [`filter_commands`] 的顺序）。
-    pub fn matched_commands(&self, cx: &App) -> Vec<&'static CommandItem> {
-        filter_commands(&self.query_text(cx), &COMMANDS)
+    pub fn matched_commands(&self, cx: &App) -> Vec<CommandItem> {
+        let catalog = self.catalog(cx);
+        filter_commands(&self.query_text(cx), &catalog)
             .into_iter()
-            .map(|index| &COMMANDS[index])
+            .filter_map(|index| catalog.get(index).cloned())
             .collect()
     }
 
@@ -592,7 +639,7 @@ impl CommandPalette {
         let Some(index) = clamp_highlight(index, matched.len()) else {
             return;
         };
-        let Some(command) = matched.get(index).copied() else {
+        let Some(command) = matched.get(index).cloned() else {
             return;
         };
         self.highlighted = index;
@@ -602,7 +649,7 @@ impl CommandPalette {
         let on_run = self.on_run.clone();
         // 推迟到本次更新结束：命令处理器会导航 / 写配置 / 调托盘，直接在当前
         // `Entity::update` 里做会触发 GPUI 的重入保护。
-        let command_id = command.id;
+        let command_id = command.id.clone();
         cx.defer_in(window, move |_, window, cx| on_run(command_id, window, cx));
     }
 
@@ -644,7 +691,7 @@ impl CommandPalette {
         &self,
         index: usize,
         selected: bool,
-        command: &'static CommandItem,
+        command: &CommandItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -675,8 +722,18 @@ impl CommandPalette {
                     .flex_1()
                     .min_w_0()
                     .gap(px(1.))
-                    .child(div().text_sm().text_color(title_color).child(command.title))
-                    .child(div().text_xs().text_color(muted).child(command.subtitle)),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(title_color)
+                            .child(command.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(command.subtitle.clone()),
+                    ),
             )
             .child(
                 div()
@@ -723,11 +780,7 @@ impl CommandPalette {
     }
 
     /// 结果区（分类标题 + 命令行；无结果时显示中文空状态）。
-    fn render_results(
-        &self,
-        matched: &[&'static CommandItem],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_results(&self, matched: &[CommandItem], cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
 
         if matched.is_empty() {
@@ -918,7 +971,11 @@ mod tests {
         let mut seen_categories = BTreeSet::new();
 
         for command in COMMANDS.iter() {
-            assert!(ids.insert(command.id), "命令 id 重复：{:?}", command.id);
+            assert!(
+                ids.insert(command.id.clone()),
+                "命令 id 重复：{:?}",
+                command.id
+            );
             assert!(!command.title.trim().is_empty());
             assert!(
                 !command.title.is_ascii(),
@@ -948,7 +1005,9 @@ mod tests {
             }
         }
 
-        assert_eq!(seen_categories.len(), CommandCategory::ALL.len());
+        // 插件分类是动态追加的，静态目录只覆盖其余三类。
+        assert_eq!(seen_categories.len(), CommandCategory::ALL.len() - 1);
+        assert!(!seen_categories.contains(&CommandCategory::Plugins));
         for category in CommandCategory::ALL {
             assert!(!category.title().is_empty());
             assert!(!category.key().is_empty());
@@ -970,6 +1029,7 @@ mod tests {
             CommandId::OpenSettingsAbout,
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
+            CommandId::OpenSettingsPlugins,
             CommandId::ToggleSidebar,
             CommandId::ThemeLight,
             CommandId::ThemeDark,
@@ -985,7 +1045,7 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 24);
+        assert_eq!(COMMANDS.len(), 25);
     }
 
     #[test]
@@ -1002,6 +1062,7 @@ mod tests {
             (SettingsEntry::About, "设置：关于"),
             (SettingsEntry::ConfigImportExport, "设置：配置导入导出"),
             (SettingsEntry::ResetAndCleanup, "设置：重置与清理"),
+            (SettingsEntry::Plugins, "设置：插件管理"),
         ];
         assert_eq!(expected.len(), SettingsEntry::ALL.len());
         for entry in SettingsEntry::ALL {
@@ -1014,9 +1075,9 @@ mod tests {
         }
 
         for (entry, title) in expected {
-            let matches: Vec<&'static CommandItem> = filter_commands(title, &COMMANDS)
+            let matches: Vec<CommandItem> = filter_commands(title, &COMMANDS)
                 .into_iter()
-                .map(|index| &COMMANDS[index])
+                .filter_map(|index| COMMANDS.get(index).cloned())
                 .collect();
             assert!(
                 matches
@@ -1039,7 +1100,7 @@ mod tests {
 
     #[test]
     fn shortcut_hints_come_from_the_single_shortcut_table() {
-        let sidebar = COMMANDS[index_of(CommandId::ToggleSidebar)];
+        let sidebar = &COMMANDS[index_of(CommandId::ToggleSidebar)];
         let hint = sidebar
             .shortcut_hint()
             .unwrap_or_else(|| panic!("侧边栏命令必须带快捷键提示"));
@@ -1100,7 +1161,8 @@ mod tests {
             CommandId::ThemeDark,
             CommandId::ThemeSystem,
         ] {
-            assert!(matched.contains(&index_of(id)), "{id:?} 应被关键字命中");
+            let index = index_of(id.clone());
+            assert!(matched.contains(&index), "{id:?} 应被关键字命中");
         }
         assert!(matched.len() >= 4);
 
@@ -1129,9 +1191,10 @@ mod tests {
             CommandId::OpenSettingsAbout,
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
+            CommandId::OpenSettingsPlugins,
         ];
         // 前八位按目录顺序就是八个设置页（同分 → 稳定排序保持目录顺序）。
-        let expected: Vec<usize> = settings_ids.iter().map(|id| index_of(*id)).collect();
+        let expected: Vec<usize> = settings_ids.iter().map(|id| index_of(id.clone())).collect();
         assert_eq!(&matched[..expected.len()], expected.as_slice());
     }
 
@@ -1215,17 +1278,17 @@ mod tests {
 
     #[test]
     fn rendered_row_index_accounts_for_category_headers() {
-        let matched: Vec<&'static CommandItem> = COMMANDS.iter().collect();
+        let matched: Vec<CommandItem> = COMMANDS.to_vec();
         // 目录从「导航」开始：第一行前有一条分类标题。
         assert_eq!(rendered_row_index(&matched, 0), 1);
-        // 导航有 12 条命令（4 个主路由 + 8 个设置页）：第 13 条（外观与视图
+        // 导航有 13 条命令（4 个主路由 + 9 个设置页）：第 14 条（外观与视图
         // 的第一条）前又插一条标题。
-        assert_eq!(rendered_row_index(&matched, 11), 12);
-        assert_eq!(rendered_row_index(&matched, 12), 14);
-        // 工具与系统从第 20 条开始：前 12 条 + 7 条 + 两条标题。
-        assert_eq!(rendered_row_index(&matched, 20), 23);
+        assert_eq!(rendered_row_index(&matched, 12), 13);
+        assert_eq!(rendered_row_index(&matched, 13), 15);
+        // 工具与系统从第 22 条开始：前 13 条 + 8 条 + 三条标题。
+        assert_eq!(rendered_row_index(&matched, 21), 24);
         // 过滤到只剩一个分类时只有一条标题。
-        let subset = vec![&COMMANDS[index_of(CommandId::Quit)]];
+        let subset = vec![COMMANDS[index_of(CommandId::Quit)].clone()];
         assert_eq!(rendered_row_index(&subset, 0), 1);
     }
 

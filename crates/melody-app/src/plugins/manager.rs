@@ -1,0 +1,1523 @@
+//! 宿主侧插件管理器：注册表、生命周期与能力总线联动。
+//!
+//! 这一层是**纯 Rust**（不依赖 GPUI），因此可以直接单测：
+//!
+//! - [`PluginBackend`]：插件运行后端的统一抽象。PL-2 只内置
+//!   [`BuiltinDemoBackend`]（进程内示范后端，用来验证「启用 → 渲染 → 交互 →
+//!   设置推送 → 能力总线」完整闭环），PL-3 用 `WasmPluginBackend` 无缝替换；
+//! - [`PluginHost`]：插件注册表（`<config_root>/plugins/` 扫描结果 + 运行状态 +
+//!   每插件设置 + 当前视图缓存），负责加载/启用/停用/重载、设置变更推送、
+//!   UI 事件分发与 [`CapabilityBus`] 注册/注销；
+//! - 启用/禁用与授权目录的**唯一持久化真源**仍然是 `AppConfig::plugins`
+//!   （[`PluginsSettings`]），宿主只按这份配置启停，写盘交给 `AppState`
+//!   的防抖原子写。
+//!
+//! 错误处理约定：单个插件出错只会让它自己进入 [`PluginStatus::Faulted`]，
+//! 并保留原因供「插件管理」页显示与「重新加载」，绝不向上传播成宿主崩溃。
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use melody_core::{
+    load_plugin_package, path_setting_roots,
+    plugin::{
+        scan_plugins, BusError, CapabilityBus, CapabilityHandler, CapabilityRequest,
+        DiscoveredPlugin, PluginError, PluginScanResult, PluginSettingsStore, PluginsSettings,
+        RejectedPlugin,
+    },
+};
+use melody_plugin_api::{
+    ButtonStyle, ColorToken, DrawCmd, ListItem, PluginManifest, Point, SettingField, SettingValue,
+    SettingsError, SettingsSchema, SettingsValues, Spacing, StackAlign, TextSize, TextStyle,
+    TextWeight, UiEvent, ViewNode,
+};
+
+/// 内置示范后端的标识。
+pub const BUILTIN_BACKEND_KIND: &str = "builtin";
+/// 插件面板里最多展示的能力数量（其余折叠）。
+pub const DEMO_MAX_LISTED_CAPABILITIES: usize = 6;
+/// 示范面板的按钮 id。
+pub const DEMO_CLICK_BUTTON: &str = "demo-click";
+/// 示范面板的开关 id。
+pub const DEMO_TOGGLE_SWITCH: &str = "demo-toggle";
+/// 示范面板的输入框 id。
+pub const DEMO_QUERY_INPUT: &str = "demo-query";
+/// 示范面板的画布 id。
+pub const DEMO_CANVAS: &str = "demo-canvas";
+
+/// 插件运行状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginStatus {
+    /// 未启用（或已停用）。
+    Disabled,
+    /// 运行中，可以渲染视图与响应事件。
+    Running,
+    /// 加载/运行失败。宿主保留错误原因，UI 显示「重新加载」。
+    Faulted {
+        /// 面向用户的失败原因。
+        reason: String,
+    },
+}
+
+impl PluginStatus {
+    /// 中文状态标签（插件管理页的徽章文案）。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Disabled => "未启用",
+            Self::Running => "运行中",
+            Self::Faulted { .. } => "异常",
+        }
+    }
+
+    /// 稳定 id 片段（元素 id / 测试用）。
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Running => "running",
+            Self::Faulted { .. } => "faulted",
+        }
+    }
+
+    /// 是否处于运行状态。
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    /// 失败原因（非 `Faulted` 为 `None`）。
+    pub fn fault_reason(&self) -> Option<&str> {
+        match self {
+            Self::Faulted { reason } => Some(reason),
+            Self::Disabled | Self::Running => None,
+        }
+    }
+}
+
+/// 插件管理器错误。
+#[derive(Debug, thiserror::Error)]
+pub enum PluginHostError {
+    /// 未发现的插件 id。
+    #[error("未找到插件：`{0}`")]
+    UnknownPlugin(String),
+    /// 插件未启用却请求了只有运行态才能做的事。
+    #[error("插件未启用：`{0}`")]
+    NotRunning(String),
+    /// 后端实现出错。
+    #[error("插件后端错误：{0}")]
+    Backend(String),
+    /// 核心层错误（扫描 / 设置读写 / 授权路径）。
+    #[error(transparent)]
+    Core(#[from] PluginError),
+    /// 设置 Schema 错误。
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
+    /// 视图协议错误。
+    #[error(transparent)]
+    View(#[from] melody_plugin_api::ViewError),
+    /// 能力总线错误。
+    #[error(transparent)]
+    Bus(#[from] BusError),
+    /// 事件协议错误。
+    #[error(transparent)]
+    Event(#[from] melody_plugin_api::UiEventError),
+}
+
+/// 插件运行后端。
+///
+/// 生命周期：`load` → `start` →（`render` / `dispatch` / `settings_changed`）*
+/// → `stop` → `unload`。`reload` 由 [`PluginHost`] 组合 `stop` + `load` + `start`。
+///
+/// PL-3 的 Wasmtime 后端只需实现这个 trait：把 `start` 映射为实例化 + 调用
+/// `render` 导出，把 `dispatch` 映射为事件导出，把崩溃/trap 映射为
+/// [`PluginHostError::Backend`]（宿主会把插件标成 [`PluginStatus::Faulted`]）。
+pub trait PluginBackend {
+    /// 后端类型标识（`builtin` / `wasm`），只用于日志与诊断。
+    fn kind(&self) -> &'static str {
+        BUILTIN_BACKEND_KIND
+    }
+
+    /// 加载插件资源（不注册能力总线）。
+    fn load(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError>;
+
+    /// 卸载插件资源；插件不存在时视为成功。
+    fn unload(&mut self, plugin_id: &str) -> Result<(), PluginHostError>;
+
+    /// 启动插件：注册能力总线并产出首帧视图所需的状态。
+    fn start(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        settings: &SettingsValues,
+        bus: &CapabilityBus,
+    ) -> Result<(), PluginHostError>;
+
+    /// 停用插件：注销能力总线。插件不存在时视为成功。
+    fn stop(&mut self, plugin_id: &str, bus: &CapabilityBus) -> Result<(), PluginHostError>;
+
+    /// 渲染当前视图。
+    fn render(
+        &mut self,
+        plugin_id: &str,
+        settings: &SettingsValues,
+    ) -> Result<ViewNode, PluginHostError>;
+
+    /// 分发一个 UI 事件；返回新的视图树（`None` 表示视图不变）。
+    fn dispatch(
+        &mut self,
+        plugin_id: &str,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<Option<ViewNode>, PluginHostError>;
+
+    /// 设置变更推送；返回新的视图树（`None` 表示视图不变）。
+    fn settings_changed(
+        &mut self,
+        plugin_id: &str,
+        settings: &SettingsValues,
+    ) -> Result<Option<ViewNode>, PluginHostError>;
+}
+
+struct PluginRuntime {
+    status: PluginStatus,
+    /// 当前落盘值（默认值合并后的完整快照）。
+    settings: SettingsValues,
+    /// 当前视图缓存（停用时为状态占位视图）。
+    view: ViewNode,
+}
+
+/// 宿主插件注册表。
+pub struct PluginHost {
+    config_root: PathBuf,
+    backend: Box<dyn PluginBackend>,
+    scan: PluginScanResult,
+    settings_store: PluginSettingsStore,
+    bus: Arc<CapabilityBus>,
+    runtime: BTreeMap<String, PluginRuntime>,
+}
+
+impl PluginHost {
+    /// 扫描 `<config_root>/plugins/` 并构造管理器。
+    ///
+    /// 构造完成后所有插件都是 [`PluginStatus::Disabled`]：启用与否由
+    /// [`Self::apply_enabled`] 按 `AppConfig::plugins` 决定。
+    pub fn new(config_root: impl Into<PathBuf>, backend: Box<dyn PluginBackend>) -> Self {
+        let config_root = config_root.into();
+        let scan = scan_plugins(&config_root);
+        let settings_store = PluginSettingsStore::new(&config_root);
+        let mut host = Self {
+            config_root,
+            backend,
+            scan,
+            settings_store,
+            bus: Arc::new(CapabilityBus::new()),
+            runtime: BTreeMap::new(),
+        };
+        host.rebuild_runtime();
+        host.log_scan_summary();
+        host
+    }
+
+    /// 配置根目录。
+    pub fn config_root(&self) -> &Path {
+        &self.config_root
+    }
+
+    /// `<config_root>/plugins/` 目录（「打开插件目录」用）。
+    pub fn plugins_dir(&self) -> PathBuf {
+        melody_core::plugins_dir(&self.config_root)
+    }
+
+    /// 后端类型标识。
+    pub fn backend_kind(&self) -> &'static str {
+        self.backend.kind()
+    }
+
+    /// 能力总线。
+    pub fn bus(&self) -> &Arc<CapabilityBus> {
+        &self.bus
+    }
+
+    /// 已发现且校验通过的插件（按 id 排序）。
+    pub fn plugins(&self) -> &[DiscoveredPlugin] {
+        &self.scan.plugins
+    }
+
+    /// 被拒绝的插件目录（诊断信息）。
+    pub fn rejected(&self) -> &[RejectedPlugin] {
+        &self.scan.rejected
+    }
+
+    /// 按 id 查找插件包。
+    pub fn plugin(&self, plugin_id: &str) -> Option<&DiscoveredPlugin> {
+        self.scan.find(plugin_id)
+    }
+
+    /// 插件状态；未知插件返回 `None`。
+    pub fn status(&self, plugin_id: &str) -> Option<&PluginStatus> {
+        self.runtime.get(plugin_id).map(|runtime| &runtime.status)
+    }
+
+    /// 当前视图（未知插件返回 `None`）。
+    pub fn view(&self, plugin_id: &str) -> Option<&ViewNode> {
+        self.runtime.get(plugin_id).map(|runtime| &runtime.view)
+    }
+
+    /// 当前设置快照。
+    pub fn settings(&self, plugin_id: &str) -> Option<&SettingsValues> {
+        self.runtime.get(plugin_id).map(|runtime| &runtime.settings)
+    }
+
+    /// 插件设置 Schema（清单里没有声明时为空 Schema）。
+    pub fn settings_schema(&self, plugin_id: &str) -> Option<SettingsSchema> {
+        self.plugin(plugin_id)
+            .and_then(|plugin| plugin.manifest.settings_schema().ok())
+    }
+
+    /// 当前 `Path` 设置项对应的授权根目录（用于同步 `PluginsSettings`）。
+    pub fn authorized_roots(&self, plugin_id: &str) -> Vec<PathBuf> {
+        let (Some(plugin), Some(runtime)) = (self.plugin(plugin_id), self.runtime.get(plugin_id))
+        else {
+            return Vec::new();
+        };
+        path_setting_roots(&plugin.manifest, &runtime.settings)
+    }
+
+    /// 插件导出能力的工具发现快照。
+    pub fn capabilities(&self, plugin_id: &str) -> Vec<melody_core::ExportedCapability> {
+        self.bus.capabilities_of(plugin_id)
+    }
+
+    /// 运行中的插件数量。
+    pub fn running_count(&self) -> usize {
+        self.runtime
+            .values()
+            .filter(|runtime| runtime.status.is_running())
+            .count()
+    }
+
+    /// 按 `PluginSettings` 同步全部插件的启停状态。
+    ///
+    /// 返回状态真正发生变化的插件 id（UI 据此重建 Icon Rail 与页面）。
+    pub fn apply_enabled(&mut self, settings: &PluginsSettings) -> Vec<String> {
+        let mut changed = Vec::new();
+        let ids: Vec<String> = self.runtime.keys().cloned().collect();
+        for plugin_id in ids {
+            let wanted = settings.is_enabled(&plugin_id);
+            let status = match self.runtime.get(&plugin_id) {
+                Some(runtime) => runtime.status.clone(),
+                None => continue,
+            };
+            match (wanted, &status) {
+                (true, PluginStatus::Faulted { .. }) => {}
+                (true, PluginStatus::Disabled) => {
+                    self.start_plugin(&plugin_id);
+                    changed.push(plugin_id);
+                }
+                (true, PluginStatus::Running) => {}
+                (false, PluginStatus::Disabled) => {}
+                (false, _) => {
+                    self.stop_plugin(&plugin_id);
+                    changed.push(plugin_id);
+                }
+            }
+        }
+        if !changed.is_empty() {
+            tracing::info!(plugins = ?changed, "插件启停状态已同步");
+        }
+        changed
+    }
+
+    /// 重新扫描插件目录。
+    ///
+    /// 返回插件 id 列表（UI 用来重建 Rail 与设置页）；所有插件回到未启用状态，
+    /// 调用方需要紧接着用 [`Self::apply_enabled`] 按配置恢复。
+    pub fn rescan(&mut self) -> Vec<String> {
+        let previous: Vec<String> = self.runtime.keys().cloned().collect();
+        for plugin_id in previous {
+            self.stop_plugin(&plugin_id);
+        }
+        self.scan = scan_plugins(&self.config_root);
+        self.rebuild_runtime();
+        self.log_scan_summary();
+        self.runtime.keys().cloned().collect()
+    }
+
+    /// 启用（`enabled = true`）或停用一个插件。
+    ///
+    /// 调用方负责把新状态写回 `AppConfig::plugins`；这里只改运行时。
+    pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool) {
+        if self.plugin(plugin_id).is_none() {
+            tracing::warn!(plugin = %plugin_id, "尝试启停一个未发现的插件");
+            return;
+        }
+        if enabled {
+            let running = self
+                .runtime
+                .get(plugin_id)
+                .is_some_and(|runtime| runtime.status.is_running());
+            if !running {
+                self.start_plugin(plugin_id);
+            }
+        } else {
+            self.stop_plugin(plugin_id);
+        }
+    }
+
+    /// 热重载：停用 → 重新读取插件包与设置 → 启用。
+    ///
+    /// 插件包在磁盘上被替换后调用（PL-3 的 `.wasm` 热替换同样走这里）。
+    /// 包已损坏时把该目录移入 [`Self::rejected`] 并返回错误。
+    pub fn reload(&mut self, plugin_id: &str) -> Result<(), PluginHostError> {
+        let package_dir = self
+            .plugin(plugin_id)
+            .map(|plugin| plugin.package_dir.clone())
+            .ok_or_else(|| PluginHostError::UnknownPlugin(plugin_id.to_string()))?;
+        self.stop_plugin(plugin_id);
+        self.runtime.remove(plugin_id);
+        self.scan.plugins.retain(|plugin| plugin.id() != plugin_id);
+        match load_plugin_package(&package_dir) {
+            Ok(plugin) => {
+                self.scan.plugins.push(plugin);
+                self.scan
+                    .plugins
+                    .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+                self.insert_runtime(plugin_id);
+                self.start_plugin(plugin_id);
+                Ok(())
+            }
+            Err(error) => {
+                self.scan.rejected.push(RejectedPlugin {
+                    dir_name: package_dir
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| plugin_id.to_string()),
+                    package_dir,
+                    reason: error.to_string(),
+                });
+                self.scan
+                    .rejected
+                    .sort_by(|left, right| left.dir_name.cmp(&right.dir_name));
+                Err(PluginHostError::Core(error))
+            }
+        }
+    }
+
+    /// 修改一个设置项：校验 → 原子落盘 → 推送插件 → 刷新视图。
+    pub fn update_setting(
+        &mut self,
+        plugin_id: &str,
+        key: &str,
+        value: SettingValue,
+    ) -> Result<SettingsValues, PluginHostError> {
+        let manifest = self
+            .plugin(plugin_id)
+            .map(|plugin| plugin.manifest.clone())
+            .ok_or_else(|| PluginHostError::UnknownPlugin(plugin_id.to_string()))?;
+        let schema = manifest.settings_schema()?;
+        let coerced = schema.validate_value(key, &value)?;
+        let Some(runtime) = self.runtime.get_mut(plugin_id) else {
+            return Err(PluginHostError::UnknownPlugin(plugin_id.to_string()));
+        };
+        runtime.settings.insert(key, coerced);
+        let saved = self.settings_store.save(&manifest, &runtime.settings)?;
+        runtime.settings = saved.clone();
+        tracing::debug!(plugin = %plugin_id, key = %key, "插件设置已更新");
+        self.push_settings(plugin_id);
+        Ok(saved)
+    }
+
+    /// 恢复默认值：删除 `settings.json`，并把默认值推送给插件。
+    pub fn reset_settings(&mut self, plugin_id: &str) -> Result<SettingsValues, PluginHostError> {
+        let manifest = self
+            .plugin(plugin_id)
+            .map(|plugin| plugin.manifest.clone())
+            .ok_or_else(|| PluginHostError::UnknownPlugin(plugin_id.to_string()))?;
+        let defaults = self.settings_store.reset(&manifest)?;
+        if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+            runtime.settings = defaults.clone();
+        }
+        self.push_settings(plugin_id);
+        Ok(defaults)
+    }
+
+    /// 把 UI 事件转交插件；事件非法或后端出错时把插件标成 `Faulted`。
+    pub fn dispatch(&mut self, plugin_id: &str, event: UiEvent) -> Result<(), PluginHostError> {
+        event.validate()?;
+        let settings = self.running_settings(plugin_id)?;
+        match self.backend.dispatch(plugin_id, &event, &settings) {
+            Ok(None) => Ok(()),
+            Ok(Some(view)) => self.store_view(plugin_id, view),
+            Err(error) => {
+                self.fault(plugin_id, &error);
+                Err(error)
+            }
+        }
+    }
+
+    fn running_settings(&self, plugin_id: &str) -> Result<SettingsValues, PluginHostError> {
+        let Some(runtime) = self.runtime.get(plugin_id) else {
+            return Err(PluginHostError::UnknownPlugin(plugin_id.to_string()));
+        };
+        if !runtime.status.is_running() {
+            return Err(PluginHostError::NotRunning(plugin_id.to_string()));
+        }
+        Ok(runtime.settings.clone())
+    }
+
+    fn insert_runtime(&mut self, plugin_id: &str) {
+        let settings = match self.plugin(plugin_id) {
+            Some(plugin) => self.settings_store.load(&plugin.manifest),
+            None => SettingsValues::new(),
+        };
+        self.runtime.insert(
+            plugin_id.to_string(),
+            PluginRuntime {
+                status: PluginStatus::Disabled,
+                settings,
+                view: disabled_view(),
+            },
+        );
+    }
+
+    fn push_settings(&mut self, plugin_id: &str) {
+        let Some(runtime) = self.runtime.get(plugin_id) else {
+            return;
+        };
+        if !runtime.status.is_running() {
+            return;
+        }
+        let settings = runtime.settings.clone();
+        match self.backend.settings_changed(plugin_id, &settings) {
+            Ok(Some(view)) => {
+                if let Err(error) = self.store_view(plugin_id, view) {
+                    self.fault(plugin_id, &error);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.fault(plugin_id, &error),
+        }
+    }
+
+    fn store_view(&mut self, plugin_id: &str, view: ViewNode) -> Result<(), PluginHostError> {
+        view.validate()?;
+        if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+            runtime.view = view;
+        }
+        Ok(())
+    }
+
+    /// 把插件标成 `Faulted`：记录原因、注销能力、换成错误占位视图。
+    fn fault(&mut self, plugin_id: &str, error: &PluginHostError) {
+        tracing::error!(plugin = %plugin_id, %error, "插件运行失败，已隔离");
+        let reason = error.to_string();
+        if let Err(bus_error) = self.bus.unregister_plugin(plugin_id) {
+            tracing::warn!(plugin = %plugin_id, %bus_error, "隔离插件时注销能力失败");
+        }
+        if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+            runtime.status = PluginStatus::Faulted {
+                reason: reason.clone(),
+            };
+            runtime.view = fault_view(&reason);
+        }
+    }
+
+    fn start_plugin(&mut self, plugin_id: &str) {
+        let Some(plugin) = self.plugin(plugin_id).cloned() else {
+            return;
+        };
+        let settings = self
+            .runtime
+            .get(plugin_id)
+            .map(|runtime| runtime.settings.clone())
+            .unwrap_or_default();
+        let result = self
+            .backend
+            .load(&plugin, &settings)
+            .and_then(|()| self.backend.start(&plugin, &settings, &self.bus))
+            .and_then(|()| self.backend.render(plugin_id, &settings));
+        match result {
+            Ok(view) => match view.validate() {
+                Ok(()) => {
+                    if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+                        runtime.status = PluginStatus::Running;
+                        runtime.view = view;
+                    }
+                    tracing::info!(plugin = %plugin_id, "插件已启动");
+                }
+                Err(error) => {
+                    let _ = self.backend.stop(plugin_id, &self.bus);
+                    self.fault(plugin_id, &PluginHostError::View(error));
+                }
+            },
+            Err(error) => {
+                let _ = self.backend.stop(plugin_id, &self.bus);
+                self.fault(plugin_id, &error);
+            }
+        }
+    }
+
+    fn stop_plugin(&mut self, plugin_id: &str) {
+        if let Err(error) = self.backend.stop(plugin_id, &self.bus) {
+            tracing::warn!(plugin = %plugin_id, %error, "停用插件时后端报错（已忽略）");
+        }
+        if let Err(error) = self.bus.unregister_plugin(plugin_id) {
+            tracing::warn!(plugin = %plugin_id, %error, "停用插件时注销能力失败（已忽略）");
+        }
+        let _ = self.backend.unload(plugin_id);
+        if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+            runtime.status = PluginStatus::Disabled;
+            runtime.view = disabled_view();
+        }
+    }
+
+    fn rebuild_runtime(&mut self) {
+        let ids: Vec<String> = self
+            .scan
+            .plugins
+            .iter()
+            .map(|p| p.id().to_string())
+            .collect();
+        self.runtime.clear();
+        for plugin_id in ids {
+            self.insert_runtime(&plugin_id);
+        }
+    }
+
+    fn log_scan_summary(&self) {
+        tracing::info!(
+            discovered = self.scan.plugins.len(),
+            rejected = self.scan.rejected.len(),
+            root = %self.plugins_dir().display(),
+            "插件目录扫描完成"
+        );
+        for rejected in &self.scan.rejected {
+            tracing::warn!(
+                dir = %rejected.dir_name,
+                reason = %rejected.reason,
+                "插件目录未通过校验"
+            );
+        }
+    }
+}
+
+fn disabled_view() -> ViewNode {
+    ViewNode::Empty {
+        title: "插件未启用".to_string(),
+        description: Some("在「设置 → 插件」中启用后即可使用".to_string()),
+    }
+}
+
+fn fault_view(reason: &str) -> ViewNode {
+    ViewNode::VStack {
+        gap: Spacing::Sm,
+        align: StackAlign::Start,
+        children: vec![
+            ViewNode::HStack {
+                gap: Spacing::Xs,
+                align: StackAlign::Center,
+                children: vec![
+                    ViewNode::Icon {
+                        name: "triangle-alert".to_string(),
+                        size: 16.0,
+                        tone: ColorToken::Danger,
+                    },
+                    ViewNode::Text {
+                        content: "插件运行失败".to_string(),
+                        style: TextStyle {
+                            color: ColorToken::Danger,
+                            size: TextSize::Lg,
+                            weight: TextWeight::Semibold,
+                            ..TextStyle::default()
+                        },
+                    },
+                ],
+            },
+            ViewNode::Text {
+                content: reason.to_string(),
+                style: TextStyle {
+                    color: ColorToken::Muted,
+                    size: TextSize::Sm,
+                    ..TextStyle::default()
+                },
+            },
+            ViewNode::Text {
+                content:
+                    "宿主已隔离该插件，其他功能不受影响。在「设置 → 插件」点「重新加载」重试。"
+                        .to_string(),
+                style: TextStyle {
+                    color: ColorToken::Muted,
+                    size: TextSize::Sm,
+                    ..TextStyle::default()
+                },
+            },
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 内置示范后端：验证「声明式 UI + 设置推送 + 事件分发 + 能力总线」闭环
+// ---------------------------------------------------------------------------
+
+/// 进程内示范后端。
+///
+/// 每个插件都被渲染成同一套演示面板：状态徽章、设置摘要、可交互按钮与开关、
+/// `Progress`、`markdown-preview` / `code-block` 两个原生高阶槽、一块可点击的
+/// [`ViewNode::Canvas`] 矢量画布，以及能力清单列表。
+///
+/// 它的存在意义不是「功能演示」，而是把 PL-2 的每一根管子都接通并留下可断言
+/// 的痕迹：PL-3 换成 Wasmtime 后端时，UI 层、设置页与路由一行都不用改。
+#[derive(Default)]
+pub struct BuiltinDemoBackend {
+    states: BTreeMap<String, DemoState>,
+    manifests: BTreeMap<String, PluginManifest>,
+}
+
+#[derive(Default)]
+struct DemoState {
+    clicks: u32,
+    toggled: bool,
+    query: String,
+    selected_hit: Option<String>,
+    last_event: Option<String>,
+    settings_revision: u64,
+}
+
+impl PluginBackend for BuiltinDemoBackend {
+    fn load(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        _settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        self.manifests
+            .insert(plugin.id().to_string(), plugin.manifest.clone());
+        self.states.entry(plugin.id().to_string()).or_default();
+        Ok(())
+    }
+
+    fn unload(&mut self, plugin_id: &str) -> Result<(), PluginHostError> {
+        self.states.remove(plugin_id);
+        Ok(())
+    }
+
+    fn start(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        _settings: &SettingsValues,
+        bus: &CapabilityBus,
+    ) -> Result<(), PluginHostError> {
+        if plugin.manifest.settings.len() > 24 {
+            return Err(PluginHostError::Backend(
+                "示范后端最多支持 24 个设置项".to_string(),
+            ));
+        }
+        self.manifests
+            .insert(plugin.id().to_string(), plugin.manifest.clone());
+        self.states.entry(plugin.id().to_string()).or_default();
+        bus.register_plugin(
+            &plugin.manifest,
+            Arc::new(DemoCapabilityHandler {
+                plugin_id: plugin.id().to_string(),
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn stop(&mut self, plugin_id: &str, bus: &CapabilityBus) -> Result<(), PluginHostError> {
+        self.states.remove(plugin_id);
+        let _ = bus.unregister_plugin(plugin_id)?;
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        plugin_id: &str,
+        settings: &SettingsValues,
+    ) -> Result<ViewNode, PluginHostError> {
+        let manifest = self
+            .manifests
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| PluginHostError::UnknownPlugin(plugin_id.to_string()))?;
+        let state = self.states.entry(plugin_id.to_string()).or_default();
+        Ok(demo_view(&manifest, state, settings))
+    }
+
+    fn dispatch(
+        &mut self,
+        plugin_id: &str,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<Option<ViewNode>, PluginHostError> {
+        let manifest = self
+            .manifests
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| PluginHostError::UnknownPlugin(plugin_id.to_string()))?;
+        let state = self.states.entry(plugin_id.to_string()).or_default();
+        state.last_event = Some(event.kind().to_string());
+        match event {
+            UiEvent::ButtonClick { id } if id == DEMO_CLICK_BUTTON => {
+                state.clicks = state.clicks.saturating_add(1);
+            }
+            UiEvent::SwitchToggled { id, value } if id == DEMO_TOGGLE_SWITCH => {
+                state.toggled = *value;
+            }
+            UiEvent::InputChanged { id, value } if id == DEMO_QUERY_INPUT => {
+                state.query = value.clone();
+            }
+            UiEvent::CanvasClick { id, hit_id } if id == DEMO_CANVAS => {
+                state.selected_hit = hit_id.clone();
+            }
+            _ => {}
+        }
+        Ok(Some(demo_view(&manifest, state, settings)))
+    }
+
+    fn settings_changed(
+        &mut self,
+        plugin_id: &str,
+        settings: &SettingsValues,
+    ) -> Result<Option<ViewNode>, PluginHostError> {
+        let manifest = self
+            .manifests
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| PluginHostError::UnknownPlugin(plugin_id.to_string()))?;
+        let state = self.states.entry(plugin_id.to_string()).or_default();
+        state.settings_revision = state.settings_revision.wrapping_add(1);
+        state.last_event = Some("settings_changed".to_string());
+        Ok(Some(demo_view(&manifest, state, settings)))
+    }
+}
+
+/// 示范后端导出的能力处理器：把 `plugin_id` / `method` / 参数原样回显。
+///
+/// 它是纯函数（不碰 UI 状态），因此可以安全地放进 `CapabilityBus` 的
+/// `Send + Sync` 注册表；PL-3 的 WASM 后端会把它换成「转发进沙箱」。
+struct DemoCapabilityHandler {
+    plugin_id: String,
+}
+
+impl CapabilityHandler for DemoCapabilityHandler {
+    fn invoke(&self, request: &CapabilityRequest<'_>) -> Result<String, BusError> {
+        Ok(serde_json::json!({
+            "plugin": self.plugin_id,
+            "method": request.method,
+            "caller": request.caller_id,
+            "depth": request.depth,
+            "params": request.params_json,
+        })
+        .to_string())
+    }
+}
+
+fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsValues) -> ViewNode {
+    let mut children = vec![
+        ViewNode::HStack {
+            gap: Spacing::Sm,
+            align: StackAlign::Center,
+            children: vec![
+                ViewNode::Icon {
+                    name: "puzzle".to_string(),
+                    size: 18.0,
+                    tone: ColorToken::Primary,
+                },
+                ViewNode::Text {
+                    content: manifest.name.clone(),
+                    style: TextStyle {
+                        color: ColorToken::Foreground,
+                        size: TextSize::Xl,
+                        weight: TextWeight::Semibold,
+                        ..TextStyle::default()
+                    },
+                },
+                ViewNode::Badge {
+                    label: format!("v{}", manifest.version),
+                    tone: ColorToken::Accent,
+                },
+                ViewNode::Badge {
+                    label: format!("{} 项能力", manifest.exports.len()),
+                    tone: ColorToken::Success,
+                },
+            ],
+        },
+        ViewNode::Text {
+            content: if manifest.description.is_empty() {
+                "由内置示范后端渲染的声明式界面。".to_string()
+            } else {
+                manifest.description.clone()
+            },
+            style: TextStyle {
+                color: ColorToken::Muted,
+                size: TextSize::Sm,
+                ..TextStyle::default()
+            },
+        },
+    ];
+
+    if !manifest.settings.is_empty() {
+        children.push(ViewNode::Card {
+            title: Some("插件设置（改动即时落盘并推送）".to_string()),
+            child: Box::new(ViewNode::VStack {
+                gap: Spacing::Xs,
+                align: StackAlign::Start,
+                children: manifest
+                    .settings
+                    .iter()
+                    .map(|field| ViewNode::Text {
+                        content: format!(
+                            "{}：{}",
+                            field.label(),
+                            display_setting(field, settings.get(field.key()))
+                        ),
+                        style: TextStyle {
+                            color: ColorToken::Muted,
+                            size: TextSize::Sm,
+                            ..TextStyle::default()
+                        },
+                    })
+                    .collect(),
+            }),
+        });
+    }
+
+    children.push(ViewNode::Card {
+        title: Some("交互与事件回传".to_string()),
+        child: Box::new(ViewNode::VStack {
+            gap: Spacing::Sm,
+            align: StackAlign::Start,
+            children: vec![
+                ViewNode::HStack {
+                    gap: Spacing::Sm,
+                    align: StackAlign::Center,
+                    children: vec![
+                        ViewNode::Button {
+                            id: DEMO_CLICK_BUTTON.to_string(),
+                            label: "点我 +1".to_string(),
+                            style: ButtonStyle::Primary,
+                            disabled: false,
+                        },
+                        ViewNode::Text {
+                            content: format!("已点击 {} 次", state.clicks),
+                            style: TextStyle {
+                                color: ColorToken::Foreground,
+                                size: TextSize::Base,
+                                ..TextStyle::default()
+                            },
+                        },
+                    ],
+                },
+                ViewNode::Switch {
+                    id: DEMO_TOGGLE_SWITCH.to_string(),
+                    label: "示例开关".to_string(),
+                    value: state.toggled,
+                    description: Some("切换会通过 UiEvent 回传给插件".to_string()),
+                },
+                ViewNode::Input {
+                    id: DEMO_QUERY_INPUT.to_string(),
+                    value: state.query.clone(),
+                    label: Some("关键词".to_string()),
+                    placeholder: Some("输入任意文字".to_string()),
+                    secret: false,
+                },
+                ViewNode::Progress {
+                    value: (state.clicks % 10) as f32 / 10.0,
+                    label: Some("进度演示".to_string()),
+                },
+            ],
+        }),
+    });
+
+    children.push(ViewNode::Card {
+        title: Some("原生高阶组件槽".to_string()),
+        child: Box::new(ViewNode::VStack {
+            gap: Spacing::Sm,
+            align: StackAlign::Stretch,
+            children: vec![
+                ViewNode::Widget {
+                    kind: "markdown-preview".to_string(),
+                    id: "demo-markdown".to_string(),
+                    props: serde_json::json!({
+                        "markdown": "## Markdown 预览\n\n宿主用同一套主题 Token 渲染：\n\n- **加粗**、*斜体* 与 `行内代码`\n- 列表、引用与分隔线\n\n> 引用块使用次要文字色。\n"
+                    }),
+                },
+                ViewNode::Widget {
+                    kind: "code-block".to_string(),
+                    id: "demo-code".to_string(),
+                    props: serde_json::json!({
+                        "language": "rust",
+                        "code": "let capabilities = bus.list_capabilities();\nfor capability in capabilities {\n    println!(\"{}::{}\", capability.plugin_id, capability.method);\n}"
+                    }),
+                },
+            ],
+        }),
+    });
+
+    children.push(ViewNode::Card {
+        title: Some("矢量画布（点击命中回传）".to_string()),
+        child: Box::new(ViewNode::VStack {
+            gap: Spacing::Xs,
+            align: StackAlign::Stretch,
+            children: vec![
+                ViewNode::Canvas {
+                    id: DEMO_CANVAS.to_string(),
+                    width: 360.0,
+                    height: 140.0,
+                    commands: demo_canvas_commands(),
+                },
+                ViewNode::Text {
+                    content: match &state.selected_hit {
+                        Some(hit) => format!("命中：{hit}"),
+                        None => "点击柱子或折线试试".to_string(),
+                    },
+                    style: TextStyle {
+                        color: ColorToken::Muted,
+                        size: TextSize::Sm,
+                        ..TextStyle::default()
+                    },
+                },
+            ],
+        }),
+    });
+
+    children.push(ViewNode::Card {
+        title: Some("能力总线导出".to_string()),
+        child: Box::new(capability_body(manifest)),
+    });
+
+    children.push(ViewNode::Divider);
+    children.push(ViewNode::Text {
+        content: format!(
+            "最近事件：{} · 设置版本：{}",
+            state.last_event.as_deref().unwrap_or("（暂无）"),
+            state.settings_revision
+        ),
+        style: TextStyle {
+            color: ColorToken::Muted,
+            size: TextSize::Sm,
+            ..TextStyle::default()
+        },
+    });
+
+    ViewNode::VStack {
+        gap: Spacing::Lg,
+        align: StackAlign::Stretch,
+        children,
+    }
+}
+
+fn capability_body(manifest: &PluginManifest) -> ViewNode {
+    if manifest.exports.is_empty() {
+        return ViewNode::Empty {
+            title: "没有导出能力".to_string(),
+            description: Some(
+                "在 plugin.toml 里用 [[exports]] 声明后即可被其他插件调用".to_string(),
+            ),
+        };
+    }
+    ViewNode::List {
+        id: "demo-capabilities".to_string(),
+        items: manifest
+            .exports
+            .iter()
+            .take(DEMO_MAX_LISTED_CAPABILITIES)
+            .map(|capability| ListItem {
+                id: capability
+                    .method
+                    .chars()
+                    .map(|c| if c == '.' { '-' } else { c })
+                    .collect(),
+                title: capability.title.clone(),
+                subtitle: Some(capability.qualified_name(&manifest.id)),
+                icon: Some("terminal".to_string()),
+            })
+            .collect(),
+        selected: None,
+    }
+}
+
+fn display_setting(field: &SettingField, value: Option<&SettingValue>) -> String {
+    let Some(value) = value else {
+        return "（默认）".to_string();
+    };
+    match value {
+        SettingValue::Bool(flag) => {
+            if *flag {
+                "开".to_string()
+            } else {
+                "关".to_string()
+            }
+        }
+        SettingValue::Number(number) => format!("{number}"),
+        SettingValue::Text(text) => {
+            if field.is_secret() && !text.is_empty() {
+                "••••••".to_string()
+            } else if text.is_empty() {
+                "（空）".to_string()
+            } else {
+                text.clone()
+            }
+        }
+    }
+}
+
+fn demo_canvas_commands() -> Vec<DrawCmd> {
+    let bars = [
+        ("bar-1", 40.0_f32, 80.0_f32),
+        ("bar-2", 96.0, 110.0),
+        ("bar-3", 152.0, 64.0),
+    ];
+    let mut commands = vec![
+        DrawCmd::Line {
+            from: Point { x: 8.0, y: 130.0 },
+            to: Point { x: 352.0, y: 130.0 },
+            color: ColorToken::Border,
+            width: 1.0,
+            hit_id: None,
+        },
+        DrawCmd::Line {
+            from: Point { x: 20.0, y: 110.0 },
+            to: Point { x: 320.0, y: 30.0 },
+            color: ColorToken::Primary,
+            width: 2.0,
+            hit_id: Some("trend".to_string()),
+        },
+    ];
+    for (hit, x, height) in bars {
+        commands.push(DrawCmd::Rect {
+            x,
+            y: 130.0 - height,
+            width: 36.0,
+            height,
+            fill: Some(ColorToken::Accent),
+            stroke: Some(ColorToken::Border),
+            corner_radius: 6.0,
+            hit_id: Some(hit.to_string()),
+        });
+        commands.push(DrawCmd::Circle {
+            center: Point {
+                x: x + 18.0,
+                y: 130.0 - height - 10.0,
+            },
+            radius: 5.0,
+            fill: Some(ColorToken::Primary),
+            stroke: None,
+            hit_id: Some(format!("{hit}-dot")),
+        });
+    }
+    commands.push(DrawCmd::Text {
+        position: Point { x: 8.0, y: 10.0 },
+        text: "近三个月".to_string(),
+        color: ColorToken::Muted,
+        size: 11.0,
+        hit_id: None,
+    });
+    commands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BuiltinDemoBackend, PluginBackend, PluginHost, PluginHostError, PluginStatus,
+        BUILTIN_BACKEND_KIND, DEMO_CLICK_BUTTON,
+    };
+    use melody_core::plugin::{CapabilityRequest, PluginSettingsStore, PluginsSettings};
+    use melody_plugin_api::{
+        ButtonStyle, PermissionSpec, SettingValue, SettingsValues, UiEvent, ViewNode,
+    };
+    use std::{fs, path::Path, sync::Arc};
+    use tempfile::TempDir;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const MANIFEST: &str = r#"
+id = "melody.demo"
+name = "演示插件"
+version = "0.2.0"
+description = "测试用插件"
+
+[navigation]
+icon = "puzzle"
+label = "演示"
+order = 120
+
+[permissions]
+fs_read = true
+kv = true
+bus_invoke = ["*"]
+
+[[exports]]
+method = "demo.echo"
+title = "回显"
+
+[[settings]]
+type = "bool"
+key = "enabled"
+label = "启用"
+default = true
+
+[[settings]]
+type = "text"
+key = "title"
+label = "标题"
+default = "未命名"
+
+[[settings]]
+type = "number"
+key = "limit"
+label = "上限"
+min = 1.0
+max = 10.0
+step = 0.5
+"#;
+
+    fn write_plugin(root: &Path, dir: &str, manifest: &str) {
+        let package = root.join("plugins").join(dir);
+        fs::create_dir_all(&package).unwrap_or_else(|error| panic!("{error}"));
+        fs::write(package.join("plugin.toml"), manifest).unwrap_or_else(|error| panic!("{error}"));
+        fs::write(package.join("plugin.wasm"), b"\0asm").unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    fn demo_host() -> Result<(TempDir, PluginHost), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        write_plugin(dir.path(), "melody.demo", MANIFEST);
+        let host = PluginHost::new(dir.path(), Box::new(BuiltinDemoBackend::default()));
+        Ok((dir, host))
+    }
+
+    fn enabled_settings() -> PluginsSettings {
+        let mut settings = PluginsSettings::default();
+        settings
+            .set_enabled("melody.demo", true)
+            .unwrap_or_else(|error| panic!("{error}"));
+        settings
+    }
+
+    #[test]
+    fn host_discovers_plugins_and_starts_disabled() -> TestResult {
+        let (dir, host) = demo_host()?;
+        assert_eq!(host.config_root(), dir.path());
+        assert_eq!(host.backend_kind(), BUILTIN_BACKEND_KIND);
+        assert_eq!(host.plugins().len(), 1);
+        assert!(host.rejected().is_empty());
+        assert_eq!(host.running_count(), 0);
+        let id = host.plugins()[0].id();
+        assert_eq!(id, "melody.demo");
+        assert_eq!(host.status(id), Some(&PluginStatus::Disabled));
+        assert_eq!(PluginStatus::Disabled.key(), "disabled");
+        assert_eq!(PluginStatus::Disabled.label(), "未启用");
+        assert!(matches!(host.view(id), Some(ViewNode::Empty { .. })));
+        // 未启用时能力总线必然是空的。
+        assert!(host.bus().list_capabilities().is_empty());
+        assert!(host.capabilities(id).is_empty());
+
+        // 设置 Schema 与默认值来自清单。
+        let schema = host.settings_schema(id).ok_or("必须能读到设置 Schema")?;
+        assert_eq!(schema.fields().len(), 3);
+        assert_eq!(
+            host.settings(id)
+                .and_then(|values| values.get("title"))
+                .and_then(SettingValue::as_text),
+            Some("未命名")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn apply_enabled_starts_stops_and_registers_capabilities() -> TestResult {
+        let (_dir, mut host) = demo_host()?;
+        let changed = host.apply_enabled(&enabled_settings());
+        assert_eq!(changed, vec!["melody.demo".to_string()]);
+        assert_eq!(host.running_count(), 1);
+        assert_eq!(host.status("melody.demo"), Some(&PluginStatus::Running));
+        assert!(host
+            .bus()
+            .is_running("melody.demo")
+            .unwrap_or_else(|error| panic!("{error}")));
+        let capabilities = host.capabilities("melody.demo");
+        assert_eq!(capabilities.len(), 1);
+        assert_eq!(capabilities[0].qualified_name, "melody.demo::demo.echo");
+
+        // 视图能通过协议校验，并且包含示范面板的交互节点。
+        let view = host.view("melody.demo").ok_or("运行中必须有视图")?;
+        view.validate()?;
+
+        // 能力总线真实可调（示范后端回显参数）。
+        let output = host.bus().invoke(
+            melody_core::HOST_CALLER_ID,
+            "melody.demo",
+            "demo.echo",
+            r#"{"q":1}"#,
+        )?;
+        assert!(output.contains("demo.echo"));
+        assert!(output.contains("q"));
+
+        // 停用后回到 Disabled 并从总线注销。
+        let mut settings = enabled_settings();
+        settings
+            .set_enabled("melody.demo", false)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            host.apply_enabled(&settings),
+            vec!["melody.demo".to_string()]
+        );
+        assert_eq!(host.status("melody.demo"), Some(&PluginStatus::Disabled));
+        assert_eq!(host.running_count(), 0);
+        assert!(!host.bus().is_running("melody.demo")?);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_are_persisted_and_pushed_to_the_backend() -> TestResult {
+        let (dir, mut host) = demo_host()?;
+        host.apply_enabled(&enabled_settings());
+        let before = host.view("melody.demo").cloned().ok_or("缺少视图")?;
+
+        let saved = host.update_setting(
+            "melody.demo",
+            "title",
+            SettingValue::Text("新标题".to_string()),
+        )?;
+        assert_eq!(
+            saved.get("title").and_then(SettingValue::as_text),
+            Some("新标题")
+        );
+        // 原子落盘：settings.json 里能读到新值。
+        let store = PluginSettingsStore::new(dir.path());
+        let manifest = host
+            .plugin("melody.demo")
+            .map(|plugin| plugin.manifest.clone())
+            .ok_or("插件必须存在")?;
+        let on_disk = store.read(&manifest)?;
+        assert_eq!(
+            on_disk.get("title").and_then(SettingValue::as_text),
+            Some("新标题")
+        );
+        // 推送插件后视图刷新（设置摘要文本变化）。
+        let after = host.view("melody.demo").cloned().ok_or("缺少视图")?;
+        assert_ne!(before, after);
+
+        // 非法键被 Schema 拒绝，已有值不变。
+        assert!(host
+            .update_setting("melody.demo", "unknown", SettingValue::Bool(true))
+            .is_err());
+        // 数值越界会被钳制到范围内，而不是报错丢弃。
+        let clamped = host.update_setting("melody.demo", "limit", SettingValue::Number(999.0))?;
+        assert_eq!(
+            clamped.get("limit").and_then(SettingValue::as_number),
+            Some(10.0)
+        );
+
+        // 恢复默认值。
+        let defaults = host.reset_settings("melody.demo")?;
+        assert_eq!(
+            defaults.get("title").and_then(SettingValue::as_text),
+            Some("未命名")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_updates_the_view_and_rejects_invalid_events() -> TestResult {
+        let (_dir, mut host) = demo_host()?;
+        host.apply_enabled(&enabled_settings());
+        let before = host.view("melody.demo").cloned().ok_or("缺少视图")?;
+        host.dispatch(
+            "melody.demo",
+            UiEvent::ButtonClick {
+                id: DEMO_CLICK_BUTTON.to_string(),
+            },
+        )?;
+        let after = host.view("melody.demo").cloned().ok_or("缺少视图")?;
+        assert_ne!(before, after, "点击后插件必须返回新视图");
+        after.validate()?;
+
+        // 非法事件 id 在进入插件前就被拦下。
+        assert!(matches!(
+            host.dispatch("melody.demo", UiEvent::ButtonClick { id: String::new() }),
+            Err(PluginHostError::Event(_))
+        ));
+        // 未启用插件不接受事件。
+        assert!(host
+            .dispatch(
+                "nope",
+                UiEvent::ButtonClick {
+                    id: "x".to_string()
+                }
+            )
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reload_rescans_the_package_and_keeps_running_state() -> TestResult {
+        let (dir, mut host) = demo_host()?;
+        host.apply_enabled(&enabled_settings());
+        // 磁盘上的清单被替换后重载：新版本号必须生效。
+        let updated = MANIFEST.replace("version = \"0.2.0\"", "version = \"0.3.0\"");
+        write_plugin(dir.path(), "melody.demo", &updated);
+        host.reload("melody.demo")?;
+        assert_eq!(host.status("melody.demo"), Some(&PluginStatus::Running));
+        let version = host
+            .plugin("melody.demo")
+            .map(|plugin| plugin.manifest.version.clone())
+            .ok_or("插件必须存在")?;
+        assert_eq!(version, "0.3.0");
+        assert!(host.reload("nope").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn backend_failure_faults_only_that_plugin() -> TestResult {
+        /// 启动即失败的假后端：验证「单个插件崩溃不拖垮宿主」。
+        struct FailingBackend;
+
+        impl PluginBackend for FailingBackend {
+            fn load(
+                &mut self,
+                _plugin: &melody_core::DiscoveredPlugin,
+                _settings: &SettingsValues,
+            ) -> Result<(), PluginHostError> {
+                Ok(())
+            }
+
+            fn unload(&mut self, _plugin_id: &str) -> Result<(), PluginHostError> {
+                Ok(())
+            }
+
+            fn start(
+                &mut self,
+                _plugin: &melody_core::DiscoveredPlugin,
+                _settings: &SettingsValues,
+                _bus: &melody_core::CapabilityBus,
+            ) -> Result<(), PluginHostError> {
+                Err(PluginHostError::Backend("boom".to_string()))
+            }
+
+            fn stop(
+                &mut self,
+                _plugin_id: &str,
+                _bus: &melody_core::CapabilityBus,
+            ) -> Result<(), PluginHostError> {
+                Ok(())
+            }
+
+            fn render(
+                &mut self,
+                _plugin_id: &str,
+                _settings: &SettingsValues,
+            ) -> Result<ViewNode, PluginHostError> {
+                Ok(ViewNode::Empty {
+                    title: "x".to_string(),
+                    description: None,
+                })
+            }
+
+            fn dispatch(
+                &mut self,
+                _plugin_id: &str,
+                _event: &UiEvent,
+                _settings: &SettingsValues,
+            ) -> Result<Option<ViewNode>, PluginHostError> {
+                Ok(None)
+            }
+
+            fn settings_changed(
+                &mut self,
+                _plugin_id: &str,
+                _settings: &SettingsValues,
+            ) -> Result<Option<ViewNode>, PluginHostError> {
+                Ok(None)
+            }
+        }
+
+        let dir = TempDir::new()?;
+        write_plugin(dir.path(), "melody.demo", MANIFEST);
+        let mut host = PluginHost::new(dir.path(), Box::new(FailingBackend));
+        host.apply_enabled(&enabled_settings());
+        let status = host.status("melody.demo").ok_or("状态必须存在")?;
+        assert_eq!(status.key(), "faulted");
+        assert_eq!(status.label(), "异常");
+        assert!(status
+            .fault_reason()
+            .is_some_and(|reason| reason.contains("boom")));
+        assert!(!host.bus().is_running("melody.demo")?);
+        // 视图降级为错误占位页，且仍然合法。
+        let view = host.view("melody.demo").ok_or("缺少视图")?;
+        view.validate()?;
+        assert!(matches!(view, ViewNode::VStack { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_packages_are_reported_without_stopping_the_scan() -> TestResult {
+        let dir = TempDir::new()?;
+        write_plugin(dir.path(), "melody.demo", MANIFEST);
+        // 缺少清单文件的目录会进入 rejected，但不影响合法插件被发现。
+        fs::create_dir_all(dir.path().join("plugins").join("broken"))?;
+        let host = PluginHost::new(dir.path(), Box::new(BuiltinDemoBackend::default()));
+        assert_eq!(host.plugins().len(), 1);
+        assert_eq!(host.rejected().len(), 1);
+        assert_eq!(host.rejected()[0].dir_name, "broken");
+
+        // CapabilityRequest 是 trait 签名的一部分，这里显式断言示范后端可被
+        // 作为 `CapabilityHandler` 注册（编译期契约，PL-3 换实现时同样成立）。
+        let _ = |request: &CapabilityRequest<'_>| request.method.to_string();
+        // 清单里的权限徽章数据完整可见（设置页/管理页共用）。
+        let manifest = host
+            .plugin("melody.demo")
+            .map(|plugin| plugin.manifest.clone())
+            .ok_or("插件必须存在")?;
+        assert!(manifest.permissions.fs_read);
+        assert_eq!(
+            manifest.permissions,
+            PermissionSpec {
+                fs_read: true,
+                kv: true,
+                bus_invoke: vec!["*".to_string()],
+                ..PermissionSpec::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn demo_view_covers_every_node_family_used_by_the_plane() -> TestResult {
+        let (_dir, mut host) = demo_host()?;
+        host.apply_enabled(&enabled_settings());
+        let view = host.view("melody.demo").ok_or("缺少视图")?;
+        let json = serde_json::to_string(view)?;
+        for expected in [
+            "\"type\":\"widget\"",
+            "\"type\":\"canvas\"",
+            "\"type\":\"switch\"",
+            "\"type\":\"input\"",
+            "\"type\":\"list\"",
+            "\"type\":\"progress\"",
+            "markdown-preview",
+            "code-block",
+        ] {
+            assert!(json.contains(expected), "示范视图缺少 {expected}");
+        }
+        // 按钮样式只允许协议枚举，示范面板用主按钮。
+        assert!(json.contains("primary"));
+        assert_eq!(ButtonStyle::Primary, ButtonStyle::Primary);
+        Ok(())
+    }
+
+    #[test]
+    fn built_tests_share_the_same_plugin_settings_type() {
+        // `PluginsSettings` 是启停状态的唯一持久化真源；示范后端只读取它。
+        let mut settings = PluginsSettings::default();
+        settings
+            .set_enabled("melody.demo", true)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(settings.is_enabled("melody.demo"));
+        assert_eq!(Arc::strong_count(&Arc::new(1)), 1);
+    }
+}

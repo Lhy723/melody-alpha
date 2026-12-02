@@ -9,7 +9,7 @@ use gpui_kit::*;
 use melody_core::{
     apply_sidebar_width, clamp_sidebar_width, sanitize_window_bounds, AppConfig,
     AppearanceSettings, ConfigError, ConfigStore, ContentViewMode, DisplayWorkArea, LayoutSettings,
-    NotificationSettings, UpdateChannel, WindowBoundsConfig,
+    NotificationSettings, PluginError, PluginsSettings, UpdateChannel, WindowBoundsConfig,
 };
 
 /// 侧边栏宽度写盘防抖时长：拖动结束后静置这么久才落盘。
@@ -348,6 +348,53 @@ impl AppState {
     /// 通知设置（快照；发送通知前取一次，避免在后台线程里碰 GPUI 状态）。
     pub fn notification_settings(&self) -> NotificationSettings {
         self.config.notifications.clone()
+    }
+
+    /// 插件系统的启用/禁用与授权目录快照。
+    ///
+    /// 插件运行时（`plugins::manager::PluginHost`）只是这份配置的投影：
+    /// 磁盘写盘仍然只有 `AppState` 一条路（防抖 + 原子写），避免两处各自落盘。
+    pub fn plugins_settings(&self) -> &PluginsSettings {
+        &self.config.plugins
+    }
+
+    /// 用一份新的插件设置替换当前值并安排防抖写盘（自动 `normalize`）。
+    pub fn set_plugins_settings(&mut self, mut settings: PluginsSettings, cx: &mut Context<Self>) {
+        settings.normalize();
+        if self.config.plugins == settings {
+            return;
+        }
+        self.config.plugins = settings;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 启用 / 禁用一个插件并安排防抖写盘。
+    pub fn set_plugin_enabled(
+        &mut self,
+        plugin_id: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), PluginError> {
+        let mut settings = self.config.plugins.clone();
+        settings.set_enabled(plugin_id, enabled)?;
+        self.set_plugins_settings(settings, cx);
+        Ok(())
+    }
+
+    /// 把插件当前 `Path` 设置项同步为 `fs` 授权根目录。
+    pub fn grant_plugin_dirs(
+        &mut self,
+        plugin_id: &str,
+        dirs: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), PluginError> {
+        let mut settings = self.config.plugins.clone();
+        for dir in dirs {
+            settings.grant_dir(plugin_id, &dir)?;
+        }
+        self.set_plugins_settings(settings, cx);
+        Ok(())
     }
 
     /// 更新通知设置并安排防抖写盘。

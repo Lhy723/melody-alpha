@@ -32,6 +32,7 @@ use gpui_kit::*;
 use melody_core::AppearanceSettings;
 
 use crate::app_state::AppState;
+use crate::plugins::pages::PluginSummary;
 
 /// 重置工作区布局的跨视图回调（由 `ShellView` 提供，内部操作 Dock 布局）。
 pub type WorkspaceLayoutResetHandler = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -194,6 +195,8 @@ pub(crate) fn hint_line(message: impl Into<SharedString>, color: Hsla) -> AnyEle
 pub enum SettingsSection {
     /// 应用级设置。
     Application,
+    /// 插件（管理页 + 每个已安装插件自动生成的设置子页）。
+    Plugins,
     /// 数据与隐私。
     DataPrivacy,
 }
@@ -203,14 +206,18 @@ impl SettingsSection {
     pub fn title(self) -> &'static str {
         match self {
             Self::Application => "应用",
+            Self::Plugins => "插件",
             Self::DataPrivacy => "数据与隐私",
         }
     }
 
     /// 该分组下的入口，顺序即侧栏顺序。
-    pub fn entries(self) -> &'static [SettingsEntry] {
+    ///
+    /// 插件分组是动态的：`插件管理` 永远存在，其余条目由已发现的插件按
+    /// 「声明了设置项」自动生成（插件启停不影响设置入口，禁用后仍可改配置）。
+    pub fn entries(self, plugins: &[PluginSummary]) -> Vec<SettingsEntry> {
         match self {
-            Self::Application => &[
+            Self::Application => vec![
                 SettingsEntry::General,
                 SettingsEntry::Appearance,
                 SettingsEntry::Notifications,
@@ -218,16 +225,33 @@ impl SettingsSection {
                 SettingsEntry::Shortcuts,
                 SettingsEntry::About,
             ],
-            Self::DataPrivacy => &[
+            Self::Plugins => {
+                let mut entries = vec![SettingsEntry::Plugins];
+                entries.extend(
+                    plugins
+                        .iter()
+                        .filter(|plugin| plugin.has_settings)
+                        .map(|plugin| SettingsEntry::PluginSettings {
+                            id: plugin.id.clone(),
+                            name: plugin.name.clone(),
+                        }),
+                );
+                entries
+            }
+            Self::DataPrivacy => vec![
                 SettingsEntry::ConfigImportExport,
                 SettingsEntry::ResetAndCleanup,
             ],
         }
     }
+
+    /// 全部分组（侧栏渲染顺序；单测用）。
+    #[cfg(test)]
+    pub const ALL: [Self; 3] = [Self::Application, Self::Plugins, Self::DataPrivacy];
 }
 
 /// 设置侧栏的全部入口。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SettingsEntry {
     /// 常规。
     General,
@@ -242,6 +266,15 @@ pub enum SettingsEntry {
     Shortcuts,
     /// 关于。
     About,
+    /// 插件管理。
+    Plugins,
+    /// 某个插件的专属设置子页（参数是插件 id 与展示名）。
+    PluginSettings {
+        /// 插件 id。
+        id: String,
+        /// 插件展示名（页面标题与侧栏文案）。
+        name: String,
+    },
     /// 配置导入导出。
     ConfigImportExport,
     /// 重置与清理。
@@ -249,49 +282,54 @@ pub enum SettingsEntry {
 }
 
 impl SettingsEntry {
-    /// 全部入口（单测用来校验分组与标题的完整性）。
+    /// 静态入口（不含插件动态子页；单测用来校验分组与标题的完整性）。
     #[cfg(test)]
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::Notifications,
         Self::LayoutAndTabs,
         Self::Shortcuts,
         Self::About,
+        Self::Plugins,
         Self::ConfigImportExport,
         Self::ResetAndCleanup,
     ];
 
     /// 中文标题。
-    pub fn title(self) -> &'static str {
+    pub fn title(&self) -> String {
         match self {
-            Self::General => "常规",
-            Self::Appearance => "外观",
-            Self::Notifications => "通知",
-            Self::LayoutAndTabs => "布局与标签页",
-            Self::Shortcuts => "快捷键",
-            Self::About => "关于",
-            Self::ConfigImportExport => "配置导入导出",
-            Self::ResetAndCleanup => "重置与清理",
+            Self::General => "常规".to_string(),
+            Self::Appearance => "外观".to_string(),
+            Self::Notifications => "通知".to_string(),
+            Self::LayoutAndTabs => "布局与标签页".to_string(),
+            Self::Shortcuts => "快捷键".to_string(),
+            Self::About => "关于".to_string(),
+            Self::Plugins => "插件管理".to_string(),
+            Self::PluginSettings { name, .. } => name.clone(),
+            Self::ConfigImportExport => "配置导入导出".to_string(),
+            Self::ResetAndCleanup => "重置与清理".to_string(),
         }
     }
 
     /// 卡片顶部的副标题说明。
-    pub fn page_description(self) -> &'static str {
+    pub fn page_description(&self) -> String {
         match self {
-            Self::General => "启动行为、默认语言与基础偏好",
-            Self::Appearance => "选择应用中显示的颜色和字体",
-            Self::Notifications => "系统通知、免打扰时段与提示音",
-            Self::LayoutAndTabs => "默认视图、侧栏宽度与工作区布局",
-            Self::Shortcuts => "查看全局快捷键与键位",
-            Self::About => "版本信息、诊断与更新",
-            Self::ConfigImportExport => "导入或导出当前配置",
-            Self::ResetAndCleanup => "恢复出厂设置与清理缓存",
+            Self::General => "启动行为、默认语言与基础偏好".to_string(),
+            Self::Appearance => "选择应用中显示的颜色和字体".to_string(),
+            Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
+            Self::LayoutAndTabs => "默认视图、侧栏宽度与工作区布局".to_string(),
+            Self::Shortcuts => "查看全局快捷键与键位".to_string(),
+            Self::About => "版本信息、诊断与更新".to_string(),
+            Self::Plugins => "发现、启用与重载插件，查看权限声明".to_string(),
+            Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),
+            Self::ConfigImportExport => "导入或导出当前配置".to_string(),
+            Self::ResetAndCleanup => "恢复出厂设置与清理缓存".to_string(),
         }
     }
 
     /// 搜索关键词（含该页设置项的标题与常见叫法）。
-    pub fn keywords(self) -> &'static [&'static str] {
+    pub fn keywords(&self) -> &'static [&'static str] {
         match self {
             Self::General => &[
                 "常规",
@@ -361,6 +399,10 @@ impl SettingsEntry {
                 "菜单栏",
             ],
             Self::About => &["关于", "版本", "架构", "更新", "诊断", "协议", "仓库"],
+            Self::Plugins => &[
+                "插件", "plugin", "扩展", "启用", "停用", "重载", "权限", "WASM", "目录",
+            ],
+            Self::PluginSettings { .. } => &["插件", "plugin", "设置", "配置", "参数"],
             Self::ConfigImportExport => &["配置", "导入", "导出", "备份", "JSON"],
             Self::ResetAndCleanup => &["重置", "清理", "缓存", "恢复默认", "出厂"],
         }
@@ -368,30 +410,33 @@ impl SettingsEntry {
 
     /// 所属分组（与 [`SettingsSection::entries`] 互为镜像，单测用来交叉校验）。
     #[cfg(test)]
-    pub fn section(self) -> SettingsSection {
+    pub fn section(&self) -> SettingsSection {
         match self {
             Self::ConfigImportExport | Self::ResetAndCleanup => SettingsSection::DataPrivacy,
+            Self::Plugins | Self::PluginSettings { .. } => SettingsSection::Plugins,
             _ => SettingsSection::Application,
         }
     }
 
     /// 稳定 id 片段。
-    pub fn key(self) -> &'static str {
+    pub fn key(&self) -> String {
         match self {
-            Self::General => "general",
-            Self::Appearance => "appearance",
-            Self::Notifications => "notifications",
-            Self::LayoutAndTabs => "layout-tabs",
-            Self::Shortcuts => "shortcuts",
-            Self::About => "about",
-            Self::ConfigImportExport => "config-io",
-            Self::ResetAndCleanup => "reset-cleanup",
+            Self::General => "general".to_string(),
+            Self::Appearance => "appearance".to_string(),
+            Self::Notifications => "notifications".to_string(),
+            Self::LayoutAndTabs => "layout-tabs".to_string(),
+            Self::Shortcuts => "shortcuts".to_string(),
+            Self::About => "about".to_string(),
+            Self::Plugins => "plugins".to_string(),
+            Self::PluginSettings { id, .. } => format!("plugin-settings-{id}"),
+            Self::ConfigImportExport => "config-io".to_string(),
+            Self::ResetAndCleanup => "reset-cleanup".to_string(),
         }
     }
 
     /// 该页是否命中搜索关键词。
-    pub fn matches_query(self, query: &str) -> bool {
-        settings_query_matches(query, self.title(), self.keywords().iter().copied())
+    pub fn matches_query(&self, query: &str) -> bool {
+        settings_query_matches(query, &self.title(), self.keywords().iter().copied())
     }
 }
 
@@ -420,6 +465,32 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{settings_query_matches, SettingsEntry, SettingsSection};
+    use crate::plugins::pages::PluginSummary;
+
+    fn plugin_summaries() -> Vec<PluginSummary> {
+        vec![
+            PluginSummary {
+                id: "melody.notes".to_string(),
+                name: "本地文档库".to_string(),
+                label: "文档库".to_string(),
+                icon: "book-open".to_string(),
+                order: 100,
+                enabled: true,
+                has_settings: true,
+                exports: 4,
+            },
+            PluginSummary {
+                id: "melody.plain".to_string(),
+                name: "无设置插件".to_string(),
+                label: "无设置".to_string(),
+                icon: "puzzle".to_string(),
+                order: 200,
+                enabled: false,
+                has_settings: false,
+                exports: 0,
+            },
+        ]
+    }
 
     #[test]
     fn every_entry_has_unique_title_and_key() {
@@ -435,14 +506,51 @@ mod tests {
 
     #[test]
     fn sections_cover_every_entry_exactly_once() {
+        let plugins = plugin_summaries();
         let mut seen = BTreeSet::new();
-        for section in [SettingsSection::Application, SettingsSection::DataPrivacy] {
-            for entry in section.entries() {
+        for section in SettingsSection::ALL {
+            for entry in section.entries(&plugins) {
                 assert!(seen.insert(entry.key()), "重复分组：{}", entry.key());
                 assert_eq!(entry.section(), section);
             }
         }
-        assert_eq!(seen.len(), SettingsEntry::ALL.len());
+        assert_eq!(
+            seen.len(),
+            SettingsEntry::ALL.len() + 1,
+            "插件子页是动态多出来的一条"
+        );
+    }
+
+    #[test]
+    fn plugin_group_lists_manager_and_dynamic_settings_pages() {
+        let plugins = plugin_summaries();
+        let entries = SettingsSection::Plugins.entries(&plugins);
+        // 插件管理永远在第一位；只有声明了设置项的插件才生成子页。
+        assert_eq!(entries.first(), Some(&SettingsEntry::Plugins));
+        assert_eq!(
+            entries,
+            vec![
+                SettingsEntry::Plugins,
+                SettingsEntry::PluginSettings {
+                    id: "melody.notes".to_string(),
+                    name: "本地文档库".to_string(),
+                },
+            ]
+        );
+        // 禁用状态的插件也要有设置入口（用户可以先改配置再启用）。
+        assert!(entries
+            .iter()
+            .any(|entry| entry.key() == "plugin-settings-melody.notes"));
+        assert!(SettingsEntry::Plugins.matches_query("插件"));
+        assert!(SettingsEntry::Plugins.matches_query("wasm"));
+        assert!(
+            SettingsEntry::PluginSettings {
+                id: "melody.notes".to_string(),
+                name: "本地文档库".to_string(),
+            }
+            .matches_query("本地文档库"),
+            "插件子页必须能被插件名搜索到"
+        );
     }
 
     #[test]
@@ -460,8 +568,6 @@ mod tests {
 
     #[test]
     fn no_entry_is_left_as_a_placeholder() {
-        // 占位页清零后：8 个入口全部落地，源码里不能再保留「后续 Wave 开放」
-        // 之类的占位文案。
         for entry in SettingsEntry::ALL {
             assert!(!entry.title().is_empty());
             assert!(!entry.page_description().is_empty());
