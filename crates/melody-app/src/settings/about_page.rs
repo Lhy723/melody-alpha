@@ -25,10 +25,10 @@ use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{hint_line, setting_row, settings_group};
 
-/// 项目仓库地址（仓库尚未配置远端时的公开地址）。
-pub const REPOSITORY_URL: &str = "https://github.com/melody-alpha/melody-alpha";
+/// 项目仓库地址（与远端 `origin` 保持一致）。
+pub const REPOSITORY_URL: &str = "https://github.com/Lhy723/melody-alpha";
 /// 仓库展示名。
-pub const REPOSITORY_LABEL: &str = "melody-alpha/melody-alpha";
+pub const REPOSITORY_LABEL: &str = "Lhy723/melody-alpha";
 /// 与 `Cargo.toml` 中 `gpui-kit` 版本保持一致的展示用版本号。
 pub const GPUI_KIT_VERSION: &str = "0.11";
 /// 开源协议。

@@ -1,3 +1,38 @@
-/target
+# ---- 构建产物 ----
+/target/
+**/target/
+*.pdb
+*.dSYM/
+*.dSYM.zip
+
+# ---- 打包产物（scripts/bundle-macos.sh / package-windows.ps1）----
+target/bundle/
+
+# ---- macOS ----
 .DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# ---- Windows ----
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ---- 本地工具与 Agent 状态（会话日志、本地配置，不入库）----
 .claude/
+.cursor/
+.pi/
+
+# ---- 编辑器 / IDE ----
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# ---- 日志与临时文件 ----
+*.log
+*.tmp
+*.bak
+config.json.bak

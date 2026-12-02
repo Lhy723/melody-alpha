@@ -1,0 +1,110 @@
+# Melody Alpha
+
+[![CI](https://github.com/Lhy723/melody-alpha/actions/workflows/ci.yml/badge.svg)](https://github.com/Lhy723/melody-alpha/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg)](#快速开始)
+
+基于 **Rust + GPUI Kit (`0.11`)** 构建的本地优先跨平台桌面应用壳层（macOS / Windows），也是面向下一阶段 **WASM 微内核插件系统** 的原生桌面基座。
+
+> 仓库：<https://github.com/Lhy723/melody-alpha>　·　CI：[双平台工作流](https://github.com/Lhy723/melody-alpha/actions/workflows/ci.yml)（`macos-latest` + `windows-latest`：fmt / clippy / test，并各自产出 `.app` 与 `.zip`）
+
+## 核心特性
+
+- **原生毛玻璃三段式壳层**：固定 `52px` Icon Rail + 可拖拽调宽/折叠的半透明毛玻璃侧边栏 + 不透明圆角主卡片；全窗统一单层蒙层合成，杜绝左右色差断层。
+- **Dock 自定义分屏工作台**：支持标签页拖拽拆分、锁定布局、启动自动恢复上次 Dock 快照与一键重置。
+- **全套中文设置中心与主视图（零占位）**：
+  - 5 个主路由：资料空间（列表/网格切换 + 胶囊筛选 + 搜索）、工作台、通知历史（未读计数 / 渠道筛选 / 标记已读）、主题预览画廊（6 语义 Token 对比度实时核验 + 组件画廊）、设置。
+  - 8 个设置子页：常规、外观（跟随系统 / 浅色 / 深色 / 3 套预设 / 自定义 Hex / 字体 / 毛玻璃透明度 / 减弱动态效果）、通知、布局与标签页、快捷键、关于、配置导入导出、重置与清理。
+- **原生桌面体验**：
+  - `⌘K` / `Ctrl+K` 全局命令面板（24 条高频命令，评分模糊搜索，覆盖全部 8 个设置页）；
+  - 15 条单一真源全局快捷键，同步驱动按键绑定、macOS 原生顶部菜单栏与快捷键设置页；
+  - 多屏安全窗口几何记忆（拔掉外接屏自动拉回主屏可见工作区）；
+  - Windows 自绘右上角窗口控制栏（最小化 / 最大化·还原 / 关闭）与 Release 控制台隐藏。
+- **统一动效底座（`motion.rs`）**：时长阶梯（`100 / 160 / 210 ms`）、可打断插值状态机（连按 `⌘B` 无缝反向折返）、列表/网格前 8 项轻量错峰入场，支持一键「减弱动态效果」。
+- **系统集成与极致轻量化**：
+  - 系统托盘常驻（`gpui-tray`）、原生系统通知（macOS `UNUserNotificationCenter` / Windows WinRT Toast，未打包时优雅降级为应用内 Toast）、自动更新（`mock-updater` 离线演示 + 可选 `updater-velopack` 生产后端）；
+  - Release Profile 深度瘦身（`opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`）：macOS `.app` 实测约 **11.2 MB**，空闲 CPU **0.0%**，冷启动约 **313 ms**。
+- **严格工程纪律**：工作区强制 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`，配置写入采用 `.tmp + fsync + rename` 原子落盘，损坏配置自动备份为 `config.json.bak`。
+
+## 目录结构
+
+```text
+melody-alpha/
+├── crates/
+│   ├── melody-core/        # 纯 Rust 配置模型、原子持久化、多屏窗口钳制、通知与更新服务
+│   └── melody-app/         # GPUI 桌面壳层、主题桥接、动效系统、命令面板、菜单与全部视图
+├── scripts/
+│   ├── bundle-macos.sh     # macOS .app 组装 + Info.plist + ad-hoc 签名
+│   ├── measure-macos-app.sh# macOS 体积与空闲 phys_footprint / CPU 基线采集
+│   └── package-windows.ps1 # Windows x86_64 便携版目录 + .zip 打包与 SHA-256 校验
+├── .github/workflows/
+│   └── ci.yml              # macOS + Windows 双平台检查、单测与自动打包 CI
+├── assets/                 # Mock Appcast 等内置演示资源
+└── docs/                   # 架构规范、分阶段开发指南与验收报告
+```
+
+## 快速开始
+
+### 环境要求
+
+- Rust 工具链：项目通过 [rust-toolchain.toml](./rust-toolchain.toml) 固定为 `1.99.1`（含 `rustfmt`、`clippy`）。
+- 平台：macOS 13+ 或 Windows 10/11（MSVC）。
+
+### 本地开发与测试
+
+```bash
+# 运行桌面应用（Debug）
+cargo run -p melody-app
+
+# 代码格式、静态检查与全量单元测试
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+### 打包与基线复测
+
+**macOS**
+
+```bash
+# 构建 Release 并组装、签名 target/bundle/Melody Alpha.app
+./scripts/bundle-macos.sh
+
+# 采集产物体积与空闲常驻内存 / CPU 基线
+./scripts/measure-macos-app.sh
+```
+
+**Windows (PowerShell 5.1 / 7)**
+
+```powershell
+# 构建 Release 并生成 target/bundle/melody-alpha-windows-x86_64.zip
+pwsh -File scripts/package-windows.ps1 -Profile release
+```
+
+## 常用快捷键
+
+| 功能 | macOS | Windows |
+| :--- | :--- | :--- |
+| 全局命令面板 | `⌘K` | `Ctrl+K` |
+| 折叠 / 展开侧边栏 | `⌘B` | `Ctrl+B` |
+| 聚焦搜索 | `⌘F` | `Ctrl+F` |
+| 打开设置 | `⌘,` | `Ctrl+,` |
+| 切换主路由（资料空间 / 工作台 / 通知 / 主题预览） | `⌘1` – `⌘4` | `Ctrl+1` – `Ctrl+4` |
+| 导航后退 / 前进 | `⌘[` / `⌘]` | `Ctrl+[` / `Ctrl+]` |
+| 切换浅色 / 深色模式 | `⌘⇧D` | `Ctrl+Shift+D` |
+| 关闭窗口（最小化到托盘或退出） | `⌘W` | `Ctrl+W` |
+
+## 架构与演进文档
+
+- [00-MASTER-ROADMAP.md](./docs/00-MASTER-ROADMAP.md) — 总路线图与里程碑
+- [01-ARCHITECTURE-AND-DESIGN-SPEC.md](./docs/01-ARCHITECTURE-AND-DESIGN-SPEC.md) — 壳层视觉与架构规范
+- [07-RELEASE-PROFILE-ACCEPTANCE.md](./docs/07-RELEASE-PROFILE-ACCEPTANCE.md) — Release 瘦身与内存/CPU 基线报告
+- [08-MOTION-SYSTEM-SPEC.md](./docs/08-MOTION-SYSTEM-SPEC.md) — 统一动效系统规范（M1 / M2）
+- [09-NATIVE-EXPERIENCE-SPEC.md](./docs/09-NATIVE-EXPERIENCE-SPEC.md) — 原生桌面体验规范（N1 / N2）
+- [10-PLACEHOLDER-CLEANUP-SPEC.md](./docs/10-PLACEHOLDER-CLEANUP-SPEC.md) — 占位页清零规范（P1）
+- [11-WINDOWS-ADAPTATION-SPEC.md](./docs/11-WINDOWS-ADAPTATION-SPEC.md) — Windows 适配与双平台 CI 规范（W1 / W2）
+- [12-PLUGIN-SYSTEM-SPEC.md](./docs/12-PLUGIN-SYSTEM-SPEC.md) — 下一阶段：WASM 微内核插件系统架构规范（PL-1 ~ PL-4）
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 发布。
