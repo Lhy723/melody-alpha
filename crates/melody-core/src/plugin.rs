@@ -227,7 +227,7 @@ pub fn load_plugin_package(package_dir: &Path) -> Result<DiscoveredPlugin, Plugi
     })?;
     let manifest = PluginManifest::from_toml(&text).map_err(|source| PluginError::Manifest {
         path: manifest_path,
-        source,
+        source: Box::new(source),
     })?;
 
     if manifest.id != dir_name {
@@ -331,7 +331,7 @@ pub enum PluginError {
         path: PathBuf,
         /// 协议层错误。
         #[source]
-        source: melody_plugin_api::ManifestError,
+        source: Box<melody_plugin_api::ManifestError>,
     },
     /// 清单 id 与目录名不一致。
     #[error("插件清单 id `{id}` 与目录名 `{dir}` 不一致")]
