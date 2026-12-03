@@ -15,9 +15,12 @@
 //!   插件页面、以及按 `SettingField` 自动生成的插件设置页；
 //! - [`hub`]：独立的一级「插件中心」页面（Icon Rail 底部系统区）：已安装插件的
 //!   运行时管理 + 插件市场（可配置静态索引源，后台拉取）；
-//! - [`install_queue`]：安装 / 更新任务的进度队列与进度条（纯渲染，无 I/O）。
+//! - [`install_queue`]：安装 / 更新任务的进度队列与进度条（纯渲染，无 I/O）；
+//! - [`icon_asset`]：插件图标的统一渲染入口（内置语义图标 / 包内自定义
+//!   `.svg`·`.png` / 市场远程图标 + 后台缓存）。
 
 pub mod hub;
+pub mod icon_asset;
 pub mod install_queue;
 pub mod manager;
 pub mod pages;

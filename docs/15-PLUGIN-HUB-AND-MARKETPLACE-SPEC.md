@@ -49,6 +49,7 @@
       "author": "Melody",
       "description": "纯本地 Markdown 文档库",
       "icon": "book-open",
+      "icon_url": "https://example.com/icons/melody.notes.svg",
       "category": "knowledge",
       "tags": ["markdown", "笔记"],
       "permissions": { "fs_read": true, "fs_write": true, "kv": true },
@@ -65,6 +66,7 @@
 
 - **纯数据**：索引里没有任何可执行内容；`download_url` 指向安装包，宿主按 [`16-MARKETPLACE-INSTALL-SPEC.md`](16-MARKETPLACE-INSTALL-SPEC.md) 的约束做一键安装（SHA-256 校验、安全解压、原子落位），`homepage` 只是可点击入口；
 - **不可信输入**：`schema_version` 高于 `MARKETPLACE_SCHEMA_VERSION` 的索引直接拒绝；缺省 `schema_version` 视为当前版本；`id` 非法或重复的条目在 `MarketplaceIndex::normalize` 里丢弃（保留首个）；
+- **图标**：`icon` 是语义名；可选的 `icon_url` 由宿主在后台下载并缓存（≤ 128 KiB、8 秒超时），加载中或失败时自动回退 `icon`，渲染线程永不等待网络；
 - **权限同构**：`permissions` 直接复用 `melody_plugin_api::PermissionSpec`，市场卡片与已安装卡片共用同一套权限徽章；
 - **分类**：`category` 是自由字符串，界面固定展示 `全部 / 知识管理 / 效率工具 / AI 助手 / 开发者` 五个胶囊，中英文（`knowledge` / `知识管理`）都认；
 - **安装态对比**：`install_state_for(entry, installed_version)` 产出 `未安装` / `已安装` / `可更新`；版本号按「点分数字 + `-` 预发布后缀」比较，本地不低于市场版本时一律显示 `已安装`（不误报可更新）。

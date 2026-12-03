@@ -16,6 +16,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
@@ -241,8 +242,10 @@ pub struct PluginSummary {
     pub name: String,
     /// Icon Rail 文案。
     pub label: String,
-    /// 语义图标名。
+    /// 语义图标名（`navigation.icon` 原值；也是自定义图标不可用时的回退）。
     pub icon: String,
+    /// 已校验的包内自定义图标路径（`.svg` / `.png`）。
+    pub custom_icon_path: Option<PathBuf>,
     /// 排序权重。
     pub order: i32,
     /// 是否启用。
@@ -613,6 +616,7 @@ fn summary_of(plugin: &DiscoveredPlugin, settings: &PluginsSettings) -> PluginSu
         name: plugin.manifest.name.clone(),
         label: plugin.manifest.navigation.label.clone(),
         icon: plugin.manifest.navigation.icon.clone(),
+        custom_icon_path: plugin.custom_icon_path.clone(),
         order: plugin.manifest.navigation.order,
         enabled: settings.is_enabled(plugin.id()),
         has_settings: !plugin.manifest.settings.is_empty(),

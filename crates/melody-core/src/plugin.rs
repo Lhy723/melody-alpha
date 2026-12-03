@@ -22,8 +22,8 @@ use std::{
 };
 
 use melody_plugin_api::{
-    is_safe_relative_path, is_valid_plugin_id, CapabilitySpec, PermissionSpec, PluginManifest,
-    SettingField, SettingsValues,
+    is_custom_icon_path, is_safe_relative_path, is_valid_plugin_id, CapabilitySpec, PermissionSpec,
+    PluginManifest, SettingField, SettingsValues,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,13 @@ pub const PLUGIN_SETTINGS_FILE_NAME: &str = "settings.json";
 pub const PLUGIN_SETTINGS_TMP_FILE_NAME: &str = "settings.json.tmp";
 /// 单个插件入口文件大小上限（64 MiB）。
 pub const MAX_PLUGIN_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// 单个插件自定义图标文件大小上限（128 KiB）。
+///
+/// 包内本地图标和市场远程图标共用同一上限：图标只是 16–32px 的展示物，
+/// 超过这个体积说明文件类型或来源有问题，直接回退内置图标最安全。
+pub const MAX_PLUGIN_ICON_BYTES: u64 = 128 * 1024;
+/// 市场图标下载超时（8 秒，覆盖连接 + 读取）。
+pub const PLUGIN_ICON_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// 单插件设置文件大小上限（512 KiB）。
 pub const MAX_PLUGIN_SETTINGS_BYTES: usize = 512 * 1024;
 /// 能力调用深度上限，用于切断 `A → B → A` 的无限递归。
@@ -65,6 +72,13 @@ pub struct DiscoveredPlugin {
     pub entry_path: PathBuf,
     /// 入口文件字节数。
     pub entry_bytes: u64,
+    /// 已校验的包内自定义图标路径（`.svg` / `.png`）。
+    ///
+    /// 只有同时满足「清单声明的是自定义图标路径、文件真实落在包目录内、
+    /// 不是符号链接、体积不超过 [`MAX_PLUGIN_ICON_BYTES`]」时才是 `Some`；
+    /// 任何一条不满足都只记录 warning 并回退内置语义图标，**不会**阻断
+    /// 插件加载。
+    pub custom_icon_path: Option<PathBuf>,
 }
 
 impl DiscoveredPlugin {
@@ -294,12 +308,121 @@ pub fn load_plugin_package(package_dir: &Path) -> Result<DiscoveredPlugin, Plugi
         });
     }
 
+    // 自定义图标是可选装饰：任何问题都只回退内置图标，绝不阻断插件加载。
+    let custom_icon_path = resolve_custom_icon(&manifest, &canonical_dir);
+
     Ok(DiscoveredPlugin {
         manifest,
         package_dir: package_dir.to_path_buf(),
         entry_path: canonical_entry,
         entry_bytes,
+        custom_icon_path,
     })
+}
+
+/// 解析并校验清单声明的自定义图标。
+///
+/// 没有声明自定义图标、或图标不可用时返回 `None`（后者记录 warning）：
+/// 图标只是展示细节，不能成为插件加载失败的理由。
+fn resolve_custom_icon(manifest: &PluginManifest, canonical_dir: &Path) -> Option<PathBuf> {
+    if !is_custom_icon_path(&manifest.navigation.icon) {
+        return None;
+    }
+    match validate_custom_icon(canonical_dir, &manifest.navigation.icon) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            tracing::warn!(
+                plugin = %manifest.id,
+                icon = %manifest.navigation.icon,
+                %error,
+                "插件自定义图标不可用，已回退内置图标"
+            );
+            None
+        }
+    }
+}
+
+/// 校验一个自定义图标的真实文件。
+///
+/// 安全边界：
+/// - 清单层已用 [`is_safe_relative_path`] 拒绝 `..` / 绝对路径 / 反斜杠；
+/// - 这里拒绝符号链接，并用 canonical 路径二次确认最终文件落在包目录内
+///   （堵住「包内目录是符号链接指向包外」的绕过）；
+/// - 空文件与超过 [`MAX_PLUGIN_ICON_BYTES`] 的文件同样视为不可用。
+fn validate_custom_icon(canonical_dir: &Path, icon: &str) -> Result<PathBuf, PluginIconError> {
+    if !is_safe_relative_path(icon) {
+        return Err(PluginIconError::UnsafePath(icon.to_string()));
+    }
+    let path = canonical_dir.join(icon);
+    let metadata = fs::symlink_metadata(&path).map_err(|source| PluginIconError::Missing {
+        path: path.clone(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(PluginIconError::NotRegularFile { path });
+    }
+    let size = metadata.len();
+    if size == 0 {
+        return Err(PluginIconError::Empty { path });
+    }
+    if size > MAX_PLUGIN_ICON_BYTES {
+        return Err(PluginIconError::TooLarge { path, size });
+    }
+    let canonical_icon = fs::canonicalize(&path).map_err(|source| PluginIconError::Missing {
+        path: path.clone(),
+        source,
+    })?;
+    if !canonical_icon.starts_with(canonical_dir) {
+        return Err(PluginIconError::PathTraversal {
+            path: canonical_icon,
+        });
+    }
+    Ok(canonical_icon)
+}
+
+/// 自定义图标不可用的原因。
+///
+/// 这些错误不会让插件加载失败：宿主记录 warning 后回退内置语义图标。
+#[derive(Debug, thiserror::Error)]
+pub enum PluginIconError {
+    /// 路径不是包内安全相对路径。
+    #[error("自定义图标路径非法：`{0}`")]
+    UnsafePath(String),
+    /// 文件缺失或不可读。
+    #[error("自定义图标缺失或不可读：{path}")]
+    Missing {
+        /// 路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// 不是普通文件（可能是符号链接）。
+    #[error("自定义图标不是普通文件（可能是符号链接）：{path}")]
+    NotRegularFile {
+        /// 路径。
+        path: PathBuf,
+    },
+    /// 空文件。
+    #[error("自定义图标为空：{path}")]
+    Empty {
+        /// 路径。
+        path: PathBuf,
+    },
+    /// 超过体积上限。
+    #[error("自定义图标过大：{path}（{size} 字节，上限 {MAX_PLUGIN_ICON_BYTES}）")]
+    TooLarge {
+        /// 路径。
+        path: PathBuf,
+        /// 实际字节数。
+        size: u64,
+    },
+    /// canonical 路径落在插件包目录之外。
+    #[error("自定义图标超出插件包目录：{path}")]
+    PathTraversal {
+        /// 越界的真实路径。
+        path: PathBuf,
+    },
 }
 
 /// 插件相关错误。
@@ -737,6 +860,11 @@ pub struct MarketplaceEntry {
     pub description: String,
     /// 语义图标名（与 `navigation.icon` 同一套命名）。
     pub icon: String,
+    /// 可选远程图标地址（`https://` / 本机回环 `http://` / `file://`）。
+    ///
+    /// 图标只是展示增强：地址不合法、下载失败或超过
+    /// [`MAX_PLUGIN_ICON_BYTES`] 时，界面自动回退到 [`Self::icon`] 的语义图标。
+    pub icon_url: String,
     /// 分类（见 [`MarketplaceCategory`]）。
     pub category: String,
     /// 检索标签。
@@ -765,6 +893,14 @@ impl MarketplaceIndex {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         self.plugins
             .retain(|entry| is_valid_plugin_id(&entry.id) && seen.insert(entry.id.clone()));
+        // 远程图标是可选展示增强：地址不合法只清空该字段（回退语义图标），
+        // 不牵连整个条目。校验规则与市场索引地址完全一致。
+        for entry in &mut self.plugins {
+            entry.icon_url = entry.icon_url.trim().to_string();
+            if !entry.icon_url.is_empty() && validate_marketplace_url(&entry.icon_url).is_err() {
+                entry.icon_url.clear();
+            }
+        }
     }
 
     /// 按 id 查找条目。
@@ -1134,6 +1270,123 @@ pub fn load_marketplace_index(url: &str) -> Result<MarketplaceIndex, Marketplace
         return Err(MarketplaceError::TooLarge);
     }
     parse_marketplace_index(&bytes)
+}
+
+// ---------------------------------------------------------------------------
+// 插件图标（市场远程图标）
+// ---------------------------------------------------------------------------
+
+/// 图标文件的真实格式（由内容魔数判定，不信任 URL / 扩展名）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginIconFormat {
+    /// SVG 文本。
+    Svg,
+    /// PNG 二进制。
+    Png,
+}
+
+impl PluginIconFormat {
+    /// 缓存文件使用的扩展名。
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Svg => "svg",
+            Self::Png => "png",
+        }
+    }
+}
+
+/// 按内容魔数识别图标格式。
+///
+/// 只认真正的 PNG 签名和以 `<svg` 开头的 SVG 文本：市场地址可能返回
+/// HTML 错误页或任意二进制，绝不能把它当图标写进缓存目录。
+pub fn sniff_icon_format(bytes: &[u8]) -> Option<PluginIconFormat> {
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        return Some(PluginIconFormat::Png);
+    }
+    // SVG 是文本格式：允许 BOM、XML 声明、注释与 DOCTYPE 出现在 `<svg>` 之前。
+    let head = &bytes[..bytes.len().min(2048)];
+    let text = std::str::from_utf8(head).ok()?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
+        return Some(PluginIconFormat::Svg);
+    }
+    None
+}
+
+/// 远程图标加载错误。
+///
+/// 全部变体都只影响「图标是否显示」：调用方记录 warning 后回退语义图标。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteIconError {
+    /// 地址非法。
+    #[error(transparent)]
+    Url(#[from] MarketplaceUrlError),
+    /// 本地文件读取失败。
+    #[error("读取本地图标失败：{0}")]
+    ReadFile(String),
+    /// 网络请求失败（含 404 / 超时 / DNS）。
+    #[error("下载远程图标失败：{0}")]
+    Network(String),
+    /// 回应体超过上限。
+    #[error("远程图标超过 {MAX_PLUGIN_ICON_BYTES} 字节上限")]
+    TooLarge,
+    /// 空文件。
+    #[error("远程图标为空")]
+    Empty,
+    /// 内容既不是 SVG 也不是 PNG。
+    #[error("远程图标内容不是有效的 SVG / PNG")]
+    UnsupportedFormat,
+}
+
+/// 加载一个远程图标（**阻塞**，必须在后台线程里调用）。
+///
+/// 支持 `https://`、本机回环 `http://` 与 `file://`（与市场索引同一套
+/// [`validate_marketplace_url`] 规则）：8 秒超时、回应体上限 128 KiB，
+/// 返回 `(字节, 真实格式)` 由调用方写入图标缓存。
+pub fn load_remote_icon(url: &str) -> Result<(Vec<u8>, PluginIconFormat), RemoteIconError> {
+    let url = validate_marketplace_url(url)?;
+    let bytes = if let Some(rest) = file_url_rest(url) {
+        let path = parse_file_url_path(rest)
+            .ok_or_else(|| MarketplaceUrlError::RelativeFilePath(url.to_string()))?;
+        let metadata = fs::metadata(&path)
+            .map_err(|error| RemoteIconError::ReadFile(format!("{}：{error}", path.display())))?;
+        if metadata.len() > MAX_PLUGIN_ICON_BYTES {
+            return Err(RemoteIconError::TooLarge);
+        }
+        fs::read(&path)
+            .map_err(|error| RemoteIconError::ReadFile(format!("{}：{error}", path.display())))?
+    } else {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(PLUGIN_ICON_FETCH_TIMEOUT))
+            .build()
+            .new_agent();
+        let mut response = agent
+            .get(url)
+            .call()
+            .map_err(|error| RemoteIconError::Network(describe_network_error(&error)))?;
+        match response
+            .body_mut()
+            .with_config()
+            .limit(MAX_PLUGIN_ICON_BYTES + 1)
+            .read_to_vec()
+        {
+            Ok(bytes) => bytes,
+            Err(ureq::Error::BodyExceedsLimit(_)) => return Err(RemoteIconError::TooLarge),
+            Err(error) => {
+                return Err(RemoteIconError::Network(describe_network_error(&error)));
+            }
+        }
+    };
+    if bytes.len() as u64 > MAX_PLUGIN_ICON_BYTES {
+        return Err(RemoteIconError::TooLarge);
+    }
+    if bytes.is_empty() {
+        return Err(RemoteIconError::Empty);
+    }
+    let format = sniff_icon_format(&bytes).ok_or(RemoteIconError::UnsupportedFormat)?;
+    Ok((bytes, format))
 }
 
 /// 拉取索引的**非阻塞**入口：立刻返回接收端，结果由后台线程写入。
@@ -1890,6 +2143,13 @@ mod tests {
         format!("id = \"{id}\"\nname = \"插件 {id}\"\n\n[navigation]\nlabel = \"{id}\"\n")
     }
 
+    /// 带自定义图标的清单。
+    fn manifest_with_icon(id: &str, icon: &str) -> String {
+        format!(
+            "id = \"{id}\"\nname = \"插件 {id}\"\n\n[navigation]\nicon = \"{icon}\"\nlabel = \"{id}\"\n"
+        )
+    }
+
     fn write_package(
         root: &Path,
         dir: &str,
@@ -2127,6 +2387,266 @@ default = true
             load_plugin_package(&package),
             Err(PluginError::InvalidPluginId(_))
         ));
+    }
+
+    // --------------------- 自定义插件图标 ---------------------
+
+    #[test]
+    fn load_plugin_package_records_valid_custom_icon() -> TestResult {
+        let dir = TempDir::new()?;
+        let package = write_package(
+            dir.path(),
+            "melody.icons",
+            &manifest_with_icon("melody.icons", "assets/icon.svg"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        fs::create_dir_all(package.join("assets"))?;
+        let icon = package.join("assets/icon.svg");
+        fs::write(&icon, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")?;
+
+        let loaded = load_plugin_package(&package)?;
+        assert_eq!(
+            loaded.custom_icon_path,
+            Some(fs::canonicalize(&icon)?),
+            "合法的包内 SVG 必须记录成可渲染的规范化路径"
+        );
+
+        // PNG 同样被接受。
+        let png = package.join("assets/icon.png");
+        fs::write(&png, [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])?;
+        fs::write(
+            package.join(PLUGIN_MANIFEST_FILE_NAME),
+            manifest_with_icon("melody.icons", "assets/icon.png"),
+        )?;
+        let loaded = load_plugin_package(&package)?;
+        assert_eq!(loaded.custom_icon_path, Some(fs::canonicalize(&png)?));
+        Ok(())
+    }
+
+    #[test]
+    fn load_plugin_package_falls_back_when_icon_is_missing() -> TestResult {
+        let dir = TempDir::new()?;
+        let package = write_package(
+            dir.path(),
+            "melody.icons",
+            &manifest_with_icon("melody.icons", "assets/missing.svg"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+
+        let loaded = load_plugin_package(&package)?;
+        assert!(
+            loaded.custom_icon_path.is_none(),
+            "图标缺失只能回退内置图标，不能阻断插件加载"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_plugin_package_falls_back_when_icon_is_too_large() -> TestResult {
+        let dir = TempDir::new()?;
+        let package = write_package(
+            dir.path(),
+            "melody.icons",
+            &manifest_with_icon("melody.icons", "icon.png"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        fs::write(
+            package.join("icon.png"),
+            vec![0x89u8; (MAX_PLUGIN_ICON_BYTES + 1) as usize],
+        )?;
+
+        let loaded = load_plugin_package(&package)?;
+        assert!(
+            loaded.custom_icon_path.is_none(),
+            "超过 128 KiB 的图标必须回退内置图标"
+        );
+
+        // 恰好等于上限则可用。
+        fs::write(
+            package.join("icon.png"),
+            vec![0x89u8; MAX_PLUGIN_ICON_BYTES as usize],
+        )?;
+        let loaded = load_plugin_package(&package)?;
+        assert!(
+            loaded.custom_icon_path.is_some(),
+            "恰好 128 KiB 的图标仍在上限之内"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn load_plugin_package_falls_back_when_icon_is_empty() -> TestResult {
+        let dir = TempDir::new()?;
+        let package = write_package(
+            dir.path(),
+            "melody.icons",
+            &manifest_with_icon("melody.icons", "icon.svg"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        fs::write(package.join("icon.svg"), b"")?;
+
+        let loaded = load_plugin_package(&package)?;
+        assert!(
+            loaded.custom_icon_path.is_none(),
+            "空图标文件必须回退内置图标"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_plugin_package_falls_back_when_icon_is_symlink() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let package = write_package(
+            dir.path(),
+            "melody.icons",
+            &manifest_with_icon("melody.icons", "icon.svg"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        let outside = dir.path().join("outside.svg");
+        fs::write(&outside, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")?;
+        symlink(&outside, package.join("icon.svg"))?;
+
+        let loaded = load_plugin_package(&package)?;
+        assert!(
+            loaded.custom_icon_path.is_none(),
+            "符号链接图标必须回退，不能读取包外文件"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_plugin_package_falls_back_when_icon_dir_escapes_package() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let outside_dir = TempDir::new()?;
+        let package = write_package(
+            dir.path(),
+            "melody.icons",
+            &manifest_with_icon("melody.icons", "assets/icon.svg"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        fs::write(
+            outside_dir.path().join("icon.svg"),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )?;
+        // 包内 `assets` 是指向包外的目录符号链接：manifest 层路径合法，
+        // 但 canonical 校验必须发现真实文件越界并回退。
+        symlink(outside_dir.path(), package.join("assets"))?;
+
+        let loaded = load_plugin_package(&package)?;
+        assert!(
+            loaded.custom_icon_path.is_none(),
+            "目录符号链接指向包外时必须回退内置图标"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn marketplace_index_clears_unsafe_icon_urls() {
+        let mut index = MarketplaceIndex {
+            plugins: vec![
+                MarketplaceEntry {
+                    id: "melody.secure".to_string(),
+                    icon_url: " https://example.com/icon.png ".to_string(),
+                    ..MarketplaceEntry::default()
+                },
+                MarketplaceEntry {
+                    id: "melody.loopback".to_string(),
+                    icon_url: "http://127.0.0.1:8080/icon.svg".to_string(),
+                    ..MarketplaceEntry::default()
+                },
+                MarketplaceEntry {
+                    id: "melody.file".to_string(),
+                    icon_url: "file:///tmp/icon.svg".to_string(),
+                    ..MarketplaceEntry::default()
+                },
+                MarketplaceEntry {
+                    id: "melody.cleartext".to_string(),
+                    icon_url: "http://example.com/icon.png".to_string(),
+                    ..MarketplaceEntry::default()
+                },
+                MarketplaceEntry {
+                    id: "melody.script".to_string(),
+                    icon_url: "javascript:alert(1)".to_string(),
+                    ..MarketplaceEntry::default()
+                },
+            ],
+            ..MarketplaceIndex::default()
+        };
+        index.normalize();
+
+        assert_eq!(index.plugins[0].icon_url, "https://example.com/icon.png");
+        assert_eq!(index.plugins[1].icon_url, "http://127.0.0.1:8080/icon.svg");
+        assert_eq!(index.plugins[2].icon_url, "file:///tmp/icon.svg");
+        assert!(
+            index.plugins[3].icon_url.is_empty(),
+            "公网明文 http 图标必须被清空"
+        );
+        assert!(index.plugins[4].icon_url.is_empty(), "伪协议图标必须被清空");
+    }
+
+    #[test]
+    fn sniff_icon_format_detects_svg_and_png() {
+        assert_eq!(
+            sniff_icon_format(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            Some(PluginIconFormat::Svg)
+        );
+        assert_eq!(
+            sniff_icon_format(b"\xef\xbb\xbf<?xml version=\"1.0\"?><svg></svg>"),
+            Some(PluginIconFormat::Svg)
+        );
+        assert_eq!(
+            sniff_icon_format(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]),
+            Some(PluginIconFormat::Png)
+        );
+        assert_eq!(sniff_icon_format(b"<html>404</html>"), None);
+        assert_eq!(sniff_icon_format(b""), None);
+        assert_eq!(sniff_icon_format(&[0xff, 0xfe, 0x00]), None);
+    }
+
+    #[test]
+    fn load_remote_icon_reads_file_url_and_enforces_limits() -> TestResult {
+        let dir = TempDir::new()?;
+
+        let png = dir.path().join("icon.png");
+        let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+        fs::write(&png, png_bytes)?;
+        let (bytes, format) = load_remote_icon(&format!("file://{}", png.display()))?;
+        assert_eq!(format, PluginIconFormat::Png);
+        assert_eq!(bytes, png_bytes);
+
+        let svg = dir.path().join("icon.svg");
+        fs::write(&svg, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")?;
+        let (_, format) = load_remote_icon(&format!("file://{}", svg.display()))?;
+        assert_eq!(format, PluginIconFormat::Svg);
+
+        // 超过 128 KiB：拒绝，且不把内容读进内存。
+        let big = dir.path().join("big.svg");
+        fs::write(&big, vec![b'a'; (MAX_PLUGIN_ICON_BYTES + 1) as usize])?;
+        assert!(matches!(
+            load_remote_icon(&format!("file://{}", big.display())),
+            Err(RemoteIconError::TooLarge)
+        ));
+
+        // HTML 错误页不是图标。
+        let html = dir.path().join("index.html");
+        fs::write(&html, b"<html><body>not found</body></html>")?;
+        assert!(matches!(
+            load_remote_icon(&format!("file://{}", html.display())),
+            Err(RemoteIconError::UnsupportedFormat)
+        ));
+        Ok(())
     }
 
     // ----------------------- 启用/禁用与配置持久化 -----------------------
@@ -2695,6 +3215,7 @@ default = true
                 author: "Melody".to_string(),
                 description: "纯本地 Markdown 文档库".to_string(),
                 icon: "book-open".to_string(),
+                icon_url: "https://example.com/notes.svg".to_string(),
                 category: "knowledge".to_string(),
                 tags: vec!["markdown".to_string(), "笔记".to_string()],
                 permissions: PermissionSpec {

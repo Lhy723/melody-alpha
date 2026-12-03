@@ -31,6 +31,7 @@
       "author": "Melody",
       "description": "纯本地 Markdown 文档库",
       "icon": "book-open",
+      "icon_url": "https://raw.githubusercontent.com/Lhy723/melody-alpha-plugins/main/icons/melody.notes.svg",
       "category": "knowledge",
       "tags": ["markdown", "笔记"],
       "permissions": { "fs_read": true, "fs_write": true, "kv": true },
@@ -53,7 +54,8 @@
 | `id` | 是 | 必须与包内 `plugin.toml` 的 `id` 完全一致，且符合插件 id 规则（小写字母 / 数字 / `.` / `-` / `_`） |
 | `name` / `description` / `author` / `tags` / `category` | 否 | 展示与检索用；分类中英文都认 |
 | `version` | 是 | 语义化版本；宿主按「点分数字 + `-` 预发布后缀」与本地比较 |
-| `icon` | 否 | 与 `navigation.icon` 同一套语义图标名 |
+| `icon` | 否 | 与 `navigation.icon` 同一套语义图标名；也是 `icon_url` 不可用时的回退 |
+| `icon_url` | 否 | 可选远程图标地址：只允许 `https://` / 本机回环 `http://` / `file://`；`MarketplaceIndex::normalize` 会清空不合法地址（不丢弃条目）；下载上限 128 KiB、超时 8 秒，失败/加载中回退 `icon` |
 | `permissions` | 否 | 与 `PermissionSpec` 同构，界面复用权限徽章 |
 | `homepage` | 否 | 项目主页，仅作为可点击入口 |
 | `download_url` | 安装必填 | `.zip` 安装包地址；协议白名单同市场源；为空时界面只展示「索引暂未提供安装包」 |

@@ -231,6 +231,10 @@ pub fn rail_entries_for(
         .map(|plugin| icon_rail::RailEntry {
             route: ShellRoute::Plugin(plugin.id.clone()),
             icon: crate::plugins::renderer::icon_for_name(&plugin.icon),
+            icon_source: crate::plugins::icon_asset::PluginIconSource::for_plugin(
+                &plugin.icon,
+                plugin.custom_icon_path.as_deref(),
+            ),
             label: plugin.label.clone(),
         })
         .collect();
@@ -1293,6 +1297,7 @@ mod tests {
             name: format!("插件 {id}"),
             label: format!("入口 {id}"),
             icon: "puzzle".to_string(),
+            custom_icon_path: None,
             order,
             enabled: true,
             has_settings: false,
@@ -1433,6 +1438,7 @@ mod tests {
             name: "本地文档库".to_string(),
             label: "文档库".to_string(),
             icon: "book-open".to_string(),
+            custom_icon_path: None,
             order: 100,
             enabled: true,
             has_settings: true,
@@ -1443,6 +1449,7 @@ mod tests {
             name: "无设置插件".to_string(),
             label: "无设置".to_string(),
             icon: "puzzle".to_string(),
+            custom_icon_path: None,
             order: 200,
             enabled: true,
             has_settings: false,
@@ -1789,6 +1796,7 @@ mod tests {
             name: format!("插件 {id}"),
             label: label.to_string(),
             icon: "puzzle".to_string(),
+            custom_icon_path: None,
             order,
             enabled: true,
             has_settings: false,

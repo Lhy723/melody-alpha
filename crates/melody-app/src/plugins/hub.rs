@@ -38,6 +38,9 @@ use melody_core::{
 
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
+use crate::plugins::icon_asset::{
+    remote_icon_revision, remote_icons_pending, render_plugin_icon, PluginIconSource,
+};
 use crate::plugins::install_queue::{self, ActiveInstallTask};
 use crate::plugins::manager::PluginStatus;
 use crate::plugins::pages::{
@@ -53,6 +56,8 @@ const HUB_CARD_GAP: Pixels = px(10.);
 const HUB_SEARCH_WIDTH: Pixels = px(240.);
 /// 市场索引结果的轮询间隔（拉取在后台线程，这里只做非阻塞取件）。
 const MARKET_POLL_INTERVAL: Duration = Duration::from_millis(60);
+/// 远程市场图标的轮询间隔（下载完成后触发一次重绘，没有待下载任务即退出）。
+const ICON_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// 插件中心的两个标签页。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +149,10 @@ pub struct PluginHubView {
     source_notice: Option<OperationNotice>,
     /// 后台取件的轮询任务（新的请求会取消旧的）。
     fetch_task: Option<Task<()>>,
+    /// 远程图标状态代次（下载完成后据此触发重绘）。
+    icon_revision: u64,
+    /// 远程图标下载的轮询任务。
+    icon_task: Option<Task<()>>,
     /// 一键安装 / 更新中的插件（插件 id → 队列任务状态）。
     installing: BTreeMap<String, ActiveInstallTask>,
     /// 每个进行中任务的轮询句柄（插件 id → 任务；丢弃会取消轮询）。
@@ -203,6 +212,8 @@ impl PluginHubView {
             source_input,
             source_notice: None,
             fetch_task: None,
+            icon_revision: 0,
+            icon_task: None,
             installing: BTreeMap::new(),
             install_pollers: BTreeMap::new(),
             operation_notices: BTreeMap::new(),
@@ -241,6 +252,32 @@ impl PluginHubView {
         }
         self.market_category = category;
         cx.notify();
+    }
+
+    /// 远程图标下载完成后触发一次重绘。
+    ///
+    /// 下载本身在 [`crate::plugins::icon_asset`] 的后台线程里完成；这里只每
+    /// 200ms 比较一次状态代次。没有待下载图标（或上一次轮询还没结束）时
+    /// 直接返回，绝不空转。
+    fn ensure_icon_poll(&mut self, cx: &mut Context<Self>) {
+        let already_running = self.icon_task.as_ref().is_some_and(|task| !task.is_ready());
+        if already_running || !remote_icons_pending() {
+            return;
+        }
+        self.icon_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(ICON_POLL_INTERVAL).await;
+            let keep_going = this.update(cx, |view, cx| {
+                let revision = remote_icon_revision();
+                if revision != view.icon_revision {
+                    view.icon_revision = revision;
+                    cx.notify();
+                }
+                remote_icons_pending()
+            });
+            if !matches!(keep_going, Ok(true)) {
+                break;
+            }
+        }));
     }
 
     /// 后台拉取市场索引。
@@ -591,11 +628,14 @@ impl PluginHubView {
                             .min_w_0()
                             .items_center()
                             .gap(px(4.))
-                            .child(
-                                Icon::new(gpui_kit::assets::IconName::Puzzle)
-                                    .with_size(px(16.))
-                                    .text_color(palette.primary),
-                            )
+                            .child(render_plugin_icon(
+                                &PluginIconSource::for_plugin(
+                                    &plugin.manifest.navigation.icon,
+                                    plugin.custom_icon_path.as_deref(),
+                                ),
+                                px(16.),
+                                palette.primary,
+                            ))
                             .child(
                                 div()
                                     .text_size(px(14.))
@@ -1116,7 +1156,7 @@ impl PluginHubView {
             MarketplaceInstallState::UpdateAvailable { .. } => palette.primary,
         };
         let badges = permission_badges(&entry.permissions);
-        let icon = crate::plugins::renderer::icon_for_name(&entry.icon);
+        let icon_source = PluginIconSource::for_marketplace(entry);
 
         let mut card = v_flex()
             .w_full()
@@ -1137,11 +1177,7 @@ impl PluginHubView {
                             .min_w_0()
                             .items_center()
                             .gap(px(4.))
-                            .child(
-                                Icon::new(icon)
-                                    .with_size(px(16.))
-                                    .text_color(palette.primary),
-                            )
+                            .child(render_plugin_icon(&icon_source, px(16.), palette.primary))
                             .child(
                                 div()
                                     .text_size(px(14.))
@@ -1506,6 +1542,8 @@ impl PluginHubView {
 
 impl Render for PluginHubView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 有远程图标在下载时挂一个轻量轮询，下载完成立即重绘。
+        self.ensure_icon_poll(cx);
         let palette = palette_from_app(cx);
         let motion_enabled = !self.center.read(cx).reduce_motion(cx);
         let body = match self.tab {
@@ -1722,6 +1760,7 @@ label = "文档库"
             package_dir: std::path::PathBuf::from("/tmp/plugins/melody.notes"),
             entry_path: std::path::PathBuf::from("/tmp/plugins/melody.notes/plugin.wasm"),
             entry_bytes: 1,
+            custom_icon_path: None,
         };
         for query in ["notes", "文档", "markdown", "文档库"] {
             assert!(installed_matches(&plugin, query), "关键词「{query}」应命中");

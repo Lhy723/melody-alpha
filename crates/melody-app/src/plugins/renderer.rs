@@ -2174,6 +2174,7 @@ mod tests {
             include_str!("pages.rs"),
             include_str!("hub.rs"),
             include_str!("install_queue.rs"),
+            include_str!("icon_asset.rs"),
         ];
         for source in sources {
             let production = source.split("#[cfg(test)]").next().unwrap_or(source);

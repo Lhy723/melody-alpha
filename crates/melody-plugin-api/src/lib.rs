@@ -23,11 +23,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 pub use event::{UiEvent, UiEventError, MAX_WIDGET_PAYLOAD_BYTES};
 pub use manifest::{
-    is_safe_relative_path, is_valid_bus_rule, is_valid_method_name, is_valid_plugin_id,
-    is_valid_version, CapabilitySpec, ManifestError, NavigationSpec, PluginManifest,
-    DEFAULT_ENTRY_FILE_NAME, MANIFEST_FILE_NAME, MAX_CAPABILITIES, MAX_CAPABILITY_DESCRIPTION_LEN,
-    MAX_CAPABILITY_TITLE_LEN, MAX_DESCRIPTION_LEN, MAX_ENTRY_PATH_LEN, MAX_MANIFEST_BYTES,
-    MAX_METHOD_LEN, MAX_PLUGIN_ID_LEN, MAX_PLUGIN_NAME_LEN, NAVIGATION_ORDER_RANGE,
+    is_custom_icon_path, is_safe_relative_path, is_valid_bus_rule, is_valid_method_name,
+    is_valid_plugin_id, is_valid_version, CapabilitySpec, ManifestError, NavigationSpec,
+    PluginManifest, CUSTOM_ICON_EXTENSIONS, DEFAULT_ENTRY_FILE_NAME, MANIFEST_FILE_NAME,
+    MAX_CAPABILITIES, MAX_CAPABILITY_DESCRIPTION_LEN, MAX_CAPABILITY_TITLE_LEN,
+    MAX_DESCRIPTION_LEN, MAX_ENTRY_PATH_LEN, MAX_MANIFEST_BYTES, MAX_METHOD_LEN, MAX_PLUGIN_ID_LEN,
+    MAX_PLUGIN_NAME_LEN, NAVIGATION_ORDER_RANGE,
 };
 pub use permission::{bus_rule_matches, is_valid_http_domain, PermissionSpec};
 pub use settings::{

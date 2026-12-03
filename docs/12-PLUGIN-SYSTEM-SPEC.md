@@ -46,7 +46,7 @@ description = "类 Obsidian 的本地 Markdown 知识库"
 entry = "plugin.wasm"
 
 [navigation]
-icon = "book-open"   # 映射到 gpui-kit 语义图标名
+icon = "book-open"   # 映射到 gpui-kit 语义图标名；也可写包内相对路径（见 2.2）
 label = "文档库"
 order = 100
 
@@ -69,6 +69,22 @@ method = "notes.create"
 title = "创建文档"
 description = "在指定目录创建一篇新 Markdown 文档"
 ```
+
+#### 自定义图标（`navigation.icon`）
+
+`navigation.icon` 有两种写法，保持向后兼容：
+
+- **内置语义名**（默认）：如 `book-open`、`puzzle`，映射到 gpui-kit 图标集；只允许小写字母、数字与 `-`，最长 64 字符。
+- **包内相对路径**：以 `.svg` / `.png` 结尾，如 `assets/icon.svg`、`icon.png`。路径必须通过 `is_safe_relative_path`（拒绝 `..`、绝对路径、反斜杠与空段），并满足：
+
+| 约束 | 说明 |
+| --- | --- |
+| 位置 | 文件真实落在插件包目录内；拒绝符号链接，以及「包内目录是符号链接、指向包外」 |
+| 体积 | ≤ 128 KiB（`MAX_PLUGIN_ICON_BYTES`） |
+| 格式 | `.svg`（单色，按主题色着色）或 `.png`（保留原色，等比缩放到图标尺寸） |
+| 回退 | 文件缺失 / 为空 / 超限 / 越界时只记录 warning，自动回退 `navigation.icon` 的原值对应的内置图标，**不阻断插件加载** |
+
+清单层校验只拦截明显非法的路径写法（`../icon.svg`、`/etc/icon.svg`、`assets\icon.svg` 会让整个插件包被拒绝）；文件系统层的异常（缺失、符号链接、超限、越界）一律降级为内置图标。Icon Rail、插件中心「已安装」卡片与市场卡片统一走 `plugins/icon_asset.rs` 的同一个渲染入口。
 
 ### 2.2 统一设置 Schema（`SettingField`）
 

@@ -37,6 +37,9 @@ pub const MAX_CAPABILITY_DESCRIPTION_LEN: usize = 4096;
 /// 导航顺序的合法区间。
 pub const NAVIGATION_ORDER_RANGE: std::ops::RangeInclusive<i32> = 0..=10_000;
 
+/// 自定义图标文件允许的扩展名（小写）。
+pub const CUSTOM_ICON_EXTENSIONS: [&str; 2] = ["svg", "png"];
+
 fn default_version() -> String {
     "0.1.0".to_string()
 }
@@ -49,7 +52,13 @@ fn default_entry() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NavigationSpec {
-    /// 语义图标名（映射到 `gpui-kit` 图标集，如 `book-open`）。
+    /// 图标：语义图标名（映射到 `gpui-kit` 图标集，如 `book-open`），
+    /// 或以 `.svg` / `.png` 结尾的**包内相对路径**（如 `assets/icon.svg`）。
+    ///
+    /// 自定义图标只在插件包目录内解析：路径必须通过
+    /// [`is_safe_relative_path`]，且文件真实落在包内、不是符号链接、
+    /// 体积不超过宿主上限（128 KiB）。任何一条不满足都只回退到内置
+    /// 图标，不会阻断插件加载。
     pub icon: String,
     /// 图标下方/侧栏中的展示文案。
     pub label: String,
@@ -240,6 +249,17 @@ impl NavigationSpec {
                 "label 不能为空且不超过 64 字符".to_string(),
             ));
         }
+        if is_custom_icon_path(&self.icon) {
+            // 自定义图标：按包内相对路径校验，拒绝绝对路径、`..`、反斜杠与
+            // Windows 盘符歧义（与插件入口同一套规则）。
+            if !is_safe_relative_path(&self.icon) {
+                return Err(ManifestError::InvalidNavigation(format!(
+                    "icon 非法：`{}`（自定义图标必须是包内安全相对路径）",
+                    self.icon
+                )));
+            }
+            return Ok(());
+        }
         if self.icon.is_empty()
             || self.icon.len() > 64
             || !self
@@ -248,7 +268,7 @@ impl NavigationSpec {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         {
             return Err(ManifestError::InvalidNavigation(format!(
-                "icon 非法：`{}`（仅允许小写字母、数字与 -）",
+                "icon 非法：`{}`（仅允许小写字母、数字与 -，或以 .svg/.png 结尾的包内相对路径）",
                 self.icon
             )));
         }
@@ -325,6 +345,18 @@ pub fn is_valid_version(version: &str) -> bool {
     parts
         .iter()
         .all(|part| !part.is_empty() && part.len() <= 6 && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// 是否是包内自定义图标路径（以 `.svg` / `.png` 结尾，大小写不敏感）。
+///
+/// 这是 [`NavigationSpec::icon`] 两种写法的分界：命中时按包内相对路径解析，
+/// 否则按内置语义图标名解析。调用方仍需用 [`is_safe_relative_path`] 校验
+/// 路径本身。
+pub fn is_custom_icon_path(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    CUSTOM_ICON_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(&format!(".{extension}")))
 }
 
 /// 是否是「包内安全相对路径」。
@@ -649,6 +681,66 @@ title = "再运行一次"
                 "非法导航必须被拒绝：{nav}"
             );
         }
+    }
+
+    #[test]
+    fn custom_icon_paths_are_validated_as_package_relative_paths() {
+        // 合法的内置语义名与包内自定义图标路径都必须通过。
+        for icon in [
+            "book-open",
+            "puzzle",
+            "icon.svg",
+            "assets/icon.png",
+            "assets/icons/app.icon.svg",
+            "ICON.SVG",
+        ] {
+            let toml = format!(
+                "id = \"melody.x\"\nname = \"X\"\n\n[navigation]\nicon = \"{icon}\"\nlabel = \"X\"\n"
+            );
+            assert!(
+                PluginManifest::from_toml(&toml).is_ok(),
+                "合法图标必须通过：{icon}"
+            );
+            assert_eq!(
+                is_custom_icon_path(icon),
+                icon.to_ascii_lowercase().ends_with(".svg")
+                    || icon.to_ascii_lowercase().ends_with(".png"),
+                "自定义图标判定必须只看扩展名：{icon}"
+            );
+        }
+
+        // 自定义图标路径的越界写法一律拒绝（路径穿越、绝对路径、反斜杠、空段）。
+        for icon in [
+            "../icon.svg",
+            "assets/../../icon.svg",
+            "/etc/icon.svg",
+            // TOML 基本字符串里的反斜杠需要转义成 `\\`，解析后才是单反斜杠路径。
+            "assets\\\\icon.svg",
+            "./icon.svg",
+            "assets//icon.svg",
+            "icon.webp",
+        ] {
+            let toml = format!(
+                "id = \"melody.x\"\nname = \"X\"\n\n[navigation]\nicon = \"{icon}\"\nlabel = \"X\"\n"
+            );
+            assert!(
+                matches!(
+                    PluginManifest::from_toml(&toml),
+                    Err(ManifestError::InvalidNavigation(_))
+                ),
+                "非法图标必须被拒绝：{icon}"
+            );
+        }
+
+        // 内置语义名仍然受 64 字符长度与字符集约束。
+        let long_name = "a".repeat(65);
+        let toml = format!(
+            "id = \"melody.x\"\nname = \"X\"\n\n[navigation]\nicon = \"{long_name}\"\nlabel = \"X\"\n"
+        );
+        assert!(matches!(
+            PluginManifest::from_toml(&toml),
+            Err(ManifestError::InvalidNavigation(_))
+        ));
     }
 
     #[test]

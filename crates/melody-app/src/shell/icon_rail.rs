@@ -20,9 +20,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
+use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
 use crate::shell::titlebar::drag_area;
 use crate::shell::{RouteHandler, ShellRoute};
 use crate::theme_bridge::ShellPalette;
+
+/// Icon Rail 上图标按钮的可视尺寸（与内置图标的 icon-only 按钮一致）。
+const RAIL_ICON_SIZE: Pixels = px(16.);
+/// 自定义图标按钮的边长：small 按钮的 icon-only 尺寸（24px）。
+const RAIL_ICON_BUTTON_SIZE: Pixels = px(24.);
 
 /// Icon Rail 固定宽度。
 pub const ICON_RAIL_WIDTH: Pixels = px(52.);
@@ -46,8 +52,10 @@ pub const TRAFFIC_LIGHT_SAFE_HEIGHT: Pixels = px(10.);
 pub struct RailEntry {
     /// 点击后跳转的路由。
     pub route: ShellRoute,
-    /// 图标。
+    /// 内置图标（也是自定义图标不可用时的回退）。
     pub icon: IconName,
+    /// 实际渲染来源：内置语义图标，或插件包内的 `.svg` / `.png`。
+    pub icon_source: PluginIconSource,
     /// Tooltip / 无障碍文案。
     pub label: String,
 }
@@ -55,14 +63,15 @@ pub struct RailEntry {
 impl RailEntry {
     /// 内置入口之一（顺序由 `ShellRoute::BUILTIN` 决定）。
     pub fn builtin(route: &ShellRoute) -> Self {
-        let (icon, label) = match route {
-            ShellRoute::PluginHub => (IconName::Puzzle, "插件中心"),
-            ShellRoute::Settings => (IconName::Settings, "设置"),
-            ShellRoute::Plugin(_) => (IconName::Puzzle, "插件"),
+        let (icon, name, label) = match route {
+            ShellRoute::PluginHub => (IconName::Puzzle, "puzzle", "插件中心"),
+            ShellRoute::Settings => (IconName::Settings, "settings", "设置"),
+            ShellRoute::Plugin(_) => (IconName::Puzzle, "puzzle", "插件"),
         };
         Self {
             route: route.clone(),
             icon,
+            icon_source: PluginIconSource::Builtin(name.to_string()),
             label: label.to_string(),
         }
     }
@@ -96,13 +105,25 @@ impl IconRail {
         let route = entry.route.clone();
         let on_select = self.on_select.clone();
         let selected = self.active == entry.route;
-        Button::new((scope, index))
+        let button = Button::new((scope, index))
             .ghost()
             .small()
             .selected(selected)
-            .icon(Icon::new(entry.icon).size_4())
             .tooltip(entry.label.clone())
-            .on_click(move |event, window, cx| on_select(route.clone(), event, window, cx))
+            .on_click(move |event, window, cx| on_select(route.clone(), event, window, cx));
+        match &entry.icon_source {
+            // 内置图标保持 icon-only 按钮的既有视觉（图标跟随按钮文字色）。
+            PluginIconSource::Builtin(_) => button.icon(Icon::new(entry.icon).size_4()),
+            // 自定义图标作为按钮内容渲染，并锁定成 icon-only 按钮的 24px 宽，
+            // 避免 small 按钮的左右内边距把 Rail 撑宽。
+            source => button
+                .child(render_plugin_icon(
+                    source,
+                    RAIL_ICON_SIZE,
+                    self.palette.text,
+                ))
+                .w(RAIL_ICON_BUTTON_SIZE),
+        }
     }
 }
 
