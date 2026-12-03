@@ -2720,7 +2720,14 @@ default = true
     }
 
     #[test]
-    fn marketplace_index_clears_unsafe_icon_urls() {
+    fn marketplace_index_clears_unsafe_icon_urls() -> TestResult {
+        // `file:///tmp/...` 只在 Unix 上是绝对路径；Windows 需要盘符。
+        // 用临时目录拼出本平台合法的本地图标地址，两个平台都走到「保留」分支。
+        let local_icon_dir = TempDir::new()?;
+        let local_icon_url = format!(
+            "file://{}",
+            local_icon_dir.path().join("icon.svg").display()
+        );
         let mut index = MarketplaceIndex {
             plugins: vec![
                 MarketplaceEntry {
@@ -2735,7 +2742,7 @@ default = true
                 },
                 MarketplaceEntry {
                     id: "melody.file".to_string(),
-                    icon_url: "file:///tmp/icon.svg".to_string(),
+                    icon_url: local_icon_url.clone(),
                     ..MarketplaceEntry::default()
                 },
                 MarketplaceEntry {
@@ -2755,12 +2762,13 @@ default = true
 
         assert_eq!(index.plugins[0].icon_url, "https://example.com/icon.png");
         assert_eq!(index.plugins[1].icon_url, "http://127.0.0.1:8080/icon.svg");
-        assert_eq!(index.plugins[2].icon_url, "file:///tmp/icon.svg");
+        assert_eq!(index.plugins[2].icon_url, local_icon_url);
         assert!(
             index.plugins[3].icon_url.is_empty(),
             "公网明文 http 图标必须被清空"
         );
         assert!(index.plugins[4].icon_url.is_empty(), "伪协议图标必须被清空");
+        Ok(())
     }
 
     #[test]

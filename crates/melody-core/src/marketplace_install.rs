@@ -1215,10 +1215,12 @@ mod tests {
     fn malformed_sha_and_url_are_rejected_before_download() -> TestResult {
         let dir = TempDir::new()?;
         let root = dir.path();
-        let error =
-            install_marketplace_plugin(root, &entry(PLUGIN_ID, "file:///tmp/x.zip", Some("xyz")))
-                .err()
-                .ok_or("非法 SHA-256 必须被拒绝")?;
+        // `file:///tmp/x.zip` 只在 Unix 上是绝对路径：Windows 会先被判成非法地址，
+        // 走不到 SHA 校验分支。这里用临时目录拼出本平台合法的归档地址。
+        let archive_url = format!("file://{}", root.join("x.zip").display());
+        let error = install_marketplace_plugin(root, &entry(PLUGIN_ID, &archive_url, Some("xyz")))
+            .err()
+            .ok_or("非法 SHA-256 必须被拒绝")?;
         assert!(matches!(error, MarketplaceInstallError::InvalidSha256(_)));
 
         let error =
@@ -1227,7 +1229,7 @@ mod tests {
                 .ok_or("非法协议必须被拒绝")?;
         assert!(matches!(error, MarketplaceInstallError::Url(_)));
 
-        let error = install_marketplace_plugin(root, &entry("../evil", "file:///tmp/x.zip", None))
+        let error = install_marketplace_plugin(root, &entry("../evil", &archive_url, None))
             .err()
             .ok_or("非法插件 id 必须被拒绝")?;
         assert!(matches!(error, MarketplaceInstallError::InvalidPluginId(_)));
