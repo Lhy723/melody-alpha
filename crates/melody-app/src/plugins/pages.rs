@@ -1724,17 +1724,19 @@ mod tests {
             default: String::new(),
         }])
         .unwrap_or_else(|error| panic!("{error}"));
+        let absolute_path = if cfg!(windows) {
+            r"C:\Users\example\Documents"
+        } else {
+            "/Users/example/Documents"
+        };
         let mut saved = SettingsValues::new();
-        saved.insert(
-            "vault",
-            SettingValue::Text("/Users/example/Documents".to_string()),
-        );
+        saved.insert("vault", SettingValue::Text(absolute_path.to_string()));
         assert_eq!(
             schema
                 .merge(&saved)
                 .get("vault")
                 .and_then(SettingValue::as_text),
-            Some("/Users/example/Documents")
+            Some(absolute_path)
         );
         // 相对路径不是合法授权根，会被 Schema 拒绝并回退默认值。
         let mut invalid = SettingsValues::new();
