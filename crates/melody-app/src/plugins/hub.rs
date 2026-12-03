@@ -31,10 +31,14 @@ use melody_core::plugin::{
     MarketplaceEntry, MarketplaceIndex, MarketplaceInstallState, RejectedPlugin,
     DEFAULT_MARKETPLACE_URL,
 };
-use melody_core::{spawn_marketplace_install, MarketplaceInstallError, MarketplaceInstallOutcome};
+use melody_core::{
+    spawn_marketplace_install_with_progress, InstallEvent, MarketplaceInstallError,
+    MarketplaceInstallOutcome,
+};
 
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
+use crate::plugins::install_queue::{self, ActiveInstallTask};
 use crate::plugins::manager::PluginStatus;
 use crate::plugins::pages::{
     permission_badges, status_badge, OpenPluginPage, OpenPluginSettings, PluginCenter,
@@ -140,8 +144,10 @@ pub struct PluginHubView {
     source_notice: Option<OperationNotice>,
     /// 后台取件的轮询任务（新的请求会取消旧的）。
     fetch_task: Option<Task<()>>,
-    /// 一键安装 / 更新中的插件（插件 id → 后台轮询任务）。
-    installing: BTreeMap<String, Task<()>>,
+    /// 一键安装 / 更新中的插件（插件 id → 队列任务状态）。
+    installing: BTreeMap<String, ActiveInstallTask>,
+    /// 每个进行中任务的轮询句柄（插件 id → 任务；丢弃会取消轮询）。
+    install_pollers: BTreeMap<String, Task<()>>,
     /// 每个插件最近一次安装 / 更新 / 卸载的回执（插件 id → 提示）。
     operation_notices: BTreeMap<String, OperationNotice>,
     /// 已安装卡片上正在等待「二次确认」的卸载目标。
@@ -198,6 +204,7 @@ impl PluginHubView {
             source_notice: None,
             fetch_task: None,
             installing: BTreeMap::new(),
+            install_pollers: BTreeMap::new(),
             operation_notices: BTreeMap::new(),
             pending_uninstall: None,
             generation: 0,
@@ -337,9 +344,10 @@ impl PluginHubView {
     /// 启动一键安装 / 更新。
     ///
     /// 下载、SHA-256 校验、解压与原子落位全部在
-    /// [`spawn_marketplace_install`] 的专用后台线程里完成；渲染线程每 60ms
-    /// 非阻塞取一次结果。安装前先卸载运行中的 WASM 实例（释放文件句柄），
-    /// 结束后统一 `rescan`：成功即新版本生效，失败自动恢复旧版本。
+    /// [`spawn_marketplace_install_with_progress`] 的专用后台线程里完成；
+    /// 渲染线程每 60ms 非阻塞地把已到达的进度事件灌进「正在安装」队列。
+    /// 安装前先卸载运行中的 WASM 实例（释放文件句柄），结束后统一
+    /// `rescan`：成功即新版本生效，失败自动恢复旧版本。
     fn start_marketplace_install(
         &mut self,
         entry: &MarketplaceEntry,
@@ -349,28 +357,63 @@ impl PluginHubView {
         if self.installing.contains_key(&entry.id) || entry.download_url.trim().is_empty() {
             return;
         }
+        // 清掉上一批已完成任务留下的轮询句柄，避免长期累积。
+        self.install_pollers
+            .retain(|plugin_id, _| self.installing.contains_key(plugin_id));
+
         let plugin_id = entry.id.clone();
         let config_root = self.center.read(cx).host().config_root().to_path_buf();
         self.center.update(cx, |center, cx| {
             center.suspend_for_marketplace_install(&plugin_id, cx)
         });
-        let receiver = spawn_marketplace_install(config_root, entry.clone());
+        let receiver = spawn_marketplace_install_with_progress(config_root, entry.clone());
+        self.installing
+            .insert(plugin_id.clone(), ActiveInstallTask::new(entry, update));
+        let poller_id = plugin_id.clone();
         let task = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(MARKET_POLL_INTERVAL).await;
-            let received = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => continue,
-                Err(TryRecvError::Disconnected) => Err(MarketplaceInstallError::Thread(
-                    "安装任务意外退出".to_string(),
-                )),
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.installing.remove(&plugin_id);
-                view.finish_marketplace_install(plugin_id.clone(), update, received, cx);
+            let step = this.update(cx, |view, cx| {
+                let mut finished = None;
+                let mut progressed = false;
+                loop {
+                    match receiver.try_recv() {
+                        Ok(InstallEvent::Progress(progress)) => {
+                            if let Some(task) = view.installing.get_mut(&poller_id) {
+                                task.progress = Some(progress);
+                                progressed = true;
+                            }
+                        }
+                        Ok(InstallEvent::Finished(result)) => {
+                            finished = Some(result);
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            finished = Some(Err(MarketplaceInstallError::Thread(
+                                "安装任务意外退出".to_string(),
+                            )));
+                            break;
+                        }
+                    }
+                }
+                if let Some(result) = finished {
+                    view.installing.remove(&poller_id);
+                    view.finish_marketplace_install(poller_id.clone(), update, result, cx);
+                    true
+                } else {
+                    if progressed {
+                        cx.notify();
+                    }
+                    false
+                }
             });
-            break;
+            match step {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(_) => break,
+            }
         });
-        self.installing.insert(entry.id.clone(), task);
+        self.install_pollers.insert(plugin_id, task);
         self.operation_notices.remove(&entry.id);
         self.pending_uninstall = None;
         cx.notify();
@@ -483,10 +526,13 @@ impl PluginHubView {
                 .into_any_element()
         } else {
             let uninstall_id = SharedString::from(format!("hub-uninstall-{button_key}"));
+            let installing = self.is_installing(plugin_id);
             Button::new(uninstall_id)
                 .ghost()
                 .small()
                 .label("卸载")
+                // 安装 / 更新进行中时目录正处于替换窗口，先禁用卸载入口。
+                .when(installing, |this| this.disabled(true))
                 .on_click(cx.listener({
                     let plugin_id = plugin_id.to_string();
                     move |view, _, _, cx| {
@@ -1133,6 +1179,15 @@ impl PluginHubView {
                     .child(self.render_market_entry_actions(entry, &state, palette, cx)),
             );
 
+        // 安装 / 更新进行中：卡片内复用与队列面板同一套进度条。
+        if let Some(task) = self.installing.get(&entry.id) {
+            card = card.child(install_queue::render_compact_install_progress(
+                &format!("market-{}", entry.id),
+                task.progress.as_ref(),
+                palette,
+            ));
+        }
+
         if !entry.description.is_empty() {
             card = card.child(
                 div()
@@ -1463,12 +1518,28 @@ impl Render for PluginHubView {
             body,
         );
         let header = self.render_header(&palette, cx);
+        let queue_panel = install_queue::render_install_queue(
+            &self.installing.values().cloned().collect::<Vec<_>>(),
+            &palette,
+        );
 
         v_flex()
             .id("plugin-hub")
             .size_full()
             .min_h_0()
             .child(header)
+            // 「正在安装（N）」队列固定在 Header 下方、可滚动内容区上方，
+            // 两个标签页都能看到同一份进度。
+            .when_some(queue_panel, |this, panel| {
+                this.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(HUB_PADDING_X)
+                        .pt(px(10.))
+                        .child(panel),
+                )
+            })
             .child(
                 v_flex()
                     .id("plugin-hub-content")

@@ -28,9 +28,11 @@ pub use layout::{
     SIDEBAR_WIDTH_MIN, WINDOW_TITLEBAR_MIN_VISIBLE_WIDTH, WINDOW_TITLEBAR_SAFE_HEIGHT,
 };
 pub use marketplace_install::{
-    install_marketplace_plugin, spawn_marketplace_install, uninstall_plugin,
-    MarketplaceInstallError, MarketplaceInstallOutcome, MARKETPLACE_DOWNLOAD_TIMEOUT,
-    MAX_PLUGIN_ARCHIVE_BYTES, MAX_PLUGIN_ARCHIVE_ENTRIES, MAX_PLUGIN_UNPACKED_BYTES,
+    install_marketplace_plugin, spawn_marketplace_install, spawn_marketplace_install_with_progress,
+    uninstall_plugin, InstallEvent, InstallPhase, InstallProgress, MarketplaceInstallError,
+    MarketplaceInstallOutcome, MARKETPLACE_DOWNLOAD_CHUNK_BYTES, MARKETPLACE_DOWNLOAD_TIMEOUT,
+    MARKETPLACE_PROGRESS_INTERVAL, MAX_PLUGIN_ARCHIVE_BYTES, MAX_PLUGIN_ARCHIVE_ENTRIES,
+    MAX_PLUGIN_UNPACKED_BYTES,
 };
 pub use notification::{
     bundle_path_from_exe, current_bundle_path, BundleStatus, FallbackReason, NotificationBackend,

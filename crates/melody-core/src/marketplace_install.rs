@@ -26,7 +26,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use melody_plugin_api::{is_safe_relative_path, is_valid_plugin_id, PluginManifest};
@@ -48,11 +48,76 @@ pub const MAX_PLUGIN_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 /// 安装包下载超时（30 秒，覆盖连接 + 读取）。
 pub const MARKETPLACE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 下载安装包时单次流式读取的字节数。
+pub const MARKETPLACE_DOWNLOAD_CHUNK_BYTES: usize = 32 * 1024;
+/// 下载进度上报的最小间隔（节流，避免把界面事件通道刷爆）。
+pub const MARKETPLACE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
 /// 暂存目录名自增序号，保证同一进程内并发安装不会撞名。
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const STAGING_PREFIX: &str = ".staging-";
 const BACKUP_PREFIX: &str = ".backup-";
+
+/// 一次安装 / 更新所处的阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPhase {
+    /// 正在下载安装包。
+    Downloading,
+    /// 正在校验 SHA-256。
+    Verifying,
+    /// 正在解压到暂存目录。
+    Extracting,
+    /// 正在原子替换正式目录（激活新版本）。
+    Activating,
+}
+
+/// 安装 / 更新的进度快照。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InstallProgress {
+    /// 当前阶段。
+    pub phase: InstallPhase,
+    /// 已下载字节数（非下载阶段为 0）。
+    pub downloaded_bytes: u64,
+    /// 安装包总字节数：响应头 `Content-Length` 或本地文件大小；未知为 `None`。
+    pub total_bytes: Option<u64>,
+    /// 下载百分比（0–100）；总字节未知时为 `None`。
+    pub percent: Option<f32>,
+}
+
+impl InstallProgress {
+    /// 只标记阶段（字节进度归零）。
+    pub fn at_phase(phase: InstallPhase) -> Self {
+        Self {
+            phase,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: None,
+        }
+    }
+
+    /// 下载阶段的进度快照；`total_bytes` 已知时顺带算出百分比。
+    pub fn downloading(downloaded_bytes: u64, total_bytes: Option<u64>) -> Self {
+        let percent = total_bytes
+            .filter(|total| *total > 0)
+            .map(|total| (downloaded_bytes as f32 / total as f32 * 100.).clamp(0., 100.));
+        Self {
+            phase: InstallPhase::Downloading,
+            downloaded_bytes,
+            total_bytes,
+            percent,
+        }
+    }
+}
+
+/// 后台安装线程通过通道上报的事件。
+#[derive(Debug)]
+pub enum InstallEvent {
+    /// 阶段 / 下载进度更新。
+    Progress(InstallProgress),
+    /// 安装结束（成功或失败）；写完这一条后通道即关闭。
+    Finished(Result<MarketplaceInstallOutcome, MarketplaceInstallError>),
+}
 
 /// 一次成功安装 / 更新的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +229,16 @@ pub fn install_marketplace_plugin(
     config_root: &Path,
     entry: &MarketplaceEntry,
 ) -> Result<MarketplaceInstallOutcome, MarketplaceInstallError> {
+    install_marketplace_plugin_with_progress(config_root, entry, &mut |_| {})
+}
+
+/// [`install_marketplace_plugin`] 的带进度版本：每进入一个阶段 / 每过一段下载
+/// 时间就回调一次 [`InstallProgress`]。回调运行在调用方线程上，绝不能做重活。
+fn install_marketplace_plugin_with_progress(
+    config_root: &Path,
+    entry: &MarketplaceEntry,
+    report: &mut dyn FnMut(InstallProgress),
+) -> Result<MarketplaceInstallOutcome, MarketplaceInstallError> {
     if !is_valid_plugin_id(&entry.id) {
         return Err(MarketplaceInstallError::InvalidPluginId(entry.id.clone()));
     }
@@ -175,12 +250,13 @@ pub fn install_marketplace_plugin(
     let url = validate_marketplace_url(&entry.download_url)?;
     let expected_sha256 = normalize_sha256(&entry.sha256)?;
 
-    let archive = download_archive(url)?;
+    let archive = download_archive(url, report)?;
     if archive.is_empty() {
         return Err(MarketplaceInstallError::InvalidArchive(
             "安装包内容为空".to_string(),
         ));
     }
+    report(InstallProgress::at_phase(InstallPhase::Verifying));
     if let Some(expected) = expected_sha256 {
         let actual = sha256_hex(&archive);
         if !actual.eq_ignore_ascii_case(&expected) {
@@ -195,7 +271,7 @@ pub fn install_marketplace_plugin(
         return Err(io_error("创建暂存目录失败：", &staging, error));
     }
 
-    let result = install_into_staging(&archive, &root, &staging, entry);
+    let result = install_into_staging(&archive, &root, &staging, entry, report);
     if result.is_err() {
         // 失败时清掉暂存目录；正式目录由 place_package 负责回滚。
         let _ = fs::remove_dir_all(&staging);
@@ -221,6 +297,38 @@ pub fn spawn_marketplace_install(
     if let Err(error) = spawned {
         tracing::warn!(%error, "插件安装线程启动失败");
         let _ = sender.send(Err(MarketplaceInstallError::Thread(error.to_string())));
+    }
+    receiver
+}
+
+/// 带实时进度上报的**非阻塞**安装入口。
+///
+/// 后台线程依次写入 [`InstallEvent::Progress`]（下载节流上报，随后
+/// `Verifying` / `Extracting` / `Activating`），最后写入唯一一条
+/// [`InstallEvent::Finished`] 并关闭通道。线程启动失败时同样会收到一条
+/// `Finished(Err(Thread))`，界面不会永远停在「正在安装」。
+pub fn spawn_marketplace_install_with_progress(
+    config_root: impl Into<PathBuf>,
+    entry: MarketplaceEntry,
+) -> mpsc::Receiver<InstallEvent> {
+    let (sender, receiver) = mpsc::channel();
+    let config_root = config_root.into();
+    let thread_sender = sender.clone();
+    let spawned = std::thread::Builder::new()
+        .name("melody-marketplace-install".to_string())
+        .spawn(move || {
+            let mut report = |progress: InstallProgress| {
+                let _ = thread_sender.send(InstallEvent::Progress(progress));
+            };
+            let result =
+                install_marketplace_plugin_with_progress(&config_root, &entry, &mut report);
+            let _ = thread_sender.send(InstallEvent::Finished(result));
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "插件安装线程启动失败");
+        let _ = sender.send(InstallEvent::Finished(Err(
+            MarketplaceInstallError::Thread(error.to_string()),
+        )));
     }
     receiver
 }
@@ -290,13 +398,16 @@ fn install_into_staging(
     root: &Path,
     staging: &Path,
     entry: &MarketplaceEntry,
+    report: &mut dyn FnMut(InstallProgress),
 ) -> Result<MarketplaceInstallOutcome, MarketplaceInstallError> {
+    report(InstallProgress::at_phase(InstallPhase::Extracting));
     let mut archive = ZipArchive::new(Cursor::new(archive_bytes))
         .map_err(|error| MarketplaceInstallError::InvalidArchive(error.to_string()))?;
     let members = plan_archive(&mut archive, &entry.id)?;
     extract_members(&mut archive, &members, staging)?;
     let version = validate_staged_package(staging, &entry.id)?;
 
+    report(InstallProgress::at_phase(InstallPhase::Activating));
     let target = root.join(&entry.id);
     let preserved_settings = preserve_user_settings(&target, staging);
     let replaced = place_package(root, staging, &entry.id)?;
@@ -652,7 +763,10 @@ fn place_package(
 // 下载与摘要
 // ---------------------------------------------------------------------------
 
-fn download_archive(url: &str) -> Result<Vec<u8>, MarketplaceInstallError> {
+fn download_archive(
+    url: &str,
+    report: &mut dyn FnMut(InstallProgress),
+) -> Result<Vec<u8>, MarketplaceInstallError> {
     if let Some(rest) = file_url_rest(url) {
         let path = parse_file_url_path(rest).ok_or_else(|| {
             MarketplaceInstallError::Url(MarketplaceUrlError::RelativeFilePath(url.to_string()))
@@ -660,46 +774,82 @@ fn download_archive(url: &str) -> Result<Vec<u8>, MarketplaceInstallError> {
         let metadata = fs::metadata(&path).map_err(|error| {
             MarketplaceInstallError::Download(format!("{}：{error}", path.display()))
         })?;
-        if metadata.len() > MAX_PLUGIN_ARCHIVE_BYTES {
+        let total = metadata.len();
+        if total > MAX_PLUGIN_ARCHIVE_BYTES {
             return Err(MarketplaceInstallError::ArchiveTooLarge);
         }
-        let bytes = fs::read(&path).map_err(|error| {
+        let mut file = fs::File::open(&path).map_err(|error| {
             MarketplaceInstallError::Download(format!("{}：{error}", path.display()))
         })?;
-        if bytes.len() as u64 > MAX_PLUGIN_ARCHIVE_BYTES {
-            return Err(MarketplaceInstallError::ArchiveTooLarge);
-        }
+        report(InstallProgress::downloading(0, Some(total)));
+        let mut bytes = Vec::with_capacity(total.min(MAX_PLUGIN_ARCHIVE_BYTES) as usize);
+        read_stream(&mut file, Some(total), &mut bytes, report, |error| {
+            MarketplaceInstallError::Download(format!("{}：{error}", path.display()))
+        })?;
         return Ok(bytes);
     }
 
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(MARKETPLACE_DOWNLOAD_TIMEOUT))
+        .timeout_recv_body(Some(MARKETPLACE_DOWNLOAD_TIMEOUT))
         .build()
         .new_agent();
     let mut response = agent
         .get(url)
         .call()
         .map_err(|error| MarketplaceInstallError::Download(describe_download_error(&error)))?;
-    let bytes = match response
+    // `Content-Length` 优先；chunked / close-delimited 响应没有总字节数，界面
+    // 会退化成不确定态进度条。
+    let total = response.body().content_length();
+    if let Some(total) = total {
+        if total > MAX_PLUGIN_ARCHIVE_BYTES {
+            return Err(MarketplaceInstallError::ArchiveTooLarge);
+        }
+    }
+    report(InstallProgress::downloading(0, total));
+    let mut reader = response
         .body_mut()
         .with_config()
         .limit(MAX_PLUGIN_ARCHIVE_BYTES + 1)
-        .read_to_vec()
-    {
-        Ok(bytes) => bytes,
-        Err(ureq::Error::BodyExceedsLimit(_)) => {
+        .reader();
+    let mut bytes = Vec::new();
+    read_stream(&mut reader, total, &mut bytes, report, |error| {
+        let error = ureq::Error::from(error);
+        MarketplaceInstallError::Download(describe_download_error(&error))
+    })?;
+    Ok(bytes)
+}
+
+/// 分块流式读取安装包：32 KiB 一块，读到超过 32 MiB 立刻拒绝；进度按
+/// [`MARKETPLACE_PROGRESS_INTERVAL`] 节流上报，首尾两帧一定会发。
+fn read_stream(
+    reader: &mut impl Read,
+    total_bytes: Option<u64>,
+    bytes: &mut Vec<u8>,
+    report: &mut dyn FnMut(InstallProgress),
+    describe: impl Fn(std::io::Error) -> MarketplaceInstallError,
+) -> Result<(), MarketplaceInstallError> {
+    let mut buffer = [0u8; MARKETPLACE_DOWNLOAD_CHUNK_BYTES];
+    let mut downloaded: u64 = 0;
+    let mut last_report = Instant::now();
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) => return Err(describe(error)),
+        };
+        downloaded = downloaded.saturating_add(read as u64);
+        if downloaded > MAX_PLUGIN_ARCHIVE_BYTES {
             return Err(MarketplaceInstallError::ArchiveTooLarge);
         }
-        Err(error) => {
-            return Err(MarketplaceInstallError::Download(describe_download_error(
-                &error,
-            )));
+        bytes.extend_from_slice(&buffer[..read]);
+        if last_report.elapsed() >= MARKETPLACE_PROGRESS_INTERVAL {
+            report(InstallProgress::downloading(downloaded, total_bytes));
+            last_report = Instant::now();
         }
-    };
-    if bytes.len() as u64 > MAX_PLUGIN_ARCHIVE_BYTES {
-        return Err(MarketplaceInstallError::ArchiveTooLarge);
     }
-    Ok(bytes)
+    report(InstallProgress::downloading(downloaded, total_bytes));
+    Ok(())
 }
 
 fn describe_download_error(error: &ureq::Error) -> String {
@@ -763,7 +913,8 @@ mod tests {
     use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
     use super::{
-        install_marketplace_plugin, sha256_hex, uninstall_plugin, MarketplaceEntry,
+        install_marketplace_plugin, sha256_hex, spawn_marketplace_install_with_progress,
+        uninstall_plugin, InstallEvent, InstallPhase, InstallProgress, MarketplaceEntry,
         MarketplaceInstallError, MAX_PLUGIN_ARCHIVE_ENTRIES,
     };
 
@@ -1187,6 +1338,169 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))??;
         assert_eq!(outcome.plugin_id, PLUGIN_ID);
         Ok(())
+    }
+
+    /// 收完整个事件流（直到唯一的 `Finished`），带超时防止挂死。
+    fn collect_install_events(
+        receiver: std::sync::mpsc::Receiver<InstallEvent>,
+    ) -> Result<Vec<InstallEvent>, Box<dyn std::error::Error>> {
+        let mut events = Vec::new();
+        loop {
+            let event = receiver.recv_timeout(std::time::Duration::from_secs(10))?;
+            let finished = matches!(event, InstallEvent::Finished(_));
+            events.push(event);
+            if finished {
+                break;
+            }
+        }
+        Ok(events)
+    }
+
+    #[test]
+    fn progress_events_report_known_size_and_phase_order() -> TestResult {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        let manifest = manifest_text(PLUGIN_ID, "1.2.0");
+        let flat: Vec<(&str, &[u8])> = vec![
+            (PLUGIN_MANIFEST_FILE_NAME, manifest.as_bytes()),
+            ("plugin.wasm", b"\0asm-progress"),
+        ];
+        let bytes = zip_bytes(&flat)?;
+        let path = root.join("progress.zip");
+        std::fs::write(&path, &bytes)?;
+        let archive_entry = entry(
+            PLUGIN_ID,
+            &format!("file://{}", path.display()),
+            Some(&sha256_hex(&bytes)),
+        );
+
+        let events =
+            collect_install_events(spawn_marketplace_install_with_progress(root, archive_entry))?;
+
+        // 阶段严格按 下载 → 校验 → 解压 → 激活 推进（同一阶段的多次上报合并）。
+        let mut phases = Vec::new();
+        for event in &events {
+            if let InstallEvent::Progress(progress) = event {
+                if phases.last() != Some(&progress.phase) {
+                    phases.push(progress.phase);
+                }
+            }
+        }
+        assert_eq!(
+            phases,
+            vec![
+                InstallPhase::Downloading,
+                InstallPhase::Verifying,
+                InstallPhase::Extracting,
+                InstallPhase::Activating,
+            ]
+        );
+
+        // file:// 大小已知：首帧 0 / 总长，末帧应恰好等于总长且百分比 100。
+        let downloads: Vec<&InstallProgress> = events
+            .iter()
+            .filter_map(|event| match event {
+                InstallEvent::Progress(progress) if progress.phase == InstallPhase::Downloading => {
+                    Some(progress)
+                }
+                _ => None,
+            })
+            .collect();
+        let first = downloads.first().ok_or("缺少下载进度事件")?;
+        assert_eq!(first.downloaded_bytes, 0);
+        assert_eq!(first.total_bytes, Some(bytes.len() as u64));
+        let last = downloads.last().ok_or("缺少下载完成事件")?;
+        assert_eq!(last.downloaded_bytes, bytes.len() as u64);
+        assert_eq!(last.total_bytes, Some(bytes.len() as u64));
+        assert_eq!(last.percent, Some(100.0));
+
+        // 事件流的最后一条必须是唯一的 Finished(Ok)。
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, InstallEvent::Finished(_)))
+                .count(),
+            1
+        );
+        match events.last() {
+            Some(InstallEvent::Finished(Ok(outcome))) => {
+                assert_eq!(outcome.plugin_id, PLUGIN_ID);
+                assert_eq!(outcome.version, "1.2.0");
+            }
+            other => return Err(format!("事件流结尾必须是成功回执：{other:?}").into()),
+        }
+        assert!(plugins_dir(root)
+            .join(PLUGIN_ID)
+            .join(PLUGIN_MANIFEST_FILE_NAME)
+            .is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn progress_stream_reports_failure_as_finished_error() -> TestResult {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        let manifest = manifest_text(PLUGIN_ID, "1.0.0");
+        let bytes = zip_bytes(&[
+            (PLUGIN_MANIFEST_FILE_NAME, manifest.as_bytes()),
+            ("plugin.wasm", b"\0asm"),
+        ])?;
+        let path = root.join("bad-sha.zip");
+        std::fs::write(&path, &bytes)?;
+        let archive_entry = entry(
+            PLUGIN_ID,
+            &format!("file://{}", path.display()),
+            Some(&"0".repeat(64)),
+        );
+
+        let events =
+            collect_install_events(spawn_marketplace_install_with_progress(root, archive_entry))?;
+        let downloads = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    InstallEvent::Progress(InstallProgress {
+                        phase: InstallPhase::Downloading,
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert!(downloads > 0, "下载进度必须在失败前上报");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            InstallEvent::Progress(InstallProgress {
+                phase: InstallPhase::Verifying,
+                ..
+            })
+        )));
+        match events.last() {
+            Some(InstallEvent::Finished(Err(MarketplaceInstallError::Sha256Mismatch {
+                ..
+            }))) => {}
+            other => return Err(format!("事件流结尾必须是 SHA-256 失败：{other:?}").into()),
+        }
+        assert!(!plugins_dir(root).join(PLUGIN_ID).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn install_progress_tracks_percent_and_unknown_totals() {
+        let half = InstallProgress::downloading(512, Some(1024));
+        assert_eq!(half.phase, InstallPhase::Downloading);
+        assert_eq!(half.percent, Some(50.0));
+
+        let unknown = InstallProgress::downloading(512, None);
+        assert_eq!(unknown.percent, None);
+        assert_eq!(unknown.total_bytes, None);
+
+        let zero = InstallProgress::downloading(0, Some(0));
+        assert_eq!(zero.percent, None);
+
+        let extracting = InstallProgress::at_phase(InstallPhase::Extracting);
+        assert_eq!(extracting.downloaded_bytes, 0);
+        assert_eq!(extracting.percent, None);
     }
 
     #[test]
