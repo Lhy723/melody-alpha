@@ -44,8 +44,8 @@ use crate::plugins::icon_asset::{
 use crate::plugins::install_queue::{self, ActiveInstallTask};
 use crate::plugins::manager::PluginStatus;
 use crate::plugins::market_detail::{
-    paginate_slice, render_market_detail, render_market_pager, MarketDetailAction,
-    MarketDetailView, ReadmeState, MARKET_PAGE_SIZE,
+    category_label, format_index_timestamp, paginate_slice, render_market_detail,
+    render_market_pager, MarketDetailAction, MarketDetailView, ReadmeState, MARKET_PAGE_SIZE,
 };
 use crate::plugins::pages::{
     permission_badges, status_badge, OpenPluginPage, OpenPluginSettings, PluginCenter,
@@ -58,6 +58,14 @@ const HUB_PADDING_X: Pixels = px(24.);
 const HUB_CARD_GAP: Pixels = px(10.);
 /// 搜索框宽度。
 const HUB_SEARCH_WIDTH: Pixels = px(240.);
+/// 内容区最大宽度：大屏下整页居中收口，单列卡片不会被拉成一条细长横带。
+const HUB_CONTENT_MAX_WIDTH: Pixels = px(1080.);
+/// 市场卡片网格的列数。
+const MARKET_GRID_COLUMNS: usize = 2;
+/// 网格卡片之间的间距（横向 / 纵向共用）。
+const MARKET_GRID_GAP: Pixels = px(12.);
+/// 卡片上最多展示几个权限徽章，其余折成「+N」。
+const MARKET_BADGE_LIMIT: usize = 3;
 /// 市场索引结果的轮询间隔（拉取在后台线程，这里只做非阻塞取件）。
 const MARKET_POLL_INTERVAL: Duration = Duration::from_millis(60);
 /// 远程市场图标的轮询间隔（下载完成后触发一次重绘，没有待下载任务即退出）。
@@ -1315,7 +1323,10 @@ impl PluginHubView {
             .into_any_element()
     }
 
-    /// 一个市场条目卡片：安装态对比 + 权限摘要 + 入口。
+    /// 一个市场条目卡片：图标 / 名称 / 状态在顶行，权限与操作收在底部。
+    ///
+    /// 卡片在网格里按 `flex_1` 均分一行宽度，所以内容一律用 `min_w_0` +
+    /// 截断，长描述 / 长徽章不会把另一列挤扁。
     fn render_market_entry(
         &self,
         entry: &MarketplaceEntry,
@@ -1331,125 +1342,178 @@ impl PluginHubView {
         };
         let badges = permission_badges(&entry.permissions);
         let icon_source = PluginIconSource::for_marketplace(entry);
+        let version_change = version_change_label(&state);
 
         let mut card = v_flex()
-            .w_full()
-            .gap(px(8.))
-            .p(px(12.))
-            .rounded(px(10.))
+            .min_w_0()
+            .gap(px(10.))
+            .p(px(14.))
+            .rounded(px(12.))
             .bg(palette.surface)
             .border_1()
             .border_color(palette.border)
             .child(
                 h_flex()
                     .w_full()
-                    .items_center()
+                    .items_start()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         h_flex()
                             .min_w_0()
                             .items_center()
-                            .gap(px(4.))
-                            .child(render_plugin_icon(&icon_source, px(16.), palette.primary))
+                            .gap(px(8.))
+                            .child(render_plugin_icon(&icon_source, px(28.), palette.primary))
                             .child(
-                                // 点标题进详情：和右侧「详情」按钮是同一条路径。
-                                div()
-                                    .id(SharedString::from(format!("market-title-{}", entry.id)))
-                                    .cursor_pointer()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.foreground)
-                                    .child(entry.name.clone())
-                                    .on_click(cx.listener({
-                                        let plugin_id = entry.id.clone();
-                                        move |view, _, _, cx| {
-                                            view.select_market_plugin(plugin_id.clone(), cx)
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(palette.muted)
-                                    .child(format!("v{}", entry.version)),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(999.))
-                                    .bg(state_color.alpha(0.12))
-                                    .border_1()
-                                    .border_color(state_color.alpha(0.35))
-                                    .text_size(px(11.))
-                                    .text_color(state_color)
-                                    .child(state.label()),
-                            )
-                            .when_some(version_change_label(&state), |this, change| {
-                                this.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(palette.primary)
-                                        .child(change),
-                                )
-                            }),
+                                v_flex()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                // 点标题进详情：和底部「详情」是同一条路径。
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "market-title-{}",
+                                                        entry.id
+                                                    )))
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .cursor_pointer()
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(palette.foreground)
+                                                    .hover(|style| {
+                                                        style.text_color(palette.primary)
+                                                    })
+                                                    .child(entry.name.clone())
+                                                    .on_click(cx.listener({
+                                                        let plugin_id = entry.id.clone();
+                                                        move |view, _, _, cx| {
+                                                            view.select_market_plugin(
+                                                                plugin_id.clone(),
+                                                                cx,
+                                                            )
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.muted)
+                                                    .child(format!("v{}", entry.version)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(palette.muted)
+                                            .child(format!(
+                                                "{} · {}",
+                                                if entry.author.is_empty() {
+                                                    "未知作者"
+                                                } else {
+                                                    entry.author.as_str()
+                                                },
+                                                category_label(&entry.category),
+                                            )),
+                                    ),
+                            ),
                     )
-                    .child(self.render_market_entry_actions(entry, &state, palette, cx)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(999.))
+                            .bg(state_color.alpha(0.12))
+                            .border_1()
+                            .border_color(state_color.alpha(0.35))
+                            .text_size(px(11.))
+                            .text_color(state_color)
+                            .child(state.label()),
+                    ),
             );
-
-        // 安装 / 更新进行中：卡片内复用与队列面板同一套进度条。
-        if let Some(task) = self.installing.get(&entry.id) {
-            card = card.child(install_queue::render_compact_install_progress(
-                &format!("market-{}", entry.id),
-                task.progress.as_ref(),
-                palette,
-            ));
-        }
 
         if !entry.description.is_empty() {
             card = card.child(
                 div()
+                    .w_full()
                     .text_size(px(12.))
+                    .line_height(relative(1.4))
                     .text_color(palette.muted)
+                    .line_clamp(2)
                     .child(entry.description.clone()),
             );
         }
-        card = card.child(
-            div()
-                .text_size(px(11.))
-                .text_color(palette.muted)
-                .child(format!(
-                    "{} · {} · 分类 {}",
-                    entry.id,
-                    if entry.author.is_empty() {
-                        "未知作者"
-                    } else {
-                        entry.author.as_str()
-                    },
-                    if entry.category.is_empty() {
-                        "未分类"
-                    } else {
-                        entry.category.as_str()
-                    },
-                )),
-        );
+
+        // 权限徽章最多三枚，其余折成「+N」：两列网格里不铺满整块。
         if !badges.is_empty() {
-            card = card.child(h_flex().w_full().flex_wrap().gap(px(4.)).children(
-                badges.into_iter().map(|badge| {
-                    div()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(999.))
-                        .bg(palette.warning.alpha(0.10))
-                        .border_1()
-                        .border_color(palette.warning.alpha(0.30))
-                        .text_size(px(11.))
-                        .text_color(palette.warning)
-                        .child(badge)
-                }),
-            ));
+            let total = badges.len();
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(
+                        badges
+                            .into_iter()
+                            .take(MARKET_BADGE_LIMIT)
+                            .map(|badge| permission_badge_chip(badge, palette)),
+                    )
+                    .when(total > MARKET_BADGE_LIMIT, |this| {
+                        this.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(999.))
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child(format!("+{}", total - MARKET_BADGE_LIMIT)),
+                        )
+                    }),
+            );
         }
+
+        // 安装 / 更新进行中：只留一行阶段文案。进度条统一在顶部队列里，
+        // 卡片里再画一根只是同一份进度重复两遍。
+        if let Some(task) = self.installing.get(&entry.id) {
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::LoaderCircle)
+                            .with_size(px(12.))
+                            .text_color(palette.primary),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(palette.primary)
+                            .child(format!(
+                                "{} · {}",
+                                if task.is_update {
+                                    "更新中"
+                                } else {
+                                    "安装中"
+                                },
+                                install_queue::install_phase_label(task.progress.as_ref()),
+                            )),
+                    ),
+            );
+        }
+
         if let Some(notice) = self.operation_notices.get(&entry.id) {
             card = card.child(
                 div()
@@ -1462,14 +1526,32 @@ impl PluginHubView {
                     .child(notice.message.clone()),
             );
         }
-        card.into_any_element()
+
+        // 把同一行里较矮的卡片撑到等高：操作区始终贴底对齐。
+        card = card.child(div().flex_1());
+
+        card.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(palette.primary)
+                        .when_some(version_change, |this, change| this.child(change)),
+                )
+                .child(self.render_market_entry_actions(entry, &state, palette, cx)),
+        )
+        .into_any_element()
     }
 
-    /// 市场条目右侧的操作区（按安装态分流）。
+    /// 市场卡片底部操作区：只留「详情」+「安装 / 更新」两个动作。
     ///
-    /// - 未安装 + 有下载地址 → 「安装」；
-    /// - 可更新 + 有下载地址 → 「更新」；
-    /// - 执行期间按钮禁用并显示「安装中… / 更新中…」。
+    /// 「打开 / 主页」搬进详情页——卡片是浏览面，不该同时背四个入口。
     fn render_market_entry_actions(
         &self,
         entry: &MarketplaceEntry,
@@ -1477,58 +1559,21 @@ impl PluginHubView {
         palette: &TokenPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plugin_id = entry.id.clone();
-        let homepage = entry.homepage.clone();
         let has_archive = !entry.download_url.trim().is_empty();
         let installing = self.is_installing(&entry.id);
-        let mut actions = h_flex().items_center().gap(px(4.)).child(
-            div()
-                .text_size(px(11.))
-                .text_color(palette.muted)
-                .child(match state {
-                    MarketplaceInstallState::NotInstalled => "本地未安装",
-                    MarketplaceInstallState::Installed => "已是最新",
-                    MarketplaceInstallState::UpdateAvailable { .. } => "有新版本",
-                }),
-        );
+        let update = matches!(state, MarketplaceInstallState::UpdateAvailable { .. });
 
-        let detail_plugin_id = entry.id.clone();
-        actions = actions.child(
+        let detail_id = entry.id.clone();
+        let mut actions = h_flex().flex_shrink_0().items_center().gap(px(4.)).child(
             Button::new(SharedString::from(format!("market-detail-{}", entry.id)))
                 .ghost()
                 .small()
-                .label("查看详情")
+                .label("详情")
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    view.select_market_plugin(detail_plugin_id.clone(), cx)
+                    view.select_market_plugin(detail_id.clone(), cx)
                 })),
         );
 
-        match state {
-            MarketplaceInstallState::NotInstalled => {}
-            MarketplaceInstallState::Installed
-            | MarketplaceInstallState::UpdateAvailable { .. } => {
-                let on_open_page = self.on_open_page.clone();
-                actions = actions.child(
-                    Button::new(SharedString::from(format!("market-open-{plugin_id}")))
-                        .ghost()
-                        .small()
-                        .label("打开")
-                        .on_click(move |_, window, cx| on_open_page(&plugin_id, window, cx)),
-                );
-            }
-        }
-
-        if !homepage.trim().is_empty() {
-            actions = actions.child(
-                Button::new(SharedString::from(format!("market-homepage-{}", entry.id)))
-                    .ghost()
-                    .small()
-                    .label("主页")
-                    .on_click(move |_, _, cx| cx.open_url(&homepage)),
-            );
-        }
-
-        let update = matches!(state, MarketplaceInstallState::UpdateAvailable { .. });
         if has_archive && !matches!(state, MarketplaceInstallState::Installed) {
             let button_id = SharedString::from(format!("market-install-{}", entry.id));
             let label = if installing {
@@ -1545,7 +1590,7 @@ impl PluginHubView {
             let entry = entry.clone();
             actions = actions.child(
                 Button::new(button_id)
-                    .outline()
+                    .primary()
                     .small()
                     .label(label)
                     .when(installing, |this| this.disabled(true))
@@ -1558,9 +1603,10 @@ impl PluginHubView {
                 div()
                     .text_size(px(11.))
                     .text_color(palette.muted)
-                    .child("索引暂未提供安装包"),
+                    .child("暂无安装包"),
             );
         }
+
         actions.into_any_element()
     }
 
@@ -1588,7 +1634,7 @@ impl PluginHubView {
                             div()
                                 .text_size(px(12.))
                                 .text_color(palette.muted)
-                                .child(format!("正在拉取索引：{}", self.source_url(cx))),
+                                .child("正在拉取插件索引…"),
                         ),
                 );
             }
@@ -1651,23 +1697,30 @@ impl PluginHubView {
                     );
                 } else {
                     let page = paginate_slice(&visible, self.market_page, MARKET_PAGE_SIZE);
+                    // 双列商店网格：两列严格等宽（`repeat(2, minmax(0, 1fr))`），
+                    // 落单的卡片留在左列，不会被拉成一条横带。
                     content = content.child(
-                        v_flex().w_full().gap(HUB_CARD_GAP).children(
-                            page.items
-                                .iter()
-                                .copied()
-                                .map(|entry| {
-                                    let installed_version =
-                                        self.installed_version_of(&entry.id, cx);
-                                    self.render_market_entry(
-                                        entry,
-                                        installed_version.as_deref(),
-                                        palette,
-                                        cx,
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
+                        div()
+                            .w_full()
+                            .grid()
+                            .grid_cols(MARKET_GRID_COLUMNS as u16)
+                            .gap(MARKET_GRID_GAP)
+                            .children(
+                                page.items
+                                    .iter()
+                                    .copied()
+                                    .map(|entry| {
+                                        let installed_version =
+                                            self.installed_version_of(&entry.id, cx);
+                                        self.render_market_entry(
+                                            entry,
+                                            installed_version.as_deref(),
+                                            palette,
+                                            cx,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>(),
+                            ),
                     );
                     if page.page_count > 1 {
                         let last_page = page.page_count - 1;
@@ -1689,18 +1742,19 @@ impl PluginHubView {
                         ));
                     }
                 }
-                content = content.child(div().text_size(px(11.)).text_color(palette.muted).child(
-                    format!(
-                        "索引 {} 个条目 · 更新时间 {} · 源 {}",
-                        index.plugins.len(),
-                        if index.updated_at.is_empty() {
-                            "未知"
-                        } else {
-                            index.updated_at.as_str()
-                        },
-                        self.source_url(cx)
-                    ),
-                ));
+                // 底部只留一句可读的索引元信息：时间转成易读格式，源地址不再
+                // 裸打在页脚（要看完整地址去「市场源配置」）。
+                content = content.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child(format!(
+                            "索引 {} 个条目 · 更新于 {} · 市场源可在「市场源配置」查看",
+                            index.plugins.len(),
+                            format_index_timestamp(&index.updated_at),
+                        )),
+                );
             }
         }
 
@@ -1725,6 +1779,8 @@ impl PluginHubView {
             .child(
                 h_flex()
                     .w_full()
+                    .max_w(HUB_CONTENT_MAX_WIDTH)
+                    .mx_auto()
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
@@ -1822,12 +1878,18 @@ impl Render for PluginHubView {
             // 两个标签页都能看到同一份进度。
             .when_some(queue_panel, |this, panel| {
                 this.child(
-                    div()
+                    v_flex()
                         .w_full()
                         .flex_shrink_0()
                         .px(HUB_PADDING_X)
                         .pt(px(10.))
-                        .child(panel),
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(HUB_CONTENT_MAX_WIDTH)
+                                .mx_auto()
+                                .child(panel),
+                        ),
                 )
             })
             .child(
@@ -1839,9 +1901,32 @@ impl Render for PluginHubView {
                     .px(HUB_PADDING_X)
                     .pt(px(14.))
                     .pb(px(28.))
-                    .child(body),
+                    // 大屏不再把整页内容拉成一条细长横带：内容列居中收口到
+                    // 1080px，两侧留白随窗口变宽自然增长。
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(HUB_CONTENT_MAX_WIDTH)
+                            .mx_auto()
+                            .child(body),
+                    ),
             )
     }
+}
+
+/// 卡片上的权限徽章（低饱和警示色：提示这个插件会碰到授权目录之外的东西）。
+fn permission_badge_chip(label: String, palette: &TokenPalette) -> AnyElement {
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(999.))
+        .bg(palette.warning.alpha(0.10))
+        .border_1()
+        .border_color(palette.warning.alpha(0.30))
+        .text_size(px(11.))
+        .text_color(palette.warning)
+        .child(label)
+        .into_any_element()
 }
 
 /// 已安装插件是否命中搜索串（id / 展示名 / Rail 文案 / 简介）。
@@ -2114,6 +2199,27 @@ label = "文档库"
         assert!(
             !production.contains("install_marketplace_plugin("),
             "渲染层不能直接调用阻塞的 install_marketplace_plugin"
+        );
+    }
+
+    #[test]
+    fn market_layout_is_a_two_column_grid_inside_a_capped_column() {
+        // 回归守卫：市场列表曾经是单列全宽，窗口一宽卡片就被拉成细长条；
+        // 每个配方都各自画一根进度条。这里把三条布局约束钉死。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert_eq!(super::MARKET_GRID_COLUMNS, 2);
+        assert!(production.contains(".grid_cols(MARKET_GRID_COLUMNS as u16)"));
+        assert!(production.contains("max_w(HUB_CONTENT_MAX_WIDTH)"));
+        assert!(
+            !production.contains("render_compact_install_progress"),
+            "市场卡片 / 详情页不能再画第二根进度条，进度统一交给顶部队列"
+        );
+        assert!(
+            !production.contains("查看详情"),
+            "卡片操作区只留「详情」+「安装 / 更新」，不再堆一排便按钮"
         );
     }
 }

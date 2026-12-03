@@ -1751,7 +1751,7 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
         });
     }
 
-    // 块与块之间 10px 呼吸间距，正文限定在舒适阅读宽内并水平居中。
+    // 块与块之间 10px 呼吸间距，正文限定在舒适阅读宽内。
     let body = v_flex()
         .w_full()
         .max_w(MARKDOWN_READING_WIDTH)
@@ -1759,21 +1759,21 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
         .text_size(px(MARKDOWN_BODY_SIZE))
         .line_height(relative(MARKDOWN_LINE_HEIGHT))
         .children(children);
-    let body = if wrap {
-        body.into_any_element()
+    if wrap {
+        // 只读详情（README / 说明卡）：正文贴左铺满容器。
+        //
+        // 以前这里外面还套了一层 `justify_center`，720px 的阅读列被推到卡片
+        // 正中，左边空出一大截，看起来就像整篇 README 缩进错位。
+        div().w_full().child(body).into_any_element()
     } else {
+        // 嵌入式预览保留居中的阅读列，超宽内容横向滚动。
         div()
             .id("plugin-markdown-scroll")
             .w_full()
             .overflow_x_scroll()
-            .child(body)
+            .child(h_flex().w_full().justify_center().child(body))
             .into_any_element()
-    };
-    h_flex()
-        .w_full()
-        .justify_center()
-        .child(body)
-        .into_any_element()
+    }
 }
 
 fn inline_line(text: &str, palette: &TokenPalette) -> AnyElement {

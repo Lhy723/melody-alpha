@@ -8,6 +8,7 @@
 //! （`renderer_has_no_hard_coded_colors`）同样覆盖本文件。
 
 use gpui_kit::component::{h_flex, progress::Progress, v_flex, Icon, Sizable as _, Size};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::{InstallPhase, InstallProgress, MarketplaceEntry};
 
@@ -92,26 +93,17 @@ pub fn install_progress_bar(
     .into_any_element()
 }
 
-/// 市场卡片内复用的紧凑进度行：阶段文案 + 细进度条。
-pub fn render_compact_install_progress(
-    element_id: &str,
-    progress: Option<&InstallProgress>,
-    palette: &TokenPalette,
-) -> AnyElement {
-    v_flex()
-        .w_full()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(palette.muted)
-                .child(install_phase_label(progress)),
-        )
-        .child(install_progress_bar(element_id, progress, palette))
-        .into_any_element()
+/// 下载百分比文案（`None` 表示总字节未知，界面不显示数字）。
+pub fn install_percent_label(progress: Option<&InstallProgress>) -> Option<String> {
+    progress
+        .and_then(|progress| progress.percent)
+        .map(|percent| format!("{percent:.0}%"))
 }
 
 /// 「正在安装（N）」队列面板；没有进行中任务时返回 `None`。
+///
+/// 这是全应用**唯一**的安装进度条出口：市场卡片与详情页只写阶段文案，
+/// 不再各画一根进度条（同一份进度画三遍只会让人怀疑哪根才是真的）。
 pub fn render_install_queue(
     tasks: &[ActiveInstallTask],
     palette: &TokenPalette,
@@ -122,9 +114,9 @@ pub fn render_install_queue(
     Some(
         v_flex()
             .w_full()
-            .gap(px(6.))
-            .p(px(12.))
-            .rounded(px(10.))
+            .gap(px(2.))
+            .p(px(14.))
+            .rounded(px(12.))
             .bg(palette.surface)
             .border_1()
             .border_color(palette.border)
@@ -132,32 +124,46 @@ pub fn render_install_queue(
                 h_flex()
                     .w_full()
                     .items_center()
-                    .gap(px(6.))
+                    .justify_between()
+                    .gap(px(8.))
                     .child(
-                        Icon::new(gpui_kit::assets::IconName::LoaderCircle)
-                            .with_size(px(14.))
-                            .text_color(palette.primary),
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::LoaderCircle)
+                                    .with_size(px(14.))
+                                    .text_color(palette.primary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.foreground)
+                                    .child(format!("正在安装（{}）", tasks.len())),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.foreground)
-                            .child(format!("正在安装（{}）", tasks.len())),
+                            .text_size(px(11.))
+                            .text_color(palette.muted)
+                            .child("后台下载与校验，可继续浏览"),
                     ),
             )
             .children(
                 tasks
                     .iter()
-                    .map(|task| render_queue_row(task, palette))
+                    .enumerate()
+                    .map(|(index, task)| render_queue_row(index, task, palette))
                     .collect::<Vec<_>>(),
             )
             .into_any_element(),
     )
 }
 
-/// 队列里的一行：插件名 + 目标版本 + 阶段文案 + 进度条。
-fn render_queue_row(task: &ActiveInstallTask, palette: &TokenPalette) -> AnyElement {
+/// 队列里的一行：插件名 + 动作胶囊 | 百分比 + 阶段文案，下一行是进度条。
+fn render_queue_row(index: usize, task: &ActiveInstallTask, palette: &TokenPalette) -> AnyElement {
     let action = if task.is_update {
         format!("更新至 v{}", task.version)
     } else {
@@ -165,23 +171,27 @@ fn render_queue_row(task: &ActiveInstallTask, palette: &TokenPalette) -> AnyElem
     };
     v_flex()
         .w_full()
-        .gap(px(4.))
-        .pt(px(4.))
-        .border_t_1()
-        .border_color(palette.border)
+        .gap(px(6.))
+        .pt(px(10.))
+        // 行间用细分割线，首行不画（否则标题下方多出一条悬空的线）。
+        .when(index > 0, |this| {
+            this.border_t_1().border_color(palette.border)
+        })
         .child(
             h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(px(10.))
                 .child(
                     h_flex()
                         .min_w_0()
                         .items_center()
-                        .gap(px(4.))
+                        .gap(px(6.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.foreground)
@@ -189,16 +199,39 @@ fn render_queue_row(task: &ActiveInstallTask, palette: &TokenPalette) -> AnyElem
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(999.))
+                                .bg(palette.primary.alpha(0.12))
                                 .text_size(px(11.))
                                 .text_color(palette.primary)
                                 .child(action),
                         ),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(palette.muted)
-                        .child(install_phase_label(task.progress.as_ref())),
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .when_some(
+                            install_percent_label(task.progress.as_ref()),
+                            |this, percent| {
+                                this.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.primary)
+                                        .child(percent),
+                                )
+                            },
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child(install_phase_label(task.progress.as_ref())),
+                        ),
                 ),
         )
         .child(install_progress_bar(
@@ -214,7 +247,7 @@ mod tests {
     use melody_core::plugin::MarketplaceEntry;
     use melody_core::{InstallPhase, InstallProgress};
 
-    use super::{format_bytes, install_phase_label, ActiveInstallTask};
+    use super::{format_bytes, install_percent_label, install_phase_label, ActiveInstallTask};
 
     #[test]
     fn phase_labels_cover_every_stage_and_byte_counts() {
@@ -239,6 +272,24 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn percent_labels_only_appear_when_the_total_is_known() {
+        assert_eq!(install_percent_label(None), None);
+        assert_eq!(
+            install_percent_label(Some(&InstallProgress::downloading(1024, None))),
+            None
+        );
+        assert_eq!(
+            install_percent_label(Some(&InstallProgress::downloading(512, Some(1024)))),
+            Some("50%".to_string())
+        );
+        // 校验 / 解压 / 启用这些阶段没有字节进度的百分比。
+        assert_eq!(
+            install_percent_label(Some(&InstallProgress::at_phase(InstallPhase::Verifying))),
+            None
+        );
     }
 
     #[test]

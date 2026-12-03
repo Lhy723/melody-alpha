@@ -12,7 +12,7 @@
 //! 线程在 `melody_core::plugin::spawn_readme_fetch`，渲染层只做非阻塞取件。
 //! 颜色一律走 [`TokenPalette`]，不存在任何硬编码色值。
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -262,6 +262,50 @@ fn permission_chips(permissions: &PermissionSpec) -> Vec<(String, bool)> {
 }
 
 // ---------------------------------------------------------------------------
+// 展示辅助（纯函数）
+// ---------------------------------------------------------------------------
+
+/// 分类 key → 中文展示名。
+///
+/// 索引里的 `category` 是自由字符串，仓库可能写 `knowledge` 也可能写
+/// `知识管理`；界面上只把已知的英文 key 翻成中文，未知分类原样保留，
+/// 空串归为「未分类」——任何时候都不把英文 key 裸打在卡片上。
+pub fn category_label(category: &str) -> Cow<'_, str> {
+    let trimmed = category.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("未分类");
+    }
+    match trimmed.to_lowercase().as_str() {
+        "knowledge" | "notes" | "知识管理" => Cow::Borrowed("知识管理"),
+        "productivity" | "效率工具" => Cow::Borrowed("效率工具"),
+        "assistant" | "ai" | "ai 助手" => Cow::Borrowed("AI 助手"),
+        "developer" | "dev" | "开发者" => Cow::Borrowed("开发者"),
+        _ => Cow::Borrowed(trimmed),
+    }
+}
+
+/// 索引 `updated_at` 的可读形式：`2026-01-01T00:00:00Z` → `2026-01-01 00:00`。
+///
+/// 只做展示层裁剪（去掉生硬的 `T` / 秒 / `Z` / 时区后缀），不换算时区；
+/// 空值归为「未知」，不符合 ISO 形态的字符串原样返回——一个时间戳不该让
+/// 底部元信息整块消失。
+pub fn format_index_timestamp(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return "未知".to_string();
+    }
+    let Some((date, rest)) = raw.split_once('T') else {
+        return raw.to_string();
+    };
+    match rest.get(..5) {
+        Some(minutes) if minutes.as_bytes().get(2) == Some(&b':') => {
+            format!("{date} {minutes}")
+        }
+        _ => raw.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 详情页
 // ---------------------------------------------------------------------------
 
@@ -364,6 +408,8 @@ pub fn render_market_detail(
     let actions = detail_actions(state, has_archive, installing);
 
     // ---- 返回按钮 -------------------------------------------------------
+    // 单独一行、贴左：按钮直接放进弹性列会被拉伸成整行宽，标签跟着居中，
+    // 视觉上就像「返回」跑到了页面中间。包一层行容器让它保持内容宽度贴左。
     let back = on_action.clone();
     let back_button = Button::new("plugin-detail-back")
         .ghost()
@@ -372,6 +418,7 @@ pub fn render_market_detail(
         .on_click(move |event, window, cx| {
             back(MarketDetailAction::Back, event, window, cx);
         });
+    let back_row = h_flex().w_full().justify_start().child(back_button);
 
     // ---- 主操作（安装 / 更新 + 打开） -----------------------------------
     // 「打开」与「安装 / 更新」是两个独立动作：有新版本时既能立即更新，也能
@@ -432,12 +479,12 @@ pub fn render_market_detail(
         )
     };
 
-    // ---- 头部信息卡 -----------------------------------------------------
-    let mut header = v_flex()
+    // ---- 主视觉卡：图标 / 名称 / 元信息在左，主操作收成右侧一列 ----------
+    let mut hero = v_flex()
         .w_full()
-        .gap(px(10.))
-        .p(px(16.))
-        .rounded(px(12.))
+        .gap(px(12.))
+        .p(px(18.))
+        .rounded(px(14.))
         .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
@@ -446,15 +493,15 @@ pub fn render_market_detail(
                 .w_full()
                 .items_start()
                 .justify_between()
-                .gap(px(12.))
+                .gap(px(16.))
                 .child(
                     h_flex()
                         .min_w_0()
-                        .items_center()
-                        .gap(px(10.))
+                        .items_start()
+                        .gap(px(14.))
                         .child(render_plugin_icon(
                             &PluginIconSource::for_marketplace(entry),
-                            px(34.),
+                            px(48.),
                             palette.primary,
                         ))
                         .child(
@@ -468,7 +515,7 @@ pub fn render_market_detail(
                                         .gap(px(6.))
                                         .child(
                                             div()
-                                                .text_size(px(20.))
+                                                .text_size(px(22.))
                                                 .font_semibold()
                                                 .text_color(palette.foreground)
                                                 .child(entry.name.clone()),
@@ -500,29 +547,25 @@ pub fn render_market_detail(
                                             )
                                         }),
                                 )
-                                .child(div().text_size(px(11.)).text_color(palette.muted).child(
+                                .child(div().text_size(px(12.)).text_color(palette.muted).child(
                                     format!(
-                                        "{} · {} · 分类 {}",
-                                        entry.id,
+                                        "{} · {}",
                                         if entry.author.is_empty() {
                                             "未知作者"
                                         } else {
                                             entry.author.as_str()
                                         },
-                                        if entry.category.is_empty() {
-                                            "未分类"
-                                        } else {
-                                            entry.category.as_str()
-                                        },
+                                        category_label(&entry.category),
                                     ),
                                 )),
                         ),
                 )
                 .child(
-                    h_flex()
+                    // 主操作收成一列、贴右：三个按钮不再横向堆在一起抢视觉重心。
+                    v_flex()
                         .flex_shrink_0()
-                        .items_center()
-                        .gap(px(4.))
+                        .items_end()
+                        .gap(px(6.))
                         .when_some(install_button, |this, button| this.child(button))
                         .when_some(open_button, |this, button| this.child(button))
                         .when_some(homepage_button, |this, button| this.child(button)),
@@ -530,16 +573,18 @@ pub fn render_market_detail(
         );
 
     if !entry.description.is_empty() {
-        header = header.child(
+        hero = hero.child(
             div()
-                .text_size(px(12.))
+                .w_full()
+                .text_size(px(13.))
+                .line_height(relative(1.5))
                 .text_color(palette.muted)
                 .child(entry.description.clone()),
         );
     }
 
     if !entry.tags.is_empty() {
-        header = header.child(
+        hero = hero.child(
             h_flex()
                 .w_full()
                 .flex_wrap()
@@ -559,17 +604,44 @@ pub fn render_market_detail(
         );
     }
 
-    // 安装 / 更新进行中：复用队列面板的同一套进度条（准备中 / 下载 / 校验…）。
+    // 安装 / 更新进行中：这里只留一行阶段文案。进度条只在顶部队列里出现一次，
+    // 详情页再画一根就是同一份进度画两遍。
     if installing {
-        header = header.child(install_queue::render_compact_install_progress(
-            &format!("plugin-detail-progress-{}", entry.id),
-            install_progress,
-            palette,
-        ));
+        hero = hero.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::LoaderCircle)
+                        .with_size(px(13.))
+                        .text_color(palette.primary),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.primary)
+                        .child(format!(
+                            "{} · {}",
+                            if matches!(state, MarketplaceInstallState::UpdateAvailable { .. }) {
+                                "更新中"
+                            } else {
+                                "安装中"
+                            },
+                            install_queue::install_phase_label(install_progress),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child("完整进度见顶部队列"),
+                ),
+        );
     }
 
     if let Some((message, is_error)) = notice {
-        header = header.child(
+        hero = hero.child(
             div()
                 .text_size(px(11.))
                 .text_color(if is_error {
@@ -583,7 +655,7 @@ pub fn render_market_detail(
 
     // 既没装过、索引里也没有安装包：没有任何主操作可点，给一句说明兜底。
     if !actions.can_open && actions.install_label.is_none() {
-        header = header.child(
+        hero = hero.child(
             div()
                 .text_size(px(11.))
                 .text_color(palette.muted)
@@ -596,17 +668,15 @@ pub fn render_market_detail(
     let mut permissions_card = v_flex()
         .w_full()
         .gap(px(8.))
-        .p(px(14.))
-        .rounded(px(10.))
+        .p(px(16.))
+        .rounded(px(12.))
         .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
         .child(
-            h_flex()
+            v_flex()
                 .w_full()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
+                .gap(px(2.))
                 .child(
                     div()
                         .text_size(px(14.))
@@ -736,8 +806,8 @@ pub fn render_market_detail(
     let readme_card = v_flex()
         .w_full()
         .gap(px(8.))
-        .p(px(14.))
-        .rounded(px(10.))
+        .p(px(16.))
+        .rounded(px(12.))
         .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
@@ -765,21 +835,96 @@ pub fn render_market_detail(
         )
         .child(readme_body);
 
+    // ---- 侧栏信息卡：标识 / 版本 / 作者 / 分类 / 安装包 -------------------
+    let info_row = |label: &'static str, value: String| {
+        h_flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(palette.muted)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(palette.foreground)
+                    .child(value),
+            )
+    };
+    let info_card = v_flex()
+        .w_full()
+        .gap(px(8.))
+        .p(px(16.))
+        .rounded(px(12.))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.foreground)
+                .child("插件信息"),
+        )
+        .child(info_row("标识", entry.id.clone()))
+        .child(info_row("版本", format!("v{}", entry.version)))
+        .child(info_row(
+            "作者",
+            if entry.author.is_empty() {
+                "未知作者".to_string()
+            } else {
+                entry.author.clone()
+            },
+        ))
+        .child(info_row(
+            "分类",
+            category_label(&entry.category).into_owned(),
+        ))
+        .child(info_row(
+            "安装包",
+            if has_archive {
+                "索引已提供".to_string()
+            } else {
+                "索引暂未提供".to_string()
+            },
+        ));
+
+    // ---- 正文两栏：README 主栏 + 侧栏（权限清单 / 插件信息） --------------
+    let body_columns = h_flex()
+        .w_full()
+        .items_start()
+        .gap(px(14.))
+        .child(v_flex().flex_1().min_w_0().child(readme_card))
+        .child(
+            v_flex()
+                .w(px(300.))
+                .flex_shrink_0()
+                .gap(px(14.))
+                .child(permissions_card)
+                .child(info_card),
+        );
+
     v_flex()
         .w_full()
-        .gap(px(10.))
-        .child(back_button)
-        .child(header)
-        .child(permissions_card)
-        .child(readme_card)
+        .gap(px(14.))
+        .child(back_row)
+        .child(hero)
+        .child(body_columns)
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_readme, detail_actions, pager_slots, paginate_slice, permission_chips, DetailActions,
-        MARKET_PAGE_SIZE,
+        category_label, clamp_readme, detail_actions, format_index_timestamp, pager_slots,
+        paginate_slice, permission_chips, DetailActions, MARKET_PAGE_SIZE,
     };
     use melody_core::plugin::MarketplaceInstallState;
     use melody_plugin_api::PermissionSpec;
@@ -997,5 +1142,63 @@ mod tests {
         assert!(long.starts_with(clamped));
         // 截断点必须落在字符边界上（不会切出半个 UTF-8 字符）。
         assert_eq!(clamped.len(), clamped.chars().count() * "中".len());
+    }
+
+    #[test]
+    fn category_labels_translate_known_keys_to_chinese() {
+        assert_eq!(category_label("knowledge"), "知识管理");
+        assert_eq!(category_label("notes"), "知识管理");
+        assert_eq!(category_label("productivity"), "效率工具");
+        assert_eq!(category_label("assistant"), "AI 助手");
+        assert_eq!(category_label("developer"), "开发者");
+        // 大小写 / 两侧空白不影响映射。
+        assert_eq!(category_label("  Knowledge "), "知识管理");
+        // 已经是中文的原样返回，不重复翻译。
+        assert_eq!(category_label("知识管理"), "知识管理");
+        // 空串归为「未分类」，未知分类原样展示（不丢信息、不裸英文化）。
+        assert_eq!(category_label(""), "未分类");
+        assert_eq!(category_label("   "), "未分类");
+        assert_eq!(category_label("graphics"), "graphics");
+    }
+
+    #[test]
+    fn index_timestamps_lose_their_iso_noise() {
+        assert_eq!(
+            format_index_timestamp("2026-01-01T00:00:00Z"),
+            "2026-01-01 00:00"
+        );
+        assert_eq!(
+            format_index_timestamp("2026-01-01T08:30:00+08:00"),
+            "2026-01-01 08:30"
+        );
+        assert_eq!(
+            format_index_timestamp("2026-01-01T08:30:59.123Z"),
+            "2026-01-01 08:30"
+        );
+        // 只有日期 / 空值 / 无法解析的形式：不 panic、不吞掉原信息。
+        assert_eq!(format_index_timestamp("2026-01-01"), "2026-01-01");
+        assert_eq!(format_index_timestamp(""), "未知");
+        assert_eq!(format_index_timestamp("   "), "未知");
+        assert_eq!(format_index_timestamp("昨天"), "昨天");
+        assert_eq!(format_index_timestamp("2026-01-01T"), "2026-01-01T");
+    }
+
+    #[test]
+    fn detail_page_keeps_one_progress_surface_and_a_left_aligned_back_button() {
+        // 回归守卫：详情页曾经同时画「队列进度条 + 页内进度条」两根条，还把
+        // 返回按钮直接塞进弹性列（被拉成整行、标签居中）。
+        let production = include_str!("market_detail.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let render = production
+            .split("pub fn render_market_detail")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(!render.is_empty(), "详情页渲染函数必须存在");
+        assert!(!render.contains("install_progress_bar"));
+        assert!(!render.contains("render_compact_install_progress"));
+        assert!(render.contains("back_row"));
+        assert!(render.contains("items_end"));
     }
 }
