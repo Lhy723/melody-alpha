@@ -13,7 +13,12 @@
 //!   设置子页（修改即时原子落盘并推送）。插件本身的启停 / 市场浏览在插件中心
 //!   （[`crate::plugins::hub`]）里，已经不再挂在这个设置分组下。
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -264,6 +269,9 @@ pub struct PluginCenter {
     revision: u64,
     /// 最近一次操作失败的原因（管理页顶部提示）。
     last_error: Option<String>,
+    /// 正在被安装 / 更新替换的插件：临时暂停「按配置自动恢复启用」，
+    /// 避免后台下载期间又把旧实例拉起来占住文件句柄（Windows 必需）。
+    suspended: BTreeSet<String>,
     _app_state_observation: Subscription,
 }
 
@@ -298,6 +306,7 @@ impl PluginCenter {
             plugin_notifications,
             revision: 0,
             last_error,
+            suspended: BTreeSet::new(),
             _app_state_observation: observation,
         };
         // 构造期不直接改 `AppState`（此时 `cx.new` 还没返回）：把「Path 设置项
@@ -396,11 +405,75 @@ impl PluginCenter {
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
         self.last_error = None;
         self.host.rescan();
-        let settings = self.app_state.read(cx).plugins_settings().clone();
+        let settings = self.effective_plugins_settings(cx);
         self.host.apply_enabled(&settings);
         self.revision = self.revision.wrapping_add(1);
         self.drain_plugin_notifications(cx);
         cx.notify();
+    }
+
+    /// 安装 / 更新前：停用并卸载运行中的 WASM 实例，释放文件句柄。
+    ///
+    /// 只改运行时、不动 `AppConfig::plugins`：配置里的「已启用」会被
+    /// [`Self::suspended`] 暂时压住，装完后
+    /// [`Self::finish_marketplace_install`] 重新扫描即可自动恢复。
+    pub fn suspend_for_marketplace_install(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        self.suspended.insert(plugin_id.to_string());
+        if self.host.plugin(plugin_id).is_some() {
+            self.host.set_enabled(plugin_id, false);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// 安装 / 更新结束（无论成功失败）：解除暂停并按配置恢复启停。
+    ///
+    /// 成功时新版本立刻生效；失败时旧版本被重新拉起，用户无感。
+    pub fn finish_marketplace_install(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        self.suspended.remove(plugin_id);
+        self.rescan(cx);
+    }
+
+    /// 卸载插件：停用实例 → 清理配置记录 → 删除目录 → 重新扫描。
+    ///
+    /// 必须先停用并卸载 WASM 实例（`host.set_enabled(false)` 会 `unload`），
+    /// 否则 Windows 上打开的文件句柄会让目录删不掉。
+    pub fn uninstall_plugin(
+        &mut self,
+        plugin_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.suspended.insert(plugin_id.to_string());
+        if self.host.plugin(plugin_id).is_some() {
+            self.host.set_enabled(plugin_id, false);
+        }
+
+        let mut settings = self.app_state.read(cx).plugins_settings().clone();
+        settings.forget_plugin(plugin_id);
+        self.app_state
+            .update(cx, |state, cx| state.set_plugins_settings(settings, cx));
+
+        let config_root = self.host.config_root().to_path_buf();
+        let result = melody_core::uninstall_plugin(&config_root, plugin_id)
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+
+        self.suspended.remove(plugin_id);
+        self.rescan(cx);
+        if let Err(error) = &result {
+            self.last_error = Some(error.clone());
+            cx.notify();
+        }
+        result
+    }
+
+    /// 当前生效的插件配置：剔除正在被安装/更新替换的插件。
+    fn effective_plugins_settings(&self, cx: &App) -> PluginsSettings {
+        let mut settings = self.app_state.read(cx).plugins_settings().clone();
+        if !self.suspended.is_empty() {
+            settings.enabled.retain(|id| !self.suspended.contains(id));
+        }
+        settings
     }
 
     /// 修改一个设置项：即时校验、原子落盘、推送插件，并同步 `fs` 授权根目录。
@@ -500,7 +573,7 @@ impl PluginCenter {
 
     /// 配置被外部整体替换（导入 / 恢复出厂）后按新配置恢复启停。
     fn sync_from_config(&mut self, cx: &mut Context<Self>) {
-        let settings = self.app_state.read(cx).plugins_settings().clone();
+        let settings = self.effective_plugins_settings(cx);
         let changed = self.host.apply_enabled(&settings);
         if !changed.is_empty() {
             self.revision = self.revision.wrapping_add(1);

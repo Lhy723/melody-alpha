@@ -24,6 +24,10 @@ velopack = { version = "1.2.161", optional = true }
 # 插件市场索引拉取（`https://` / `file://`）。只保留 rustls 传输，不引入
 # cookies / multipart 等宿主用不到的能力；请求始终跑在后台线程里。
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# 插件市场一键安装引擎：SHA-256 校验 + 最小化 ZIP 解包。
+# `zip` 只保留 store / deflate，不引入 bzip2 / zstd / aes 等宿主用不到的重特性。
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # macOS 走现代 UNUserNotificationCenter 后端（底层 mac-usernotifications）。
 [target.'cfg(target_os = "macos")'.dependencies]

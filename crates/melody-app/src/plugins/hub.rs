@@ -14,7 +14,7 @@
 //!
 //! 颜色一律走 `cx.theme()` / [`TokenPalette`]，不存在任何硬编码色值。
 
-use std::{sync::mpsc::TryRecvError, time::Duration};
+use std::{collections::BTreeMap, sync::mpsc::TryRecvError, time::Duration};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -31,6 +31,7 @@ use melody_core::plugin::{
     MarketplaceEntry, MarketplaceIndex, MarketplaceInstallState, RejectedPlugin,
     DEFAULT_MARKETPLACE_URL,
 };
+use melody_core::{spawn_marketplace_install, MarketplaceInstallError, MarketplaceInstallOutcome};
 
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
@@ -109,9 +110,9 @@ pub enum MarketplaceState {
     Unavailable(String),
 }
 
-/// 市场源配置区的操作回执。
+/// 一次界面操作的回执（市场源 / 安装 / 更新 / 卸载共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SourceNotice {
+struct OperationNotice {
     /// 提示文案。
     message: String,
     /// 是否是错误（错误用危险色，成功用次级文字色）。
@@ -136,9 +137,15 @@ pub struct PluginHubView {
     /// 市场源输入框。
     source_input: Entity<InputState>,
     /// 市场源配置区的操作回执。
-    source_notice: Option<SourceNotice>,
+    source_notice: Option<OperationNotice>,
     /// 后台取件的轮询任务（新的请求会取消旧的）。
     fetch_task: Option<Task<()>>,
+    /// 一键安装 / 更新中的插件（插件 id → 后台轮询任务）。
+    installing: BTreeMap<String, Task<()>>,
+    /// 每个插件最近一次安装 / 更新 / 卸载的回执（插件 id → 提示）。
+    operation_notices: BTreeMap<String, OperationNotice>,
+    /// 已安装卡片上正在等待「二次确认」的卸载目标。
+    pending_uninstall: Option<String>,
     /// 标签页 / 内容切换代次（入场动画 id 的一环）。
     generation: u64,
     /// 「打开插件页面」回调。
@@ -190,6 +197,9 @@ impl PluginHubView {
             source_input,
             source_notice: None,
             fetch_task: None,
+            installing: BTreeMap::new(),
+            operation_notices: BTreeMap::new(),
+            pending_uninstall: None,
             generation: 0,
             on_open_page,
             on_open_settings,
@@ -282,14 +292,14 @@ impl PluginHubView {
                 self.source_input.update(cx, |input, cx| {
                     input.set_value(resolved.clone(), window, cx)
                 });
-                self.source_notice = Some(SourceNotice {
+                self.source_notice = Some(OperationNotice {
                     message: format!("市场源已更新：{resolved}"),
                     is_error: false,
                 });
                 self.refresh_marketplace(cx);
             }
             Err(error) => {
-                self.source_notice = Some(SourceNotice {
+                self.source_notice = Some(OperationNotice {
                     message: error.to_string(),
                     is_error: true,
                 });
@@ -316,8 +326,177 @@ impl PluginHubView {
     }
 
     // -----------------------------------------------------------------------
+    // 一键安装 / 更新 / 卸载
+    // -----------------------------------------------------------------------
+
+    /// 某个插件是否正在后台安装 / 更新。
+    fn is_installing(&self, plugin_id: &str) -> bool {
+        self.installing.contains_key(plugin_id)
+    }
+
+    /// 启动一键安装 / 更新。
+    ///
+    /// 下载、SHA-256 校验、解压与原子落位全部在
+    /// [`spawn_marketplace_install`] 的专用后台线程里完成；渲染线程每 60ms
+    /// 非阻塞取一次结果。安装前先卸载运行中的 WASM 实例（释放文件句柄），
+    /// 结束后统一 `rescan`：成功即新版本生效，失败自动恢复旧版本。
+    fn start_marketplace_install(
+        &mut self,
+        entry: &MarketplaceEntry,
+        update: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.installing.contains_key(&entry.id) || entry.download_url.trim().is_empty() {
+            return;
+        }
+        let plugin_id = entry.id.clone();
+        let config_root = self.center.read(cx).host().config_root().to_path_buf();
+        self.center.update(cx, |center, cx| {
+            center.suspend_for_marketplace_install(&plugin_id, cx)
+        });
+        let receiver = spawn_marketplace_install(config_root, entry.clone());
+        let task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(MARKET_POLL_INTERVAL).await;
+            let received = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => Err(MarketplaceInstallError::Thread(
+                    "安装任务意外退出".to_string(),
+                )),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.installing.remove(&plugin_id);
+                view.finish_marketplace_install(plugin_id.clone(), update, received, cx);
+            });
+            break;
+        });
+        self.installing.insert(entry.id.clone(), task);
+        self.operation_notices.remove(&entry.id);
+        self.pending_uninstall = None;
+        cx.notify();
+    }
+
+    /// 后台安装结束后的收尾：重新扫描，并写入中文回执。
+    fn finish_marketplace_install(
+        &mut self,
+        plugin_id: String,
+        update: bool,
+        result: Result<MarketplaceInstallOutcome, MarketplaceInstallError>,
+        cx: &mut Context<Self>,
+    ) {
+        // 无论成败都重扫：成功让新版本生效；失败把刚才停掉的旧版本拉回来。
+        self.center.update(cx, |center, cx| {
+            center.finish_marketplace_install(&plugin_id, cx)
+        });
+        self.operation_notices.insert(
+            plugin_id,
+            match result {
+                Ok(outcome) => OperationNotice {
+                    message: format!(
+                        "{}「{}」v{} 成功{}{}",
+                        if update { "更新" } else { "安装" },
+                        outcome.plugin_id,
+                        outcome.version,
+                        if outcome.replaced {
+                            "（已替换旧版本）"
+                        } else {
+                            ""
+                        },
+                        if outcome.preserved_settings {
+                            "（已保留原设置）"
+                        } else {
+                            ""
+                        },
+                    ),
+                    is_error: false,
+                },
+                Err(error) => OperationNotice {
+                    message: error.to_string(),
+                    is_error: true,
+                },
+            },
+        );
+        cx.notify();
+    }
+
+    /// 二次确认后卸载一个插件。
+    fn confirm_uninstall(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        self.pending_uninstall = None;
+        let center = self.center.clone();
+        let result = center.update(cx, |center, cx| center.uninstall_plugin(&plugin_id, cx));
+        self.operation_notices.insert(
+            plugin_id,
+            match result {
+                Ok(()) => OperationNotice {
+                    message: "插件已卸载".to_string(),
+                    is_error: false,
+                },
+                Err(error) => OperationNotice {
+                    message: error,
+                    is_error: true,
+                },
+            },
+        );
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
     // 已安装标签页
     // -----------------------------------------------------------------------
+
+    /// 已安装卡片上的「卸载」入口：二次点击确认，避免误删。
+    ///
+    /// 第一次点击只切换到「确认卸载 / 取消」，第二次才真正停用、删除目录并
+    /// 刷新列表；`pending_uninstall` 同时只保留一个目标。
+    fn render_uninstall_controls(
+        &self,
+        plugin_id: &str,
+        button_key: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.pending_uninstall.as_deref() == Some(plugin_id) {
+            let confirm_id = SharedString::from(format!("hub-uninstall-confirm-{button_key}"));
+            let cancel_id = SharedString::from(format!("hub-uninstall-cancel-{button_key}"));
+            h_flex()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    Button::new(confirm_id)
+                        .danger()
+                        .small()
+                        .label("确认卸载")
+                        .on_click(cx.listener({
+                            let plugin_id = plugin_id.to_string();
+                            move |view, _, _, cx| view.confirm_uninstall(plugin_id.clone(), cx)
+                        })),
+                )
+                .child(
+                    Button::new(cancel_id)
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.pending_uninstall = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        } else {
+            let uninstall_id = SharedString::from(format!("hub-uninstall-{button_key}"));
+            Button::new(uninstall_id)
+                .ghost()
+                .small()
+                .label("卸载")
+                .on_click(cx.listener({
+                    let plugin_id = plugin_id.to_string();
+                    move |view, _, _, cx| {
+                        view.pending_uninstall = Some(plugin_id.clone());
+                        cx.notify();
+                    }
+                }))
+                .into_any_element()
+        }
+    }
 
     /// 一张已安装插件卡片。
     fn render_installed_card(
@@ -446,13 +625,15 @@ impl PluginHubView {
                                 .checked(enabled)
                                 .on_change({
                                     let control = control.clone();
+                                    let toggle_id = plugin_id.clone();
                                     move |checked, _, cx| {
                                         control.update(cx, |center, cx| {
-                                            center.set_enabled(&plugin_id, *checked, cx);
+                                            center.set_enabled(&toggle_id, *checked, cx);
                                         });
                                     }
                                 }),
-                            ),
+                            )
+                            .child(self.render_uninstall_controls(plugin.id(), &plugin_id, cx)),
                     ),
             );
         if !plugin.manifest.description.is_empty() {
@@ -497,6 +678,18 @@ impl PluginHubView {
                     .text_size(px(11.))
                     .text_color(palette.danger)
                     .child(format!("错误：{reason}")),
+            );
+        }
+        if let Some(notice) = self.operation_notices.get(plugin.id()) {
+            card = card.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(if notice.is_error {
+                        palette.danger
+                    } else {
+                        palette.success
+                    })
+                    .child(notice.message.clone()),
             );
         }
         card.into_any_element()
@@ -868,6 +1061,7 @@ impl PluginHubView {
         entry: &MarketplaceEntry,
         installed_version: Option<&str>,
         palette: &TokenPalette,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = install_state_for(entry, installed_version);
         let state_color = match state {
@@ -936,7 +1130,7 @@ impl PluginHubView {
                                 )
                             }),
                     )
-                    .child(self.render_market_entry_actions(entry, &state, palette)),
+                    .child(self.render_market_entry_actions(entry, &state, palette, cx)),
             );
 
         if !entry.description.is_empty() {
@@ -982,19 +1176,37 @@ impl PluginHubView {
                 }),
             ));
         }
+        if let Some(notice) = self.operation_notices.get(&entry.id) {
+            card = card.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(if notice.is_error {
+                        palette.danger
+                    } else {
+                        palette.success
+                    })
+                    .child(notice.message.clone()),
+            );
+        }
         card.into_any_element()
     }
 
     /// 市场条目右侧的操作区（按安装态分流）。
+    ///
+    /// - 未安装 + 有下载地址 → 「安装」；
+    /// - 可更新 + 有下载地址 → 「更新」；
+    /// - 执行期间按钮禁用并显示「安装中… / 更新中…」。
     fn render_market_entry_actions(
         &self,
         entry: &MarketplaceEntry,
         state: &MarketplaceInstallState,
         palette: &TokenPalette,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let plugin_id = entry.id.clone();
         let homepage = entry.homepage.clone();
-        let download_url = entry.download_url.clone();
+        let has_archive = !entry.download_url.trim().is_empty();
+        let installing = self.is_installing(&entry.id);
         let mut actions = h_flex().items_center().gap(px(4.)).child(
             div()
                 .text_size(px(11.))
@@ -1030,14 +1242,38 @@ impl PluginHubView {
                     .on_click(move |_, _, cx| cx.open_url(&homepage)),
             );
         }
-        if !download_url.trim().is_empty() {
-            // 只打开索引里声明的下载地址，宿主不在界面层做静默安装。
+
+        let update = matches!(state, MarketplaceInstallState::UpdateAvailable { .. });
+        if has_archive && !matches!(state, MarketplaceInstallState::Installed) {
+            let button_id = SharedString::from(format!("market-install-{}", entry.id));
+            let label = if installing {
+                if update {
+                    "更新中…"
+                } else {
+                    "安装中…"
+                }
+            } else if update {
+                "更新"
+            } else {
+                "安装"
+            };
+            let entry = entry.clone();
             actions = actions.child(
-                Button::new(SharedString::from(format!("market-download-{}", entry.id)))
+                Button::new(button_id)
                     .outline()
                     .small()
-                    .label("下载安装包")
-                    .on_click(move |_, _, cx| cx.open_url(&download_url)),
+                    .label(label)
+                    .when(installing, |this| this.disabled(true))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.start_marketplace_install(&entry, update, cx);
+                    })),
+            );
+        } else if !has_archive && matches!(state, MarketplaceInstallState::NotInstalled) {
+            actions = actions.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.muted)
+                    .child("索引暂未提供安装包"),
             );
         }
         actions.into_any_element()
@@ -1108,7 +1344,7 @@ impl PluginHubView {
                                         .iter()
                                         .find(|(id, _)| id == &entry.id)
                                         .map(|(_, version)| version.as_str());
-                                    self.render_market_entry(entry, installed_version, palette)
+                                    self.render_market_entry(entry, installed_version, palette, cx)
                                 })
                                 .collect::<Vec<_>>(),
                         ),
@@ -1453,6 +1689,23 @@ label = "文档库"
         assert!(
             !production.contains("load_marketplace_index("),
             "渲染层不能直接调用阻塞的 load_marketplace_index"
+        );
+    }
+
+    #[test]
+    fn marketplace_install_never_runs_on_the_render_thread() {
+        // 硬约束：下载 + 校验 + 解压可能长达 30 秒，绝不能出现在渲染路径上。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert!(
+            production.contains("spawn_marketplace_install"),
+            "一键安装必须走后台线程"
+        );
+        assert!(
+            !production.contains("install_marketplace_plugin("),
+            "渲染层不能直接调用阻塞的 install_marketplace_plugin"
         );
     }
 }

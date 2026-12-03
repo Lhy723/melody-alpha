@@ -6,6 +6,7 @@
 pub mod appearance;
 pub mod config;
 pub mod layout;
+pub mod marketplace_install;
 pub mod notification;
 pub mod plugin;
 pub mod updater;
@@ -26,6 +27,11 @@ pub use layout::{
     WindowBoundsConfig, DOCK_LAYOUT_JSON_MAX_LEN, SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MAX,
     SIDEBAR_WIDTH_MIN, WINDOW_TITLEBAR_MIN_VISIBLE_WIDTH, WINDOW_TITLEBAR_SAFE_HEIGHT,
 };
+pub use marketplace_install::{
+    install_marketplace_plugin, spawn_marketplace_install, uninstall_plugin,
+    MarketplaceInstallError, MarketplaceInstallOutcome, MARKETPLACE_DOWNLOAD_TIMEOUT,
+    MAX_PLUGIN_ARCHIVE_BYTES, MAX_PLUGIN_ARCHIVE_ENTRIES, MAX_PLUGIN_UNPACKED_BYTES,
+};
 pub use notification::{
     bundle_path_from_exe, current_bundle_path, BundleStatus, FallbackReason, NotificationBackend,
     NotificationDelivery, NotificationError, NotificationOutcome, NotificationPermission,
@@ -41,10 +47,11 @@ pub use plugin::{
     DiscoveredPlugin, ExportedCapability, MarketplaceCategory, MarketplaceEntry, MarketplaceError,
     MarketplaceIndex, MarketplaceInstallState, MarketplaceUrlError, PathError, PluginError,
     PluginScanResult, PluginSettingsStore, PluginsSettings, RejectedPlugin,
-    DEFAULT_MARKETPLACE_URL, HOST_CALLER_ID, MARKETPLACE_FETCH_TIMEOUT, MARKETPLACE_SCHEMA_VERSION,
-    MAX_AUTHORIZED_PATH_LEN, MAX_CALL_DEPTH, MAX_MARKETPLACE_INDEX_BYTES, MAX_PLUGIN_ENTRY_BYTES,
-    MAX_PLUGIN_SETTINGS_BYTES, PLUGINS_DIR_NAME, PLUGIN_MANIFEST_FILE_NAME,
-    PLUGIN_SETTINGS_FILE_NAME, PLUGIN_SETTINGS_TMP_FILE_NAME,
+    DEFAULT_MARKETPLACE_URL, HOST_CALLER_ID, LEGACY_DEFAULT_MARKETPLACE_URL,
+    MARKETPLACE_FETCH_TIMEOUT, MARKETPLACE_SCHEMA_VERSION, MAX_AUTHORIZED_PATH_LEN, MAX_CALL_DEPTH,
+    MAX_MARKETPLACE_INDEX_BYTES, MAX_PLUGIN_ENTRY_BYTES, MAX_PLUGIN_SETTINGS_BYTES,
+    PLUGINS_DIR_NAME, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SETTINGS_FILE_NAME,
+    PLUGIN_SETTINGS_TMP_FILE_NAME,
 };
 pub use updater::{
     bootstrap_velopack, create_updater, is_newer_version, PlaceholderUpdater, ReleaseInfo,

@@ -152,6 +152,11 @@ pub fn scan_plugins(config_root: &Path) -> PluginScanResult {
         };
         let package_dir = entry.path();
         let dir_name = entry.file_name().to_string_lossy().to_string();
+        // 点开头的目录是宿主自己的临时工作区（`.staging-*` / `.backup-*`），
+        // 不是插件包：静默跳过，绝不能出现在「未通过校验」列表里吓到用户。
+        if dir_name.starts_with('.') {
+            continue;
+        }
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(error) => {
@@ -559,13 +564,15 @@ impl PluginsSettings {
         Ok(())
     }
 
-    /// 插件市场索引地址：空串回退官方默认源。
+    /// 插件市场索引地址：空串与旧版默认源都解析为官方默认源。
     ///
     /// 这里只做「读」的兜底，绝不校验/改写用户填写的值：非法地址由插件
-    /// 中心在拉取时给出明确错误，而不是被静默改回默认源。
+    /// 中心在拉取时给出明确错误，而不是被静默改回默认源。旧默认源
+    /// （[`LEGACY_DEFAULT_MARKETPLACE_URL`]）会被透明迁移到
+    /// [`DEFAULT_MARKETPLACE_URL`]，用户自定义的第三方源原样返回。
     pub fn marketplace_url(&self) -> &str {
         let trimmed = self.marketplace_url.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed == LEGACY_DEFAULT_MARKETPLACE_URL {
             DEFAULT_MARKETPLACE_URL
         } else {
             trimmed
@@ -610,6 +617,30 @@ impl PluginsSettings {
             }
         }
         self.authorized_dirs = authorized;
+
+        // 旧默认源平滑迁移到官方新仓库；自定义第三方源保持原样。
+        let marketplace_url = self.marketplace_url.trim().to_string();
+        if marketplace_url.is_empty() || marketplace_url == LEGACY_DEFAULT_MARKETPLACE_URL {
+            self.marketplace_url = DEFAULT_MARKETPLACE_URL.to_string();
+        } else {
+            self.marketplace_url = marketplace_url;
+        }
+    }
+
+    /// 彻底忘掉一个插件：清理启停状态与授权目录。
+    ///
+    /// 卸载插件时调用（宿主删除目录之前），返回是否真的删除了记录。
+    /// 插件 id 非法时直接返回 `false`，绝不碰配置。
+    pub fn forget_plugin(&mut self, plugin_id: &str) -> bool {
+        if !is_valid_plugin_id(plugin_id) {
+            return false;
+        }
+        let enabled = self.enabled.len();
+        self.enabled.retain(|id| id != plugin_id);
+        let disabled = self.disabled.len();
+        self.disabled.retain(|id| id != plugin_id);
+        let authorized = self.authorized_dirs.remove(plugin_id).is_some();
+        self.enabled.len() != enabled || self.disabled.len() != disabled || authorized
     }
 }
 
@@ -653,11 +684,18 @@ pub fn path_setting_roots(manifest: &PluginManifest, values: &SettingsValues) ->
 // 插件市场索引（面向未来官方仓库的静态 JSON 协议）
 // ---------------------------------------------------------------------------
 
-/// 插件市场索引的官方默认源。
+/// 插件市场索引的官方默认源（与官方插件仓库 `Lhy723/melody-alpha-plugins` 对齐）。
 ///
 /// 仓库尚未上线时 `raw.githubusercontent.com` 会返回 404：此时插件中心展示
 /// 「市场仓库尚未上线」的引导卡，绝不伪造可下载数据。
 pub const DEFAULT_MARKETPLACE_URL: &str =
+    "https://raw.githubusercontent.com/Lhy723/melody-alpha-plugins/main/index.json";
+
+/// 历史默认源（`Lhy723/melody-plugins`）。
+///
+/// 旧版配置里保存的默认源会在读取 / 归一化时**自动迁移**到
+/// [`DEFAULT_MARKETPLACE_URL`]；用户自定义的第三方源原样保留。
+pub const LEGACY_DEFAULT_MARKETPLACE_URL: &str =
     "https://raw.githubusercontent.com/Lhy723/melody-plugins/main/index.json";
 /// 宿主当前支持的索引协议版本（更高的版本会被明确拒绝）。
 pub const MARKETPLACE_SCHEMA_VERSION: u32 = 1;
@@ -953,7 +991,7 @@ pub fn validate_marketplace_url(url: &str) -> Result<&str, MarketplaceUrlError> 
 }
 
 /// 剥掉 `file://` 前缀（大小写不敏感），返回保留原始大小写的路径部分。
-fn file_url_rest(url: &str) -> Option<&str> {
+pub(crate) fn file_url_rest(url: &str) -> Option<&str> {
     let scheme_end = FILE_URL_SCHEME.len();
     let scheme = url.get(..scheme_end)?;
     if !scheme.eq_ignore_ascii_case(FILE_URL_SCHEME) {
@@ -970,8 +1008,8 @@ fn file_url_rest(url: &str) -> Option<&str> {
 /// - 无三斜杠 Windows 绝对路径：`C:/Users/demo/index.json` / `C:\Users\...`；
 /// - Unix 绝对路径：`/tmp/index.json`。
 ///
-/// 相对路径（`relative/index.json`）与空路径返回 `None`：索引只接受绝对路径。
-fn parse_file_url_path(rest: &str) -> Option<PathBuf> {
+/// 相对路径（`relative/index.json`）与空路径返回 `None`：市场地址只接受绝对路径。
+pub(crate) fn parse_file_url_path(rest: &str) -> Option<PathBuf> {
     let without_leading_slash = rest.strip_prefix('/').unwrap_or(rest);
     let path = if cfg!(windows) && has_windows_drive_prefix(without_leading_slash) {
         // Windows 的三斜杠写法需要去掉盘符前多出来的 '/'。
@@ -2664,9 +2702,10 @@ default = true
                     fs_write: true,
                     ..PermissionSpec::default()
                 },
-                homepage: "https://github.com/Lhy723/melody-plugins".to_string(),
-                download_url: "https://github.com/Lhy723/melody-plugins/releases/notes-1.2.0.zip"
-                    .to_string(),
+                homepage: "https://github.com/Lhy723/melody-alpha-plugins".to_string(),
+                download_url:
+                    "https://github.com/Lhy723/melody-alpha-plugins/releases/notes-1.2.0.zip"
+                        .to_string(),
                 sha256: "a".repeat(64),
                 min_host_version: "0.1.0".to_string(),
             }],
@@ -2864,6 +2903,83 @@ default = true
             serde_json::json!({"marketplace_url": LOCAL_MARKETPLACE_TEST_URL}),
         )?;
         assert_eq!(custom.marketplace_url(), LOCAL_MARKETPLACE_TEST_URL);
+        Ok(())
+    }
+
+    #[test]
+    fn marketplace_default_source_matches_official_plugins_repo() {
+        assert_eq!(
+            DEFAULT_MARKETPLACE_URL,
+            "https://raw.githubusercontent.com/Lhy723/melody-alpha-plugins/main/index.json"
+        );
+        assert_eq!(
+            DEFAULT_MARKETPLACE_URL,
+            PluginsSettings::default().marketplace_url()
+        );
+
+        // 旧版默认源：读取时解析成新源，归一化时直接把字段迁移过去。
+        let mut legacy = PluginsSettings {
+            marketplace_url: LEGACY_DEFAULT_MARKETPLACE_URL.to_string(),
+            ..PluginsSettings::default()
+        };
+        assert_eq!(legacy.marketplace_url(), DEFAULT_MARKETPLACE_URL);
+        legacy.normalize();
+        assert_eq!(legacy.marketplace_url, DEFAULT_MARKETPLACE_URL);
+
+        // 旧配置（含旧默认源）从 JSON 读入后同样迁移。
+        let from_json: PluginsSettings = serde_json::from_value(serde_json::json!({
+            "marketplace_url": LEGACY_DEFAULT_MARKETPLACE_URL,
+        }))
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(from_json.marketplace_url(), DEFAULT_MARKETPLACE_URL);
+
+        // 用户自定义的第三方源绝不改写。
+        let mut custom = PluginsSettings {
+            marketplace_url: "https://example.com/index.json".to_string(),
+            ..PluginsSettings::default()
+        };
+        custom.normalize();
+        assert_eq!(custom.marketplace_url, "https://example.com/index.json");
+    }
+
+    #[test]
+    fn forget_plugin_clears_enable_state_and_authorized_dirs() -> TestResult {
+        let dir = TempDir::new()?;
+        let mut settings = PluginsSettings::default();
+        settings.enable("melody.notes")?;
+        settings.grant_dir("melody.notes", dir.path())?;
+        settings.disable("melody.other")?;
+
+        assert!(settings.forget_plugin("melody.notes"));
+        assert!(!settings.is_enabled("melody.notes"));
+        assert!(settings.authorized_dirs_for("melody.notes").is_empty());
+        assert!(!settings.enabled.contains(&"melody.notes".to_string()));
+        assert!(!settings.forget_plugin("../evil"), "非法 id 必须被拒绝");
+        Ok(())
+    }
+
+    #[test]
+    fn scan_ignores_hidden_work_directories() -> TestResult {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        write_package(
+            root,
+            "melody.good",
+            &minimal_manifest("melody.good"),
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        // 安装引擎的暂存 / 备份目录点开头：扫描必须完全无视它们。
+        fs::create_dir_all(plugins_dir(root).join(".staging-melody.good-123"))?;
+        fs::create_dir_all(plugins_dir(root).join(".backup-melody.good"))?;
+
+        let result = scan_plugins(root);
+        assert_eq!(result.ids(), vec!["melody.good"]);
+        assert!(
+            result.rejected.is_empty(),
+            "点开头的工作目录不应出现在拒绝列表：{:?}",
+            result.rejected
+        );
         Ok(())
     }
 

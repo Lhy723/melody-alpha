@@ -35,7 +35,7 @@
 
 ## 3. 插件市场静态索引协议
 
-索引是一份静态 JSON，未来直接由 `https://raw.githubusercontent.com/Lhy723/melody-plugins/main/index.json` 托管（当前仓库尚未上线，`404` 由界面优雅降级）。
+索引是一份静态 JSON，由官方插件仓库 `Lhy723/melody-alpha-plugins` 托管：`https://raw.githubusercontent.com/Lhy723/melody-alpha-plugins/main/index.json`（仓库尚未上线时 `404` 由界面优雅降级）。旧默认源 `Lhy723/melody-plugins` 会在配置读取 / 归一化时自动迁移到新地址，用户自定义的第三方源不受影响。
 
 ```json
 {
@@ -52,8 +52,8 @@
       "category": "knowledge",
       "tags": ["markdown", "笔记"],
       "permissions": { "fs_read": true, "fs_write": true, "kv": true },
-      "homepage": "https://github.com/Lhy723/melody-plugins",
-      "download_url": "https://github.com/Lhy723/melody-plugins/releases/notes-1.2.0.zip",
+      "homepage": "https://github.com/Lhy723/melody-alpha-plugins",
+      "download_url": "https://github.com/Lhy723/melody-alpha-plugins/releases/notes-1.2.0.zip",
       "sha256": "<64 hex>",
       "min_host_version": "0.1.0"
     }
@@ -63,7 +63,7 @@
 
 约定：
 
-- **纯数据**：索引里没有任何可执行内容，`download_url` / `homepage` 只是可点击入口，宿主不在界面层做静默安装；
+- **纯数据**：索引里没有任何可执行内容；`download_url` 指向安装包，宿主按 [`16-MARKETPLACE-INSTALL-SPEC.md`](16-MARKETPLACE-INSTALL-SPEC.md) 的约束做一键安装（SHA-256 校验、安全解压、原子落位），`homepage` 只是可点击入口；
 - **不可信输入**：`schema_version` 高于 `MARKETPLACE_SCHEMA_VERSION` 的索引直接拒绝；缺省 `schema_version` 视为当前版本；`id` 非法或重复的条目在 `MarketplaceIndex::normalize` 里丢弃（保留首个）；
 - **权限同构**：`permissions` 直接复用 `melody_plugin_api::PermissionSpec`，市场卡片与已安装卡片共用同一套权限徽章；
 - **分类**：`category` 是自由字符串，界面固定展示 `全部 / 知识管理 / 效率工具 / AI 助手 / 开发者` 五个胶囊，中英文（`knowledge` / `知识管理`）都认；
@@ -74,7 +74,8 @@
 | 项 | 值 |
 | --- | --- |
 | 持久化字段 | `PluginsSettings::marketplace_url`（`#[serde(default = ..)]`，旧配置零破坏迁移） |
-| 默认源 | `DEFAULT_MARKETPLACE_URL`（官方 GitHub 仓库，未上线时 404 降级） |
+| 默认源 | `DEFAULT_MARKETPLACE_URL` = `https://raw.githubusercontent.com/Lhy723/melody-alpha-plugins/main/index.json`（未上线时 404 降级） |
+| 旧默认源迁移 | `LEGACY_DEFAULT_MARKETPLACE_URL`（`Lhy723/melody-plugins`）在读取 / `normalize` 时自动换成新源，第三方源不动 |
 | 允许的协议 | `https://`、`http://127.0.0.1`、`http://localhost`、`file://`（绝对路径） |
 | 拒绝 | `javascript:` 等伪协议、任何公网明文 `http://`、`file://` 相对路径 |
 | 超时 | 8s（`MARKETPLACE_FETCH_TIMEOUT`，覆盖连接 + 读取） |
@@ -88,8 +89,8 @@
 `crates/melody-app/src/plugins/hub.rs` 的 `PluginHubView` 是**全宽主卡片**：
 
 - 顶部左侧：标题「插件中心」+ 状态概览 `已安装 X 个 · 运行中 Y 个`；右侧：胶囊 Tabs（`已安装` | `插件市场`）+「重新扫描」「打开插件目录」；
-- **已安装**：搜索过滤 + 插件卡片（图标、名称、版本、运行态徽章、简介、权限徽章、导出能力数、「打开」「设置」「重新加载」+ 启停开关）+ 故障原因与「未通过校验的目录」提示；
-- **插件市场**：搜索 + 分类胶囊 + 「刷新」+ 可展开的「市场源配置」（查看/修改 `marketplace_url`、保存并刷新、恢复默认源）；每条结果自动标注安装态（`已安装` 给「打开」、`可更新` 展示 `旧 → 新`、`未安装` 展示权限摘要与主页 / 下载入口）；
+- **已安装**：搜索过滤 + 插件卡片（图标、名称、版本、运行态徽章、简介、权限徽章、导出能力数、「打开」「设置」「重新加载」+ 启停开关 + 二次确认的「卸载」）+ 故障原因与「未通过校验的目录」提示；
+- **插件市场**：搜索 + 分类胶囊 + 「刷新」+ 可展开的「市场源配置」（查看/修改 `marketplace_url`、保存并刷新、恢复默认源）；每条结果自动标注安装态（`已安装` 给「打开」、`可更新` 展示 `旧 → 新` 并给「更新」、`未安装` 展示权限摘要与「安装」）；安装 / 更新执行期间按钮禁用并显示「安装中… / 更新中…」，结束后展示中文回执；
 - **降级**：索引 404、网络不可达或 JSON 非法时只展示引导卡（当前索引 URL、中文原因、「重试」、「配置自定义源」），不伪造任何可下载数据；
 - **零硬编码色值**：所有颜色来自 `TokenPalette` / `cx.theme()`，`renderer_has_no_hard_coded_colors` 守卫已覆盖 `hub.rs`。
 
@@ -103,4 +104,6 @@ cargo test --workspace
 codesign --verify --deep --strict "target/bundle/Melody Alpha.app"
 ```
 
-单测覆盖：Rail 上下分区（`PluginHub` / `Settings` 只在底部区）、`PluginHub` 无侧栏自动全宽且不覆盖折叠偏好、`SettingsSection::Plugins` 不再含 `SettingsEntry::Plugins` 且无设置项插件时为空、索引序列化/反序列化、安装态对比（未安装 / 已安装 / 可更新）、URL 协议校验、`file://` 本地索引加载、市场筛选与「拉取不得跑在渲染线程」的源码守卫。
+单测覆盖：Rail 上下分区（`PluginHub` / `Settings` 只在底部区）、`PluginHub` 无侧栏自动全宽且不覆盖折叠偏好、`SettingsSection::Plugins` 不再含 `SettingsEntry::Plugins` 且无设置项插件时为空、索引序列化/反序列化、安装态对比（未安装 / 已安装 / 可更新）、URL 协议校验、`file://` 本地索引加载、市场筛选与「拉取 / 安装不得跑在渲染线程」的源码守卫。
+
+一键安装 / 更新 / 卸载的协议与安全约束见 [`16-MARKETPLACE-INSTALL-SPEC.md`](16-MARKETPLACE-INSTALL-SPEC.md)。
