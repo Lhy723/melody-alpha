@@ -27,9 +27,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::plugin::{
-    install_state_for, spawn_marketplace_fetch, DiscoveredPlugin, MarketplaceCategory,
-    MarketplaceEntry, MarketplaceIndex, MarketplaceInstallState, RejectedPlugin,
-    DEFAULT_MARKETPLACE_URL,
+    derive_readme_candidates, install_state_for, spawn_marketplace_fetch, spawn_readme_fetch,
+    DiscoveredPlugin, MarketplaceCategory, MarketplaceEntry, MarketplaceIndex,
+    MarketplaceInstallState, RejectedPlugin, DEFAULT_MARKETPLACE_URL,
 };
 use melody_core::{
     spawn_marketplace_install_with_progress, InstallEvent, MarketplaceInstallError,
@@ -43,6 +43,10 @@ use crate::plugins::icon_asset::{
 };
 use crate::plugins::install_queue::{self, ActiveInstallTask};
 use crate::plugins::manager::PluginStatus;
+use crate::plugins::market_detail::{
+    paginate_slice, render_market_detail, render_market_pager, MarketDetailAction,
+    MarketDetailView, ReadmeState, MARKET_PAGE_SIZE,
+};
 use crate::plugins::pages::{
     permission_badges, status_badge, OpenPluginPage, OpenPluginSettings, PluginCenter,
 };
@@ -139,6 +143,14 @@ pub struct PluginHubView {
     market_search: Entity<InputState>,
     /// 市场分类筛选。
     market_category: MarketplaceCategory,
+    /// 市场列表当前页（0 起；搜索 / 分类 / 刷新会回到第 1 页）。
+    market_page: usize,
+    /// 当前打开的插件详情（`None` 表示停留在市场列表）。
+    selected_market_plugin: Option<String>,
+    /// README 内存缓存（插件 id → 加载状态），避免来回进出详情页重复请求。
+    readme_cache: BTreeMap<String, ReadmeState>,
+    /// README 后台拉取的轮询任务（详情页同一时间只有一个）。
+    readme_task: Option<Task<()>>,
     /// 市场状态。
     market: MarketplaceState,
     /// 「市场源配置」区是否展开。
@@ -197,9 +209,14 @@ impl PluginHubView {
                 .default_value(source_url)
         });
         let mut searches = Vec::new();
-        for search in [&installed_search, &market_search, &source_input] {
+        for search in [&installed_search, &source_input] {
             searches.push(cx.subscribe(search, |_, _, _: &InputEvent, cx| cx.notify()));
         }
+        // 市场搜索词一变就回到第 1 页：否则用户会在「第 3 页」看到空结果。
+        searches.push(cx.subscribe(&market_search, |view, _, _: &InputEvent, cx| {
+            view.market_page = 0;
+            cx.notify();
+        }));
         Self {
             app_state,
             center,
@@ -207,6 +224,10 @@ impl PluginHubView {
             installed_search,
             market_search,
             market_category: MarketplaceCategory::All,
+            market_page: 0,
+            selected_market_plugin: None,
+            readme_cache: BTreeMap::new(),
+            readme_task: None,
             market: MarketplaceState::default(),
             source_expanded: false,
             source_input,
@@ -234,6 +255,10 @@ impl PluginHubView {
         }
         self.tab = next;
         self.generation = self.generation.wrapping_add(1);
+        // 离开市场页时收起详情：回来先看到列表（README 缓存保留，下次秒开）。
+        if next == HubTab::Installed {
+            self.selected_market_plugin = None;
+        }
         // 第一次进入市场页才拉索引：用户不打开市场就不会发起任何网络请求。
         if next == HubTab::Marketplace && matches!(self.market, MarketplaceState::Idle) {
             self.refresh_marketplace(cx);
@@ -251,6 +276,8 @@ impl PluginHubView {
             return;
         }
         self.market_category = category;
+        // 分类一变就回到第 1 页：新筛选结果的条数通常和旧页不匹配。
+        self.market_page = 0;
         cx.notify();
     }
 
@@ -292,6 +319,9 @@ impl PluginHubView {
             .marketplace_url()
             .to_string();
         self.market = MarketplaceState::Loading;
+        // 索引换了一份：回到列表第一页，避免旧页码 / 旧详情指向已下架的条目。
+        self.market_page = 0;
+        self.selected_market_plugin = None;
         cx.notify();
         let receiver = spawn_marketplace_fetch(url);
         self.fetch_task = Some(cx.spawn(async move |this, cx| loop {
@@ -367,6 +397,150 @@ impl PluginHubView {
             .plugins_settings()
             .marketplace_url()
             .to_string()
+    }
+
+    // -----------------------------------------------------------------------
+    // 分页与插件详情
+    // -----------------------------------------------------------------------
+
+    /// 本地已安装版本（没有安装返回 `None`）。
+    fn installed_version_of(&self, plugin_id: &str, cx: &App) -> Option<String> {
+        self.center
+            .read(cx)
+            .host()
+            .plugins()
+            .iter()
+            .find(|plugin| plugin.id() == plugin_id)
+            .map(|plugin| plugin.manifest.version.clone())
+    }
+
+    /// 当前详情页对应的市场条目（索引刷新 / 下架后自动失效）。
+    fn selected_market_entry(&self) -> Option<MarketplaceEntry> {
+        let plugin_id = self.selected_market_plugin.as_deref()?;
+        match &self.market {
+            MarketplaceState::Ready(index) => index.find(plugin_id).cloned(),
+            _ => None,
+        }
+    }
+
+    /// 打开某个市场条目的详情页，并按需懒加载 README。
+    ///
+    /// 只有用户真正点开详情页才发起网络请求；已经缓存过的插件直接命中内存，
+    /// 来回进出不会重复拉取。
+    fn select_market_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        self.selected_market_plugin = Some(plugin_id.clone());
+        if self.readme_cache.contains_key(&plugin_id) {
+            cx.notify();
+            return;
+        }
+        let candidates = match &self.market {
+            MarketplaceState::Ready(index) => index
+                .find(&plugin_id)
+                .map(derive_readme_candidates)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.start_readme_fetch(plugin_id, candidates, cx);
+    }
+
+    /// 启动 README 后台拉取。
+    ///
+    /// 真正的 I/O 在 [`spawn_readme_fetch`] 的专用线程里跑（8 秒超时、512 KiB
+    /// 上限），渲染线程只做 60ms 一次的非阻塞 `try_recv`。
+    fn start_readme_fetch(
+        &mut self,
+        plugin_id: String,
+        candidates: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if candidates.is_empty() {
+            self.readme_cache.insert(
+                plugin_id,
+                ReadmeState::Unavailable("该插件未提供仓库说明（README）地址".to_string()),
+            );
+            cx.notify();
+            return;
+        }
+        self.readme_cache
+            .insert(plugin_id.clone(), ReadmeState::Loading);
+        let receiver = spawn_readme_fetch(candidates);
+        self.readme_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(MARKET_POLL_INTERVAL).await;
+            let received = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => Err("README 拉取任务意外退出".to_string()),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.readme_cache.insert(
+                    plugin_id.clone(),
+                    match received {
+                        Ok(text) => ReadmeState::Ready(text),
+                        Err(error) => ReadmeState::Unavailable(error),
+                    },
+                );
+                cx.notify();
+            });
+            break;
+        }));
+        cx.notify();
+    }
+
+    /// 「重试」：丢弃缓存后重新推导候选并拉取。
+    fn retry_readme(&mut self, cx: &mut Context<Self>) {
+        let Some(plugin_id) = self.selected_market_plugin.clone() else {
+            return;
+        };
+        self.readme_cache.remove(&plugin_id);
+        let candidates = match &self.market {
+            MarketplaceState::Ready(index) => index
+                .find(&plugin_id)
+                .map(derive_readme_candidates)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.start_readme_fetch(plugin_id, candidates, cx);
+    }
+
+    /// 详情页上的操作意图（返回 / 安装 / 打开 / 主页 / 重试 README）。
+    fn on_market_detail_action(
+        &mut self,
+        action: MarketDetailAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            MarketDetailAction::Back => {
+                self.selected_market_plugin = None;
+                cx.notify();
+            }
+            MarketDetailAction::Install => {
+                let Some(entry) = self.selected_market_entry() else {
+                    return;
+                };
+                let installed = self.installed_version_of(&entry.id, cx);
+                let update = matches!(
+                    install_state_for(&entry, installed.as_deref()),
+                    MarketplaceInstallState::UpdateAvailable { .. }
+                );
+                self.start_marketplace_install(&entry, update, cx);
+            }
+            MarketDetailAction::Open => {
+                let Some(plugin_id) = self.selected_market_plugin.clone() else {
+                    return;
+                };
+                (self.on_open_page)(&plugin_id, window, cx);
+            }
+            MarketDetailAction::Homepage => {
+                let Some(entry) = self.selected_market_entry() else {
+                    return;
+                };
+                if !entry.homepage.trim().is_empty() {
+                    cx.open_url(&entry.homepage);
+                }
+            }
+            MarketDetailAction::RetryReadme => self.retry_readme(cx),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1179,11 +1353,20 @@ impl PluginHubView {
                             .gap(px(4.))
                             .child(render_plugin_icon(&icon_source, px(16.), palette.primary))
                             .child(
+                                // 点标题进详情：和右侧「详情」按钮是同一条路径。
                                 div()
+                                    .id(SharedString::from(format!("market-title-{}", entry.id)))
+                                    .cursor_pointer()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.foreground)
-                                    .child(entry.name.clone()),
+                                    .child(entry.name.clone())
+                                    .on_click(cx.listener({
+                                        let plugin_id = entry.id.clone();
+                                        move |view, _, _, cx| {
+                                            view.select_market_plugin(plugin_id.clone(), cx)
+                                        }
+                                    })),
                             )
                             .child(
                                 div()
@@ -1309,6 +1492,17 @@ impl PluginHubView {
                 }),
         );
 
+        let detail_plugin_id = entry.id.clone();
+        actions = actions.child(
+            Button::new(SharedString::from(format!("market-detail-{}", entry.id)))
+                .ghost()
+                .small()
+                .label("查看详情")
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.select_market_plugin(detail_plugin_id.clone(), cx)
+                })),
+        );
+
         match state {
             MarketplaceInstallState::NotInstalled => {}
             MarketplaceInstallState::Installed
@@ -1402,15 +1596,45 @@ impl PluginHubView {
                 content = content.child(self.render_marketplace_unavailable(reason, palette, cx));
             }
             MarketplaceState::Ready(index) => {
+                // 详情页优先：选中的条目还在索引里就整页渲染详情（自带返回按钮）。
+                if let Some(entry) = self
+                    .selected_market_plugin
+                    .as_deref()
+                    .and_then(|plugin_id| index.find(plugin_id))
+                {
+                    let installed = self.installed_version_of(&entry.id, cx);
+                    let readme = self
+                        .readme_cache
+                        .get(&entry.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let detail = MarketDetailView {
+                        entry,
+                        state: install_state_for(entry, installed.as_deref()),
+                        installing: self.is_installing(&entry.id),
+                        install_progress: self
+                            .installing
+                            .get(&entry.id)
+                            .and_then(|task| task.progress.as_ref()),
+                        notice: self
+                            .operation_notices
+                            .get(&entry.id)
+                            .map(|notice| (notice.message.as_str(), notice.is_error)),
+                        readme: &readme,
+                    };
+                    let page = cx.entity().downgrade();
+                    let on_action = move |action: MarketDetailAction,
+                                          _: &ClickEvent,
+                                          window: &mut Window,
+                                          cx: &mut App| {
+                        let _ = page.update(cx, |view, cx| {
+                            view.on_market_detail_action(action, window, cx)
+                        });
+                    };
+                    return render_market_detail(detail, palette, on_action);
+                }
+
                 let query = self.market_search.read(cx).value().to_string();
-                let installed: Vec<(String, String)> = self
-                    .center
-                    .read(cx)
-                    .host()
-                    .plugins()
-                    .iter()
-                    .map(|plugin| (plugin.id().to_string(), plugin.manifest.version.clone()))
-                    .collect();
                 let visible = filter_marketplace(&index.plugins, &query, self.market_category);
                 if visible.is_empty() {
                     content = content.child(
@@ -1426,20 +1650,44 @@ impl PluginHubView {
                             }),
                     );
                 } else {
+                    let page = paginate_slice(&visible, self.market_page, MARKET_PAGE_SIZE);
                     content = content.child(
                         v_flex().w_full().gap(HUB_CARD_GAP).children(
-                            visible
-                                .into_iter()
+                            page.items
+                                .iter()
+                                .copied()
                                 .map(|entry| {
-                                    let installed_version = installed
-                                        .iter()
-                                        .find(|(id, _)| id == &entry.id)
-                                        .map(|(_, version)| version.as_str());
-                                    self.render_market_entry(entry, installed_version, palette, cx)
+                                    let installed_version =
+                                        self.installed_version_of(&entry.id, cx);
+                                    self.render_market_entry(
+                                        entry,
+                                        installed_version.as_deref(),
+                                        palette,
+                                        cx,
+                                    )
                                 })
                                 .collect::<Vec<_>>(),
                         ),
                     );
+                    if page.page_count > 1 {
+                        let last_page = page.page_count - 1;
+                        let pager = cx.entity().downgrade();
+                        let on_page =
+                            move |target: usize, _: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let _ = pager.update(cx, |view, cx| {
+                                    view.market_page = target.min(last_page);
+                                    cx.notify();
+                                });
+                            };
+                        content = content.child(render_market_pager(
+                            "plugin-market-pager",
+                            page.page,
+                            page.page_count,
+                            visible.len(),
+                            palette,
+                            on_page,
+                        ));
+                    }
                 }
                 content = content.child(div().text_size(px(11.)).text_color(palette.muted).child(
                     format!(
@@ -1799,6 +2047,23 @@ label = "文档库"
         assert!(
             !production.contains("load_marketplace_index("),
             "渲染层不能直接调用阻塞的 load_marketplace_index"
+        );
+    }
+
+    #[test]
+    fn marketplace_readme_never_runs_on_the_render_thread() {
+        // 硬约束：README 拉取（最长 8 秒）只在点开详情页时触发，必须走后台线程。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert!(
+            production.contains("spawn_readme_fetch"),
+            "README 必须走后台线程拉取"
+        );
+        assert!(
+            !production.contains("load_readme("),
+            "渲染层不能直接调用阻塞的 load_readme"
         );
     }
 

@@ -17,11 +17,13 @@
 //!   运行时管理 + 插件市场（可配置静态索引源，后台拉取）；
 //! - [`install_queue`]：安装 / 更新任务的进度队列与进度条（纯渲染，无 I/O）；
 //! - [`icon_asset`]：插件图标的统一渲染入口（内置语义图标 / 包内自定义
-//!   `.svg`·`.png` / 市场远程图标 + 后台缓存）。
+//!   `.svg`·`.png` / 市场远程图标 + 后台缓存）；
+//! - [`market_detail`]：插件市场的分页切片与插件详情页（懒加载仓库 README）。
 
 pub mod hub;
 pub mod icon_asset;
 pub mod install_queue;
 pub mod manager;
+pub mod market_detail;
 pub mod pages;
 pub mod renderer;

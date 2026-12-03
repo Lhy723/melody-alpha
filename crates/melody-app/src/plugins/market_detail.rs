@@ -1,0 +1,882 @@
+//! 插件市场：分页切片 + 应用内插件详情页。
+//!
+//! 拆成独立模块的两块职责：
+//!
+//! - [`paginate_slice`] / [`render_market_pager`]：市场列表按页渲染，避免插件
+//!   增多后一次性构建全部卡片（每页 [`MARKET_PAGE_SIZE`] 条）；
+//! - [`render_market_detail`]：点开任意市场卡片后的详情视图：图标 / 版本 /
+//!   作者 / 分类 / 标签、权限清单（写入 / 执行 / 联网高亮）、主操作按钮，以及
+//!   懒加载的仓库说明（README）。
+//!
+//! README 的**网络拉取不在这里**：详情页只消费 [`ReadmeState`]，真正的后台
+//! 线程在 `melody_core::plugin::spawn_readme_fetch`，渲染层只做非阻塞取件。
+//! 颜色一律走 [`TokenPalette`]，不存在任何硬编码色值。
+
+use std::rc::Rc;
+
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex, Disableable as _, Icon, Sizable as _, StyledExt as _,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use melody_core::plugin::{MarketplaceEntry, MarketplaceInstallState};
+use melody_core::InstallProgress;
+use melody_plugin_api::PermissionSpec;
+
+use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
+use crate::plugins::install_queue;
+use crate::plugins::renderer::{render_markdown_readonly, TokenPalette};
+
+/// 市场列表每页条目数（默认分页大小）。
+pub const MARKET_PAGE_SIZE: usize = 12;
+
+/// README 渲染上限（字符数）：超出部分截断并提示。
+///
+/// 512 KiB 的 Markdown 每帧完整解析会拖慢渲染线程；详情页只展示前 12 万
+/// 字符，足够覆盖正常 README，又不会让滚动掉帧。
+const MAX_README_DISPLAY_CHARS: usize = 120_000;
+
+// ---------------------------------------------------------------------------
+// 分页切片（纯函数）
+// ---------------------------------------------------------------------------
+
+/// 一页切片：归一化后的页码（0 起）、总页数与当页条目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageSlice<'a, T> {
+    /// 归一化后的页码（0 起，永远落在 `0..page_count`）。
+    pub page: usize,
+    /// 总页数（空列表也至少 1 页，界面上不会出现「第 1 / 0 页」）。
+    pub page_count: usize,
+    /// 当页条目。
+    pub items: &'a [T],
+}
+
+/// 把任意条目列表切成第 `page` 页（`page_size` 条/页）。
+///
+/// - `page` 越界时夹到最后一页，调用方不需要自己处理索引边界；
+/// - `page_size == 0` 按 1 条/页处理，绝不除零。
+pub fn paginate_slice<T>(items: &[T], page: usize, page_size: usize) -> PageSlice<'_, T> {
+    let page_size = page_size.max(1);
+    let page_count = if items.is_empty() {
+        1
+    } else {
+        items.len().div_ceil(page_size)
+    };
+    let page = page.min(page_count.saturating_sub(1));
+    let start = page * page_size;
+    let end = (start + page_size).min(items.len());
+    let window = if start < end { &items[start..end] } else { &[] };
+    PageSlice {
+        page,
+        page_count,
+        items: window,
+    }
+}
+
+/// 页码切换回调：`(目标页码, 事件, 窗口, App)`。
+type PageHandler = Rc<dyn Fn(usize, &ClickEvent, &mut Window, &mut App)>;
+
+/// 分页器上要展示的页码（`None` 表示省略号）。
+///
+/// 页数不多（≤ 7）时全部展示；否则固定首末页 + 当前页左右各一页，中间用
+/// 省略号收口，避免几十个页码按钮把工具栏撑爆。
+fn pager_slots(page: usize, page_count: usize) -> Vec<Option<usize>> {
+    if page_count <= 7 {
+        return (0..page_count).map(Some).collect();
+    }
+    let last = page_count - 1;
+    let mut slots = vec![Some(0)];
+    let start = page.saturating_sub(1).max(1);
+    let end = (page + 1).min(last.saturating_sub(1));
+    if start > 1 {
+        slots.push(None);
+    }
+    for p in start..=end {
+        slots.push(Some(p));
+    }
+    if end + 1 < last {
+        slots.push(None);
+    }
+    slots.push(Some(last));
+    slots
+}
+
+/// 分页条：左侧「第 x / y 页 · 共 n 个插件」，右侧页码 + 上一页 / 下一页。
+///
+/// `on_page` 由插件中心注入（弱实体回调），本模块不持有任何视图状态。
+pub fn render_market_pager(
+    id_prefix: &str,
+    page: usize,
+    page_count: usize,
+    total_items: usize,
+    palette: &TokenPalette,
+    on_page: impl Fn(usize, &ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let on_page: PageHandler = Rc::new(on_page);
+    let at_first = page == 0;
+    let at_last = page + 1 >= page_count;
+
+    let prev_handler = on_page.clone();
+    let prev_button = Button::new(SharedString::from(format!("{id_prefix}-prev")))
+        .ghost()
+        .small()
+        .label("上一页")
+        .disabled(at_first)
+        .on_click(move |event, window, cx| {
+            prev_handler(page.saturating_sub(1), event, window, cx);
+        });
+    let next_handler = on_page.clone();
+    let next_button = Button::new(SharedString::from(format!("{id_prefix}-next")))
+        .ghost()
+        .small()
+        .label("下一页")
+        .disabled(at_last)
+        .on_click(move |event, window, cx| {
+            next_handler(page.saturating_add(1), event, window, cx);
+        });
+
+    let number_buttons = pager_slots(page, page_count)
+        .into_iter()
+        .map(|slot| match slot {
+            Some(target) => {
+                let handler = on_page.clone();
+                let selected = target == page;
+                Button::new(SharedString::from(format!("{id_prefix}-page-{target}")))
+                    .small()
+                    .when(selected, |this| this.primary())
+                    .when(!selected, |this| this.ghost())
+                    .label(SharedString::from(format!("{}", target + 1)))
+                    .on_click(move |event, window, cx| {
+                        handler(target, event, window, cx);
+                    })
+                    .into_any_element()
+            }
+            None => div()
+                .px(px(4.))
+                .text_size(px(11.))
+                .text_color(palette.muted)
+                .child("…")
+                .into_any_element(),
+        })
+        .collect::<Vec<_>>();
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .pt(px(2.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(palette.muted)
+                .child(format!(
+                    "第 {} / {} 页 · 共 {} 个插件",
+                    page + 1,
+                    page_count,
+                    total_items
+                )),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(2.))
+                .children(number_buttons)
+                .child(prev_button)
+                .child(next_button),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// 详情页数据
+// ---------------------------------------------------------------------------
+
+/// README 的加载状态（内存缓存里按插件 id 存一份）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ReadmeState {
+    /// 还没有发起拉取（选中详情页的瞬间就会切到 [`Self::Loading`]）。
+    #[default]
+    Idle,
+    /// 后台线程正在拉取。
+    Loading,
+    /// 拉取成功：原始 Markdown。
+    Ready(String),
+    /// 没有可用地址 / 拉取失败：参数是中文原因。
+    Unavailable(String),
+}
+
+/// 详情页操作回传闭包（与 `Button::on_click` 同签名，只是多带一个动作参数）。
+type DetailActionHandler = Rc<dyn Fn(MarketDetailAction, &ClickEvent, &mut Window, &mut App)>;
+
+/// 详情页上的操作意图（由插件中心统一解释成安装 / 打开 / 返回等动作）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketDetailAction {
+    /// 返回市场列表。
+    Back,
+    /// 安装或更新（有无更新由当前安装态决定）。
+    Install,
+    /// 打开插件页面（仅已安装时可点）。
+    Open,
+    /// 用浏览器打开主页。
+    Homepage,
+    /// 重新拉取仓库说明。
+    RetryReadme,
+}
+
+// ---------------------------------------------------------------------------
+// 权限清单
+// ---------------------------------------------------------------------------
+
+/// 把权限声明拆成 `(文案, 是否高风险)`：写入 / 执行 / 联网高亮。
+fn permission_chips(permissions: &PermissionSpec) -> Vec<(String, bool)> {
+    let mut chips = Vec::new();
+    if permissions.fs_read {
+        chips.push(("读取授权目录".to_string(), false));
+    }
+    if permissions.fs_write {
+        chips.push(("写入授权目录".to_string(), true));
+    }
+    if permissions.process_exec {
+        chips.push(("执行命令".to_string(), true));
+    }
+    for domain in &permissions.http_domains {
+        chips.push((format!("联网：{domain}"), true));
+    }
+    if permissions.kv {
+        chips.push(("键值存储".to_string(), false));
+    }
+    if permissions.notifications {
+        chips.push(("发送通知".to_string(), false));
+    }
+    if permissions.allows_any_bus_target() {
+        chips.push(("调用任意插件能力".to_string(), false));
+    } else if !permissions.bus_invoke.is_empty() {
+        chips.push((
+            format!("调用 {} 个插件能力", permissions.bus_invoke.len()),
+            false,
+        ));
+    }
+    chips
+}
+
+// ---------------------------------------------------------------------------
+// 详情页
+// ---------------------------------------------------------------------------
+
+/// README 截断（按字符边界，不会切坏多字节字符）。
+fn clamp_readme(text: &str) -> (&str, bool) {
+    match text.char_indices().nth(MAX_README_DISPLAY_CHARS) {
+        Some((index, _)) => (&text[..index], true),
+        None => (text, false),
+    }
+}
+
+/// 详情页渲染所需的全部快照（参数多了以后收成一个结构体，读起来更清楚）。
+pub struct MarketDetailView<'a> {
+    /// 市场条目（索引里的那一份）。
+    pub entry: &'a MarketplaceEntry,
+    /// 相对本地安装态的对比结果。
+    pub state: MarketplaceInstallState,
+    /// 是否正在后台安装 / 更新。
+    pub installing: bool,
+    /// 最近一次安装进度（还没上报时为 `None`，显示「准备中…」）。
+    pub install_progress: Option<&'a InstallProgress>,
+    /// 最近一次安装 / 更新的回执。
+    pub notice: Option<(&'a str, bool)>,
+    /// README 的加载状态（来自插件的内存缓存）。
+    pub readme: &'a ReadmeState,
+}
+
+/// 渲染应用内插件详情页。
+///
+/// `on_action` 统一回传 [`MarketDetailAction`]，把「返回 / 安装 / 打开 /
+/// 浏览器打开 / 重试 README」全部交给插件中心处理，本模块不直接触碰网络与
+/// 插件运行时。
+pub fn render_market_detail(
+    view: MarketDetailView<'_>,
+    palette: &TokenPalette,
+    on_action: impl Fn(MarketDetailAction, &ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let MarketDetailView {
+        entry,
+        state,
+        installing,
+        install_progress,
+        notice,
+        readme,
+    } = view;
+    let state = &state;
+    let on_action: DetailActionHandler = Rc::new(on_action);
+
+    let state_color = match state {
+        MarketplaceInstallState::NotInstalled => palette.muted,
+        MarketplaceInstallState::Installed => palette.success,
+        MarketplaceInstallState::UpdateAvailable { .. } => palette.primary,
+    };
+    let version_change = match state {
+        MarketplaceInstallState::UpdateAvailable {
+            installed,
+            available,
+        } => Some(format!("{installed} → {available}")),
+        _ => None,
+    };
+    let has_archive = !entry.download_url.trim().is_empty();
+    let can_install = has_archive && !matches!(state, MarketplaceInstallState::Installed);
+    let can_open = !matches!(state, MarketplaceInstallState::NotInstalled);
+
+    // ---- 返回按钮 -------------------------------------------------------
+    let back = on_action.clone();
+    let back_button = Button::new("plugin-detail-back")
+        .ghost()
+        .small()
+        .label("← 返回市场")
+        .on_click(move |event, window, cx| {
+            back(MarketDetailAction::Back, event, window, cx);
+        });
+
+    // ---- 主操作（打开 / 安装 / 更新） -----------------------------------
+    let primary_action: Option<AnyElement> = if can_open {
+        let open = on_action.clone();
+        Some(
+            Button::new(SharedString::from(format!(
+                "plugin-detail-open-{}",
+                entry.id
+            )))
+            .primary()
+            .small()
+            .label("打开")
+            .on_click(move |event, window, cx| {
+                open(MarketDetailAction::Open, event, window, cx);
+            })
+            .into_any_element(),
+        )
+    } else if can_install {
+        let update = matches!(state, MarketplaceInstallState::UpdateAvailable { .. });
+        let install = on_action.clone();
+        let label = if installing {
+            if update {
+                "更新中…"
+            } else {
+                "安装中…"
+            }
+        } else if update {
+            "更新"
+        } else {
+            "安装"
+        };
+        Some(
+            Button::new(SharedString::from(format!(
+                "plugin-detail-install-{}",
+                entry.id
+            )))
+            .primary()
+            .small()
+            .label(label)
+            .disabled(installing)
+            .on_click(move |event, window, cx| {
+                install(MarketDetailAction::Install, event, window, cx);
+            })
+            .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    // ---- 主页 -----------------------------------------------------------
+    let homepage_button: Option<AnyElement> = if entry.homepage.trim().is_empty() {
+        None
+    } else {
+        let homepage = on_action.clone();
+        Some(
+            Button::new(SharedString::from(format!(
+                "plugin-detail-home-{}",
+                entry.id
+            )))
+            .outline()
+            .small()
+            .label("浏览器打开主页")
+            .on_click(move |event, window, cx| {
+                homepage(MarketDetailAction::Homepage, event, window, cx);
+            })
+            .into_any_element(),
+        )
+    };
+
+    // ---- 头部信息卡 -----------------------------------------------------
+    let mut header = v_flex()
+        .w_full()
+        .gap(px(10.))
+        .p(px(16.))
+        .rounded(px(12.))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(render_plugin_icon(
+                            &PluginIconSource::for_marketplace(entry),
+                            px(34.),
+                            palette.primary,
+                        ))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap(px(3.))
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(20.))
+                                                .font_semibold()
+                                                .text_color(palette.foreground)
+                                                .child(entry.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.muted)
+                                                .child(format!("v{}", entry.version)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(999.))
+                                                .bg(state_color.alpha(0.12))
+                                                .border_1()
+                                                .border_color(state_color.alpha(0.35))
+                                                .text_size(px(11.))
+                                                .text_color(state_color)
+                                                .child(state.label()),
+                                        )
+                                        .when_some(version_change, |this, change| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.primary)
+                                                    .child(change),
+                                            )
+                                        }),
+                                )
+                                .child(div().text_size(px(11.)).text_color(palette.muted).child(
+                                    format!(
+                                        "{} · {} · 分类 {}",
+                                        entry.id,
+                                        if entry.author.is_empty() {
+                                            "未知作者"
+                                        } else {
+                                            entry.author.as_str()
+                                        },
+                                        if entry.category.is_empty() {
+                                            "未分类"
+                                        } else {
+                                            entry.category.as_str()
+                                        },
+                                    ),
+                                )),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.))
+                        .when_some(primary_action, |this, button| this.child(button))
+                        .when_some(homepage_button, |this, button| this.child(button)),
+                ),
+        );
+
+    if !entry.description.is_empty() {
+        header = header.child(
+            div()
+                .text_size(px(12.))
+                .text_color(palette.muted)
+                .child(entry.description.clone()),
+        );
+    }
+
+    if !entry.tags.is_empty() {
+        header = header.child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .children(entry.tags.iter().map(|tag| {
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(999.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child(tag.clone())
+                })),
+        );
+    }
+
+    // 安装 / 更新进行中：复用队列面板的同一套进度条（准备中 / 下载 / 校验…）。
+    if installing {
+        header = header.child(install_queue::render_compact_install_progress(
+            &format!("plugin-detail-progress-{}", entry.id),
+            install_progress,
+            palette,
+        ));
+    }
+
+    if let Some((message, is_error)) = notice {
+        header = header.child(
+            div()
+                .text_size(px(11.))
+                .text_color(if is_error {
+                    palette.danger
+                } else {
+                    palette.success
+                })
+                .child(message.to_string()),
+        );
+    }
+
+    if !can_install && !can_open && entry.download_url.trim().is_empty() {
+        header = header.child(
+            div()
+                .text_size(px(11.))
+                .text_color(palette.muted)
+                .child("索引暂未提供安装包，暂时只能通过仓库主页了解该插件。"),
+        );
+    }
+
+    // ---- 权限清单 -------------------------------------------------------
+    let chips = permission_chips(&entry.permissions);
+    let mut permissions_card = v_flex()
+        .w_full()
+        .gap(px(8.))
+        .p(px(14.))
+        .rounded(px(10.))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.foreground)
+                        .child("权限清单"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child("写入 / 执行 / 联网权限高亮显示"),
+                ),
+        );
+    if chips.is_empty() {
+        permissions_card = permissions_card.child(
+            div()
+                .text_size(px(12.))
+                .text_color(palette.muted)
+                .child("未声明任何权限（最小权限运行）"),
+        );
+    } else {
+        permissions_card =
+            permissions_card.child(h_flex().w_full().flex_wrap().gap(px(6.)).children(
+                chips.into_iter().map(|(label, risky)| {
+                    let (background, border, foreground) = if risky {
+                        (
+                            palette.warning.alpha(0.10),
+                            palette.warning.alpha(0.30),
+                            palette.warning,
+                        )
+                    } else {
+                        (
+                            palette.foreground.alpha(0.04),
+                            palette.border,
+                            palette.muted,
+                        )
+                    };
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(999.))
+                        .bg(background)
+                        .border_1()
+                        .border_color(border)
+                        .text_size(px(11.))
+                        .text_color(foreground)
+                        .child(label)
+                }),
+            ));
+    }
+
+    // ---- 仓库说明（README） ---------------------------------------------
+    let retry_readme = on_action.clone();
+    let retry_button = Button::new("plugin-detail-readme-retry")
+        .ghost()
+        .small()
+        .label("重试")
+        .on_click(move |event, window, cx| {
+            retry_readme(MarketDetailAction::RetryReadme, event, window, cx);
+        });
+
+    let readme_body: AnyElement =
+        match readme {
+            ReadmeState::Idle | ReadmeState::Loading => h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .py(px(12.))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::LoaderCircle)
+                        .with_size(px(14.))
+                        .text_color(palette.muted),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.muted)
+                        .child("正在从仓库加载说明…"),
+                )
+                .into_any_element(),
+            ReadmeState::Ready(text) => {
+                let (body, truncated) = clamp_readme(text);
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(render_markdown_readonly(body, palette))
+                    .when(truncated, |this| {
+                        this.child(div().text_size(px(11.)).text_color(palette.muted).child(
+                            format!(
+                                "说明超过 {} 字符，仅展示前面部分。",
+                                MAX_README_DISPLAY_CHARS
+                            ),
+                        ))
+                    })
+                    .into_any_element()
+            }
+            ReadmeState::Unavailable(reason) => v_flex()
+                .w_full()
+                .gap(px(6.))
+                .py(px(10.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::FileText)
+                                .with_size(px(14.))
+                                .text_color(palette.muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.foreground)
+                                .child("暂时无法显示仓库说明"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child(reason.clone()),
+                )
+                .into_any_element(),
+        };
+
+    let readme_card = v_flex()
+        .w_full()
+        .gap(px(8.))
+        .p(px(14.))
+        .rounded(px(10.))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.foreground)
+                        .child("仓库说明"),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(matches!(readme, ReadmeState::Unavailable(_)), |this| {
+                            this.child(retry_button)
+                        }),
+                ),
+        )
+        .child(readme_body);
+
+    v_flex()
+        .w_full()
+        .gap(px(10.))
+        .child(back_button)
+        .child(header)
+        .child(permissions_card)
+        .child(readme_card)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_readme, pager_slots, paginate_slice, permission_chips, MARKET_PAGE_SIZE};
+    use melody_plugin_api::PermissionSpec;
+
+    fn items(count: usize) -> Vec<usize> {
+        (0..count).collect()
+    }
+
+    #[test]
+    fn paginate_slice_walks_pages_and_clamps_bounds() {
+        let all = items(25);
+        let first = paginate_slice(&all, 0, MARKET_PAGE_SIZE);
+        assert_eq!(first.page, 0);
+        assert_eq!(first.page_count, 3);
+        assert_eq!(first.items, &all[0..12]);
+
+        let second = paginate_slice(&all, 1, MARKET_PAGE_SIZE);
+        assert_eq!(second.items, &all[12..24]);
+
+        let last = paginate_slice(&all, 2, MARKET_PAGE_SIZE);
+        assert_eq!(last.items, &all[24..25]);
+
+        // 越界页码夹到最后一页，调用方不需要自己算边界。
+        let clamped = paginate_slice(&all, 99, MARKET_PAGE_SIZE);
+        assert_eq!(clamped.page, 2);
+        assert_eq!(clamped.items, &all[24..25]);
+
+        // 空列表也是 1 页、0 条，界面不会出现「第 1 / 0 页」。
+        let empty: Vec<usize> = Vec::new();
+        let page = paginate_slice(&empty, 3, MARKET_PAGE_SIZE);
+        assert_eq!(page.page, 0);
+        assert_eq!(page.page_count, 1);
+        assert!(page.items.is_empty());
+
+        // page_size = 0 按 1 条/页处理，绝不除零 / panic。
+        let page = paginate_slice(&all, 0, 0);
+        assert_eq!(page.page_count, all.len());
+        assert_eq!(page.items, &all[0..1]);
+
+        // 正好整除时不多出空页。
+        let exact_items = items(24);
+        let exact = paginate_slice(&exact_items, 1, MARKET_PAGE_SIZE);
+        assert_eq!(exact.page_count, 2);
+        assert_eq!(exact.items.len(), 12);
+    }
+
+    #[test]
+    fn pager_slots_collapse_long_page_lists() {
+        assert_eq!(pager_slots(0, 1), vec![Some(0)]);
+        assert_eq!(
+            pager_slots(2, 5),
+            vec![Some(0), Some(1), Some(2), Some(3), Some(4)]
+        );
+        // 第一页：首页 + 第二页 + 省略号 + 末页。
+        assert_eq!(pager_slots(0, 10), vec![Some(0), Some(1), None, Some(9)]);
+        // 中间页：首页 + 省略号 + 左右各一页 + 省略号 + 末页。
+        assert_eq!(
+            pager_slots(5, 10),
+            vec![Some(0), None, Some(4), Some(5), Some(6), None, Some(9)]
+        );
+        // 倒数第二页与末页：省略号收口，始终保留末页。
+        assert_eq!(
+            pager_slots(8, 10),
+            vec![Some(0), None, Some(7), Some(8), Some(9)]
+        );
+        assert_eq!(pager_slots(9, 10), vec![Some(0), None, Some(8), Some(9)]);
+
+        // 任意页数 / 页码组合：真实页码都在范围内、包含当前页且不重复。
+        for page_count in 1..=40 {
+            for page in 0..page_count {
+                let slots = pager_slots(page, page_count);
+                let pages: Vec<usize> = slots.iter().flatten().copied().collect();
+                assert!(pages.iter().all(|p| *p < page_count));
+                assert!(pages.contains(&page), "{page}/{page_count} 丢了当前页");
+                let mut deduped = pages.clone();
+                deduped.dedup();
+                assert_eq!(deduped, pages, "{page}/{page_count} 出现重复页码");
+            }
+        }
+    }
+
+    #[test]
+    fn permission_chips_highlight_write_exec_and_network() {
+        let permissions = PermissionSpec {
+            fs_read: true,
+            fs_write: true,
+            http_domains: vec!["api.example.com".to_string()],
+            kv: true,
+            notifications: true,
+            process_exec: true,
+            bus_invoke: vec!["*".to_string()],
+        };
+        let chips = permission_chips(&permissions);
+        assert_eq!(
+            chips,
+            vec![
+                ("读取授权目录".to_string(), false),
+                ("写入授权目录".to_string(), true),
+                ("执行命令".to_string(), true),
+                ("联网：api.example.com".to_string(), true),
+                ("键值存储".to_string(), false),
+                ("发送通知".to_string(), false),
+                ("调用任意插件能力".to_string(), false),
+            ]
+        );
+
+        // 默认权限全拒绝：没有任何徽章。
+        assert!(permission_chips(&PermissionSpec::default()).is_empty());
+
+        // 定向能力调用只报数量，不算高风险。
+        let scoped = PermissionSpec {
+            bus_invoke: vec!["melody.notes::notes.search".to_string()],
+            ..PermissionSpec::default()
+        };
+        assert_eq!(
+            permission_chips(&scoped),
+            vec![("调用 1 个插件能力".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn readme_clamp_keeps_char_boundaries() {
+        let short = "# 标题\n正文";
+        assert_eq!(clamp_readme(short), (short, false));
+
+        let long = "中".repeat(super::MAX_README_DISPLAY_CHARS + 10);
+        let (clamped, truncated) = clamp_readme(&long);
+        assert!(truncated);
+        assert_eq!(clamped.chars().count(), super::MAX_README_DISPLAY_CHARS);
+        assert!(long.starts_with(clamped));
+        // 截断点必须落在字符边界上（不会切出半个 UTF-8 字符）。
+        assert_eq!(clamped.len(), clamped.chars().count() * "中".len());
+    }
+}

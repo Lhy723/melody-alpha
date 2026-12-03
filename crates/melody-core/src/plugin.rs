@@ -824,6 +824,11 @@ pub const LEGACY_DEFAULT_MARKETPLACE_URL: &str =
 pub const MARKETPLACE_SCHEMA_VERSION: u32 = 1;
 /// 索引响应体大小上限（2 MiB）。
 pub const MAX_MARKETPLACE_INDEX_BYTES: usize = 2 * 1024 * 1024;
+/// README 响应体大小上限（512 KiB）。
+///
+/// README 只是说明文字：超过这个体量视为异常仓库文件，按「读取失败」处理，
+/// 不把整块内容读进内存，更不交给渲染线程解析。
+pub const MAX_README_BYTES: usize = 512 * 1024;
 /// 索引拉取超时（8 秒，覆盖连接 + 读取）。
 pub const MARKETPLACE_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -873,6 +878,12 @@ pub struct MarketplaceEntry {
     pub permissions: PermissionSpec,
     /// 项目主页（可空）。
     pub homepage: String,
+    /// 仓库 README 的原始文件地址（可空；旧索引没有这个字段时向后兼容）。
+    ///
+    /// 为空时宿主会从 [`Self::homepage`] 的 GitHub 仓库地址推导
+    /// `main` / `master` 两个候选，见 [`derive_readme_candidates`]。
+    #[serde(default)]
+    pub readme_url: String,
     /// 安装包下载地址（可空；仓库未上线时为空）。
     pub download_url: String,
     /// 安装包 SHA-256（可空，仅在提供 `download_url` 时校验）。
@@ -1425,6 +1436,162 @@ fn describe_network_error(error: &ureq::Error) -> String {
         ),
         other => other.to_string(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 插件 README（详情页懒加载）
+// ---------------------------------------------------------------------------
+
+/// README 候选地址全部返回 404 时的统一错误（用于 `load_readme` 收口文案）。
+const README_NOT_FOUND: &str = "该分支下没有 README.md";
+
+/// 推导一个市场条目的 README 候选地址（按优先级排序、去重）。
+///
+/// - `readme_url` 必须通过 [`validate_marketplace_url`]（`https://`、本机回环
+///   `http://` 或 `file://`），非法地址直接忽略，绝不发起请求；
+/// - `homepage` 恰好是 `https://github.com/<owner>/<repo>` 时，追加
+///   `raw.githubusercontent.com/<owner>/<repo>/{main,master}/README.md`；
+/// - 两者都不可用时返回空列表，详情页展示「该插件未提供仓库说明」。
+///
+/// 纯函数，不做任何 I/O：README 拉取只在用户点开详情页时由
+/// [`spawn_readme_fetch`] 在后台线程触发。
+pub fn derive_readme_candidates(entry: &MarketplaceEntry) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let readme = entry.readme_url.trim();
+    if !readme.is_empty() && validate_marketplace_url(readme).is_ok() {
+        candidates.push(readme.to_string());
+    }
+    if let Some(repo) = github_repo_slug(&entry.homepage) {
+        for branch in ["main", "master"] {
+            let url = format!("https://raw.githubusercontent.com/{repo}/{branch}/README.md");
+            if !candidates.iter().any(|candidate| candidate == &url) {
+                candidates.push(url);
+            }
+        }
+    }
+    candidates
+}
+
+/// 从 `https://github.com/<owner>/<repo>` 提取 `owner/repo`。
+///
+/// 只接受恰好两段路径（允许末尾 `/` 与 `.git` 后缀）；带子路径、查询串或
+/// 锚点的地址一律拒绝，避免拼出指向错误仓库的 README。
+fn github_repo_slug(homepage: &str) -> Option<String> {
+    let rest = homepage.trim().strip_prefix("https://github.com/")?;
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let mut segments = path.trim_matches('/').split('/');
+    let owner = segments.next().unwrap_or_default();
+    let repo = segments.next().unwrap_or_default().trim_end_matches(".git");
+    if owner.is_empty() || repo.is_empty() || segments.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// 顺序尝试候选地址，返回第一份成功读取的 README 文本（**阻塞**）。
+///
+/// - 白名单与索引拉取共用 [`validate_marketplace_url`]：只允许 `https://`、
+///   本机回环 `http://` 与 `file://`；
+/// - 8 秒超时、响应体上限 [`MAX_README_BYTES`]；非 UTF-8 字节按替换符降级，
+///   不因为一个坏字节就把整篇说明丢掉；
+/// - 全部候选失败时返回最后一条中文错误；全部 404 时给出「仓库里没有
+///   README.md」的明确结论。
+///
+/// 只在用户点开插件详情页时由 [`spawn_readme_fetch`] 的后台线程调用，
+/// **绝不能**出现在 GPUI 渲染线程上。
+pub fn load_readme(candidates: &[String]) -> Result<String, String> {
+    if candidates.is_empty() {
+        return Err("该插件未提供仓库说明（README）地址".to_string());
+    }
+    let mut last_error = String::new();
+    let mut all_missing = true;
+    for candidate in candidates {
+        match fetch_readme(candidate) {
+            Ok(text) => return Ok(text),
+            Err(error) => {
+                all_missing &= error == README_NOT_FOUND;
+                last_error = error;
+            }
+        }
+    }
+    if all_missing {
+        return Err("该插件的仓库里没有 README.md（已尝试 main / master 分支）".to_string());
+    }
+    Err(last_error)
+}
+
+/// 拉取单个 README 地址（`file://` 直接读本地文件，其余走 `ureq`）。
+fn fetch_readme(url: &str) -> Result<String, String> {
+    let url = validate_marketplace_url(url).map_err(|error| error.to_string())?;
+    if let Some(rest) = file_url_rest(url) {
+        let path =
+            parse_file_url_path(rest).ok_or_else(|| format!("README 地址必须是绝对路径：{url}"))?;
+        let metadata = fs::metadata(&path).map_err(|error| format!("读取 README 失败：{error}"))?;
+        if metadata.len() > MAX_README_BYTES as u64 {
+            return Err(readme_too_large_message());
+        }
+        let bytes = fs::read(&path).map_err(|error| format!("读取 README 失败：{error}"))?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(MARKETPLACE_FETCH_TIMEOUT))
+        .build()
+        .new_agent();
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|error| describe_readme_network_error(&error))?;
+    let bytes = match response
+        .body_mut()
+        .with_config()
+        .limit(MAX_README_BYTES as u64 + 1)
+        .read_to_vec()
+    {
+        Ok(bytes) => bytes,
+        Err(ureq::Error::BodyExceedsLimit(_)) => return Err(readme_too_large_message()),
+        Err(error) => return Err(describe_readme_network_error(&error)),
+    };
+    if bytes.len() > MAX_README_BYTES {
+        return Err(readme_too_large_message());
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn readme_too_large_message() -> String {
+    format!("README 超过 {} KiB 上限", MAX_README_BYTES / 1024)
+}
+
+/// 把 `ureq` 的 README 错误压成一句中文（404 是「这个分支没有 README」，
+/// 而不是「市场仓库没上线」）。
+fn describe_readme_network_error(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::StatusCode(code) if *code == 404 => README_NOT_FOUND.to_string(),
+        ureq::Error::StatusCode(code) => format!("仓库说明地址返回 HTTP {code}"),
+        ureq::Error::Timeout(_) => format!(
+            "请求超时（上限 {} 秒）",
+            MARKETPLACE_FETCH_TIMEOUT.as_secs()
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// 拉取 README 的**非阻塞**入口：立刻返回接收端，结果由后台线程写入。
+///
+/// 线程启动失败时接收端也会收到一条中文错误，详情页不会永远停在加载态。
+pub fn spawn_readme_fetch(candidates: Vec<String>) -> mpsc::Receiver<Result<String, String>> {
+    let (sender, receiver) = mpsc::channel();
+    let thread_sender = sender.clone();
+    let spawned = std::thread::Builder::new()
+        .name("melody-plugin-readme".to_string())
+        .spawn(move || {
+            let _ = thread_sender.send(load_readme(&candidates));
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "插件 README 拉取线程启动失败");
+        let _ = sender.send(Err(format!("后台线程启动失败：{error}")));
+    }
+    receiver
 }
 
 // ---------------------------------------------------------------------------
@@ -3224,6 +3391,7 @@ default = true
                     ..PermissionSpec::default()
                 },
                 homepage: "https://github.com/Lhy723/melody-alpha-plugins".to_string(),
+                readme_url: String::new(),
                 download_url:
                     "https://github.com/Lhy723/melody-alpha-plugins/releases/notes-1.2.0.zip"
                         .to_string(),
@@ -3663,5 +3831,125 @@ default = true
             .collect();
         assert_eq!(labels.len(), MarketplaceCategory::ALL.len());
         assert_eq!(keys.len(), MarketplaceCategory::ALL.len());
+    }
+
+    // ----------------------------- 插件 README -----------------------------
+
+    #[test]
+    fn readme_candidates_prefer_readme_url_then_github_homepage() {
+        // 显式 readme_url 永远排第一，且不会重复推导同一条地址。
+        let entry = MarketplaceEntry {
+            readme_url:
+                "https://raw.githubusercontent.com/Lhy723/melody-plugin-notes/main/README.md"
+                    .to_string(),
+            homepage: "https://github.com/Lhy723/melody-plugin-notes".to_string(),
+            ..MarketplaceEntry::default()
+        };
+        assert_eq!(
+            derive_readme_candidates(&entry),
+            vec![
+                "https://raw.githubusercontent.com/Lhy723/melody-plugin-notes/main/README.md"
+                    .to_string(),
+                "https://raw.githubusercontent.com/Lhy723/melody-plugin-notes/master/README.md"
+                    .to_string(),
+            ]
+        );
+
+        // 没有 readme_url 时从 GitHub 主页推导 main + master 两个候选。
+        let entry = MarketplaceEntry {
+            homepage: "https://github.com/Lhy723/melody-plugin-notes/".to_string(),
+            ..MarketplaceEntry::default()
+        };
+        assert_eq!(
+            derive_readme_candidates(&entry),
+            vec![
+                "https://raw.githubusercontent.com/Lhy723/melody-plugin-notes/main/README.md"
+                    .to_string(),
+                "https://raw.githubusercontent.com/Lhy723/melody-plugin-notes/master/README.md"
+                    .to_string(),
+            ]
+        );
+
+        // `.git` 后缀 / 查询串能正确剥离。
+        let entry = MarketplaceEntry {
+            homepage: "https://github.com/Lhy723/melody-plugin-notes.git?tab=readme".to_string(),
+            ..MarketplaceEntry::default()
+        };
+        assert_eq!(derive_readme_candidates(&entry).len(), 2);
+    }
+
+    #[test]
+    fn readme_candidates_reject_untrusted_or_ambiguous_sources() {
+        // 非法 readme_url（公网明文 http）被忽略，不能出现在候选里。
+        let entry = MarketplaceEntry {
+            readme_url: "http://example.com/README.md".to_string(),
+            homepage: "https://github.com/Lhy723/melody-plugin-notes".to_string(),
+            ..MarketplaceEntry::default()
+        };
+        let candidates = derive_readme_candidates(&entry);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates
+            .iter()
+            .all(|url| url.starts_with("https://raw.githubusercontent.com/")));
+
+        // 带子路径 / 非 GitHub 主页 / 空主页都不推导。
+        for homepage in [
+            "https://github.com/Lhy723/melody-plugin-notes/tree/main",
+            "https://gitlab.com/Lhy723/melody-plugin-notes",
+            "https://github.com/Lhy723",
+            "",
+        ] {
+            let entry = MarketplaceEntry {
+                homepage: homepage.to_string(),
+                ..MarketplaceEntry::default()
+            };
+            assert!(
+                derive_readme_candidates(&entry).is_empty(),
+                "不该从 {homepage} 推导 README"
+            );
+        }
+
+        // 没有任何可用地址时返回空列表（详情页据此展示「未提供仓库说明」）。
+        assert!(derive_readme_candidates(&MarketplaceEntry::default()).is_empty());
+    }
+
+    #[test]
+    fn readme_candidates_keep_file_urls_for_local_debugging() -> TestResult {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("README.md");
+        fs::write(&path, "# 本地说明")?;
+        let url = format!("file://{}", path.display());
+        let entry = MarketplaceEntry {
+            readme_url: url.clone(),
+            ..MarketplaceEntry::default()
+        };
+        assert_eq!(derive_readme_candidates(&entry), vec![url.clone()]);
+
+        // `file://` 候选直接读本地文件，按顺序回退到第一个存在的。
+        let missing = format!("file://{}", dir.path().join("MISSING.md").display());
+        assert_eq!(
+            load_readme(&[missing, url]).as_deref(),
+            Ok("# 本地说明"),
+            "第一个候选不存在时应继续尝试下一个"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn readme_loading_enforces_size_limit_and_empty_candidates() -> TestResult {
+        assert_eq!(
+            load_readme(&[]),
+            Err("该插件未提供仓库说明（README）地址".to_string())
+        );
+
+        let dir = TempDir::new()?;
+        let path = dir.path().join("README.md");
+        fs::write(&path, vec![b'a'; MAX_README_BYTES + 1])?;
+        let url = format!("file://{}", path.display());
+        assert_eq!(
+            load_readme(&[url]),
+            Err(format!("README 超过 {} KiB 上限", MAX_README_BYTES / 1024))
+        );
+        Ok(())
     }
 }

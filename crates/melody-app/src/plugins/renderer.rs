@@ -1627,7 +1627,18 @@ fn render_widget(
 }
 
 fn render_markdown(markdown: &str, wrap: bool, ctx: &ViewRenderContext<'_>) -> AnyElement {
-    let palette = &ctx.palette;
+    render_markdown_blocks(markdown, wrap, &ctx.palette)
+}
+
+/// 只读 Markdown 的轻量入口（插件详情页渲染 README）。
+///
+/// 复用 [`render_markdown`] 的同一套排版，只是不需要构造完整的
+/// [`ViewRenderContext`]（README 是宿主自己拉取的纯文本，没有插件 UI 事件）。
+pub(crate) fn render_markdown_readonly(markdown: &str, palette: &TokenPalette) -> AnyElement {
+    render_markdown_blocks(markdown, true, palette)
+}
+
+fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) -> AnyElement {
     let blocks = parse_markdown(markdown);
     if blocks.is_empty() {
         return div()
@@ -2175,6 +2186,7 @@ mod tests {
             include_str!("hub.rs"),
             include_str!("install_queue.rs"),
             include_str!("icon_asset.rs"),
+            include_str!("market_detail.rs"),
         ];
         for source in sources {
             let production = source.split("#[cfg(test)]").next().unwrap_or(source);
