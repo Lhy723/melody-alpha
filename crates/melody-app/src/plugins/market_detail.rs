@@ -289,6 +289,44 @@ pub struct MarketDetailView<'a> {
     pub readme: &'a ReadmeState,
 }
 
+/// 详情页主操作区：两个动作彼此独立，互不遮蔽。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailActions {
+    /// 是否显示「打开」按钮（只要本地装过就能打开）。
+    pub can_open: bool,
+    /// 「安装 / 更新」按钮的文案；`None` 表示不显示该按钮。
+    pub install_label: Option<&'static str>,
+}
+
+/// 按安装态算出详情页的两个主操作。
+///
+/// 「打开」与「安装 / 更新」拆开：`UpdateAvailable` 时既要能立刻更新，也要能
+/// 先打开当前已装的旧版本，不能让前者把后者挤掉。
+pub fn detail_actions(
+    state: &MarketplaceInstallState,
+    has_archive: bool,
+    installing: bool,
+) -> DetailActions {
+    let update = matches!(state, MarketplaceInstallState::UpdateAvailable { .. });
+    // 已是最新 / 索引里没有安装包时都不需要安装按钮。
+    let installable = has_archive && !matches!(state, MarketplaceInstallState::Installed);
+    let install_label = if !installable {
+        None
+    } else if installing {
+        Some(if update {
+            "更新中…"
+        } else {
+            "安装中…"
+        })
+    } else {
+        Some(if update { "更新" } else { "安装" })
+    };
+    DetailActions {
+        can_open: !matches!(state, MarketplaceInstallState::NotInstalled),
+        install_label,
+    }
+}
+
 /// 渲染应用内插件详情页。
 ///
 /// `on_action` 统一回传 [`MarketDetailAction`]，把「返回 / 安装 / 打开 /
@@ -323,8 +361,7 @@ pub fn render_market_detail(
         _ => None,
     };
     let has_archive = !entry.download_url.trim().is_empty();
-    let can_install = has_archive && !matches!(state, MarketplaceInstallState::Installed);
-    let can_open = !matches!(state, MarketplaceInstallState::NotInstalled);
+    let actions = detail_actions(state, has_archive, installing);
 
     // ---- 返回按钮 -------------------------------------------------------
     let back = on_action.clone();
@@ -336,50 +373,41 @@ pub fn render_market_detail(
             back(MarketDetailAction::Back, event, window, cx);
         });
 
-    // ---- 主操作（打开 / 安装 / 更新） -----------------------------------
-    let primary_action: Option<AnyElement> = if can_open {
-        let open = on_action.clone();
-        Some(
-            Button::new(SharedString::from(format!(
-                "plugin-detail-open-{}",
-                entry.id
-            )))
-            .primary()
-            .small()
-            .label("打开")
-            .on_click(move |event, window, cx| {
-                open(MarketDetailAction::Open, event, window, cx);
-            })
-            .into_any_element(),
-        )
-    } else if can_install {
-        let update = matches!(state, MarketplaceInstallState::UpdateAvailable { .. });
+    // ---- 主操作（安装 / 更新 + 打开） -----------------------------------
+    // 「打开」与「安装 / 更新」是两个独立动作：有新版本时既能立即更新，也能
+    // 先打开当前已装的旧版本，不再互相遮蔽。
+    let install_button: Option<AnyElement> = actions.install_label.map(|label| {
         let install = on_action.clone();
-        let label = if installing {
-            if update {
-                "更新中…"
-            } else {
-                "安装中…"
-            }
-        } else if update {
-            "更新"
+        Button::new(SharedString::from(format!(
+            "plugin-detail-install-{}",
+            entry.id
+        )))
+        .primary()
+        .small()
+        .label(label)
+        .disabled(installing)
+        .on_click(move |event, window, cx| {
+            install(MarketDetailAction::Install, event, window, cx);
+        })
+        .into_any_element()
+    });
+    let open_button: Option<AnyElement> = if actions.can_open {
+        let open = on_action.clone();
+        let button = Button::new(SharedString::from(format!(
+            "plugin-detail-open-{}",
+            entry.id
+        )))
+        .small()
+        .label("打开")
+        .on_click(move |event, window, cx| {
+            open(MarketDetailAction::Open, event, window, cx);
+        });
+        // 同时有「更新」时它才是主操作，「打开」退成次要按钮。
+        Some(if actions.install_label.is_some() {
+            button.outline().into_any_element()
         } else {
-            "安装"
-        };
-        Some(
-            Button::new(SharedString::from(format!(
-                "plugin-detail-install-{}",
-                entry.id
-            )))
-            .primary()
-            .small()
-            .label(label)
-            .disabled(installing)
-            .on_click(move |event, window, cx| {
-                install(MarketDetailAction::Install, event, window, cx);
-            })
-            .into_any_element(),
-        )
+            button.primary().into_any_element()
+        })
     } else {
         None
     };
@@ -495,7 +523,8 @@ pub fn render_market_detail(
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(4.))
-                        .when_some(primary_action, |this, button| this.child(button))
+                        .when_some(install_button, |this, button| this.child(button))
+                        .when_some(open_button, |this, button| this.child(button))
                         .when_some(homepage_button, |this, button| this.child(button)),
                 ),
         );
@@ -552,7 +581,8 @@ pub fn render_market_detail(
         );
     }
 
-    if !can_install && !can_open && entry.download_url.trim().is_empty() {
+    // 既没装过、索引里也没有安装包：没有任何主操作可点，给一句说明兜底。
+    if !actions.can_open && actions.install_label.is_none() {
         header = header.child(
             div()
                 .text_size(px(11.))
@@ -747,7 +777,11 @@ pub fn render_market_detail(
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_readme, pager_slots, paginate_slice, permission_chips, MARKET_PAGE_SIZE};
+    use super::{
+        clamp_readme, detail_actions, pager_slots, paginate_slice, permission_chips, DetailActions,
+        MARKET_PAGE_SIZE,
+    };
+    use melody_core::plugin::MarketplaceInstallState;
     use melody_plugin_api::PermissionSpec;
 
     fn items(count: usize) -> Vec<usize> {
@@ -825,6 +859,91 @@ mod tests {
                 assert_eq!(deduped, pages, "{page}/{page_count} 出现重复页码");
             }
         }
+    }
+
+    #[test]
+    fn detail_actions_split_open_and_update() {
+        let update = MarketplaceInstallState::UpdateAvailable {
+            installed: "0.9.0".to_string(),
+            available: "1.0.0".to_string(),
+        };
+
+        // 有新版本：主操作是「更新」，同时仍然给「打开」，两者不互相遮蔽。
+        assert_eq!(
+            detail_actions(&update, true, false),
+            DetailActions {
+                can_open: true,
+                install_label: Some("更新"),
+            }
+        );
+
+        // 正在更新：按钮文案切到进度态，但「打开」还在。
+        assert_eq!(
+            detail_actions(&update, true, true),
+            DetailActions {
+                can_open: true,
+                install_label: Some("更新中…"),
+            }
+        );
+
+        // 已是最新：只有「打开」，没有安装 / 更新。
+        assert_eq!(
+            detail_actions(&MarketplaceInstallState::Installed, true, false),
+            DetailActions {
+                can_open: true,
+                install_label: None,
+            }
+        );
+
+        // 没装过：只有「安装」，还没有可打开的东西。
+        assert_eq!(
+            detail_actions(&MarketplaceInstallState::NotInstalled, true, false),
+            DetailActions {
+                can_open: false,
+                install_label: Some("安装"),
+            }
+        );
+        assert_eq!(
+            detail_actions(&MarketplaceInstallState::NotInstalled, true, true),
+            DetailActions {
+                can_open: false,
+                install_label: Some("安装中…"),
+            }
+        );
+
+        // 索引里没有安装包：装不了，但装过的仍能打开。
+        assert_eq!(
+            detail_actions(&MarketplaceInstallState::NotInstalled, false, false),
+            DetailActions {
+                can_open: false,
+                install_label: None,
+            }
+        );
+        assert_eq!(
+            detail_actions(&update, false, false),
+            DetailActions {
+                can_open: true,
+                install_label: None,
+            }
+        );
+    }
+
+    #[test]
+    fn detail_view_renders_open_and_install_as_two_buttons() {
+        // 回归守卫：两个按钮必须是各自独立的元素，不能再挤在同一个
+        // 「主操作」槽位里（`UpdateAvailable` 时「打开」曾把「更新」挤掉）。
+        let production = include_str!("market_detail.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let render = production
+            .split("pub fn render_market_detail")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(!render.is_empty(), "详情页渲染函数必须存在");
+        assert!(render.contains("plugin-detail-install-"));
+        assert!(render.contains("plugin-detail-open-"));
+        assert!(!render.contains("primary_action"));
     }
 
     #[test]

@@ -1790,14 +1790,18 @@ impl PluginHubView {
 
 impl Render for PluginHubView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 有远程图标在下载时挂一个轻量轮询，下载完成立即重绘。
-        self.ensure_icon_poll(cx);
         let palette = palette_from_app(cx);
         let motion_enabled = !self.center.read(cx).reduce_motion(cx);
         let body = match self.tab {
             HubTab::Installed => self.render_installed(&palette, cx),
             HubTab::Marketplace => self.render_marketplace(&palette, cx),
         };
+        // 有远程图标在下载时挂一个轻量轮询，下载完成立即重绘。
+        //
+        // 必须放在 body 构建之后：远程图标的状态是在渲染时才从「没有」变成
+        // `Pending` 的，先启动轮询会因为当时还没有待下载图标而直接返回，只能
+        // 等下一次重绘，首屏图标就会一直停在占位图上。
+        self.ensure_icon_poll(cx);
         let body = animated_enter_flow(
             transition_id("plugin-hub-body", self.tab.key(), self.generation),
             motion_enabled,
@@ -2064,6 +2068,35 @@ label = "文档库"
         assert!(
             !production.contains("load_readme("),
             "渲染层不能直接调用阻塞的 load_readme"
+        );
+    }
+
+    #[test]
+    fn icon_poll_starts_after_the_body_has_requested_remote_icons() {
+        // 远程图标的状态是在 body 渲染时才置为 `Pending` 的：轮询必须放在
+        // `let body = ...` 之后，否则首帧还会看到「没有待下载图标」而直接
+        // 返回，只能等下一次重绘，图标会一直停在占位图上。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let missing = usize::MAX;
+        let render_impl = production
+            .split("impl Render for PluginHubView")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(!render_impl.is_empty(), "PluginHubView 必须实现 Render");
+        let body_position = render_impl
+            .find("let body = match self.tab")
+            .unwrap_or(missing);
+        let poll_position = render_impl
+            .find("self.ensure_icon_poll(cx);")
+            .unwrap_or(missing);
+        assert_ne!(body_position, missing, "render 里应有 body 构建");
+        assert_ne!(poll_position, missing, "render 里必须启动远程图标轮询");
+        assert!(
+            poll_position > body_position,
+            "ensure_icon_poll 必须在 body 构建之后调用"
         );
     }
 
