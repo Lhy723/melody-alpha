@@ -23,8 +23,11 @@
 - **系统集成与极致轻量化**：
   - 系统托盘常驻（`gpui-tray`）、原生系统通知（macOS `UNUserNotificationCenter` / Windows WinRT Toast，未打包时优雅降级为应用内 Toast）、自动更新（`mock-updater` 离线演示 + 可选 `updater-velopack` 生产后端）；
   - Release Profile 深度瘦身（`opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`）：macOS `.app` 实测约 **14.9 MB**（含 Wasmtime 微内核），空闲 CPU **0.0%**，冷启动约 **313 ms**。
-- **WASM 微内核插件平台（PL-1 ~ PL-4）**：`plugin.toml` 清单 + 分层声明式 UI（`ViewNode`）+ 跨插件能力总线；插件运行在 `melody-plugin-host` 的 Wasmtime 沙箱内，支持运行期热加载 / 热重载 / 卸载，单插件 trap、panic 或死循环（fuel 耗尽）只让它自己进入 `Faulted`，宿主照常运行；`host:kv` / `host:fs` / `host:http` / `host:notifications` / `host:bus` / `host:settings` 全部按 `PermissionSpec` 校验。
-  - 插件侧用 `melody-plugin-sdk` 写纯 Rust（`cargo build --target wasm32-unknown-unknown` 一份产物跨 macOS / Windows）；
+- **WASM 微内核插件平台（PL-1 ~ PL-10 与后续市场增强，已闭环）**：`plugin.toml` 清单 + 分层声明式 UI（`ViewNode`）+ 跨插件能力总线；插件运行在 `melody-plugin-host` 的 Wasmtime 沙箱内，支持运行期热加载 / 热重载 / 卸载，单插件 trap、panic 或死循环（fuel 耗尽）只让它自己进入 `Faulted`，宿主照常运行；`host:kv` / `host:fs` / `host:http` / `host:notifications` / `host:bus` / `host:settings` 全部按 `PermissionSpec` 校验。
+  - **插件中心**（Icon Rail 底部一级页面）：已安装插件的运行态、权限徽章、导出能力与启停 / 重新加载 / 卸载，加「插件市场」分页浏览与插件详情页（README 懒加载）；
+  - **官方插件市场**：静态索引 `Lhy723/melody-alpha-plugins`，一键安装 / 更新 / 卸载闭环（SHA-256 校验、Zip-Slip / Zip-Bomb 防线、原子落位、更新保留用户设置），安装进度按插件独立轮询；
+  - **自定义图标**：插件可在包内放 `.svg` / `.png`（≤ 128 KiB），Icon Rail、插件中心与市场卡片统一渲染，异常时回退内置语义图标；
+  - 插件侧用 `melody-plugin-sdk` 写纯 Rust（`cargo build --target wasm32-unknown-unknown` 一份产物跨 macOS / Windows），完整教程见 [`docs/PLUGIN-DEVELOPER-GUIDE.md`](./docs/PLUGIN-DEVELOPER-GUIDE.md)；
   - `plugins/` 内含两份示范插件：**本地文档库**（`fs` 读写 + `markdown-preview` 预览 + `ViewNode::Canvas` 关联图，导出 `notes.list/search/create/read`）与**联动助手**（独立 Icon Rail + 设置项，通过 `host:bus` 动态发现并调用文档库的能力），`./scripts/build-example-plugins.sh` 一键构建并安装到 `<config_root>/plugins/`。
 - **严格工程纪律**：工作区强制 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`，配置写入采用 `.tmp + fsync + rename` 原子落盘，损坏配置自动备份为 `config.json.bak`。
 
@@ -126,7 +129,12 @@ pwsh -File scripts/package-windows.ps1 -Profile release
 - [09-NATIVE-EXPERIENCE-SPEC.md](./docs/09-NATIVE-EXPERIENCE-SPEC.md) — 原生桌面体验规范（N1 / N2）
 - [10-PLACEHOLDER-CLEANUP-SPEC.md](./docs/10-PLACEHOLDER-CLEANUP-SPEC.md) — 占位页清零规范（P1）
 - [11-WINDOWS-ADAPTATION-SPEC.md](./docs/11-WINDOWS-ADAPTATION-SPEC.md) — Windows 适配与双平台 CI 规范（W1 / W2）
-- [12-PLUGIN-SYSTEM-SPEC.md](./docs/12-PLUGIN-SYSTEM-SPEC.md) — 下一阶段：WASM 微内核插件系统架构规范（PL-1 ~ PL-4）
+- [PLUGIN-DEVELOPER-GUIDE.md](./docs/PLUGIN-DEVELOPER-GUIDE.md) — **插件开发手册**：从零写一个可上架的 Rust WASM 插件（快速上手 / 清单 / UI / 宿主能力 / 发版）
+- [12-PLUGIN-SYSTEM-SPEC.md](./docs/12-PLUGIN-SYSTEM-SPEC.md) — WASM 微内核插件系统架构规范：协议底座、SDK 与运行时（PL-1 ~ PL-4）
+- [13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md](./docs/13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md) — 插件独占主区域布局与本地文档库实用化
+- [14-PLUGIN-UI-POLISH-SPEC.md](./docs/14-PLUGIN-UI-POLISH-SPEC.md) — 插件渲染器视觉规范与控件精修（PL-6）
+- [15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md](./docs/15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md) — 插件中心一级页面与市场索引协议（PL-7）
+- [16-MARKETPLACE-INSTALL-SPEC.md](./docs/16-MARKETPLACE-INSTALL-SPEC.md) — 一键安装 / 更新 / 卸载与解压安全（PL-9）
 
 ## 开源协议
 

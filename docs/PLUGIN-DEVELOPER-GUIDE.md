@@ -1,0 +1,1214 @@
+# Melody Alpha 插件开发手册
+
+> **面向读者**：想给 Melody Alpha 写插件的外部开发者。不需要读宿主源码，也不需要懂 GPUI。
+>
+> **对应实现**：宿主 ABI `ABI_VERSION = 1`，协议与 SDK 版本 `0.1.0`（仓库 `main` 分支）。
+>
+> **一句话模型**：你写一个纯 Rust 的 `.wasm`，返回一棵声明式视图树；宿主负责渲染、主题、权限与所有系统 I/O。
+
+---
+
+## 目录
+
+1. [架构概览](#1-架构概览)
+2. [五分钟快速上手](#2-五分钟快速上手)
+3. [`plugin.toml` 清单规范](#3-plugintoml-清单规范)
+4. [生命周期与 `Context`](#4-生命周期与-context)
+5. [声明式 UI](#5-声明式-ui)
+6. [宿主能力 API](#6-宿主能力-api)
+7. [打包、发版与上架官方市场](#7-打包发版与上架官方市场)
+8. [进阶参考与常见坑](#8-进阶参考与常见坑)
+
+---
+
+## 1. 架构概览
+
+### 1.1 四个 crate 各管什么
+
+| crate | 角色 | 依赖边界 |
+| --- | --- | --- |
+| `melody-plugin-api` | **纯数据协议**：`plugin.toml` 清单、设置 Schema、权限、`ViewNode` 视图树、`UiEvent`、能力总线类型 | 只有 `serde` / `serde_json` / `toml` / `thiserror`，**零 GPUI、零 Wasmtime** |
+| `melody-plugin-sdk` | **插件侧薄封装**：`Plugin` trait、`host::*` 能力封装、`ui::*` 语法糖、`export_plugin!` 导出宏 | 依赖 `melody-plugin-api` + `serde_json` |
+| `melody-plugin-host` | **WASM 微内核**：Wasmtime 实例、fuel / 超时 / 内存上限、Host API 桥接、热插拔 | 依赖 `wasmtime`、`melody-plugin-api` 与 `melody-core` 的总线类型 |
+| `melody-app` | **壳层与渲染器**：Icon Rail、插件页面、插件中心、主题桥接 | 依赖全部 |
+
+你的插件只需要依赖 `melody-plugin-sdk`。SDK 已经把最常用的协议类型重新导出，一行 `use melody_plugin_sdk::*;` 就够了。
+
+### 1.2 一次调用的完整链路
+
+```text
+宿主                                   沙箱内的 plugin.wasm
+─────────────────────────────────────────────────────────────
+plugin_alloc(len)          →  预留上下文缓冲，返回指针
+（写入 JSON 上下文）
+plugin_render(ptr, len)    →  Context::parse → 你的 Plugin::render
+                           ←  返回 (ptr, len)：序列化后的 ViewNode
+（复制返回值）
+plugin_dealloc(ptr, len)   →  no-op（缓冲原地复用）
+─────────────────────────────────────────────────────────────
+渲染线程只消费 ViewNode 纯数据；插件从不接触 GPUI 或窗口句柄。
+```
+
+插件调用宿主能力时走反方向：每个能力是一个 WASM 模块（`host:kv` / `host:fs` / `host:http` / `host:notifications` / `host:bus` / `host:settings`），模块里只有一个函数 `call(req_ptr, req_len, out_ptr, out_cap) -> i32`。SDK 的 `host::*` 把这些细节全部包好，你只会看到 `Result<T, HostError>`。
+
+### 1.3 五条设计红线
+
+1. **纯 Rust 编译**：`cargo build --target wasm32-unknown-unknown`，`crate-type = ["cdylib"]`，一份产物同时跑 macOS 与 Windows。
+2. **声明式 UI**：插件只描述结构、语义与事件 id，颜色只能来自 `ColorToken`，协议层不存在硬编码色值。
+3. **对外零 `unsafe`**：SDK 里唯一一处 `unsafe` 封装在 `ffi.rs`（声明 WASM 导入无法避免），插件代码不需要、也不应该出现 `unsafe`。
+4. **零 panic 契约**：SDK 把所有输入（上下文、事件、宿主响应）当作不可信数据，解析失败只降级、不 `unwrap`。你自己的 panic 会被编译成 trap，宿主只把这一个插件标成「异常」，壳层照常运行。
+5. **零后台线程**：SDK 不启动线程或计时器。`wasm32-unknown-unknown` 上也没有可用的线程实现——需要「定时」就挂在用户事件或宿主能力上，别起线程。
+
+### 1.4 沙盒的资源边界
+
+| 维度 | 上限 | 超限后果 |
+| --- | --- | --- |
+| 单次调用指令配额（fuel） | `200_000_000` 条 | trap `OutOfFuel`，插件进入「异常」 |
+| 单次调用墙钟预算 | `2 s` | 判定超时，插件进入「异常」 |
+| 单实例线性内存 | `256 MiB` | 内存分配失败 / 实例受限 |
+| 调用上下文 JSON | `512 KiB` | 调用被拒绝 |
+| 插件返回值 | `1 MiB` | 调用被拒绝 |
+| 视图树嵌套深度 | `32` 层 | 视图校验失败，插件进入「异常」 |
+
+「异常」（`Faulted`）只影响当前插件：宿主会注销它导出的能力、显示错误占位视图，并在插件中心提供「重新加载」。
+
+### 1.5 插件包的形状
+
+```text
+<config_root>/plugins/<plugin-id>/
+├── plugin.toml          # 清单：id / 入口 / 权限 / 设置 / 导出能力
+├── plugin.wasm          # 你的产物（入口文件名由 entry 指定，默认 plugin.wasm）
+├── assets/…             # 可选：自定义图标、模板等资源
+└── settings.json        # 宿主写入的用户设置；插件包不要打包它
+```
+
+`<config_root>` 的解析顺序（与宿主一致）：
+
+| 优先级 | 来源 |
+| --- | --- |
+| 1 | 环境变量 `MELODY_CONFIG_DIR` |
+| 2 | macOS：`~/Library/Application Support/melody-alpha` |
+| 3 | Windows：`%APPDATA%\Melody\melody-alpha\config` |
+| 4 | Linux：`~/.config/melody-alpha` |
+
+宿主扫描 `<config_root>/plugins/*/plugin.toml`，**已安装插件默认禁用**，必须由用户在「插件中心 → 已安装」里显式启用。
+
+---
+
+## 2. 五分钟快速上手
+
+目标：写一个带设置项、按钮、`host:kv` 持久化的最小插件，装进本机宿主并看到界面。
+
+### 2.1 目录结构
+
+插件是**独立仓库**，不要放进宿主 workspace（宿主的 `plugins/` 目录是另一回事）：
+
+```text
+melody-plugin-hello/
+├── Cargo.toml
+├── plugin.toml
+└── src/
+    └── lib.rs
+```
+
+### 2.2 `Cargo.toml`
+
+```toml
+[package]
+name = "melody-plugin-hello"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+
+[lib]
+# 插件产物必须是 cdylib：只有它才会导出 plugin_* 符号与线性内存。
+crate-type = ["cdylib"]
+
+[dependencies]
+# 宿主仓库尚未发布到 crates.io，直接依赖 git 的 main 分支。
+# 需要可复现构建时，把 branch 换成 rev = "<commit>"。
+melody-plugin-sdk = { git = "https://github.com/Lhy723/melody-alpha.git", branch = "main" }
+
+# 与宿主插件工作区同一套守卫：插件里不允许 unsafe，也不允许 unwrap/expect。
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+# 产物随插件包分发给用户：opt-level "s" 在体积与解析速度之间取平衡。
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+```
+
+### 2.3 `plugin.toml`
+
+```toml
+id = "melody.hello"
+name = "问候卡片"
+version = "0.1.0"
+description = "最小可运行的 Melody Alpha 示例插件：问候卡片 + 点击计数"
+entry = "plugin.wasm"
+
+[navigation]
+icon = "sparkles"
+label = "问候"
+order = 100
+
+[permissions]
+fs_read = false
+fs_write = false
+http_domains = []
+kv = true
+notifications = false
+process_exec = false
+bus_invoke = []
+
+[[settings]]
+type = "text"
+key = "greeting"
+label = "问候语"
+description = "显示在卡片标题里的第一个词"
+default = "你好"
+
+[[settings]]
+type = "text"
+key = "name"
+label = "称呼"
+default = "世界"
+
+[[settings]]
+type = "bool"
+key = "show_tips"
+label = "显示提示卡片"
+description = "关掉后主内容区少一张卡片"
+default = true
+```
+
+### 2.4 `src/lib.rs`
+
+```rust
+//! 一个最小但完整的 Melody Alpha 插件：问候卡片 + 点击计数。
+
+use melody_plugin_sdk::{export_plugin, host, ui, ColorToken, Context, Plugin, UiEvent, ViewNode};
+
+/// 插件状态：宿主在 `plugin_start` 时用 `Default` 建立，之后在事件之间保持。
+#[derive(Default)]
+struct HelloPlugin {
+    /// 点击次数（持久化在宿主 `host:kv`）。
+    count: u32,
+    /// 最近一次操作的反馈文案。
+    status: Option<String>,
+}
+
+impl Plugin for HelloPlugin {
+    fn on_start(&mut self, _context: &Context) {
+        // 读取失败（首次运行 / 权限未授予）时保持默认值，不 panic。
+        if let Ok(Some(saved)) = host::kv::get("count") {
+            self.count = saved.parse().unwrap_or(0);
+        }
+    }
+
+    fn render(&mut self, context: &Context) -> ViewNode {
+        let greeting = context.setting_text("greeting");
+        let name = context.setting_text("name");
+        let mut content = vec![
+            ui::heading(format!("{greeting}，{name}")),
+            ui::muted("这是纯 Rust 写的 WASM 插件，界面由声明式 ViewNode 描述。"),
+            ui::divider(),
+            ui::hstack(vec![
+                ui::primary_button("hello.greet", "打个招呼"),
+                ui::badge(format!("已点击 {} 次", self.count), ColorToken::Primary),
+            ]),
+        ];
+        if context.setting_bool("show_tips") {
+            content.push(ui::card(
+                "小提示",
+                ui::markdown_preview(
+                    "hello.tips",
+                    "设置项由 `plugin.toml` 的 `[[settings]]` 声明，宿主会自动渲染设置页。",
+                ),
+            ));
+        }
+        if let Some(status) = &self.status {
+            content.push(ui::muted(status));
+        }
+        ui::page(
+            Some(ui::vstack(vec![
+                ui::section("快速上手"),
+                ui::muted("左侧这块区域完全由插件渲染。"),
+            ])),
+            ui::scroll(ui::vstack(content)),
+        )
+    }
+
+    fn dispatch(&mut self, context: &Context, event: &UiEvent) -> Option<ViewNode> {
+        match event {
+            UiEvent::ButtonClick { id } if id == "hello.greet" => {
+                self.count = self.count.saturating_add(1);
+                // 写失败只降级成提示，不影响界面。
+                self.status = Some(match host::kv::set("count", &self.count.to_string()) {
+                    Ok(()) => format!("宿主记住了第 {} 次点击", self.count),
+                    Err(error) => format!("计数未能保存：{error}"),
+                });
+                Some(self.render(context))
+            }
+            _ => None,
+        }
+    }
+}
+
+export_plugin!(HelloPlugin);
+```
+
+### 2.5 编译
+
+```bash
+# 只需一次：安装 WASM 目标
+rustup target add wasm32-unknown-unknown
+
+cargo build --release --target wasm32-unknown-unknown
+```
+
+产物路径：`target/wasm32-unknown-unknown/release/melody_plugin_hello.wasm`（crate 名里的 `-` 会变成 `_`）。
+
+插件工作区自己的质量门（与宿主 CI 同一套）：
+
+```bash
+cargo fmt --check
+cargo clippy --target wasm32-unknown-unknown -- -D warnings
+cargo test
+```
+
+### 2.6 安装与本地调试
+
+```bash
+# macOS（Windows 换成 %APPDATA%\Melody\melody-alpha\config，Linux 换成 ~/.config/melody-alpha）
+CONFIG_DIR="$HOME/Library/Application Support/melody-alpha"
+mkdir -p "$CONFIG_DIR/plugins/melody.hello"
+cp plugin.toml "$CONFIG_DIR/plugins/melody.hello/"
+cp target/wasm32-unknown-unknown/release/melody_plugin_hello.wasm \
+   "$CONFIG_DIR/plugins/melody.hello/plugin.wasm"
+```
+
+然后在宿主里：
+
+1. 打开「插件中心 → 已安装」，点「重新扫描」；
+2. 打开卡片的开关启用插件，Icon Rail 顶部就会出现「问候」；
+3. 点「打开」进入插件页面；点「设置」跳转到宿主自动生成的设置子页。
+
+**热加载循环**：改代码 → `cargo build --release --target wasm32-unknown-unknown` → 覆盖 `plugin.wasm` → 插件中心点「重新加载」。宿主会停用旧实例、重新读取清单与设置、再启动新实例；`plugin_start` 会重新执行，内存状态归零，但 `settings.json` 与 `host:kv` 数据保留。
+
+> 也可以直接把插件装到 `MELODY_CONFIG_DIR` 指向的临时目录，用 `MELODY_CONFIG_DIR=/tmp/melody-dev` 启动宿主，避免污染日常配置。
+
+### 2.7 自检清单
+
+- [ ] `cargo clippy --target wasm32-unknown-unknown -- -D warnings` 通过（没有 `unwrap` / `expect`）。
+- [ ] `plugin.toml` 的 `id` 与目录名一致。
+- [ ] `entry` 指向的文件真实存在且非空。
+- [ ] 视图里所有交互 id 都是 ASCII、全局唯一。
+- [ ] 用到的每个宿主能力都在 `[permissions]` 里声明了。
+
+---
+
+## 3. `plugin.toml` 清单规范
+
+清单是插件与宿主之间**唯一可信的静态契约**：`id` / `entry` 决定文件布局，`permissions` 决定能力边界，`exports` 决定能力总线上的工具，`settings` 决定设置页。任何字段不合法，整个插件包都会被拒绝发现。
+
+### 3.1 顶层字段
+
+| 字段 | 必填 | 默认 | 约束 |
+| --- | --- | --- | --- |
+| `id` | 是 | — | 插件唯一 id，同时是 `plugins/<id>/` 目录名，规则见 3.2 |
+| `name` | 是 | — | 展示名，1–128 字符 |
+| `version` | 否 | `0.1.0` | `MAJOR.MINOR[.PATCH]`，见 3.2 |
+| `description` | 否 | 空 | 一句话描述，≤ 4096 字符 |
+| `entry` | 否 | `plugin.wasm` | 包内安全相对路径，≤ 512 字节 |
+| `navigation` | 是* | — | Icon Rail 挂载信息；省略时 `label` 为空，校验不通过 |
+| `permissions` | 否 | 全部关闭 | 权限声明，见 3.4 |
+| `exports` | 否 | `[]` | 导出能力（`[[exports]]`），见 3.6 |
+| `settings` | 否 | `[]` | 设置项（`[[settings]]`），见 3.5 |
+
+清单文件本身不得超过 **256 KiB**。
+
+### 3.2 `id` 与版本号
+
+`id` 的规则由宿主 `is_valid_plugin_id` 定义（它同时承担路径安全职责，所以不可能包含路径分隔符）：
+
+- 长度 1–64；
+- 首尾必须是小写字母或数字；
+- 只含小写字母、数字与 `.` `-` `_`；
+- 不允许出现 `..`。
+
+官方插件市场比宿主更严格：**长度 3–64，且不允许下划线**。如果你打算上架，直接按市场规则起名，例如 `melody.notes`、`com.example.hello`。
+
+版本号只接受 `MAJOR.MINOR[.PATCH]`：
+
+- 2–3 段，每段 1–6 位纯数字；
+- 可带 `-pre` 或 `+build` 后缀；
+- 总长 ≤ 64。
+
+会被拒绝的写法：`1`、`1.`、`1.a`、`v1.0`、`1.0.0.0`、空串。
+
+### 3.3 `[navigation]`
+
+```toml
+[navigation]
+icon = "book-open"
+label = "文档库"
+order = 100
+```
+
+| 字段 | 必填 | 默认 | 约束 |
+| --- | --- | --- | --- |
+| `icon` | 否 | `puzzle` | 内置语义名，或包内 `.svg` / `.png` 相对路径 |
+| `label` | 是 | 空 | 1–64 字符；显示在 Icon Rail 与插件中心 |
+| `order` | 否 | `100` | `0..=10_000`，越小越靠上 |
+
+**内置语义图标**：映射到 `gpui-kit` 图标集，只允许小写字母、数字与 `-`，最长 64 字符。常用值：`puzzle`、`book-open`、`sparkles`、`code`、`terminal`、`file-text`、`folder`。
+
+**包内自定义图标**：写以 `.svg` / `.png` 结尾的相对路径，例如 `assets/icon.svg`：
+
+| 约束 | 说明 |
+| --- | --- |
+| 路径 | 必须通过包内安全相对路径校验（拒绝 `..`、绝对路径、反斜杠、空段） |
+| 位置 | 文件必须真实落在插件包目录内，且不是符号链接 |
+| 体积 | ≤ 128 KiB |
+| 格式 | `.svg` 按主题色单色着色；`.png` 保留原色、等比缩放 |
+| 回退 | 文件缺失 / 为空 / 超限 / 越界时只记 warning，自动回退内置图标，**不阻断加载** |
+
+> 注意：路径写法非法（如 `../icon.svg`、`/etc/icon.svg`）会让整份清单校验失败；只有「写法合法但文件有问题」才会静默回退。
+
+### 3.4 `[permissions]`：七项能力边界
+
+所有权限**默认关闭**，插件必须显式声明，用户在启用插件时会在插件中心看到权限徽章。
+
+| 键 | 类型 | 默认 | 含义 | 对应宿主模块 | 当前状态 |
+| --- | --- | --- | --- | --- | --- |
+| `fs_read` | bool | `false` | 读取用户授权目录内的文件 | `host:fs` | ✅ 已实现 |
+| `fs_write` | bool | `false` | 写入用户授权目录内的文件 | `host:fs` | ✅ 已实现 |
+| `http_domains` | string[] | `[]` | HTTP 域名白名单 | `host:http` | ✅ 宿主已实现；SDK 暂无便捷封装（见 6.7） |
+| `kv` | bool | `false` | 按插件隔离的键值存储 | `host:kv` | ✅ 已实现 |
+| `notifications` | bool | `false` | 发送系统通知 | `host:notifications` | ✅ 已实现 |
+| `process_exec` | bool | `false` | 受控子进程（预留） | — | ⚠️ 仅声明与徽章展示，宿主尚未提供执行入口 |
+| `bus_invoke` | string[] | `[]` | 允许调用的其他插件能力 | `host:bus` | ✅ 已实现 |
+
+`http_domains` 只接受裸域名（可带端口）与 `*.` 前缀通配：
+
+```toml
+http_domains = ["api.example.com", "*.example.com", "localhost:8080"]
+```
+
+拒绝的写法：`https://example.com`（带协议）、`example.com/path`（带路径）、`bad host.com`（含空格）、`example..com`。数量上限 64。
+
+`bus_invoke` 支持四种写法：
+
+| 写法 | 含义 |
+| --- | --- |
+| `"*"` | 调用任意插件的任意能力 |
+| `"melody.notes"` | 调用该插件的全部能力 |
+| `"melody.notes::notes.search"` | 只允许一个具体能力 |
+| `"melody.notes::*"` | 显式表达「该插件全部能力」 |
+
+数量上限 64。宿主自身（调用方 `@host`）不受白名单约束。
+
+### 3.5 `[[settings]]`：让宿主替你渲染设置页
+
+每个 `[[settings]]` 项都会出现在「设置 → 插件 → <插件名>」子页里；宿主负责渲染、校验、原子落盘到 `<config_root>/plugins/<id>/settings.json`，并在变更后调用 `Plugin::on_settings_changed` 推送新快照。
+
+六种类型：
+
+| `type` | 字段 | 说明 |
+| --- | --- | --- |
+| `bool` | `default: bool` | 开关 |
+| `text` | `default: string` | 单行文本，≤ 4096 字节 |
+| `secret` | `default: string` | 掩码文本（API Key），≤ 8192 字节 |
+| `select` | `options: [{ value, label }]`、`default?: string` | 下拉选择；1–64 个选项，`value` 唯一且 ≤ 128 字符；缺省默认取第一个选项 |
+| `path` | `directory: bool`、`default: string` | 本机绝对路径；**同时自动成为 `host:fs` 的授权根** |
+| `number` | `min`、`max`、`step`、`default?` | 数值滑块；要求有限且 `min < max`、`step > 0`，默认值必须落在区间内 |
+
+公共字段：`key`（必填，小写字母/数字开头，只含 `[a-z0-9._-]`，≤ 64，不允许出现 `..` 且不能以 `.` 结尾）、`label`（必填，≤ 128 字符）、`description`（可选，≤ 1024 字符）。整份清单最多 64 个设置项，`key` 不能重复。
+
+**`path` 是唯一有副作用类型**：
+
+```toml
+[[settings]]
+type = "path"
+key = "root"
+label = "文档目录"
+directory = true
+default = ""
+```
+
+- `directory = true` 只能选目录，`false` 可选文件；
+- `default` 必须是绝对路径或空串，且不能含 `..`；
+- 用户选定后，宿主的 `path_setting_roots` 会把它写进 `AppConfig::plugins.authorized_dirs`，`host:fs` 随之把该目录视为授权根；
+- 一个插件可以声明多个 `path` 设置项，对应多个授权根，顺序由宿主决定 —— 所以**不要写死 `root = 0`**，用 `host::fs::root_index`（见 6.2）。
+
+### 3.6 `[[exports]]`：把能力挂到总线上
+
+```toml
+[[exports]]
+method = "notes.search"
+title = "搜索文档"
+description = "按关键词搜索文件名与正文内容，返回命中片段"
+input_schema = { type = "object", properties = { query = { type = "string" } } }
+```
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `method` | 是 | `<段>(.<段>)*`，每段 1–64、总长 ≤ 128；段内只允许小写字母、数字、`_`、`-`，且不能以 `-` 开头或结尾 |
+| `title` | 是 | 1–128 字符，展示给用户与大模型 |
+| `description` | 否 | ≤ 4096 字符 |
+| `input_schema` | 否 | 必须是 JSON 对象 |
+
+- 最多 256 个导出能力，`method` 不能重复；
+- 总线上的全名是 `<plugin_id>::<method>`；
+- 旧写法 `[[capabilities]]` 仍然兼容（是 `exports` 的别名），新插件请用 `[[exports]]`。
+
+声明之后，别人就能通过 `host::bus::list_capabilities()` 发现它、用 `host::bus::invoke()` 调用它；调用会落到你的 `Plugin::invoke`。
+
+---
+
+## 4. 生命周期与 `Context`
+
+### 4.1 `Plugin` trait
+
+```rust
+pub trait Plugin: 'static {
+    fn on_start(&mut self, context: &Context) {}
+    fn render(&mut self, context: &Context) -> ViewNode;
+    fn dispatch(&mut self, context: &Context, event: &UiEvent) -> Option<ViewNode> { None }
+    fn on_settings_changed(&mut self, context: &Context) -> Option<ViewNode> { None }
+    fn invoke(&mut self, context: &Context, method: &str, params: &Value)
+        -> Result<Value, CapabilityError> { Err(CapabilityError::unknown_method(method)) }
+    fn on_stop(&mut self) {}
+}
+```
+
+| 宿主调用 | trait 方法 | 触发时机 | 返回 |
+| --- | --- | --- | --- |
+| `plugin_start` | `on_start` | 实例创建后第一次调用；热重载后会重新执行 | 无 |
+| `plugin_render` | `render` | 插件启动 / 热重载时（每个实例至少一次） | **必填**的视图树 |
+| `plugin_dispatch` | `dispatch` | 用户与你的界面交互 | `Some(新视图)` 立即替换；`None` 表示视图不变 |
+| `plugin_settings_changed` | `on_settings_changed` | 宿主**已原子落盘**设置后推送 | 同上 |
+| `plugin_invoke` | `invoke` | 宿主或其他插件经能力总线调用 | JSON 或 `CapabilityError` |
+| `plugin_stop` | `on_stop` | 停用 / 卸载 / 热重载前 | 无 |
+
+插件类型需要实现 `Default`：它是初始状态，也是热重载后重新 `on_start` 的起点（`Default` 不是 supertrait，但 `export_plugin!` 内部依赖它）。
+
+### 4.2 `Context`
+
+每次调用都带一份 JSON 信封：
+
+```json
+{
+  "version": 1,
+  "plugin_id": "melody.notes",
+  "kind": "dispatch",
+  "settings": { "root": "/Users/me/notes" },
+  "payload": { "event": { "type": "button_click", "id": "notes.create" } }
+}
+```
+
+`Context` 提供的读取方法：
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `context.plugin_id` | `String` | 插件 id |
+| `context.kind` | `String` | `start` / `render` / `dispatch` / `settings_changed` / `invoke` |
+| `context.settings` | `SettingsValues` | 已按 Schema 归一化的设置快照 |
+| `context.setting_text(key)` | `String` | `text` / `secret` / `select` / `path`；缺失返回空串 |
+| `context.setting_bool(key)` | `bool` | `bool`；缺失返回 `false` |
+| `context.setting_number(key)` | `Option<f64>` | `number` |
+| `context.event()` | `Option<UiEvent>` | 解析 `dispatch` 事件；非法返回 `None` |
+| `context.method()` | `&str` | `invoke` 的方法名 |
+| `context.params()` | `&Value` | `invoke` 的参数 |
+| `context.caller()` | `&str` | 调用方插件 id；宿主调用时是 `@host` |
+
+`Context::parse` 对缺字段、非法 JSON 一律降级，不会 panic —— 但这也意味着**不要假设设置项一定存在**，缺失时给默认值。
+
+### 4.3 状态与失败隔离
+
+- 状态放在插件结构体里，宿主保证同一实例的调用是串行的；不要用全局可变状态（`thread_local!` 在 WASM 里也只有一个实例，热重载会丢弃）。
+- 任何 `panic!` / 越界 / `unwrap` 触发都会变成 trap，插件进入「异常」，UI 显示错误占位，用户可点「重新加载」恢复。
+- 能力调用失败（没权限、路径被拒）**不会**让插件进入「异常」：`host::*` 返回 `Err(HostError)`，你自己决定是提示还是降级。
+- 视图非法（重复 id、超深、数值越界）会让插件进入「异常」，所以 `ui::*` 之外的直接构造要格外小心。
+
+### 4.4 `invoke` 的跨插件契约
+
+```rust
+fn invoke(
+    &mut self,
+    _context: &Context,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, CapabilityError> {
+    match method {
+        "hello.echo" => Ok(serde_json::json!({ "echo": params.get("text") })),
+        other => Err(CapabilityError::bad_params(format!("不支持 {other}"))),
+    }
+}
+```
+
+约定：
+
+- 成功返回任意 JSON；
+- 失败返回 `CapabilityError`，SDK 序列化成 `{"ok":false,"code":"…","error":"…"}`；
+- 调用方用 `host::bus::invoke` 时会自动把这个形状提升成 `Err(HostError)`，不需要自己检查 `ok`；
+- `method` 必须与 `[[exports]]` 声明一致，否则对方根本无法在总线上发现你。
+
+内置错误构造器：`CapabilityError::new(code, message)`、`unknown_method(method)`、`bad_params(message)`、`from_host(&HostError)`（保留宿主错误码）。
+
+---
+
+## 5. 声明式 UI
+
+### 5.1 布局所有权：`ui::page`
+
+```rust
+ui::page(Some(sidebar), content)   // 左侧中间侧栏由插件渲染，右侧主卡片也是你的
+ui::page(None, content)            // 宿主隐藏中间侧栏，主内容区铺满 Icon Rail 右侧
+```
+
+```text
+┌──────┬───────────────────┬──────────────────────────────┐
+│ Icon │  插件侧栏          │  主内容区（不透明圆角卡片）    │
+│ Rail │  （毛玻璃、可折叠） │                              │
+│      │  sidebar           │  content                     │
+└──────┴───────────────────┴──────────────────────────────┘
+```
+
+规则：
+
+- `Page` **只能作为根节点**出现，侧栏里不能再套 `Page`；
+- 侧栏与主内容区**共享同一份节点 id 集合**，跨区域重复 id 会被协议拒绝；
+- 侧栏宽度、折叠、毛玻璃由宿主负责，插件不要自己画侧栏背景。
+
+### 5.2 组件速查
+
+`melody_plugin_sdk::ui` 里的便捷构造器（全部返回 `ViewNode`，本质是语法糖）：
+
+| 函数 | 产物 | 说明 |
+| --- | --- | --- |
+| `ui::text(s)` | `Text` | 正文（`foreground` / `base`） |
+| `ui::muted(s)` | `Text` | 次要说明（`muted` / `sm`） |
+| `ui::error_text(s)` | `Text` | 错误提示（`danger` / `sm`） |
+| `ui::heading(s)` | `Text` | 页面标题（`title` / `semibold`） |
+| `ui::section(s)` | `Text` | 章节标题（`lg` / `medium`） |
+| `ui::vstack(children)` | `VStack` | 纵向堆叠，间距 12pt，拉伸对齐 |
+| `ui::vstack_tight(children)` | `VStack` | 纵向堆叠，间距 8pt |
+| `ui::hstack(children)` | `HStack` | 横向堆叠，间距 8pt，居中 |
+| `ui::scroll(child)` | `Scroll` | 可滚动容器 |
+| `ui::card(title, child)` | `Card` | 带标题卡片 |
+| `ui::panel(child)` | `Card` | 无标题卡片 |
+| `ui::divider()` | `Divider` | 分割线 |
+| `ui::button(id, label)` | `Button` | 次要按钮 |
+| `ui::primary_button(id, label)` | `Button` | 主按钮 |
+| `ui::ghost_button(id, label)` | `Button` | 幽灵按钮 |
+| `ui::input(id, value, label, placeholder)` | `Input` | 单行输入框 |
+| `ui::page(sidebar, content)` | `Page` | 页面布局（仅根节点） |
+| `ui::tree(id, nodes, selected)` | `Tree` | 树；`selected: Option<String>` |
+| `ui::tree_node(id, label, icon, expanded, children)` | `TreeNode` | 树节点 |
+| `ui::list(id, items)` | `List` | 列表 |
+| `ui::item(id, title, subtitle, icon)` | `ListItem` | 列表项 |
+| `ui::badge(label, tone)` | `Badge` | 角标 |
+| `ui::progress(value, label)` | `Progress` | 进度条（`0.0..=1.0`） |
+| `ui::empty(title, description)` | `Empty` | 空状态 |
+| `ui::markdown_preview(id, markdown)` | `Widget` | 宿主原生 Markdown 预览 |
+| `ui::code_block(id, code, language)` | `Widget` | 宿主原生代码块 |
+| `ui::canvas(id, width, height, commands)` | `Canvas` | GPU 矢量画布 |
+
+没有便捷构造器的节点直接构造 `ViewNode`：
+
+```rust
+// 左右分栏（首侧占比 0.05..=0.95）
+ViewNode::Split {
+    first: Box::new(ui::text("左")),
+    second: Box::new(ui::text("右")),
+    ratio: 0.32,
+}
+
+// 多行输入框（rows 1..=64）
+ViewNode::Textarea {
+    id: "notes.editor".into(),
+    value: self.editor.clone(),
+    label: None,
+    placeholder: Some("写点什么".into()),
+    rows: 12,
+}
+
+// 开关
+ViewNode::Switch {
+    id: "notes.graph".into(),
+    label: "显示关联图".into(),
+    value: self.show_graph,
+    description: None,
+}
+
+// 语义图标（size 在 (0, 512] 内）
+ViewNode::Icon {
+    name: "file-text".into(),
+    size: 16.0,
+    tone: ColorToken::Muted,
+}
+```
+
+> `ViewNode::Tabs` 需要 `TabSpec`，而 SDK 目前没有从根部再导出 `TabSpec`、也没有 `ui::tabs` 便捷构造。要用标签页时，给插件额外加一条 `melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha.git", branch = "main" }` 依赖，再 `use melody_plugin_api::TabSpec;`。
+
+### 5.3 事件
+
+宿主只回传「节点 id + 语义值」，不暴露任何 GPUI 类型：
+
+| 事件 | 触发节点 | 字段 |
+| --- | --- | --- |
+| `ButtonClick` | `Button` | `id` |
+| `InputChanged` | `Input` | `id`、`value` |
+| `TextareaChanged` | `Textarea` | `id`、`value` |
+| `SwitchToggled` | `Switch` | `id`、`value` |
+| `TabSelected` | `Tabs` | `id`、`tab_id` |
+| `ListItemSelected` | `List` | `id`、`item_id` |
+| `TreeNodeToggled` | `Tree` | `id`、`node_id`、`expanded` |
+| `TreeNodeSelected` | `Tree`（叶子） | `id`、`node_id` |
+| `CanvasClick` | `Canvas` | `id`、`hit_id: Option<String>` |
+| `WidgetEvent` | `Widget` | `id`、`kind`、`event`、`payload` |
+
+**节点 id 规则**（违反会让整个视图校验失败）：
+
+- 非空，≤ 128 字节；
+- 只允许 ASCII 字母、数字与 `-` `_` `.` `:`；
+- 在同一棵视图树里唯一（侧栏与主内容区共用 id 空间）。
+
+中文标题、文件路径这类内容请放在 `label` / `value` 里，**不要塞进 id**。需要把 id 映射回真实路径时，像示例插件那样在 `render` 里重建一张 `id → 路径` 表。
+
+常见写法：
+
+```rust
+fn dispatch(&mut self, context: &Context, event: &UiEvent) -> Option<ViewNode> {
+    match event {
+        UiEvent::InputChanged { id, value } if id == "notes.query" => {
+            self.query = value.clone();
+            Some(self.render(context))
+        }
+        UiEvent::TreeNodeSelected { id, node_id } if id == "notes.tree" => {
+            self.selected = Some(node_id.clone());
+            Some(self.render(context))
+        }
+        UiEvent::ButtonClick { id } if id == "notes.save" => {
+            self.save(context);
+            Some(self.render(context))
+        }
+        _ => None,
+    }
+}
+```
+
+### 5.4 原生高阶槽（Widget）
+
+Widget 让宿主用自己的原生组件渲染，插件只传 `kind` + `props`：
+
+| `kind` | 必填 props | 可选 props | 说明 |
+| --- | --- | --- | --- |
+| `markdown-preview` | `markdown: string` | `wrap: bool`（默认 `true`） | 原生 Markdown 预览，支持标题、列表、引用、代码块、链接 |
+| `code-block` | `code: string` | `language: string` | 原生代码块，带语言标签与「复制」按钮（点击产生 `event = "copy"` 的 `WidgetEvent`） |
+
+```rust
+ui::markdown_preview("notes.preview", &self.preview)
+ui::code_block("notes.snippet", "fn main() {}", "rust")
+```
+
+`props` 必须是 JSON 对象，序列化后 ≤ 64 KiB；未知 `kind` 会降级成提示，不会 panic。
+
+### 5.5 Canvas：GPU 矢量画布
+
+```rust
+use melody_plugin_sdk::{ui, ColorToken, DrawCmd, Point};
+
+ui::canvas(
+    "notes.graph",
+    480.0,
+    180.0,
+    vec![
+        DrawCmd::Rect {
+            x: 8.0,
+            y: 8.0,
+            width: 120.0,
+            height: 32.0,
+            fill: Some(ColorToken::Surface),
+            stroke: Some(ColorToken::Border),
+            corner_radius: 6.0,
+            hit_id: Some("a.md".into()),
+        },
+        DrawCmd::Text {
+            position: Point { x: 16.0, y: 18.0 },
+            text: "a.md".into(),
+            color: ColorToken::Foreground,
+            size: 12.0,
+            hit_id: None,
+        },
+    ],
+)
+```
+
+| 指令 | 字段 |
+| --- | --- |
+| `DrawCmd::Line` | `from`、`to`、`color`、`width`、`hit_id?` |
+| `DrawCmd::Rect` | `x`、`y`、`width`、`height`、`fill?`、`stroke?`、`corner_radius`、`hit_id?` |
+| `DrawCmd::Circle` | `center`、`radius`、`fill?`、`stroke?`、`hit_id?` |
+| `DrawCmd::Text` | `position`、`text`、`color`、`size`、`hit_id?` |
+
+约束：宽高必须是有限正数且 ≤ 8192；指令 ≤ 4096 条；带 `hit_id` 的指令被点击时，宿主回传 `UiEvent::CanvasClick { id, hit_id }`。
+
+### 5.6 颜色与排版 Token
+
+**颜色只能来自 `ColorToken`**，协议层没有任何 Hex 字段：
+
+| Token | 语义 |
+| --- | --- |
+| `Foreground` | 主前景色（正文） |
+| `Muted` | 次要前景色（说明文字） |
+| `Primary` | 强调主色（品牌色） |
+| `Accent` | 次级强调色 |
+| `Border` | 边框 / 分割线 |
+| `Success` | 成功态 |
+| `Warning` | 警告态 |
+| `Danger` | 危险态 |
+| `Surface` | 卡片 / 面板背景 |
+
+排版刻度：
+
+- `Spacing`：`None=0`、`Xs=4`、`Sm=8`、`Md=12`、`Lg=16`、`Xl=24`（pt）
+- `TextSize`：`Sm=12`、`Base=14`、`Lg=16`、`Xl=20`、`Title=28`（pt）
+- `TextWeight`：`Regular` / `Medium` / `Semibold`
+- `StackAlign`：`Start` / `Center` / `End` / `Stretch`
+- `TextAlign`：`Start` / `Center` / `End`
+
+自定义 `TextStyle` 时直接构造：
+
+```rust
+ViewNode::Text {
+    content: "自定义样式".into(),
+    style: TextStyle {
+        color: ColorToken::Accent,
+        size: TextSize::Lg,
+        weight: TextWeight::Medium,
+        max_lines: Some(2),
+        ..TextStyle::default()
+    },
+}
+```
+
+### 5.7 协议上限速查
+
+| 项 | 上限 |
+| --- | --- |
+| 视图树嵌套深度 | 32 |
+| 单个 `Text` 内容 | 16 K 字符 |
+| `Card` 标题 | 128 字符 |
+| `Button` 文案 | 256 字符 |
+| `Badge` 文案 | 128 字符 |
+| `Input` / `Textarea` 的 label、placeholder | 256 字符 |
+| `Textarea` 行数 | 1–64 |
+| `Progress` 值 | `0.0..=1.0` |
+| `Icon` 尺寸 | `(0, 512]` |
+| `Tree` 节点 id 长度 | 128 字节 |
+| `Widget` props 序列化后 | 64 KiB |
+
+---
+
+## 6. 宿主能力 API
+
+### 6.1 统一信封与错误处理
+
+宿主对每个请求都回一个信封：
+
+```json
+{ "ok": true,  "data": { … } }
+{ "ok": false, "code": "permission_denied", "error": "插件未声明 `host:fs` 权限" }
+```
+
+SDK 已经把信封拆成 `Result<T, HostError>`，你只需要处理 `HostError`：
+
+```rust
+use melody_plugin_sdk::{host, CapabilityError};
+
+match host::kv::set("key", "value") {
+    Ok(()) => { /* 已落盘 */ }
+    Err(error) => {
+        // error.code() 可用于分支；error.message() 是给用户看的中文
+        let friendly = format!("保存失败：{error}");
+        // 在 invoke 里往外抛时保留错误码：
+        let _ = CapabilityError::from_host(&error);
+    }
+}
+```
+
+稳定错误码：
+
+| `code` | 含义 |
+| --- | --- |
+| `permission_denied` | 未声明对应权限 |
+| `domain_not_allowed` | 域名不在 `http_domains` 白名单 |
+| `no_authorized_root` | 插件没有任何 `path` 授权目录 |
+| `unknown_root` | `root` 下标越界 |
+| `path_rejected` | 路径穿越 / 符号链接逃逸 / 非法路径 |
+| `kv_error` | 键值存储错误（键太长、值太大、条目超限） |
+| `bad_request` | 请求 JSON 缺字段或类型不符 |
+| `bus_error` | 能力总线错误（目标不存在、白名单拒绝、递归过深） |
+| `not_running` | 插件不在运行态 |
+| `timeout` | 宿主能力超时 |
+| `host_call_failed` | 协议级失败（含非 wasm 目标调用） |
+| `bad_envelope` | 宿主返回了无法解析的响应 |
+
+### 6.2 `host::kv`
+
+按插件隔离的键值存储，宿主落盘到 `<config_root>/plugin-data/<id>/kv.json`。
+
+```rust
+pub fn get(key: &str) -> Result<Option<String>, HostError>;
+pub fn set(key: &str, value: &str) -> Result<(), HostError>;
+pub fn remove(key: &str) -> Result<(), HostError>;
+```
+
+限制：键 ≤ 128 字节；值 ≤ 256 KiB；每个插件最多 512 个键。
+
+### 6.3 `host::fs`
+
+只允许访问用户授权目录；宿主负责防路径穿越，但你自己也应该先做字面校验，给出更清晰的错误。
+
+```rust
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+pub fn roots() -> Result<Vec<String>, HostError>;
+pub fn root_index(configured: &str) -> Result<usize, HostError>;
+pub fn list(root: usize, path: &str) -> Result<Vec<Entry>, HostError>;
+pub fn read(root: usize, path: &str) -> Result<String, HostError>;
+pub fn write(root: usize, path: &str, contents: &str) -> Result<(), HostError>;
+pub fn exists(root: usize, path: &str) -> Result<bool, HostError>;
+```
+
+**`root_index` 是必须掌握的**：`root` 是宿主授权根数组的下标，而用户可能先后授权过好几个目录。把设置里的目录翻译成下标，换目录后就不会读写到旧根：
+
+```rust
+use melody_plugin_sdk::{host, CapabilityError, Context};
+
+fn authorized_root(context: &Context) -> Result<usize, CapabilityError> {
+    let configured = context.setting_text("root");
+    if configured.trim().is_empty() {
+        return Err(CapabilityError::new(
+            "no_directory",
+            "请先在「设置 → 插件」里选择文档目录",
+        ));
+    }
+    host::fs::root_index(&configured).map_err(|error| CapabilityError::from_host(&error))
+}
+
+fn list_markdown(context: &Context) -> Result<Vec<String>, CapabilityError> {
+    let root = authorized_root(context)?;
+    let entries = host::fs::list(root, "").map_err(|error| CapabilityError::from_host(&error))?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| !entry.is_dir && entry.name.ends_with(".md"))
+        .map(|entry| entry.name)
+        .collect())
+}
+```
+
+限制：单次读取 ≤ 4 MiB；单次写入 ≤ 4 MiB（写入会自动创建父目录）；单次列举 ≤ 2000 条。路径一律是**相对授权根**的 POSIX 路径，不能以 `/` 开头、不能含 `\`、不能出现 `.` / `..` 段。
+
+### 6.4 `host::bus`
+
+```rust
+pub struct Capability {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub method: String,
+    pub qualified_name: String, // "<plugin_id>::<method>"
+    pub title: String,
+    pub description: String,
+    pub allowed: bool,          // 你是否被 bus_invoke 白名单允许调用
+}
+
+pub fn list_capabilities() -> Result<Vec<Capability>, HostError>;
+pub fn invoke(target: &str, method: &str, params: &Value) -> Result<Value, HostError>;
+```
+
+```rust
+use melody_plugin_sdk::{host, CapabilityError};
+use serde_json::json;
+
+fn search_notes(query: &str) -> Result<serde_json::Value, CapabilityError> {
+    let tools = host::bus::list_capabilities().map_err(|e| CapabilityError::from_host(&e))?;
+    let Some(tool) = tools
+        .iter()
+        .find(|tool| tool.qualified_name == "melody.notes::notes.search" && tool.allowed)
+    else {
+        return Err(CapabilityError::new("tool_missing", "没有可用的 notes.search"));
+    };
+    host::bus::invoke(&tool.plugin_id, &tool.method, &json!({ "query": query }))
+        .map_err(|error| CapabilityError::from_host(&error))
+}
+```
+
+- 对端返回 `{"ok": false, …}` 时，SDK 会自动转成 `HostError`；
+- 对端返回字符串化 JSON 时，SDK 会尽量解析成结构化值，解析失败就原样返回字符串；
+- 参数序列化后 ≤ 256 KiB；调用深度 ≤ 8 层（防止插件互相递归）。
+
+### 6.5 `host::settings`
+
+```rust
+pub fn get() -> Result<SettingsValues, HostError>;
+```
+
+返回与 `Context::settings` 同源的设置快照。通常你不需要它——每次调用都已经带了 `Context`；只有在不方便传 `Context` 的辅助函数里读当前设置时才用。
+
+### 6.6 `host::notifications`
+
+```rust
+pub fn send(title: &str, body: &str, silent: bool) -> Result<(), HostError>;
+```
+
+限制：标题 ≤ 128 字符；正文 ≤ 1024 字符。宿主负责系统权限与展示（macOS `UNUserNotificationCenter` / Windows WinRT Toast），未打包成 `.app` 时会降级成应用内 Toast。
+
+### 6.7 能力 ↔ 权限 ↔ 实现状态
+
+| 能力 | 需要声明 | 宿主 | SDK |
+| --- | --- | --- | --- |
+| `host:kv` | `kv = true` | ✅ | ✅ `host::kv` |
+| `host:fs` | `fs_read` / `fs_write` | ✅ | ✅ `host::fs` |
+| `host:bus` | `bus_invoke = ["melody.notes::*"]` | ✅ | ✅ `host::bus` |
+| `host:settings` | 无 | ✅ | ✅ `host::settings` |
+| `host:notifications` | `notifications = true` | ✅ | ✅ `host::notifications` |
+| `host:http` | `http_domains = ["…"]` | ✅ 异步 request/poll、1 MiB 响应、10 s 超时、16 个并发作业 | ⚠️ 只有 `Module::Http`，没有便捷封装 |
+
+`host:http` 的协议形状（`op = "request"` 返回 `job_id`，`op = "poll"` 查询结果）可以直接用底层入口发起：
+
+```rust
+use melody_plugin_sdk::host::call;
+use melody_plugin_sdk::Module;
+use serde_json::json;
+
+let job = call(Module::Http, &json!({
+    "op": "request",
+    "request": { "url": "https://api.example.com/v1/ping", "method": "GET" }
+}))?;
+```
+
+`process_exec` 目前只用于权限徽章展示，宿主没有 `host:process` 模块；请保持 `false`。
+
+---
+
+## 7. 打包、发版与上架官方市场
+
+### 7.1 产物只有两类文件
+
+```text
+my-plugin/
+├── plugin.toml      # 必须
+├── plugin.wasm      # 入口（名字由 entry 决定）
+└── assets/…         # 可选：自定义图标、模板
+```
+
+**不要打包**：源码、`target/`、`Cargo.lock`、`settings.json`（用户设置由宿主保留，包内同名文件只作为首次安装的默认文件）。
+
+### 7.2 `.zip` 打包契约
+
+宿主支持两种结构：
+
+**扁平包（推荐）**
+
+```text
+melody.notes-1.2.0.zip
+├── plugin.toml
+├── plugin.wasm
+└── assets/icon.svg
+```
+
+**单层同名目录包**
+
+```text
+melody.notes-1.2.0.zip
+└── melody.notes/
+    ├── plugin.toml
+    ├── plugin.wasm
+    └── assets/icon.svg
+```
+
+约束：
+
+| 项 | 限制 |
+| --- | --- |
+| 压缩包体积 | ≤ 32 MiB |
+| 解压后总体积 | ≤ 64 MiB |
+| 条目数 | ≤ 64 |
+| 顶层结构 | 扁平，或**唯一**一个 `<id>/` 目录（目录名必须等于 `plugin.toml` 的 `id`） |
+| 路径 | 拒绝绝对路径、`..`、`.`、空段、反斜杠、NUL、`:`、盘符、超过 255 字节的段 |
+| 文件类型 | 只允许普通文件与目录；拒绝符号链接与设备文件 |
+| 压缩方式 | deflate 或 store，不加密 |
+| 入口 | 必须存在、非空、≤ 64 MiB，且 canonicalize 后仍在包内 |
+| 清单 | 必须存在，`manifest.id` 必须等于索引条目的 `id` |
+
+### 7.3 用官方脚本打包
+
+官方市场仓库 `Lhy723/melody-alpha-plugins` 提供了零依赖打包脚本：
+
+```bash
+git clone https://github.com/Lhy723/melody-alpha-plugins.git
+cd melody-alpha-plugins
+
+python3 scripts/pack_plugin.py path/to/my-plugin \
+  --author your-github-name \
+  --category productivity \
+  --homepage https://github.com/you/my-plugin \
+  --download-url https://github.com/you/my-plugin/releases/download/v0.1.0/melody.notes-0.1.0.zip
+```
+
+输出：
+
+- `dist/<id>-<version>.zip`（确定性打包：文件按路径排序、固定时间戳）；
+- 64 位小写 SHA-256；
+- 可直接贴进 `index.json` 的完整条目 JSON。
+
+### 7.4 发 GitHub Release
+
+```bash
+gh release create v0.1.0 dist/melody.notes-0.1.0.zip \
+  --title "melody.notes 0.1.0" \
+  --notes "首个版本"
+```
+
+资产直链形如：
+
+```text
+https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zip
+```
+
+### 7.5 `index.json` 条目
+
+```json
+{
+  "id": "melody.notes",
+  "name": "本地文档库",
+  "version": "1.2.0",
+  "author": "your-github-name",
+  "description": "纯本地 Markdown 文档库",
+  "icon": "book-open",
+  "category": "knowledge",
+  "tags": ["markdown", "笔记"],
+  "permissions": {
+    "fs_read": true,
+    "fs_write": true,
+    "http_domains": [],
+    "kv": true,
+    "notifications": false,
+    "process_exec": false,
+    "bus_invoke": []
+  },
+  "homepage": "https://github.com/you/my-plugin",
+  "download_url": "https://github.com/you/my-plugin/releases/download/v0.1.0/melody.notes-1.2.0.zip",
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "min_host_version": "0.1.0"
+}
+```
+
+字段要点：
+
+| 字段 | 必填 | 约束 |
+| --- | --- | --- |
+| `id` | 是 | 市场规则：3–64，小写字母/数字/`.`/`-`，**不允许下划线**；必须与包内 `plugin.toml` 完全一致 |
+| `name` | 是 | 1–128 字符 |
+| `version` | 是 | 语义化版本，1–64 字符 |
+| `author` | 是 | 1–64 字符 |
+| `description` | 是 | 1–200 字符，不能含换行 |
+| `icon` | 是 | 语义图标名；市场索引不接受 `icon_url`，自定义图标请用包内 `.svg` / `.png`（写进 `plugin.toml` 的 `navigation.icon`） |
+| `category` | 是 | 四选一：`knowledge` / `productivity` / `assistant` / `developer` |
+| `tags` | 否 | ≤ 32 个，每个 1–32 字符 |
+| `permissions` | 否 | 与 `PermissionSpec` 同构；缺省等价于 `false` / `[]` |
+| `homepage` | 否 | 空串或 `https://…` |
+| `download_url` | 安装必填 | `https://` 且以 `.zip` 结尾 |
+| `sha256` | 强烈建议 | 64 位小写十六进制；非空时宿主**必须**校验通过才安装 |
+| `min_host_version` | 否 | 最低宿主版本（纯数据，当前不强制阻断） |
+
+官方仓库的校验脚本按字段白名单工作，多写未知字段会直接报错。
+
+### 7.6 提 PR 与 CI 校验
+
+1. 把条目追加到 `index.json` 的 `plugins` 数组；
+2. 更新 `updated_at`（ISO-8601 UTC，如 `2026-12-03T00:00:00Z`）；
+3. 本地跑一遍：
+
+```bash
+python3 scripts/validate_index.py
+python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review-report.md
+```
+
+4. 提 PR。GitHub Actions 会：
+
+- 校验 `index.json` 结构与字段白名单；
+- 下载本次新增 / 修改的安装包；
+- 核对 SHA-256（字段本身要求 64 位小写十六进制；比较时大小写不敏感）；
+- 复核 ZIP 安全闸门（体积、条目数、路径、符号链接）；
+- **逐项比对索引里声明的权限与包内 `plugin.toml`**，防止「索引隐藏真实权限」；
+- 校验入口前 4 字节是 WASM 魔数 `\0asm`；
+- 把报告写进 Actions Summary 并评论到 PR。
+
+校验不通过不会合并。
+
+### 7.7 宿主侧的安装 / 更新 / 卸载
+
+用户点「安装」后，宿主会：
+
+1. 校验 `id`、`download_url` 协议、`sha256` 格式；
+2. 下载（30 s 超时，32 MiB 上限，边读边计数）；
+3. 校验 SHA-256；
+4. 解压到 `<config_root>/plugins/.staging-<id>-<nonce>/`（点开头目录会被扫描器跳过）；
+5. 清单预检：`manifest.id == entry.id`、入口存在且非空；
+6. 更新时保留原 `settings.json`；
+7. 原子落位：旧目录改名为 `.backup-<id>` → 新目录 rename 就位 → 删除备份；失败自动回滚。
+
+卸载时会先停用插件、释放文件句柄，再删除目录，并清理 `enabled` / `authorized_dirs` 记录。
+
+---
+
+## 8. 进阶参考与常见坑
+
+### 8.1 官方示例
+
+| 示例 | 位置 | 演示内容 |
+| --- | --- | --- |
+| 本地文档库 | 本仓库 `plugins/example-notes` | `fs` 读写、递归目录树、Markdown 预览、`Canvas` 关联图、导出 4 个能力 |
+| 联动助手 | 本仓库 `plugins/example-assistant` | `host:bus` 动态发现并调用其他插件的能力 |
+| 独立插件仓库 | <https://github.com/Lhy723/melody-plugin-notes> | 单插件独立仓库、GitHub Actions 发版、上架官方市场 |
+
+### 8.2 深入规范
+
+- [`12-PLUGIN-SYSTEM-SPEC.md`](./12-PLUGIN-SYSTEM-SPEC.md) — 微内核架构、协议底座与 SDK 设计
+- [`13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md`](./13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md) — `ViewNode::Page` 布局所有权与树/列表选中态
+- [`14-PLUGIN-UI-POLISH-SPEC.md`](./14-PLUGIN-UI-POLISH-SPEC.md) — 渲染器视觉规范与控件尺寸
+- [`15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md`](./15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md) — 插件中心与市场索引协议
+- [`16-MARKETPLACE-INSTALL-SPEC.md`](./16-MARKETPLACE-INSTALL-SPEC.md) — 一键安装 / 更新 / 卸载与解压安全
+- [`../README.md`](../README.md) — 宿主构建、测试与打包命令
+
+### 8.3 常见坑
+
+1. **`render` 里做重 I/O**：`render` 在启动 / 热重载时调用，负责产出初始视图；之后界面由你返回的视图树驱动（事件里返回 `Some(view)` 才替换，`None` 表示保持不变）。磁盘/总线操作放到 `on_start`、`dispatch`、`invoke` 里，`render` 只读状态。
+2. **写死 `root = 0`**：用户换授权目录后会读写到旧根，务必用 `host::fs::root_index`。
+3. **把中文路径塞进节点 id**：节点 id 只允许 ASCII；用一张 `id → 路径` 映射表，像 `example-notes` 那样。
+4. **忘记声明权限**：`host::fs` 没有 `fs_read` / `fs_write` 会返回 `permission_denied`，界面上看起来就是「什么都没发生」。
+5. **在 `plugin.toml` 里写 `icon = "assets/icon.svg"` 但没把文件打进包**：图标会静默回退，不报错——发布前用解压后的包目录再检查一次。
+6. **版本号不升**：市场按 `plugin.toml` 的 `version` 与索引条目比较，不升版本用户永远看不到「更新」。
+7. **用 `unwrap` 读设置**：设置项可能缺失、类型可能被旧配置污染；一律用 `setting_text` / `setting_bool` / `setting_number` 的降级语义。
+8. **在插件里起线程或计时器**：`wasm32-unknown-unknown` 没有可用实现，且会破坏「空闲零 CPU」的宿主红线。
+
+---
+
+*本手册与宿主源码同步维护。如果发现示例与 `crates/melody-plugin-sdk` 不一致，以源码为准并提 issue。*
