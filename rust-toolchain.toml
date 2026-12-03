@@ -1,5 +1,5 @@
 [toolchain]
 # gpui-pre 0.3.14（gpui-kit 0.11 的 GPUI 后端）使用了 std::hint::cold_path，
-# 该 API 在 1.94 上仍是 unstable，因此固定到已安装的 1.99.1。
-channel = "1.99.1"
+# 该 API 在 1.94 上仍是 unstable，1.99 起稳定；这里固定到 1.100.1 以保证构建可复现。
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

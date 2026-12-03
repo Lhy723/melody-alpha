@@ -59,7 +59,7 @@ melody-alpha/
 
 ### 环境要求
 
-- Rust 工具链：项目通过 [rust-toolchain.toml](./rust-toolchain.toml) 固定为 `1.99.1`（含 `rustfmt`、`clippy`）。
+- Rust 工具链：项目通过 [rust-toolchain.toml](./rust-toolchain.toml) 固定为 `1.100.1`（含 `rustfmt`、`clippy`）。
 - 平台：macOS 13+ 或 Windows 10/11（MSVC）。
 
 ### 本地开发与测试

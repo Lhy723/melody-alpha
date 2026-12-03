@@ -44,7 +44,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 版本以 rust-toolchain.toml 为单一真源（当前 1.99.1），
+      # 版本以 rust-toolchain.toml 为单一真源（当前 1.100.1），
       # 这里按该文件安装，避免「CI 用 stable、本地用固定版本」的静默漂移；
       # 文件缺失时回退 stable。rustfmt / clippy 组件与本地保持同一份清单。
       - name: Install Rust (rust-toolchain.toml, rustfmt + clippy)

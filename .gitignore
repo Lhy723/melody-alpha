@@ -36,3 +36,4 @@ $RECYCLE.BIN/
 *.tmp
 *.bak
 config.json.bak
+.alma-snapshots
