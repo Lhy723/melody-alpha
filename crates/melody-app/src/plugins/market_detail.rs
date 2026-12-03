@@ -4,9 +4,10 @@
 //!
 //! - [`paginate_slice`] / [`render_market_pager`]：市场列表按页渲染，避免插件
 //!   增多后一次性构建全部卡片（每页 [`MARKET_PAGE_SIZE`] 条）；
-//! - [`render_market_detail`]：点开任意市场卡片后的详情视图：图标 / 版本 /
-//!   作者 / 分类 / 标签、权限清单（写入 / 执行 / 联网高亮）、主操作按钮，以及
-//!   懒加载的仓库说明（README）。
+//! - [`render_market_detail`]：点开任意市场卡片后的详情视图。顶部是「返回 +
+//!   面包屑」一级导航（详情态下插件中心不再挂自己的标题栏，不会出现双层顶
+//!   栏），其下依次是 Hero（图标 / 标题 / 状态 / 主操作 / 简介 / 标签）与两栏
+//!   正文（左侧 README 主阅读卡，右侧「权限 + 插件信息」合并侧栏）。
 //!
 //! README 的**网络拉取不在这里**：详情页只消费 [`ReadmeState`]，真正的后台
 //! 线程在 `melody_core::plugin::spawn_readme_fetch`，渲染层只做非阻塞取件。
@@ -26,7 +27,8 @@ use melody_plugin_api::PermissionSpec;
 
 use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
 use crate::plugins::install_queue;
-use crate::plugins::renderer::{render_markdown_readonly, TokenPalette};
+use crate::plugins::pages::PermissionKind;
+use crate::plugins::renderer::{render_markdown_readonly, render_permission_chip, TokenPalette};
 
 /// 市场列表每页条目数（默认分页大小）。
 pub const MARKET_PAGE_SIZE: usize = 12;
@@ -230,40 +232,59 @@ pub enum MarketDetailAction {
 // ---------------------------------------------------------------------------
 
 /// 把权限声明拆成 `(文案, 是否高风险)`：写入 / 执行 / 联网高亮。
+///
+/// 风险判定复用 [`PermissionKind::is_risky`]，与列表卡片的权限徽章是同一套
+/// 规则；着色交给 `render_permission_chip`，三处界面不会各画各的。
 fn permission_chips(permissions: &PermissionSpec) -> Vec<(String, bool)> {
-    let mut chips = Vec::new();
+    use PermissionKind::{Bus, FsRead, FsWrite, Http, Kv, Notifications, ProcessExec};
+
+    let mut chips: Vec<(String, PermissionKind)> = Vec::new();
     if permissions.fs_read {
-        chips.push(("读取授权目录".to_string(), false));
+        chips.push(("读取授权目录".to_string(), FsRead));
     }
     if permissions.fs_write {
-        chips.push(("写入授权目录".to_string(), true));
+        chips.push(("写入授权目录".to_string(), FsWrite));
     }
     if permissions.process_exec {
-        chips.push(("执行命令".to_string(), true));
+        chips.push(("执行命令".to_string(), ProcessExec));
     }
     for domain in &permissions.http_domains {
-        chips.push((format!("联网：{domain}"), true));
+        chips.push((format!("联网：{domain}"), Http));
     }
     if permissions.kv {
-        chips.push(("键值存储".to_string(), false));
+        chips.push(("键值存储".to_string(), Kv));
     }
     if permissions.notifications {
-        chips.push(("发送通知".to_string(), false));
+        chips.push(("发送通知".to_string(), Notifications));
     }
     if permissions.allows_any_bus_target() {
-        chips.push(("调用任意插件能力".to_string(), false));
+        chips.push(("调用任意插件能力".to_string(), Bus));
     } else if !permissions.bus_invoke.is_empty() {
         chips.push((
             format!("调用 {} 个插件能力", permissions.bus_invoke.len()),
-            false,
+            Bus,
         ));
     }
     chips
+        .into_iter()
+        .map(|(label, kind)| (label, kind.is_risky()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
 // 展示辅助（纯函数）
 // ---------------------------------------------------------------------------
+
+/// 版本变化文案（可更新时展示 `旧 → 新`，其余返回 `None`）。
+pub fn version_change_label(state: &MarketplaceInstallState) -> Option<String> {
+    match state {
+        MarketplaceInstallState::UpdateAvailable {
+            installed,
+            available,
+        } => Some(format!("{installed} → {available}")),
+        _ => None,
+    }
+}
 
 /// 分类 key → 中文展示名。
 ///
@@ -397,19 +418,13 @@ pub fn render_market_detail(
         MarketplaceInstallState::Installed => palette.success,
         MarketplaceInstallState::UpdateAvailable { .. } => palette.primary,
     };
-    let version_change = match state {
-        MarketplaceInstallState::UpdateAvailable {
-            installed,
-            available,
-        } => Some(format!("{installed} → {available}")),
-        _ => None,
-    };
+    let version_change = version_change_label(state);
     let has_archive = !entry.download_url.trim().is_empty();
     let actions = detail_actions(state, has_archive, installing);
 
-    // ---- 返回按钮 -------------------------------------------------------
-    // 单独一行、贴左：按钮直接放进弹性列会被拉伸成整行宽，标签跟着居中，
-    // 视觉上就像「返回」跑到了页面中间。包一层行容器让它保持内容宽度贴左。
+    // ---- 一级导航：返回 + 面包屑 + 浏览器打开主页 ------------------------
+    // 详情页自带这条导航栏（插件中心在详情态不再挂自己的标题栏），因此这里
+    // 必须有回到列表的入口，`plugin-detail-back` 这个 id 保持不变。
     let back = on_action.clone();
     let back_button = Button::new("plugin-detail-back")
         .ghost()
@@ -418,7 +433,66 @@ pub fn render_market_detail(
         .on_click(move |event, window, cx| {
             back(MarketDetailAction::Back, event, window, cx);
         });
-    let back_row = h_flex().w_full().justify_start().child(back_button);
+
+    let breadcrumb = h_flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(palette.muted)
+                .child("插件市场"),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(palette.border)
+                .child("/"),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.foreground)
+                .child(entry.name.clone()),
+        );
+
+    // 主页入口只放在导航栏：Hero 里再挂一次就是同一动作出现两遍。
+    let homepage_button: Option<AnyElement> = if entry.homepage.trim().is_empty() {
+        None
+    } else {
+        let homepage = on_action.clone();
+        Some(
+            Button::new(SharedString::from(format!(
+                "plugin-detail-home-{}",
+                entry.id
+            )))
+            .ghost()
+            .small()
+            .label("浏览器打开主页")
+            .on_click(move |event, window, cx| {
+                homepage(MarketDetailAction::Homepage, event, window, cx);
+            })
+            .into_any_element(),
+        )
+    };
+
+    let nav = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(8.))
+                .child(back_button)
+                .child(breadcrumb),
+        )
+        .when_some(homepage_button, |this, button| this.child(button));
 
     // ---- 主操作（安装 / 更新 + 打开） -----------------------------------
     // 「打开」与「安装 / 更新」是两个独立动作：有新版本时既能立即更新，也能
@@ -440,81 +514,77 @@ pub fn render_market_detail(
     });
     let open_button: Option<AnyElement> = if actions.can_open {
         let open = on_action.clone();
-        let button = Button::new(SharedString::from(format!(
-            "plugin-detail-open-{}",
-            entry.id
-        )))
-        .small()
-        .label("打开")
-        .on_click(move |event, window, cx| {
-            open(MarketDetailAction::Open, event, window, cx);
-        });
-        // 同时有「更新」时它才是主操作，「打开」退成次要按钮。
-        Some(if actions.install_label.is_some() {
-            button.outline().into_any_element()
-        } else {
-            button.primary().into_any_element()
-        })
-    } else {
-        None
-    };
-
-    // ---- 主页 -----------------------------------------------------------
-    let homepage_button: Option<AnyElement> = if entry.homepage.trim().is_empty() {
-        None
-    } else {
-        let homepage = on_action.clone();
+        // 「打开」永远是次要动作：即使它是 Hero 里唯一的按钮也用 outline，
+        // 一块刺眼的反色实心按钮会把详情页的视觉重心拽到角落去。
         Some(
             Button::new(SharedString::from(format!(
-                "plugin-detail-home-{}",
+                "plugin-detail-open-{}",
                 entry.id
             )))
             .outline()
             .small()
-            .label("浏览器打开主页")
+            .label("打开")
             .on_click(move |event, window, cx| {
-                homepage(MarketDetailAction::Homepage, event, window, cx);
+                open(MarketDetailAction::Open, event, window, cx);
             })
             .into_any_element(),
         )
+    } else {
+        None
     };
 
-    // ---- 主视觉卡：图标 / 名称 / 元信息在左，主操作收成右侧一列 ----------
+    // ---- Hero：图标底托 + 标题行 + 右侧单行主操作 ------------------------
     let mut hero = v_flex()
         .w_full()
-        .gap(px(12.))
-        .p(px(18.))
-        .rounded(px(14.))
+        .gap(px(10.))
+        .p(px(20.))
+        .rounded(px(12.))
         .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
         .child(
             h_flex()
                 .w_full()
-                .items_start()
+                .items_center()
                 .justify_between()
-                .gap(px(16.))
+                .gap(px(12.))
                 .child(
                     h_flex()
                         .min_w_0()
-                        .items_start()
-                        .gap(px(14.))
-                        .child(render_plugin_icon(
-                            &PluginIconSource::for_marketplace(entry),
-                            px(48.),
-                            palette.primary,
-                        ))
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            // 图标底托：和列表卡片同一套圆角 + 淡主色，跨页面认得出来。
+                            div()
+                                .flex_shrink_0()
+                                .size(px(52.))
+                                .rounded(px(12.))
+                                .bg(palette.primary.alpha(0.10))
+                                .border_1()
+                                .border_color(palette.primary.alpha(0.18))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(render_plugin_icon(
+                                    &PluginIconSource::for_marketplace(entry),
+                                    px(26.),
+                                    palette.primary,
+                                )),
+                        )
                         .child(
                             v_flex()
                                 .min_w_0()
                                 .gap(px(3.))
                                 .child(
                                     h_flex()
+                                        .min_w_0()
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(6.))
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(22.))
                                                 .font_semibold()
                                                 .text_color(palette.foreground)
@@ -522,12 +592,14 @@ pub fn render_market_detail(
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_size(px(11.))
                                                 .text_color(palette.muted)
                                                 .child(format!("v{}", entry.version)),
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px(px(6.))
                                                 .py(px(1.))
                                                 .rounded(px(999.))
@@ -541,34 +613,39 @@ pub fn render_market_detail(
                                         .when_some(version_change, |this, change| {
                                             this.child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_size(px(11.))
                                                     .text_color(palette.primary)
                                                     .child(change),
                                             )
                                         }),
                                 )
-                                .child(div().text_size(px(12.)).text_color(palette.muted).child(
-                                    format!(
-                                        "{} · {}",
-                                        if entry.author.is_empty() {
-                                            "未知作者"
-                                        } else {
-                                            entry.author.as_str()
-                                        },
-                                        category_label(&entry.category),
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(palette.muted)
+                                        .child(format!(
+                                            "{} · {}",
+                                            if entry.author.is_empty() {
+                                                "未知作者"
+                                            } else {
+                                                entry.author.as_str()
+                                            },
+                                            category_label(&entry.category),
+                                        )),
+                                ),
                         ),
                 )
                 .child(
-                    // 主操作收成一列、贴右：三个按钮不再横向堆在一起抢视觉重心。
-                    v_flex()
+                    // 主操作单行水平并排：主页入口在导航栏，这里不再重复。
+                    h_flex()
                         .flex_shrink_0()
-                        .items_end()
-                        .gap(px(6.))
+                        .items_center()
+                        .gap(px(8.))
                         .when_some(install_button, |this, button| this.child(button))
-                        .when_some(open_button, |this, button| this.child(button))
-                        .when_some(homepage_button, |this, button| this.child(button)),
+                        .when_some(open_button, |this, button| this.child(button)),
                 ),
         );
 
@@ -663,70 +740,30 @@ pub fn render_market_detail(
         );
     }
 
-    // ---- 权限清单 -------------------------------------------------------
+    // ---- 合并侧栏·上半：权限 ---------------------------------------------
     let chips = permission_chips(&entry.permissions);
-    let mut permissions_card = v_flex()
-        .w_full()
-        .gap(px(8.))
-        .p(px(16.))
-        .rounded(px(12.))
-        .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
-        .child(
-            v_flex()
-                .w_full()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.foreground)
-                        .child("权限清单"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(palette.muted)
-                        .child("写入 / 执行 / 联网权限高亮显示"),
-                ),
-        );
+    let mut permissions_section = v_flex().w_full().gap(px(8.)).child(
+        div()
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette.foreground)
+            .child("权限"),
+    );
     if chips.is_empty() {
-        permissions_card = permissions_card.child(
+        permissions_section = permissions_section.child(
             div()
-                .text_size(px(12.))
+                .text_size(px(11.))
                 .text_color(palette.muted)
                 .child("未声明任何权限（最小权限运行）"),
         );
     } else {
-        permissions_card =
-            permissions_card.child(h_flex().w_full().flex_wrap().gap(px(6.)).children(
-                chips.into_iter().map(|(label, risky)| {
-                    let (background, border, foreground) = if risky {
-                        (
-                            palette.warning.alpha(0.10),
-                            palette.warning.alpha(0.30),
-                            palette.warning,
-                        )
-                    } else {
-                        (
-                            palette.foreground.alpha(0.04),
-                            palette.border,
-                            palette.muted,
-                        )
-                    };
-                    div()
-                        .px(px(8.))
-                        .py(px(2.))
-                        .rounded(px(999.))
-                        .bg(background)
-                        .border_1()
-                        .border_color(border)
-                        .text_size(px(11.))
-                        .text_color(foreground)
-                        .child(label)
-                }),
-            ));
+        permissions_section = permissions_section.child(
+            h_flex().w_full().flex_wrap().gap(px(4.)).children(
+                chips
+                    .into_iter()
+                    .map(|(label, risky)| render_permission_chip(label, risky, palette)),
+            ),
+        );
     }
 
     // ---- 仓库说明（README） ---------------------------------------------
@@ -776,7 +813,7 @@ pub fn render_market_detail(
             }
             ReadmeState::Unavailable(reason) => v_flex()
                 .w_full()
-                .gap(px(6.))
+                .gap(px(8.))
                 .py(px(10.))
                 .child(
                     h_flex()
@@ -800,48 +837,31 @@ pub fn render_market_detail(
                         .text_color(palette.muted)
                         .child(reason.clone()),
                 )
+                .child(h_flex().items_center().gap(px(4.)).child(retry_button))
                 .into_any_element(),
         };
 
+    // 正文左侧的主阅读卡：Markdown 直接落进卡片，不再叠一层「仓库说明」标题行
+    // （README 自己的一级标题会紧挨着它，看起来像两个标题摞在一起）。
     let readme_card = v_flex()
-        .w_full()
+        .flex_1()
+        .min_w_0()
         .gap(px(8.))
-        .p(px(16.))
+        .p(px(20.))
         .rounded(px(12.))
         .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.foreground)
-                        .child("仓库说明"),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .when(matches!(readme, ReadmeState::Unavailable(_)), |this| {
-                            this.child(retry_button)
-                        }),
-                ),
-        )
         .child(readme_body);
 
-    // ---- 侧栏信息卡：标识 / 版本 / 作者 / 分类 / 安装包 -------------------
+    // ---- 合并侧栏·下半：插件信息 -----------------------------------------
+    // 窄侧栏里「标签 / 值」左右对齐：值过长时折行，不把标签挤成竖排。
     let info_row = |label: &'static str, value: String| {
         h_flex()
             .w_full()
             .items_start()
             .justify_between()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(
                 div()
                     .flex_shrink_0()
@@ -852,23 +872,20 @@ pub fn render_market_detail(
             .child(
                 div()
                     .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
+                    .text_size(px(11.))
                     .text_color(palette.foreground)
                     .child(value),
             )
     };
-    let info_card = v_flex()
+    let mut info_section = v_flex()
         .w_full()
-        .gap(px(8.))
-        .p(px(16.))
-        .rounded(px(12.))
-        .bg(palette.surface)
-        .border_1()
+        .gap(px(6.))
+        .pt(px(12.))
+        .border_t_1()
         .border_color(palette.border)
         .child(
             div()
-                .text_size(px(14.))
+                .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.foreground)
                 .child("插件信息"),
@@ -886,35 +903,39 @@ pub fn render_market_detail(
         .child(info_row(
             "分类",
             category_label(&entry.category).into_owned(),
-        ))
-        .child(info_row(
-            "安装包",
-            if has_archive {
-                "索引已提供".to_string()
-            } else {
-                "索引暂未提供".to_string()
-            },
         ));
+    if !entry.min_host_version.trim().is_empty() {
+        info_section = info_section.child(info_row(
+            "最低宿主版本",
+            entry.min_host_version.trim().to_string(),
+        ));
+    }
 
-    // ---- 正文两栏：README 主栏 + 侧栏（权限清单 / 插件信息） --------------
+    // ---- 右侧单张侧栏卡：权限 + 插件信息 ---------------------------------
+    let side_card = v_flex()
+        .w(px(260.))
+        .flex_shrink_0()
+        .gap(px(12.))
+        .p(px(16.))
+        .rounded(px(12.))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .child(permissions_section)
+        .child(info_section);
+
+    // ---- 正文两栏：README 主阅读卡 + 合并侧栏 ----------------------------
     let body_columns = h_flex()
         .w_full()
         .items_start()
-        .gap(px(14.))
-        .child(v_flex().flex_1().min_w_0().child(readme_card))
-        .child(
-            v_flex()
-                .w(px(300.))
-                .flex_shrink_0()
-                .gap(px(14.))
-                .child(permissions_card)
-                .child(info_card),
-        );
+        .gap(px(12.))
+        .child(readme_card)
+        .child(side_card);
 
     v_flex()
         .w_full()
-        .gap(px(14.))
-        .child(back_row)
+        .gap(px(12.))
+        .child(nav)
         .child(hero)
         .child(body_columns)
         .into_any_element()
@@ -1184,9 +1205,9 @@ mod tests {
     }
 
     #[test]
-    fn detail_page_keeps_one_progress_surface_and_a_left_aligned_back_button() {
-        // 回归守卫：详情页曾经同时画「队列进度条 + 页内进度条」两根条，还把
-        // 返回按钮直接塞进弹性列（被拉成整行、标签居中）。
+    fn detail_page_keeps_one_progress_surface_and_one_nav_bar() {
+        // 回归守卫：详情页曾经同时画「队列进度条 + 页内进度条」两根条，返回
+        // 按钮又单独占一行，和插件中心的标题栏叠成双层顶栏。
         let production = include_str!("market_detail.rs")
             .split("#[cfg(test)]")
             .next()
@@ -1198,7 +1219,22 @@ mod tests {
         assert!(!render.is_empty(), "详情页渲染函数必须存在");
         assert!(!render.contains("install_progress_bar"));
         assert!(!render.contains("render_compact_install_progress"));
-        assert!(render.contains("back_row"));
-        assert!(render.contains("items_end"));
+
+        // 返回按钮 + 面包屑同在一条一级导航里（不再有独立的 back_row）。
+        assert!(render.contains("let breadcrumb"));
+        assert!(render.contains("\"插件市场\""));
+        assert!(render.contains("\"← 返回市场\""));
+        assert!(!render.contains("back_row"));
+
+        // README 不再叠一层「仓库说明」标题：Markdown 直接落进阅读卡。
+        assert!(!render.contains("child(\"仓库说明\")"));
+        assert!(render.contains("render_markdown_readonly"));
+
+        // 右侧只有一张 260px 侧栏卡，权限与插件信息同卡分节。
+        assert!(render.contains(".w(px(260.))"));
+        assert!(render.contains("permissions_section"));
+        assert!(render.contains("info_section"));
+        // 「安装包：索引已提供」这类噪音行不再出现在详情页。
+        assert!(!render.contains("\"安装包\""));
     }
 }

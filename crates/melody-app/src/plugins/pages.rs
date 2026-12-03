@@ -65,31 +65,87 @@ pub type OpenPluginSettings = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 // 纯函数：权限徽章与设置控件分类（可单测）
 // ---------------------------------------------------------------------------
 
+/// 权限的语义类别：列表徽章、详情胶囊与市场卡片着色共用这一份分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionKind {
+    /// 读取授权目录。
+    FsRead,
+    /// 写入授权目录。
+    FsWrite,
+    /// 键值存储。
+    Kv,
+    /// 发送通知。
+    Notifications,
+    /// 执行命令。
+    ProcessExec,
+    /// 联网。
+    Http,
+    /// 调用其他插件的能力。
+    Bus,
+}
+
+impl PermissionKind {
+    /// 是否高风险：写入 / 执行 / 联网会碰到用户数据、系统进程或外部网络，
+    /// 其余都是纯本地、影响有限的能力。
+    pub fn is_risky(self) -> bool {
+        matches!(self, Self::FsWrite | Self::ProcessExec | Self::Http)
+    }
+}
+
 /// 权限声明对应的中文徽章（按固定顺序，未声明的权限不产出）。
+///
+/// 界面着色需要风险标记，一律走 [`permission_badges_with_risk`]；这里保留纯
+/// 文案版本，供只关心「声明了哪些权限」的调用方与单测使用。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn permission_badges(permissions: &PermissionSpec) -> Vec<String> {
+    permission_badges_with_risk(permissions)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect()
+}
+
+/// 权限声明对应的中文徽章 + 风险标记（写入 / 执行 / 联网算高风险）。
+///
+/// 文案与顺序和 [`permission_badges`] 完全一致，多带的布尔值只用于着色：
+/// 列表卡片与详情页据此把「真正需要留神的权限」轻轻点出来，其余保持中性灰，
+/// 不再整排刷成警示色。
+pub fn permission_badges_with_risk(permissions: &PermissionSpec) -> Vec<(String, bool)> {
+    permission_badges_by_kind(permissions)
+        .into_iter()
+        .map(|(label, kind)| (label, kind.is_risky()))
+        .collect()
+}
+
+/// 带语义类别的权限徽章（[`permission_badges_with_risk`] 的内部形态）。
+fn permission_badges_by_kind(permissions: &PermissionSpec) -> Vec<(String, PermissionKind)> {
+    use PermissionKind::{Bus, FsRead, FsWrite, Http, Kv, Notifications, ProcessExec};
+
     let mut badges = Vec::new();
     if permissions.fs_read {
-        badges.push("读取文件".to_string());
+        badges.push(("读取文件".to_string(), FsRead));
     }
     if permissions.fs_write {
-        badges.push("写入文件".to_string());
+        badges.push(("写入文件".to_string(), FsWrite));
     }
     if permissions.kv {
-        badges.push("键值存储".to_string());
+        badges.push(("键值存储".to_string(), Kv));
     }
     if permissions.notifications {
-        badges.push("发送通知".to_string());
+        badges.push(("发送通知".to_string(), Notifications));
     }
     if permissions.process_exec {
-        badges.push("执行命令".to_string());
+        badges.push(("执行命令".to_string(), ProcessExec));
     }
     if !permissions.http_domains.is_empty() {
-        badges.push(format!("网络：{} 个域名", permissions.http_domains.len()));
+        badges.push((
+            format!("网络：{} 个域名", permissions.http_domains.len()),
+            Http,
+        ));
     }
     if permissions.allows_any_bus_target() {
-        badges.push("调用任意插件".to_string());
+        badges.push(("调用任意插件".to_string(), Bus));
     } else if !permissions.bus_invoke.is_empty() {
-        badges.push(format!("调用 {} 个能力", permissions.bus_invoke.len()));
+        badges.push((format!("调用 {} 个能力", permissions.bus_invoke.len()), Bus));
     }
     badges
 }
@@ -1682,7 +1738,8 @@ impl Render for PluginSettingsPage {
 mod tests {
     use super::{
         check_renderable, path_picker_label, path_prompt_options, permission_badges,
-        setting_control, setting_display_value, text_control_width, SettingControl,
+        permission_badges_with_risk, setting_control, setting_display_value, text_control_width,
+        PermissionKind, SettingControl,
     };
     use gpui_kit::px;
     use melody_plugin_api::{
@@ -1931,5 +1988,62 @@ mod tests {
             ..PermissionSpec::default()
         };
         assert_eq!(permission_badges(&scoped), vec!["调用 1 个能力"]);
+    }
+
+    #[test]
+    fn permission_badges_only_flag_write_exec_and_network_as_risky() {
+        // 风险规则：只有写入 / 执行 / 联网算高风险，其余（读取、键值存储、
+        // 通知、能力调用）保持中性，列表卡片因此不会整排刷成警示色。
+        let permissions = PermissionSpec {
+            fs_read: true,
+            fs_write: true,
+            http_domains: vec!["example.com".to_string()],
+            kv: true,
+            notifications: true,
+            process_exec: true,
+            bus_invoke: vec!["*".to_string()],
+        };
+        let badges = permission_badges_with_risk(&permissions);
+        let risky: Vec<(&str, bool)> = badges
+            .iter()
+            .map(|(label, risky)| (label.as_str(), *risky))
+            .collect();
+        assert_eq!(
+            risky,
+            vec![
+                ("读取文件", false),
+                ("写入文件", true),
+                ("键值存储", false),
+                ("发送通知", false),
+                ("执行命令", true),
+                ("网络：1 个域名", true),
+                ("调用任意插件", false),
+            ]
+        );
+
+        // 文案薄壳与带风险版本一一对应（顺序与条数完全一致）。
+        assert_eq!(
+            permission_badges(&permissions),
+            permission_badges_with_risk(&permissions)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        );
+
+        for kind in [
+            PermissionKind::FsWrite,
+            PermissionKind::ProcessExec,
+            PermissionKind::Http,
+        ] {
+            assert!(kind.is_risky(), "{kind:?} 应为高风险权限");
+        }
+        for kind in [
+            PermissionKind::FsRead,
+            PermissionKind::Kv,
+            PermissionKind::Notifications,
+            PermissionKind::Bus,
+        ] {
+            assert!(!kind.is_risky(), "{kind:?} 不应算高风险权限");
+        }
     }
 }

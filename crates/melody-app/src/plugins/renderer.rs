@@ -143,6 +143,55 @@ pub fn token_color(token: ColorToken, palette: &TokenPalette) -> Hsla {
 }
 
 // ---------------------------------------------------------------------------
+// 权限微胶囊（已安装卡片 / 市场列表卡片 / 插件详情页共用）
+// ---------------------------------------------------------------------------
+
+/// 权限微胶囊的圆角（完全圆头）。
+const PERMISSION_CHIP_RADIUS: Pixels = px(999.);
+/// 高风险权限（写入 / 执行 / 联网）的底色透明度。
+const PERMISSION_CHIP_RISKY_ALPHA: f32 = 0.10;
+/// 高风险权限的描边透明度。
+const PERMISSION_CHIP_RISKY_BORDER_ALPHA: f32 = 0.30;
+/// 普通权限的中性底色透明度。
+const PERMISSION_CHIP_NEUTRAL_ALPHA: f32 = 0.05;
+
+/// 一个权限微胶囊：高风险权限用警示色轻轻点出，其余保持中性灰。
+///
+/// 三处界面（已安装卡片、市场列表卡片、插件详情页）共用这一份实现，同一份
+/// 权限声明在任何位置的颜色、尺寸、圆角都完全一致；此前各处自己画，列表里
+/// 一排权限全被刷成警示黄，读起来像满屏报错。
+pub fn render_permission_chip(
+    label: impl Into<SharedString>,
+    risky: bool,
+    palette: &TokenPalette,
+) -> AnyElement {
+    let (background, border, foreground) = if risky {
+        (
+            palette.warning.alpha(PERMISSION_CHIP_RISKY_ALPHA),
+            palette.warning.alpha(PERMISSION_CHIP_RISKY_BORDER_ALPHA),
+            palette.warning,
+        )
+    } else {
+        (
+            palette.foreground.alpha(PERMISSION_CHIP_NEUTRAL_ALPHA),
+            palette.border,
+            palette.muted,
+        )
+    };
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(PERMISSION_CHIP_RADIUS)
+        .bg(background)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.))
+        .text_color(foreground)
+        .child(label.into())
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
 // 图标名映射
 // ---------------------------------------------------------------------------
 
