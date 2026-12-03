@@ -915,6 +915,8 @@ pub enum MarketplaceUrlError {
     RelativeFilePath(String),
 }
 
+const FILE_URL_SCHEME: &str = "file://";
+
 /// 校验市场索引地址：只允许 `https://`、本机回环明文 `http://` 与 `file://`。
 ///
 /// 拒绝 `javascript:` 等伪协议和任何公网明文 `http://`：索引内容会被渲染成
@@ -941,13 +943,51 @@ pub fn validate_marketplace_url(url: &str) -> Result<&str, MarketplaceUrlError> 
         }
         return Err(MarketplaceUrlError::UnsupportedScheme(trimmed.to_string()));
     }
-    if let Some(rest) = lower.strip_prefix("file://") {
-        if !rest.starts_with('/') {
-            return Err(MarketplaceUrlError::RelativeFilePath(trimmed.to_string()));
-        }
-        return Ok(trimmed);
+    if let Some(rest) = file_url_rest(trimmed) {
+        return match parse_file_url_path(rest) {
+            Some(_) => Ok(trimmed),
+            None => Err(MarketplaceUrlError::RelativeFilePath(trimmed.to_string())),
+        };
     }
     Err(MarketplaceUrlError::UnsupportedScheme(trimmed.to_string()))
+}
+
+/// 剥掉 `file://` 前缀（大小写不敏感），返回保留原始大小写的路径部分。
+fn file_url_rest(url: &str) -> Option<&str> {
+    let scheme_end = FILE_URL_SCHEME.len();
+    let scheme = url.get(..scheme_end)?;
+    if !scheme.eq_ignore_ascii_case(FILE_URL_SCHEME) {
+        return None;
+    }
+    url.get(scheme_end..)
+}
+
+/// 解析 `file://` 之后的路径部分，返回可交给 `fs` 的绝对路径。
+///
+/// 兼容三种写法：
+/// - RFC 8089 三斜杠 Windows：`/C:/Users/demo/index.json` → `C:/Users/demo/index.json`
+///   （`/C:\Users\...` 同理）；
+/// - 无三斜杠 Windows 绝对路径：`C:/Users/demo/index.json` / `C:\Users\...`；
+/// - Unix 绝对路径：`/tmp/index.json`。
+///
+/// 相对路径（`relative/index.json`）与空路径返回 `None`：索引只接受绝对路径。
+fn parse_file_url_path(rest: &str) -> Option<PathBuf> {
+    let without_leading_slash = rest.strip_prefix('/').unwrap_or(rest);
+    let path = if cfg!(windows) && has_windows_drive_prefix(without_leading_slash) {
+        // Windows 的三斜杠写法需要去掉盘符前多出来的 '/'。
+        Path::new(without_leading_slash)
+    } else if rest.starts_with('/') {
+        Path::new(rest)
+    } else {
+        return None;
+    };
+
+    // 例如 C:relative.json 只有盘符，没有根目录，仍是相对路径。
+    path.is_absolute().then(|| path.to_path_buf())
+}
+
+fn has_windows_drive_prefix(value: &str) -> bool {
+    matches!(value.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
 /// 取出 `scheme://host[:port]/...` 里的主机名（不含端口）。
@@ -1016,16 +1056,16 @@ pub fn parse_marketplace_index(bytes: &[u8]) -> Result<MarketplaceIndex, Marketp
 /// [`spawn_marketplace_fetch`] 或 `cx.background_executor()`。
 pub fn load_marketplace_index(url: &str) -> Result<MarketplaceIndex, MarketplaceError> {
     let url = validate_marketplace_url(url)?;
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("file://") {
-        // 用原始字符串切片而不是 `lower`：路径大小写必须保留。
-        let path = Path::new(&url["file://".len()..]);
-        let metadata = fs::metadata(path)
+    if let Some(rest) = file_url_rest(url) {
+        // `rest` 来自原始 `url`（不是 lowercase）：Windows 路径大小写必须保留。
+        let path = parse_file_url_path(rest)
+            .ok_or_else(|| MarketplaceUrlError::RelativeFilePath(url.to_string()))?;
+        let metadata = fs::metadata(&path)
             .map_err(|error| MarketplaceError::ReadFile(format!("{}：{error}", path.display())))?;
         if metadata.len() > MAX_MARKETPLACE_INDEX_BYTES as u64 {
             return Err(MarketplaceError::TooLarge);
         }
-        let bytes = fs::read(path)
+        let bytes = fs::read(&path)
             .map_err(|error| MarketplaceError::ReadFile(format!("{}：{error}", path.display())))?;
         return parse_marketplace_index(&bytes);
     }
@@ -2728,6 +2768,12 @@ default = true
         );
     }
 
+    const LOCAL_MARKETPLACE_TEST_URL: &str = if cfg!(windows) {
+        "file:///C:/Users/demo/index.json"
+    } else {
+        "file:///tmp/index.json"
+    };
+
     #[test]
     fn marketplace_url_validation_rejects_unsafe_schemes() {
         for allowed in [
@@ -2735,7 +2781,7 @@ default = true
             "https://example.com/index.json",
             "http://127.0.0.1:8765/index.json",
             "http://localhost/index.json",
-            "file:///tmp/index.json",
+            LOCAL_MARKETPLACE_TEST_URL,
         ] {
             assert_eq!(
                 validate_marketplace_url(allowed),
@@ -2750,6 +2796,9 @@ default = true
             "http://example.com/index.json",
             "ftp://example.com/index.json",
             "file://relative/index.json",
+            "file://C:relative.json",
+            "file://C:",
+            "file://",
             "https://",
         ] {
             assert!(
@@ -2766,15 +2815,39 @@ default = true
         let mut settings = PluginsSettings::default();
         assert_eq!(settings.marketplace_url(), DEFAULT_MARKETPLACE_URL);
         settings
-            .set_marketplace_url("file:///tmp/index.json")
+            .set_marketplace_url(LOCAL_MARKETPLACE_TEST_URL)
             .unwrap_or_else(|error| panic!("{error}"));
-        assert_eq!(settings.marketplace_url, "file:///tmp/index.json");
+        assert_eq!(settings.marketplace_url, LOCAL_MARKETPLACE_TEST_URL);
         assert!(settings.set_marketplace_url("javascript:alert(1)").is_err());
-        assert_eq!(settings.marketplace_url, "file:///tmp/index.json");
+        assert_eq!(settings.marketplace_url, LOCAL_MARKETPLACE_TEST_URL);
         settings
             .set_marketplace_url("   ")
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(settings.marketplace_url(), DEFAULT_MARKETPLACE_URL);
+    }
+
+    #[test]
+    fn parse_file_url_path_normalizes_native_absolute_paths() {
+        if cfg!(windows) {
+            for (input, expected) in [
+                ("/C:/a/b.json", "C:/a/b.json"),
+                (r"/C:\a\b.json", r"C:\a\b.json"),
+                ("C:/Users/demo/index.json", "C:/Users/demo/index.json"),
+                (r"C:\Users\demo\index.json", r"C:\Users\demo\index.json"),
+            ] {
+                assert_eq!(parse_file_url_path(input), Some(PathBuf::from(expected)));
+            }
+            assert_eq!(parse_file_url_path("/C:relative.json"), None);
+        } else {
+            assert_eq!(
+                parse_file_url_path("/tmp/index.json"),
+                Some(PathBuf::from("/tmp/index.json"))
+            );
+            assert_eq!(parse_file_url_path("C:/Users/demo/index.json"), None);
+        }
+        for relative in ["", "relative/index.json", "C:relative.json", "C:"] {
+            assert_eq!(parse_file_url_path(relative), None);
+        }
     }
 
     #[test]
@@ -2787,9 +2860,10 @@ default = true
         let cleared: PluginsSettings = serde_json::from_str(r#"{"marketplace_url":""}"#)?;
         assert_eq!(cleared.marketplace_url(), DEFAULT_MARKETPLACE_URL);
         // 自定义源原样保留。
-        let custom: PluginsSettings =
-            serde_json::from_str(r#"{"marketplace_url":"file:///tmp/index.json"}"#)?;
-        assert_eq!(custom.marketplace_url(), "file:///tmp/index.json");
+        let custom: PluginsSettings = serde_json::from_value(
+            serde_json::json!({"marketplace_url": LOCAL_MARKETPLACE_TEST_URL}),
+        )?;
+        assert_eq!(custom.marketplace_url(), LOCAL_MARKETPLACE_TEST_URL);
         Ok(())
     }
 
@@ -2803,6 +2877,14 @@ default = true
         let index = load_marketplace_index(&url)?;
         assert_eq!(index, sample_index());
         assert_eq!(index.schema_version, MARKETPLACE_SCHEMA_VERSION);
+
+        if cfg!(windows) {
+            let url_with_drive_root = format!("file:///{}", path.display());
+            assert_eq!(
+                load_marketplace_index(&url_with_drive_root)?,
+                sample_index()
+            );
+        }
 
         // 后台入口必须立刻返回并把结果写回接收端（渲染线程绝不阻塞）。
         let received =
