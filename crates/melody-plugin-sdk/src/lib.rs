@@ -64,8 +64,10 @@ pub use plugin::{CapabilityError, Plugin};
 // `melody-plugin-api` 的类型是插件最常用的词汇，直接在这里再导出一次，
 // 插件 crate 里只需要 `use melody_plugin_sdk::*;` 一行。
 pub use melody_plugin_api::{
-    ButtonStyle, ColorToken, DrawCmd, ListItem, Point, SettingValue, SettingsValues, Spacing,
-    StackAlign, TextSize, TextStyle, TextWeight, TreeNode, UiEvent, ViewNode,
+    AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem, Point,
+    RadiusToken, SettingValue, SettingsValues, Spacing, StackAlign, StackJustify, TabSpec,
+    TextAlign, TextSize, TextStyle, TextWeight, TransitionKind, TreeNode, UiEvent, ViewNode,
+    ViewSelectOption,
 };
 
 /// 把 [`Plugin`] 实现导出成宿主 ABI 要求的 8 个 WASM 符号。
@@ -152,5 +154,34 @@ mod tests {
         assert_eq!(ButtonStyle::Primary, ButtonStyle::Primary);
         assert!(CapabilityError::bad_params("x").to_json().is_object());
         assert!(HostError::new("code", "msg").message() == "msg");
+
+        // UI v2 协议类型同样在 SDK 根级可用，插件只需 `use melody_plugin_sdk::*;`。
+        assert_eq!(StackJustify::Between, StackJustify::Between);
+        assert!(RadiusToken::Full.value() >= 128.0);
+        assert!(ControlSize::Sm.height() < ControlSize::Lg.height());
+        assert_eq!(TransitionKind::Forward, TransitionKind::Forward);
+        let option = ViewSelectOption {
+            value: "a".to_string(),
+            label: "A".to_string(),
+        };
+        assert_eq!(option.value, "a");
+        let crumb = BreadcrumbItem {
+            id: "home".to_string(),
+            label: "首页".to_string(),
+        };
+        assert_eq!(crumb.id, "home");
+        let spec = TabSpec {
+            id: "all".to_string(),
+            label: "全部".to_string(),
+            badge: None,
+        };
+        assert!(spec.badge.is_none());
+        let entry = AccordionItem {
+            id: "q1".to_string(),
+            title: "问题".to_string(),
+            expanded: false,
+            content: Box::new(ViewNode::text("答案")),
+        };
+        assert!(!entry.expanded);
     }
 }

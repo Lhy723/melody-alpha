@@ -70,6 +70,60 @@ pub enum UiEvent {
         /// 被选中的树节点 id。
         node_id: String,
     },
+    /// 复选框切换。
+    CheckboxChanged {
+        /// 节点 id。
+        id: String,
+        /// 新值。
+        checked: bool,
+    },
+    /// 下拉选择变化。
+    SelectChanged {
+        /// 节点 id。
+        id: String,
+        /// 被选中的选项 `value`。
+        value: String,
+    },
+    /// 滑块拖动。
+    SliderChanged {
+        /// 节点 id。
+        id: String,
+        /// 新值。
+        value: f32,
+    },
+    /// 面包屑层级点击。
+    BreadcrumbClick {
+        /// 节点 id。
+        id: String,
+        /// 被点击的层级 id。
+        item_id: String,
+    },
+    /// 折叠面板展开/收起。
+    AccordionToggled {
+        /// 节点 id。
+        id: String,
+        /// 条目 id。
+        item_id: String,
+        /// 是否展开。
+        expanded: bool,
+    },
+    /// 分页切换。
+    PageChanged {
+        /// 节点 id。
+        id: String,
+        /// 新页码（从 1 开始）。
+        page: u32,
+    },
+    /// 模态框关闭请求。
+    ModalClosed {
+        /// 节点 id。
+        id: String,
+    },
+    /// 可点击容器点击。
+    BoxClick {
+        /// 节点 id。
+        id: String,
+    },
     /// 画布点击；`hit_id` 为被点中的指令 `hit_id`，点空白处为 `None`。
     CanvasClick {
         /// 画布节点 id。
@@ -104,6 +158,14 @@ impl UiEvent {
             | Self::ListItemSelected { id, .. }
             | Self::TreeNodeToggled { id, .. }
             | Self::TreeNodeSelected { id, .. }
+            | Self::CheckboxChanged { id, .. }
+            | Self::SelectChanged { id, .. }
+            | Self::SliderChanged { id, .. }
+            | Self::BreadcrumbClick { id, .. }
+            | Self::AccordionToggled { id, .. }
+            | Self::PageChanged { id, .. }
+            | Self::ModalClosed { id }
+            | Self::BoxClick { id }
             | Self::CanvasClick { id, .. }
             | Self::WidgetEvent { id, .. } => id,
         }
@@ -120,6 +182,14 @@ impl UiEvent {
             Self::ListItemSelected { .. } => "list_item_selected",
             Self::TreeNodeToggled { .. } => "tree_node_toggled",
             Self::TreeNodeSelected { .. } => "tree_node_selected",
+            Self::CheckboxChanged { .. } => "checkbox_changed",
+            Self::SelectChanged { .. } => "select_changed",
+            Self::SliderChanged { .. } => "slider_changed",
+            Self::BreadcrumbClick { .. } => "breadcrumb_click",
+            Self::AccordionToggled { .. } => "accordion_toggled",
+            Self::PageChanged { .. } => "page_changed",
+            Self::ModalClosed { .. } => "modal_closed",
+            Self::BoxClick { .. } => "box_click",
             Self::CanvasClick { .. } => "canvas_click",
             Self::WidgetEvent { .. } => "widget_event",
         }
@@ -141,6 +211,25 @@ impl UiEvent {
             Self::TreeNodeToggled { node_id, .. } | Self::TreeNodeSelected { node_id, .. } => {
                 validate_id(node_id)?
             }
+            Self::CheckboxChanged { .. } => {}
+            Self::SelectChanged { value, .. } => {
+                if value.chars().count() > 1024 {
+                    return Err(UiEventError::InvalidField("value"));
+                }
+            }
+            Self::SliderChanged { value, .. } => {
+                if !value.is_finite() {
+                    return Err(UiEventError::InvalidField("value"));
+                }
+            }
+            Self::BreadcrumbClick { item_id, .. } => validate_id(item_id)?,
+            Self::AccordionToggled { item_id, .. } => validate_id(item_id)?,
+            Self::PageChanged { page, .. } => {
+                if *page == 0 {
+                    return Err(UiEventError::InvalidField("page"));
+                }
+            }
+            Self::ModalClosed { .. } | Self::BoxClick { .. } => {}
             Self::WidgetEvent {
                 kind,
                 event,
@@ -227,6 +316,37 @@ mod tests {
                 id: "tree".to_string(),
                 node_id: "file".to_string(),
             },
+            UiEvent::CheckboxChanged {
+                id: "opt".to_string(),
+                checked: true,
+            },
+            UiEvent::SelectChanged {
+                id: "mode".to_string(),
+                value: "b".to_string(),
+            },
+            UiEvent::SliderChanged {
+                id: "level".to_string(),
+                value: 3.5,
+            },
+            UiEvent::BreadcrumbClick {
+                id: "crumbs".to_string(),
+                item_id: "docs".to_string(),
+            },
+            UiEvent::AccordionToggled {
+                id: "faq".to_string(),
+                item_id: "q1".to_string(),
+                expanded: true,
+            },
+            UiEvent::PageChanged {
+                id: "pages".to_string(),
+                page: 2,
+            },
+            UiEvent::ModalClosed {
+                id: "confirm".to_string(),
+            },
+            UiEvent::BoxClick {
+                id: "tile".to_string(),
+            },
             UiEvent::CanvasClick {
                 id: "canvas".to_string(),
                 hit_id: Some("bar".to_string()),
@@ -281,5 +401,114 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn v2_events_validate_their_payloads() {
+        assert!(UiEvent::SliderChanged {
+            id: "level".to_string(),
+            value: f32::NAN,
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::PageChanged {
+            id: "pages".to_string(),
+            page: 0,
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::BreadcrumbClick {
+            id: "crumbs".to_string(),
+            item_id: String::new(),
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::AccordionToggled {
+            id: "faq".to_string(),
+            item_id: String::new(),
+            expanded: false,
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::CheckboxChanged {
+            id: String::new(),
+            checked: false,
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::SelectChanged {
+            id: "mode".to_string(),
+            value: "x".repeat(1025),
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::ModalClosed {
+            id: "confirm".to_string(),
+        }
+        .validate()
+        .is_ok());
+        assert!(UiEvent::BoxClick {
+            id: "tile".to_string(),
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn v2_event_kinds_are_stable() {
+        let kinds = [
+            UiEvent::CheckboxChanged {
+                id: "a".to_string(),
+                checked: false,
+            }
+            .kind(),
+            UiEvent::SelectChanged {
+                id: "a".to_string(),
+                value: "v".to_string(),
+            }
+            .kind(),
+            UiEvent::SliderChanged {
+                id: "a".to_string(),
+                value: 1.0,
+            }
+            .kind(),
+            UiEvent::BreadcrumbClick {
+                id: "a".to_string(),
+                item_id: "b".to_string(),
+            }
+            .kind(),
+            UiEvent::AccordionToggled {
+                id: "a".to_string(),
+                item_id: "b".to_string(),
+                expanded: false,
+            }
+            .kind(),
+            UiEvent::PageChanged {
+                id: "a".to_string(),
+                page: 2,
+            }
+            .kind(),
+            UiEvent::ModalClosed {
+                id: "a".to_string(),
+            }
+            .kind(),
+            UiEvent::BoxClick {
+                id: "a".to_string(),
+            }
+            .kind(),
+        ];
+        assert_eq!(
+            kinds,
+            [
+                "checkbox_changed",
+                "select_changed",
+                "slider_changed",
+                "breadcrumb_click",
+                "accordion_toggled",
+                "page_changed",
+                "modal_closed",
+                "box_click",
+            ]
+        );
     }
 }

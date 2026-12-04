@@ -30,6 +30,28 @@ pub const MAX_TEXT_LEN: usize = 16 * 1024;
 pub const MAX_WIDGET_PROPS_BYTES: usize = 64 * 1024;
 /// 树节点最大嵌套层数。
 pub const MAX_TREE_DEPTH: usize = 16;
+/// 网格最大列数。
+pub const MAX_GRID_COLUMNS: u8 = 6;
+/// 网格单层最大子节点数。
+pub const MAX_GRID_CHILDREN: usize = 120;
+/// 布局尺寸上限（`Box::max_width`、`Skeleton` 宽高等，逻辑像素）。
+pub const MAX_LAYOUT_DIMENSION: f32 = 4096.0;
+/// 头像最大尺寸（逻辑像素）。
+pub const MAX_AVATAR_SIZE: f32 = 128.0;
+/// 下拉框最大选项数。
+pub const MAX_VIEW_SELECT_OPTIONS: usize = 64;
+/// 面包屑最大层级数。
+pub const MAX_BREADCRUMB_ITEMS: usize = 16;
+/// 表格最大列数。
+pub const MAX_TABLE_COLUMNS: usize = 12;
+/// 表格最大行数。
+pub const MAX_TABLE_ROWS: usize = 200;
+/// 表格单元格文本长度上限。
+pub const MAX_TABLE_CELL_LEN: usize = 4096;
+/// 折叠面板最大条目数。
+pub const MAX_ACCORDION_ITEMS: usize = 24;
+/// 分页最大页数。
+pub const MAX_PAGINATION_PAGES: u32 = 100_000;
 
 /// 语义颜色 Token：宿主把它映射到当前主题，插件无法指定具体色值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +161,76 @@ pub enum StackAlign {
     Stretch,
 }
 
+/// 主轴对齐方式（`justify`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackJustify {
+    /// 起始对齐（默认）。
+    #[default]
+    Start,
+    /// 居中。
+    Center,
+    /// 末尾对齐。
+    End,
+    /// 两端对齐，剩余空间均分到间隙（`Spacer` 的常见搭档）。
+    Between,
+}
+
+/// 圆角刻度（映射到宿主设计系统）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadiusToken {
+    /// 直角。
+    None,
+    /// 6pt（小圆角，如标签）。
+    Sm,
+    /// 10pt（默认，如卡片）。
+    #[default]
+    Md,
+    /// 16pt（大圆角，如面板）。
+    Lg,
+    /// 全圆角（胶囊/圆形底托）。
+    Full,
+}
+
+impl RadiusToken {
+    /// 逻辑像素值。
+    pub fn value(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Sm => 6.0,
+            Self::Md => 10.0,
+            Self::Lg => 16.0,
+            // 宿主按「不小于半高」处理，因此这里是足够大的哨兵值。
+            Self::Full => 999.0,
+        }
+    }
+}
+
+/// 控件尺寸刻度。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlSize {
+    /// 小（28pt）。
+    Sm,
+    /// 中（32pt，默认）。
+    #[default]
+    Md,
+    /// 大（40pt）。
+    Lg,
+}
+
+impl ControlSize {
+    /// 控件高度（逻辑像素）。
+    pub fn height(self) -> f32 {
+        match self {
+            Self::Sm => 28.0,
+            Self::Md => 32.0,
+            Self::Lg => 40.0,
+        }
+    }
+}
+
 /// 字号刻度。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +328,57 @@ pub struct TabSpec {
     /// 可选角标。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
+}
+
+/// 下拉框的一个选项。
+///
+/// 注意：设置 Schema 里也有一个 [`crate::settings::SelectOption`]，两者结构相同
+/// 但语义不同（这里是视图节点的选项）；crate 根同时再导出时，本类型以
+/// `ViewSelectOption` 别名导出以免命名冲突。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectOption {
+    /// 选项值（选项间唯一）。
+    pub value: String,
+    /// 展示文案。
+    pub label: String,
+}
+
+/// 面包屑的一级。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreadcrumbItem {
+    /// 层级 id（面包屑内唯一）。
+    pub id: String,
+    /// 展示文案。
+    pub label: String,
+}
+
+/// 折叠面板的一个条目。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccordionItem {
+    /// 条目 id（面板内唯一）。
+    pub id: String,
+    /// 标题。
+    pub title: String,
+    /// 是否展开。
+    #[serde(default)]
+    pub expanded: bool,
+    /// 展开后的内容。
+    pub content: Box<ViewNode>,
+}
+
+/// 声明式页面过渡方向。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    /// 原地淡入淡出。
+    #[default]
+    Fade,
+    /// 上浮进入（同级内容替换，如列表分类切换）。
+    Up,
+    /// 向右推入（进入更深一层）。
+    Forward,
+    /// 向左回退（返回上一层）。
+    Backward,
 }
 
 /// List 的一项。
@@ -408,6 +551,9 @@ pub enum ViewNode {
         /// 交叉轴对齐。
         #[serde(default)]
         align: StackAlign,
+        /// 主轴对齐。
+        #[serde(default)]
+        justify: StackJustify,
         /// 子节点。
         #[serde(default)]
         children: Vec<ViewNode>,
@@ -420,9 +566,54 @@ pub enum ViewNode {
         /// 交叉轴对齐。
         #[serde(default)]
         align: StackAlign,
+        /// 主轴对齐。
+        #[serde(default)]
+        justify: StackJustify,
+        /// 空间不足时是否自动换行（标签组等场景）。
+        #[serde(default)]
+        wrap: bool,
         /// 子节点。
         #[serde(default)]
         children: Vec<ViewNode>,
+    },
+    /// 弹性占位：在 `HStack` / `VStack` 里吃掉剩余空间。
+    Spacer,
+    /// 等宽多列网格。
+    Grid {
+        /// 列数（1..=[`MAX_GRID_COLUMNS`]）。
+        columns: u8,
+        /// 行列间距。
+        #[serde(default)]
+        gap: Spacing,
+        /// 子节点（按行优先排列）。
+        #[serde(default)]
+        children: Vec<ViewNode>,
+    },
+    /// 通用容器：内边距、圆角、背景、描边、最大宽度与整卡点击。
+    Box {
+        /// 点击事件 id；`clickable == true` 时必填且全局唯一。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// 内边距。
+        #[serde(default)]
+        padding: Spacing,
+        /// 圆角。
+        #[serde(default)]
+        radius: RadiusToken,
+        /// 背景色（`None` 为透明）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<ColorToken>,
+        /// 描边色（`None` 为无描边）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        border: Option<ColorToken>,
+        /// 最大宽度（用于居中限宽阅读栏）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_width: Option<f32>,
+        /// 整卡是否可点击（点击回传 [`UiEvent::BoxClick`]）。
+        #[serde(default)]
+        clickable: bool,
+        /// 内容。
+        child: Box<ViewNode>,
     },
     /// 左右分栏。
     Split {
@@ -496,7 +687,8 @@ pub enum ViewNode {
     Button {
         /// 事件 id。
         id: String,
-        /// 文案。
+        /// 文案（纯图标按钮可为空，但 `label` 与 `icon` 不能同时为空）。
+        #[serde(default)]
         label: String,
         /// 风格。
         #[serde(default)]
@@ -504,6 +696,18 @@ pub enum ViewNode {
         /// 是否禁用。
         #[serde(default)]
         disabled: bool,
+        /// 前置语义图标名。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        /// 悬停提示文案（纯图标按钮应提供）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
+        /// 是否显示加载态（宿主禁用点击并播放指示器）。
+        #[serde(default)]
+        loading: bool,
+        /// 尺寸刻度。
+        #[serde(default)]
+        size: ControlSize,
     },
     /// 单行输入框。
     Input {
@@ -583,6 +787,132 @@ pub enum ViewNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected: Option<String>,
     },
+    /// 复选框。
+    Checkbox {
+        /// 事件 id。
+        id: String,
+        /// 文案。
+        #[serde(default)]
+        label: String,
+        /// 当前是否勾选。
+        #[serde(default)]
+        checked: bool,
+        /// 是否禁用。
+        #[serde(default)]
+        disabled: bool,
+    },
+    /// 下拉选择。
+    Select {
+        /// 事件 id。
+        id: String,
+        /// 标签。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// 占位文案。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        /// 选项列表（至少一项，`value` 唯一）。
+        #[serde(default)]
+        options: Vec<SelectOption>,
+        /// 当前选中的选项 `value`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+        /// 是否禁用。
+        #[serde(default)]
+        disabled: bool,
+    },
+    /// 滑块。
+    Slider {
+        /// 事件 id。
+        id: String,
+        /// 标签。
+        #[serde(default)]
+        label: String,
+        /// 当前值（必须在 `[min, max]` 内）。
+        value: f32,
+        /// 最小值。
+        min: f32,
+        /// 最大值。
+        max: f32,
+        /// 步长（大于 0）。
+        step: f32,
+    },
+    /// 面包屑导航。
+    Breadcrumb {
+        /// 事件 id。
+        id: String,
+        /// 层级列表（至少一级）。
+        #[serde(default)]
+        items: Vec<BreadcrumbItem>,
+    },
+    /// 提示条。
+    Alert {
+        /// 标题。
+        title: String,
+        /// 说明。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// 语义色（通常为 `success` / `warning` / `danger` / `primary`）。
+        #[serde(default = "default_primary_token")]
+        tone: ColorToken,
+    },
+    /// 头像（无图片时宿主用姓名首字母渲染）。
+    Avatar {
+        /// 姓名。
+        name: String,
+        /// 直径（逻辑像素，`(0, MAX_AVATAR_SIZE]`）。
+        #[serde(default = "default_avatar_size")]
+        size: f32,
+    },
+    /// 骨架屏占位。
+    Skeleton {
+        /// 宽度（`None` 表示撑满可用宽度）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        /// 高度。
+        height: f32,
+        /// 圆角。
+        #[serde(default)]
+        radius: RadiusToken,
+    },
+    /// 表格。
+    Table {
+        /// 表头（1..=[`MAX_TABLE_COLUMNS`] 列）。
+        #[serde(default)]
+        headers: Vec<String>,
+        /// 数据行（每行列数必须与表头一致）。
+        #[serde(default)]
+        rows: Vec<Vec<String>>,
+    },
+    /// 折叠面板。
+    Accordion {
+        /// 事件 id。
+        id: String,
+        /// 条目列表（至少一条）。
+        #[serde(default)]
+        items: Vec<AccordionItem>,
+    },
+    /// 分页器。
+    Pagination {
+        /// 事件 id。
+        id: String,
+        /// 当前页（从 1 开始）。
+        page: u32,
+        /// 总页数（至少 1）。
+        page_count: u32,
+    },
+    /// 模态框。
+    Modal {
+        /// 事件 id（关闭时回传 [`UiEvent::ModalClosed`]）。
+        id: String,
+        /// 是否打开。
+        #[serde(default)]
+        open: bool,
+        /// 标题。
+        title: String,
+        /// 内容。
+        child: Box<ViewNode>,
+    },
     /// 页面布局：可选左侧插件侧边栏 + 主内容区。
     ///
     /// 声明了 `sidebar` 时，宿主把 Icon Rail 右侧的中间侧栏整块交给插件渲染；
@@ -617,6 +947,29 @@ pub enum ViewNode {
         #[serde(default)]
         commands: Vec<DrawCmd>,
     },
+    /// 声明式过渡：`key` 变化时宿主按 `kind` 播放对应方向的过渡。
+    ///
+    /// 宿主只负责「上一帧 → 当前帧」的动画，不改变布局语义；同一位置反复使用
+    /// 不同 `key` 即可表达页内钻取/返回。
+    Transition {
+        /// 过渡键（合法非空；变化即触发过渡）。
+        key: String,
+        /// 过渡方向。
+        #[serde(default)]
+        kind: TransitionKind,
+        /// 内容。
+        child: Box<ViewNode>,
+    },
+    /// 双向显隐容器：`visible` 翻转时宿主播放渐入/渐出，渐出播完自动卸载。
+    Presence {
+        /// 事件/实例 id（全局唯一）。
+        id: String,
+        /// 是否可见。
+        #[serde(default)]
+        visible: bool,
+        /// 内容。
+        child: Box<ViewNode>,
+    },
 }
 
 fn default_split_ratio() -> f32 {
@@ -639,12 +992,19 @@ fn default_rows() -> u32 {
     4
 }
 
+fn default_avatar_size() -> f32 {
+    32.0
+}
+
 impl ViewNode {
     /// 节点类型名。
     pub fn kind(&self) -> &'static str {
         match self {
             Self::VStack { .. } => "v_stack",
             Self::HStack { .. } => "h_stack",
+            Self::Spacer => "spacer",
+            Self::Grid { .. } => "grid",
+            Self::Box { .. } => "box",
             Self::Split { .. } => "split",
             Self::Scroll { .. } => "scroll",
             Self::Card { .. } => "card",
@@ -661,26 +1021,47 @@ impl ViewNode {
             Self::Tabs { .. } => "tabs",
             Self::List { .. } => "list",
             Self::Tree { .. } => "tree",
+            Self::Checkbox { .. } => "checkbox",
+            Self::Select { .. } => "select",
+            Self::Slider { .. } => "slider",
+            Self::Breadcrumb { .. } => "breadcrumb",
+            Self::Alert { .. } => "alert",
+            Self::Avatar { .. } => "avatar",
+            Self::Skeleton { .. } => "skeleton",
+            Self::Table { .. } => "table",
+            Self::Accordion { .. } => "accordion",
+            Self::Pagination { .. } => "pagination",
+            Self::Modal { .. } => "modal",
             Self::Page { .. } => "page",
             Self::Widget { .. } => "widget",
             Self::Canvas { .. } => "canvas",
+            Self::Transition { .. } => "transition",
+            Self::Presence { .. } => "presence",
         }
     }
 
     /// 是否是会向插件回传 [`UiEvent`] 的节点。
     pub fn is_interactive(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Button { .. }
-                | Self::Input { .. }
-                | Self::Textarea { .. }
-                | Self::Switch { .. }
-                | Self::Tabs { .. }
-                | Self::List { .. }
-                | Self::Tree { .. }
-                | Self::Widget { .. }
-                | Self::Canvas { .. }
-        )
+            | Self::Input { .. }
+            | Self::Textarea { .. }
+            | Self::Switch { .. }
+            | Self::Checkbox { .. }
+            | Self::Select { .. }
+            | Self::Slider { .. }
+            | Self::Breadcrumb { .. }
+            | Self::Accordion { .. }
+            | Self::Pagination { .. }
+            | Self::Modal { .. }
+            | Self::Tabs { .. }
+            | Self::List { .. }
+            | Self::Tree { .. }
+            | Self::Widget { .. }
+            | Self::Canvas { .. } => true,
+            Self::Box { clickable, .. } => *clickable,
+            _ => false,
+        }
     }
 
     /// 便捷构造：文本节点。
@@ -696,6 +1077,7 @@ impl ViewNode {
         Self::VStack {
             gap: Spacing::Md,
             align: StackAlign::Stretch,
+            justify: StackJustify::Start,
             children,
         }
     }
@@ -707,6 +1089,10 @@ impl ViewNode {
             label: label.into(),
             style: ButtonStyle::Secondary,
             disabled: false,
+            icon: None,
+            tooltip: None,
+            loading: false,
+            size: ControlSize::Md,
         }
     }
 
@@ -733,6 +1119,54 @@ impl ViewNode {
                 for child in children {
                     child.validate_node(depth + 1, inside_page, ids)?;
                 }
+            }
+            Self::Spacer => {}
+            Self::Grid {
+                columns, children, ..
+            } => {
+                if *columns == 0 || *columns > MAX_GRID_COLUMNS {
+                    return Err(invalid(
+                        "grid",
+                        format!("columns 必须在 1..={MAX_GRID_COLUMNS} 内"),
+                    ));
+                }
+                if children.len() > MAX_GRID_CHILDREN {
+                    return Err(invalid(
+                        "grid",
+                        format!("子节点超过 {MAX_GRID_CHILDREN} 个"),
+                    ));
+                }
+                for child in children {
+                    child.validate_node(depth + 1, inside_page, ids)?;
+                }
+            }
+            Self::Box {
+                id,
+                max_width,
+                clickable,
+                child,
+                ..
+            } => {
+                match id {
+                    Some(id) => check_id("box", id, ids)?,
+                    None => {
+                        if *clickable {
+                            return Err(invalid("box", "可点击容器必须提供 id"));
+                        }
+                    }
+                }
+                if let Some(max_width) = max_width {
+                    if !max_width.is_finite()
+                        || *max_width <= 0.0
+                        || *max_width > MAX_LAYOUT_DIMENSION
+                    {
+                        return Err(invalid(
+                            "box",
+                            format!("max_width 必须在 (0, {MAX_LAYOUT_DIMENSION}] 内"),
+                        ));
+                    }
+                }
+                child.validate_node(depth + 1, inside_page, ids)?;
             }
             Self::Split {
                 first,
@@ -780,9 +1214,26 @@ impl ViewNode {
                     check_text("empty", description, MAX_TEXT_LEN)?;
                 }
             }
-            Self::Button { id, label, .. } => {
+            Self::Button {
+                id,
+                label,
+                icon,
+                tooltip,
+                ..
+            } => {
                 check_id("button", id, ids)?;
                 check_text("button", label, 256)?;
+                // 纯图标按钮是合法的（label 为空）；两者都空则什么也点不出来。
+                let has_label = !label.trim().is_empty();
+                match icon {
+                    Some(icon) => check_icon("button", icon)?,
+                    None => {
+                        if !has_label {
+                            return Err(invalid("button", "label 与 icon 不能同时为空"));
+                        }
+                    }
+                }
+                check_optional_text("button", tooltip.as_deref(), 256)?;
             }
             Self::Input {
                 id,
@@ -879,6 +1330,189 @@ impl ViewNode {
                     }
                 }
             }
+            Self::Checkbox { id, label, .. } => {
+                check_id("checkbox", id, ids)?;
+                check_text("checkbox", label, 256)?;
+            }
+            Self::Select {
+                id,
+                label,
+                placeholder,
+                options,
+                selected,
+                ..
+            } => {
+                check_id("select", id, ids)?;
+                check_optional_text("select", label.as_deref(), 256)?;
+                check_optional_text("select", placeholder.as_deref(), 256)?;
+                if options.is_empty() {
+                    return Err(invalid("select", "至少需要一个选项"));
+                }
+                if options.len() > MAX_VIEW_SELECT_OPTIONS {
+                    return Err(invalid(
+                        "select",
+                        format!("选项超过 {MAX_VIEW_SELECT_OPTIONS} 个"),
+                    ));
+                }
+                let mut values = BTreeSet::new();
+                for option in options {
+                    check_text("select", &option.label, 256)?;
+                    if option.value.is_empty() || option.value.chars().count() > 256 {
+                        return Err(invalid("select", "选项 value 必须非空且不超过 256 字符"));
+                    }
+                    if !values.insert(option.value.as_str()) {
+                        return Err(invalid(
+                            "select",
+                            format!("选项 value 重复：`{}`", option.value),
+                        ));
+                    }
+                }
+                if let Some(selected) = selected {
+                    if !values.contains(selected.as_str()) {
+                        return Err(invalid("select", "selected 必须是已有选项 value"));
+                    }
+                }
+            }
+            Self::Slider {
+                id,
+                label,
+                value,
+                min,
+                max,
+                step,
+            } => {
+                check_id("slider", id, ids)?;
+                check_text("slider", label, 256)?;
+                for (name, number) in [("value", value), ("min", min), ("max", max), ("step", step)]
+                {
+                    if !number.is_finite() {
+                        return Err(invalid("slider", format!("{name} 必须是有限数")));
+                    }
+                }
+                if min >= max {
+                    return Err(invalid("slider", "min 必须小于 max"));
+                }
+                if *step <= 0.0 {
+                    return Err(invalid("slider", "step 必须大于 0"));
+                }
+                if value < min || value > max {
+                    return Err(invalid("slider", "value 必须在 [min, max] 内"));
+                }
+            }
+            Self::Breadcrumb { id, items } => {
+                check_id("breadcrumb", id, ids)?;
+                if items.is_empty() {
+                    return Err(invalid("breadcrumb", "至少需要一级面包屑"));
+                }
+                if items.len() > MAX_BREADCRUMB_ITEMS {
+                    return Err(invalid(
+                        "breadcrumb",
+                        format!("层级超过 {MAX_BREADCRUMB_ITEMS} 级"),
+                    ));
+                }
+                let mut item_ids = BTreeSet::new();
+                for item in items {
+                    check_id("breadcrumb", &item.id, &mut item_ids)?;
+                    check_text("breadcrumb", &item.label, 128)?;
+                }
+            }
+            Self::Alert {
+                title, description, ..
+            } => {
+                check_text("alert", title, 256)?;
+                check_optional_text("alert", description.as_deref(), MAX_TEXT_LEN)?;
+            }
+            Self::Avatar { name, size } => {
+                check_text("avatar", name, 128)?;
+                if !size.is_finite() || *size <= 0.0 || *size > MAX_AVATAR_SIZE {
+                    return Err(invalid(
+                        "avatar",
+                        format!("size 必须在 (0, {MAX_AVATAR_SIZE}] 内"),
+                    ));
+                }
+            }
+            Self::Skeleton { width, height, .. } => {
+                if let Some(width) = width {
+                    if !width.is_finite() || *width <= 0.0 || *width > MAX_LAYOUT_DIMENSION {
+                        return Err(invalid(
+                            "skeleton",
+                            format!("width 必须在 (0, {MAX_LAYOUT_DIMENSION}] 内"),
+                        ));
+                    }
+                }
+                if !height.is_finite() || *height <= 0.0 || *height > MAX_LAYOUT_DIMENSION {
+                    return Err(invalid(
+                        "skeleton",
+                        format!("height 必须在 (0, {MAX_LAYOUT_DIMENSION}] 内"),
+                    ));
+                }
+            }
+            Self::Table { headers, rows } => {
+                if headers.is_empty() || headers.len() > MAX_TABLE_COLUMNS {
+                    return Err(invalid(
+                        "table",
+                        format!("表头必须在 1..={MAX_TABLE_COLUMNS} 列内"),
+                    ));
+                }
+                if rows.len() > MAX_TABLE_ROWS {
+                    return Err(invalid("table", format!("行数超过 {MAX_TABLE_ROWS}")));
+                }
+                for header in headers {
+                    check_text("table", header, 256)?;
+                }
+                for row in rows {
+                    if row.len() != headers.len() {
+                        return Err(invalid(
+                            "table",
+                            format!("每行列数必须与表头一致（{} 列）", headers.len()),
+                        ));
+                    }
+                    for cell in row {
+                        check_text("table", cell, MAX_TABLE_CELL_LEN)?;
+                    }
+                }
+            }
+            Self::Accordion { id, items } => {
+                check_id("accordion", id, ids)?;
+                if items.is_empty() {
+                    return Err(invalid("accordion", "至少需要一个折叠条目"));
+                }
+                if items.len() > MAX_ACCORDION_ITEMS {
+                    return Err(invalid(
+                        "accordion",
+                        format!("条目超过 {MAX_ACCORDION_ITEMS} 个"),
+                    ));
+                }
+                let mut item_ids = BTreeSet::new();
+                for item in items {
+                    check_id("accordion", &item.id, &mut item_ids)?;
+                    check_text("accordion", &item.title, 256)?;
+                    item.content.validate_node(depth + 1, inside_page, ids)?;
+                }
+            }
+            Self::Pagination {
+                id,
+                page,
+                page_count,
+            } => {
+                check_id("pagination", id, ids)?;
+                if *page_count == 0 || *page_count > MAX_PAGINATION_PAGES {
+                    return Err(invalid(
+                        "pagination",
+                        format!("page_count 必须在 1..={MAX_PAGINATION_PAGES} 内"),
+                    ));
+                }
+                if *page == 0 || *page > *page_count {
+                    return Err(invalid("pagination", "page 必须在 1..=page_count 内"));
+                }
+            }
+            Self::Modal {
+                id, title, child, ..
+            } => {
+                check_id("modal", id, ids)?;
+                check_text("modal", title, 256)?;
+                child.validate_node(depth + 1, inside_page, ids)?;
+            }
             Self::Page { sidebar, content } => {
                 // 「侧栏套侧栏」在视觉上没有意义，只会让插件把布局责任推回宿主，
                 // 因此 Page 只允许出现一次（根节点）。
@@ -936,6 +1570,18 @@ impl ViewNode {
                 for command in commands {
                     validate_draw_cmd(command, *width, *height, &mut hit_ids)?;
                 }
+            }
+            Self::Transition { key, child, .. } => {
+                // key 只表达「同一位置的哪一帧」,不参与事件路由，因此只校验格式、
+                // 不占用全局 id 集合；同一棵树里复用同一个 key 是合法的。
+                if !is_valid_node_id(key) {
+                    return Err(invalid("transition", format!("过渡 key 非法：`{key}`")));
+                }
+                child.validate_node(depth + 1, inside_page, ids)?;
+            }
+            Self::Presence { id, child, .. } => {
+                check_id("presence", id, ids)?;
+                child.validate_node(depth + 1, inside_page, ids)?;
             }
         }
         Ok(())
@@ -1152,10 +1798,13 @@ mod tests {
         ViewNode::VStack {
             gap: Spacing::Lg,
             align: StackAlign::Stretch,
+            justify: StackJustify::Start,
             children: vec![
                 ViewNode::HStack {
                     gap: Spacing::Sm,
                     align: StackAlign::Center,
+                    justify: StackJustify::Between,
+                    wrap: true,
                     children: vec![
                         ViewNode::Icon {
                             name: "book-open".to_string(),
@@ -1184,12 +1833,17 @@ mod tests {
                     child: Box::new(ViewNode::VStack {
                         gap: Spacing::Sm,
                         align: StackAlign::Start,
+                        justify: StackJustify::Start,
                         children: vec![
                             ViewNode::Button {
                                 id: "create".to_string(),
                                 label: "新建文档".to_string(),
                                 style: ButtonStyle::Primary,
                                 disabled: false,
+                                icon: Some("plus".to_string()),
+                                tooltip: None,
+                                loading: false,
+                                size: ControlSize::Md,
                             },
                             ViewNode::Input {
                                 id: "search".to_string(),
@@ -1291,6 +1945,7 @@ mod tests {
         let duplicate = ViewNode::VStack {
             gap: Spacing::Sm,
             align: StackAlign::Stretch,
+            justify: StackJustify::Start,
             children: vec![ViewNode::button("same", "A"), ViewNode::button("same", "B")],
         };
         assert!(matches!(
@@ -1581,5 +2236,592 @@ mod tests {
         assert!(err.is_err());
         let err = serde_json::from_str::<ViewNode>(r#"{"kind":"unknown_node"}"#);
         assert!(err.is_err());
+    }
+
+    fn v2_layout_nodes() -> Vec<ViewNode> {
+        vec![
+            ViewNode::VStack {
+                gap: Spacing::Lg,
+                align: StackAlign::Center,
+                justify: StackJustify::Between,
+                children: vec![
+                    ViewNode::Spacer,
+                    ViewNode::Grid {
+                        columns: 3,
+                        gap: Spacing::Sm,
+                        children: vec![ViewNode::text("a"), ViewNode::text("b")],
+                    },
+                    ViewNode::Box {
+                        id: Some("hero".to_string()),
+                        padding: Spacing::Lg,
+                        radius: RadiusToken::Lg,
+                        background: Some(ColorToken::Surface),
+                        border: Some(ColorToken::Border),
+                        max_width: Some(720.0),
+                        clickable: true,
+                        child: Box::new(ViewNode::text("内容")),
+                    },
+                ],
+            },
+            ViewNode::HStack {
+                gap: Spacing::Xs,
+                align: StackAlign::Center,
+                justify: StackJustify::End,
+                wrap: true,
+                children: vec![
+                    ViewNode::Badge {
+                        label: "标签".to_string(),
+                        tone: ColorToken::Accent,
+                    },
+                    ViewNode::Spacer,
+                ],
+            },
+        ]
+    }
+
+    fn v2_component_nodes() -> Vec<ViewNode> {
+        vec![
+            ViewNode::Checkbox {
+                id: "opt".to_string(),
+                label: "启用".to_string(),
+                checked: true,
+                disabled: false,
+            },
+            ViewNode::Select {
+                id: "mode".to_string(),
+                label: Some("模式".to_string()),
+                placeholder: Some("请选择".to_string()),
+                options: vec![
+                    SelectOption {
+                        value: "a".to_string(),
+                        label: "A".to_string(),
+                    },
+                    SelectOption {
+                        value: "b".to_string(),
+                        label: "B".to_string(),
+                    },
+                ],
+                selected: Some("b".to_string()),
+                disabled: false,
+            },
+            ViewNode::Slider {
+                id: "level".to_string(),
+                label: "级别".to_string(),
+                value: 3.0,
+                min: 0.0,
+                max: 10.0,
+                step: 0.5,
+            },
+            ViewNode::Breadcrumb {
+                id: "crumbs".to_string(),
+                items: vec![
+                    BreadcrumbItem {
+                        id: "home".to_string(),
+                        label: "首页".to_string(),
+                    },
+                    BreadcrumbItem {
+                        id: "docs".to_string(),
+                        label: "文档".to_string(),
+                    },
+                ],
+            },
+            ViewNode::Alert {
+                title: "注意".to_string(),
+                description: Some("保存前请检查".to_string()),
+                tone: ColorToken::Warning,
+            },
+            ViewNode::Avatar {
+                name: "星音".to_string(),
+                size: 40.0,
+            },
+            ViewNode::Skeleton {
+                width: None,
+                height: 16.0,
+                radius: RadiusToken::Sm,
+            },
+            ViewNode::Table {
+                headers: vec!["名称".to_string(), "数量".to_string()],
+                rows: vec![
+                    vec!["a".to_string(), "1".to_string()],
+                    vec!["b".to_string(), "2".to_string()],
+                ],
+            },
+            ViewNode::Accordion {
+                id: "faq".to_string(),
+                items: vec![AccordionItem {
+                    id: "q1".to_string(),
+                    title: "问题".to_string(),
+                    expanded: true,
+                    content: Box::new(ViewNode::text("答案")),
+                }],
+            },
+            ViewNode::Pagination {
+                id: "pages".to_string(),
+                page: 2,
+                page_count: 5,
+            },
+            ViewNode::Modal {
+                id: "confirm".to_string(),
+                open: true,
+                title: "确认".to_string(),
+                child: Box::new(ViewNode::text("正文")),
+            },
+            ViewNode::Transition {
+                key: "detail-a".to_string(),
+                kind: TransitionKind::Forward,
+                child: Box::new(ViewNode::text("详情")),
+            },
+            ViewNode::Presence {
+                id: "toast".to_string(),
+                visible: true,
+                child: Box::new(ViewNode::text("已保存")),
+            },
+        ]
+    }
+
+    #[test]
+    fn v2_nodes_roundtrip_and_validate() -> Result<(), Box<dyn std::error::Error>> {
+        let mut nodes = v2_layout_nodes();
+        nodes.extend(v2_component_nodes());
+        for node in nodes {
+            node.validate()?;
+            let json = serde_json::to_string(&node)?;
+            let decoded: ViewNode = serde_json::from_str(&json)?;
+            assert_eq!(decoded, node);
+            assert!(json.contains("\"type\""));
+            assert!(!node.kind().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v2_kind_names_are_stable() {
+        let names: Vec<&str> = v2_component_nodes().iter().map(ViewNode::kind).collect();
+        assert_eq!(
+            names,
+            [
+                "checkbox",
+                "select",
+                "slider",
+                "breadcrumb",
+                "alert",
+                "avatar",
+                "skeleton",
+                "table",
+                "accordion",
+                "pagination",
+                "modal",
+                "transition",
+                "presence",
+            ]
+        );
+        assert_eq!(v2_layout_nodes()[0].kind(), "v_stack");
+    }
+
+    #[test]
+    fn legacy_v1_json_without_new_fields_still_deserializes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = r#"{
+            "type": "v_stack",
+            "gap": "lg",
+            "align": "stretch",
+            "children": [
+                {"type": "h_stack", "gap": "sm", "align": "center", "children": []},
+                {"type": "button", "id": "go", "label": "开始", "style": "primary", "disabled": false}
+            ]
+        }"#;
+        let node: ViewNode = serde_json::from_str(legacy)?;
+        node.validate()?;
+        let ViewNode::VStack {
+            justify, children, ..
+        } = &node
+        else {
+            panic!("旧 JSON 必须反序列化成 v_stack");
+        };
+        assert_eq!(*justify, StackJustify::Start);
+        let ViewNode::HStack { justify, wrap, .. } = &children[0] else {
+            panic!("第二个子节点必须是 h_stack");
+        };
+        assert_eq!(*justify, StackJustify::Start);
+        assert!(!*wrap);
+        let ViewNode::Button {
+            icon,
+            tooltip,
+            loading,
+            size,
+            ..
+        } = &children[1]
+        else {
+            panic!("第三个子节点必须是 button");
+        };
+        assert!(icon.is_none());
+        assert!(tooltip.is_none());
+        assert!(!*loading);
+        assert_eq!(*size, ControlSize::Md);
+        Ok(())
+    }
+
+    #[test]
+    fn button_allows_icon_only_but_rejects_empty_label_and_icon() {
+        let icon_only = ViewNode::Button {
+            id: "refresh".to_string(),
+            label: String::new(),
+            style: ButtonStyle::Ghost,
+            disabled: false,
+            icon: Some("refresh-cw".to_string()),
+            tooltip: Some("刷新".to_string()),
+            loading: false,
+            size: ControlSize::Sm,
+        };
+        icon_only
+            .validate()
+            .unwrap_or_else(|error| panic!("纯图标按钮必须合法：{error}"));
+
+        let empty = ViewNode::Button {
+            id: "empty".to_string(),
+            label: "   ".to_string(),
+            style: ButtonStyle::Secondary,
+            disabled: false,
+            icon: None,
+            tooltip: None,
+            loading: false,
+            size: ControlSize::Md,
+        };
+        assert!(empty.validate().is_err());
+
+        let bad_icon = ViewNode::Button {
+            id: "bad".to_string(),
+            label: "坏".to_string(),
+            style: ButtonStyle::Secondary,
+            disabled: false,
+            icon: Some("Refresh CW".to_string()),
+            tooltip: None,
+            loading: false,
+            size: ControlSize::Md,
+        };
+        assert!(bad_icon.validate().is_err());
+
+        let long_tooltip = ViewNode::Button {
+            id: "long".to_string(),
+            label: "长".to_string(),
+            style: ButtonStyle::Secondary,
+            disabled: false,
+            icon: None,
+            tooltip: Some("提".repeat(257)),
+            loading: false,
+            size: ControlSize::Md,
+        };
+        assert!(long_tooltip.validate().is_err());
+    }
+
+    #[test]
+    fn clickable_box_requires_a_unique_id() {
+        let boxed = |id: Option<&str>, clickable: bool| ViewNode::Box {
+            id: id.map(str::to_string),
+            padding: Spacing::Sm,
+            radius: RadiusToken::Md,
+            background: Some(ColorToken::Primary),
+            border: None,
+            max_width: None,
+            clickable,
+            child: Box::new(ViewNode::text("底托")),
+        };
+
+        assert!(boxed(None, true).validate().is_err());
+        assert!(boxed(None, false).validate().is_ok());
+        assert!(boxed(Some("tile"), false).validate().is_ok());
+
+        let duplicate = ViewNode::vstack(vec![
+            boxed(Some("tile"), true),
+            ViewNode::button("tile", "同 id 按钮"),
+        ]);
+        assert!(matches!(
+            duplicate.validate(),
+            Err(ViewError::DuplicateId(id)) if id == "tile"
+        ));
+    }
+
+    #[test]
+    fn layout_bounds_are_enforced() {
+        let grid = |columns: u8| ViewNode::Grid {
+            columns,
+            gap: Spacing::Sm,
+            children: vec![ViewNode::text("x")],
+        };
+        for columns in [0, MAX_GRID_COLUMNS + 1] {
+            assert!(grid(columns).validate().is_err(), "columns={columns}");
+        }
+        assert!(grid(1).validate().is_ok());
+        assert!(grid(MAX_GRID_COLUMNS).validate().is_ok());
+
+        let crowded = ViewNode::Grid {
+            columns: 2,
+            gap: Spacing::Sm,
+            children: (0..=MAX_GRID_CHILDREN)
+                .map(|index| ViewNode::text(format!("{index}")))
+                .collect(),
+        };
+        assert!(crowded.validate().is_err());
+
+        let sized = |max_width: Option<f32>| ViewNode::Box {
+            id: None,
+            padding: Spacing::None,
+            radius: RadiusToken::None,
+            background: None,
+            border: None,
+            max_width,
+            clickable: false,
+            child: Box::new(ViewNode::text("栏")),
+        };
+        for max_width in [Some(0.0), Some(-8.0), Some(f32::NAN), Some(f32::INFINITY)] {
+            assert!(sized(max_width).validate().is_err(), "{max_width:?}");
+        }
+        assert!(sized(Some(MAX_LAYOUT_DIMENSION + 1.0)).validate().is_err());
+        assert!(sized(Some(MAX_LAYOUT_DIMENSION)).validate().is_ok());
+        assert!(sized(None).validate().is_ok());
+    }
+
+    #[test]
+    fn form_component_bounds_are_enforced() {
+        let checkbox = |id: &str| ViewNode::Checkbox {
+            id: id.to_string(),
+            label: "选项".to_string(),
+            checked: false,
+            disabled: false,
+        };
+        assert!(checkbox("bad id").validate().is_err());
+
+        let select = |options: Vec<SelectOption>, selected: Option<&str>| ViewNode::Select {
+            id: "mode".to_string(),
+            label: None,
+            placeholder: None,
+            options,
+            selected: selected.map(str::to_string),
+            disabled: false,
+        };
+        let option = |value: &str| SelectOption {
+            value: value.to_string(),
+            label: value.to_uppercase(),
+        };
+        assert!(select(Vec::new(), None).validate().is_err());
+        assert!(select(vec![option("a")], Some("missing"))
+            .validate()
+            .is_err());
+        assert!(select(vec![option("a"), option("a")], None)
+            .validate()
+            .is_err());
+        assert!(select(vec![option("a")], Some("a")).validate().is_ok());
+        let too_many = (0..=MAX_VIEW_SELECT_OPTIONS)
+            .map(|index| option(&format!("v{index}")))
+            .collect();
+        assert!(select(too_many, None).validate().is_err());
+
+        let slider = |value: f32, min: f32, max: f32, step: f32| ViewNode::Slider {
+            id: "level".to_string(),
+            label: "级别".to_string(),
+            value,
+            min,
+            max,
+            step,
+        };
+        assert!(slider(5.0, 0.0, 10.0, 1.0).validate().is_ok());
+        assert!(slider(f32::NAN, 0.0, 10.0, 1.0).validate().is_err());
+        assert!(slider(5.0, 10.0, 10.0, 1.0).validate().is_err());
+        assert!(slider(5.0, 0.0, 10.0, 0.0).validate().is_err());
+        assert!(slider(11.0, 0.0, 10.0, 1.0).validate().is_err());
+        assert!(slider(-1.0, 0.0, 10.0, 1.0).validate().is_err());
+    }
+
+    #[test]
+    fn navigation_component_bounds_are_enforced() {
+        let crumb = |items: Vec<BreadcrumbItem>| ViewNode::Breadcrumb {
+            id: "crumbs".to_string(),
+            items,
+        };
+        let item = |id: &str| BreadcrumbItem {
+            id: id.to_string(),
+            label: id.to_string(),
+        };
+        assert!(crumb(Vec::new()).validate().is_err());
+        assert!(crumb(vec![item("a"), item("a")]).validate().is_err());
+        assert!(crumb(vec![item("a"), item("b")]).validate().is_ok());
+        let too_many: Vec<BreadcrumbItem> = (0..=MAX_BREADCRUMB_ITEMS)
+            .map(|index| item(&format!("c{index}")))
+            .collect();
+        assert!(crumb(too_many).validate().is_err());
+
+        let pagination = |page: u32, page_count: u32| ViewNode::Pagination {
+            id: "pages".to_string(),
+            page,
+            page_count,
+        };
+        assert!(pagination(1, 1).validate().is_ok());
+        assert!(pagination(0, 1).validate().is_err());
+        assert!(pagination(1, 0).validate().is_err());
+        assert!(pagination(6, 5).validate().is_err());
+        assert!(pagination(1, MAX_PAGINATION_PAGES + 1).validate().is_err());
+
+        let accordion = |items: Vec<AccordionItem>| ViewNode::Accordion {
+            id: "faq".to_string(),
+            items,
+        };
+        let entry = |id: &str| AccordionItem {
+            id: id.to_string(),
+            title: id.to_string(),
+            expanded: false,
+            content: Box::new(ViewNode::text("内容")),
+        };
+        assert!(accordion(Vec::new()).validate().is_err());
+        assert!(accordion(vec![entry("a"), entry("a")]).validate().is_err());
+        assert!(accordion(vec![entry("a"), entry("b")]).validate().is_ok());
+        let too_many: Vec<AccordionItem> = (0..=MAX_ACCORDION_ITEMS)
+            .map(|index| entry(&format!("i{index}")))
+            .collect();
+        assert!(accordion(too_many).validate().is_err());
+    }
+
+    #[test]
+    fn display_component_bounds_are_enforced() {
+        let avatar = |size: f32| ViewNode::Avatar {
+            name: "星音".to_string(),
+            size,
+        };
+        assert!(avatar(32.0).validate().is_ok());
+        assert!(avatar(0.0).validate().is_err());
+        assert!(avatar(MAX_AVATAR_SIZE + 1.0).validate().is_err());
+
+        let skeleton = |width: Option<f32>, height: f32| ViewNode::Skeleton {
+            width,
+            height,
+            radius: RadiusToken::Sm,
+        };
+        assert!(skeleton(None, 12.0).validate().is_ok());
+        assert!(skeleton(Some(120.0), 12.0).validate().is_ok());
+        assert!(skeleton(Some(0.0), 12.0).validate().is_err());
+        assert!(skeleton(None, 0.0).validate().is_err());
+        assert!(skeleton(None, MAX_LAYOUT_DIMENSION + 1.0)
+            .validate()
+            .is_err());
+
+        let table =
+            |headers: Vec<String>, rows: Vec<Vec<String>>| ViewNode::Table { headers, rows };
+        assert!(table(Vec::new(), Vec::new()).validate().is_err());
+        assert!(table(vec!["A".to_string()], vec![vec!["1".to_string()]])
+            .validate()
+            .is_ok());
+        assert!(table(
+            vec!["A".to_string()],
+            vec![vec!["1".to_string(), "2".to_string()]]
+        )
+        .validate()
+        .is_err());
+        let too_wide: Vec<String> = (0..=MAX_TABLE_COLUMNS)
+            .map(|index| format!("H{index}"))
+            .collect();
+        assert!(table(too_wide.clone(), Vec::new()).validate().is_err());
+        let too_tall: Vec<Vec<String>> = (0..=MAX_TABLE_ROWS)
+            .map(|index| vec![format!("{index}")])
+            .collect();
+        assert!(table(vec!["A".to_string()], too_tall).validate().is_err());
+    }
+
+    #[test]
+    fn motion_and_modal_nodes_are_validated() {
+        let transition = |key: &str| ViewNode::Transition {
+            key: key.to_string(),
+            kind: TransitionKind::Fade,
+            child: Box::new(ViewNode::text("内容")),
+        };
+        assert!(transition("detail-a").validate().is_ok());
+        assert!(transition("").validate().is_err());
+        assert!(transition("bad key").validate().is_err());
+        assert!(transition(&"k".repeat(MAX_NODE_ID_LEN + 1))
+            .validate()
+            .is_err());
+
+        let presence = |id: &str, visible: bool| ViewNode::Presence {
+            id: id.to_string(),
+            visible,
+            child: Box::new(ViewNode::text("提示")),
+        };
+        assert!(presence("toast", true).validate().is_ok());
+        assert!(presence("bad id", true).validate().is_err());
+        let duplicate = ViewNode::vstack(vec![presence("toast", true), presence("toast", false)]);
+        assert!(matches!(
+            duplicate.validate(),
+            Err(ViewError::DuplicateId(id)) if id == "toast"
+        ));
+
+        let modal = |id: &str, title: &str| ViewNode::Modal {
+            id: id.to_string(),
+            open: true,
+            title: title.to_string(),
+            child: Box::new(ViewNode::text("正文")),
+        };
+        assert!(modal("confirm", "确认").validate().is_ok());
+        assert!(modal("bad id", "确认").validate().is_err());
+        assert!(modal("confirm", &"标".repeat(257)).validate().is_err());
+    }
+
+    #[test]
+    fn interactivity_reflects_node_semantics() {
+        let boxed = |clickable: bool| ViewNode::Box {
+            id: clickable.then(|| "tile".to_string()),
+            padding: Spacing::Sm,
+            radius: RadiusToken::Md,
+            background: None,
+            border: None,
+            max_width: None,
+            clickable,
+            child: Box::new(ViewNode::text("内容")),
+        };
+        assert!(boxed(true).is_interactive());
+        assert!(!boxed(false).is_interactive());
+        assert!(!ViewNode::Spacer.is_interactive());
+        assert!(ViewNode::Checkbox {
+            id: "c".to_string(),
+            label: "选项".to_string(),
+            checked: false,
+            disabled: false,
+        }
+        .is_interactive());
+        assert!(!ViewNode::Alert {
+            title: "提示".to_string(),
+            description: None,
+            tone: ColorToken::Primary,
+        }
+        .is_interactive());
+        assert!(ViewNode::Pagination {
+            id: "p".to_string(),
+            page: 1,
+            page_count: 2,
+        }
+        .is_interactive());
+    }
+
+    #[test]
+    fn radius_and_control_size_scale_is_stable() {
+        assert_eq!(RadiusToken::None.value(), 0.0);
+        assert!(RadiusToken::Sm.value() < RadiusToken::Md.value());
+        assert!(RadiusToken::Md.value() < RadiusToken::Lg.value());
+        assert!(RadiusToken::Full.value() >= MAX_AVATAR_SIZE);
+        assert!(ControlSize::Sm.height() < ControlSize::Md.height());
+        assert!(ControlSize::Md.height() < ControlSize::Lg.height());
+        for radius in [
+            RadiusToken::None,
+            RadiusToken::Sm,
+            RadiusToken::Md,
+            RadiusToken::Lg,
+            RadiusToken::Full,
+        ] {
+            let json = serde_json::to_string(&radius).unwrap_or_default();
+            let decoded: RadiusToken = serde_json::from_str(&json).unwrap_or_default();
+            assert_eq!(decoded, radius);
+        }
+        for size in [ControlSize::Sm, ControlSize::Md, ControlSize::Lg] {
+            let json = serde_json::to_string(&size).unwrap_or_default();
+            let decoded: ControlSize = serde_json::from_str(&json).unwrap_or_default();
+            assert_eq!(decoded, size);
+        }
     }
 }

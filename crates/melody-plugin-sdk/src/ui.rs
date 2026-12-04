@@ -4,8 +4,9 @@
 //! （自定义 `TextStyle`、树形结构、裸 `DrawCmd`）时直接构造 `ViewNode` 即可。
 
 use melody_plugin_api::{
-    ButtonStyle, ColorToken, DrawCmd, ListItem, Spacing, StackAlign, TextSize, TextStyle,
-    TextWeight, TreeNode, ViewNode,
+    AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem,
+    RadiusToken, Spacing, StackAlign, StackJustify, TabSpec, TextSize, TextStyle, TextWeight,
+    TransitionKind, TreeNode, ViewNode, ViewSelectOption,
 };
 
 /// 正文文本。
@@ -66,6 +67,7 @@ pub fn vstack(children: Vec<ViewNode>) -> ViewNode {
     ViewNode::VStack {
         gap: Spacing::Md,
         align: StackAlign::Stretch,
+        justify: StackJustify::Start,
         children,
     }
 }
@@ -75,6 +77,7 @@ pub fn vstack_tight(children: Vec<ViewNode>) -> ViewNode {
     ViewNode::VStack {
         gap: Spacing::Sm,
         align: StackAlign::Stretch,
+        justify: StackJustify::Start,
         children,
     }
 }
@@ -84,6 +87,8 @@ pub fn hstack(children: Vec<ViewNode>) -> ViewNode {
     ViewNode::HStack {
         gap: Spacing::Sm,
         align: StackAlign::Center,
+        justify: StackJustify::Start,
+        wrap: false,
         children,
     }
 }
@@ -128,6 +133,10 @@ pub fn primary_button(id: impl Into<String>, label: impl Into<String>) -> ViewNo
         label: label.into(),
         style: ButtonStyle::Primary,
         disabled: false,
+        icon: None,
+        tooltip: None,
+        loading: false,
+        size: ControlSize::Md,
     }
 }
 
@@ -138,6 +147,24 @@ pub fn ghost_button(id: impl Into<String>, label: impl Into<String>) -> ViewNode
         label: label.into(),
         style: ButtonStyle::Ghost,
         disabled: false,
+        icon: None,
+        tooltip: None,
+        loading: false,
+        size: ControlSize::Md,
+    }
+}
+
+/// 纯图标按钮（幽灵风格；`tooltip` 建议由宿主补足）。
+pub fn icon_button(id: impl Into<String>, icon: impl Into<String>) -> ViewNode {
+    ViewNode::Button {
+        id: id.into(),
+        label: String::new(),
+        style: ButtonStyle::Ghost,
+        disabled: false,
+        icon: Some(icon.into()),
+        tooltip: None,
+        loading: false,
+        size: ControlSize::Md,
     }
 }
 
@@ -277,6 +304,245 @@ pub fn progress(value: f32, label: Option<&str>) -> ViewNode {
     }
 }
 
+/// 弹性占位：在 `HStack` / `VStack` 里吃掉剩余空间。
+pub fn spacer() -> ViewNode {
+    ViewNode::Spacer
+}
+
+/// 等宽多列网格（`columns` 必须在 1..=6）。
+pub fn grid(columns: u8, gap: Spacing, children: Vec<ViewNode>) -> ViewNode {
+    ViewNode::Grid {
+        columns,
+        gap,
+        children,
+    }
+}
+
+/// 通用容器：内边距 + 圆角。
+///
+/// 需要背景色 / 描边 / 最大宽度时直接构造 [`ViewNode::Box`]。
+pub fn container(padding: Spacing, radius: RadiusToken, child: ViewNode) -> ViewNode {
+    ViewNode::Box {
+        id: None,
+        padding,
+        radius,
+        background: None,
+        border: None,
+        max_width: None,
+        clickable: false,
+        child: Box::new(child),
+    }
+}
+
+/// 整卡可点击的容器（点击回传 `UiEvent::BoxClick`）。
+pub fn clickable_box(
+    id: impl Into<String>,
+    padding: Spacing,
+    radius: RadiusToken,
+    child: ViewNode,
+) -> ViewNode {
+    ViewNode::Box {
+        id: Some(id.into()),
+        padding,
+        radius,
+        background: None,
+        border: None,
+        max_width: None,
+        clickable: true,
+        child: Box::new(child),
+    }
+}
+
+/// 复选框。
+pub fn checkbox(id: impl Into<String>, label: impl Into<String>, checked: bool) -> ViewNode {
+    ViewNode::Checkbox {
+        id: id.into(),
+        label: label.into(),
+        checked,
+        disabled: false,
+    }
+}
+
+/// 下拉框的一个选项。
+pub fn select_option(value: impl Into<String>, label: impl Into<String>) -> ViewSelectOption {
+    ViewSelectOption {
+        value: value.into(),
+        label: label.into(),
+    }
+}
+
+/// 下拉选择（`selected` 必须在 `options` 的 `value` 里）。
+pub fn select(
+    id: impl Into<String>,
+    placeholder: Option<&str>,
+    options: Vec<ViewSelectOption>,
+    selected: Option<&str>,
+) -> ViewNode {
+    ViewNode::Select {
+        id: id.into(),
+        label: None,
+        placeholder: placeholder.map(str::to_string),
+        options,
+        selected: selected.map(str::to_string),
+        disabled: false,
+    }
+}
+
+/// 滑块（`min < max`、`step > 0`，`value` 在 `[min, max]` 内）。
+pub fn slider(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+) -> ViewNode {
+    ViewNode::Slider {
+        id: id.into(),
+        label: label.into(),
+        value,
+        min,
+        max,
+        step,
+    }
+}
+
+/// 面包屑的一级。
+pub fn breadcrumb_item(id: impl Into<String>, label: impl Into<String>) -> BreadcrumbItem {
+    BreadcrumbItem {
+        id: id.into(),
+        label: label.into(),
+    }
+}
+
+/// 面包屑导航。
+pub fn breadcrumb(id: impl Into<String>, items: Vec<BreadcrumbItem>) -> ViewNode {
+    ViewNode::Breadcrumb {
+        id: id.into(),
+        items,
+    }
+}
+
+/// 提示条。
+pub fn alert(title: impl Into<String>, description: Option<&str>, tone: ColorToken) -> ViewNode {
+    ViewNode::Alert {
+        title: title.into(),
+        description: description.map(str::to_string),
+        tone,
+    }
+}
+
+/// 头像（宿主用姓名首字母渲染）。
+pub fn avatar(name: impl Into<String>, size: f32) -> ViewNode {
+    ViewNode::Avatar {
+        name: name.into(),
+        size,
+    }
+}
+
+/// 骨架屏占位。
+pub fn skeleton(width: Option<f32>, height: f32, radius: RadiusToken) -> ViewNode {
+    ViewNode::Skeleton {
+        width,
+        height,
+        radius,
+    }
+}
+
+/// 表格（每行列数必须与表头一致，最多 12 列 / 200 行）。
+pub fn table(headers: Vec<impl Into<String>>, rows: Vec<Vec<impl Into<String>>>) -> ViewNode {
+    ViewNode::Table {
+        headers: headers.into_iter().map(Into::into).collect(),
+        rows: rows
+            .into_iter()
+            .map(|row| row.into_iter().map(Into::into).collect())
+            .collect(),
+    }
+}
+
+/// 折叠面板的一个条目。
+pub fn accordion_item(
+    id: impl Into<String>,
+    title: impl Into<String>,
+    expanded: bool,
+    content: ViewNode,
+) -> AccordionItem {
+    AccordionItem {
+        id: id.into(),
+        title: title.into(),
+        expanded,
+        content: Box::new(content),
+    }
+}
+
+/// 折叠面板。
+pub fn accordion(id: impl Into<String>, items: Vec<AccordionItem>) -> ViewNode {
+    ViewNode::Accordion {
+        id: id.into(),
+        items,
+    }
+}
+
+/// 分页器（页码从 1 开始）。
+pub fn pagination(id: impl Into<String>, page: u32, page_count: u32) -> ViewNode {
+    ViewNode::Pagination {
+        id: id.into(),
+        page,
+        page_count,
+    }
+}
+
+/// 模态框。
+pub fn modal(
+    id: impl Into<String>,
+    open: bool,
+    title: impl Into<String>,
+    child: ViewNode,
+) -> ViewNode {
+    ViewNode::Modal {
+        id: id.into(),
+        open,
+        title: title.into(),
+        child: Box::new(child),
+    }
+}
+
+/// 标签页的一个标签。
+pub fn tab(id: impl Into<String>, label: impl Into<String>, badge: Option<&str>) -> TabSpec {
+    TabSpec {
+        id: id.into(),
+        label: label.into(),
+        badge: badge.map(str::to_string),
+    }
+}
+
+/// 标签页（`selected` 必须是已有标签 id）。
+pub fn tabs(id: impl Into<String>, tabs: Vec<TabSpec>, selected: Option<&str>) -> ViewNode {
+    ViewNode::Tabs {
+        id: id.into(),
+        tabs,
+        selected: selected.map(str::to_string),
+    }
+}
+
+/// 声明式过渡：`key` 变化时宿主按 `kind` 播放对应方向的动画。
+pub fn transition(key: impl Into<String>, kind: TransitionKind, child: ViewNode) -> ViewNode {
+    ViewNode::Transition {
+        key: key.into(),
+        kind,
+        child: Box::new(child),
+    }
+}
+
+/// 双向显隐容器：`visible` 翻转时宿主渐入/渐出，退场播完自动卸载。
+pub fn presence(id: impl Into<String>, visible: bool, child: ViewNode) -> ViewNode {
+    ViewNode::Presence {
+        id: id.into(),
+        visible,
+        child: Box::new(child),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,11 +621,33 @@ mod tests {
                     collect_ids(child, ids);
                 }
             }
+            ViewNode::Grid { children, .. } => {
+                for child in children {
+                    collect_ids(child, ids);
+                }
+            }
             ViewNode::Split { first, second, .. } => {
                 collect_ids(first, ids);
                 collect_ids(second, ids);
             }
             ViewNode::Scroll { child } | ViewNode::Card { child, .. } => collect_ids(child, ids),
+            ViewNode::Box { id, child, .. } => {
+                if let Some(id) = id {
+                    ids.push(id.clone());
+                }
+                collect_ids(child, ids);
+            }
+            ViewNode::Transition { child, .. } => collect_ids(child, ids),
+            ViewNode::Presence { id, child, .. } | ViewNode::Modal { id, child, .. } => {
+                ids.push(id.clone());
+                collect_ids(child, ids);
+            }
+            ViewNode::Accordion { id, items } => {
+                ids.push(id.clone());
+                for item in items {
+                    collect_ids(&item.content, ids);
+                }
+            }
             ViewNode::Page { sidebar, content } => {
                 if let Some(sidebar) = sidebar {
                     collect_ids(sidebar, ids);
@@ -370,12 +658,309 @@ mod tests {
             | ViewNode::Input { id, .. }
             | ViewNode::Textarea { id, .. }
             | ViewNode::Switch { id, .. }
+            | ViewNode::Checkbox { id, .. }
+            | ViewNode::Select { id, .. }
+            | ViewNode::Slider { id, .. }
+            | ViewNode::Breadcrumb { id, .. }
             | ViewNode::Tabs { id, .. }
             | ViewNode::List { id, .. }
             | ViewNode::Tree { id, .. }
+            | ViewNode::Pagination { id, .. }
             | ViewNode::Widget { id, .. }
             | ViewNode::Canvas { id, .. } => ids.push(id.clone()),
             _ => {}
+        }
+    }
+
+    #[test]
+    fn v2_helpers_produce_a_valid_view_tree() -> Result<(), melody_plugin_api::ViewError> {
+        let view = vstack(vec![
+            hstack(vec![
+                heading("插件详情"),
+                spacer(),
+                icon_button("refresh", "refresh-cw"),
+            ]),
+            breadcrumb(
+                "crumbs",
+                vec![
+                    breadcrumb_item("market", "插件市场"),
+                    breadcrumb_item("current", "笔记"),
+                ],
+            ),
+            grid(
+                3,
+                Spacing::Sm,
+                vec![
+                    container(Spacing::Lg, RadiusToken::Lg, text("卡片")),
+                    clickable_box("tile", Spacing::Sm, RadiusToken::Full, text("底托")),
+                    skeleton(Some(120.0), 12.0, RadiusToken::Sm),
+                ],
+            ),
+            alert("提示", Some("保存成功"), ColorToken::Success),
+            hstack(vec![
+                avatar("星音", 32.0),
+                checkbox("opt", "启用", true),
+                select(
+                    "mode",
+                    Some("请选择"),
+                    vec![select_option("a", "A"), select_option("b", "B")],
+                    Some("a"),
+                ),
+            ]),
+            slider("level", "级别", 4.0, 0.0, 10.0, 0.5),
+            table(vec!["名称", "数量"], vec![vec!["a", "1"], vec!["b", "2"]]),
+            accordion(
+                "faq",
+                vec![accordion_item("q1", "问题", true, text("答案"))],
+            ),
+            tabs(
+                "tabs",
+                vec![tab("all", "全部", None), tab("new", "新建", Some("3"))],
+                Some("all"),
+            ),
+            pagination("pages", 2, 5),
+            modal("confirm", true, "确认", text("正文")),
+            transition("detail-a", TransitionKind::Forward, text("详情")),
+            presence("toast", true, text("已保存")),
+        ]);
+        view.validate()?;
+        assert_eq!(view.kind(), "v_stack");
+
+        let ids = leftmost_ids(&view);
+        for expected in [
+            "refresh", "crumbs", "tile", "opt", "mode", "level", "faq", "tabs", "pages", "confirm",
+            "toast",
+        ] {
+            assert!(ids.contains(&expected.to_string()), "缺少 id：{expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v2_helpers_fill_fields_as_documented() {
+        assert_eq!(spacer().kind(), "spacer");
+
+        match grid(2, Spacing::Sm, vec![text("a")]) {
+            ViewNode::Grid {
+                columns,
+                gap,
+                children,
+            } => {
+                assert_eq!(columns, 2);
+                assert_eq!(gap, Spacing::Sm);
+                assert_eq!(children.len(), 1);
+            }
+            other => panic!("期望 grid，得到 {}", other.kind()),
+        }
+
+        match clickable_box("tile", Spacing::Sm, RadiusToken::Full, text("底托")) {
+            ViewNode::Box {
+                id,
+                padding,
+                radius,
+                background,
+                border,
+                max_width,
+                clickable,
+                ..
+            } => {
+                assert_eq!(id.as_deref(), Some("tile"));
+                assert_eq!(padding, Spacing::Sm);
+                assert_eq!(radius, RadiusToken::Full);
+                assert!(clickable);
+                assert!(background.is_none());
+                assert!(border.is_none());
+                assert!(max_width.is_none());
+            }
+            other => panic!("期望 box，得到 {}", other.kind()),
+        }
+
+        match container(Spacing::Lg, RadiusToken::Lg, text("内容")) {
+            ViewNode::Box {
+                id,
+                clickable,
+                padding,
+                radius,
+                ..
+            } => {
+                assert!(id.is_none());
+                assert!(!clickable);
+                assert_eq!(padding, Spacing::Lg);
+                assert_eq!(radius, RadiusToken::Lg);
+            }
+            other => panic!("期望 box，得到 {}", other.kind()),
+        }
+
+        match icon_button("refresh", "refresh-cw") {
+            ViewNode::Button {
+                label,
+                icon,
+                style,
+                size,
+                ..
+            } => {
+                assert!(label.is_empty());
+                assert_eq!(icon.as_deref(), Some("refresh-cw"));
+                assert_eq!(style, ButtonStyle::Ghost);
+                assert_eq!(size, ControlSize::Md);
+            }
+            other => panic!("期望 button，得到 {}", other.kind()),
+        }
+
+        match checkbox("opt", "启用", true) {
+            ViewNode::Checkbox {
+                checked,
+                label,
+                disabled,
+                ..
+            } => {
+                assert!(checked);
+                assert_eq!(label, "启用");
+                assert!(!disabled);
+            }
+            other => panic!("期望 checkbox，得到 {}", other.kind()),
+        }
+
+        assert_eq!(
+            select_option("a", "A"),
+            ViewSelectOption {
+                value: "a".to_string(),
+                label: "A".to_string(),
+            }
+        );
+        match select("mode", None, vec![select_option("a", "A")], Some("a")) {
+            ViewNode::Select {
+                selected,
+                options,
+                placeholder,
+                ..
+            } => {
+                assert_eq!(selected.as_deref(), Some("a"));
+                assert_eq!(options.len(), 1);
+                assert!(placeholder.is_none());
+            }
+            other => panic!("期望 select，得到 {}", other.kind()),
+        }
+
+        match slider("level", "级别", 4.0, 0.0, 10.0, 0.5) {
+            ViewNode::Slider {
+                value,
+                min,
+                max,
+                step,
+                label,
+                ..
+            } => {
+                assert_eq!(value, 4.0);
+                assert_eq!(min, 0.0);
+                assert_eq!(max, 10.0);
+                assert_eq!(step, 0.5);
+                assert_eq!(label, "级别");
+            }
+            other => panic!("期望 slider，得到 {}", other.kind()),
+        }
+
+        assert_eq!(
+            breadcrumb_item("home", "首页"),
+            BreadcrumbItem {
+                id: "home".to_string(),
+                label: "首页".to_string(),
+            }
+        );
+
+        match alert("提示", None, ColorToken::Warning) {
+            ViewNode::Alert {
+                tone, description, ..
+            } => {
+                assert_eq!(tone, ColorToken::Warning);
+                assert!(description.is_none());
+            }
+            other => panic!("期望 alert，得到 {}", other.kind()),
+        }
+
+        match avatar("星音", 40.0) {
+            ViewNode::Avatar { name, size } => {
+                assert_eq!(name, "星音");
+                assert_eq!(size, 40.0);
+            }
+            other => panic!("期望 avatar，得到 {}", other.kind()),
+        }
+
+        match skeleton(Some(64.0), 8.0, RadiusToken::Full) {
+            ViewNode::Skeleton {
+                width,
+                height,
+                radius,
+            } => {
+                assert_eq!(width, Some(64.0));
+                assert_eq!(height, 8.0);
+                assert_eq!(radius, RadiusToken::Full);
+            }
+            other => panic!("期望 skeleton，得到 {}", other.kind()),
+        }
+
+        match table(vec!["A", "B"], vec![vec!["1", "2"]]) {
+            ViewNode::Table { headers, rows } => {
+                assert_eq!(headers, ["A".to_string(), "B".to_string()]);
+                assert_eq!(rows, vec![vec!["1".to_string(), "2".to_string()]]);
+            }
+            other => panic!("期望 table，得到 {}", other.kind()),
+        }
+
+        assert_eq!(
+            accordion_item("q1", "问题", false, text("答案")),
+            AccordionItem {
+                id: "q1".to_string(),
+                title: "问题".to_string(),
+                expanded: false,
+                content: Box::new(text("答案")),
+            }
+        );
+
+        assert_eq!(
+            tab("new", "新建", Some("3")),
+            TabSpec {
+                id: "new".to_string(),
+                label: "新建".to_string(),
+                badge: Some("3".to_string()),
+            }
+        );
+
+        match pagination("pages", 2, 5) {
+            ViewNode::Pagination {
+                page, page_count, ..
+            } => {
+                assert_eq!(page, 2);
+                assert_eq!(page_count, 5);
+            }
+            other => panic!("期望 pagination，得到 {}", other.kind()),
+        }
+
+        match modal("confirm", false, "确认", text("正文")) {
+            ViewNode::Modal {
+                id, open, title, ..
+            } => {
+                assert_eq!(id, "confirm");
+                assert!(!open);
+                assert_eq!(title, "确认");
+            }
+            other => panic!("期望 modal，得到 {}", other.kind()),
+        }
+
+        match transition("detail-a", TransitionKind::Backward, text("详情")) {
+            ViewNode::Transition { key, kind, .. } => {
+                assert_eq!(key, "detail-a");
+                assert_eq!(kind, TransitionKind::Backward);
+            }
+            other => panic!("期望 transition，得到 {}", other.kind()),
+        }
+
+        match presence("toast", false, text("提示")) {
+            ViewNode::Presence { id, visible, .. } => {
+                assert_eq!(id, "toast");
+                assert!(!visible);
+            }
+            other => panic!("期望 presence，得到 {}", other.kind()),
         }
     }
 }

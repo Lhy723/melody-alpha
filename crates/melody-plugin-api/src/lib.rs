@@ -38,8 +38,12 @@ pub use settings::{
     MAX_SETTING_SECRET_LEN, MAX_SETTING_TEXT_LEN,
 };
 pub use view::{
-    canvas_click_event, is_valid_node_id, ButtonStyle, ColorToken, DrawCmd, ListItem, Point,
-    Spacing, StackAlign, TabSpec, TextAlign, TextSize, TextStyle, TextWeight, TreeNode, ViewError,
-    ViewNode, MAX_CANVAS_COMMANDS, MAX_CANVAS_DIMENSION, MAX_NODE_ID_LEN, MAX_TEXT_LEN,
-    MAX_TREE_DEPTH, MAX_VIEW_DEPTH, MAX_WIDGET_PROPS_BYTES,
+    canvas_click_event, is_valid_node_id, AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken,
+    ControlSize, DrawCmd, ListItem, Point, RadiusToken, SelectOption as ViewSelectOption, Spacing,
+    StackAlign, StackJustify, TabSpec, TextAlign, TextSize, TextStyle, TextWeight, TransitionKind,
+    TreeNode, ViewError, ViewNode, MAX_ACCORDION_ITEMS, MAX_AVATAR_SIZE, MAX_BREADCRUMB_ITEMS,
+    MAX_CANVAS_COMMANDS, MAX_CANVAS_DIMENSION, MAX_GRID_CHILDREN, MAX_GRID_COLUMNS,
+    MAX_LAYOUT_DIMENSION, MAX_NODE_ID_LEN, MAX_PAGINATION_PAGES, MAX_TABLE_CELL_LEN,
+    MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, MAX_TEXT_LEN, MAX_TREE_DEPTH, MAX_VIEW_DEPTH,
+    MAX_VIEW_SELECT_OPTIONS, MAX_WIDGET_PROPS_BYTES,
 };
