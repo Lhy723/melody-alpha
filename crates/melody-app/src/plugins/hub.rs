@@ -26,7 +26,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     switch::Switch,
     tab::{Tab, TabBar},
-    v_flex, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    v_flex, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -42,8 +42,8 @@ use melody_core::{
 
 use crate::app_state::AppState;
 use crate::motion::{
-    animated_enter_directional, animated_enter_flow, presence_offset, presence_opacity,
-    transition_id, MotionDirection, PresenceTransition, DURATION_STANDARD,
+    animated_enter_directional, presence_offset, presence_opacity, transition_id, MotionDirection,
+    PresenceTransition, DURATION_STANDARD,
 };
 use crate::plugins::icon_asset::{
     remote_icon_revision, remote_icons_pending, render_plugin_icon, PluginIconSource,
@@ -172,6 +172,10 @@ pub struct PluginHubView {
     source_expanded: bool,
     /// 「市场源配置」面板的双向显隐：关闭时渐出播完才卸载节点。
     source_presence: PresenceTransition,
+    /// 「正在安装」队列面板的双向显隐：任务开始时淡入，全部完成后渐出再卸载。
+    queue_presence: PresenceTransition,
+    /// 队列渐出期间的最后一帧快照：任务清空后仍能把渐出播完，而不是瞬间消失。
+    queue_snapshot: Vec<ActiveInstallTask>,
     /// 当前 body 的入场方向：同级切换 `Up`、列表 → 详情 `Forward`、
     /// 详情 → 列表 `Backward`。
     body_direction: MotionDirection,
@@ -253,6 +257,8 @@ impl PluginHubView {
             market: MarketplaceState::default(),
             source_expanded: false,
             source_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            queue_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            queue_snapshot: Vec::new(),
             body_direction: MotionDirection::Up,
             source_input,
             source_notice: None,
@@ -1077,8 +1083,11 @@ impl PluginHubView {
             .filter(|plugin| installed_matches(plugin, &query))
             .collect();
 
-        // 工具行只留搜索框 + 一句插件总数：能力数 / 组件槽 / 后端 / 根目录是
-        // 开发者排障信息，摆在用户第一眼的位置纯属噪音。
+        // 工具行：左侧搜索，右侧只属于本地插件的操作组（重新扫描 / 打开目录）。
+        // 能力数 / 组件槽 / 后端 / 根目录是开发者排障信息，摆在用户第一眼的
+        // 位置纯属噪音；「重新扫描」和「打开插件目录」也只服务于已安装页，
+        // 不再占据全局 Header。
+        let center = self.center.clone();
         let mut content = v_flex().w_full().gap(HUB_CARD_GAP).child(
             h_flex()
                 .w_full()
@@ -1091,10 +1100,43 @@ impl PluginHubView {
                         .child(Input::new(&self.installed_search).small().cleanable(true)),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(palette.muted)
-                        .child(format!("共 {} 个插件", plugins.len())),
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .mr(px(4.))
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child(format!("共 {} 个插件", plugins.len())),
+                        )
+                        .child(
+                            Button::new("plugin-hub-rescan")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw).size_4())
+                                .tooltip("重新扫描本地插件")
+                                .accessibility_label("重新扫描本地插件")
+                                .on_click({
+                                    let center = center.clone();
+                                    move |_, _, cx| {
+                                        center.update(cx, |center, cx| center.rescan(cx));
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("plugin-hub-dir")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(gpui_kit::assets::IconName::FolderOpen).size_4())
+                                .tooltip("打开本地插件目录")
+                                .accessibility_label("打开本地插件目录")
+                                .on_click(move |_, _, cx| {
+                                    center.update(cx, |center, cx| {
+                                        center.open_plugins_dir(cx);
+                                    });
+                                }),
+                        ),
                 ),
         );
 
@@ -1221,21 +1263,28 @@ impl PluginHubView {
                     ),
             )
             .child(
+                // 与「已安装」工具条同一视觉密度：纯图标 + tooltip 的紧凑按钮组，
+                // 右侧基线保持一致，不再用带文字的按钮把工具条撑高。
                 h_flex()
                     .items_center()
                     .gap(px(4.))
                     .child(
                         Button::new("plugin-market-refresh")
-                            .outline()
+                            .ghost()
                             .small()
-                            .label("刷新")
+                            .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw).size_4())
+                            .tooltip("刷新市场索引")
+                            .accessibility_label("刷新市场索引")
                             .on_click(cx.listener(|view, _, _, cx| view.refresh_marketplace(cx))),
                     )
                     .child(
                         Button::new("plugin-market-source-toggle")
                             .ghost()
                             .small()
-                            .label("市场源配置")
+                            .selected(self.source_expanded)
+                            .icon(Icon::new(gpui_kit::assets::IconName::SlidersHorizontal).size_4())
+                            .tooltip("市场源配置")
+                            .accessibility_label("市场源配置")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let expanded = !view.source_expanded;
                                 view.set_source_expanded(expanded, cx);
@@ -1826,13 +1875,15 @@ impl PluginHubView {
                         ));
                     }
                     // 只把「网格 + 分页器」这一块包进入场：切分类 / 翻页时上方
-                    // 的搜索框与分类栏原地不动，不会整片抖动。
-                    content = content.child(animated_enter_flow(
+                    // 的搜索框与分类栏原地不动，不会整片抖动。分类 / 翻页是
+                    // 同级切换，明确标记 `Up`，不与列表 → 详情的方向钻取混用。
+                    content = content.child(animated_enter_directional(
                         transition_id(
                             "plugin-market-list",
                             &format!("{}-{}", self.market_category.key(), page.page),
                             self.market_list_generation,
                         ),
+                        MotionDirection::Up,
                         motion_enabled,
                         list,
                     ));
@@ -1856,13 +1907,15 @@ impl PluginHubView {
         content.into_any_element()
     }
 
-    /// 顶部标题 + 状态概览 + 标签页 + 全局操作。
+    /// 顶部标题 + 状态概览 + 标签页。
+    ///
+    /// 导航与操作严格分离：Header 只负责「我在哪 / 去哪个标签页」，所有
+    /// 具体操作都下沉到各标签页自己的工具条，避免同一个动作在两层出现。
     fn render_header(&self, palette: &TokenPalette, cx: &mut Context<Self>) -> AnyElement {
         let (installed_count, running_count) = {
             let host = self.center.read(cx).host();
             (host.plugins().len(), host.running_count())
         };
-        let center = self.center.clone();
 
         v_flex()
             .w_full()
@@ -1894,44 +1947,17 @@ impl PluginHubView {
                             )),
                     )
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                TabBar::new("plugin-hub-tabs")
-                                    .pill()
-                                    .small()
-                                    .selected_index(self.tab.index())
-                                    .children(
-                                        HubTab::ALL
-                                            .into_iter()
-                                            .map(|tab| Tab::new().label(tab.label())),
-                                    )
-                                    .on_click(cx.listener(Self::on_tab_click)),
+                        // 一级切换 Tab 是 Header 里唯一的交互元素。
+                        TabBar::new("plugin-hub-tabs")
+                            .pill()
+                            .small()
+                            .selected_index(self.tab.index())
+                            .children(
+                                HubTab::ALL
+                                    .into_iter()
+                                    .map(|tab| Tab::new().label(tab.label())),
                             )
-                            .child(
-                                Button::new("plugin-hub-rescan")
-                                    .outline()
-                                    .small()
-                                    .label("重新扫描")
-                                    .on_click({
-                                        let center = center.clone();
-                                        move |_, _, cx| {
-                                            center.update(cx, |center, cx| center.rescan(cx));
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("plugin-hub-dir")
-                                    .ghost()
-                                    .small()
-                                    .label("打开插件目录")
-                                    .on_click(move |_, _, cx| {
-                                        center.update(cx, |center, cx| {
-                                            center.open_plugins_dir(cx);
-                                        });
-                                    }),
-                            ),
+                            .on_click(cx.listener(Self::on_tab_click)),
                     ),
             )
             .child(div().w_full().h(px(1.)).bg(palette.border))
@@ -1951,6 +1977,15 @@ impl Render for PluginHubView {
         if self.source_presence.is_running(now) {
             window.request_animation_frame();
         }
+        // 「正在安装」队列同样走双向显隐：任务开始时淡入，全部完成后渐出，
+        // 播完才卸载。每帧重复调用 set_open 是安全的（目标没变直接返回）。
+        self.queue_presence
+            .set_open(!self.installing.is_empty(), now, !motion_enabled);
+        if self.queue_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let queue_progress = self.queue_presence.progress(now);
+        let queue_mounted = self.queue_presence.is_mounted(now);
         let body = match self.tab {
             HubTab::Installed => self.render_installed(&palette, cx),
             HubTab::Marketplace => self.render_marketplace(&palette, motion_enabled, now, cx),
@@ -1984,23 +2019,27 @@ impl Render for PluginHubView {
         // 「插件中心 · 已安装 N 个」和详情页导航叠成双层顶栏。
         let in_detail = self.market_detail_active();
         let header = (!in_detail).then(|| self.render_header(&palette, cx));
-        // 「正在安装」队列整块出现 / 消失：套一层标准入场，id 里带条目数，
-        // 新增一个任务会让队列重新浮现一次（只播一遍，不 repeat）。
-        let queue_panel = install_queue::render_install_queue(
-            &self.installing.values().cloned().collect::<Vec<_>>(),
-            &palette,
-        )
-        .map(|panel| {
-            animated_enter_flow(
-                transition_id(
-                    "plugin-hub-install-queue",
-                    &self.installing.len().to_string(),
-                    0,
-                ),
-                motion_enabled,
-                panel,
-            )
-        });
+        // 「正在安装」队列整块出现 / 消失：由 `PresenceTransition` 驱动。
+        // 任务开始时淡入；全部完成后先淡出、播完才卸载，不再瞬间闪没。
+        // 渐出期间沿用最后一帧任务快照——此时 `installing` 已清空，没有快照
+        // 就只能渲染出空白。任务新增时快照自然带上新条目。
+        if !self.installing.is_empty() {
+            self.queue_snapshot = self.installing.values().cloned().collect();
+        }
+        let queue_panel = if queue_mounted {
+            install_queue::render_install_queue(&self.queue_snapshot, &palette).map(|panel| {
+                div()
+                    .w_full()
+                    .opacity(presence_opacity(queue_progress))
+                    .pt(presence_offset(queue_progress))
+                    .child(panel)
+                    .into_any_element()
+            })
+        } else {
+            // 渐出播完：清掉快照，不在内存里留过期任务。
+            self.queue_snapshot.clear();
+            None
+        };
 
         v_flex()
             .id("plugin-hub")
@@ -2479,6 +2518,134 @@ label = "文档库"
             .nth(1)
             .unwrap_or_default();
         assert!(tab.contains("MotionDirection::Up"), "标签页切换必须回到 Up");
+
+        let market = production
+            .split("fn render_marketplace(")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            market.contains("MotionDirection::Up"),
+            "市场分类 / 翻页必须沿用同级 Up，不能借用钻取方向"
+        );
+    }
+
+    #[test]
+    fn hub_header_keeps_only_navigation() {
+        // 回归守卫：Header 曾同时挂「重新扫描 / 打开插件目录」，与标签页
+        // 工具条语义重复。现在 Header 只保留标题 + 副标题 + 一级切换 Tab。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let header = production
+            .split("fn render_header(")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(!header.is_empty(), "render_header 必须存在");
+        assert!(header.contains("plugin-hub-tabs"));
+        assert!(
+            !header.contains("plugin-hub-rescan"),
+            "Header 不再承载重新扫描"
+        );
+        assert!(
+            !header.contains("plugin-hub-dir"),
+            "Header 不再承载打开插件目录"
+        );
+        assert!(!header.contains("重新扫描"));
+        assert!(!header.contains("打开插件目录"));
+    }
+
+    #[test]
+    fn installed_toolbar_owns_local_plugin_actions() {
+        // 「重新扫描 / 打开插件目录」只属于已安装页：工具条右侧的纯图标
+        // 按钮 + tooltip，不再用文字按钮把工具条撑高。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let installed = production
+            .split("fn render_installed(")
+            .nth(1)
+            .unwrap_or_default()
+            .split("fn render_market_toolbar(")
+            .next()
+            .unwrap_or_default();
+        assert!(!installed.is_empty(), "render_installed 必须存在");
+        assert!(installed.contains("plugin-hub-rescan"));
+        assert!(installed.contains("IconName::RefreshCw"));
+        assert!(installed.contains("重新扫描本地插件"));
+        assert!(installed.contains("plugin-hub-dir"));
+        assert!(installed.contains("IconName::FolderOpen"));
+        assert!(installed.contains("打开本地插件目录"));
+        assert!(!installed.contains(".label(\"重新扫描\")"));
+        assert!(!installed.contains(".label(\"打开插件目录\")"));
+    }
+
+    #[test]
+    fn market_toolbar_uses_compact_icon_actions() {
+        // 市场工具条与已安装页保持同一视觉密度：纯图标 + tooltip，
+        // 「市场源配置」展开时按钮高亮。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let toolbar = production
+            .split("fn render_market_toolbar(")
+            .nth(1)
+            .unwrap_or_default()
+            .split("fn render_source_config(")
+            .next()
+            .unwrap_or_default();
+        assert!(!toolbar.is_empty(), "render_market_toolbar 必须存在");
+        assert!(toolbar.contains("plugin-market-refresh"));
+        assert!(toolbar.contains("IconName::RefreshCw"));
+        assert!(toolbar.contains("刷新市场索引"));
+        assert!(toolbar.contains("plugin-market-source-toggle"));
+        assert!(toolbar.contains("IconName::SlidersHorizontal"));
+        assert!(toolbar.contains("市场源配置"));
+        assert!(
+            toolbar.contains(".selected(self.source_expanded)"),
+            "展开态必须高亮"
+        );
+        assert!(!toolbar.contains(".label(\"刷新\")"));
+        assert!(!toolbar.contains(".label(\"市场源配置\")"));
+    }
+
+    #[test]
+    fn install_queue_uses_a_two_way_presence_transition() {
+        // 回归守卫：安装队列曾经只做一次性入场，任务全部完成后瞬间闪没。
+        // 现在必须由 PresenceTransition 驱动：渐出播完才卸载，并用最后
+        // 一帧任务快照撑住渐出内容。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert!(production.contains("queue_presence"));
+        assert!(
+            production.contains(".set_open(!self.installing.is_empty(), now, !motion_enabled)"),
+            "每帧必须把队列的真实显隐同步给状态机"
+        );
+        assert!(
+            production.contains("self.queue_presence.is_mounted(now)"),
+            "面板挂载 / 卸载必须由 is_mounted 决定"
+        );
+        assert!(
+            production.contains("self.queue_snapshot"),
+            "渐出期间必须沿用最后一帧任务快照"
+        );
+        assert!(
+            !production.contains("plugin-hub-install-queue"),
+            "队列不能退回一次性入场动画"
+        );
+
+        let render_impl = production
+            .split("impl Render for PluginHubView")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            render_impl.contains("self.queue_presence.is_running(now)"),
+            "渐出未播完时必须继续请求下一帧"
+        );
     }
 
     #[test]
