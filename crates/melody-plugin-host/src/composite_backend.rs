@@ -171,11 +171,15 @@ impl PluginBackend for CompositePluginBackend {
         self.sidecar.set_wake_callback(callback);
     }
 
-    fn drain_push_events(&mut self) -> Vec<PluginPush> {
-        // 只有 sidecar 会主动推流；WASM 侧保持默认空列表。
-        let mut events = self.sidecar.drain_push_events();
-        events.extend(self.wasm.drain_push_events());
-        events
+    fn drain_push_events(&mut self, plugin_id: &str) -> Vec<PluginPush> {
+        // 只有 sidecar 会主动推流，但归属必须按插件路由：把 `plugin_id` 原样
+        // 传给被路由到的后端，绝不把整个后端的推流合并到一起。
+        // 未登记的插件从未启动过，不可能有推流（唤醒只来自活着的进程）。
+        match self.tiers.get(plugin_id).copied() {
+            Some(RuntimeTier::Wasm) => self.wasm.drain_push_events(plugin_id),
+            Some(RuntimeTier::Sidecar) => self.sidecar.drain_push_events(plugin_id),
+            None => Vec::new(),
+        }
     }
 
     fn send_terminal_input(&mut self, pane_id: &str, bytes: &[u8]) -> Result<(), PluginHostError> {

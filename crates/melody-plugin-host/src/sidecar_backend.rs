@@ -225,6 +225,11 @@ const KNOWN_FRAME_KINDS: [&str; 6] = [
 #[derive(Default)]
 struct ChannelState {
     responses: VecDeque<SidecarResponse>,
+    /// 只属于本通道（= 本进程 = 本插件）的推流队列。
+    ///
+    /// 一个 [`Channel`] 在 spawn 时绑定唯一的 `plugin_id`，读线程投递时天然
+    /// 按「产生该帧的进程」入队；后端按插件取用时也只碰对应进程的通道，
+    /// 因此不同 sidecar 插件的推流永远不会混进同一个队列。
     pushes: VecDeque<PluginPush>,
     closed: Option<String>,
 }
@@ -871,12 +876,14 @@ impl PluginBackend for SidecarPluginBackend {
         }
     }
 
-    fn drain_push_events(&mut self) -> Vec<PluginPush> {
-        let mut events = Vec::new();
-        for process in self.processes.values() {
-            events.extend(process.channel.drain_pushes());
+    fn drain_push_events(&mut self, plugin_id: &str) -> Vec<PluginPush> {
+        // 每个插件一个进程、一个 `Channel`，队列本身就是按插件隔离的；
+        // 只取请求方自己的通道，绝不合并其它进程的帧。插件没在跑时没有队列，
+        // 返回空列表（推流只属于活着的进程）。
+        match self.processes.get_mut(plugin_id) {
+            Some(process) => process.channel.drain_pushes(),
+            None => Vec::new(),
         }
-        events
     }
 
     fn send_terminal_input(&mut self, pane_id: &str, bytes: &[u8]) -> Result<(), PluginHostError> {
@@ -985,7 +992,7 @@ fn dispatch_line(line: &str, channel: &Channel, plugin_name: &str) -> bool {
         IncomingFrame::ViewReplaced { view } => match view.validate() {
             Ok(()) => channel.deliver_push(PluginPush::ViewReplaced(view)),
             Err(error) => {
-                // 视图错误只丢这一帧（宿主会让插件整树重发），不判进程死刑。
+                // 视图错误只丢这一帧（不重排、不自动重推），不判进程死刑。
                 tracing::error!(plugin = %channel.plugin_id, %error, "旁路进程推送的视图非法，已丢弃");
             }
         },

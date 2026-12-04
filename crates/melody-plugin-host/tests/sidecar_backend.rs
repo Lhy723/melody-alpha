@@ -11,7 +11,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -151,16 +151,17 @@ fn sidecar_backend(config_root: &Path) -> SidecarPluginBackend {
     )
 }
 
-/// 反复排空推流直到 `done` 成立（测试侧轮询；生产代码没有轮询）。
+/// 反复排空某个插件的推流直到 `done` 成立（测试侧轮询；生产代码没有轮询）。
 fn collect_pushes(
     backend: &mut impl PluginBackend,
+    plugin_id: &str,
     timeout: Duration,
     done: impl Fn(&[PluginPush]) -> bool,
 ) -> Result<Vec<PluginPush>, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + timeout;
     let mut collected: Vec<PluginPush> = Vec::new();
     loop {
-        collected.extend(backend.drain_push_events());
+        collected.extend(backend.drain_push_events(plugin_id));
         if done(&collected) {
             return Ok(collected);
         }
@@ -254,14 +255,19 @@ fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
     }
 
     // mock 在 render 之后主动推了补丁 + 通知。
-    let pushes = collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
-        pushes
-            .iter()
-            .any(|push| matches!(push, PluginPush::ViewPatched(_)))
-            && pushes
+    let pushes = collect_pushes(
+        &mut backend,
+        "melody.mock.basic",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes
                 .iter()
-                .any(|push| matches!(push, PluginPush::Notification(_)))
-    })?;
+                .any(|push| matches!(push, PluginPush::ViewPatched(_)))
+                && pushes
+                    .iter()
+                    .any(|push| matches!(push, PluginPush::Notification(_)))
+        },
+    )?;
     let patch = pushes
         .iter()
         .find_map(|push| match push {
@@ -297,11 +303,16 @@ fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
     assert!(backend
         .dispatch("melody.mock.basic", &event, &settings)?
         .is_none());
-    let replaced = collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
-        pushes
-            .iter()
-            .any(|push| matches!(push, PluginPush::ViewReplaced(_)))
-    })?;
+    let replaced = collect_pushes(
+        &mut backend,
+        "melody.mock.basic",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes
+                .iter()
+                .any(|push| matches!(push, PluginPush::ViewReplaced(_)))
+        },
+    )?;
     assert!(
         replaced
             .iter()
@@ -316,11 +327,16 @@ fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
 
     // 终端字节流往返。
     backend.send_terminal_input("melody.mock.basic:pane-1", b"hello")?;
-    let terminal = collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
-        pushes.iter().any(
+    let terminal = collect_pushes(
+        &mut backend,
+        "melody.mock.basic",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes.iter().any(
             |push| matches!(push, PluginPush::TerminalOutput { bytes, .. } if bytes == b"hello"),
         )
-    })?;
+        },
+    )?;
     let output = terminal
         .iter()
         .find_map(|push| match push {
@@ -333,11 +349,16 @@ fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
 
     // 尺寸变化透传。
     backend.resize_terminal("melody.mock.basic:pane-1", 120, 30)?;
-    collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
-        pushes.iter().any(
+    collect_pushes(
+        &mut backend,
+        "melody.mock.basic",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes.iter().any(
             |push| matches!(push, PluginPush::TerminalOutput { bytes, .. } if bytes == b"120x30"),
         )
-    })?;
+        },
+    )?;
 
     // 停止：`stop` 请求送达（mock 落盘 marker），进程被回收。
     backend.stop("melody.mock.basic", &bus)?;
@@ -504,11 +525,16 @@ fn composite_routes_by_runtime_tier_and_forwards_pushes() -> TestResult {
     );
 
     // 推流只来自 sidecar，且唤醒回调被转发到位。
-    collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
-        pushes
-            .iter()
-            .any(|push| matches!(push, PluginPush::ViewPatched(_)))
-    })?;
+    collect_pushes(
+        &mut backend,
+        "melody.mock.composite",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes
+                .iter()
+                .any(|push| matches!(push, PluginPush::ViewPatched(_)))
+        },
+    )?;
     assert!(wakes.load(Ordering::SeqCst) > 0, "复合后端必须转发唤醒回调");
 
     // 未知插件不能静默落到某个默认实现。
@@ -526,5 +552,128 @@ fn composite_routes_by_runtime_tier_and_forwards_pushes() -> TestResult {
     backend.unload("melody.wasm.composite")?;
     backend.unload("melody.mock.composite")?;
     assert!(backend.routed_plugins().is_empty());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 推流归属
+// ---------------------------------------------------------------------------
+
+/// 推流内容是否提到某个插件 id（`.push` 模式的 mock 把自身 id 写进 payload）。
+fn push_mentions(push: &PluginPush, plugin_id: &str) -> bool {
+    match push {
+        PluginPush::ViewReplaced(ViewNode::Empty { title, .. }) => title.contains(plugin_id),
+        PluginPush::ViewPatched(ops) => ops.iter().any(
+            |op| matches!(op, ViewPatchOp::AppendText { delta, .. } if delta.contains(plugin_id)),
+        ),
+        _ => false,
+    }
+}
+
+/// 两个 sidecar 插件在同一窗口推流：队列按插件隔离，drain 互不串台。
+#[test]
+fn two_sidecars_pushing_at_once_keep_their_own_queues() -> TestResult {
+    const PLUGIN_A: &str = "melody.mock.a.push";
+    const PLUGIN_B: &str = "melody.mock.b.push";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package_a = write_sidecar_package(config_root.path(), PLUGIN_A, &program)?;
+    let package_b = write_sidecar_package(config_root.path(), PLUGIN_B, &program)?;
+    let plugin_a = discover(&package_a)?;
+    let plugin_b = discover(&package_b)?;
+
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+
+    // 唤醒计数按插件分开记：等两个进程各推完 2 帧再开始 drain，
+    // 确保「同时推流」的窗口真实存在（取 A 时 B 的帧也已在队列里）。
+    let wakes: Arc<Mutex<BTreeMap<String, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let counted = Arc::clone(&wakes);
+    backend.set_wake_callback(Arc::new(move |plugin_id: &str| {
+        let mut map = counted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *map.entry(plugin_id.to_string()).or_insert(0) += 1;
+    }));
+
+    backend.load(&plugin_a, &settings)?;
+    backend.load(&plugin_b, &settings)?;
+    backend.start(&plugin_a, &settings, &bus)?;
+    backend.start(&plugin_b, &settings, &bus)?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let counts = {
+            let map = wakes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                map.get(PLUGIN_A).copied().unwrap_or(0),
+                map.get(PLUGIN_B).copied().unwrap_or(0),
+            )
+        };
+        if counts.0 >= 2 && counts.1 >= 2 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待两个 sidecar 推流超时，唤醒计数：{counts:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // drain("A") 只拿到 A 的帧：一帧整树 + 一帧补丁，内容都带 A 的 id。
+    let pushes_a = backend.drain_push_events(PLUGIN_A);
+    assert_eq!(pushes_a.len(), 2, "A 必须恰好拿到自己的两帧：{pushes_a:?}");
+    assert_eq!(
+        (
+            pushes_a
+                .iter()
+                .filter(|push| matches!(push, PluginPush::ViewReplaced(_)))
+                .count(),
+            pushes_a
+                .iter()
+                .filter(|push| matches!(push, PluginPush::ViewPatched(_)))
+                .count(),
+        ),
+        (1, 1),
+        "A 的帧组成不符：{pushes_a:?}"
+    );
+    for push in &pushes_a {
+        assert!(
+            push_mentions(push, PLUGIN_A),
+            "A 拿到了一帧不属于自己的推流：{push:?}"
+        );
+        assert!(
+            !push_mentions(push, PLUGIN_B),
+            "A 的队列里混进了 B 的推流：{push:?}"
+        );
+    }
+    assert!(
+        backend.drain_push_events(PLUGIN_A).is_empty(),
+        "A 的队列必须已排空"
+    );
+
+    // drain("A") 没有取走 B 的队列：B 的两帧原封不动还在。
+    let pushes_b = backend.drain_push_events(PLUGIN_B);
+    assert_eq!(pushes_b.len(), 2, "B 必须恰好拿到自己的两帧：{pushes_b:?}");
+    for push in &pushes_b {
+        assert!(
+            push_mentions(push, PLUGIN_B),
+            "B 拿到的帧内容不符：{push:?}"
+        );
+        assert!(
+            !push_mentions(push, PLUGIN_A),
+            "B 的队列里混进了 A 的推流：{push:?}"
+        );
+    }
+    assert!(backend.drain_push_events(PLUGIN_B).is_empty());
+
+    // 没在跑的插件没有队列可取。
+    assert!(backend.drain_push_events("melody.mock.unknown").is_empty());
+
+    backend.stop(PLUGIN_A, &bus)?;
+    backend.stop(PLUGIN_B, &bus)?;
     Ok(())
 }

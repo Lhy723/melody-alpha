@@ -10,6 +10,7 @@
 //! | --- | --- |
 //! | `.crash` | 收到 `render` 直接 `exit(1)`（模拟异常退出） |
 //! | `.silent` | 收到 `render` 不作任何应答（模拟卡死，触发宿主超时） |
+//! | `.push` | 收到 `start` 应答后立刻各推一帧整树 + 一帧补丁（内容带自身插件 id） |
 //! | 其它 | 正常应答，并在 `render` 之后主动推补丁 / 通知 |
 //!
 //! 正常流程的副作用（供测试断言）：
@@ -42,6 +43,21 @@ fn main() {
             "start" => {
                 dump_start(&line);
                 respond(&mut stdout, request_id, true, None, None);
+                // `.push` 后缀：各推一帧整树 + 一帧补丁，内容带自身插件 id，
+                // 供「两个 sidecar 同时推流、队列按插件隔离」的测试断言归属。
+                if plugin_id.ends_with(".push") {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"view_replaced\",\"view\":{{\"type\":\"empty\",\"title\":\"推流自 {plugin_id}\"}}}}"
+                    )
+                    .ok();
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"view_patched\",\"ops\":[{{\"op\":\"append_text\",\"id\":\"log-view\",\"delta\":\"{plugin_id}\"}}]}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                }
             }
             "render" => {
                 if plugin_id.ends_with(".crash") {

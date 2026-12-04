@@ -5,7 +5,8 @@
 //! 因此抽象层新增了「推流」与「唤醒」两件与请求-响应正交的事：
 //!
 //! - [`PluginPush`]：后端攒下的待处理推流，宿主在 UI 帧开始时用
-//!   [`PluginBackend::drain_push_events`] 一次取走；
+//!   [`PluginBackend::drain_push_events`] **按插件**取走（一个后端可能同时托管
+//!   多个 sidecar 进程，推流本身不带 `plugin_id`，归属只能由队列保证）；
 //! - [`WakeCallback`]：推流到达时唤醒渲染线程的回调（GPUI 的 `cx.notify()`），
 //!   没有推流就没有唤醒——空闲 0% CPU 靠这条约定维持。
 //!
@@ -27,7 +28,8 @@ use crate::error::PluginHostError;
 pub enum PluginPush {
     /// 整树替换（插件重新提交了完整视图）。
     ViewReplaced(ViewNode),
-    /// 增量补丁（宿主按节点 id 应用，失败时丢弃并请求整树重发）。
+    /// 增量补丁（宿主按节点 id 应用；失败只丢弃这一帧并保留旧视图，
+    /// 不重排、不自动要求整树重发）。
     ViewPatched(Vec<ViewPatchOp>),
     /// 终端字节流（`pane_id` 是宿主可见的全局面板 id）。
     TerminalOutput {
@@ -124,10 +126,15 @@ pub trait PluginBackend {
     /// 后端的视图变化全部由请求返回，不产生推流。
     fn set_wake_callback(&mut self, _callback: WakeCallback) {}
 
-    /// 取走全部待处理推流（保持到达顺序）。
+    /// 取走某个插件全部待处理推流（保持到达顺序）。
     ///
-    /// 宿主应在每个 UI 帧开始时调用一次；默认实现返回空列表。
-    fn drain_push_events(&mut self) -> Vec<PluginPush> {
+    /// 宿主应在每个 UI 帧开始时按唤醒来源的插件调用一次。
+    /// [`PluginPush`] 本身不带 `plugin_id`，因此归属由后端队列保证：sidecar
+    /// 后端为每个进程（= 每个插件）维护独立队列，这里只会取到 `plugin_id`
+    /// 自己的帧，绝不把别的插件的推流混进来。
+    ///
+    /// 默认实现返回空列表（进程内 WASM / 示范后端不产生推流）。
+    fn drain_push_events(&mut self, _plugin_id: &str) -> Vec<PluginPush> {
         Vec::new()
     }
 

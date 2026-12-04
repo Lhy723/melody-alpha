@@ -382,11 +382,11 @@ impl PluginHost {
     /// - [`PluginPush::Notification`]：转成现有通知机制（入队）；
     /// - [`PluginPush::TerminalOutput`]：原样返回给渲染层（终端面板自己消费）。
     ///
-    /// 协议层的视图推流不带插件 id，调用方必须以**唤醒回调的目标插件**为准；
-    /// 同一帧里多个 sidecar 插件同时推视图时，非唤醒目标的补丁会因节点缺失
-    /// 被拒绝并保留旧视图（降级为「下一帧重推」，不会污染别人的树）。
+    /// 协议层的视图推流不带插件 id，归属由后端按插件隔离的队列保证：这里把
+    /// `plugin_id` 原样传给后端，只会取到这个插件自己的帧。两个 sidecar 插件
+    /// 在同一帧里同时推流也互不串台。
     pub fn drain_push_events(&mut self, plugin_id: &str) -> Vec<PluginPush> {
-        let pushes = self.backend.drain_push_events();
+        let pushes = self.backend.drain_push_events(plugin_id);
         if pushes.is_empty() {
             return Vec::new();
         }
@@ -454,8 +454,8 @@ impl PluginHost {
     /// 只允许写该插件自己的面板（`<plugin_id>:<局部 id>`），避免插件之间互相
     /// 注入按键；后端把字节原样转给旁路进程。
     ///
-    /// 当前还没有终端面板控件消费它（三个原生槽在后续任务接入），先作为宿主
-    /// 集成 API 保留并单测覆盖。
+    /// 渲染层的 `terminal` 原生槽（`PluginCenter::send_terminal_input`）已经把
+    /// 用户输入接到这里。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn send_terminal_input(
         &mut self,
@@ -1187,7 +1187,7 @@ mod tests {
     };
     use melody_plugin_host::{PluginNotification, QueueNotificationSink};
     use std::{
-        collections::VecDeque,
+        collections::{BTreeMap, VecDeque},
         fs,
         path::Path,
         sync::{Arc, Mutex},
@@ -1696,9 +1696,10 @@ default = "未命名"
     ///
     /// 队列放在 `Arc<Mutex<_>>` 里，测试可以在宿主启动之后继续往里塞推流，
     /// 模拟 sidecar 读线程在无请求时到达的补丁 / 终端输出 / 通知。
+    /// 队列按插件 id 分开，与真实 sidecar 后端一样保证推流归属。
     struct PushBackend {
         inner: BuiltinDemoBackend,
-        queue: Arc<Mutex<VecDeque<PluginPush>>>,
+        queues: Arc<Mutex<BTreeMap<String, VecDeque<PluginPush>>>>,
     }
 
     impl PluginBackend for PushBackend {
@@ -1760,36 +1761,45 @@ default = "未命名"
             self.inner.settings_changed(plugin_id, settings)
         }
 
-        fn drain_push_events(&mut self) -> Vec<PluginPush> {
-            let mut queue = self
-                .queue
+        fn drain_push_events(&mut self, plugin_id: &str) -> Vec<PluginPush> {
+            let mut queues = self
+                .queues
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queue.drain(..).collect()
+            queues
+                .remove(plugin_id)
+                .map(|queue| queue.into_iter().collect())
+                .unwrap_or_default()
         }
     }
 
-    /// 测试后端的推流队列把手。
-    type PushQueue = Arc<Mutex<VecDeque<PluginPush>>>;
+    /// 测试后端的推流队列把手（按插件 id 分开）。
+    type PushQueues = Arc<Mutex<BTreeMap<String, VecDeque<PluginPush>>>>;
 
     /// 构造一个带推流后端的宿主，并返回队列把手。
-    fn push_host() -> Result<(TempDir, PluginHost, PushQueue), Box<dyn std::error::Error>> {
+    fn push_host() -> Result<(TempDir, PluginHost, PushQueues), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         write_plugin(dir.path(), "melody.demo", MANIFEST);
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let queues = Arc::new(Mutex::new(BTreeMap::new()));
         let backend = PushBackend {
             inner: BuiltinDemoBackend::default(),
-            queue: Arc::clone(&queue),
+            queues: Arc::clone(&queues),
         };
         let mut host = PluginHost::new(dir.path(), Box::new(backend));
         host.apply_enabled(&enabled_settings());
-        Ok((dir, host, queue))
+        Ok((dir, host, queues))
     }
 
-    fn enqueue(queue: &PushQueue, push: PluginPush) -> Result<(), Box<dyn std::error::Error>> {
-        queue
+    fn enqueue(
+        queues: &PushQueues,
+        plugin_id: &str,
+        push: PluginPush,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        queues
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(plugin_id.to_string())
+            .or_default()
             .push_back(push);
         Ok(())
     }
@@ -1806,6 +1816,7 @@ default = "未命名"
 
         enqueue(
             &queue,
+            "melody.demo",
             PluginPush::ViewPatched(vec![ViewPatchOp::AppendText {
                 id: DEMO_QUERY_INPUT.to_string(),
                 delta: "你好".to_string(),
@@ -1828,6 +1839,7 @@ default = "未命名"
         // 节点不存在：apply_patches 报错，旧视图一个字节都不变。
         enqueue(
             &queue,
+            "melody.demo",
             PluginPush::ViewPatched(vec![ViewPatchOp::RemoveNode {
                 id: "不存在的节点".to_string(),
             }]),
@@ -1838,6 +1850,7 @@ default = "未命名"
         // 补丁单独看合法、合起来非法（重复 id）：整树校验拒绝，仍保留旧视图。
         enqueue(
             &queue,
+            "melody.demo",
             PluginPush::ViewPatched(vec![ViewPatchOp::ReplaceNode {
                 id: DEMO_CLICK_BUTTON.to_string(),
                 node: ViewNode::Button {
@@ -1863,6 +1876,7 @@ default = "未命名"
 
         enqueue(
             &queue,
+            "melody.demo",
             PluginPush::ViewReplaced(ViewNode::text("推流替换的整树视图")),
         )?;
         assert!(host.drain_push_events("melody.demo").is_empty());
@@ -1872,6 +1886,7 @@ default = "未命名"
         // 两棵子树用了同一个 id：整树校验失败，保留上一份视图。
         enqueue(
             &queue,
+            "melody.demo",
             PluginPush::ViewReplaced(ViewNode::VStack {
                 gap: melody_plugin_api::Spacing::Sm,
                 align: melody_plugin_api::StackAlign::Start,
@@ -1913,6 +1928,7 @@ default = "未命名"
 
         enqueue(
             &queue,
+            "melody.demo",
             PluginPush::Notification(PluginNotification {
                 plugin_id: "melody.demo".to_string(),
                 plugin_name: "演示插件".to_string(),
@@ -1924,6 +1940,7 @@ default = "未命名"
         )?;
         enqueue(
             &queue,
+            "melody.demo",
             PluginPush::TerminalOutput {
                 pane_id: "melody.demo:main".to_string(),
                 bytes: b"hello".to_vec(),
