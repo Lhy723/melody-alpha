@@ -106,18 +106,28 @@ cargo test -p melody-plugin-host --test example_plugins
 **Windows (PowerShell 5.1 / 7)**
 
 ```powershell
-# 构建 Release 并生成 target/bundle/melody-alpha-windows-x86_64.zip
+# 构建 Release 并生成 target/bundle/melody-alpha-windows-x86_64.zip（便携版）
 pwsh -File scripts/package-windows.ps1 -Profile release
+
+# 再用 Inno Setup 6 打出安装包：target/bundle/melody-alpha-<版本>-windows-x86_64-setup.exe
+# 版本号可用 /DMyAppVersion=0.1.0 或环境变量 MELODY_ALPHA_VERSION 传入（缺省 0.0.0-dev）
+iscc packaging\windows\melody-alpha.iss
 ```
+
+安装包默认**按当前用户安装**到 `%LOCALAPPDATA%\Programs\Melody Alpha`（不需要管理员权限，向导里可切换为所有用户安装），创建开始菜单快捷方式并在「应用和功能」里登记卸载项；卸载只清理安装目录与快捷方式，`%APPDATA%\Melody\melody-alpha` 下的个人配置保留。
 
 ### CI 与发版
 
 - **日常 CI**（[`ci.yml`](./.github/workflows/ci.yml)）：`push` 到 `main` 或任意 `pull_request` 触发，macOS + Windows 双平台跑 `cargo fmt --check`、插件工作区 fmt / clippy / test、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`，并附带轻量脚本语法守卫（macOS：`/bin/bash -n` + 禁止裸 `$VAR` 紧跟非 ASCII 字符；Windows：`package-windows.ps1` 的 UTF-8 BOM 与 PowerShell 5.1 语法检查）。纯文档改动（`docs/**`、`README.md`、根目录 `*.md`、`LICENSE`）不触发 CI。
 - **手动打包**：`ci.yml` 的 `workflow_dispatch` 提供布尔输入 `run_package`（默认 `false`）；勾选后在双平台检查全绿的前提下额外产出 macOS `.app` 与 Windows `.zip` 的 workflow artifact（只供试跑，不进 Release）。
-- **正式发版**（[`release.yml`](./.github/workflows/release.yml)）：推送 `v*` tag 触发，自动完成双端打包并创建 GitHub Release（自动生成 Release Notes；版本号含 `-` 时自动标记为 pre-release）。**tag 必须与根 `Cargo.toml` 的 `[workspace.package].version` 严格一致**——例如 `Cargo.toml` 为 `0.1.0` 时只能推 `v0.1.0`，不一致会在 `prepare` 阶段立即失败。Release 资产：
-  - `melody-alpha-<version>-macos-arm64.zip` + 同名 `.sha256`
-  - `melody-alpha-<version>-windows-x86_64.zip` + 同名 `.sha256`
-- `release.yml` 也支持 `workflow_dispatch` 手动试跑：只构建并上传 artifacts，不创建正式 Release。
+- **正式发版**（[`release.yml`](./.github/workflows/release.yml)）：推送 `v*` tag 触发，自动完成双端打包并创建 GitHub Release。Release 正文不是 `--generate-notes` 的英文自动摘要，而是由 workflow 生成简体中文的 `target/release-notes.md`：从**上一个 tag** 到**当前 tag** 的提交列表（`--no-merges`，过滤纯文档 / 纯 CI 提交，条目压成单行并截断），逐个资产从各 package job 产出的 `.sha256` 文件直接读取校验和（不重算），外加 macOS / Windows 安装说明；仓库还没有任何 tag 时退化成「最近 50 条提交」并在正文里注明。版本号含 `-`（如 `0.2.0-rc.1`）时自动标记为 pre-release，正文顶部加一行预发布提示。**tag 必须与根 `Cargo.toml` 的 `[workspace.package].version` 严格一致**——例如 `Cargo.toml` 为 `0.1.0` 时只能推 `v0.1.0`，不一致会在 `prepare` 阶段立即失败。Release 资产（每个都附同名 `.sha256`，共 4 个文件 + 4 个校验文件）：
+  - `melody-alpha-<version>-macos-arm64.dmg` — 拖入「应用程序」安装（UDZO 镜像，额外做 `hdiutil verify` 与挂载后签名复验）
+  - `melody-alpha-<version>-macos-arm64.zip` — `ditto` 打包的 `.app.zip`，与 dmg 内是同一个 ad-hoc 签名 app
+  - `melody-alpha-<version>-windows-x86_64-setup.exe` — Inno Setup 安装包（**推荐**）：按用户安装、开始菜单快捷方式、「应用和功能」可卸载，卸载保留个人配置
+  - `melody-alpha-<version>-windows-x86_64.zip` — 便携版，解压即用
+- macOS 产物是 ad-hoc 签名、未做 Apple 公证，首次打开若被 Gatekeeper 拦截，在「系统设置 → 隐私与安全性」点「仍要打开」（或在终端 `xattr -dr com.apple.quarantine "/Applications/Melody Alpha.app"`）。Windows 产物未做代码签名，SmartScreen 需「更多信息 → 仍要运行」；若提示缺少 `VCRUNTIME140.dll`，安装 Microsoft Visual C++ 2015–2022 可再发行组件。
+- 便携 zip 里的 `melody-app.exe` 是单文件程序，**不需要任何同目录文件**：`assets\mock-appcast.json` 只是可选的离线更新样例（缺失时自动回退到编译进程序的副本），`README-WINDOWS.txt` 仅为说明文档。
+- `release.yml` 也支持 `workflow_dispatch` 手动试跑：只构建并上传 artifacts（含中文公告 `release-notes`，可先预览排版），不创建正式 Release。
 
 ## 常用快捷键
 

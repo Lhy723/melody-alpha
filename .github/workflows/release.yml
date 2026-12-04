@@ -5,8 +5,12 @@ name: Release
 # - 版本号的单一真源是根 Cargo.toml 的 [workspace.package].version；
 #   tag 必须与之严格一致（Cargo.toml 0.1.0 → 只能推 v0.1.0），否则 prepare 立即失败。
 # - 版本号含 `-`（如 0.2.0-rc.1）自动标记为 pre-release。
-# - workflow_dispatch 用于手动试跑：只构建并上传 artifacts，不创建正式 Release。
-# - 资产：macOS arm64 .app.zip 与 Windows x86_64 .zip，各附同名 .sha256。
+# - workflow_dispatch 用于手动试跑：只构建并上传 artifacts，不创建正式 Release
+#   （中文公告 target/release-notes.md 也会作为 artifact 上传，可先预览）。
+# - 资产：macOS arm64 .dmg + .app.zip、Windows x86_64 便携 .zip + Inno Setup 安装包
+#   （.exe），各附同名 .sha256。
+# - Release 正文由 target/release-notes.md 生成（简体中文，提交列表 + SHA-256 + 安装说明），
+#   不再使用 --generate-notes 的英文自动摘要。
 #
 # ci.yml 负责日常检查；这里仍保留轻量脚本守卫与体积/签名校验，
 # 因为发版是独立触发的，不能假设日常 CI 一定跑过。
@@ -185,11 +189,44 @@ jobs:
           ls -lh "$ZIP" "${ZIP}.sha256"
           cat "${ZIP}.sha256"
 
+      - name: Package dmg + sha256
+        run: |
+          set -euo pipefail
+          cd target/bundle
+          DMG="melody-alpha-${VERSION}-macos-arm64.dmg"
+          # UDZO = 只读压缩镜像；-srcfolder 直接指向 .app，镜像根目录就是「Melody Alpha.app」。
+          hdiutil create -volname "Melody Alpha" -srcfolder "Melody Alpha.app" \
+            -ov -format UDZO "$DMG"
+          test -f "$DMG"
+
+          SIZE="$(stat -f%z "$DMG")"
+          echo "dmg: ${SIZE} bytes"
+          # 闸门：正常 20 MB 上下；低于 5 MB 基本可断定 .app 没被真正打进镜像。
+          test "$SIZE" -gt 5242880
+          hdiutil verify "$DMG"
+
+          # 挂载一次复核镜像里的 .app 签名：ad-hoc 签名不随拷贝失效，
+          # 这条守卫防的是「打进镜像的是未签名 / 损坏的 app」。
+          MOUNT_DIR="$(mktemp -d)"
+          trap 'hdiutil detach "${MOUNT_DIR}" >/dev/null 2>&1 || true' EXIT
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "${MOUNT_DIR}" "$DMG" >/dev/null
+          test -d "${MOUNT_DIR}/Melody Alpha.app"
+          codesign --verify --deep --strict --verbose=2 "${MOUNT_DIR}/Melody Alpha.app"
+          hdiutil detach "${MOUNT_DIR}" >/dev/null
+          trap - EXIT
+          rmdir "${MOUNT_DIR}" || true
+
+          shasum -a 256 "$DMG" > "${DMG}.sha256"
+          ls -lh "$DMG" "${DMG}.sha256"
+          cat "${DMG}.sha256"
+
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: melody-alpha-macos-arm64
           path: |
+            target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
+            target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-macos-arm64.dmg.sha256
             target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-macos-arm64.zip
             target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-macos-arm64.zip.sha256
           if-no-files-found: error
@@ -244,6 +281,56 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File scripts/package-windows.ps1 -Profile release
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          # choco is preinstalled on windows-latest; if this fails we still try an
+          # existing installation in the next step, so do not fail hard here.
+          choco install innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "choco install innosetup exited with code $LASTEXITCODE"
+          }
+          exit 0
+
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        env:
+          MELODY_ALPHA_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = $null
+          foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if ([string]::IsNullOrWhiteSpace($base)) { continue }
+            $candidate = Join-Path $base "Inno Setup 6\ISCC.exe"
+            if (Test-Path -LiteralPath $candidate) { $iscc = $candidate; break }
+          }
+          if ($null -eq $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { $iscc = $cmd.Source }
+          }
+          if ($null -eq $iscc) {
+            throw "ISCC.exe not found: Inno Setup is unavailable on this runner"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:MELODY_ALPHA_VERSION)) {
+            throw "MELODY_ALPHA_VERSION is empty; the installer would be mis-versioned"
+          }
+          Write-Host "ISCC: $iscc"
+          Write-Host "MELODY_ALPHA_VERSION: $env:MELODY_ALPHA_VERSION"
+
+          # Use the bundled Simplified Chinese wizard when the install ships it;
+          # otherwise the script falls back to the default English messages.
+          $isccArgs = @("packaging/windows/melody-alpha.iss")
+          $languageFile = Join-Path (Split-Path -Parent $iscc) "Languages\ChineseSimplified.isl"
+          if (Test-Path -LiteralPath $languageFile) {
+            $isccArgs = @("/DChineseUI") + $isccArgs
+            Write-Host "ChineseSimplified.isl found; building a Simplified Chinese wizard"
+          } else {
+            Write-Host "ChineseSimplified.isl is not bundled; falling back to the English wizard"
+          }
+
+          & $iscc @isccArgs
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
       - name: Verify artifacts and add version + sha256
         shell: pwsh
         run: |
@@ -264,6 +351,18 @@ jobs:
           "$hash  $name" | Set-Content -LiteralPath "$dst.sha256" -Encoding ascii
           Write-Host "$hash  $name"
 
+          # Installer produced by packaging/windows/melody-alpha.iss.
+          $setup = "target/bundle/melody-alpha-$env:VERSION-windows-x86_64-setup.exe"
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "missing $setup" }
+          $setupSize = (Get-Item -LiteralPath $setup).Length
+          if ($setupSize -lt 2MB) { throw "setup.exe too small: $setupSize bytes" }
+          Write-Host ("setup.exe: {0:N0} bytes" -f $setupSize)
+
+          $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
+          $setupName = Split-Path -Leaf $setup
+          "$setupHash  $setupName" | Set-Content -LiteralPath "$setup.sha256" -Encoding ascii
+          Write-Host "$setupHash  $setupName"
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
@@ -271,13 +370,160 @@ jobs:
           path: |
             target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-windows-x86_64.zip
             target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-windows-x86_64.zip.sha256
+            target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe
+            target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release-notes:
+    name: Generate release notes (zh-CN)
+    needs: [prepare, package-macos, package-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # 公告要数「上一个 tag → 当前 tag」的提交：浅克隆里既没有历史也没有 tag。
+      - name: Checkout (full history + tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate target/release-notes.md
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          NOTES="target/release-notes.md"
+
+          # 上一个 tag：与当前提交同源（可达）且版本号最高的 tag，排除当前 tag。
+          # tag 触发时比较 tag 本身；手动试跑（分支 ref）时以 HEAD 为当前，取最近可达 tag。
+          # 仓库一个 tag 都没有时留空，正文退化成「最近 50 条提交」并注明。
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            CURRENT_TAG="${GITHUB_REF#refs/tags/}"
+            PREV_TAG="$(git tag --merged HEAD --sort=-v:refname -l 'v*' \
+              | grep -vx -- "${CURRENT_TAG}" | head -n1 || true)"
+          else
+            PREV_TAG="$(git tag --merged HEAD --sort=-v:refname -l 'v*' | head -n1 || true)"
+          fi
+
+          if [[ -n "${PREV_TAG}" ]]; then
+            echo "Changelog range: ${PREV_TAG}..HEAD"
+            RAW_LOG="$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'%s%x1f')"
+          else
+            echo "No previous tag: falling back to the latest 50 commits"
+            RAW_LOG="$(git log -n 50 --no-merges --pretty=format:'%s%x1f')"
+          fi
+
+          # 提交「主题」在首段多行时会自带换行（历史上有这种提交），压成单行再截断，
+          # 否则公告里会出现上千字的巨型条目。%x1f 是不会出现在提交信息里的分隔符。
+          CHANGES="$(printf '%s' "${RAW_LOG}" | python3 -c '
+          import sys
+
+          for record in sys.stdin.read().split("\x1f"):
+              text = " ".join(record.split())
+              if not text:
+                  continue
+              if len(text) > 160:
+                  text = text[:160].rstrip() + "…"
+              print("- " + text)
+          ')"
+
+          # 纯文档 / 纯 CI 提交不进公告，保持可读；过滤后为空就写一句概述。
+          CHANGES="$(printf '%s\n' "${CHANGES}" | grep -vE '^- (文档|docs|ci|CI)[:：]' || true)"
+          if [[ -z "${CHANGES//[[:space:]]/}" ]]; then
+            CHANGES="- 本次发布以修复与稳定性改进为主。"
+          fi
+
+          {
+            echo "# Melody Alpha v${VERSION}"
+            echo
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              echo "> 预发布版本，可能不稳定。"
+              echo
+            fi
+            echo "## 本次更新"
+            echo
+            if [[ -z "${PREV_TAG}" ]]; then
+              echo "首个版本，以下为最近 50 条提交："
+              echo
+            fi
+            printf '%s\n' "${CHANGES}"
+            echo
+            echo "## 下载与校验"
+            echo
+            echo "| 资产 | SHA-256 |"
+            echo "| --- | --- |"
+          } > "${NOTES}"
+
+          # SHA-256 直接读各 package job 产出的 .sha256 文件，不重新计算，避免两边不一致。
+          for SUFFIX in macos-arm64.dmg macos-arm64.zip windows-x86_64-setup.exe windows-x86_64.zip; do
+            ASSET="melody-alpha-${VERSION}-${SUFFIX}"
+            SUM="dist/${ASSET}.sha256"
+            if [[ ! -f "${SUM}" ]]; then
+              echo "ERROR: missing ${SUM}" >&2
+              ls -l dist >&2 || true
+              exit 1
+            fi
+            HASH="$(awk 'NR == 1 { print $1 }' "${SUM}")"
+            if [[ -z "${HASH}" ]]; then
+              echo "ERROR: ${SUM} is empty or malformed" >&2
+              exit 1
+            fi
+            echo "| ${ASSET} | ${HASH} |" >> "${NOTES}"
+          done
+
+          cat >> "${NOTES}" <<EOF
+
+          ## 安装
+
+          ### macOS
+
+          1. 下载 melody-alpha-${VERSION}-macos-arm64.dmg，双击挂载后把「Melody Alpha」拖进「应用程序」。
+          2. 应用为 ad-hoc 签名、未经 Apple 公证：首次打开若提示「无法验证开发者」，到「系统设置 → 隐私与安全性」点「仍要打开」；也可以在终端执行
+             xattr -dr com.apple.quarantine "/Applications/Melody Alpha.app"
+          3. 不想用 dmg 就解压 melody-alpha-${VERSION}-macos-arm64.zip，得到的是同一个 app。
+
+          ### Windows
+
+          1. 推荐下载 melody-alpha-${VERSION}-windows-x86_64-setup.exe 双击安装：默认按当前用户装到
+             %LOCALAPPDATA%\Programs\Melody Alpha，不需要管理员权限；安装完成后开始菜单有快捷方式，
+             以后可以在「设置 → 应用 → 已安装的应用」里卸载（卸载不删除个人配置）。
+          2. 偏好便携版就下载 melody-alpha-${VERSION}-windows-x86_64.zip，解压后双击 melody-app.exe 即用。
+             该 exe 不依赖同目录任何文件：assets\mock-appcast.json 只是可选的离线更新样例，
+             删掉也能启动（找不到外部文件时自动回退到编译进程序的副本）；README-WINDOWS.txt 仅为说明。
+          3. 首次运行可能被 SmartScreen 拦截（未做代码签名）：点「更多信息」→「仍要运行」。
+          4. 若启动时提示缺少 VCRUNTIME140.dll，安装 Microsoft Visual C++ 2015-2022 可再发行组件后重试。
+
+          ### 校验下载
+
+          macOS：shasum -a 256 -c melody-alpha-${VERSION}-macos-arm64.dmg.sha256
+          Windows：Get-FileHash .\melody-alpha-${VERSION}-windows-x86_64-setup.exe -Algorithm SHA256
+          EOF
+
+          echo "----- release notes -----"
+          cat "${NOTES}"
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: target/release-notes.md
           if-no-files-found: error
           retention-days: 14
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, package-macos, package-windows]
-    # 只有 tag 触发才创建正式 Release；workflow_dispatch 只保留 artifacts。
+    needs: [prepare, package-macos, package-windows, release-notes]
+    # 只有 tag 触发才创建正式 Release；workflow_dispatch 只保留 artifacts（含中文公告）。
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -291,6 +537,32 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Verify downloaded assets and checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          test -f release-notes.md
+          ASSETS=(
+            "melody-alpha-${VERSION}-macos-arm64.dmg"
+            "melody-alpha-${VERSION}-macos-arm64.zip"
+            "melody-alpha-${VERSION}-windows-x86_64-setup.exe"
+            "melody-alpha-${VERSION}-windows-x86_64.zip"
+          )
+          for asset in "${ASSETS[@]}"; do
+            for f in "${asset}" "${asset}.sha256"; do
+              if [[ ! -f "${f}" ]]; then
+                echo "ERROR: missing release asset ${f}" >&2
+                ls -l >&2 || true
+                exit 1
+              fi
+            done
+          done
+          # 用 package job 产出的 .sha256 复核下载到的文件，防 artifact 合并错位 / 截断。
+          shasum -a 256 -c ./*.sha256
+
       - name: Create or update GitHub Release
         shell: bash
         env:
@@ -301,24 +573,30 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF#refs/tags/}"
-          MZIP="dist/melody-alpha-${VERSION}-macos-arm64.zip"
-          MSUM="${MZIP}.sha256"
-          WZIP="dist/melody-alpha-${VERSION}-windows-x86_64.zip"
-          WSUM="${WZIP}.sha256"
-          for f in "${MZIP}" "${MSUM}" "${WZIP}" "${WSUM}"; do
-            if [[ ! -f "$f" ]]; then
-              echo "ERROR: missing release asset $f" >&2
-              ls -l dist >&2 || true
-              exit 1
-            fi
-          done
+          NOTES="dist/release-notes.md"
+          TITLE="Melody Alpha v${VERSION}"
+          assets=(
+            "dist/melody-alpha-${VERSION}-macos-arm64.dmg"
+            "dist/melody-alpha-${VERSION}-macos-arm64.dmg.sha256"
+            "dist/melody-alpha-${VERSION}-macos-arm64.zip"
+            "dist/melody-alpha-${VERSION}-macos-arm64.zip.sha256"
+            "dist/melody-alpha-${VERSION}-windows-x86_64-setup.exe"
+            "dist/melody-alpha-${VERSION}-windows-x86_64-setup.exe.sha256"
+            "dist/melody-alpha-${VERSION}-windows-x86_64.zip"
+            "dist/melody-alpha-${VERSION}-windows-x86_64.zip.sha256"
+          )
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; uploading assets with --clobber"
-            gh release upload "$TAG" "${MZIP}" "${MSUM}" "${WZIP}" "${WSUM}" --clobber
+            echo "Release $TAG already exists; updating notes and re-uploading assets"
+            edit_args=(release edit "$TAG" --title "$TITLE" --notes-file "$NOTES")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              edit_args+=(--prerelease)
+            fi
+            gh "${edit_args[@]}"
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            args=(release create "$TAG" "${MZIP}" "${MSUM}" "${WZIP}" "${WSUM}"
-                  --title "$TAG" --generate-notes --verify-tag)
+            args=(release create "$TAG" "${assets[@]}"
+                  --title "$TITLE" --notes-file "$NOTES" --verify-tag)
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               args+=(--prerelease)
             fi
