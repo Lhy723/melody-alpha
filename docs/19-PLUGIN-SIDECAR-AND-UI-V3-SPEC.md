@@ -66,11 +66,11 @@ pub struct PluginManifest {
 // crates/melody-plugin-api/src/manifest.rs（已落地）
 pub const MAX_SIDECAR_KEY_LEN: usize = 64;
 
-/// 逻辑名：`[a-z0-9_-]+-[a-z0-9_-]+`，至少含一个 `-`。
+/// 逻辑名：`[a-z0-9_-]+`，1..=64 字节，首尾不能是 `-` / `_`。
 pub fn is_valid_sidecar_key(key: &str) -> bool;
 ```
 
-- 键是**逻辑名**，不是路径：长度 3..=64，只含小写字母 / 数字 / `-` / `_`，且**至少含一个 `-`**（`a-b` 合法，`worker` 不合法）。规则只保证「能安全拼进日志与文件名、不是单个裸单词」，不承担语义校验。
+- 键是**逻辑名**，不是路径：长度 1..=64，只含小写字母 / 数字 / `-` / `_`，且**首尾不能是 `-` / `_`**（`worker` 与 `macos-aarch64` 都合法）。规则只保证「非空、不以分隔符开头结尾、能安全拼进日志与文件名」，不承担语义校验。
 - 值是**包内相对路径**，与 `entry` 同一套 `is_safe_relative_path` 校验；**无论 `runtime_tier` 是什么都会校验**（声明了就必须是合法路径，写错不会因为「当前是 wasm 档」被放过）。
 - 空表不参与序列化：`sidecar_entries = {}` 回写 TOML 时不会凭空多出一段，旧清单往返逐字节稳定。
 
@@ -84,7 +84,7 @@ windows-x86_64 = "bin/notes-windows-x86_64.exe"
 linux-x86_64 = "bin/notes-linux-x86_64"
 ```
 
-这些键都满足 `[a-z0-9_-]+-[a-z0-9_-]+`（`macos-aarch64` 含 `-`、全小写）。`os ∈ {macos, windows, linux}`、`arch ∈ {aarch64, x86_64}`，当前宿主识别 2 × 2 = 4 个键。
+这些键都满足 `[a-z0-9_-]+` 且首尾不是 `-` / `_`（全小写）。`os ∈ {macos, windows, linux}`、`arch ∈ {aarch64, x86_64}`，当前宿主识别 2 × 2 = 4 个键。
 
 > 为什么不把键规则写死成 `<os>-<arch>`：清单校验是**纯格式**校验，不该绑死平台枚举——未来加 `linux-riscv64`、或插件需要 `daemon-index` 这类非平台用途的进程（见 §7.4），都不应该让旧宿主拒绝整份清单。平台选择规则放在运行时，格式规则放在协议层，两者分层。
 
@@ -890,24 +890,25 @@ fn main() -> std::io::Result<()> {
 
 ### 7.5 环境变量
 
-宿主 spawn sidecar 时注入（规范）：
+宿主 spawn sidecar 时注入（已落地：`crates/melody-plugin-host/src/sidecar_backend.rs` 的 `SidecarProcess::spawn`）：
 
 | 变量 | 值 | 说明 |
 | --- | --- | --- |
 | `MELODY_PLUGIN_ID` | `melody.notes` | 插件 id（与清单一致） |
 | `MELODY_CONFIG_DIR` | `<config_root>` 绝对路径 | 与宿主相同的配置根；可用于读取 `settings.json`（宿主仍会通过 `init.settings` 推送快照） |
-| `MELODY_AUTHORIZED_DIRS` | 授权目录绝对路径列表 | 平台路径分隔符连接（Unix `:` / Windows `;`）。**顺序不稳定**，不要按索引假设「第 0 个是文档根」 |
+| `MELODY_AUTHORIZED_DIRS` | 授权目录绝对路径的 **JSON 数组**（如 `["/a","/b"]`；无授权目录时是 `[]`） | 宿主用 `serde_json::to_string(&authorized_dirs)` 序列化后注入，**不是**平台路径分隔符拼接。**顺序不稳定**，不要按索引假设「第 0 个是文档根」 |
 | `MELODY_PLUGIN_DIR` | 插件包目录绝对路径 | 定位 `assets/` 等自带资源 |
 | `MELODY_PROTOCOL_VERSION` | `1` | 与 `init.protocol` 冗余，便于插件在读到 `init` 之前就拒绝不兼容宿主 |
 
-- 三个必填变量（`MELODY_PLUGIN_ID` / `MELODY_CONFIG_DIR` / `MELODY_AUTHORIZED_DIRS`）即使为空也一定存在（空串表示「无授权目录」），插件不需要判 `Option`；
+- 三个必填变量（`MELODY_PLUGIN_ID` / `MELODY_CONFIG_DIR` / `MELODY_AUTHORIZED_DIRS`）一定会被注入（没有授权目录时 `MELODY_AUTHORIZED_DIRS` 是 `[]`），插件不需要判 `Option`；
+- **授权目录列表在 spawn 时一次性注入**：运行中修改授权目录（用户增删目录 / 撤权）不会推送给已启动的 sidecar，必须重启插件（或等宿主热重载）才会生效；插件不能假设环境变量会随授权变化实时更新；
 - 不要在 sidecar 里重新实现「配置根发现」：以变量为准，否则会与宿主读到不同的目录；
 - 未经声明的环境变量不作承诺。
 
 ### 7.6 迁移检查清单
 
 - [ ] 写的是 `runtime_tier = "sidecar"`（不是 `runtime`，拼错会被静默忽略）；
-- [ ] `sidecar_entries` 的键满足 `[a-z0-9_-]+-[a-z0-9_-]+`、≤ 64 字符，且至少覆盖你要发布的平台（建议 `<os>-<arch>`）；
+- [ ] `sidecar_entries` 的键满足 `[a-z0-9_-]+`（首尾不是 `-` / `_`）、≤ 64 字符，且至少覆盖你要发布的平台（建议 `<os>-<arch>`）；
 - [ ] 每个值都通过包内相对路径校验，文件真实存在、非符号链接、≤ 64 MiB；
 - [ ] 二进制在 `strip` 后仍能跑，且不依赖当前工作目录；
 - [ ] `ready` 在 5 s 内发出；`shutdown` 后 2 s 内退出；

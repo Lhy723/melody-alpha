@@ -29,14 +29,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use melody_plugin_api::{is_safe_relative_path, is_valid_plugin_id, PluginManifest};
+use melody_plugin_api::{is_safe_relative_path, is_valid_plugin_id, PluginManifest, RuntimeTier};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
 use crate::plugin::{
-    file_url_rest, parse_file_url_path, plugins_dir, validate_marketplace_url, MarketplaceEntry,
-    MarketplaceUrlError, MAX_PLUGIN_ENTRY_BYTES, MAX_PLUGIN_SETTINGS_BYTES,
-    PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SETTINGS_FILE_NAME,
+    file_url_rest, parse_file_url_path, plugins_dir, sidecar_platform_key,
+    validate_marketplace_url, MarketplaceEntry, MarketplaceUrlError, MAX_PLUGIN_ENTRY_BYTES,
+    MAX_PLUGIN_SETTINGS_BYTES, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SETTINGS_FILE_NAME,
 };
 
 /// 单个插件安装包（下载 / 落盘）大小上限：32 MiB。
@@ -199,6 +199,12 @@ pub enum MarketplaceInstallError {
         /// 实际字节数。
         size: u64,
     },
+    /// 旁路插件（`runtime_tier = "sidecar"`）入口缺失或非法。
+    ///
+    /// 单独一个变体，避免「只带 `bin/worker`、不带 `plugin.wasm`」的包被误诊成
+    /// 「插件入口文件缺失」而让用户以为是 WASM 入口没打进去。
+    #[error("旁路插件入口缺失或非法：{0}")]
+    SidecarEntry(String),
     /// 本地文件操作失败。
     #[error("插件安装写入失败：{0}")]
     Io(String),
@@ -637,6 +643,99 @@ fn extract_members(
     Ok(())
 }
 
+/// 按清单的运行时档位选出要校验的入口相对路径。
+///
+/// 与 `crate::plugin::load_plugin_package` 的选择规则保持一致：WASM 档只看
+/// `entry`；旁路档优先命中当前平台的 `<os>-<arch>` 键，未命中（或当前平台不在
+/// 支持列表里）时回退 `entry`。回退失败由入口校验报错，错误文案会点明是旁路
+/// 入口问题。
+fn select_entry_relative(manifest: &PluginManifest) -> (&str, Option<&str>) {
+    if manifest.runtime_tier != RuntimeTier::Sidecar {
+        return (manifest.entry.as_str(), None);
+    }
+    let Some(platform_key) = sidecar_platform_key() else {
+        return (manifest.entry.as_str(), None);
+    };
+    match manifest.sidecar_entries.get_key_value(&platform_key) {
+        Some((key, path)) => (path.as_str(), Some(key.as_str())),
+        None => (manifest.entry.as_str(), None),
+    }
+}
+
+/// 校验包内选中的入口文件：普通文件、非符号链接、非空、不超过
+/// [`MAX_PLUGIN_ENTRY_BYTES`]，且 canonicalize 后的真实路径落在包内。
+///
+/// WASM 与旁路两档共用这一份校验（不复制第二套规则）；区别只在错误文案：
+/// WASM 档沿用 `UnsafeEntry` / `MissingEntry` / `EntryTooLarge`，旁路档统一报
+/// [`MarketplaceInstallError::SidecarEntry`]。
+fn validate_package_entry(
+    staging: &Path,
+    relative: &str,
+    tier: RuntimeTier,
+) -> Result<(), MarketplaceInstallError> {
+    let sidecar = tier == RuntimeTier::Sidecar;
+    // 旁路档换成专门的错误变体；WASM 档保留原有变体，行为不变。
+    let sidecar_or = |detail: String, wasm: MarketplaceInstallError| {
+        if sidecar {
+            MarketplaceInstallError::SidecarEntry(detail)
+        } else {
+            wasm
+        }
+    };
+
+    if !is_safe_relative_path(relative) {
+        return Err(sidecar_or(
+            format!("`{relative}` 不是包内安全相对路径"),
+            MarketplaceInstallError::UnsafeEntry(relative.to_string()),
+        ));
+    }
+
+    let entry_path = staging.join(relative);
+    let display = entry_path.display().to_string();
+    let metadata = fs::symlink_metadata(&entry_path).map_err(|_| {
+        sidecar_or(
+            format!("`{display}` 不存在"),
+            MarketplaceInstallError::MissingEntry(display.clone()),
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(sidecar_or(
+            format!("`{display}` 不是普通文件（不允许符号链接）"),
+            MarketplaceInstallError::MissingEntry(display),
+        ));
+    }
+    if metadata.len() == 0 {
+        return Err(sidecar_or(
+            format!("`{display}` 是空文件"),
+            MarketplaceInstallError::MissingEntry(display),
+        ));
+    }
+    if metadata.len() > MAX_PLUGIN_ENTRY_BYTES {
+        return Err(sidecar_or(
+            format!(
+                "`{display}` 为 {} 字节，超过 {MAX_PLUGIN_ENTRY_BYTES} 字节上限",
+                metadata.len()
+            ),
+            MarketplaceInstallError::EntryTooLarge {
+                size: metadata.len(),
+            },
+        ));
+    }
+
+    // 纵深防御：入口真实路径必须落在包内。
+    let canonical_staging = fs::canonicalize(staging)
+        .map_err(|error| io_error("解析暂存目录失败：", staging, error))?;
+    let canonical_entry = fs::canonicalize(&entry_path)
+        .map_err(|error| io_error("解析插件入口失败：", &entry_path, error))?;
+    if !canonical_entry.starts_with(&canonical_staging) {
+        return Err(sidecar_or(
+            format!("`{display}` 的真实路径不在插件包内"),
+            MarketplaceInstallError::UnsafeEntry(relative.to_string()),
+        ));
+    }
+    Ok(())
+}
+
 /// 校验暂存目录是一份合法插件包，返回清单里的版本号。
 fn validate_staged_package(
     staging: &Path,
@@ -663,37 +762,19 @@ fn validate_staged_package(
             found: manifest.id,
         });
     }
-    if !is_safe_relative_path(&manifest.entry) {
-        return Err(MarketplaceInstallError::UnsafeEntry(manifest.entry));
-    }
 
-    let entry_path = staging.join(&manifest.entry);
-    let entry_metadata = fs::symlink_metadata(&entry_path)
-        .map_err(|_| MarketplaceInstallError::MissingEntry(entry_path.display().to_string()))?;
-    if entry_metadata.file_type().is_symlink() || !entry_metadata.is_file() {
-        return Err(MarketplaceInstallError::MissingEntry(
-            entry_path.display().to_string(),
-        ));
+    // 按档位选入口：WASM 只认 `entry`；旁路优先平台键、缺键回退 `entry`。
+    // 这样「只带 bin/worker 的旁路包」不会再因为缺 plugin.wasm 被拒。
+    let (entry_relative, platform_key) = select_entry_relative(&manifest);
+    if let Some(key) = platform_key {
+        tracing::debug!(
+            plugin = %manifest.id,
+            platform_key = %key,
+            entry = %entry_relative,
+            "按平台键校验旁路插件入口"
+        );
     }
-    if entry_metadata.len() == 0 {
-        return Err(MarketplaceInstallError::MissingEntry(
-            entry_path.display().to_string(),
-        ));
-    }
-    if entry_metadata.len() > MAX_PLUGIN_ENTRY_BYTES {
-        return Err(MarketplaceInstallError::EntryTooLarge {
-            size: entry_metadata.len(),
-        });
-    }
-
-    // 纵深防御：入口真实路径必须落在包内。
-    let canonical_staging = fs::canonicalize(staging)
-        .map_err(|error| io_error("解析暂存目录失败：", staging, error))?;
-    let canonical_entry = fs::canonicalize(&entry_path)
-        .map_err(|error| io_error("解析插件入口失败：", &entry_path, error))?;
-    if !canonical_entry.starts_with(&canonical_staging) {
-        return Err(MarketplaceInstallError::UnsafeEntry(manifest.entry));
-    }
+    validate_package_entry(staging, entry_relative, manifest.runtime_tier)?;
     Ok(manifest.version)
 }
 
@@ -908,14 +989,18 @@ mod tests {
         thread::JoinHandle,
     };
 
-    use crate::plugin::{load_plugin_package, plugins_dir, PLUGIN_MANIFEST_FILE_NAME};
+    use melody_plugin_api::RuntimeTier;
+
+    use crate::plugin::{
+        load_plugin_package, plugins_dir, sidecar_platform_key, PLUGIN_MANIFEST_FILE_NAME,
+    };
     use tempfile::TempDir;
     use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
     use super::{
         install_marketplace_plugin, sha256_hex, spawn_marketplace_install_with_progress,
-        uninstall_plugin, InstallEvent, InstallPhase, InstallProgress, MarketplaceEntry,
-        MarketplaceInstallError, MAX_PLUGIN_ARCHIVE_ENTRIES,
+        uninstall_plugin, validate_staged_package, InstallEvent, InstallPhase, InstallProgress,
+        MarketplaceEntry, MarketplaceInstallError, MAX_PLUGIN_ARCHIVE_ENTRIES,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -926,6 +1011,17 @@ mod tests {
         format!(
             "id = \"{id}\"\nname = \"插件 {id}\"\nversion = \"{version}\"\n\n[navigation]\nlabel = \"{id}\"\n"
         )
+    }
+
+    /// 构造一份 `runtime_tier = "sidecar"` 的清单；`entries` 为空时只留空表。
+    fn sidecar_manifest_text(id: &str, version: &str, entries: &[(&str, &str)]) -> String {
+        let mut text = format!(
+            "id = \"{id}\"\nname = \"旁路 {id}\"\nversion = \"{version}\"\nruntime_tier = \"sidecar\"\n\n[navigation]\nlabel = \"{id}\"\n\n[sidecar_entries]\n"
+        );
+        for (key, path) in entries {
+            text.push_str(&format!("\"{key}\" = \"{path}\"\n"));
+        }
+        text
     }
 
     fn zip_bytes(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -964,6 +1060,22 @@ mod tests {
             download_url: url.to_string(),
             sha256: sha256.unwrap_or_default().to_string(),
             ..MarketplaceEntry::default()
+        }
+    }
+
+    /// 断言安装失败并取回错误（workspace 开了 `clippy::unwrap_used`）。
+    fn install_failure(root: &Path, entry: &MarketplaceEntry) -> MarketplaceInstallError {
+        match install_marketplace_plugin(root, entry) {
+            Ok(outcome) => panic!("安装必须失败，但成功了：{outcome:?}"),
+            Err(error) => error,
+        }
+    }
+
+    /// 断言暂存目录校验失败并取回错误。
+    fn staging_failure(staging: &Path) -> MarketplaceInstallError {
+        match validate_staged_package(staging, PLUGIN_ID) {
+            Ok(version) => panic!("校验必须失败，但通过了：{version}"),
+            Err(error) => error,
         }
     }
 
@@ -1072,6 +1184,99 @@ mod tests {
             .join(PLUGIN_ID)
             .join("plugin.wasm")
             .is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_package_installs_with_only_the_platform_entry() -> TestResult {
+        let Some(platform_key) = sidecar_platform_key() else {
+            // 不在 macOS / Windows / Linux 上（理论上不会发生）：跳过平台键用例。
+            return Ok(());
+        };
+        let dir = TempDir::new()?;
+        let manifest =
+            sidecar_manifest_text(PLUGIN_ID, "2.0.0", &[(platform_key.as_str(), "bin/worker")]);
+        let entries: Vec<(&str, &[u8])> = vec![
+            (PLUGIN_MANIFEST_FILE_NAME, manifest.as_bytes()),
+            ("bin/worker", b"\x7fELF-fake-sidecar"),
+        ];
+        let (url, sha) = write_archive(dir.path(), "sidecar.zip", &entries)?;
+        let outcome = install_marketplace_plugin(dir.path(), &entry(PLUGIN_ID, &url, Some(&sha)))?;
+
+        assert_eq!(outcome.version, "2.0.0");
+        let installed = plugins_dir(dir.path()).join(PLUGIN_ID);
+        assert!(installed.join("bin").join("worker").is_file());
+        // 包里本来就没有 plugin.wasm：安装期不应该再要求它。
+        assert!(!installed.join("plugin.wasm").exists());
+        let loaded = load_plugin_package(&installed)?;
+        assert_eq!(loaded.manifest.runtime_tier, RuntimeTier::Sidecar);
+        assert!(loaded.entry_path.ends_with("worker"));
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_package_falls_back_to_manifest_entry_when_platform_key_missing() -> TestResult {
+        let dir = TempDir::new()?;
+        // 空 sidecar_entries：当前平台没有键，按规则回退 manifest.entry。
+        let manifest = sidecar_manifest_text(PLUGIN_ID, "2.1.0", &[]);
+        let entries: Vec<(&str, &[u8])> = vec![
+            (PLUGIN_MANIFEST_FILE_NAME, manifest.as_bytes()),
+            ("plugin.wasm", b"\0asm-fallback"),
+        ];
+        let (url, sha) = write_archive(dir.path(), "sidecar-fallback.zip", &entries)?;
+        let outcome = install_marketplace_plugin(dir.path(), &entry(PLUGIN_ID, &url, Some(&sha)))?;
+
+        assert_eq!(outcome.version, "2.1.0");
+        let installed = plugins_dir(dir.path()).join(PLUGIN_ID);
+        assert!(installed.join("plugin.wasm").is_file());
+        let loaded = load_plugin_package(&installed)?;
+        assert!(loaded.entry_path.ends_with("plugin.wasm"));
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_package_without_any_entry_is_rejected() -> TestResult {
+        let dir = TempDir::new()?;
+        // 既没有平台键、也没有 entry 指向的文件：两侧都缺，安装必须拒绝。
+        let manifest = sidecar_manifest_text(PLUGIN_ID, "2.2.0", &[]);
+        let entries: Vec<(&str, &[u8])> = vec![(PLUGIN_MANIFEST_FILE_NAME, manifest.as_bytes())];
+        let (url, sha) = write_archive(dir.path(), "sidecar-empty.zip", &entries)?;
+        let error = install_failure(dir.path(), &entry(PLUGIN_ID, &url, Some(&sha)));
+
+        assert!(
+            matches!(&error, MarketplaceInstallError::SidecarEntry(detail) if detail.contains("plugin.wasm")),
+            "旁路包缺入口应报 SidecarEntry，实际：{error}"
+        );
+        assert!(
+            error.to_string().contains("旁路插件入口缺失或非法"),
+            "错误文案应点明旁路入口，实际：{error}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_entry_escaping_the_package_is_rejected() -> TestResult {
+        let Some(platform_key) = sidecar_platform_key() else {
+            return Ok(());
+        };
+        let dir = TempDir::new()?;
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(staging.join("bin"))?;
+        let manifest =
+            sidecar_manifest_text(PLUGIN_ID, "2.3.0", &[(platform_key.as_str(), "bin/worker")]);
+        std::fs::write(staging.join(PLUGIN_MANIFEST_FILE_NAME), manifest)?;
+
+        // 平台键指向的真实文件在包外：包里放一个指向它的符号链接。
+        let outside = dir.path().join("outside-binary");
+        std::fs::write(&outside, b"\x7fELF-outside")?;
+        std::os::unix::fs::symlink(&outside, staging.join("bin").join("worker"))?;
+
+        let error = staging_failure(&staging);
+        assert!(
+            matches!(error, MarketplaceInstallError::SidecarEntry(_)),
+            "平台键指向包外应报 SidecarEntry，实际：{error}"
+        );
         Ok(())
     }
 
