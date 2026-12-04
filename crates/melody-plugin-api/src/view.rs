@@ -208,25 +208,31 @@ impl RadiusToken {
 }
 
 /// 控件尺寸刻度。
+///
+/// 三个档位的像素值取自宿主 `gpui-component` 按钮的**实际渲染高度**：
+/// `Sm` → `Size::Small`（24px）、`Md` → `Size::Medium`（32px）、
+/// `Lg` → `Size::Large`（32px，只放大水平内边距与字号）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlSize {
-    /// 小（28pt）。
+    /// 小（24pt）。
     Sm,
     /// 中（32pt，默认）。
     #[default]
     Md,
-    /// 大（40pt）。
+    /// 大（32pt；与中档同高，只放大水平内边距）。
     Lg,
 }
 
 impl ControlSize {
-    /// 控件高度（逻辑像素）。
+    /// 控件高度（逻辑像素），与宿主渲染层的实际按钮高度一致。
     pub fn height(self) -> f32 {
         match self {
-            Self::Sm => 28.0,
+            Self::Sm => 24.0,
             Self::Md => 32.0,
-            Self::Lg => 40.0,
+            // 宿主的 `Size::Large` 按钮与 `Medium` 同高（同为 h_8），只把
+            // 水平内边距从 px_2p5 增到 px_3；这里如实反映，不虚构 40。
+            Self::Lg => 32.0,
         }
     }
 }
@@ -2805,8 +2811,12 @@ mod tests {
         assert!(RadiusToken::Sm.value() < RadiusToken::Md.value());
         assert!(RadiusToken::Md.value() < RadiusToken::Lg.value());
         assert!(RadiusToken::Full.value() >= MAX_AVATAR_SIZE);
+        // 与宿主 gpui-component 按钮的实际高度一致：Small=24、Medium=32、
+        // Large=32（只放大内边距）。`melody-app` 侧有逐项对齐测试。
+        assert_eq!(ControlSize::Sm.height(), 24.0);
+        assert_eq!(ControlSize::Md.height(), 32.0);
+        assert_eq!(ControlSize::Lg.height(), 32.0);
         assert!(ControlSize::Sm.height() < ControlSize::Md.height());
-        assert!(ControlSize::Md.height() < ControlSize::Lg.height());
         for radius in [
             RadiusToken::None,
             RadiusToken::Sm,

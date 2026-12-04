@@ -761,11 +761,14 @@ pub fn split_page(view: &ViewNode) -> (Option<&ViewNode>, &ViewNode) {
     }
 }
 
-/// 插件视图的输入框实体缓存。
+/// 插件视图的控件实体缓存。
 ///
-/// 输入框是 GPUI 的持久实体，不能每帧重建（否则每敲一个字符就丢焦点）。
-/// 插件页面与插件侧栏各持一份、互不干扰；插件回传的值是权威值，渲染时
-/// 单向同步回实体。
+/// 输入框 / 下拉框 / 滑块是 GPUI 的持久实体，不能每帧重建（否则每敲一个
+/// 字符就丢焦点）。插件页面与插件侧栏各持一份、互不干扰；插件回传的值是
+/// 权威值，渲染时单向同步回实体。
+///
+/// 生命周期：插件重载 / 重扫 / 停用时经 [`PluginInputCache::clear_view_cache`]
+/// 主动清空；页面实体被壳层丢弃时字段随 `Drop` 一并释放。
 pub struct PluginInputCache {
     /// 事件回传目标（创建实体时绑定订阅用）。
     center: Entity<PluginCenter>,
@@ -825,6 +828,26 @@ impl PluginInputCache {
             view_state: PluginViewState::new(),
             subscriptions: Vec::new(),
         }
+    }
+
+    /// 丢弃整份视图缓存：控件实体、订阅、值缓存与动效状态。
+    ///
+    /// 这些缓存都按插件节点 id 索引，插件重载 / 重扫 / 停用后旧节点可能
+    /// 整批消失；只清动效状态会让 `Input` / `Textarea` / `Select` / `Slider`
+    /// 实体一直挂在页面实体上，直到壳层丢弃页面（停用）才释放。页面实体
+    /// 销毁时字段随 `Drop` 兜底释放，这里是插件仍在缓存中的主动清理路径。
+    pub fn clear_view_cache(&mut self) {
+        self.inputs.clear();
+        self.values.borrow_mut().clear();
+        self.textareas.clear();
+        self.textarea_values.borrow_mut().clear();
+        self.selects.clear();
+        self.select_signatures.clear();
+        self.sliders.clear();
+        self.slider_specs.clear();
+        // 订阅回调持有值缓存与插件中心，实体没了就一并丢掉。
+        self.subscriptions.clear();
+        self.view_state.clear();
     }
 
     fn input_entity(
@@ -1129,13 +1152,15 @@ impl PluginPageView {
         })
     }
 
-    /// 插件启停 / 重载 / 重扫后清空动效状态。
+    /// 插件启停 / 重载 / 重扫后清空整份视图缓存。
     ///
-    /// 这些操作都会 bump 插件中心代次；旧视图里的显隐进度与过渡代次已经
-    /// 没有意义，留着只会在重新显示时续上半截动画（「游魂动画」）。
+    /// 这些操作都会 bump 插件中心代次：旧视图里的显隐进度与过渡代次已经
+    /// 没有意义（留着会续上半截「游魂动画」）；旧控件实体也不该继续留在
+    /// 缓存里——插件重载后节点 id 可能整批消失，实体与订阅会一直泄漏到
+    /// 页面实体销毁为止。下一次渲染会按新视图重建控件。
     fn sync_revision(&mut self, revision: u64) {
         if revision != self.last_revision {
-            self.cache.view_state.clear();
+            self.cache.clear_view_cache();
             self.last_revision = revision;
         }
     }
@@ -1239,11 +1264,11 @@ impl Render for PluginPageView {
                 !center.reduce_motion(cx),
             )
         };
-        // 启停 / 重载 / 重扫 bump 代次 → 清空动效状态；后端暂时给不出视图时
-        // 也顺手清掉，避免重新启用后旧进度被续上（「游魂动画」）。
+        // 启停 / 重载 / 重扫 bump 代次 → 清空整份视图缓存；后端暂时给不出
+        // 视图时也顺手清掉，避免重新启用后旧控件实体与动画进度被继续使用。
         self.sync_revision(revision);
         if view.is_none() {
-            self.cache.view_state.clear();
+            self.cache.clear_view_cache();
         }
         let palette = palette_from_app(cx);
         // 注册表很小（首批两个槽），复制一份让 `ctx` 与 `&mut self`（输入框缓存）
@@ -1414,10 +1439,10 @@ impl PluginSidebarView {
 }
 
 impl PluginSidebarView {
-    /// 插件启停 / 重载 / 重扫后清空动效状态（同主卡片）。
+    /// 插件启停 / 重载 / 重扫后清空整份视图缓存（同主卡片）。
     fn sync_revision(&mut self, revision: u64) {
         if revision != self.last_revision {
-            self.cache.view_state.clear();
+            self.cache.clear_view_cache();
             self.last_revision = revision;
         }
     }
@@ -1515,8 +1540,9 @@ impl Render for PluginSidebarView {
         self.sync_revision(revision);
         if sidebar_view.is_none() {
             // 插件没有侧栏（或视图整体消失）时不会走 `render_view`，显隐缓存
-            // 也就没有「本帧结算」的机会，这里直接清空防止残留。
-            self.cache.view_state.clear();
+            // 也就没有「本帧结算」的机会；控件实体同样没有继续保留的意义，
+            // 这里整份清掉防止残留。
+            self.cache.clear_view_cache();
         }
         let body = match sidebar_view {
             Some(sidebar) => render_view(&sidebar, &ctx, self, window, cx),
@@ -2420,5 +2446,63 @@ mod tests {
         ] {
             assert!(!kind.is_risky(), "{kind:?} 不应算高风险权限");
         }
+    }
+
+    #[test]
+    fn plugin_view_cache_is_dropped_on_revision_change_and_view_loss() {
+        // 复核回归：`sync_revision` 曾经只清动效状态，`Select` / `Slider` /
+        // `Input` 实体在插件重载后一直挂在页面实体上（长生命周期泄漏）。
+        // 这里守卫清理入口本身，以及四条必经路径：主卡片 / 侧栏的 revision
+        // 变化，以及两者「视图消失」的分支。
+        let production = include_str!("pages.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+
+        let clear_impl = production
+            .split("pub fn clear_view_cache")
+            .nth(1)
+            .and_then(|rest| rest.split("fn input_entity").next())
+            .unwrap_or_default();
+        for field in [
+            "self.inputs.clear()",
+            "self.values.borrow_mut().clear()",
+            "self.textareas.clear()",
+            "self.textarea_values.borrow_mut().clear()",
+            "self.selects.clear()",
+            "self.select_signatures.clear()",
+            "self.sliders.clear()",
+            "self.slider_specs.clear()",
+            "self.subscriptions.clear()",
+            "self.view_state.clear()",
+        ] {
+            assert!(clear_impl.contains(field), "清理入口遗漏 {field}");
+        }
+
+        // 主卡片与侧栏的 revision 变化都必须走同一个清理入口。
+        let sync_bodies: Vec<&str> = production.split("fn sync_revision").skip(1).collect();
+        assert_eq!(sync_bodies.len(), 2, "主卡片与侧栏都必须有 sync_revision");
+        for body in sync_bodies {
+            assert!(
+                body.contains("self.cache.clear_view_cache()"),
+                "revision 变化必须清空控件实体缓存"
+            );
+        }
+
+        // 视图消失的分支同样不能只清动效：取标记后的片段检查调用了入口。
+        for marker in ["if view.is_none() {", "if sidebar_view.is_none() {"] {
+            let branch = production.split(marker).nth(1).unwrap_or_default();
+            let head: String = branch.chars().take(400).collect();
+            assert!(
+                head.contains("self.cache.clear_view_cache()"),
+                "{marker} 分支必须清空控件实体缓存"
+            );
+        }
+
+        // 不允许退回「只清动效状态」的半套清理。
+        assert!(
+            !production.contains("self.cache.view_state.clear()"),
+            "清理必须走 clear_view_cache()，不能只清动效状态"
+        );
     }
 }

@@ -17,15 +17,15 @@ V1 的 `ViewNode` 只能表达「纵向 / 横向堆叠 + 一组基础控件」�
 V2 的目标就是把这些**高频、可复用、与主题强相关**的模式收进协议，同时守住三条底线：
 
 1. **不加 ABI 版本**：仍然是 `ABI_VERSION = 1`，V2 是同一 ABI 内的纯扩展；
-2. **不破坏旧插件**：旧 `.wasm` 不重新编译、不重新打包，渲染结果与 V1 一致；
+2. **不破坏旧插件**：旧 `.wasm` 不重新编译、不重新打包，节点语义与交互行为不变；唯一有意的视觉偏差是按钮默认高度（V1 固定 24px → V2 默认 32px，见 §3.1）；
 3. **不给插件线程 / 定时器**：一切动效由宿主驱动，插件侧保持「纯函数式 render + dispatch」。
 
 ## 2. 向后兼容原则
 
 | 原则 | 落地方式 |
 | --- | --- |
-| 旧插件零改动 | 所有 V1 节点语义、事件、校验规则不变；旧 `.wasm` 直接加载，渲染路径与 V1 一致。 |
-| 只增字段，不改必填 | `VStack` / `HStack` / `Button` 等既有变体新增的字段全部 `#[serde(default)]`；旧 JSON 缺字段时落到「与 V1 完全一致」的默认值。 |
+| 旧插件零改动 | 所有 V1 节点语义、事件、校验规则不变；旧 `.wasm` 直接加载，渲染路径与 V1 一致（按钮默认高度按 §3.1 对齐宿主，属唯一有意差异）。 |
+| 只增字段，不改必填 | `VStack` / `HStack` / `Button` 等既有变体新增的字段全部 `#[serde(default)]`；旧 JSON 缺字段时落到 V1 语义的默认值（`Button.size` 的例外见 §3.1）。 |
 | 只增变体，不改旧变体 | `Spacer` / `Grid` / `Box` / 业务组件 / `Transition` / `Presence` 都是新增 `ViewNode` 变体，不改变既有变体的 serde 标签。 |
 | 协议版本不动 | `PROTOCOL_VERSION` 仍为 `1`、`ABI_VERSION` 仍为 `1`；V2 不要求插件重新编译，也不改变宿主 ↔ 插件的 FFI 信封。 |
 | 新宿主兼容旧插件 | 新宿主必须能加载任意 V1 插件；V2 节点只在插件主动提交时才会出现。 |
@@ -42,7 +42,7 @@ V2 的目标就是把这些**高频、可复用、与主题强相关**的模式�
 | `Button.label` | 空串（纯图标按钮；`label` 与 `icon` 不能同时为空） | V1 的 `label` 是必填字段（正常插件都会带文案） |
 | `Button.icon` / `tooltip` | `None` | 纯文字按钮 |
 | `Button.loading` | `false` | 可点击 |
-| `Button.size` | `ControlSize::Md`（32px） | 与 V1 的默认按钮一致 |
+| `Button.size` | `ControlSize::Md`（32px） | V1 没有尺寸字段、按钮固定 24px；V2 默认 32px 是有意的视觉对齐（见 §3.1），旧插件按钮会变高 8px |
 | `Presence.visible` | `false` | 未显式声明时不显示 |
 
 ## 3. 通用布局与样式原语
@@ -70,13 +70,19 @@ V2 的目标就是把这些**高频、可复用、与主题强相关**的模式�
 | `Lg` | 16px | 面板、弹窗 |
 | `Full` | 高度的一半（胶囊） | 头像、胶囊标签、圆形图标按钮 |
 
-**`ControlSize`**：控件尺寸刻度。协议层提供高度，渲染层可按同一刻度联动水平内边距与字号。
+**`ControlSize`**：控件尺寸刻度。协议层提供**实际渲染高度**，渲染层按同一刻度联动水平内边距与字号。三个档位的数值来自宿主 `gpui-kit` 按钮的实测高度：
 
-| 变体 | 高度 | 说明 |
-| --- | --- | --- |
-| `Sm` | 28px | 工具条、表格行内操作 |
-| `Md` | 32px（默认） | 常规按钮 |
-| `Lg` | 40px | 表单主操作、空状态引导 |
+| 变体 | 高度 | 渲染映射 | 说明 |
+| --- | --- | --- | --- |
+| `Sm` | 24px | `Size::Small`（`h_6`） | 工具条、表格行内操作 |
+| `Md` | 32px（默认） | `Size::Medium`（`h_8`） | 常规按钮、与宿主插件市场按钮对齐 |
+| `Lg` | 32px | `Size::Large`（`h_8`，仅水平内边距更大） | 表单主操作、空状态引导 |
+
+> `Lg` 与 `Md` 同高：`gpui-kit` 的 `Large` 按钮只把水平内边距从 `px_2p5` 增到 `px_3`，并不加高。协议层如实反映（`ControlSize::height()` 返回 32），不再虚构 40px。
+>
+> **兼容性影响（有意为之）**：V1 插件按钮固定为 24px（`Button::small()`），V2 默认 `Md` = 32px，是为了和宿主插件市场的按钮视觉对齐。因此已有插件不传 `size` 时按钮会变高 8px；与同为 24px 的 `Input` 放在同一行时不再齐平，需要齐平的插件显式传 `size: "sm"`。
+>
+> `ControlSize::height()` 与渲染层映射由测试守卫（`control_size_height_matches_button_render` 逐项对齐，见 `melody-app/src/plugins/renderer.rs`）。
 
 三个枚举的 serde 均为 `snake_case`（如 `"between"` / `"full"` / `"md"`），与既有 `Spacing` / `StackAlign` 保持一致。
 
@@ -217,7 +223,7 @@ ViewNode::Button {
 | `icon` | `Option<String>` | `None` | 语义图标名，规则同 `Icon.name`（小写字母 / 数字 / `-`，≤64） |
 | `tooltip` | `Option<String>` | `None` | 悬停提示，≤256 字符；纯图标按钮建议提供 |
 | `loading` | `bool` | `false` | 显示 spinner 并禁用点击；`label` 保留占位、不抖动 |
-| `size` | `ControlSize` | `Md` | `Sm` 28px / `Md` 32px / `Lg` 40px；纯图标模式按高度取正方形 |
+| `size` | `ControlSize` | `Md` | `Sm` 24px / `Md` 32px / `Lg` 32px（仅内边距更大）；纯图标模式按高度取正方形 |
 
 布局规则：
 
@@ -719,11 +725,11 @@ fn dispatch(&mut self, context: &Context, event: &UiEvent) -> Option<ViewNode> {
 
 ### 7.2 旧插件为什么不用改
 
-- 旧插件编译出的 `.wasm` 里的 JSON 只有 V1 字段：`Button` 没有 `icon` / `tooltip` / `loading` / `size`，`HStack` 没有 `justify` / `wrap`——反序列化时全部落到默认值，渲染结果与 V1 一致（按钮仍是默认尺寸、纯文字、可点击）；
+- 旧插件编译出的 `.wasm` 里的 JSON 只有 V1 字段：`Button` 没有 `icon` / `tooltip` / `loading` / `size`，`HStack` 没有 `justify` / `wrap`——反序列化时全部落到默认值，按钮仍是纯文字、可点击；唯一视觉差异是按钮默认高度（V1 24px → V2 32px，见 §3.1），其余渲染结果与 V1 一致；
 - 旧插件不提交 `Grid` / `Box` / `Transition` / `Presence`，宿主不会主动生成这些节点，动效缓存也不会为旧插件建立任何条目；
 - `PROTOCOL_VERSION` 与 `ABI_VERSION` 仍为 `1`，宿主加载插件时的 ABI 校验、FFI 信封、`render` / `dispatch` 签名都不变；
 - 想用 V2 的插件**只需升级 SDK 重编译**（或手写新增字段的 JSON），不需要改 `plugin.toml`（除非要限制最低宿主版本，此时加 `min_host_version`）；
-- 新宿主渲染旧插件的路径与 V1 完全一致，回归测试以「同一插件在 V1 / V2 宿主下截图一致」为准。
+- 新宿主渲染旧插件的路径与 V1 一致，回归测试以「同一插件在 V1 / V2 宿主下截图一致」为准，仅允许按钮高度按 §3.1 出现差异。
 
 ## 8. 实现分工与验收
 

@@ -41,7 +41,7 @@ use gpui_kit::component::{
     slider::{Slider, SliderState},
     switch::Switch,
     tab::{Tab, TabBar},
-    v_flex, ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _,
+    v_flex, ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _, Size as KitSize,
 };
 use gpui_kit::prelude::{
     FluentBuilder as _, InteractiveElement as _, StatefulInteractiveElement as _,
@@ -1680,11 +1680,12 @@ fn render_view_at(
             if let Some(tooltip) = tooltip {
                 button = button.tooltip(tooltip.clone());
             }
-            button = match size {
-                ControlSize::Sm => button.small(),
-                ControlSize::Md => button,
-                ControlSize::Lg => button.large(),
-            };
+            // 尺寸档与 `ControlSize::height()` 共用一张映射表：`Sm`=24px、
+            // `Md`=32px（默认）、`Lg`=32px（只放大水平内边距）。默认保持
+            // `Md` 是有意的视觉对齐（与宿主插件市场按钮一致），不是 V1 的
+            // 24px；该差异在 docs/18 里有明确说明。
+            let (kit_size, _) = button_size_for(*size);
+            button = button.with_size(kit_size);
             button = match style {
                 ButtonStyle::Primary => button.primary(),
                 ButtonStyle::Secondary => button,
@@ -2056,6 +2057,25 @@ fn apply_justify(stack: Div, justify: StackJustify) -> Div {
 /// 圆角 Token → 逻辑像素。
 fn radius_value(radius: RadiusToken) -> Pixels {
     px(radius.value())
+}
+
+/// `ControlSize` → gpui-component 按钮的尺寸档与实测高度。
+///
+/// 高度来自 gpui-component 0.11 `button/button.rs` 的实现：
+/// - `Size::Small` → `h_6()` = 24px（纯图标 `size_6()` = 24×24）；
+/// - `Size::Medium` → `h_8()` = 32px（纯图标 `size_8()` = 32×32）；
+/// - `Size::Large` → 同为 `h_8()` = 32px，只把水平内边距从 `px_2p5` 增到
+///   `px_3`（纯图标同样 `size_8()`）。
+///
+/// 返回的像素值必须与 [`ControlSize::height`] 逐项相等；此外渲染层必须
+/// 通过本函数取尺寸档，不能各写一套映射。两条都由
+/// `control_size_height_matches_button_render` 单测守卫。
+fn button_size_for(size: ControlSize) -> (KitSize, f32) {
+    match size {
+        ControlSize::Sm => (KitSize::Small, 24.0),
+        ControlSize::Md => (KitSize::Medium, 32.0),
+        ControlSize::Lg => (KitSize::Large, 32.0),
+    }
 }
 
 /// 滑块当前值的展示文案：最多两位小数，避免长浮点刷屏。
@@ -3298,13 +3318,15 @@ pub fn palette_from_app(cx: &App) -> TokenPalette {
 #[cfg(test)]
 mod tests {
     use super::{
-        alert_variant, grid_slots, hit_test, icon_for_name, motion_direction, parse_inline,
-        parse_markdown, parse_widget_props, token_color, Align, InlineSpan, MarkdownBlock,
-        PluginViewState, TokenPalette, WidgetError, WidgetKind, WidgetProps, WidgetRegistry,
+        alert_variant, button_size_for, grid_slots, hit_test, icon_for_name, motion_direction,
+        parse_inline, parse_markdown, parse_widget_props, token_color, Align, InlineSpan,
+        MarkdownBlock, PluginViewState, TokenPalette, WidgetError, WidgetKind, WidgetProps,
+        WidgetRegistry,
     };
     use gpui_kit::assets::IconName;
     use gpui_kit::component::alert::AlertVariant;
-    use melody_plugin_api::{ColorToken, DrawCmd, Point, TransitionKind};
+    use gpui_kit::component::Size as KitSize;
+    use melody_plugin_api::{ColorToken, ControlSize, DrawCmd, Point, TransitionKind};
     use std::time::{Duration, Instant};
 
     use crate::motion::MotionDirection;
@@ -3988,5 +4010,45 @@ mod tests {
         ] {
             assert_eq!(alert_variant(tone), AlertVariant::Info);
         }
+    }
+
+    #[test]
+    fn control_size_height_matches_button_render() {
+        // 契约（docs/18 §3.1）：`ControlSize::height()` 必须等于渲染层实际
+        // 使用的 gpui 尺寸档与高度。gpui-component 0.11 的按钮实测值：
+        // Small = 24px、Medium = 32px、Large = 32px（只放大内边距）。
+        for (size, expected_kit, expected_px) in [
+            (ControlSize::Sm, KitSize::Small, 24.0),
+            (ControlSize::Md, KitSize::Medium, 32.0),
+            (ControlSize::Lg, KitSize::Large, 32.0),
+        ] {
+            let (kit, rendered_px) = button_size_for(size);
+            assert_eq!(kit, expected_kit, "{size:?} 的 gpui 尺寸档漂移");
+            assert_eq!(rendered_px, expected_px, "{size:?} 的实测高度漂移");
+            assert_eq!(
+                size.height(),
+                rendered_px,
+                "{size:?} 的 height() 与渲染层映射不一致"
+            );
+        }
+
+        // 渲染按钮必须走这张表，不能退回各写一套 `.small()` / `.large()`。
+        let production = include_str!("renderer.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let button_arm = production
+            .split("ViewNode::Button {")
+            .nth(1)
+            .and_then(|rest| rest.split("ViewNode::Input {").next())
+            .unwrap_or_default();
+        assert!(
+            button_arm.contains("button_size_for(*size)"),
+            "Button 渲染必须使用统一的 ControlSize 映射表"
+        );
+        assert!(
+            button_arm.contains(".with_size(kit_size)"),
+            "Button 渲染必须应用映射表给出的尺寸档"
+        );
     }
 }
