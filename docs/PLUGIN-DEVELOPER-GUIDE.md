@@ -819,6 +819,211 @@ ViewNode::Text {
 | `Tree` 节点 id 长度 | 128 字节 |
 | `Widget` props 序列化后 | 64 KiB |
 
+V2 新增节点（`Grid` / `Box` / `Table` / `Slider` / `Avatar` / `Modal` 等）的完整上限见 [`18-PLUGIN-UI-V2-SPEC.md`](./18-PLUGIN-UI-V2-SPEC.md) §6。
+
+### 5.8 V2 布局增强：justify / wrap / Spacer / Grid / Box
+
+V2 给堆叠容器补了主轴分布与换行，并新增三个容器节点。旧字段 `gap` / `align` 不变。
+
+```rust
+use melody_plugin_sdk::{ui, RadiusToken, Spacing, StackAlign, StackJustify, ViewNode};
+
+// 左标题、右按钮：Spacer 吃掉中间剩余空间，不用再拿空 Text 撑开
+ui::hstack(vec![
+    ui::section("最近文档"),
+    ui::spacer(),
+    ui::icon_button("notes.refresh", "refresh-cw"),
+]);
+
+// 需要主轴分布 / 换行时直接构造 ViewNode（justify 默认 Start）
+ViewNode::HStack {
+    gap: Spacing::Sm,
+    align: StackAlign::Center,
+    justify: StackJustify::Between,
+    wrap: true,
+    children: tags,
+};
+
+// 等宽网格：columns 1..=6，children ≤120，按行优先填充
+ui::grid(3, Spacing::Md, cards);
+
+// 纯样式容器（内边距 + 圆角）；需要背景 / 描边 / 限宽时直接构造 ViewNode::Box
+ui::container(Spacing::Md, RadiusToken::Lg, ui::text("内容"));
+
+// 整卡可点击：必须给全局唯一 id，点击回传 UiEvent::BoxClick { id }
+ui::clickable_box("notes.card.a", Spacing::Md, RadiusToken::Lg, ui::text("A.md"));
+```
+
+| 新增枚举 | 取值 | 用途 |
+| --- | --- | --- |
+| `StackJustify` | `Start` / `Center` / `End` / `Between` | 堆叠容器主轴分布（默认 `Start`） |
+| `RadiusToken` | `None` / `Sm` / `Md` / `Lg` / `Full` | 圆角刻度（0 / 6 / 10 / 16 / 胶囊，默认 `Md`） |
+| `ControlSize` | `Sm` / `Md` / `Lg` | 控件高度（28 / 32 / 40px，默认 `Md`） |
+
+`Box` 的字段：`id: Option<String>`、`padding`、`radius`、`background`、`border`、`max_width`、`clickable`、`child`。`border` 有值时固定 1px；`max_width` 用来限制表单 / 阅读宽度（≤4096）。`clickable = false` 时 `id` 可以省略；一旦提供就参与全局唯一性校验。
+
+### 5.9 V2 业务组件
+
+V2 把常用的表单、数据展示、反馈与浮层收进 gpui-kit，插件只填字段、不写样式。完整字段表与校验规则见 [`18-PLUGIN-UI-V2-SPEC.md`](./18-PLUGIN-UI-V2-SPEC.md) §4，这里只列最常用的写法：
+
+```rust
+use melody_plugin_sdk::{ui, ButtonStyle, ColorToken, ControlSize, RadiusToken, ViewNode};
+
+// 按钮扩展：图标 / tooltip / loading / 尺寸 / 纯图标
+ui::icon_button("notes.refresh", "refresh-cw");   // Ghost 纯图标；tooltip 建议补
+ViewNode::Button {
+    id: "notes.save".into(),
+    label: "保存".into(),
+    style: ButtonStyle::Primary,
+    disabled: false,
+    icon: Some("save".into()),
+    tooltip: None,
+    loading: self.saving,              // true：显示 spinner 且点击无效
+    size: ControlSize::Lg,
+};
+
+// 表单三件套
+ui::checkbox("prefs.autosave", "自动保存", self.autosave);
+ui::select(
+    "prefs.theme",
+    Some("跟随系统"),
+    vec![
+        ui::select_option("system", "跟随系统"),
+        ui::select_option("dark", "深色"),
+        ui::select_option("light", "浅色"),
+    ],
+    self.theme.as_deref(),             // 必须命中某个 option.value
+);
+ui::slider("prefs.zoom", "缩放", self.zoom, 50.0, 200.0, 10.0);
+
+// 数据与导航（Table 只读；要点击行请用 List 或行内 Button）
+ui::table(
+    vec!["名称", "大小"],
+    vec![vec!["A.md", "12 KB"], vec!["B.md", "4 KB"]],
+);
+ui::pagination("notes.pager", self.page, self.page_count);
+ui::breadcrumb("notes.path", vec![
+    ui::breadcrumb_item("root", "全部文档"),
+    ui::breadcrumb_item("dir", "设计"),
+    ui::breadcrumb_item("file", "A.md"),   // 最后一段是当前页，不可点击
+]);
+
+// 反馈与占位（Alert 是静态提示，不可关闭）
+ui::alert("索引尚未建立", Some("点击刷新开始扫描"), ColorToken::Warning);
+ui::avatar("星音", 32.0);
+ui::skeleton(None, 12.0, RadiusToken::Sm);   // width = None 时撑满
+
+// 折叠面板与模态浮层
+ui::accordion("notes.faq", vec![
+    ui::accordion_item("q1", "如何备份？", true, ui::text("复制整个目录即可。")),
+    ui::accordion_item("q2", "支持搜索吗？", false, ui::text("支持文件名与正文。")),
+]);
+ui::modal("notes.confirm", self.confirm_open, "删除文档", ui::vstack(vec![
+    ui::text("删除后不可恢复，确定继续？"),
+    ui::hstack(vec![
+        ui::ghost_button("notes.cancel", "取消"),
+        ui::primary_button("notes.confirm.ok", "删除"),
+    ]),
+]));
+```
+
+`ViewSelectOption` / `BreadcrumbItem` / `AccordionItem` 由 SDK 再导出（`use melody_plugin_sdk::ViewSelectOption;`）。`Select.label`、`Box.background` / `border` / `max_width` 没有专用构造器时，直接构造对应 `ViewNode` 即可。
+
+### 5.10 声明式动效：Transition 与 Presence
+
+插件侧不建线程、不设定时器，只声明「这里要过渡」：
+
+```rust
+use melody_plugin_sdk::{ui, TransitionKind};
+
+// key 变化 = 换内容 → 重放进入动效；key 不变零开销
+ui::transition(
+    format!("page-{}", self.page),
+    TransitionKind::Forward,
+    self.render_list(),
+);
+
+// 双向显隐：visible 翻转即可；退场由宿主播完再卸载
+ui::presence("notes.banner", self.show_banner, ui::alert(/* ... */));
+```
+
+| 类型 | 语义 |
+| --- | --- |
+| `TransitionKind::Fade` | 原地淡入淡出（默认） |
+| `TransitionKind::Up` | 上浮 6px + 淡入（同级内容替换） |
+| `TransitionKind::Forward` | 从右 +12px 推入（进入详情 / 下一页） |
+| `TransitionKind::Backward` | 从左 -12px 推入（返回） |
+
+规则：
+
+- `Transition.key` 只要求是合法节点 id（非空、≤128 字节、ASCII 字母数字与 `-` `_` `.` `:`），**不要求唯一**：同一个 key 可以在不同位置复用，它只表达「这一槽位当前是哪一帧」；
+- `Presence.id` 必须全局唯一（它是宿主动效缓存的键）；`visible` 默认为 `false`，需要默认显示时显式传 `true`；
+- 宿主按 `(插件 id, 节点 id)` 维护 `motion::PresenceTransition`，插件停用 / 卸载 / 热重载时自动清理；
+- 全部播完即停帧，空闲 0% CPU；
+- 严格遵守「减弱动态效果」：`reduce_motion` 开启时瞬切，插件无需也不能覆盖。
+
+### 5.11 事件回传流程（V2）
+
+```text
+插件 render() ──→ ViewNode 树 ──→ 宿主 validate() ──→ 渲染
+                                        │
+                                     校验失败 → 整页错误，不部分渲染
+用户交互 ──→ 宿主构造 UiEvent ──→ UiEvent::validate() ──→ 插件 dispatch()
+                                                              │
+                                               Some(view) ←──┴──→ None（保持当前视图）
+                                                              │
+                                                        宿主校验并替换整棵树
+```
+
+- 宿主只回传「节点 id + 语义值」，绝不暴露 GPUI 类型；
+- `dispatch` 返回 `Some(view)` 才会替换视图，`None` 表示状态未变、保持当前树；
+- 事件 id 与视图节点 id 使用同一套规则（非空、≤128 字节、ASCII 字母数字与 `-` `_` `.` `:`）；非法事件会被宿主丢弃并记录错误。
+
+V2 新增事件：
+
+| 事件 | 触发节点 | 字段 |
+| --- | --- | --- |
+| `BoxClick` | `Box`（`clickable = true`） | `id` |
+| `CheckboxChanged` | `Checkbox` | `id`、`checked: bool` |
+| `SelectChanged` | `Select` | `id`、`value: String`（选中项的 `value`） |
+| `SliderChanged` | `Slider` | `id`、`value: f32` |
+| `BreadcrumbClick` | `Breadcrumb` | `id`、`item_id`（末段不触发） |
+| `AccordionToggled` | `Accordion` | `id`、`item_id`、`expanded: bool` |
+| `PageChanged` | `Pagination` | `id`、`page: u32` |
+| `ModalClosed` | `Modal` | `id` |
+
+`Alert`、`Avatar`、`Skeleton`、`Table` 是纯展示节点，不产生事件。
+
+### 5.12 V2 SDK 构造器一览
+
+| 构造器 | 产物 | 说明 |
+| --- | --- | --- |
+| `ui::spacer()` | `Spacer` | 弹性占位 |
+| `ui::grid(columns, gap, children)` | `Grid` | `columns` 1..=6，`children` ≤120 |
+| `ui::container(padding, radius, child)` | `Box` | 透明、无描边、不可点击 |
+| `ui::clickable_box(id, padding, radius, child)` | `Box` | `clickable = true`，点击发 `BoxClick` |
+| `ui::icon_button(id, icon)` | `Button` | Ghost 纯图标（正方形） |
+| `ui::checkbox(id, label, checked)` | `Checkbox` | 复选项 |
+| `ui::select_option(value, label)` | `ViewSelectOption` | 下拉选项（`value` 组件内唯一） |
+| `ui::select(id, placeholder, options, selected)` | `Select` | `selected` 是选项 `value` |
+| `ui::slider(id, label, value, min, max, step)` | `Slider` | `min < max`、`step > 0` |
+| `ui::breadcrumb_item(id, label)` | `BreadcrumbItem` | 面包屑分段 |
+| `ui::breadcrumb(id, items)` | `Breadcrumb` | 1..=16 段 |
+| `ui::alert(title, description, tone)` | `Alert` | 静态提示，不可关闭 |
+| `ui::avatar(name, size)` | `Avatar` | 首字母头像，`size` ≤128 |
+| `ui::skeleton(width, height, radius)` | `Skeleton` | `width: Option<f32>`，`height` 必填 |
+| `ui::table(headers, rows)` | `Table` | ≤12 列、≤200 行，只读 |
+| `ui::accordion_item(id, title, expanded, content)` | `AccordionItem` | 折叠条目 |
+| `ui::accordion(id, items)` | `Accordion` | 1..=24 项 |
+| `ui::pagination(id, page, page_count)` | `Pagination` | 1 起页码 |
+| `ui::modal(id, open, title, child)` | `Modal` | 模态浮层 |
+| `ui::tab(id, label, badge)` | `TabSpec` | 标签页的一项 |
+| `ui::tabs(id, tabs, selected)` | `Tabs` | `selected` 是标签 id |
+| `ui::transition(key, kind, child)` | `Transition` | `key` 变化时重放进入动效 |
+| `ui::presence(id, visible, child)` | `Presence` | 双向显隐 + 退场自动卸载 |
+
+`VStack.justify` / `HStack.justify` / `HStack.wrap` 没有专用构造器：`ui::hstack` 固定 `justify = Start`、`wrap = false`，需要别的组合时直接构造 `ViewNode::HStack { .. }`。
+
 ---
 
 ## 6. 宿主能力 API
@@ -1196,6 +1401,7 @@ python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review
 - [`14-PLUGIN-UI-POLISH-SPEC.md`](./14-PLUGIN-UI-POLISH-SPEC.md) — 渲染器视觉规范与控件尺寸
 - [`15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md`](./15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md) — 插件中心与市场索引协议
 - [`16-MARKETPLACE-INSTALL-SPEC.md`](./16-MARKETPLACE-INSTALL-SPEC.md) — 一键安装 / 更新 / 卸载与解压安全
+- [`18-PLUGIN-UI-V2-SPEC.md`](./18-PLUGIN-UI-V2-SPEC.md) — 插件 UI 与动效协议 V2：布局原语、业务组件与声明式动效
 - [`../README.md`](../README.md) — 宿主构建、测试与打包命令
 
 ### 8.3 常见坑
