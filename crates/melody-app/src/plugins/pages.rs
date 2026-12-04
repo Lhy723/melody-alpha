@@ -19,12 +19,15 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
+    time::Instant,
 };
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, TextareaState},
+    select::{SearchableVec, SelectEvent, SelectState},
+    slider::{SliderEvent, SliderState, SliderValue},
     switch::Switch,
     tab::{Tab, TabBar},
     v_flex, Icon, Sizable as _,
@@ -39,15 +42,15 @@ use melody_core::{
 };
 use melody_plugin_api::{
     PermissionSpec, SettingField, SettingValue, SettingsSchema, SettingsValues, Spacing, TextSize,
-    UiEvent, ViewNode,
+    UiEvent, ViewNode, ViewSelectOption,
 };
 
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
 use crate::plugins::manager::{BuiltinDemoBackend, PluginBackend, PluginHost, PluginStatus};
 use crate::plugins::renderer::{
-    palette_from_app, render_view, InputSeed, PluginInputHost, TokenPalette, ViewEventHandler,
-    WidgetRegistry,
+    palette_from_app, render_view, InputSeed, PluginSelectItem, PluginViewHost, PluginViewState,
+    PresenceFrame, SliderSeed, TokenPalette, ViewEventHandler, WidgetRegistry,
 };
 use crate::services::AppServices;
 
@@ -763,27 +766,69 @@ pub fn split_page(view: &ViewNode) -> (Option<&ViewNode>, &ViewNode) {
 /// 输入框是 GPUI 的持久实体，不能每帧重建（否则每敲一个字符就丢焦点）。
 /// 插件页面与插件侧栏各持一份、互不干扰；插件回传的值是权威值，渲染时
 /// 单向同步回实体。
-#[derive(Default)]
 pub struct PluginInputCache {
+    /// 事件回传目标（创建实体时绑定订阅用）。
+    center: Entity<PluginCenter>,
+    /// 当前插件 id（事件回传与动效状态索引都带上它）。
+    plugin_id: String,
     inputs: HashMap<String, Entity<InputState>>,
     /// 输入框当前文本（订阅回调与渲染同步的共享权威值）。
     values: Rc<RefCell<HashMap<String, String>>>,
     textareas: HashMap<String, Entity<TextareaState>>,
     /// 多行输入框当前文本（同上）。
     textarea_values: Rc<RefCell<HashMap<String, String>>>,
+    selects: HashMap<String, Entity<SelectState<SearchableVec<PluginSelectItem>>>>,
+    /// 下拉框选项签名：选项变化时重建 delegate（选择本身不重建）。
+    select_signatures: HashMap<String, String>,
+    sliders: HashMap<String, Entity<SliderState>>,
+    /// 滑块刻度：`min` / `max` / `step` 变化时重建实体。
+    slider_specs: HashMap<String, SliderSeed>,
+    /// 显隐 / 过渡的宿主状态（按 `(plugin_id, node_id)` 索引）。
+    view_state: PluginViewState,
     subscriptions: Vec<Subscription>,
 }
 
+/// 下拉框选项签名：只关心 `value` 与 `label`，用于判断是否需要重建 delegate。
+fn select_signature(options: &[ViewSelectOption]) -> String {
+    let mut signature = String::new();
+    for option in options {
+        signature.push_str(&option.value);
+        signature.push('\u{1f}');
+        signature.push_str(&option.label);
+        signature.push('\u{1e}');
+    }
+    signature
+}
+
+/// 两个滑块刻度是否等价（浮点按容差比较）。
+fn same_slider_spec(left: &SliderSeed, right: &SliderSeed) -> bool {
+    const EPSILON: f32 = 1e-6;
+    (left.min - right.min).abs() < EPSILON
+        && (left.max - right.max).abs() < EPSILON
+        && (left.step - right.step).abs() < EPSILON
+}
+
 impl PluginInputCache {
-    /// 空缓存。
-    pub fn new() -> Self {
-        Self::default()
+    /// 为某个插件绑定一份空缓存。
+    pub fn new(center: Entity<PluginCenter>, plugin_id: impl Into<String>) -> Self {
+        Self {
+            center,
+            plugin_id: plugin_id.into(),
+            inputs: HashMap::new(),
+            values: Rc::new(RefCell::new(HashMap::new())),
+            textareas: HashMap::new(),
+            textarea_values: Rc::new(RefCell::new(HashMap::new())),
+            selects: HashMap::new(),
+            select_signatures: HashMap::new(),
+            sliders: HashMap::new(),
+            slider_specs: HashMap::new(),
+            view_state: PluginViewState::new(),
+            subscriptions: Vec::new(),
+        }
     }
 
     fn input_entity(
         &mut self,
-        center: &Entity<PluginCenter>,
-        plugin_id: &str,
         node_id: &str,
         seed: InputSeed<'_>,
         window: &mut Window,
@@ -814,8 +859,8 @@ impl PluginInputCache {
             let state = if secret { state.masked(true) } else { state };
             state.default_value(initial)
         });
-        let center = center.clone();
-        let plugin_id = plugin_id.to_string();
+        let center = self.center.clone();
+        let plugin_id = self.plugin_id.clone();
         let event_id = node_id.to_string();
         let values = self.values.clone();
         let subscription = cx.subscribe(&entity, move |entity, event: &InputEvent, cx| {
@@ -844,8 +889,6 @@ impl PluginInputCache {
 
     fn textarea_entity(
         &mut self,
-        center: &Entity<PluginCenter>,
-        plugin_id: &str,
         node_id: &str,
         seed: InputSeed<'_>,
         window: &mut Window,
@@ -878,8 +921,8 @@ impl PluginInputCache {
                 .default_value(initial)
                 .rows(rows)
         });
-        let center = center.clone();
-        let plugin_id = plugin_id.to_string();
+        let center = self.center.clone();
+        let plugin_id = self.plugin_id.clone();
         let event_id = node_id.to_string();
         let values = self.textarea_values.clone();
         let subscription = cx.subscribe(&entity, move |entity, event: &InputEvent, cx| {
@@ -905,6 +948,141 @@ impl PluginInputCache {
         self.textareas.insert(node_id.to_string(), entity.clone());
         entity
     }
+
+    fn select_entity(
+        &mut self,
+        node_id: &str,
+        options: &[ViewSelectOption],
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SelectState<SearchableVec<PluginSelectItem>>> {
+        let signature = select_signature(options);
+        if let Some(entity) = self.selects.get(node_id) {
+            if self.select_signatures.get(node_id) == Some(&signature) {
+                // 选项没变：只在插件改写选中值时单向同步回实体。
+                let current = entity.read(cx).selected_value().cloned();
+                if current.as_deref() != selected {
+                    match selected {
+                        Some(selected) => {
+                            let value = selected.to_string();
+                            entity.update(cx, |state, cx| {
+                                state.set_selected_value(&value, window, cx);
+                            });
+                        }
+                        None => {
+                            entity
+                                .update(cx, |state, cx| state.set_selected_index(None, window, cx));
+                        }
+                    }
+                }
+                return entity.clone();
+            }
+            // 选项变了：原地换 delegate，保留实体与已有的订阅。
+            let items = SearchableVec::new(PluginSelectItem::from_options(options));
+            entity.update(cx, |state, cx| state.set_items(items, window, cx));
+            if let Some(selected) = selected {
+                let value = selected.to_string();
+                entity.update(cx, |state, cx| state.set_selected_value(&value, window, cx));
+            }
+            self.select_signatures
+                .insert(node_id.to_string(), signature);
+            return entity.clone();
+        }
+        let items = SearchableVec::new(PluginSelectItem::from_options(options));
+        let entity = cx.new(|cx| SelectState::new(items, None, window, cx));
+        if let Some(selected) = selected {
+            let value = selected.to_string();
+            entity.update(cx, |state, cx| state.set_selected_value(&value, window, cx));
+        }
+        let center = self.center.clone();
+        let plugin_id = self.plugin_id.clone();
+        let event_id = node_id.to_string();
+        let subscription = cx.subscribe(
+            &entity,
+            move |_, event: &SelectEvent<SearchableVec<PluginSelectItem>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    center.update(cx, |center, cx| {
+                        center.dispatch(
+                            &plugin_id,
+                            UiEvent::SelectChanged {
+                                id: event_id.clone(),
+                                value: value.clone(),
+                            },
+                            cx,
+                        );
+                    });
+                }
+            },
+        );
+        self.subscriptions.push(subscription);
+        self.select_signatures
+            .insert(node_id.to_string(), signature);
+        self.selects.insert(node_id.to_string(), entity.clone());
+        entity
+    }
+
+    fn slider_entity(
+        &mut self,
+        node_id: &str,
+        seed: SliderSeed,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SliderState> {
+        if let Some(entity) = self.sliders.get(node_id) {
+            let same_spec = self
+                .slider_specs
+                .get(node_id)
+                .is_some_and(|spec| same_slider_spec(spec, &seed));
+            if same_spec {
+                // 插件是权威值：与实体当前值不一致时回写。
+                if entity.read(cx).value() != SliderValue::Single(seed.value) {
+                    entity.update(cx, |state, cx| state.set_value(seed.value, window, cx));
+                }
+                return entity.clone();
+            }
+            // 刻度变了（如插件切换到不同量程）：重建状态并保留订阅。
+            entity.update(cx, |state, cx| {
+                *state = SliderState::new()
+                    .min(seed.min)
+                    .max(seed.max)
+                    .step(seed.step)
+                    .default_value(seed.value);
+                cx.notify();
+            });
+            self.slider_specs.insert(node_id.to_string(), seed);
+            return entity.clone();
+        }
+        let entity = cx.new(|_| {
+            SliderState::new()
+                .min(seed.min)
+                .max(seed.max)
+                .step(seed.step)
+                .default_value(seed.value)
+        });
+        let center = self.center.clone();
+        let plugin_id = self.plugin_id.clone();
+        let event_id = node_id.to_string();
+        let subscription = cx.subscribe(&entity, move |_, event: &SliderEvent, cx| {
+            // 只回传拖动过程中的连续值；`Release` 与最后一次 `Change` 重复。
+            if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                center.update(cx, |center, cx| {
+                    center.dispatch(
+                        &plugin_id,
+                        UiEvent::SliderChanged {
+                            id: event_id.clone(),
+                            value: *value,
+                        },
+                        cx,
+                    );
+                });
+            }
+        });
+        self.subscriptions.push(subscription);
+        self.slider_specs.insert(node_id.to_string(), seed);
+        self.sliders.insert(node_id.to_string(), entity.clone());
+        entity
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +1095,8 @@ pub struct PluginPageView {
     center: Entity<PluginCenter>,
     registry: WidgetRegistry,
     cache: PluginInputCache,
+    /// 上一次渲染时的插件中心代次（启停 / 重载 / 重扫会 bump）。
+    last_revision: u64,
     _center_observation: Subscription,
 }
 
@@ -929,11 +1109,13 @@ impl PluginPageView {
     ) -> Self {
         let registry = center.read(cx).registry().clone();
         let observation = cx.observe(&center, |_, _, cx| cx.notify());
+        let plugin_id = plugin_id.into();
         Self {
-            plugin_id: plugin_id.into(),
+            cache: PluginInputCache::new(center.clone(), plugin_id.clone()),
+            plugin_id,
             center,
             registry,
-            cache: PluginInputCache::new(),
+            last_revision: 0,
             _center_observation: observation,
         }
     }
@@ -946,9 +1128,20 @@ impl PluginPageView {
             center.update(cx, |center, cx| center.dispatch(&plugin_id, event, cx));
         })
     }
+
+    /// 插件启停 / 重载 / 重扫后清空动效状态。
+    ///
+    /// 这些操作都会 bump 插件中心代次；旧视图里的显隐进度与过渡代次已经
+    /// 没有意义，留着只会在重新显示时续上半截动画（「游魂动画」）。
+    fn sync_revision(&mut self, revision: u64) {
+        if revision != self.last_revision {
+            self.cache.view_state.clear();
+            self.last_revision = revision;
+        }
+    }
 }
 
-impl PluginInputHost for PluginPageView {
+impl PluginViewHost for PluginPageView {
     fn input_entity(
         &mut self,
         node_id: &str,
@@ -956,8 +1149,7 @@ impl PluginInputHost for PluginPageView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<InputState> {
-        self.cache
-            .input_entity(&self.center, &self.plugin_id, node_id, seed, window, cx)
+        self.cache.input_entity(node_id, seed, window, cx)
     }
 
     fn textarea_entity(
@@ -967,8 +1159,57 @@ impl PluginInputHost for PluginPageView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<TextareaState> {
+        self.cache.textarea_entity(node_id, seed, window, cx)
+    }
+
+    fn select_entity(
+        &mut self,
+        node_id: &str,
+        options: &[ViewSelectOption],
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SelectState<SearchableVec<PluginSelectItem>>> {
         self.cache
-            .textarea_entity(&self.center, &self.plugin_id, node_id, seed, window, cx)
+            .select_entity(node_id, options, selected, window, cx)
+    }
+
+    fn slider_entity(
+        &mut self,
+        node_id: &str,
+        seed: SliderSeed,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SliderState> {
+        self.cache.slider_entity(node_id, seed, window, cx)
+    }
+
+    fn presence_frame(
+        &mut self,
+        node_id: &str,
+        visible: bool,
+        motion_enabled: bool,
+        now: Instant,
+    ) -> PresenceFrame {
+        // 按 `(plugin_id, node_id)` 索引：同一插件的主卡片与侧栏共用 id 空间，
+        // 跨插件更不会互相顶掉动画状态。
+        let key = format!("{}:{node_id}", self.plugin_id);
+        self.cache
+            .view_state
+            .presence_frame(&key, visible, motion_enabled, now)
+    }
+
+    fn transition_generation(&mut self, path: &str, key: &str) -> u64 {
+        let scoped = format!("{}:{path}", self.plugin_id);
+        self.cache.view_state.transition_generation(&scoped, key)
+    }
+
+    fn begin_view_frame(&mut self) {
+        self.cache.view_state.begin_frame();
+    }
+
+    fn end_view_frame(&mut self) {
+        self.cache.view_state.end_frame();
     }
 }
 
@@ -998,6 +1239,12 @@ impl Render for PluginPageView {
                 !center.reduce_motion(cx),
             )
         };
+        // 启停 / 重载 / 重扫 bump 代次 → 清空动效状态；后端暂时给不出视图时
+        // 也顺手清掉，避免重新启用后旧进度被续上（「游魂动画」）。
+        self.sync_revision(revision);
+        if view.is_none() {
+            self.cache.view_state.clear();
+        }
         let palette = palette_from_app(cx);
         // 注册表很小（首批两个槽），复制一份让 `ctx` 与 `&mut self`（输入框缓存）
         // 不再互相借用。
@@ -1131,6 +1378,8 @@ pub struct PluginSidebarView {
     center: Entity<PluginCenter>,
     registry: WidgetRegistry,
     cache: PluginInputCache,
+    /// 上一次渲染时的插件中心代次（启停 / 重载 / 重扫会 bump）。
+    last_revision: u64,
     _center_observation: Subscription,
 }
 
@@ -1143,11 +1392,13 @@ impl PluginSidebarView {
     ) -> Self {
         let registry = center.read(cx).registry().clone();
         let observation = cx.observe(&center, |_, _, cx| cx.notify());
+        let plugin_id = plugin_id.into();
         Self {
-            plugin_id: plugin_id.into(),
+            cache: PluginInputCache::new(center.clone(), plugin_id.clone()),
+            plugin_id,
             center,
             registry,
-            cache: PluginInputCache::new(),
+            last_revision: 0,
             _center_observation: observation,
         }
     }
@@ -1162,7 +1413,17 @@ impl PluginSidebarView {
     }
 }
 
-impl PluginInputHost for PluginSidebarView {
+impl PluginSidebarView {
+    /// 插件启停 / 重载 / 重扫后清空动效状态（同主卡片）。
+    fn sync_revision(&mut self, revision: u64) {
+        if revision != self.last_revision {
+            self.cache.view_state.clear();
+            self.last_revision = revision;
+        }
+    }
+}
+
+impl PluginViewHost for PluginSidebarView {
     fn input_entity(
         &mut self,
         node_id: &str,
@@ -1170,8 +1431,7 @@ impl PluginInputHost for PluginSidebarView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<InputState> {
-        self.cache
-            .input_entity(&self.center, &self.plugin_id, node_id, seed, window, cx)
+        self.cache.input_entity(node_id, seed, window, cx)
     }
 
     fn textarea_entity(
@@ -1181,8 +1441,55 @@ impl PluginInputHost for PluginSidebarView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<TextareaState> {
+        self.cache.textarea_entity(node_id, seed, window, cx)
+    }
+
+    fn select_entity(
+        &mut self,
+        node_id: &str,
+        options: &[ViewSelectOption],
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SelectState<SearchableVec<PluginSelectItem>>> {
         self.cache
-            .textarea_entity(&self.center, &self.plugin_id, node_id, seed, window, cx)
+            .select_entity(node_id, options, selected, window, cx)
+    }
+
+    fn slider_entity(
+        &mut self,
+        node_id: &str,
+        seed: SliderSeed,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SliderState> {
+        self.cache.slider_entity(node_id, seed, window, cx)
+    }
+
+    fn presence_frame(
+        &mut self,
+        node_id: &str,
+        visible: bool,
+        motion_enabled: bool,
+        now: Instant,
+    ) -> PresenceFrame {
+        let key = format!("{}:{node_id}", self.plugin_id);
+        self.cache
+            .view_state
+            .presence_frame(&key, visible, motion_enabled, now)
+    }
+
+    fn transition_generation(&mut self, path: &str, key: &str) -> u64 {
+        let scoped = format!("{}:{path}", self.plugin_id);
+        self.cache.view_state.transition_generation(&scoped, key)
+    }
+
+    fn begin_view_frame(&mut self) {
+        self.cache.view_state.begin_frame();
+    }
+
+    fn end_view_frame(&mut self) {
+        self.cache.view_state.end_frame();
     }
 }
 
@@ -1205,6 +1512,12 @@ impl Render for PluginSidebarView {
             self.emitter(),
         );
         let sidebar_view = view.as_ref().and_then(|view| split_page(view).0.cloned());
+        self.sync_revision(revision);
+        if sidebar_view.is_none() {
+            // 插件没有侧栏（或视图整体消失）时不会走 `render_view`，显隐缓存
+            // 也就没有「本帧结算」的机会，这里直接清空防止残留。
+            self.cache.view_state.clear();
+        }
         let body = match sidebar_view {
             Some(sidebar) => render_view(&sidebar, &ctx, self, window, cx),
             None => div()

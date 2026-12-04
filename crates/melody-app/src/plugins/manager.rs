@@ -30,9 +30,9 @@ use melody_core::{
     },
 };
 use melody_plugin_api::{
-    ButtonStyle, ColorToken, DrawCmd, ListItem, PluginManifest, Point, SettingField, SettingValue,
-    SettingsSchema, SettingsValues, Spacing, StackAlign, TextSize, TextStyle, TextWeight, UiEvent,
-    ViewNode,
+    ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem, PluginManifest, Point, SettingField,
+    SettingValue, SettingsSchema, SettingsValues, Spacing, StackAlign, StackJustify, TextSize,
+    TextStyle, TextWeight, UiEvent, ViewNode,
 };
 
 /// 内置示范后端的标识。
@@ -506,10 +506,13 @@ fn fault_view(reason: &str) -> ViewNode {
     ViewNode::VStack {
         gap: Spacing::Sm,
         align: StackAlign::Start,
+        justify: StackJustify::Start,
         children: vec![
             ViewNode::HStack {
                 gap: Spacing::Xs,
                 align: StackAlign::Center,
+                justify: StackJustify::Start,
+                wrap: false,
                 children: vec![
                     ViewNode::Icon {
                         name: "triangle-alert".to_string(),
@@ -715,6 +718,8 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
         ViewNode::HStack {
             gap: Spacing::Sm,
             align: StackAlign::Center,
+            justify: StackJustify::Start,
+            wrap: true,
             children: vec![
                 ViewNode::Icon {
                     name: "puzzle".to_string(),
@@ -760,6 +765,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
             child: Box::new(ViewNode::VStack {
                 gap: Spacing::Xs,
                 align: StackAlign::Start,
+                justify: StackJustify::Start,
                 children: manifest
                     .settings
                     .iter()
@@ -785,16 +791,23 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
         child: Box::new(ViewNode::VStack {
             gap: Spacing::Sm,
             align: StackAlign::Start,
+            justify: StackJustify::Start,
             children: vec![
                 ViewNode::HStack {
                     gap: Spacing::Sm,
                     align: StackAlign::Center,
+                    justify: StackJustify::Start,
+                    wrap: false,
                     children: vec![
                         ViewNode::Button {
                             id: DEMO_CLICK_BUTTON.to_string(),
                             label: "点我 +1".to_string(),
                             style: ButtonStyle::Primary,
                             disabled: false,
+                            icon: Some("sparkles".to_string()),
+                            tooltip: None,
+                            loading: false,
+                            size: ControlSize::Sm,
                         },
                         ViewNode::Text {
                             content: format!("已点击 {} 次", state.clicks),
@@ -832,6 +845,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
         child: Box::new(ViewNode::VStack {
             gap: Spacing::Sm,
             align: StackAlign::Stretch,
+            justify: StackJustify::Start,
             children: vec![
                 ViewNode::Widget {
                     kind: "markdown-preview".to_string(),
@@ -857,6 +871,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
         child: Box::new(ViewNode::VStack {
             gap: Spacing::Xs,
             align: StackAlign::Stretch,
+            justify: StackJustify::Start,
             children: vec![
                 ViewNode::Canvas {
                     id: DEMO_CANVAS.to_string(),
@@ -901,6 +916,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
     ViewNode::VStack {
         gap: Spacing::Lg,
         align: StackAlign::Stretch,
+        justify: StackJustify::Start,
         children,
     }
 }

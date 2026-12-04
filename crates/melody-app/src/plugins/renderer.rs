@@ -11,18 +11,34 @@
 //!    `canvas()` 硬件加速矢量绘制，并把命中的 `hit_id` 回传成
 //!    [`UiEvent::CanvasClick`]。
 //!
-//! 渲染器本身无状态：输入框实体、事件回调与主题快照都由调用方通过
-//! [`PluginInputHost`] / [`ViewRenderContext`] 注入，因此同一棵树可以同时被插件
+//! 渲染器本身不持有跨帧状态：输入框 / 下拉框 / 滑块实体、显隐与过渡代次都
+//! 由调用方通过 [`PluginViewHost`] 注入（[`PluginViewState`] 是默认实现），
+//! 事件回调与主题快照走 [`ViewRenderContext`]，因此同一棵树可以同时被插件
 //! 页面与设置页复用。
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+    time::Instant,
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    accordion::Accordion,
+    alert::{Alert, AlertVariant},
+    avatar::Avatar,
+    breadcrumb::{Breadcrumb, BreadcrumbItem as KitBreadcrumbItem},
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
+    pagination::Pagination,
     progress::Progress,
+    searchable_list::{SearchableListItem, SearchableVec},
+    select::{Select, SelectState},
+    skeleton::Skeleton,
+    slider::{Slider, SliderState},
     switch::Switch,
     tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _,
@@ -32,8 +48,15 @@ use gpui_kit::prelude::{
 };
 use gpui_kit::*;
 use melody_plugin_api::{
-    canvas_click_event, ButtonStyle, ColorToken, DrawCmd, ListItem, Point as ApiPoint, Spacing,
-    StackAlign, TextAlign, TextSize, TextWeight, TreeNode, UiEvent, ViewNode,
+    canvas_click_event, AccordionItem as ApiAccordionItem, BreadcrumbItem as ApiBreadcrumbItem,
+    ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem, Point as ApiPoint, RadiusToken,
+    Spacing, StackAlign, StackJustify, TextAlign, TextSize, TextWeight, TransitionKind, TreeNode,
+    UiEvent, ViewNode, ViewSelectOption, MAX_AVATAR_SIZE, MAX_GRID_COLUMNS, MAX_LAYOUT_DIMENSION,
+};
+
+use crate::motion::{
+    animated_enter_directional, animated_fade, presence_offset, presence_opacity, transition_id,
+    MotionDirection, PresenceTransition, DURATION_STANDARD,
 };
 
 /// 画布点击的命中容差（逻辑像素）：细线也要点得中。
@@ -72,6 +95,12 @@ const TREE_CHEVRON_WIDTH: f32 = 13.;
 const ROW_SELECTED_ALPHA: f32 = 0.10;
 /// 树 / 列表行的悬停高亮透明度。
 const ROW_HOVER_ALPHA: f32 = 0.05;
+/// 模态框遮罩的透明度（叠加在主题前景色上，深浅两套主题都自然）。
+const MODAL_SCRIM_ALPHA: f32 = 0.35;
+/// 模态框卡片宽度。
+const MODAL_CARD_WIDTH: Pixels = px(520.);
+/// 表格内部滚动的最大高度（超过后表头固定在顶部、行内滚动）。
+const TABLE_MAX_HEIGHT: Pixels = px(320.);
 
 // ---------------------------------------------------------------------------
 // ColorToken → 主题映射
@@ -1057,11 +1086,196 @@ pub struct InputSeed<'a> {
     pub rows: Option<u32>,
 }
 
-/// 输入框实体缓存。
+/// 滑块的初始参数（插件提交的权威值 + 刻度）。
+#[derive(Clone, Copy, Debug)]
+pub struct SliderSeed {
+    /// 当前值（插件的权威值）。
+    pub value: f32,
+    /// 最小值。
+    pub min: f32,
+    /// 最大值。
+    pub max: f32,
+    /// 步长。
+    pub step: f32,
+}
+
+/// 下拉框的一个选项。
 ///
-/// 输入框是 GPUI 的持久实体，不能每次渲染重建；渲染器通过这个 trait 向宿主
-/// 索取（并在值被插件改写时同步）。插件页面与设置页各自持有一份缓存。
-pub trait PluginInputHost {
+/// 协议层的 [`ViewSelectOption`] 是纯数据；gpui-kit 的 `Select` 需要一个
+/// 实现了 [`SearchableListItem`] 的类型，这里做一层轻量适配（值即协议 `value`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSelectItem {
+    /// 选项值。
+    pub value: String,
+    /// 展示文案。
+    pub label: String,
+}
+
+impl PluginSelectItem {
+    /// 由协议选项批量构造。
+    pub fn from_options(options: &[ViewSelectOption]) -> Vec<Self> {
+        options
+            .iter()
+            .map(|option| Self {
+                value: option.value.clone(),
+                label: option.label.clone(),
+            })
+            .collect()
+    }
+}
+
+impl SearchableListItem for PluginSelectItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        SharedString::from(self.label.clone())
+    }
+
+    fn value(&self) -> &String {
+        &self.value
+    }
+}
+
+/// `Presence` 节点在当前帧的采样结果。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresenceFrame {
+    /// 是否仍需要挂载（渐出未播完前保持 `true`）。
+    pub mounted: bool,
+    /// 显隐进度（`0.0` 收起，`1.0` 展开）。
+    pub progress: f32,
+    /// 是否还需要下一帧（播完即为 `false`，空闲零调度）。
+    pub running: bool,
+}
+
+/// 一个显隐节点的宿主状态。
+#[derive(Debug)]
+struct PresenceEntry {
+    transition: PresenceTransition,
+    /// 本帧是否在视图树里出现过（未出现的条目在帧末回收）。
+    seen: bool,
+}
+
+/// 一个声明式过渡位置的宿主状态。
+#[derive(Debug)]
+struct TransitionEntry {
+    key: String,
+    generation: u64,
+    seen: bool,
+}
+
+/// 宿主托管的插件视图动效状态。
+///
+/// 插件是**无状态**的：它只提交「`visible` 是什么」「`key` 是什么」，真正的
+/// 双向显隐、渐出后卸载与入场代次由宿主记住。缓存按 `(plugin_id, node_id)`
+/// 与渲染路径分别索引，视图树里消失的条目在 [`Self::end_view_frame`] 回收，
+/// 插件停用 / 卸载时随视图实体一起销毁，不会留下游魂动画。
+#[derive(Debug, Default)]
+pub struct PluginViewState {
+    presences: HashMap<String, PresenceEntry>,
+    transitions: HashMap<String, TransitionEntry>,
+    /// 过渡代次全局自增：只在某个位置的 `key` 真正变化时递增。
+    generation: u64,
+}
+
+impl PluginViewState {
+    /// 空状态。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 清空全部缓存（插件停用 / 卸载 / 重载时调用）。
+    pub fn clear(&mut self) {
+        self.presences.clear();
+        self.transitions.clear();
+    }
+
+    /// 标记新一帧开始：所有条目先视为「本帧未出现」。
+    pub fn begin_frame(&mut self) {
+        for entry in self.presences.values_mut() {
+            entry.seen = false;
+        }
+        for entry in self.transitions.values_mut() {
+            entry.seen = false;
+        }
+    }
+
+    /// 结算一帧：回收本帧未出现的条目（视图树已变化的节点不再占内存）。
+    pub fn end_frame(&mut self) {
+        self.presences.retain(|_, entry| entry.seen);
+        self.transitions.retain(|_, entry| entry.seen);
+    }
+
+    /// 采样一个 `Presence` 节点。
+    ///
+    /// 首次出现时按当前可见性静止落位：已经在页面上的内容不会莫名其妙地
+    /// 重新播一遍入场；之后的 `visible` 翻转才驱动渐入 / 渐出。
+    pub fn presence_frame(
+        &mut self,
+        node_id: &str,
+        visible: bool,
+        motion_enabled: bool,
+        now: Instant,
+    ) -> PresenceFrame {
+        let entry = self
+            .presences
+            .entry(node_id.to_string())
+            .or_insert_with(|| PresenceEntry {
+                transition: PresenceTransition::new(visible, DURATION_STANDARD),
+                seen: true,
+            });
+        entry.seen = true;
+        entry.transition.set_open(visible, now, !motion_enabled);
+        PresenceFrame {
+            mounted: entry.transition.is_mounted(now),
+            progress: entry.transition.progress(now),
+            running: entry.transition.is_running(now),
+        }
+    }
+
+    /// 取某个渲染路径上 `Transition` 的代次；`key` 变化时自增以重播入场。
+    pub fn transition_generation(&mut self, path: &str, key: &str) -> u64 {
+        if let Some(entry) = self.transitions.get_mut(path) {
+            if entry.key != key {
+                self.generation = self.generation.wrapping_add(1);
+                entry.key = key.to_string();
+                entry.generation = self.generation;
+            }
+            entry.seen = true;
+            entry.generation
+        } else {
+            self.generation = self.generation.wrapping_add(1);
+            let generation = self.generation;
+            self.transitions.insert(
+                path.to_string(),
+                TransitionEntry {
+                    key: key.to_string(),
+                    generation,
+                    seen: true,
+                },
+            );
+            generation
+        }
+    }
+
+    /// 已缓存的显隐节点数（单测 / 诊断用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn presence_count(&self) -> usize {
+        self.presences.len()
+    }
+
+    /// 已缓存的过渡位置数（单测 / 诊断用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn transition_count(&self) -> usize {
+        self.transitions.len()
+    }
+}
+
+/// 输入框实体与视图动效状态缓存。
+///
+/// 输入框 / 下拉框 / 滑块是 GPUI 的持久实体，不能每次渲染重建；动效状态也
+/// 必须跨帧存活。渲染器通过这个 trait 向宿主索取（并在值被插件改写时同步），
+/// 插件页面与插件侧栏各自持有一份缓存，互不干扰。
+pub trait PluginViewHost {
     /// 取得（必要时创建）某个节点 id 对应的输入框实体。
     fn input_entity(
         &mut self,
@@ -1079,6 +1293,43 @@ pub trait PluginInputHost {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<TextareaState>;
+
+    /// 取得（必要时创建）某个节点 id 对应的下拉框实体。
+    fn select_entity(
+        &mut self,
+        node_id: &str,
+        options: &[ViewSelectOption],
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SelectState<SearchableVec<PluginSelectItem>>>;
+
+    /// 取得（必要时创建）某个节点 id 对应的滑块实体。
+    fn slider_entity(
+        &mut self,
+        node_id: &str,
+        seed: SliderSeed,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SliderState>;
+
+    /// 采样一个显隐节点。
+    fn presence_frame(
+        &mut self,
+        node_id: &str,
+        visible: bool,
+        motion_enabled: bool,
+        now: Instant,
+    ) -> PresenceFrame;
+
+    /// 取某个渲染路径上过渡节点的代次。
+    fn transition_generation(&mut self, path: &str, key: &str) -> u64;
+
+    /// 渲染一帧开始。
+    fn begin_view_frame(&mut self);
+
+    /// 渲染一帧结束。
+    fn end_view_frame(&mut self);
 }
 
 /// UI 事件回传闭包（插件页面把 `UiEvent` 转成 `PluginHost::dispatch`）。
@@ -1099,10 +1350,49 @@ pub struct ViewRenderContext<'a> {
 /// 把一棵 [`ViewNode`] 树渲染成原生元素。
 ///
 /// 调用方必须先做一次 [`ViewNode::validate`]（宿主在插件管理器里已经做过）。
+/// 这里同时是「一帧」的边界：[`PluginViewHost::begin_view_frame`] /
+/// [`PluginViewHost::end_view_frame`] 负责回收视图树里已消失的动效状态。
 pub fn render_view(
     node: &ViewNode,
     ctx: &ViewRenderContext<'_>,
-    host: &mut dyn PluginInputHost,
+    host: &mut dyn PluginViewHost,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    host.begin_view_frame();
+    let rendered = render_view_at(node, "", ctx, host, window, cx);
+    host.end_view_frame();
+    rendered
+}
+
+/// 递归渲染的路径片段：`Transition` 没有 id，用树内位置作为稳定身份。
+fn child_path(path: &str, index: usize) -> String {
+    format!("{path}/{index}")
+}
+
+/// 批量渲染子节点，并给每个子节点附上它在树里的位置。
+fn render_children(
+    children: &[ViewNode],
+    path: &str,
+    ctx: &ViewRenderContext<'_>,
+    host: &mut dyn PluginViewHost,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    children
+        .iter()
+        .enumerate()
+        .map(|(index, child)| {
+            render_view_at(child, &child_path(path, index), ctx, host, window, cx)
+        })
+        .collect()
+}
+
+fn render_view_at(
+    node: &ViewNode,
+    path: &str,
+    ctx: &ViewRenderContext<'_>,
+    host: &mut dyn PluginViewHost,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1111,28 +1401,33 @@ pub fn render_view(
         ViewNode::VStack {
             gap,
             align,
+            justify,
             children,
         } => {
             let mut stack = v_flex().w_full().gap(px(gap.value()));
             stack = apply_align(stack, *align);
+            stack = apply_justify(stack, *justify);
             stack
-                .children(
-                    children
-                        .iter()
-                        .map(|child| render_view(child, ctx, host, window, cx)),
-                )
+                .children(render_children(children, path, ctx, host, window, cx))
                 .into_any_element()
         }
         ViewNode::HStack {
             gap,
             align,
+            justify,
+            wrap,
             children,
         } => {
             let mut stack = h_flex().w_full().gap(px(gap.value()));
             stack = apply_align(stack, *align);
+            stack = apply_justify(stack, *justify);
+            if *wrap {
+                stack = stack.flex_wrap();
+            }
             stack
-                .children(children.iter().map(|child| {
-                    let rendered = render_view(child, ctx, host, window, cx);
+                .children(children.iter().enumerate().map(|(index, child)| {
+                    let rendered =
+                        render_view_at(child, &child_path(path, index), ctx, host, window, cx);
                     // 「输入框 / 文本 + 紧致控件」并排时，前者占满剩余宽度、后者贴右；
                     // 其余控件（Button / Badge / Icon / Switch）保持自然宽度不被拉伸。
                     match child {
@@ -1144,6 +1439,65 @@ pub fn render_view(
                 }))
                 .into_any_element()
         }
+        // 弹性占位：在 `HStack` / `VStack` 里吃掉剩余空间。
+        ViewNode::Spacer => div().flex_1().into_any_element(),
+        ViewNode::Grid {
+            columns,
+            gap,
+            children,
+        } => render_grid(*columns, *gap, children, path, ctx, host, window, cx),
+        ViewNode::Box {
+            id,
+            padding,
+            radius,
+            background,
+            border,
+            max_width,
+            clickable,
+            child,
+        } => {
+            let mut container = v_flex()
+                .w_full()
+                .p(px(padding.value()))
+                .rounded(radius_value(*radius));
+            if let Some(background) = background {
+                container = container.bg(token_color(*background, palette));
+            }
+            if let Some(border) = border {
+                container = container
+                    .border_1()
+                    .border_color(token_color(*border, palette));
+            }
+            if let Some(max_width) = max_width {
+                container = container
+                    .max_w(px(max_width.clamp(0.0, MAX_LAYOUT_DIMENSION)))
+                    .mx_auto();
+            }
+            let inner = render_view_at(child, &child_path(path, 0), ctx, host, window, cx);
+            match (*clickable, id) {
+                (true, Some(id)) => {
+                    let on_event = ctx.on_event.clone();
+                    let event_id = id.clone();
+                    let hover_border = palette.primary.alpha(0.45);
+                    container
+                        .id(SharedString::from(format!("plugin-box-{id}")))
+                        .cursor_pointer()
+                        .hover(move |style| style.border_color(hover_border))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            on_event(
+                                UiEvent::BoxClick {
+                                    id: event_id.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(inner)
+                        .into_any_element()
+                }
+                _ => container.child(inner).into_any_element(),
+            }
+        }
         ViewNode::Split {
             first,
             second,
@@ -1154,18 +1508,22 @@ pub fn render_view(
                 .w_full()
                 .items_stretch()
                 .gap(px(Spacing::Md.value()))
-                .child(
-                    div()
-                        .w(relative(ratio))
-                        .min_w_0()
-                        .child(render_view(first, ctx, host, window, cx)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(render_view(second, ctx, host, window, cx)),
-                )
+                .child(div().w(relative(ratio)).min_w_0().child(render_view_at(
+                    first,
+                    &child_path(path, 0),
+                    ctx,
+                    host,
+                    window,
+                    cx,
+                )))
+                .child(div().flex_1().min_w_0().child(render_view_at(
+                    second,
+                    &child_path(path, 1),
+                    ctx,
+                    host,
+                    window,
+                    cx,
+                )))
                 .into_any_element()
         }
         // `.id()` 让容器变成有状态的 `Stateful<Div>`，因为 GPUI 只把
@@ -1174,7 +1532,14 @@ pub fn render_view(
             .id("plugin-scroll")
             .w_full()
             .overflow_y_scroll()
-            .child(render_view(child, ctx, host, window, cx))
+            .child(render_view_at(
+                child,
+                &child_path(path, 0),
+                ctx,
+                host,
+                window,
+                cx,
+            ))
             .into_any_element(),
         ViewNode::Card { title, child } => {
             let mut container = v_flex()
@@ -1195,7 +1560,14 @@ pub fn render_view(
                 );
             }
             container
-                .child(render_view(child, ctx, host, window, cx))
+                .child(render_view_at(
+                    child,
+                    &child_path(path, 0),
+                    ctx,
+                    host,
+                    window,
+                    cx,
+                ))
                 .into_any_element()
         }
         ViewNode::Divider => div()
@@ -1286,14 +1658,33 @@ pub fn render_view(
             label,
             style,
             disabled,
+            icon,
+            tooltip,
+            loading,
+            size,
         } => {
+            // `flex_shrink_0` 防止并排时被挤压缩变形。
             let mut button = Button::new(SharedString::from(format!("plugin-btn-{id}")))
-                // 与 `Input`（已用 `.small()`）保持同一 28px 视觉高度，
-                // `flex_shrink_0` 防止并排时被挤压缩变形。
-                .small()
                 .flex_shrink_0()
-                .label(label.clone())
-                .disabled(*disabled);
+                // 加载态同时禁用点击：避免重复提交。
+                .disabled(*disabled || *loading)
+                .loading(*loading);
+            // 纯图标按钮（`label` 为空）只挂图标；两者都空时协议层已拒绝，
+            // 这里兜底成空文案按钮而不是 panic。
+            if !label.is_empty() {
+                button = button.label(label.clone());
+            }
+            if let Some(icon) = icon {
+                button = button.icon(icon_for_name(icon));
+            }
+            if let Some(tooltip) = tooltip {
+                button = button.tooltip(tooltip.clone());
+            }
+            button = match size {
+                ControlSize::Sm => button.small(),
+                ControlSize::Md => button,
+                ControlSize::Lg => button.large(),
+            };
             button = match style {
                 ButtonStyle::Primary => button.primary(),
                 ButtonStyle::Secondary => button,
@@ -1431,29 +1822,208 @@ pub fn render_view(
                 .children(rows)
                 .into_any_element()
         }
+        ViewNode::Checkbox {
+            id,
+            label,
+            checked,
+            disabled,
+        } => {
+            let on_event = ctx.on_event.clone();
+            let event_id = id.clone();
+            let checkbox = Checkbox::new(SharedString::from(format!("plugin-checkbox-{id}")))
+                .flex_shrink_0()
+                .label(label.clone())
+                .checked(*checked)
+                .disabled(*disabled)
+                .on_change(move |checked, window, cx| {
+                    on_event(
+                        UiEvent::CheckboxChanged {
+                            id: event_id.clone(),
+                            checked: *checked,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            // 无文案时贴左显示，避免在 `items_center` 的父容器里被拉成整行。
+            div().w_full().child(checkbox).into_any_element()
+        }
+        ViewNode::Select {
+            id,
+            label,
+            placeholder,
+            options,
+            selected,
+            disabled,
+        } => {
+            let state = host.select_entity(id, options, selected.as_deref(), window, cx);
+            let mut select = Select::new(&state);
+            if let Some(placeholder) = placeholder {
+                select = select.placeholder(placeholder.clone());
+            }
+            if *disabled {
+                select = select.disabled(true);
+            }
+            let control = div().w_full().child(select);
+            field_shell(label.as_deref(), None, palette, control.into_any_element())
+        }
+        ViewNode::Slider {
+            id,
+            label,
+            value,
+            min,
+            max,
+            step,
+        } => {
+            let state = host.slider_entity(
+                id,
+                SliderSeed {
+                    value: *value,
+                    min: *min,
+                    max: *max,
+                    step: *step,
+                },
+                window,
+                cx,
+            );
+            // 当前值用固定最小宽度右对齐，拖动时数字不会带着滑块左右跳。
+            let control = h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(Spacing::Sm.value()))
+                .child(div().flex_1().min_w_0().child(Slider::new(&state)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w(px(40.))
+                        .text_size(px(TextSize::Sm.value()))
+                        .text_color(palette.muted)
+                        .text_align(gpui_kit::TextAlign::Right)
+                        .child(slider_text(*value)),
+                );
+            let label = (!label.is_empty()).then_some(label.as_str());
+            field_shell(label, None, palette, control.into_any_element())
+        }
+        ViewNode::Breadcrumb { id, items } => render_breadcrumb(id, items, ctx),
+        ViewNode::Alert {
+            title,
+            description,
+            tone,
+        } => render_alert(title, description.as_deref(), *tone, path),
+        ViewNode::Avatar { name, size } => div()
+            .flex_shrink_0()
+            .child(
+                Avatar::new()
+                    .name(name.clone())
+                    .with_size(px(size.clamp(1.0, MAX_AVATAR_SIZE))),
+            )
+            .into_any_element(),
+        ViewNode::Skeleton {
+            width,
+            height,
+            radius,
+        } => {
+            let height = height.clamp(1.0, MAX_LAYOUT_DIMENSION);
+            let skeleton = Skeleton::new().h(px(height)).rounded(radius_value(*radius));
+            match width {
+                Some(width) => skeleton.w(px(width.clamp(1.0, MAX_LAYOUT_DIMENSION))),
+                None => skeleton.w_full(),
+            }
+            .into_any_element()
+        }
+        ViewNode::Table { headers, rows } => render_table(headers, rows, path, palette),
+        ViewNode::Accordion { id, items } => {
+            render_accordion(id, items, path, ctx, host, window, cx)
+        }
+        ViewNode::Pagination {
+            id,
+            page,
+            page_count,
+        } => {
+            let on_event = ctx.on_event.clone();
+            let event_id = id.clone();
+            div()
+                .w_full()
+                .child(
+                    Pagination::new(SharedString::from(format!("plugin-pagination-{id}")))
+                        .current_page(*page as usize)
+                        .total_pages((*page_count).max(1) as usize)
+                        .on_click(move |page: &usize, window, cx| {
+                            on_event(
+                                UiEvent::PageChanged {
+                                    id: event_id.clone(),
+                                    page: (*page).min(u32::MAX as usize) as u32,
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                )
+                .into_any_element()
+        }
+        ViewNode::Modal {
+            id,
+            open,
+            title,
+            child,
+        } => {
+            if !*open {
+                return div().into_any_element();
+            }
+            render_modal(id, title, child, path, ctx, host, window, cx)
+        }
+        ViewNode::Transition { key, kind, child } => {
+            let generation = host.transition_generation(path, key);
+            let inner = render_view_at(child, &child_path(path, 0), ctx, host, window, cx);
+            let element_id = transition_id("plugin-transition", key, generation);
+            match motion_direction(*kind) {
+                Some(direction) => {
+                    animated_enter_directional(element_id, direction, ctx.motion_enabled, inner)
+                }
+                None => animated_fade(element_id, ctx.motion_enabled, inner),
+            }
+        }
+        ViewNode::Presence { id, visible, child } => {
+            let now = Instant::now();
+            let frame = host.presence_frame(id, *visible, ctx.motion_enabled, now);
+            if frame.running {
+                // 只在动画进行中请求下一帧；播完 `running == false`，空闲零调度。
+                window.request_animation_frame();
+            }
+            if !frame.mounted {
+                // 渐出播完才卸载：这里返回空元素，子节点不再参与布局。
+                return div().into_any_element();
+            }
+            let inner = render_view_at(child, &child_path(path, 0), ctx, host, window, cx);
+            div()
+                .opacity(presence_opacity(frame.progress))
+                .pt(presence_offset(frame.progress))
+                .child(inner)
+                .into_any_element()
+        }
         // 壳层会把 `Page` 拆成「原生侧栏容器 + 主卡片」；这里是单独渲染
         // （例如设置页预览、测试）时的兜底：有侧栏就左右分栏，否则全宽。
-        ViewNode::Page { sidebar, content } => match sidebar {
-            Some(sidebar) => h_flex()
-                .w_full()
-                .items_stretch()
-                .gap(px(Spacing::Md.value()))
-                .child(
-                    div()
-                        .w(PAGE_SIDEBAR_WIDTH)
-                        .flex_shrink_0()
-                        .min_w_0()
-                        .child(render_view(sidebar, ctx, host, window, cx)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(render_view(content, ctx, host, window, cx)),
-                )
-                .into_any_element(),
-            None => render_view(content, ctx, host, window, cx),
-        },
+        ViewNode::Page { sidebar, content } => {
+            match sidebar {
+                Some(sidebar) => h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .gap(px(Spacing::Md.value()))
+                    .child(div().w(PAGE_SIDEBAR_WIDTH).flex_shrink_0().min_w_0().child(
+                        render_view_at(sidebar, &child_path(path, 0), ctx, host, window, cx),
+                    ))
+                    .child(div().flex_1().min_w_0().child(render_view_at(
+                        content,
+                        &child_path(path, 1),
+                        ctx,
+                        host,
+                        window,
+                        cx,
+                    )))
+                    .into_any_element(),
+                None => render_view_at(content, &child_path(path, 0), ctx, host, window, cx),
+            }
+        }
         ViewNode::Widget { kind, id, props } => render_widget(kind, id, props, ctx),
         ViewNode::Canvas {
             id,
@@ -1471,6 +2041,383 @@ fn apply_align(stack: Div, align: StackAlign) -> Div {
         StackAlign::End => stack.items_end(),
         StackAlign::Stretch => stack.items_stretch(),
     }
+}
+
+/// 主轴对齐（`justify-content`）。
+fn apply_justify(stack: Div, justify: StackJustify) -> Div {
+    match justify {
+        StackJustify::Start => stack.justify_start(),
+        StackJustify::Center => stack.justify_center(),
+        StackJustify::End => stack.justify_end(),
+        StackJustify::Between => stack.justify_between(),
+    }
+}
+
+/// 圆角 Token → 逻辑像素。
+fn radius_value(radius: RadiusToken) -> Pixels {
+    px(radius.value())
+}
+
+/// 滑块当前值的展示文案：最多两位小数，避免长浮点刷屏。
+fn slider_text(value: f32) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    format!("{rounded}")
+}
+
+/// 网格需要渲染的单元数：不足一行时补齐到整行。
+///
+/// 补位是关键：最后一行若只放实际子节点，`flex_1` 会把它们拉伸成整行宽度，
+/// 与上一行的列宽对不齐。纯函数，方便单测。
+fn grid_slots(child_count: usize, columns: usize) -> usize {
+    let columns = columns.max(1);
+    if child_count == 0 {
+        return 0;
+    }
+    child_count.div_ceil(columns) * columns
+}
+
+/// `TransitionKind` → 宿主方向性入场原语（`None` 表示原地淡入）。
+fn motion_direction(kind: TransitionKind) -> Option<MotionDirection> {
+    match kind {
+        TransitionKind::Fade => None,
+        TransitionKind::Up => Some(MotionDirection::Up),
+        TransitionKind::Forward => Some(MotionDirection::Forward),
+        TransitionKind::Backward => Some(MotionDirection::Backward),
+    }
+}
+
+/// `ColorToken` → 原生 `Alert` 的语义变体。
+///
+/// `Alert` 只提供 info / success / warning / error 四档；其余强调色按 info
+/// 呈现，颜色仍全部来自主题，不存在插件自定义色值。
+fn alert_variant(tone: ColorToken) -> AlertVariant {
+    match tone {
+        ColorToken::Success => AlertVariant::Success,
+        ColorToken::Warning => AlertVariant::Warning,
+        ColorToken::Danger => AlertVariant::Error,
+        _ => AlertVariant::Info,
+    }
+}
+
+/// 等宽多列网格：按行铺开，最后一行用空占位补齐，列宽严格对齐。
+#[allow(clippy::too_many_arguments)]
+fn render_grid(
+    columns: u8,
+    gap: Spacing,
+    children: &[ViewNode],
+    path: &str,
+    ctx: &ViewRenderContext<'_>,
+    host: &mut dyn PluginViewHost,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let columns = (columns as usize).clamp(1, MAX_GRID_COLUMNS as usize);
+    let slots = grid_slots(children.len(), columns);
+    let gap = px(gap.value());
+    let mut rows = Vec::with_capacity(slots / columns);
+    for row_index in 0..slots / columns {
+        let mut row = h_flex().w_full().items_stretch().gap(gap);
+        for column in 0..columns {
+            let index = row_index * columns + column;
+            let cell = match children.get(index) {
+                Some(child) => {
+                    render_view_at(child, &child_path(path, index), ctx, host, window, cx)
+                }
+                // 补位单元：只为撑住列宽，不产生任何内容。
+                None => div().into_any_element(),
+            };
+            row = row.child(div().flex_1().min_w_0().child(cell));
+        }
+        rows.push(row.into_any_element());
+    }
+    v_flex().w_full().gap(gap).children(rows).into_any_element()
+}
+
+/// 面包屑：末级是当前页（不可点），其余层级点击回传 `BreadcrumbClick`。
+fn render_breadcrumb(
+    id: &str,
+    items: &[ApiBreadcrumbItem],
+    ctx: &ViewRenderContext<'_>,
+) -> AnyElement {
+    let last = items.len().saturating_sub(1);
+    let mut crumb = Breadcrumb::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut entry = KitBreadcrumbItem::new(item.label.clone());
+        if index == last {
+            entry = entry.disabled(true);
+        } else {
+            let on_event = ctx.on_event.clone();
+            let event_id = id.to_string();
+            let item_id = item.id.clone();
+            entry = entry.on_click(move |_: &ClickEvent, window, cx| {
+                on_event(
+                    UiEvent::BreadcrumbClick {
+                        id: event_id.clone(),
+                        item_id: item_id.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+        crumb = crumb.child(entry);
+    }
+    div().w_full().child(crumb).into_any_element()
+}
+
+/// 提示条：颜色走主题语义变体，文案标题 + 说明两行。
+fn render_alert(
+    title: &str,
+    description: Option<&str>,
+    tone: ColorToken,
+    path: &str,
+) -> AnyElement {
+    let id = SharedString::from(format!("plugin-alert-{path}"));
+    // 有说明时标题在上、说明在下；只有一行时直接用标题当正文，避免空行。
+    let (message, heading) = match description {
+        Some(description) => (description.to_string(), Some(title.to_string())),
+        None => (title.to_string(), None),
+    };
+    let mut alert = match alert_variant(tone) {
+        AlertVariant::Success => Alert::success(id, message),
+        AlertVariant::Warning => Alert::warning(id, message),
+        AlertVariant::Error => Alert::error(id, message),
+        _ => Alert::info(id, message),
+    };
+    if let Some(heading) = heading {
+        alert = alert.title(heading);
+    }
+    alert.w_full().into_any_element()
+}
+
+/// 表格：表头 + 数据行，列宽等分，行数多时在内部滚动。
+fn render_table(
+    headers: &[String],
+    rows: &[Vec<String>],
+    path: &str,
+    palette: &TokenPalette,
+) -> AnyElement {
+    if headers.is_empty() {
+        return div()
+            .w_full()
+            .text_size(px(TextSize::Sm.value()))
+            .text_color(palette.muted)
+            .child("表格没有表头")
+            .into_any_element();
+    }
+    let columns = headers.len();
+    let cell_text = |text: &str, color: Hsla, weight: FontWeight| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(TextSize::Sm.value()))
+            .font_weight(weight)
+            .text_color(color)
+            .child(text.to_string())
+            .into_any_element()
+    };
+
+    let mut header = h_flex()
+        .w_full()
+        .items_center()
+        .gap(px(Spacing::Sm.value()))
+        .px(px(Spacing::Sm.value()))
+        .py(px(Spacing::Xs.value()))
+        .border_b_1()
+        .border_color(palette.border);
+    for title in headers {
+        header = header.child(cell_text(title, palette.muted, FontWeight::SEMIBOLD));
+    }
+
+    let mut body = v_flex().w_full();
+    for (index, row) in rows.iter().enumerate() {
+        let mut line = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(Spacing::Sm.value()))
+            .px(px(Spacing::Sm.value()))
+            .py(px(Spacing::Xs.value()));
+        if index > 0 {
+            line = line.border_t_1().border_color(palette.border.alpha(0.6));
+        }
+        for column in 0..columns {
+            // 协议层保证每行列数一致；这里再兜一层，缺列按空串渲染。
+            let text = row.get(column).map(String::as_str).unwrap_or_default();
+            line = line.child(cell_text(text, palette.foreground, FontWeight::NORMAL));
+        }
+        body = body.child(line);
+    }
+
+    v_flex()
+        .id(SharedString::from(format!("plugin-table-{path}")))
+        .w_full()
+        .rounded(CONTROL_RADIUS)
+        .border_1()
+        .border_color(palette.border)
+        .max_h(TABLE_MAX_HEIGHT)
+        .overflow_y_scroll()
+        .child(header)
+        .child(body)
+        .into_any_element()
+}
+
+/// 折叠面板：受控展开态，点击标题回传 `AccordionToggled`。
+#[allow(clippy::too_many_arguments)]
+fn render_accordion(
+    id: &str,
+    items: &[ApiAccordionItem],
+    path: &str,
+    ctx: &ViewRenderContext<'_>,
+    host: &mut dyn PluginViewHost,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let mut accordion = Accordion::new(SharedString::from(format!("plugin-accordion-{id}")));
+    for (index, entry) in items.iter().enumerate() {
+        let content = render_view_at(
+            &entry.content,
+            &child_path(path, index),
+            ctx,
+            host,
+            window,
+            cx,
+        );
+        let title = entry.title.clone();
+        let expanded = entry.expanded;
+        accordion = accordion.item(move |item| {
+            item.title(title)
+                .open(expanded)
+                .child(div().w_full().child(content))
+        });
+    }
+    // `on_toggle_click` 回传的是「结算后的展开集合」；与插件提交的旧状态逐项
+    // 比对，只把真正翻转的条目回传出去（避免同一事件重复派发）。
+    let on_event = ctx.on_event.clone();
+    let event_id = id.to_string();
+    let snapshot: Vec<(String, bool)> = items
+        .iter()
+        .map(|entry| (entry.id.clone(), entry.expanded))
+        .collect();
+    accordion = accordion.on_toggle_click(move |open: &[usize], window, cx| {
+        for (index, (item_id, was_open)) in snapshot.iter().enumerate() {
+            let is_open = open.contains(&index);
+            if is_open != *was_open {
+                on_event(
+                    UiEvent::AccordionToggled {
+                        id: event_id.clone(),
+                        item_id: item_id.clone(),
+                        expanded: is_open,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+    });
+    div().w_full().child(accordion).into_any_element()
+}
+
+/// 模态框：窗口级半透明遮罩 + 居中卡片，点遮罩回传 `ModalClosed`。
+///
+/// 用 `anchored()`（窗口坐标）而不是 `absolute()`：插件视图可能嵌在滚动容器
+/// 深处，`absolute` 只会盖住最近的定位父级；`deferred` 再把它抬到同层最后
+/// 绘制，保证遮罩压住整页内容。
+#[allow(clippy::too_many_arguments)]
+fn render_modal(
+    id: &str,
+    title: &str,
+    child: &ViewNode,
+    path: &str,
+    ctx: &ViewRenderContext<'_>,
+    host: &mut dyn PluginViewHost,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let palette = ctx.palette;
+    let viewport = window.viewport_size();
+    let body = render_view_at(child, &child_path(path, 0), ctx, host, window, cx);
+
+    let close_event = ctx.on_event.clone();
+    let close_id = id.to_string();
+    let close_button_event = ctx.on_event.clone();
+    let close_button_id = id.to_string();
+
+    let card = v_flex()
+        .id(SharedString::from(format!("plugin-modal-card-{id}")))
+        .w(MODAL_CARD_WIDTH)
+        .max_w(relative(0.9))
+        .max_h(relative(0.9))
+        .overflow_y_scroll()
+        .gap(px(Spacing::Md.value()))
+        .p(px(Spacing::Lg.value()))
+        .rounded(CARD_RADIUS)
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .occlude()
+        // 卡片内部点击不能穿透到遮罩，否则点内容也会关窗。
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(Spacing::Sm.value()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(TextSize::Lg.value()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.foreground)
+                        .child(title.to_string()),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("plugin-modal-close-{id}")))
+                        .ghost()
+                        .small()
+                        .icon(IconName::X)
+                        .tooltip("关闭")
+                        .on_click(move |_, window, cx| {
+                            close_button_event(
+                                UiEvent::ModalClosed {
+                                    id: close_button_id.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                ),
+        )
+        .child(body);
+
+    deferred(
+        anchored()
+            .position(point(px(0.), px(0.)))
+            .snap_to_window()
+            .child(
+                div()
+                    .occlude()
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(palette.foreground.alpha(MODAL_SCRIM_ALPHA))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        close_event(
+                            UiEvent::ModalClosed {
+                                id: close_id.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(card),
+            ),
+    )
+    .into_any_element()
 }
 
 fn font_weight(weight: TextWeight) -> FontWeight {
@@ -2351,12 +3298,16 @@ pub fn palette_from_app(cx: &App) -> TokenPalette {
 #[cfg(test)]
 mod tests {
     use super::{
-        hit_test, icon_for_name, parse_inline, parse_markdown, parse_widget_props, token_color,
-        Align, InlineSpan, MarkdownBlock, TokenPalette, WidgetError, WidgetKind, WidgetProps,
-        WidgetRegistry,
+        alert_variant, grid_slots, hit_test, icon_for_name, motion_direction, parse_inline,
+        parse_markdown, parse_widget_props, token_color, Align, InlineSpan, MarkdownBlock,
+        PluginViewState, TokenPalette, WidgetError, WidgetKind, WidgetProps, WidgetRegistry,
     };
     use gpui_kit::assets::IconName;
-    use melody_plugin_api::{ColorToken, DrawCmd, Point};
+    use gpui_kit::component::alert::AlertVariant;
+    use melody_plugin_api::{ColorToken, DrawCmd, Point, TransitionKind};
+    use std::time::{Duration, Instant};
+
+    use crate::motion::MotionDirection;
 
     fn distinct_palette() -> TokenPalette {
         // 九个互不相同的色相：断言「每个 Token 落在自己的槽位」时不会误判。
@@ -2416,6 +3367,8 @@ mod tests {
         let sources = [
             include_str!("renderer.rs"),
             include_str!("pages.rs"),
+            // 示范后端的视图构造：虽然是数据，但同样不能写死色值。
+            include_str!("manager.rs"),
             include_str!("hub.rs"),
             include_str!("install_queue.rs"),
             include_str!("icon_asset.rs"),
@@ -2859,5 +3812,181 @@ mod tests {
         assert_eq!(icon_for_name("book-open"), IconName::BookOpen);
         assert_eq!(icon_for_name("puzzle"), IconName::Puzzle);
         assert_eq!(icon_for_name("not-a-real-icon"), IconName::Puzzle);
+    }
+
+    #[test]
+    fn presence_keeps_mounted_through_fade_out_then_recycles() {
+        let mut state = PluginViewState::new();
+        let start = Instant::now();
+
+        // 首次出现：按当前可见性静止落位，不播入场。
+        state.begin_frame();
+        let visible = state.presence_frame("plugin-node:panel", true, true, start);
+        assert!(visible.mounted);
+        assert!(!visible.running, "静止态不应请求动画帧");
+        assert_eq!(visible.progress, 1.0);
+        state.end_frame();
+        assert_eq!(state.presence_count(), 1);
+
+        // 翻成不可见：立刻开始渐出，渐出期间必须保持挂载。
+        state.begin_frame();
+        let closing = state.presence_frame("plugin-node:panel", false, true, start);
+        assert!(closing.mounted, "渐出未播完不能卸载");
+        assert!(closing.running, "渐出进行中必须请求下一帧");
+
+        // 中途采样：透明度介于 0 与 1 之间。
+        let middle = start + Duration::from_millis(80);
+        state.begin_frame();
+        let midway = state.presence_frame("plugin-node:panel", false, true, middle);
+        assert!(midway.mounted);
+        assert!(
+            midway.progress > 0.0 && midway.progress < 1.0,
+            "中途进度应在 (0, 1) 之间，实际 {}",
+            midway.progress
+        );
+
+        // 播完：卸载且不再请求帧（空闲零 CPU）。
+        let finished = start + Duration::from_millis(400);
+        state.begin_frame();
+        let settled = state.presence_frame("plugin-node:panel", false, true, finished);
+        assert!(!settled.mounted, "渐出播完必须卸载");
+        assert!(!settled.running, "播完不应再请求帧");
+        assert_eq!(settled.progress, 0.0);
+        state.end_frame();
+        assert_eq!(state.presence_count(), 1, "节点还在树里，状态先保留");
+
+        // 节点从视图树里消失：下一帧结算时回收。
+        state.begin_frame();
+        state.end_frame();
+        assert_eq!(state.presence_count(), 0, "消失节点的状态必须回收");
+    }
+
+    #[test]
+    fn presence_reverses_without_jumping_when_reopened_midway() {
+        let mut state = PluginViewState::new();
+        let start = Instant::now();
+        state.begin_frame();
+        let _ = state.presence_frame("n", true, true, start);
+        state.end_frame();
+
+        // 开始渐出，80ms 后又被要求可见：从当前进度折返，不闪回 1.0。
+        state.begin_frame();
+        let _ = state.presence_frame("n", false, true, start);
+        state.end_frame();
+        let middle = start + Duration::from_millis(80);
+        state.begin_frame();
+        let reopened = state.presence_frame("n", true, true, middle);
+        assert!(reopened.progress < 1.0, "折返必须从采样值起跑");
+        assert!(reopened.mounted);
+        state.end_frame();
+    }
+
+    #[test]
+    fn presence_reduce_motion_switches_instantly() {
+        let mut state = PluginViewState::new();
+        let now = Instant::now();
+        state.begin_frame();
+        let _ = state.presence_frame("n", true, false, now);
+        state.end_frame();
+
+        state.begin_frame();
+        let closed = state.presence_frame("n", false, false, now);
+        assert!(!closed.mounted, "reduce_motion 下必须瞬切卸载");
+        assert!(!closed.running, "reduce_motion 下不请求任何帧");
+        state.end_frame();
+    }
+
+    #[test]
+    fn transition_generation_only_bumps_when_the_key_changes() {
+        let mut state = PluginViewState::new();
+        let first = state.transition_generation("/0", "page-a");
+        state.begin_frame();
+        let again = state.transition_generation("/0", "page-a");
+        assert_eq!(first, again, "同一个 key 不能重播入场");
+        state.end_frame();
+
+        // key 变化 → 代次自增，入场重新起跑。
+        state.begin_frame();
+        let next = state.transition_generation("/0", "page-b");
+        assert_ne!(next, first, "key 变化必须换 ElementId 以重播动画");
+        state.end_frame();
+        assert_eq!(state.transition_count(), 1);
+
+        // 位置从视图树消失 → 回收；再出现时是新的代次。
+        state.begin_frame();
+        state.end_frame();
+        assert_eq!(state.transition_count(), 0);
+        let reborn = state.transition_generation("/0", "page-b");
+        assert_ne!(reborn, next);
+    }
+
+    #[test]
+    fn view_state_clears_on_plugin_teardown() {
+        let mut state = PluginViewState::new();
+        let now = Instant::now();
+        state.begin_frame();
+        let _ = state.presence_frame("a", true, true, now);
+        let _ = state.transition_generation("/0", "k");
+        state.end_frame();
+        assert_eq!(state.presence_count(), 1);
+        assert_eq!(state.transition_count(), 1);
+
+        state.clear();
+        assert_eq!(state.presence_count(), 0, "停用/卸载后不能留下游魂状态");
+        assert_eq!(state.transition_count(), 0);
+
+        // 清理后重新出现：按初始可见性落位，不续用旧进度。
+        state.begin_frame();
+        let fresh = state.presence_frame("a", false, true, now);
+        assert!(!fresh.mounted);
+        assert!(!fresh.running);
+        state.end_frame();
+    }
+
+    #[test]
+    fn transition_kind_maps_to_motion_primitives() {
+        assert_eq!(motion_direction(TransitionKind::Fade), None);
+        assert_eq!(
+            motion_direction(TransitionKind::Up),
+            Some(MotionDirection::Up)
+        );
+        assert_eq!(
+            motion_direction(TransitionKind::Forward),
+            Some(MotionDirection::Forward)
+        );
+        assert_eq!(
+            motion_direction(TransitionKind::Backward),
+            Some(MotionDirection::Backward)
+        );
+    }
+
+    #[test]
+    fn grid_slots_pad_incomplete_rows() {
+        // 列数必须是整数倍，最后一行才不会被 flex 拉伸错位。
+        assert_eq!(grid_slots(0, 3), 0);
+        assert_eq!(grid_slots(1, 3), 3);
+        assert_eq!(grid_slots(3, 3), 3);
+        assert_eq!(grid_slots(4, 3), 6);
+        assert_eq!(grid_slots(7, 2), 8);
+        // 列数为 0 时按 1 列兜底（协议层会拒绝，这里防御性处理）。
+        assert_eq!(grid_slots(5, 0), 5);
+    }
+
+    #[test]
+    fn alert_tone_maps_to_semantic_variants() {
+        assert_eq!(alert_variant(ColorToken::Success), AlertVariant::Success);
+        assert_eq!(alert_variant(ColorToken::Warning), AlertVariant::Warning);
+        assert_eq!(alert_variant(ColorToken::Danger), AlertVariant::Error);
+        // 其余强调色统一按 info 呈现，颜色依旧来自主题。
+        for tone in [
+            ColorToken::Foreground,
+            ColorToken::Muted,
+            ColorToken::Primary,
+            ColorToken::Accent,
+            ColorToken::Border,
+            ColorToken::Surface,
+        ] {
+            assert_eq!(alert_variant(tone), AlertVariant::Info);
+        }
     }
 }
