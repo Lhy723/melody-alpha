@@ -2420,6 +2420,8 @@ mod tests {
             include_str!("install_queue.rs"),
             include_str!("icon_asset.rs"),
             include_str!("market_detail.rs"),
+            // Icon Rail 的 `...` 浮层菜单：与插件渲染层同一套颜色纪律。
+            include_str!("../shell/rail_menu.rs"),
         ];
         for source in sources {
             let production = source.split("#[cfg(test)]").next().unwrap_or(source);

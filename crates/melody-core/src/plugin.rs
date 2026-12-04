@@ -574,6 +574,18 @@ pub struct PluginsSettings {
     /// 用户清空后同样回退默认源（见 [`PluginsSettings::marketplace_url`]）。
     #[serde(default = "default_marketplace_url")]
     pub marketplace_url: String,
+    /// 用户自定义的 Icon Rail 插件展示顺序（插件 id 列表，前 → 后 = 上 → 下）。
+    ///
+    /// 空列表表示沿用默认顺序：`navigation.order` → id 字典序。旧版配置没有
+    /// 这个键，`#[serde(default)]` 补齐空列表后行为与旧版本完全一致。
+    #[serde(default)]
+    pub rail_order: Vec<String>,
+    /// 从 Icon Rail 常驻区**取消固定**的插件 id 黑名单。
+    ///
+    /// 用黑名单而不是白名单：新安装 / 新启用的插件默认出现在 Rail 上，
+    /// 旧配置（没有这个键）也天然是「全部固定」。
+    #[serde(default)]
+    pub rail_unpinned: Vec<String>,
 }
 
 impl Default for PluginsSettings {
@@ -583,6 +595,8 @@ impl Default for PluginsSettings {
             disabled: Vec::new(),
             authorized_dirs: BTreeMap::new(),
             marketplace_url: default_marketplace_url(),
+            rail_order: Vec::new(),
+            rail_unpinned: Vec::new(),
         }
     }
 }
@@ -622,6 +636,108 @@ impl PluginsSettings {
     /// 确保插件已禁用。
     pub fn disable(&mut self, plugin_id: &str) -> Result<(), PluginError> {
         self.set_enabled(plugin_id, false)
+    }
+
+    /// 插件是否固定显示在 Icon Rail 常驻区。
+    ///
+    /// 语义是「不在取消固定黑名单里」：新安装 / 新启用的插件默认固定，
+    /// 旧版配置（没有 `rail_unpinned` 键）也天然全部固定。
+    pub fn is_rail_pinned(&self, plugin_id: &str) -> bool {
+        !self.rail_unpinned.iter().any(|id| id == plugin_id)
+    }
+
+    /// 切换插件在 Icon Rail 上的固定状态；非法 id 返回错误。
+    ///
+    /// 幂等：重复固定 / 重复取消固定都不会产生重复条目。
+    pub fn set_rail_pinned(&mut self, plugin_id: &str, pinned: bool) -> Result<(), PluginError> {
+        if !is_valid_plugin_id(plugin_id) {
+            return Err(PluginError::InvalidPluginId(plugin_id.to_string()));
+        }
+        if pinned {
+            self.rail_unpinned.retain(|id| id != plugin_id);
+        } else if !self.rail_unpinned.iter().any(|id| id == plugin_id) {
+            self.rail_unpinned.push(plugin_id.to_string());
+        }
+        Ok(())
+    }
+
+    /// 把 `dragged_id` 移动到 `target_id` 的前 / 后，并写回完整展示顺序。
+    ///
+    /// `ordered_enabled_ids` 是**当前有效**的已启用插件序列（已经按
+    /// [`Self::sort_rail_plugins`] 排好）。写入的 `rail_order` 是这份序列的
+    /// 一次重排：既不会重复，也不会缺失任何已启用插件——避免「只维护固定
+    /// 子集」导致的顺序碎片。
+    ///
+    /// 返回是否真的改变了配置；无效 id、拖到自己、目标不存在或顺序未变化
+    /// 都返回 `false` 且不动配置。
+    pub fn move_rail_plugin(
+        &mut self,
+        ordered_enabled_ids: &[String],
+        dragged_id: &str,
+        target_id: &str,
+        insert_after: bool,
+    ) -> bool {
+        if dragged_id == target_id
+            || !is_valid_plugin_id(dragged_id)
+            || !is_valid_plugin_id(target_id)
+        {
+            return false;
+        }
+        if !ordered_enabled_ids.iter().any(|id| id == dragged_id) {
+            return false;
+        }
+        // 先得到「移除被拖拽项」后的序列；顺手去重，防止上游传入脏数据。
+        let mut order: Vec<String> = Vec::with_capacity(ordered_enabled_ids.len());
+        for id in ordered_enabled_ids {
+            if id != dragged_id && !order.iter().any(|existing| existing == id) {
+                order.push(id.clone());
+            }
+        }
+        let Some(target_index) = order.iter().position(|id| id == target_id) else {
+            return false;
+        };
+        let insert_at = if insert_after {
+            target_index + 1
+        } else {
+            target_index
+        };
+        order.insert(insert_at, dragged_id.to_string());
+        if order == self.rail_order {
+            return false;
+        }
+        self.rail_order = order;
+        true
+    }
+
+    /// 按用户顺序排列任意条目集合。
+    ///
+    /// 排序规则：`rail_order` 里出现过的条目按名次升序排在前面；没有名次的
+    /// 条目按 `default_order_of`（即 `navigation.order`）升序、再按 id 字典序
+    /// 追加到末尾。稳定排序：默认序相同的条目保持传入顺序。
+    pub fn sort_rail_plugins<T>(
+        &self,
+        items: Vec<T>,
+        id_of: impl Fn(&T) -> &str,
+        default_order_of: impl Fn(&T) -> i32,
+    ) -> Vec<T> {
+        let rank: BTreeMap<&str, usize> = self
+            .rail_order
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect();
+        let mut items = items;
+        items.sort_by(
+            |left, right| match (rank.get(id_of(left)), rank.get(id_of(right))) {
+                (Some(left_rank), Some(right_rank)) => left_rank.cmp(right_rank),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => default_order_of(left)
+                    .cmp(&default_order_of(right))
+                    .then_with(|| id_of(left).cmp(id_of(right))),
+            },
+        );
+        items
     }
 
     /// 某个插件的授权目录。
@@ -741,6 +857,12 @@ impl PluginsSettings {
         }
         self.authorized_dirs = authorized;
 
+        // Icon Rail 的展示顺序与取消固定黑名单：去重（保留首次出现）并过滤
+        // 非法 id。允许保留当前未启用的历史 id（用户先排好顺序、后启用插件
+        // 仍能命中名次），排序时只对实际条目查名次，多余的 id 无害。
+        self.rail_order = dedup_valid_plugin_ids(std::mem::take(&mut self.rail_order));
+        self.rail_unpinned = dedup_valid_plugin_ids(std::mem::take(&mut self.rail_unpinned));
+
         // 旧默认源平滑迁移到官方新仓库；自定义第三方源保持原样。
         let marketplace_url = self.marketplace_url.trim().to_string();
         if marketplace_url.is_empty() || marketplace_url == LEGACY_DEFAULT_MARKETPLACE_URL {
@@ -763,8 +885,28 @@ impl PluginsSettings {
         let disabled = self.disabled.len();
         self.disabled.retain(|id| id != plugin_id);
         let authorized = self.authorized_dirs.remove(plugin_id).is_some();
-        self.enabled.len() != enabled || self.disabled.len() != disabled || authorized
+        let rail_order = self.rail_order.len();
+        self.rail_order.retain(|id| id != plugin_id);
+        let rail_unpinned = self.rail_unpinned.len();
+        self.rail_unpinned.retain(|id| id != plugin_id);
+        self.enabled.len() != enabled
+            || self.disabled.len() != disabled
+            || authorized
+            || self.rail_order.len() != rail_order
+            || self.rail_unpinned.len() != rail_unpinned
     }
+}
+
+/// 过滤非法插件 id，并按首次出现顺序去重。
+fn dedup_valid_plugin_ids(ids: Vec<String>) -> Vec<String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut deduped: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if is_valid_plugin_id(&id) && seen.insert(id.clone()) {
+            deduped.push(id);
+        }
+    }
+    deduped
 }
 
 fn normalize_authorized_dir(dir: &Path) -> Option<PathBuf> {
@@ -2893,6 +3035,213 @@ default = true
         assert!(settings.authorized_dirs_for("melody.c").is_empty());
         assert!(!settings.authorized_dirs.contains_key("..bad"));
         Ok(())
+    }
+
+    // ----------------------- Icon Rail 固定与排序 -----------------------
+
+    #[test]
+    fn rail_pin_and_order_defaults_are_backward_compatible() -> TestResult {
+        // 旧版配置完全没有 rail_order / rail_unpinned 两个键。
+        let legacy: PluginsSettings = serde_json::from_str(r#"{"enabled":["melody.notes"]}"#)?;
+        assert!(legacy.rail_order.is_empty());
+        assert!(legacy.rail_unpinned.is_empty());
+        assert!(
+            legacy.is_rail_pinned("melody.notes"),
+            "已启用插件默认全部固定"
+        );
+        assert!(legacy.is_rail_pinned("melody.any"));
+
+        // 完整往返：两个新字段能落盘也能读回。
+        let settings = PluginsSettings {
+            rail_order: vec!["melody.b".to_string(), "melody.a".to_string()],
+            rail_unpinned: vec!["melody.c".to_string()],
+            ..PluginsSettings::default()
+        };
+        let json = serde_json::to_string(&settings)?;
+        let parsed: PluginsSettings = serde_json::from_str(&json)?;
+        assert_eq!(parsed, settings);
+        assert!(!parsed.is_rail_pinned("melody.c"));
+        Ok(())
+    }
+
+    #[test]
+    fn sort_rail_plugins_merges_explicit_order_and_defaults() {
+        // (id, navigation.order)；默认顺序故意与 id 字典序相反，便于断言。
+        fn items() -> Vec<(String, i32)> {
+            vec![
+                ("melody.zeta".to_string(), 300),
+                ("melody.alpha".to_string(), 100),
+                ("melody.beta".to_string(), 200),
+                ("melody.gamma".to_string(), 400),
+            ]
+        }
+        // 具名函数而不是带显式参数标注的闭包：`impl Fn(&T) -> &str` 要求
+        // 高阶生命周期，标注过参数类型的闭包会被固定成单一生命周期。
+        fn id_of(item: &(String, i32)) -> &str {
+            item.0.as_str()
+        }
+        fn order_of(item: &(String, i32)) -> i32 {
+            item.1
+        }
+
+        // 没有自定义顺序：navigation.order 升序。
+        let settings = PluginsSettings::default();
+        let sorted: Vec<String> = settings
+            .sort_rail_plugins(items(), id_of, order_of)
+            .into_iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(
+            sorted,
+            vec!["melody.alpha", "melody.beta", "melody.zeta", "melody.gamma"]
+        );
+
+        // 部分自定义：rail_order 里出现的排前面，其余按默认序追加。
+        let settings = PluginsSettings {
+            rail_order: vec!["melody.gamma".to_string(), "melody.beta".to_string()],
+            ..PluginsSettings::default()
+        };
+        let sorted: Vec<String> = settings
+            .sort_rail_plugins(items(), id_of, order_of)
+            .into_iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(
+            sorted,
+            vec!["melody.gamma", "melody.beta", "melody.alpha", "melody.zeta"]
+        );
+
+        // rail_order 里包含未安装 / 未启用的历史 id：对实际条目无影响。
+        let settings = PluginsSettings {
+            rail_order: vec![
+                "melody.gone".to_string(),
+                "melody.zeta".to_string(),
+                "melody.beta".to_string(),
+            ],
+            ..PluginsSettings::default()
+        };
+        let sorted: Vec<String> = settings
+            .sort_rail_plugins(items(), id_of, order_of)
+            .into_iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(
+            sorted,
+            vec!["melody.zeta", "melody.beta", "melody.alpha", "melody.gamma"]
+        );
+    }
+
+    #[test]
+    fn set_rail_pinned_is_idempotent_and_validates_ids() -> TestResult {
+        let mut settings = PluginsSettings::default();
+        assert!(settings.is_rail_pinned("melody.notes"));
+
+        settings.set_rail_pinned("melody.notes", false)?;
+        assert!(!settings.is_rail_pinned("melody.notes"));
+        assert_eq!(settings.rail_unpinned, vec!["melody.notes".to_string()]);
+
+        // 重复取消固定不会产生重复条目。
+        settings.set_rail_pinned("melody.notes", false)?;
+        assert_eq!(settings.rail_unpinned.len(), 1);
+
+        settings.set_rail_pinned("melody.notes", true)?;
+        assert!(settings.is_rail_pinned("melody.notes"));
+        assert!(settings.rail_unpinned.is_empty());
+
+        // 非法 id：报错且不改配置。
+        assert!(settings.set_rail_pinned("../evil", false).is_err());
+        assert!(settings.rail_unpinned.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn move_rail_plugin_reorders_every_enabled_plugin() {
+        let order: Vec<String> = ["melody.a", "melody.b", "melody.c", "melody.d"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let ids = |settings: &PluginsSettings| settings.rail_order.clone();
+
+        // 下移：把 a 拖到 c 下方。
+        let mut settings = PluginsSettings::default();
+        assert!(settings.move_rail_plugin(&order, "melody.a", "melody.c", true));
+        assert_eq!(
+            ids(&settings),
+            vec!["melody.b", "melody.c", "melody.a", "melody.d"]
+        );
+
+        // 上移：把 d 拖到 b 上方。
+        let mut settings = PluginsSettings::default();
+        assert!(settings.move_rail_plugin(&order, "melody.d", "melody.b", false));
+        assert_eq!(
+            ids(&settings),
+            vec!["melody.a", "melody.d", "melody.b", "melody.c"]
+        );
+
+        // 边界：拖到首位上方 / 末位下方。
+        let mut settings = PluginsSettings::default();
+        assert!(settings.move_rail_plugin(&order, "melody.d", "melody.a", false));
+        assert_eq!(
+            ids(&settings),
+            vec!["melody.d", "melody.a", "melody.b", "melody.c"]
+        );
+        let mut settings = PluginsSettings::default();
+        assert!(settings.move_rail_plugin(&order, "melody.a", "melody.d", true));
+        assert_eq!(
+            ids(&settings),
+            vec!["melody.b", "melody.c", "melody.d", "melody.a"]
+        );
+
+        // 无效输入：不改配置。
+        let mut settings = PluginsSettings::default();
+        assert!(!settings.move_rail_plugin(&order, "melody.a", "melody.a", false));
+        assert!(!settings.move_rail_plugin(&order, "melody.a", "melody.missing", false));
+        assert!(!settings.move_rail_plugin(&order, "../evil", "melody.b", false));
+        assert!(!settings.move_rail_plugin(&order, "melody.b", "../evil", true));
+        assert!(!settings.move_rail_plugin(&order, "melody.not-enabled", "melody.b", true));
+        assert!(settings.rail_order.is_empty());
+
+        // 顺序未变化：返回 false，不写配置。
+        let mut settings = PluginsSettings {
+            rail_order: order.clone(),
+            ..PluginsSettings::default()
+        };
+        assert!(!settings.move_rail_plugin(&order, "melody.b", "melody.a", true));
+        assert_eq!(settings.rail_order, order);
+    }
+
+    #[test]
+    fn normalize_and_forget_clean_rail_records() {
+        let mut settings = PluginsSettings {
+            rail_order: vec![
+                "melody.b".to_string(),
+                "melody.b".to_string(),
+                "melody.a".to_string(),
+                "../bad".to_string(),
+            ],
+            rail_unpinned: vec![
+                "melody.c".to_string(),
+                "melody.c".to_string(),
+                "bad id".to_string(),
+            ],
+            ..PluginsSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(
+            settings.rail_order,
+            vec!["melody.b".to_string(), "melody.a".to_string()],
+            "去重保留首次出现，同时过滤非法 id"
+        );
+        assert_eq!(settings.rail_unpinned, vec!["melody.c".to_string()]);
+
+        // 卸载插件：顺序与黑名单里的记录一并清掉。
+        assert!(settings.forget_plugin("melody.b"));
+        assert!(!settings.rail_order.contains(&"melody.b".to_string()));
+        assert!(settings.forget_plugin("melody.c"));
+        assert!(settings.rail_unpinned.is_empty());
+        // 再忘一次：没有任何记录可删。
+        assert!(!settings.forget_plugin("melody.b"));
+        assert!(!settings.forget_plugin("../bad"));
     }
 
     #[test]

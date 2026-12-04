@@ -419,12 +419,23 @@ impl PluginCenter {
         summaries
     }
 
-    /// 已启用插件的快照。
+    /// 已启用插件的快照（按用户在 Icon Rail 上自定义的顺序）。
+    ///
+    /// 排序规则见 [`melody_core::PluginsSettings::sort_rail_plugins`]：
+    /// `rail_order` 命中的插件按名次排前面，其余按 `navigation.order` → id。
+    /// Icon Rail、`...` 溢出菜单、⌘K 命令目录与启动默认页共用这一份顺序。
     pub fn enabled_summaries(&self, cx: &App) -> Vec<PluginSummary> {
-        self.summaries(cx)
+        let settings = self.app_state.read(cx).plugins_settings().clone();
+        let enabled: Vec<PluginSummary> = self
+            .summaries(cx)
             .into_iter()
             .filter(|summary| summary.enabled)
-            .collect()
+            .collect();
+        settings.sort_rail_plugins(
+            enabled,
+            |summary| summary.id.as_str(),
+            |summary| summary.order,
+        )
     }
 
     /// 启用 / 停用一个插件：先改运行时，再把配置写回 `AppState`（防抖原子落盘）。
@@ -438,6 +449,57 @@ impl PluginCenter {
         self.revision = self.revision.wrapping_add(1);
         self.drain_plugin_notifications(cx);
         cx.notify();
+    }
+
+    /// 切换插件在 Icon Rail 上的固定状态（`...` 菜单的图钉）。
+    ///
+    /// 只写配置；运行时状态与启停无关。返回是否发生了实际变更。
+    pub fn set_rail_pinned(
+        &mut self,
+        plugin_id: &str,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = {
+            let settings = self.app_state.read(cx).plugins_settings();
+            settings.is_rail_pinned(plugin_id) != pinned
+        };
+        if !changed {
+            return false;
+        }
+        if let Err(error) = self.app_state.update(cx, |state, cx| {
+            state.set_rail_plugin_pinned(plugin_id, pinned, cx)
+        }) {
+            tracing::warn!(plugin = %plugin_id, %error, "Icon Rail 固定状态写入配置失败");
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    /// 拖拽排序落位：把 `dragged_id` 移到 `target_id` 的前 / 后并持久化。
+    ///
+    /// 以当前有效（已按用户顺序排好）的已启用插件序列为基准，保证写回的
+    /// `rail_order` 既不重复也不缺失。返回是否真的改变了配置。
+    pub fn move_rail_plugin(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+        insert_after: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ordered: Vec<String> = self
+            .enabled_summaries(cx)
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect();
+        let changed = self.app_state.update(cx, |state, cx| {
+            state.move_rail_plugin(&ordered, dragged_id, target_id, insert_after, cx)
+        });
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     /// 热重载一个插件。

@@ -324,6 +324,42 @@ impl AppState {
         Ok(())
     }
 
+    /// 切换插件在 Icon Rail 上的固定状态并安排防抖写盘。
+    pub fn set_rail_plugin_pinned(
+        &mut self,
+        plugin_id: &str,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), PluginError> {
+        let mut settings = self.config.plugins.clone();
+        if settings.is_rail_pinned(plugin_id) == pinned {
+            return Ok(());
+        }
+        settings.set_rail_pinned(plugin_id, pinned)?;
+        self.set_plugins_settings(settings, cx);
+        Ok(())
+    }
+
+    /// 把 `dragged_id` 移到 `target_id` 前 / 后并持久化完整展示顺序。
+    ///
+    /// `ordered_enabled_ids` 是当前有效的已启用插件序列（已按用户顺序排好）。
+    /// 返回 `false` 表示无效目标或顺序未变化，配置未被触碰。
+    pub fn move_rail_plugin(
+        &mut self,
+        ordered_enabled_ids: &[String],
+        dragged_id: &str,
+        target_id: &str,
+        insert_after: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut settings = self.config.plugins.clone();
+        if !settings.move_rail_plugin(ordered_enabled_ids, dragged_id, target_id, insert_after) {
+            return false;
+        }
+        self.set_plugins_settings(settings, cx);
+        true
+    }
+
     /// 把插件当前 `Path` 设置项同步为 `fs` 授权根目录。
     pub fn grant_plugin_dirs(
         &mut self,

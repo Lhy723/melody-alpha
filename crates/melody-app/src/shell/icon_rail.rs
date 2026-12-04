@@ -5,9 +5,14 @@
 //!
 //! Rail 分三段（自上而下）：
 //!
-//! 1. 顶部工作区入口（`flex_1`）：只放已启用插件（按 `navigation.order` 排序），
-//!    没有启用插件时留白；
-//! 2. 底部系统区（贴底固定）：「插件中心」与「设置」；
+//! 1. 顶部工作区（`flex_1`）：
+//!    - **常驻固定区**：`is_rail_pinned == true` 的已启用插件（按用户顺序，
+//!      支持垂直拖拽排序）；
+//!    - **`...` 触发按钮**：只要存在至少 1 个已启用插件就渲染，打开插件管理
+//!      浮层菜单（[`crate::shell::rail_menu`]）；
+//!    - **临时激活区**：当前激活但未固定的插件，用 24px 细分割线与上面隔开，
+//!      切走后自动收起；
+//! 2. 底部系统区（贴底固定）：「插件中心」与「设置」，不参与插件排序；
 //! 3. 状态区：1px 细分割线 +「本地就绪」状态图标与用户头像。
 
 use std::{cell::Cell, rc::Rc};
@@ -16,8 +21,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     avatar::Avatar,
     button::{Button, ButtonVariants as _},
-    v_flex, Icon, Selectable as _, Sizable as _,
+    h_flex, v_flex, ActiveTheme as _, Icon, Selectable as _, Sizable as _,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
@@ -29,6 +35,10 @@ use crate::theme_bridge::ShellPalette;
 const RAIL_ICON_SIZE: Pixels = px(16.);
 /// 自定义图标按钮的边长：small 按钮的 icon-only 尺寸（24px）。
 const RAIL_ICON_BUTTON_SIZE: Pixels = px(24.);
+/// 拖拽插入指示线宽度（槽位内水平居中）。
+const INSERTION_LINE_WIDTH: Pixels = px(20.);
+/// 拖拽插入指示线厚度。
+const INSERTION_LINE_HEIGHT: Pixels = px(2.);
 
 /// Icon Rail 固定宽度。
 pub const ICON_RAIL_WIDTH: Pixels = px(52.);
@@ -75,13 +85,97 @@ impl RailEntry {
             label: label.to_string(),
         }
     }
+
+    /// 插件入口对应的插件 id；系统区入口返回 `None`。
+    pub fn plugin_id(&self) -> Option<&str> {
+        match &self.route {
+            ShellRoute::Plugin(plugin_id) => Some(plugin_id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// 垂直拖拽排序的载荷：被拖动的固定区插件。
+///
+/// 只带渲染预览需要的轻量数据（图标来源 + 文案），真正的顺序变更在
+/// `on_drop` 里按 `plugin_id` 计算，不把运行时状态塞进拖拽载荷。
+#[derive(Clone, Debug)]
+pub struct RailPluginDrag {
+    /// 被拖动的插件 id。
+    pub plugin_id: String,
+    /// 拖拽预览上的展示文案（Rail 文案）。
+    pub label: String,
+    /// 拖拽预览上的插件图标。
+    pub icon_source: PluginIconSource,
+}
+
+/// 拖拽命中的插入位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RailDropTarget {
+    /// 目标槽位的插件 id。
+    pub plugin_id: String,
+    /// `true` = 插到目标下方，`false` = 插到目标上方。
+    pub insert_after: bool,
+}
+
+/// 打开 / 收起 `...` 菜单的回调。
+pub type RailMenuHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+/// 拖拽掠过某个固定槽位的回调：`(目标插件 id, 是否插到下方)`。
+pub type RailDragOverHandler = Rc<dyn Fn(&str, bool, &mut Window, &mut App)>;
+/// 在某个固定槽位松手的回调：`(拖拽载荷, 目标插件 id)`。
+pub type RailDropHandler = Rc<dyn Fn(&RailPluginDrag, &str, &mut Window, &mut App)>;
+
+/// 拖拽预览：跟随光标的半透明胶囊（插件图标 + 文案）。
+struct RailDragPreview {
+    payload: RailPluginDrag,
+}
+
+impl RailDragPreview {
+    fn new(payload: RailPluginDrag) -> Self {
+        Self { payload }
+    }
+}
+
+impl Render for RailDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(8.))
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .opacity(0.92)
+            .child(render_plugin_icon(
+                &self.payload.icon_source,
+                px(14.),
+                theme.foreground,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .child(self.payload.label.clone()),
+            )
+    }
 }
 
 /// 最左侧固定图标栏。
 #[derive(IntoElement)]
 pub struct IconRail {
-    /// 顶部插件入口（只放已启用插件）。
+    /// 顶部常驻固定区（只放固定 + 已启用的插件，按用户顺序）。
     pub top_entries: Vec<RailEntry>,
+    /// 临时激活区：当前激活但未固定的插件（`...` 下方、细分割线之后）。
+    pub temp_entry: Option<RailEntry>,
+    /// 是否至少存在 1 个已启用插件（决定 `...` 按钮是否出现）。
+    pub has_enabled_plugins: bool,
+    /// `...` 菜单是否展开（选中高亮）。
+    pub menu_open: bool,
+    /// 当前拖拽命中的插入位置（未拖拽时为 `None`）。
+    pub drop_target: Option<RailDropTarget>,
     /// 底部系统区入口（插件中心 / 设置），贴底固定。
     pub bottom_entries: Vec<RailEntry>,
     /// 当前激活的路由。
@@ -95,6 +189,12 @@ pub struct IconRail {
     pub collapsed: bool,
     /// 选择导航项。
     pub on_select: RouteHandler,
+    /// 打开 / 收起 `...` 菜单。
+    pub on_toggle_menu: RailMenuHandler,
+    /// 拖拽掠过固定槽位。
+    pub on_drag_over_slot: RailDragOverHandler,
+    /// 在固定槽位松手。
+    pub on_drop_on_slot: RailDropHandler,
     /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
     pub drag_state: Rc<Cell<bool>>,
 }
@@ -125,15 +225,132 @@ impl IconRail {
                 .w(RAIL_ICON_BUTTON_SIZE),
         }
     }
+
+    /// 一个可拖拽排序的固定区槽位。
+    ///
+    /// 插入指示线用绝对定位叠在槽位上下边缘：不参与布局，拖拽过程中槽位
+    /// 高度不变，不会因为「线一出现就把其它图标推开」而抖动。
+    fn plugin_slot(&self, index: usize, entry: &RailEntry, primary: Hsla) -> Stateful<Div> {
+        let Some(plugin_id) = entry.plugin_id().map(str::to_string) else {
+            // 固定区只放插件入口；万一混入系统区入口，退化成普通按钮。
+            return v_flex()
+                .id(("rail-plugin-slot", index))
+                .w_full()
+                .items_center()
+                .child(self.nav_button("rail-top", index, entry));
+        };
+
+        let indicator_above = self
+            .drop_target
+            .as_ref()
+            .is_some_and(|target| target.plugin_id == plugin_id && !target.insert_after);
+        let indicator_below = self
+            .drop_target
+            .as_ref()
+            .is_some_and(|target| target.plugin_id == plugin_id && target.insert_after);
+
+        let drag_payload = RailPluginDrag {
+            plugin_id: plugin_id.clone(),
+            label: entry.label.clone(),
+            icon_source: entry.icon_source.clone(),
+        };
+        let on_over = self.on_drag_over_slot.clone();
+        let over_id = plugin_id.clone();
+        let on_drop = self.on_drop_on_slot.clone();
+        let drop_id = plugin_id.clone();
+        let can_drop_id = plugin_id.clone();
+
+        // 拖拽源挂在按钮外层：`on_drag` 是 `StatefulInteractiveElement` 的
+        // 方法，需要一个显式 id 的元素；`Button` 自身的点击语义（on_click）
+        // 不受影响——GPUI 按位移阈值区分单击与拖拽。
+        let button = div()
+            .id(("rail-plugin-drag", index))
+            .on_drag(
+                drag_payload,
+                |payload: &RailPluginDrag, _offset, _window, cx| {
+                    let payload = payload.clone();
+                    cx.new(|_| RailDragPreview::new(payload))
+                },
+            )
+            .child(self.nav_button("rail-top", index, entry));
+
+        let mut slot = v_flex()
+            .id(("rail-plugin-slot", index))
+            .relative()
+            .w_full()
+            .items_center()
+            .when(indicator_above, |this| {
+                this.child(insertion_indicator(primary, true))
+            })
+            .child(button)
+            .when(indicator_below, |this| {
+                this.child(insertion_indicator(primary, false))
+            })
+            // 拖拽掠过：以槽位垂直中线判定插到上方 / 下方。
+            .on_drag_move::<RailPluginDrag>(move |event, window, cx| {
+                let insert_after = event.event.position.y > event.bounds.center().y;
+                on_over(&over_id, insert_after, window, cx);
+            })
+            // 拖到自己身上不算有效目标：不显示指示线、松手也不写配置。
+            .can_drop(move |drag, _, _| {
+                drag.downcast_ref::<RailPluginDrag>()
+                    .is_some_and(|payload| payload.plugin_id != can_drop_id)
+            })
+            .on_drop::<RailPluginDrag>(move |payload, window, cx| {
+                if payload.plugin_id != drop_id {
+                    on_drop(payload, &drop_id, window, cx);
+                }
+            });
+
+        if self.drop_target.is_some() {
+            slot = slot.cursor_grabbing();
+        }
+
+        slot
+    }
+}
+
+/// 2px 主题色圆角插入指示线（绝对定位，不参与布局）。
+fn insertion_indicator(primary: Hsla, above: bool) -> Div {
+    let line = div()
+        .absolute()
+        .left(px(8.))
+        .w(INSERTION_LINE_WIDTH)
+        .h(INSERTION_LINE_HEIGHT)
+        .rounded_full()
+        .bg(primary);
+    if above {
+        line.top(px(-4.))
+    } else {
+        line.bottom(px(-4.))
+    }
 }
 
 impl RenderOnce for IconRail {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let nav_buttons = self
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let primary = cx.theme().primary;
+        let top_slots: Vec<Stateful<Div>> = self
             .top_entries
             .iter()
             .enumerate()
-            .map(|(index, entry)| self.nav_button("rail-top", index, entry));
+            .map(|(index, entry)| self.plugin_slot(index, entry, primary))
+            .collect();
+
+        let on_toggle_menu = self.on_toggle_menu.clone();
+        let menu_button = Button::new("rail-plugin-menu")
+            .ghost()
+            .small()
+            .rounded_full()
+            .selected(self.menu_open)
+            .tooltip("管理侧栏插件")
+            .icon(Icon::new(IconName::Ellipsis).size_4())
+            .on_click(move |event, window, cx| on_toggle_menu(event, window, cx));
+
+        let temp_button = self
+            .temp_entry
+            .as_ref()
+            .map(|entry| self.nav_button("rail-temp", 0, entry));
+
         let system_buttons = self
             .bottom_entries
             .iter()
@@ -166,6 +383,7 @@ impl RenderOnce for IconRail {
             // 顶部工作区：占满剩余高度，插件入口多了也只会把系统区挤到贴底。
             .child(
                 v_flex()
+                    .id("icon-rail-plugins")
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -173,7 +391,22 @@ impl RenderOnce for IconRail {
                     .gap(px(6.))
                     .pt(px(4.))
                     .px(px(8.))
-                    .children(nav_buttons),
+                    .children(top_slots)
+                    // `...`：只要存在已启用插件就常驻（全部取消固定时也要能
+                    // 从菜单里把插件固定回来）。
+                    .when(self.has_enabled_plugins, |this| this.child(menu_button))
+                    // 临时激活区：24px 细分割线 + 当前激活的未固定插件，
+                    // 切走后自动收起（temp_entry 由壳层按路由计算）。
+                    .when_some(temp_button, |this, button| {
+                        this.child(
+                            div()
+                                .w(px(24.))
+                                .h(px(1.))
+                                .my(px(2.))
+                                .bg(self.palette.rail_border),
+                        )
+                        .child(button)
+                    }),
             )
             // 底部系统区 + 状态区：贴底固定，不参与 `flex_1` 的分配。
             .child(
@@ -217,7 +450,8 @@ impl RenderOnce for IconRail {
 // 遮蔽标准库的 `#[test]`。
 #[cfg(test)]
 mod tests {
-    use super::RailEntry;
+    use super::{RailEntry, RailPluginDrag, ICON_RAIL_WIDTH};
+    use crate::plugins::icon_asset::PluginIconSource;
     use crate::shell::ShellRoute;
 
     #[test]
@@ -226,11 +460,13 @@ mod tests {
             let entry = RailEntry::builtin(&route);
             assert_eq!(entry.route, route);
             assert!(!entry.label.is_empty(), "Rail 入口必须有 Tooltip 文案");
+            assert!(entry.plugin_id().is_none(), "系统区入口没有插件 id");
         }
         // 插件路由的兜底入口（正常情况下由壳层用清单图标覆盖）。
         let plugin = RailEntry::builtin(&ShellRoute::Plugin("melody.notes".to_string()));
         assert_eq!(plugin.label, "插件");
         assert_eq!(plugin.route.key(), "plugin-melody.notes");
+        assert_eq!(plugin.plugin_id(), Some("melody.notes"));
     }
 
     #[test]
@@ -248,5 +484,22 @@ mod tests {
         assert!(!crate::shell::is_system_rail_route(&ShellRoute::Plugin(
             "melody.notes".to_string()
         )));
+    }
+
+    #[test]
+    fn rail_dimensions_and_drag_payload_are_stable_contracts() {
+        // Rail 宽度是壳层布局契约（rail_menu 的弹出位置也依赖它）。
+        assert_eq!(ICON_RAIL_WIDTH, gpui_kit::px(52.));
+
+        let payload = RailPluginDrag {
+            plugin_id: "melody.notes".to_string(),
+            label: "文档库".to_string(),
+            icon_source: PluginIconSource::Builtin("book-open".to_string()),
+        };
+        // 载荷必须能在拖拽 / drop 之间按值克隆（GPUI 的 drag API 要求 'static）。
+        let cloned = payload.clone();
+        assert_eq!(cloned.plugin_id, payload.plugin_id);
+        assert_eq!(cloned.label, payload.label);
+        assert_eq!(cloned.icon_source, payload.icon_source);
     }
 }

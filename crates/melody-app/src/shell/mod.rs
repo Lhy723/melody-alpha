@@ -7,6 +7,7 @@
 //! 侧栏模式切换用「目标键 + 切换代次」作为动画 id，普通重绘不会重播。
 
 pub mod icon_rail;
+pub mod rail_menu;
 pub mod sidebar;
 pub mod titlebar;
 pub mod window_controls;
@@ -15,7 +16,7 @@ pub mod workspace_shell;
 use std::{borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, time::Instant};
 
 use gpui_kit::component::{
-    input::{InputEvent, InputState},
+    input::{Escape, InputEvent, InputState},
     v_flex, ActiveTheme as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,7 +28,10 @@ use crate::command_palette::{
     CommandCategory, CommandId, CommandItem, CommandPalette, CommandRunner, PaletteDismissed,
     PluginCommandSource,
 };
-use crate::motion::{animated_enter, transition_id, InterruptibleTransition, DURATION_SPATIAL};
+use crate::motion::{
+    animated_enter, presence_offset, presence_opacity, transition_id, InterruptibleTransition,
+    PresenceTransition, DURATION_SPATIAL, DURATION_STANDARD,
+};
 use crate::plugins::hub::PluginHubView;
 use crate::plugins::pages::{PluginCenter, PluginPageView, PluginSidebarView, PluginSummary};
 use crate::settings::settings_view::SettingsView;
@@ -216,34 +220,79 @@ pub fn is_system_rail_route(route: &ShellRoute) -> bool {
     matches!(route, ShellRoute::PluginHub | ShellRoute::Settings)
 }
 
+/// 由一个插件快照生成 Rail 入口。
+fn rail_entry_for_plugin(plugin: &PluginSummary) -> icon_rail::RailEntry {
+    icon_rail::RailEntry {
+        route: ShellRoute::Plugin(plugin.id.clone()),
+        icon: crate::plugins::renderer::icon_for_name(&plugin.icon),
+        icon_source: crate::plugins::icon_asset::PluginIconSource::for_plugin(
+            &plugin.icon,
+            plugin.custom_icon_path.as_deref(),
+        ),
+        label: plugin.label.clone(),
+    }
+}
+
 /// 生成 Icon Rail 的上下两个分区。
 ///
 /// - 顶部区（`flex_1`）：只放已启用插件（按 `navigation.order` 排序），
 ///   没有启用插件时留白；
 /// - 底部系统区（贴底固定）：插件中心 + 设置。
 ///
-/// 这是一个纯函数：不碰 GPUI，单测可以直接校验分区结果。
+/// 这是旧版「顶部 = 全部已启用插件」的兼容入口（仅测试使用）；带固定 /
+/// 临时激活分区的新逻辑见 [`rail_plugin_sections`]。纯函数：不碰 GPUI。
+#[cfg(test)]
 pub fn rail_entries_for(
     plugins: &[PluginSummary],
 ) -> (Vec<icon_rail::RailEntry>, Vec<icon_rail::RailEntry>) {
-    let top: Vec<icon_rail::RailEntry> = plugins
-        .iter()
-        .map(|plugin| icon_rail::RailEntry {
-            route: ShellRoute::Plugin(plugin.id.clone()),
-            icon: crate::plugins::renderer::icon_for_name(&plugin.icon),
-            icon_source: crate::plugins::icon_asset::PluginIconSource::for_plugin(
-                &plugin.icon,
-                plugin.custom_icon_path.as_deref(),
-            ),
-            label: plugin.label.clone(),
-        })
-        .collect();
+    let top = plugins.iter().map(rail_entry_for_plugin).collect();
     let bottom = ShellRoute::BUILTIN
         .iter()
         .filter(|route| is_system_rail_route(route))
         .map(icon_rail::RailEntry::builtin)
         .collect();
     (top, bottom)
+}
+
+/// Icon Rail 顶部插件区的三态分区结果（纯数据，供单测直接断言）。
+pub struct RailPluginSections {
+    /// 常驻固定区：已启用且未取消固定的插件（保持传入顺序 = 用户顺序）。
+    pub pinned: Vec<icon_rail::RailEntry>,
+    /// 临时激活区：当前激活但未固定的插件（`...` 下方、细分割线之后）。
+    pub temporary: Option<icon_rail::RailEntry>,
+    /// 是否存在至少 1 个已启用插件（决定 `...` 按钮是否出现）。
+    pub has_enabled: bool,
+}
+
+/// 把已启用插件快照切成 Icon Rail 的三态：
+///
+/// 1. 常驻固定区 = `is_pinned == true` 的插件；
+/// 2. `...` 按钮的出现条件 = 至少 1 个已启用插件；
+/// 3. 临时激活区 = 当前路由恰好是一个「已启用但未固定」的插件。
+///
+/// `plugins` 必须已经是用户顺序（`PluginCenter::enabled_summaries`）。
+pub fn rail_plugin_sections(
+    plugins: &[PluginSummary],
+    active: &ShellRoute,
+    is_pinned: impl Fn(&str) -> bool,
+) -> RailPluginSections {
+    let pinned = plugins
+        .iter()
+        .filter(|plugin| is_pinned(&plugin.id))
+        .map(rail_entry_for_plugin)
+        .collect();
+    let temporary = match active {
+        ShellRoute::Plugin(active_id) => plugins
+            .iter()
+            .find(|plugin| &plugin.id == active_id && !is_pinned(&plugin.id))
+            .map(rail_entry_for_plugin),
+        _ => None,
+    };
+    RailPluginSections {
+        pinned,
+        temporary,
+        has_enabled: !plugins.is_empty(),
+    }
 }
 
 /// 有效折叠态：用户的折叠偏好 **或** 当前路由没有侧栏。
@@ -293,6 +342,14 @@ pub struct ShellView {
     last_sidebar_plugin: Option<String>,
     /// 全局命令面板（`⌘K`）；只在可见时挂到壳层最上层的覆盖层里。
     command_palette: Entity<CommandPalette>,
+    /// Icon Rail 的 `...` 插件管理菜单是否展开。
+    rail_menu_open: bool,
+    /// `...` 菜单的双向显隐动效状态机（渐出播完才卸载）。
+    rail_menu_presence: PresenceTransition,
+    /// 菜单里当前悬停的插件行：未固定插件的图钉只在悬停行出现。
+    rail_menu_hover: Option<String>,
+    /// 拖拽排序当前命中的插入位置（未拖拽时为 `None`）。
+    rail_drop_target: Option<icon_rail::RailDropTarget>,
     /// 跨帧复用的窗口拖动状态，避免重绘时拖动标志被重置。
     drag_state: Rc<Cell<bool>>,
     focus_handle: FocusHandle,
@@ -477,6 +534,10 @@ impl ShellView {
             plugin_sidebars: HashMap::new(),
             last_sidebar_plugin: None,
             command_palette,
+            rail_menu_open: false,
+            rail_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            rail_menu_hover: None,
+            rail_drop_target: None,
             sidebar_motion,
             generations: MotionGenerations::default(),
             sidebar_drag_origin: None,
@@ -530,9 +591,191 @@ impl ShellView {
         self.plugin_center.read(cx).enabled_summaries(cx)
     }
 
-    /// 重建 Icon Rail 的两个分区：顶部工作区 + 底部系统区。
-    fn rail_entries(&self, cx: &App) -> (Vec<icon_rail::RailEntry>, Vec<icon_rail::RailEntry>) {
-        rail_entries_for(&self.plugin_summaries(cx))
+    /// 渲染 `...` 浮层菜单（遮罩 + 面板），只负责摆位与动效。
+    ///
+    /// 面板紧贴 Icon Rail 右侧浮出；遮罩是整窗透明命中层，点外部即关闭，
+    /// 并 `occlude` 阻断背后交互。渐入时面板从左侧 6px 滑入，渐出反向。
+    fn render_rail_menu(
+        &self,
+        rows: Vec<rail_menu::RailMenuRow>,
+        progress: f32,
+        on_scrim: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+        handlers: RailMenuHandlers,
+    ) -> AnyElement {
+        let origin = rail_menu::menu_origin();
+        let scrim = div()
+            .id("rail-menu-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, on_scrim);
+        let panel = div()
+            .id("rail-menu-panel")
+            .absolute()
+            .left(origin.x - presence_offset(progress))
+            .top(origin.y)
+            .opacity(presence_opacity(progress))
+            .child(rail_menu::RailPluginMenu {
+                rows,
+                hovered: self.rail_menu_hover.clone(),
+                on_open: handlers.on_open,
+                on_toggle_pin: handlers.on_toggle_pin,
+                on_hover_row: handlers.on_hover_row,
+            });
+        div()
+            .id("rail-menu-layer")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(scrim)
+            .child(panel)
+            .into_any_element()
+    }
+
+    /// `...` 菜单：展开 / 收起。
+    fn toggle_rail_menu(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.rail_menu_open = !self.rail_menu_open;
+        if !self.rail_menu_open {
+            self.rail_menu_hover = None;
+        }
+        cx.notify();
+    }
+
+    /// 关闭 `...` 菜单（点外部遮罩 / Esc / 打开插件后）。
+    fn close_rail_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.rail_menu_open {
+            return;
+        }
+        self.rail_menu_open = false;
+        self.rail_menu_hover = None;
+        cx.notify();
+    }
+
+    /// 点外部遮罩关闭菜单。
+    fn on_rail_menu_scrim(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_rail_menu(cx);
+    }
+
+    /// `Esc` 只在菜单展开时被消费：关闭菜单并停止传播，其余页面行为不变。
+    fn on_rail_menu_escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rail_menu_open {
+            return;
+        }
+        self.close_rail_menu(cx);
+        cx.stop_propagation();
+    }
+
+    /// 菜单行悬停：未固定插件的图钉只在悬停行出现。
+    ///
+    /// enter / leave 事件可能同帧乱序到达：离开只在「当前悬停的就是自己」
+    /// 时清空，避免先 enter B 再 leave A 时把 B 的高亮错误清掉。
+    fn on_rail_menu_row_hover(
+        &mut self,
+        plugin_id: &str,
+        entered: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entered {
+            if self.rail_menu_hover.as_deref() != Some(plugin_id) {
+                self.rail_menu_hover = Some(plugin_id.to_string());
+                cx.notify();
+            }
+        } else if self.rail_menu_hover.as_deref() == Some(plugin_id) {
+            self.rail_menu_hover = None;
+            cx.notify();
+        }
+    }
+
+    /// 点菜单行主体：打开插件页并关闭菜单。
+    fn open_rail_menu_plugin(
+        &mut self,
+        plugin_id: &str,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_rail_menu(cx);
+        self.navigate_to(ShellRoute::Plugin(plugin_id.to_string()), cx);
+    }
+
+    /// 点菜单图钉：只切换固定态（不关闭菜单），配置走 PluginCenter 落盘。
+    fn toggle_rail_plugin_pin(
+        &mut self,
+        plugin_id: &str,
+        pinned: bool,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugin_center.update(cx, |center, cx| {
+            center.set_rail_pinned(plugin_id, pinned, cx);
+        });
+        cx.notify();
+    }
+
+    /// 拖拽掠过固定槽位：记录插入位置（根容器会先清空，见
+    /// [`Self::on_rail_drag_move`]）。
+    fn on_rail_slot_drag_over(
+        &mut self,
+        plugin_id: &str,
+        insert_after: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = icon_rail::RailDropTarget {
+            plugin_id: plugin_id.to_string(),
+            insert_after,
+        };
+        if self.rail_drop_target.as_ref() == Some(&target) {
+            return;
+        }
+        self.rail_drop_target = Some(target);
+        cx.notify();
+    }
+
+    /// 根容器上的拖拽移动：先清掉上一帧的插入位置，槽位监听再按命中重设。
+    ///
+    /// 鼠标离开 Rail（进入主卡片 / 系统区）时只有根容器会收到事件，插入
+    /// 指示线因此能及时消失。
+    fn on_rail_drag_move(
+        &mut self,
+        _: &DragMoveEvent<icon_rail::RailPluginDrag>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rail_drop_target.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 在固定槽位松手：按命中位置重排并原子落盘。
+    fn on_rail_slot_drop(
+        &mut self,
+        payload: &icon_rail::RailPluginDrag,
+        target_id: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let insert_after = self
+            .rail_drop_target
+            .as_ref()
+            .filter(|target| target.plugin_id == target_id)
+            .map(|target| target.insert_after)
+            .unwrap_or(true);
+        self.rail_drop_target = None;
+        self.plugin_center.update(cx, |center, cx| {
+            center.move_rail_plugin(&payload.plugin_id, target_id, insert_after, cx);
+        });
+        cx.notify();
     }
 
     /// 让缓存的插件页面与「已启用插件」保持一致。
@@ -1187,7 +1430,77 @@ impl Render for ShellView {
             .into_any_element();
 
         let rail_select = on_switch_route.clone();
-        let rail_entries = self.rail_entries(cx);
+        let rail_plugins = self.plugin_summaries(cx);
+        let rail_settings = self.app_state.read(cx).plugins_settings().clone();
+        let rail_sections = rail_plugin_sections(&rail_plugins, &self.route, |plugin_id| {
+            rail_settings.is_rail_pinned(plugin_id)
+        });
+        let rail_bottom: Vec<icon_rail::RailEntry> = ShellRoute::BUILTIN
+            .iter()
+            .filter(|route| is_system_rail_route(route))
+            .map(icon_rail::RailEntry::builtin)
+            .collect();
+
+        // 拖拽结束（没有活动拖拽）后清掉插入指示；松手 / 离开 Rail 时也走这里。
+        if !cx.has_active_drag() && self.rail_drop_target.take().is_some() {
+            cx.notify();
+        }
+
+        // `...` 菜单：插件全部被卸载 / 停用时自动收起，避免留一个空菜单。
+        if self.rail_menu_open && rail_plugins.is_empty() {
+            self.rail_menu_open = false;
+            self.rail_menu_hover = None;
+        }
+        self.rail_menu_presence
+            .set_open(self.rail_menu_open, now, !motion_enabled);
+        if self.rail_menu_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let rail_menu_scrim = cx.listener(Self::on_rail_menu_scrim);
+        let rail_menu_layer = self.rail_menu_presence.is_mounted(now).then(|| {
+            let rows: Vec<rail_menu::RailMenuRow> = rail_plugins
+                .iter()
+                .map(|plugin| rail_menu::RailMenuRow {
+                    id: plugin.id.clone(),
+                    label: plugin.name.clone(),
+                    icon_source: crate::plugins::icon_asset::PluginIconSource::for_plugin(
+                        &plugin.icon,
+                        plugin.custom_icon_path.as_deref(),
+                    ),
+                    pinned: rail_settings.is_rail_pinned(&plugin.id),
+                })
+                .collect();
+            self.render_rail_menu(
+                rows,
+                self.rail_menu_presence.progress(now),
+                rail_menu_scrim,
+                build_rail_menu_handlers(&shell),
+            )
+        });
+
+        let on_rail_toggle_menu: icon_rail::RailMenuHandler = {
+            let shell = shell.clone();
+            Rc::new(move |event, window, cx| {
+                let _ = shell.update(cx, |this, cx| this.toggle_rail_menu(event, window, cx));
+            })
+        };
+        let on_rail_drag_over: icon_rail::RailDragOverHandler = {
+            let shell = shell.clone();
+            Rc::new(move |plugin_id, insert_after, window, cx| {
+                let _ = shell.update(cx, |this, cx| {
+                    this.on_rail_slot_drag_over(plugin_id, insert_after, window, cx)
+                });
+            })
+        };
+        let on_rail_drop: icon_rail::RailDropHandler = {
+            let shell = shell.clone();
+            Rc::new(move |payload, target_id, window, cx| {
+                let _ = shell.update(cx, |this, cx| {
+                    this.on_rail_slot_drop(payload, target_id, window, cx)
+                });
+            })
+        };
+
         let card = self.render_card(&self.route, motion_enabled, cx);
         // 命令面板是窗口最上层的覆盖层：只有可见时才挂进来（关闭后不留隐形
         // 输入框，空闲时不会因为光标闪烁请求重绘）。
@@ -1210,10 +1523,19 @@ impl Render for ShellView {
             .on_action(cx.listener(Self::on_toggle_theme_mode_action))
             .on_action(cx.listener(Self::on_toggle_sidebar_action))
             .on_drag_move(cx.listener(Self::drag_sidebar))
+            // 插件图标拖拽排序：根容器先清空上一帧的插入位置，槽位监听再按
+            // 命中重设（捕获阶段从根到叶，顺序有保证）。
+            .on_drag_move(cx.listener(Self::on_rail_drag_move))
+            // `Esc` 关闭 `...` 菜单：只在菜单展开时消费，其余场景原样穿透。
+            .capture_action(cx.listener(Self::on_rail_menu_escape))
             .child(WorkspaceShell {
                 icon_rail: IconRail {
-                    top_entries: rail_entries.0,
-                    bottom_entries: rail_entries.1,
+                    top_entries: rail_sections.pinned,
+                    temp_entry: rail_sections.temporary,
+                    has_enabled_plugins: rail_sections.has_enabled,
+                    menu_open: self.rail_menu_open,
+                    drop_target: self.rail_drop_target.clone(),
+                    bottom_entries: rail_bottom,
                     active: self.route.clone(),
                     palette: palette.clone(),
                     // 折叠态的 Rail 直接贴着主卡片，不再画侧边描边。
@@ -1221,6 +1543,9 @@ impl Render for ShellView {
                     on_select: Rc::new(move |route, event, window, cx| {
                         rail_select(route, event, window, cx)
                     }),
+                    on_toggle_menu: on_rail_toggle_menu,
+                    on_drag_over_slot: on_rail_drag_over,
+                    on_drop_on_slot: on_rail_drop,
                     drag_state: self.drag_state.clone(),
                 }
                 .into_any_element(),
@@ -1239,7 +1564,48 @@ impl Render for ShellView {
                 // Windows 才自绘窗口按钮；macOS 保持系统红绿灯（零回归）。
                 window_controls: window_controls::controls_for_platform(),
             })
+            .when_some(rail_menu_layer, |this, layer| this.child(layer))
             .when_some(command_palette, |this, palette| this.child(palette))
+    }
+}
+
+/// `...` 菜单的三个交互回调（闭包统一在这里建，渲染函数只拿现成的）。
+struct RailMenuHandlers {
+    on_open: rail_menu::RailMenuOpenHandler,
+    on_toggle_pin: rail_menu::RailMenuPinHandler,
+    on_hover_row: rail_menu::RailMenuHoverHandler,
+}
+
+/// 用壳层的弱引用构造菜单回调。
+fn build_rail_menu_handlers(shell: &gpui_kit::WeakEntity<ShellView>) -> RailMenuHandlers {
+    let on_open: rail_menu::RailMenuOpenHandler = {
+        let shell = shell.clone();
+        Rc::new(move |plugin_id, event, window, cx| {
+            let _ = shell.update(cx, |this, cx| {
+                this.open_rail_menu_plugin(plugin_id, event, window, cx)
+            });
+        })
+    };
+    let on_toggle_pin: rail_menu::RailMenuPinHandler = {
+        let shell = shell.clone();
+        Rc::new(move |plugin_id, pinned, event, window, cx| {
+            let _ = shell.update(cx, |this, cx| {
+                this.toggle_rail_plugin_pin(plugin_id, pinned, event, window, cx)
+            });
+        })
+    };
+    let on_hover_row: rail_menu::RailMenuHoverHandler = {
+        let shell = shell.clone();
+        Rc::new(move |plugin_id, entered, window, cx| {
+            let _ = shell.update(cx, |this, cx| {
+                this.on_rail_menu_row_hover(plugin_id, entered, window, cx)
+            });
+        })
+    };
+    RailMenuHandlers {
+        on_open,
+        on_toggle_pin,
+        on_hover_row,
     }
 }
 
@@ -1313,7 +1679,7 @@ mod tests {
         assert_eq!(route.sidebar_mode(), super::SidebarMode::Plugin);
         assert_ne!(route, ShellRoute::PluginHub);
 
-        // 内置路由只剩系统区两项；插件入口由 `ShellView::rail_entries` 动态插入。
+        // 内置路由只剩系统区两项；插件入口由 `rail_plugin_sections` 动态分区。
         assert_eq!(ShellRoute::BUILTIN.len(), 2);
         assert!(ShellRoute::BUILTIN
             .iter()
@@ -1873,5 +2239,104 @@ mod tests {
         assert!(!COMMANDS
             .iter()
             .any(|command| command.title.contains("插件管理")));
+    }
+
+    #[test]
+    fn rail_plugin_sections_split_pinned_and_temporarily_active_plugins() {
+        use crate::plugins::pages::PluginSummary;
+
+        use super::rail_plugin_sections;
+
+        let summary = |id: &str, order: i32| PluginSummary {
+            id: id.to_string(),
+            name: format!("插件 {id}"),
+            label: format!("入口 {id}"),
+            icon: "puzzle".to_string(),
+            custom_icon_path: None,
+            order,
+            enabled: true,
+            has_settings: false,
+            exports: 0,
+        };
+        let plugins = [
+            summary("melody.notes", 100),
+            summary("melody.assistant", 200),
+            summary("melody.timer", 300),
+        ];
+
+        // 全部固定：常驻区保持传入顺序（= 用户顺序），没有临时区。
+        let all_pinned = rail_plugin_sections(&plugins, &ShellRoute::PluginHub, |_| true);
+        assert!(all_pinned.has_enabled);
+        assert_eq!(
+            all_pinned
+                .pinned
+                .iter()
+                .map(|entry| entry.route.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                ShellRoute::Plugin("melody.notes".to_string()),
+                ShellRoute::Plugin("melody.assistant".to_string()),
+                ShellRoute::Plugin("melody.timer".to_string()),
+            ]
+        );
+        assert!(all_pinned.temporary.is_none());
+
+        // 激活的恰好是未固定插件：它只进临时区，不进常驻区。
+        let with_temp = rail_plugin_sections(
+            &plugins,
+            &ShellRoute::Plugin("melody.assistant".into()),
+            |id| id != "melody.assistant",
+        );
+        assert_eq!(
+            with_temp
+                .pinned
+                .iter()
+                .map(|entry| entry.route.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                ShellRoute::Plugin("melody.notes".to_string()),
+                ShellRoute::Plugin("melody.timer".to_string()),
+            ]
+        );
+        let temporary = with_temp
+            .temporary
+            .as_ref()
+            .unwrap_or_else(|| panic!("激活的未固定插件必须出现在临时区"));
+        assert_eq!(
+            temporary.route,
+            ShellRoute::Plugin("melody.assistant".to_string())
+        );
+        assert_eq!(temporary.label, "入口 melody.assistant");
+
+        // 未固定的插件没被激活：只隐藏，不进临时区。
+        let idle_unpinned =
+            rail_plugin_sections(&plugins, &ShellRoute::PluginHub, |id| id != "melody.timer");
+        assert_eq!(idle_unpinned.pinned.len(), 2);
+        assert!(idle_unpinned.temporary.is_none());
+
+        // 全部取消固定：常驻区为空，但 `...` 按钮仍要出现（has_enabled）。
+        let none_pinned =
+            rail_plugin_sections(&plugins, &ShellRoute::Plugin("melody.notes".into()), |_| {
+                false
+            });
+        assert!(none_pinned.pinned.is_empty());
+        assert!(none_pinned.has_enabled);
+        assert_eq!(
+            none_pinned
+                .temporary
+                .as_ref()
+                .map(|entry| entry.route.clone()),
+            Some(ShellRoute::Plugin("melody.notes".to_string()))
+        );
+
+        // 一个已启用插件都没有：`...` 不出现，Rail 顶部留白。
+        let empty = rail_plugin_sections(&[], &ShellRoute::PluginHub, |_| true);
+        assert!(!empty.has_enabled);
+        assert!(empty.pinned.is_empty());
+        assert!(empty.temporary.is_none());
+
+        // 激活的是系统页：临时区永远为空（系统页不属于插件）。
+        let settings_active = rail_plugin_sections(&plugins, &ShellRoute::Settings, |_| false);
+        assert!(settings_active.temporary.is_none());
     }
 }
