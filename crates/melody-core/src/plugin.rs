@@ -212,6 +212,66 @@ pub fn scan_plugins(config_root: &Path) -> PluginScanResult {
     result
 }
 
+/// 当前平台的旁路进程入口键：`<os>-<arch>`（如 `macos-aarch64`）。
+///
+/// 只认 macOS / Windows / Linux 三个操作系统与 `aarch64` / `x86_64` 两个架构；
+/// 其它目标返回 `None`，由调用方回退 `manifest.entry`。用 `cfg!` 而不是运行时
+/// 探测，保证交叉编译时键与**产物目标**一致，而不是与构建机一致。
+pub fn sidecar_platform_key() -> Option<String> {
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        return None;
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        return None;
+    };
+    Some(format!("{os}-{arch}"))
+}
+
+/// 解析运行时档位对应的入口相对路径。
+///
+/// - `Wasm`（默认）：与 PL-1 完全一致，只认 `entry`；
+/// - `Sidecar`：优先命中 `sidecar_entries` 里的 `<os>-<arch>` 平台键，未命中
+///   （或当前平台不在支持列表里）时回退 `entry`。回退是**有意的降级**：只发布
+///   单平台二进制的插件在其它平台会尝试 `entry`，失败后以可诊断的方式进入
+///   `Faulted`，而不是静默什么都不做。
+///
+/// 返回 `(相对路径, 命中的平台键)`；`None` 表示走的是 `entry` 或 WASM 档位。
+fn resolve_entry_relative(manifest: &PluginManifest) -> (&str, Option<&str>) {
+    if manifest.runtime_tier != melody_plugin_api::RuntimeTier::Sidecar {
+        return (manifest.entry.as_str(), None);
+    }
+    let Some(platform_key) = sidecar_platform_key() else {
+        tracing::debug!(
+            plugin = %manifest.id,
+            entry = %manifest.entry,
+            "当前平台不在旁路入口支持列表内，回退 manifest.entry"
+        );
+        return (manifest.entry.as_str(), None);
+    };
+    match manifest.sidecar_entries.get_key_value(&platform_key) {
+        Some((key, path)) => (path.as_str(), Some(key.as_str())),
+        None => {
+            tracing::debug!(
+                plugin = %manifest.id,
+                platform_key = %platform_key,
+                entry = %manifest.entry,
+                "清单缺少当前平台的旁路入口键，回退 manifest.entry"
+            );
+            (manifest.entry.as_str(), None)
+        }
+    }
+}
+
 /// 加载并校验单个插件包。
 pub fn load_plugin_package(package_dir: &Path) -> Result<DiscoveredPlugin, PluginError> {
     let dir_name = package_dir
@@ -256,13 +316,27 @@ pub fn load_plugin_package(package_dir: &Path) -> Result<DiscoveredPlugin, Plugi
         });
     }
 
-    if !is_safe_relative_path(&manifest.entry) {
+    // 档位决定「入口」是 WASM 模块还是旁路进程二进制；WASM 档位的行为与
+    // PL-1 完全一致（只看 `entry`）。
+    let (entry_relative, platform_key) = {
+        let (relative, key) = resolve_entry_relative(&manifest);
+        (relative.to_string(), key.map(str::to_string))
+    };
+    if !is_safe_relative_path(&entry_relative) {
         return Err(PluginError::UnsafeEntry {
-            entry: manifest.entry,
+            entry: entry_relative,
         });
     }
+    if let Some(key) = platform_key {
+        tracing::debug!(
+            plugin = %manifest.id,
+            platform_key = %key,
+            entry = %entry_relative,
+            "插件使用旁路进程入口"
+        );
+    }
 
-    let entry_path = package_dir.join(&manifest.entry);
+    let entry_path = package_dir.join(&entry_relative);
     let entry_metadata =
         fs::symlink_metadata(&entry_path).map_err(|source| PluginError::MissingEntry {
             path: entry_path.clone(),
@@ -2482,6 +2556,8 @@ mod tests {
             version: "0.1.0".to_string(),
             description: String::new(),
             entry: melody_plugin_api::DEFAULT_ENTRY_FILE_NAME.to_string(),
+            runtime_tier: melody_plugin_api::RuntimeTier::Wasm,
+            sidecar_entries: BTreeMap::new(),
             navigation: NavigationSpec {
                 icon: "puzzle".to_string(),
                 label: id.to_string(),
@@ -2696,6 +2772,161 @@ default = true
             load_plugin_package(&package),
             Err(PluginError::InvalidPluginId(_))
         ));
+    }
+
+    // --------------------- 旁路进程入口（Sidecar） ---------------------
+
+    /// 构造一份 `runtime_tier = "sidecar"` 的清单（`entry` 用默认值）。
+    fn sidecar_manifest(id: &str, entries: &[(&str, &str)]) -> String {
+        let mut text = format!(
+            "id = \"{id}\"\nname = \"旁路 {id}\"\nversion = \"0.1.0\"\nruntime_tier = \"sidecar\"\n\n[navigation]\nlabel = \"{id}\"\n\n[sidecar_entries]\n"
+        );
+        for (key, path) in entries {
+            text.push_str(&format!("\"{key}\" = \"{path}\"\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn load_plugin_package_prefers_the_platform_sidecar_entry() -> TestResult {
+        // 当前目标不在 macOS / Windows / Linux 之内时没有平台键，跳过（回退另有用例）。
+        let Some(platform_key) = sidecar_platform_key() else {
+            return Ok(());
+        };
+        let dir = TempDir::new()?;
+        let manifest = sidecar_manifest(
+            "melody.sidecar",
+            &[
+                (platform_key.as_str(), "bin/worker"),
+                ("fake-platform", "bin/other"),
+            ],
+        );
+        // 只写旁路入口、不写 `plugin.wasm`：命中平台键时不应该再要求 `entry` 存在。
+        let package = write_package(dir.path(), "melody.sidecar", &manifest, "", b"")?;
+        fs::create_dir_all(package.join("bin"))?;
+        fs::write(package.join("bin").join("worker"), b"sidecar-binary")?;
+        fs::write(package.join("bin").join("other"), b"other")?;
+
+        let loaded = load_plugin_package(&package)?;
+        assert_eq!(
+            loaded.manifest.runtime_tier,
+            melody_plugin_api::RuntimeTier::Sidecar
+        );
+        assert!(
+            loaded.entry_path.ends_with(Path::new("bin").join("worker")),
+            "必须选中平台键对应的入口：{}",
+            loaded.entry_path.display()
+        );
+        assert_eq!(loaded.entry_bytes, 14, "入口字节数必须来自选中的二进制");
+        Ok(())
+    }
+
+    #[test]
+    fn load_plugin_package_falls_back_to_entry_when_the_platform_key_is_missing() -> TestResult {
+        let dir = TempDir::new()?;
+        // 只有别的平台键：当前平台必须回退 `entry`。
+        let manifest = sidecar_manifest("melody.sidecar", &[("fake-platform", "bin/other")]);
+        let package = write_package(
+            dir.path(),
+            "melody.sidecar",
+            &manifest,
+            "plugin.wasm",
+            b"\0asm",
+        )?;
+        fs::create_dir_all(package.join("bin"))?;
+        fs::write(package.join("bin").join("other"), b"other")?;
+
+        let loaded = load_plugin_package(&package)?;
+        assert!(
+            loaded.entry_path.ends_with("plugin.wasm"),
+            "缺少平台键时必须回退 manifest.entry：{}",
+            loaded.entry_path.display()
+        );
+        assert_eq!(loaded.entry_bytes, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_without_platform_key_or_existing_entry_is_rejected() -> TestResult {
+        let dir = TempDir::new()?;
+        let manifest = sidecar_manifest("melody.sidecar", &[("fake-platform", "bin/other")]);
+        // 回退入口 `plugin.wasm` 不存在：错误必须是可诊断的 MissingEntry。
+        let package = write_package(dir.path(), "melody.sidecar", &manifest, "", b"")?;
+        assert!(matches!(
+            load_plugin_package(&package),
+            Err(PluginError::MissingEntry { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_entries_with_unsafe_paths_are_rejected_by_the_manifest() -> TestResult {
+        let dir = TempDir::new()?;
+        for unsafe_path in ["../worker", "/usr/bin/worker", "bin\\\\worker"] {
+            let manifest = sidecar_manifest("melody.sidecar", &[("worker", unsafe_path)]);
+            let package = write_package(
+                dir.path(),
+                "melody.sidecar",
+                &manifest,
+                "plugin.wasm",
+                b"\0asm",
+            )?;
+            assert!(
+                matches!(
+                    load_plugin_package(&package),
+                    Err(PluginError::Manifest { .. })
+                ),
+                "非法旁路路径必须被拒绝：{unsafe_path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_entry_symlink_is_rejected() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let Some(platform_key) = sidecar_platform_key() else {
+            return Ok(());
+        };
+        let dir = TempDir::new()?;
+        let outside = dir.path().join("outside-worker");
+        fs::write(&outside, b"outside")?;
+        let manifest = sidecar_manifest("melody.sidecar", &[(platform_key.as_str(), "bin/worker")]);
+        let package = write_package(dir.path(), "melody.sidecar", &manifest, "", b"")?;
+        fs::create_dir_all(package.join("bin"))?;
+        symlink(&outside, package.join("bin").join("worker"))?;
+
+        assert!(matches!(
+            load_plugin_package(&package),
+            Err(PluginError::UnsafeEntry { .. })
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_entry_cannot_escape_the_package_through_a_directory_symlink() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let Some(platform_key) = sidecar_platform_key() else {
+            return Ok(());
+        };
+        let dir = TempDir::new()?;
+        let outside = TempDir::new()?;
+        fs::write(outside.path().join("worker"), b"outside")?;
+        let manifest = sidecar_manifest("melody.sidecar", &[(platform_key.as_str(), "bin/worker")]);
+        let package = write_package(dir.path(), "melody.sidecar", &manifest, "", b"")?;
+        // 包内 `bin` 是指向包外的目录符号链接：路径字符串合法、入口本身不是
+        // symlink，只有 canonicalize 才能发现真实文件越界。
+        symlink(outside.path(), package.join("bin"))?;
+
+        assert!(matches!(
+            load_plugin_package(&package),
+            Err(PluginError::PathTraversal { .. })
+        ));
+        Ok(())
     }
 
     // --------------------- 自定义插件图标 ---------------------

@@ -1,0 +1,530 @@
+//! 旁路进程（Sidecar）与复合后端的端到端测试。
+//!
+//! mock 进程是 `tests/support/mock_sidecar.rs`：测试运行时用 `rustc` 单独编译，
+//! 复制进临时插件包，再由 [`SidecarPluginBackend`] 按清单里的平台键拉起。因此
+//! 这里走的是**真实 spawn + 真实管道**，不是进程内假实现；也没有依赖任何平台
+//! 专属的 shell / 解释器。
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+
+use melody_core::plugin::{load_plugin_package, CapabilityBus, DiscoveredPlugin};
+use melody_plugin_api::{SettingsValues, UiEvent, ViewNode, ViewPatchOp};
+use melody_plugin_host::{
+    CompositePluginBackend, PluginBackend, PluginHostError, PluginPush, SidecarConfig,
+    SidecarPluginBackend, WasmPluginBackend, WasmPluginConfig,
+};
+use tempfile::TempDir;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+// ---------------------------------------------------------------------------
+// mock 可执行文件
+// ---------------------------------------------------------------------------
+
+/// 编译（一次）并返回 mock 旁路进程的路径。
+fn mock_program() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    static PROGRAM: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    match PROGRAM.get_or_init(build_mock) {
+        Ok(path) => Ok(path.clone()),
+        Err(error) => Err(error.clone().into()),
+    }
+}
+
+fn build_mock() -> Result<PathBuf, String> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mock_sidecar.rs");
+    let output_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sidecar-mock");
+    std::fs::create_dir_all(&output_dir)
+        .map_err(|error| format!("创建 mock 输出目录失败：{error}"))?;
+    let binary = output_dir.join(if cfg!(windows) {
+        "mock_sidecar.exe"
+    } else {
+        "mock_sidecar"
+    });
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let output = Command::new(rustc)
+        .arg("--edition=2021")
+        .arg("-O")
+        .arg("-o")
+        .arg(&binary)
+        .arg(&source)
+        .output()
+        .map_err(|error| format!("无法执行 rustc：{error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "编译 mock sidecar 失败：\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(binary)
+}
+
+// ---------------------------------------------------------------------------
+// 测试插件包
+// ---------------------------------------------------------------------------
+
+fn platform_key() -> String {
+    melody_core::plugin::sidecar_platform_key().unwrap_or_else(|| "unknown-platform".to_string())
+}
+
+fn sidecar_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "worker.exe"
+    } else {
+        "worker"
+    }
+}
+
+fn write_sidecar_package(
+    config_root: &Path,
+    plugin_id: &str,
+    program: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let package = config_root.join("plugins").join(plugin_id);
+    std::fs::create_dir_all(package.join("bin"))?;
+    let relative = format!("bin/{}", sidecar_binary_name());
+    std::fs::copy(program, package.join(&relative))?;
+    let manifest = format!(
+        "id = \"{plugin_id}\"\nname = \"旁路测试 {plugin_id}\"\nversion = \"0.1.0\"\nruntime_tier = \"sidecar\"\n\n[navigation]\nlabel = \"旁路\"\n\n[sidecar_entries]\n\"{key}\" = \"{relative}\"\n",
+        key = platform_key(),
+    );
+    std::fs::write(package.join("plugin.toml"), manifest)?;
+    Ok(package)
+}
+
+fn write_wasm_package(
+    config_root: &Path,
+    plugin_id: &str,
+    wasm: &[u8],
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let package = config_root.join("plugins").join(plugin_id);
+    std::fs::create_dir_all(&package)?;
+    let manifest = format!(
+        "id = \"{plugin_id}\"\nname = \"WASM 测试\"\nversion = \"0.1.0\"\nentry = \"plugin.wasm\"\n\n[navigation]\nlabel = \"WASM\"\n"
+    );
+    std::fs::write(package.join("plugin.toml"), manifest)?;
+    std::fs::write(package.join("plugin.wasm"), wasm)?;
+    Ok(package)
+}
+
+fn discover(package: &Path) -> Result<DiscoveredPlugin, Box<dyn std::error::Error>> {
+    Ok(load_plugin_package(package)?)
+}
+
+/// 只导出 `memory` + `plugin_alloc` + 固定视图的 `plugin_render`（同 wasm_sandbox）。
+fn wat_render(view_json: &str) -> String {
+    let view = view_json.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"(module
+  (memory (export "memory") 4)
+  (global $bump (mut i32) (i32.const 100000))
+  (data (i32.const 1024) "{view}")
+  (func (export "plugin_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (local.get $ptr) (i32.add (local.get $len) (i32.const 16))))
+    (local.get $ptr))
+  (func (export "plugin_render") (param $ctx_ptr i32) (param $ctx_len i32) (result i64)
+    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {view_len})))
+)"#,
+        view_len = view_json.len(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 后端辅助
+// ---------------------------------------------------------------------------
+
+fn sidecar_backend(config_root: &Path) -> SidecarPluginBackend {
+    SidecarPluginBackend::new(
+        SidecarConfig::new(config_root)
+            .with_request_timeout(Duration::from_secs(5))
+            .with_stop_grace(Duration::from_secs(2)),
+    )
+}
+
+/// 反复排空推流直到 `done` 成立（测试侧轮询；生产代码没有轮询）。
+fn collect_pushes(
+    backend: &mut impl PluginBackend,
+    timeout: Duration,
+    done: impl Fn(&[PluginPush]) -> bool,
+) -> Result<Vec<PluginPush>, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    let mut collected: Vec<PluginPush> = Vec::new();
+    loop {
+        collected.extend(backend.drain_push_events());
+        if done(&collected) {
+            return Ok(collected);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待推流超时，已收到：{collected:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn env_value<'a>(dump: &'a str, key: &str) -> Result<&'a str, Box<dyn std::error::Error>> {
+    let prefix = format!("{key}=");
+    Ok(dump
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .ok_or_else(|| format!("mock 环境快照缺少 {key}"))?)
+}
+
+// ---------------------------------------------------------------------------
+// 生命周期
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), "melody.mock.basic", &program)?;
+    let plugin = discover(&package)?;
+    assert_eq!(
+        plugin.manifest.runtime_tier,
+        melody_plugin_api::RuntimeTier::Sidecar
+    );
+
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let docs = config_root.path().join("docs");
+    std::fs::create_dir_all(&docs)?;
+    let mut authorized = BTreeMap::new();
+    authorized.insert("melody.mock.basic".to_string(), vec![docs.clone()]);
+    backend.set_authorized_dirs(&authorized);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&wakes);
+    backend.set_wake_callback(Arc::new(move |_plugin_id| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // 启动握手：mock 回应然后落盘环境变量快照。
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+    assert!(backend.is_running("melody.mock.basic"));
+    assert!(backend.process_id("melody.mock.basic").is_some());
+
+    let dump = std::fs::read_to_string(config_root.path().join("mock-start.env"))?;
+    assert_eq!(env_value(&dump, "MELODY_PLUGIN_ID")?, "melody.mock.basic");
+    assert_eq!(
+        env_value(&dump, "MELODY_CONFIG_DIR")?,
+        config_root.path().display().to_string()
+    );
+    assert_eq!(
+        env_value(&dump, "MELODY_PLUGIN_DIR")?,
+        package.display().to_string()
+    );
+    assert_eq!(env_value(&dump, "MELODY_PROTOCOL_VERSION")?, "1");
+    let dirs_json = env_value(&dump, "MELODY_AUTHORIZED_DIRS")?;
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(dirs_json)?,
+        vec![docs.display().to_string()],
+        "MELODY_AUTHORIZED_DIRS 必须是 JSON 数组"
+    );
+    let start_frame = env_value(&dump, "START_FRAME")?;
+    assert!(
+        start_frame.contains("\"type\":\"start\""),
+        "原始 start 帧：{start_frame}"
+    );
+    assert!(
+        start_frame.contains("\"protocol\":1"),
+        "原始 start 帧：{start_frame}"
+    );
+    assert!(
+        start_frame.contains("\"authorized_dirs\":["),
+        "start 帧必须带授权目录：{start_frame}"
+    );
+
+    // render 请求-应答。
+    let view = backend.render("melody.mock.basic", &settings)?;
+    match &view {
+        ViewNode::Empty { title, .. } => assert_eq!(title, "sidecar ok"),
+        other => return Err(format!("期望 Empty 视图，实际：{other:?}").into()),
+    }
+
+    // mock 在 render 之后主动推了补丁 + 通知。
+    let pushes = collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
+        pushes
+            .iter()
+            .any(|push| matches!(push, PluginPush::ViewPatched(_)))
+            && pushes
+                .iter()
+                .any(|push| matches!(push, PluginPush::Notification(_)))
+    })?;
+    let patch = pushes
+        .iter()
+        .find_map(|push| match push {
+            PluginPush::ViewPatched(ops) => Some(ops),
+            _ => None,
+        })
+        .ok_or("缺少 ViewPatched 推流")?;
+    assert_eq!(patch.len(), 1, "补丁条数");
+    assert!(
+        matches!(&patch[0], ViewPatchOp::AppendText { id, delta } if id == "log-view" && delta == "tick"),
+        "补丁内容不符：{:?}",
+        patch[0]
+    );
+    let notification = pushes
+        .iter()
+        .find_map(|push| match push {
+            PluginPush::Notification(notification) => Some(notification),
+            _ => None,
+        })
+        .ok_or("缺少 Notification 推流")?;
+    assert_eq!(notification.title, "来自旁路");
+    assert_eq!(notification.plugin_id, "melody.mock.basic");
+    assert!(!notification.plugin_name.is_empty());
+    assert!(
+        wakes.load(Ordering::SeqCst) > 0,
+        "推流入队后必须调用唤醒回调"
+    );
+
+    // dispatch：应答不带视图 → `None`；随后 mock 主动推一整棵树。
+    let event = UiEvent::ButtonClick {
+        id: "run".to_string(),
+    };
+    assert!(backend
+        .dispatch("melody.mock.basic", &event, &settings)?
+        .is_none());
+    let replaced = collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
+        pushes
+            .iter()
+            .any(|push| matches!(push, PluginPush::ViewReplaced(_)))
+    })?;
+    assert!(
+        replaced
+            .iter()
+            .any(|push| matches!(push, PluginPush::ViewReplaced(ViewNode::Empty { title, .. }) if title == "dispatch 之后")),
+        "缺少 view_replaced 推流：{replaced:?}"
+    );
+
+    // settings_changed：应答不带视图。
+    assert!(backend
+        .settings_changed("melody.mock.basic", &settings)?
+        .is_none());
+
+    // 终端字节流往返。
+    backend.send_terminal_input("melody.mock.basic:pane-1", b"hello")?;
+    let terminal = collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
+        pushes.iter().any(
+            |push| matches!(push, PluginPush::TerminalOutput { bytes, .. } if bytes == b"hello"),
+        )
+    })?;
+    let output = terminal
+        .iter()
+        .find_map(|push| match push {
+            PluginPush::TerminalOutput { pane_id, bytes } => Some((pane_id, bytes)),
+            _ => None,
+        })
+        .ok_or("缺少 terminal_output 推流")?;
+    assert_eq!(output.0.as_str(), "melody.mock.basic:pane-1");
+    assert_eq!(output.1.as_slice(), b"hello");
+
+    // 尺寸变化透传。
+    backend.resize_terminal("melody.mock.basic:pane-1", 120, 30)?;
+    collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
+        pushes.iter().any(
+            |push| matches!(push, PluginPush::TerminalOutput { bytes, .. } if bytes == b"120x30"),
+        )
+    })?;
+
+    // 停止：`stop` 请求送达（mock 落盘 marker），进程被回收。
+    backend.stop("melody.mock.basic", &bus)?;
+    assert!(!backend.is_running("melody.mock.basic"));
+    assert!(backend.process_id("melody.mock.basic").is_none());
+    assert!(
+        config_root.path().join("mock-stopped.marker").is_file(),
+        "`stop` 请求必须送达插件"
+    );
+    assert!(matches!(
+        backend.render("melody.mock.basic", &settings),
+        Err(PluginHostError::NotRunning(_))
+    ));
+
+    backend.unload("melody.mock.basic")?;
+    assert!(backend.loaded_plugins().is_empty());
+    Ok(())
+}
+
+#[test]
+fn crashing_sidecar_reports_backend_error_without_affecting_other_plugins() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let crash_package = write_sidecar_package(config_root.path(), "melody.mock.crash", &program)?;
+    let crash_plugin = discover(&crash_package)?;
+
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&crash_plugin, &settings)?;
+    backend.start(&crash_plugin, &settings, &bus)?;
+
+    let error = backend
+        .render("melody.mock.crash", &settings)
+        .err()
+        .ok_or("异常退出的旁路进程必须返回错误")?;
+    match &error {
+        PluginHostError::Backend(message) => {
+            assert!(
+                message.contains("旁路进程"),
+                "错误必须点明旁路进程：{message}"
+            );
+            assert!(
+                message.contains("退出") || message.contains("标准输出"),
+                "错误必须说明进程已退出：{message}"
+            );
+        }
+        other => return Err(format!("期望 Backend 错误，实际：{other:?}").into()),
+    }
+
+    // 同一个后端里的第二个插件不受影响。
+    let healthy_package =
+        write_sidecar_package(config_root.path(), "melody.mock.healthy", &program)?;
+    let healthy_plugin = discover(&healthy_package)?;
+    backend.load(&healthy_plugin, &settings)?;
+    backend.start(&healthy_plugin, &settings, &bus)?;
+    let view = backend.render("melody.mock.healthy", &settings)?;
+    assert!(
+        matches!(&view, ViewNode::Empty { title, .. } if title == "sidecar ok"),
+        "第二个插件必须正常工作：{view:?}"
+    );
+
+    backend.stop("melody.mock.crash", &bus)?;
+    backend.stop("melody.mock.healthy", &bus)?;
+    Ok(())
+}
+
+#[test]
+fn unresponsive_sidecar_times_out_and_is_still_reclaimed() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), "melody.mock.silent", &program)?;
+    let plugin = discover(&package)?;
+
+    let mut backend = SidecarPluginBackend::new(
+        SidecarConfig::new(config_root.path())
+            // 首次 spawn 新编译出来的二进制在 macOS 上会有一次系统扫描，
+            // 超时阈值必须留足冷启动余量，否则测的是杀毒软件而不是超时逻辑。
+            .with_request_timeout(Duration::from_millis(1500))
+            .with_stop_grace(Duration::from_millis(500)),
+    );
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+
+    let started = Instant::now();
+    let error = backend
+        .render("melody.mock.silent", &settings)
+        .err()
+        .ok_or("无应答的 render 必须超时")?;
+    assert!(
+        matches!(&error, PluginHostError::Backend(message) if message.contains("没有响应")),
+        "超时必须返回中文 Backend 错误：{error}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1200),
+        "超时判定不能过早：{:?}",
+        started.elapsed()
+    );
+
+    // 即使插件不配合，停机阶梯仍要回收进程。
+    backend.stop("melody.mock.silent", &bus)?;
+    assert!(!backend.is_running("melody.mock.silent"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 复合后端
+// ---------------------------------------------------------------------------
+
+#[test]
+fn composite_routes_by_runtime_tier_and_forwards_pushes() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let sidecar_package =
+        write_sidecar_package(config_root.path(), "melody.mock.composite", &program)?;
+    let sidecar_plugin = discover(&sidecar_package)?;
+    let wasm_bytes = wat::parse_str(wat_render(r#"{"type":"empty","title":"wasm ok"}"#))?;
+    let wasm_package =
+        write_wasm_package(config_root.path(), "melody.wasm.composite", &wasm_bytes)?;
+    let wasm_plugin = discover(&wasm_package)?;
+
+    let wasm = WasmPluginBackend::new(WasmPluginConfig::new(config_root.path()))?;
+    let sidecar = sidecar_backend(config_root.path());
+    let mut backend = CompositePluginBackend::new(wasm, sidecar);
+
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&wakes);
+    backend.set_wake_callback(Arc::new(move |_plugin_id| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    backend.load(&wasm_plugin, &settings)?;
+    backend.load(&sidecar_plugin, &settings)?;
+    backend.start(&wasm_plugin, &settings, &bus)?;
+    backend.start(&sidecar_plugin, &settings, &bus)?;
+
+    assert_eq!(
+        backend.routed_plugins(),
+        vec![
+            (
+                "melody.mock.composite",
+                melody_plugin_api::RuntimeTier::Sidecar
+            ),
+            (
+                "melody.wasm.composite",
+                melody_plugin_api::RuntimeTier::Wasm
+            ),
+        ]
+    );
+
+    let wasm_view = backend.render("melody.wasm.composite", &settings)?;
+    assert!(
+        matches!(&wasm_view, ViewNode::Empty { title, .. } if title == "wasm ok"),
+        "WASM 档位必须路由到 WASM 后端：{wasm_view:?}"
+    );
+    let sidecar_view = backend.render("melody.mock.composite", &settings)?;
+    assert!(
+        matches!(&sidecar_view, ViewNode::Empty { title, .. } if title == "sidecar ok"),
+        "Sidecar 档位必须路由到旁路后端：{sidecar_view:?}"
+    );
+
+    // 推流只来自 sidecar，且唤醒回调被转发到位。
+    collect_pushes(&mut backend, Duration::from_secs(3), |pushes| {
+        pushes
+            .iter()
+            .any(|push| matches!(push, PluginPush::ViewPatched(_)))
+    })?;
+    assert!(wakes.load(Ordering::SeqCst) > 0, "复合后端必须转发唤醒回调");
+
+    // 未知插件不能静默落到某个默认实现。
+    let error = backend
+        .render("melody.unknown", &settings)
+        .err()
+        .ok_or("未加载的插件必须报错")?;
+    assert!(
+        matches!(&error, PluginHostError::Backend(message) if message.contains("尚未加载")),
+        "未知插件必须返回中文错误：{error}"
+    );
+
+    backend.stop("melody.wasm.composite", &bus)?;
+    backend.stop("melody.mock.composite", &bus)?;
+    backend.unload("melody.wasm.composite")?;
+    backend.unload("melody.mock.composite")?;
+    assert!(backend.routed_plugins().is_empty());
+    Ok(())
+}

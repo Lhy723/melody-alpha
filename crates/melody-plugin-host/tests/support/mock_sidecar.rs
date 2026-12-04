@@ -1,0 +1,219 @@
+//! 端到端测试用的最小旁路进程（**不是生产代码**）。
+//!
+//! 由 `tests/sidecar_backend.rs` 在测试运行时用 `rustc` 单独编译，然后复制进
+//! 临时插件包的 `bin/` 目录，由 [`SidecarPluginBackend`] 按清单拉起。刻意只用
+//! `std`：不引入依赖，也不依赖某个特定平台的 shell / 解释器。
+//!
+//! 行为由 `MELODY_PLUGIN_ID` 的后缀决定：
+//!
+//! | 后缀 | 行为 |
+//! | --- | --- |
+//! | `.crash` | 收到 `render` 直接 `exit(1)`（模拟异常退出） |
+//! | `.silent` | 收到 `render` 不作任何应答（模拟卡死，触发宿主超时） |
+//! | 其它 | 正常应答，并在 `render` 之后主动推补丁 / 通知 |
+//!
+//! 正常流程的副作用（供测试断言）：
+//! - `start` 时把注入的环境变量与原始帧写入 `<MELODY_CONFIG_DIR>/mock-start.env`；
+//! - `stop` 时写 `<MELODY_CONFIG_DIR>/mock-stopped.marker`；
+//! - `terminal_input` 原样回推 `terminal_output`，`terminal_resize` 回推 "宽x高"。
+
+use std::io::{BufRead, Write};
+
+fn main() {
+    // 没有宿主注入的插件 id 说明不是被 sidecar 后端拉起的（例如被误当成普通程序
+    // 执行）：安静退出，不产生任何输出。
+    let Ok(plugin_id) = std::env::var("MELODY_PLUGIN_ID") else {
+        return;
+    };
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let kind = field(&line, "type").unwrap_or_default();
+        let request_id = request_id(&line);
+        match kind.as_str() {
+            "start" => {
+                dump_start(&line);
+                respond(&mut stdout, request_id, true, None, None);
+            }
+            "render" => {
+                if plugin_id.ends_with(".crash") {
+                    std::process::exit(1);
+                }
+                if plugin_id.ends_with(".silent") {
+                    continue;
+                }
+                respond(
+                    &mut stdout,
+                    request_id,
+                    true,
+                    Some("{\"type\":\"empty\",\"title\":\"sidecar ok\"}"),
+                    None,
+                );
+                // 主动推流：一个补丁 + 一条通知。
+                writeln!(
+                    stdout,
+                    "{{\"type\":\"view_patched\",\"ops\":[{{\"op\":\"append_text\",\"id\":\"log-view\",\"delta\":\"tick\"}}]}}"
+                )
+                .ok();
+                writeln!(
+                    stdout,
+                    "{{\"type\":\"notification\",\"title\":\"来自旁路\",\"body\":\"hello\",\"silent\":false}}"
+                )
+                .ok();
+                stdout.flush().ok();
+            }
+            "dispatch" => {
+                if plugin_id.ends_with(".silent") {
+                    continue;
+                }
+                respond(&mut stdout, request_id, true, None, None);
+                // 回推一整棵树，验证 `view_replaced` 推流。
+                writeln!(
+                    stdout,
+                    "{{\"type\":\"view_replaced\",\"view\":{{\"type\":\"empty\",\"title\":\"dispatch 之后\"}}}}"
+                )
+                .ok();
+                stdout.flush().ok();
+            }
+            "settings_changed" => {
+                if plugin_id.ends_with(".silent") {
+                    continue;
+                }
+                respond(&mut stdout, request_id, true, None, None);
+            }
+            "terminal_input" => {
+                let pane_id = field(&line, "pane_id").unwrap_or_default();
+                let bytes = number_list(&line, "bytes");
+                writeln!(
+                    stdout,
+                    "{{\"type\":\"terminal_output\",\"pane_id\":\"{pane_id}\",\"bytes\":[{bytes}]}}"
+                )
+                .ok();
+                stdout.flush().ok();
+            }
+            "terminal_resize" => {
+                let pane_id = field(&line, "pane_id").unwrap_or_default();
+                let cols = number(&line, "cols").unwrap_or(0);
+                let rows = number(&line, "rows").unwrap_or(0);
+                let bytes: Vec<String> = format!("{cols}x{rows}")
+                    .bytes()
+                    .map(|byte| byte.to_string())
+                    .collect();
+                writeln!(
+                    stdout,
+                    "{{\"type\":\"terminal_output\",\"pane_id\":\"{pane_id}\",\"bytes\":[{}]}}",
+                    bytes.join(",")
+                )
+                .ok();
+                stdout.flush().ok();
+            }
+            "stop" => {
+                if let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") {
+                    let path = std::path::PathBuf::from(config_dir).join("mock-stopped.marker");
+                    std::fs::write(path, b"stopped").ok();
+                }
+                respond(&mut stdout, request_id, true, None, None);
+            }
+            "shutdown" => break,
+            _ => {}
+        }
+    }
+}
+
+/// 把注入的环境变量与 `start` 原始帧落盘（测试据此断言握手内容）。
+fn dump_start(start_line: &str) {
+    let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") else {
+        return;
+    };
+    let mut text = String::new();
+    for key in [
+        "MELODY_PLUGIN_ID",
+        "MELODY_CONFIG_DIR",
+        "MELODY_PLUGIN_DIR",
+        "MELODY_AUTHORIZED_DIRS",
+        "MELODY_PROTOCOL_VERSION",
+    ] {
+        text.push_str(key);
+        text.push('=');
+        text.push_str(&std::env::var(key).unwrap_or_default());
+        text.push('\n');
+    }
+    text.push_str("START_FRAME=");
+    text.push_str(start_line.trim());
+    text.push('\n');
+    let path = std::path::PathBuf::from(config_dir).join("mock-start.env");
+    std::fs::write(path, text).ok();
+}
+
+fn respond(
+    stdout: &mut std::io::Stdout,
+    request_id: u64,
+    ok: bool,
+    view: Option<&str>,
+    error: Option<&str>,
+) {
+    let mut text = format!("{{\"type\":\"response\",\"request_id\":{request_id},\"ok\":{ok}");
+    if let Some(view) = view {
+        text.push_str(",\"view\":");
+        text.push_str(view);
+    }
+    if let Some(error) = error {
+        text.push_str(",\"error\":\"");
+        text.push_str(error);
+        text.push('"');
+    }
+    text.push('}');
+    writeln!(stdout, "{text}").ok();
+    stdout.flush().ok();
+}
+
+/// 取 `"key":"value"` 里的 `value`（帧里没有转义字符，够用即可）。
+fn field(line: &str, key: &str) -> Option<String> {
+    let pattern = format!("\"{key}\":\"");
+    let start = line.find(&pattern)? + pattern.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// 取 `"key":123` 里的数字。
+fn number(line: &str, key: &str) -> Option<u64> {
+    let pattern = format!("\"{key}\":");
+    let start = line.find(&pattern)? + pattern.len();
+    let digits: String = line[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// 取 `"request_id":123`（帧里一定带）。
+fn request_id(line: &str) -> u64 {
+    number(line, "request_id").unwrap_or(0)
+}
+
+/// 取 `"key":[1,2,3]` 并格式化成 JSON 数字列表。
+fn number_list(line: &str, key: &str) -> String {
+    let pattern = format!("\"{key}\":[");
+    let Some(start) = line.find(&pattern).map(|index| index + pattern.len()) else {
+        return String::new();
+    };
+    let rest = &line[start..];
+    let Some(end) = rest.find(']') else {
+        return String::new();
+    };
+    rest[..end]
+        .split(',')
+        .filter_map(|part| part.trim().parse::<u8>().ok())
+        .map(|byte| byte.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}

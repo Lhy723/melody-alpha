@@ -169,7 +169,8 @@ pub struct PluginManifest {
     ///
     /// 只有 `runtime_tier = "sidecar"` 时才会被宿主使用；无论档位如何，这里
     /// 声明的每个路径都必须通过 [`is_safe_relative_path`]，逻辑名必须匹配
-    /// `[a-z0-9_-]+-[a-z0-9_-]+`（至少含一个 `-` 分隔的逻辑名-角色）。
+    /// `[a-z0-9_-]+` 且不以 `-` / `_` 开头结尾（`worker` 与 `macos-aarch64`
+    /// 都合法，平台键只是一个约定而不是语法要求）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sidecar_entries: BTreeMap<String, String>,
     /// Icon Rail 挂载信息。
@@ -224,7 +225,7 @@ impl PluginManifest {
         for (name, path) in &self.sidecar_entries {
             if !is_valid_sidecar_key(name) {
                 return Err(ManifestError::InvalidSidecarEntry(format!(
-                    "逻辑名非法：`{name}`（要求 [a-z0-9_-]+-[a-z0-9_-]+）"
+                    "逻辑名非法：`{name}`（要求 [a-z0-9_-]+，且不以 `-` / `_` 开头结尾）"
                 )));
             }
             if !is_safe_relative_path(path) {
@@ -372,11 +373,12 @@ pub fn is_valid_bus_rule(rule: &str) -> bool {
     }
 }
 
-/// 旁路进程逻辑名是否合法：`[a-z0-9_-]+-[a-z0-9_-]+`。
+/// 旁路进程逻辑名是否合法：`[a-z0-9_-]+`，且不以 `-` / `_` 开头结尾。
 ///
-/// 即长度不超过 [`MAX_SIDECAR_KEY_LEN`]、只含小写字母/数字/`-`/`_`，且**至少
-/// 含一个 `-` 分隔符**（形如 `worker-http`、`daemon-gpu-0`）。这条规则只做
-/// 「能安全拼进日志/文件名、且不是单个裸单词」的基本约束，不承担语义校验。
+/// 即长度不超过 [`MAX_SIDECAR_KEY_LEN`]、只含小写字母/数字/`-`/`_`，首尾不能是
+/// 分隔符。规则刻意**不要求**出现 `-`：平台键是 `<os>-<arch>` 约定（如
+/// `macos-aarch64`），但 `worker`、`daemon` 这类单角色逻辑名同样合法。这条规则
+/// 只做「能安全拼进日志/文件名」的基本约束，不承担语义校验。
 pub fn is_valid_sidecar_key(key: &str) -> bool {
     if key.is_empty() || key.len() > MAX_SIDECAR_KEY_LEN {
         return false;
@@ -387,8 +389,7 @@ pub fn is_valid_sidecar_key(key: &str) -> bool {
     {
         return false;
     }
-    // `[a-z0-9_-]+` + `-` + `[a-z0-9_-]+`：分隔符不在首尾，且两侧都有字符。
-    key.len() >= 3 && key.as_bytes()[1..key.len() - 1].contains(&b'-')
+    !(key.starts_with('-') || key.starts_with('_') || key.ends_with('-') || key.ends_with('_'))
 }
 
 /// 版本号是否形如 `MAJOR.MINOR[.PATCH][-pre][+build]`。
@@ -950,7 +951,8 @@ helper-cpu = "bin/helper.exe"
     fn invalid_sidecar_entries_are_rejected() {
         for (entry, path) in [
             ("Worker", "bin/worker"),
-            ("worker", "bin/worker"),
+            ("worker_", "bin/worker"),
+            ("_worker", "bin/worker"),
             ("worker-", "bin/worker"),
             ("-worker", "bin/worker"),
             ("worker http", "bin/worker"),
@@ -971,18 +973,29 @@ helper-cpu = "bin/helper.exe"
             );
         }
 
-        // 逻辑名规则本身。
-        for ok in ["worker-http", "daemon-gpu-0", "a--b", "a_b-c1"] {
+        // 逻辑名规则本身：不要求含 `-`，裸键（`worker`）与平台键都合法。
+        for ok in [
+            "worker",
+            "daemon",
+            "macos-aarch64",
+            "windows-x86_64",
+            "worker-http",
+            "daemon-gpu-0",
+            "a--b",
+            "a_b-c1",
+        ] {
             assert!(is_valid_sidecar_key(ok), "必须接受：{ok}");
         }
         for bad in [
             "",
-            "worker",
             "-worker",
             "worker-",
+            "_worker",
+            "worker_",
             "Worker-Http",
             "worker.http",
             "a b-c",
+            "../x",
         ] {
             assert!(!is_valid_sidecar_key(bad), "必须拒绝：{bad}");
         }

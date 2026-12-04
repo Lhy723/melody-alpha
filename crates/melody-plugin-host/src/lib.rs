@@ -6,6 +6,10 @@
 //!   进程内示范后端与 WASM 后端都实现它，UI / 设置 / 路由层因此完全无感；
 //! - [`wasm_backend::WasmPluginBackend`]：Wasmtime 实现（热加载、热重载、卸载、
 //!   trap / panic / 超时隔离、能力总线注册）；
+//! - [`sidecar_backend::SidecarPluginBackend`]：旁路原生进程实现（NDJSON 传输、
+//!   主动推流、唤醒回调、停机阶梯与孤儿进程回收）；
+//! - [`composite_backend::CompositePluginBackend`]：按 `runtime_tier` 把上面两者
+//!   合成一个后端；
 //! - [`host_api::HostApi`]：`host:kv` / `host:fs` / `host:http` /
 //!   `host:notifications` / `host:bus` / `host:settings` 的权限校验与实现；
 //!   纯 Rust、零 wasmtime 依赖，因此安全红线可以直接单测；
@@ -18,15 +22,18 @@
 
 pub mod abi;
 pub mod backend;
+pub mod composite_backend;
 pub mod error;
 pub mod host_api;
 pub mod http;
 pub mod kv;
 pub mod notifications;
+pub mod sidecar_backend;
 pub mod wasm_backend;
 pub mod wasm_runtime;
 
-pub use backend::PluginBackend;
+pub use backend::{PluginBackend, PluginPush, QueuedPluginNotification, WakeCallback};
+pub use composite_backend::{CompositePluginBackend, COMPOSITE_BACKEND_KIND};
 pub use error::{HostApiError, PluginHostError, PluginStatus};
 pub use host_api::{Capability, HostApi};
 pub use http::{
@@ -37,6 +44,11 @@ pub use kv::{KvStore, MAX_KV_ENTRIES, MAX_KV_KEY_LEN, MAX_KV_VALUE_BYTES};
 pub use notifications::{
     NotificationSink, PluginNotification, QueueNotificationSink, MAX_NOTIFICATION_BODY_LEN,
     MAX_NOTIFICATION_TITLE_LEN,
+};
+pub use sidecar_backend::{
+    SidecarConfig, SidecarPluginBackend, DEFAULT_SIDECAR_TIMEOUT, DEFAULT_STOP_GRACE,
+    MAX_PENDING_PUSHES, MAX_SIDECAR_FRAME_BYTES, MAX_TERMINAL_CHUNK_BYTES, SIDECAR_BACKEND_KIND,
+    SIDECAR_PROTOCOL_VERSION,
 };
 pub use wasm_backend::{WasmPluginBackend, WasmPluginConfig, WASM_BACKEND_KIND};
 pub use wasm_runtime::{
