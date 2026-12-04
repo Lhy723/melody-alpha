@@ -106,11 +106,19 @@ impl PluginHost {
     }
 
     /// 后端类型标识。
+    ///
+    /// 界面上的「后端 / 组件槽 / 根目录」调试统计已经移除，生产代码不再读它；
+    /// 保留给单测与诊断路径（与 [`Self::bus`] 同理）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backend_kind(&self) -> &'static str {
         self.backend.kind()
     }
 
     /// 能力总线。
+    ///
+    /// 界面不直接访问总线（能力调用都由 [`Self::invoke_capability`] 收口），
+    /// 这个只读入口留给单测与诊断路径。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn bus(&self) -> &Arc<CapabilityBus> {
         &self.bus
     }

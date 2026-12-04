@@ -183,6 +183,8 @@ pub struct PluginHubView {
     pending_uninstall: Option<String>,
     /// 标签页 / 内容切换代次（入场动画 id 的一环）。
     generation: u64,
+    /// 市场列表（网格 + 分页器）的切换代次：切分类 / 翻页时只让列表区域重播入场。
+    market_list_generation: u64,
     /// 「打开插件页面」回调。
     on_open_page: OpenPluginPage,
     /// 「打开插件设置子页」回调。
@@ -248,6 +250,7 @@ impl PluginHubView {
             operation_notices: BTreeMap::new(),
             pending_uninstall: None,
             generation: 0,
+            market_list_generation: 0,
             on_open_page,
             on_open_settings,
             _center_observation: observation,
@@ -286,6 +289,8 @@ impl PluginHubView {
         self.market_category = category;
         // 分类一变就回到第 1 页：新筛选结果的条数通常和旧页不匹配。
         self.market_page = 0;
+        // 只让列表区域重播入场，工具条保持不动。
+        self.market_list_generation = self.market_list_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -446,6 +451,8 @@ impl PluginHubView {
     /// 来回进出不会重复拉取。
     fn select_market_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
         self.selected_market_plugin = Some(plugin_id.clone());
+        // 列表 → 详情是一次真正的目标切换：代次自增，详情页入场重新起跑。
+        self.generation = self.generation.wrapping_add(1);
         if self.readme_cache.contains_key(&plugin_id) {
             cx.notify();
             return;
@@ -529,6 +536,8 @@ impl PluginHubView {
         match action {
             MarketDetailAction::Back => {
                 self.selected_market_plugin = None;
+                // 详情 → 列表同样是一次目标切换：代次自增，列表入场重新起跑。
+                self.generation = self.generation.wrapping_add(1);
                 cx.notify();
             }
             MarketDetailAction::Install => {
@@ -818,15 +827,29 @@ impl PluginHubView {
                         h_flex()
                             .min_w_0()
                             .items_center()
-                            .gap(px(4.))
-                            .child(render_plugin_icon(
-                                &PluginIconSource::for_plugin(
-                                    &plugin.manifest.navigation.icon,
-                                    plugin.custom_icon_path.as_deref(),
-                                ),
-                                px(16.),
-                                palette.primary,
-                            ))
+                            .gap(px(8.))
+                            .child(
+                                // 图标底托：与市场卡片同一套圆角 + 淡主色，
+                                // 两个标签页的卡片在视觉上是同一族。
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(36.))
+                                    .rounded(px(10.))
+                                    .bg(palette.primary.alpha(0.10))
+                                    .border_1()
+                                    .border_color(palette.primary.alpha(0.18))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(render_plugin_icon(
+                                        &PluginIconSource::for_plugin(
+                                            &plugin.manifest.navigation.icon,
+                                            plugin.custom_icon_path.as_deref(),
+                                        ),
+                                        px(18.),
+                                        palette.primary,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .text_size(px(14.))
@@ -921,16 +944,17 @@ impl PluginHubView {
                     .child(plugin.manifest.description.clone()),
             );
         }
+        // 元信息只留「让你判断要不要打开它」的部分：包目录绝对路径属于排障
+        // 细节，摆在卡片上只会把这一行挤成一条难读的长串。
         card = card.child(
             div()
                 .text_size(px(11.))
                 .text_color(palette.muted)
                 .child(format!(
-                    "{} · {} 项设置 · {} 项导出能力 · 包目录 {}",
+                    "{} · {} 项设置 · {} 项能力",
                     plugin.id(),
                     settings_count,
                     capabilities,
-                    plugin.package_dir.display()
                 )),
         );
         if !badges.is_empty() {
@@ -1018,6 +1042,8 @@ impl PluginHubView {
             .filter(|plugin| installed_matches(plugin, &query))
             .collect();
 
+        // 工具行只留搜索框 + 一句插件总数：能力数 / 组件槽 / 后端 / 根目录是
+        // 开发者排障信息，摆在用户第一眼的位置纯属噪音。
         let mut content = v_flex().w_full().gap(HUB_CARD_GAP).child(
             h_flex()
                 .w_full()
@@ -1029,16 +1055,12 @@ impl PluginHubView {
                         .w(HUB_SEARCH_WIDTH)
                         .child(Input::new(&self.installed_search).small().cleanable(true)),
                 )
-                .child(div().text_size(px(11.)).text_color(palette.muted).child({
-                    let center = self.center.read(cx);
-                    format!(
-                        "共 {} 项能力 · 原生组件槽 {} · 后端 {} · 根目录 {}",
-                        center.host().bus().list_capabilities().len(),
-                        center.registry().entries().count(),
-                        center.host().backend_kind(),
-                        center.host().config_root().display()
-                    )
-                })),
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child(format!("共 {} 个插件", plugins.len())),
+                ),
         );
 
         if let Some(error) = last_error {
@@ -1123,7 +1145,12 @@ impl PluginHubView {
     // -----------------------------------------------------------------------
 
     /// 市场工具条：搜索 + 分类（下划线页签）+ 刷新 + 市场源配置开关。
-    fn render_market_toolbar(&self, palette: &TokenPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_market_toolbar(
+        &self,
+        palette: &TokenPalette,
+        motion_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let toolbar = h_flex()
             .w_full()
             .items_center()
@@ -1183,12 +1210,17 @@ impl PluginHubView {
 
         // 「市场源配置」是可展开的整行面板，永远排在工具条下方（不能塞进
         // 上面这条 `h_flex`，否则会跟搜索框、分类胶囊挤在同一行）。
+        // 展开 / 收起是一次出现 / 消失，套一层标准入场；id 固定，不随重绘变。
         v_flex()
             .w_full()
             .gap(px(8.))
             .child(toolbar)
             .when(self.source_expanded, |this| {
-                this.child(self.render_source_config(palette, cx))
+                this.child(animated_enter_flow(
+                    transition_id("plugin-market-source", "panel", 0),
+                    motion_enabled,
+                    self.render_source_config(palette, cx),
+                ))
             })
             .into_any_element()
     }
@@ -1610,11 +1642,19 @@ impl PluginHubView {
     }
 
     /// 插件市场标签页的内容。
-    fn render_marketplace(&self, palette: &TokenPalette, cx: &mut Context<Self>) -> AnyElement {
+    ///
+    /// `motion_enabled` 由 [`Render::render`] 传入（`reduce_motion` 的取反）：
+    /// 详情页与列表区域的入场都在这里决定是否包一层动画。
+    fn render_marketplace(
+        &self,
+        palette: &TokenPalette,
+        motion_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut content = v_flex()
             .w_full()
             .gap(HUB_CARD_GAP)
-            .child(self.render_market_toolbar(palette, cx));
+            .child(self.render_market_toolbar(palette, motion_enabled, cx));
 
         match &self.market {
             MarketplaceState::Idle | MarketplaceState::Loading => {
@@ -1676,6 +1716,9 @@ impl PluginHubView {
                             view.on_market_detail_action(action, window, cx)
                         });
                     };
+                    // 详情页的入场由 [`Render::render`] 那层统一包装负责：body 的
+                    // key 已经带上 `marketplace-detail-<id>`，这里再包一层会让
+                    // 位移与透明度叠成两次，看起来像顿一下。
                     return render_market_detail(detail, palette, on_action);
                 }
 
@@ -1698,7 +1741,7 @@ impl PluginHubView {
                     let page = paginate_slice(&visible, self.market_page, MARKET_PAGE_SIZE);
                     // 双列商店网格：两列严格等宽（`repeat(2, minmax(0, 1fr))`），
                     // 落单的卡片留在左列，不会被拉成一条横带。
-                    content = content.child(
+                    let mut list = v_flex().w_full().gap(HUB_CARD_GAP).child(
                         div()
                             .w_full()
                             .grid()
@@ -1728,10 +1771,12 @@ impl PluginHubView {
                             move |target: usize, _: &ClickEvent, _: &mut Window, cx: &mut App| {
                                 let _ = pager.update(cx, |view, cx| {
                                     view.market_page = target.min(last_page);
+                                    view.market_list_generation =
+                                        view.market_list_generation.wrapping_add(1);
                                     cx.notify();
                                 });
                             };
-                        content = content.child(render_market_pager(
+                        list = list.child(render_market_pager(
                             "plugin-market-pager",
                             page.page,
                             page.page_count,
@@ -1740,6 +1785,17 @@ impl PluginHubView {
                             on_page,
                         ));
                     }
+                    // 只把「网格 + 分页器」这一块包进入场：切分类 / 翻页时上方
+                    // 的搜索框与分类栏原地不动，不会整片抖动。
+                    content = content.child(animated_enter_flow(
+                        transition_id(
+                            "plugin-market-list",
+                            &format!("{}-{}", self.market_category.key(), page.page),
+                            self.market_list_generation,
+                        ),
+                        motion_enabled,
+                        list,
+                    ));
                 }
                 // 底部只留一句可读的索引元信息：时间转成易读格式，源地址不再
                 // 裸打在页脚（要看完整地址去「市场源配置」）。
@@ -1849,7 +1905,7 @@ impl Render for PluginHubView {
         let motion_enabled = !self.center.read(cx).reduce_motion(cx);
         let body = match self.tab {
             HubTab::Installed => self.render_installed(&palette, cx),
-            HubTab::Marketplace => self.render_marketplace(&palette, cx),
+            HubTab::Marketplace => self.render_marketplace(&palette, motion_enabled, cx),
         };
         // 有远程图标在下载时挂一个轻量轮询，下载完成立即重绘。
         //
@@ -1857,8 +1913,20 @@ impl Render for PluginHubView {
         // `Pending` 的，先启动轮询会因为当时还没有待下载图标而直接返回，只能
         // 等下一次重绘，首屏图标就会一直停在占位图上。
         self.ensure_icon_poll(cx);
+        // 市场页的 key 要区分列表与详情：两者共用同一个标签页，只按 tab 拼 id
+        // 会让「列表 ↔ 详情」看起来像普通重绘（入场不重播）。
+        let body_key = if self.market_detail_active() {
+            format!(
+                "marketplace-detail-{}",
+                self.selected_market_plugin.as_deref().unwrap_or_default()
+            )
+        } else if self.tab == HubTab::Marketplace {
+            "marketplace-list".to_string()
+        } else {
+            self.tab.key().to_string()
+        };
         let body = animated_enter_flow(
-            transition_id("plugin-hub-body", self.tab.key(), self.generation),
+            transition_id("plugin-hub-body", &body_key, self.generation),
             motion_enabled,
             body,
         );
@@ -1866,10 +1934,23 @@ impl Render for PluginHubView {
         // 「插件中心 · 已安装 N 个」和详情页导航叠成双层顶栏。
         let in_detail = self.market_detail_active();
         let header = (!in_detail).then(|| self.render_header(&palette, cx));
+        // 「正在安装」队列整块出现 / 消失：套一层标准入场，id 里带条目数，
+        // 新增一个任务会让队列重新浮现一次（只播一遍，不 repeat）。
         let queue_panel = install_queue::render_install_queue(
             &self.installing.values().cloned().collect::<Vec<_>>(),
             &palette,
-        );
+        )
+        .map(|panel| {
+            animated_enter_flow(
+                transition_id(
+                    "plugin-hub-install-queue",
+                    &self.installing.len().to_string(),
+                    0,
+                ),
+                motion_enabled,
+                panel,
+            )
+        });
 
         v_flex()
             .id("plugin-hub")

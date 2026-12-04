@@ -151,7 +151,12 @@ const PERMISSION_CHIP_RADIUS: Pixels = px(999.);
 /// 高风险权限（写入 / 执行 / 联网）的底色透明度。
 const PERMISSION_CHIP_RISKY_ALPHA: f32 = 0.10;
 /// 高风险权限的描边透明度。
-const PERMISSION_CHIP_RISKY_BORDER_ALPHA: f32 = 0.30;
+const PERMISSION_CHIP_RISKY_BORDER_ALPHA: f32 = 0.45;
+/// 高风险权限文字的「警示色 → 前景色」混合权重。
+///
+/// 浅色主题里 `warning` 原色贴在淡黄底上几乎读不出来：往前景色方向混一档，
+/// 得到的仍是警示色系、却明显更深（深色主题下则更亮），两套主题都够对比度。
+const PERMISSION_CHIP_RISKY_TEXT_MIX: f32 = 0.45;
 /// 普通权限的中性底色透明度。
 const PERMISSION_CHIP_NEUTRAL_ALPHA: f32 = 0.05;
 
@@ -169,7 +174,10 @@ pub fn render_permission_chip(
         (
             palette.warning.alpha(PERMISSION_CHIP_RISKY_ALPHA),
             palette.warning.alpha(PERMISSION_CHIP_RISKY_BORDER_ALPHA),
-            palette.warning,
+            // 文字比底色深（浅色主题）/ 浅（深色主题）一档，两种主题都可读。
+            palette
+                .warning
+                .blend(palette.foreground.alpha(PERMISSION_CHIP_RISKY_TEXT_MIX)),
         )
     } else {
         (
@@ -334,6 +342,9 @@ impl WidgetRegistry {
     }
 
     /// 全部声明（按 `kind` 排序）。
+    ///
+    /// 界面只按 `kind` 查单个组件，整体枚举目前由单测用来钉住「首批两个槽位」。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn entries(&self) -> impl Iterator<Item = &WidgetEntry> {
         self.entries.values()
     }
@@ -468,6 +479,17 @@ pub fn parse_widget_props(
 // Markdown 解析（纯函数，可单测）
 // ---------------------------------------------------------------------------
 
+/// GFM 表格一列的对齐方式（由分隔行的 `:---` / `:---:` / `---:` 决定）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Align {
+    /// 左对齐（默认）。
+    Left,
+    /// 居中。
+    Center,
+    /// 右对齐。
+    Right,
+}
+
 /// Markdown 块级元素。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkdownBlock {
@@ -500,6 +522,15 @@ pub enum MarkdownBlock {
         /// 代码文本。
         code: String,
     },
+    /// GFM 表格：表头、各列对齐与数据行（行内单元格数量恒等于表头列数）。
+    Table {
+        /// 表头单元格。
+        header: Vec<String>,
+        /// 每一列的对齐方式。
+        align: Vec<Align>,
+        /// 数据行。
+        rows: Vec<Vec<String>>,
+    },
     /// 分隔线。
     Rule,
 }
@@ -519,8 +550,8 @@ pub struct InlineSpan {
 
 /// 把 Markdown 源文本解析成块序列。
 ///
-/// 只支持插件界面真正需要的子集（标题、段落、列表、引用、围栏代码、分隔线），
-/// 不做 HTML 与链接跳转：插件无法通过 Markdown 注入任意样式或导航。
+/// 只支持插件界面真正需要的子集（标题、段落、列表、引用、围栏代码、表格、
+/// 分隔线），不做 HTML 与链接跳转：插件无法通过 Markdown 注入任意样式或导航。
 pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
@@ -530,7 +561,8 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
     let mut fence_language: Option<String> = None;
     let mut fence_lines: Vec<String> = Vec::new();
 
-    for line in source.lines() {
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim_end();
         if in_fence {
             if trimmed.trim_start().starts_with("```") {
@@ -562,6 +594,21 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
             flush_paragraph(&mut paragraph, &mut blocks);
             flush_quote(&mut quote, &mut blocks);
             continue;
+        }
+
+        // GFM 表格：本行以 `|` 开头、下一行是合法分隔行时成表。必须在标题 /
+        // 分隔线 / 段落之前判断；只有「下一行确实是分隔行」才起表格，普通段落
+        // 里以 `|` 开头的行照旧按段落处理。
+        if trimmed.trim_start().starts_with('|') {
+            if let Some(table) = take_markdown_table(trimmed, &mut lines) {
+                flush_paragraph(&mut paragraph, &mut blocks);
+                flush_quote(&mut quote, &mut blocks);
+                blocks.push(table);
+                if blocks.len() >= MAX_MARKDOWN_BLOCKS {
+                    break;
+                }
+                continue;
+            }
         }
 
         if let Some(level) = heading_level(trimmed) {
@@ -663,6 +710,69 @@ fn flush_quote(quote: &mut Vec<String>, blocks: &mut Vec<MarkdownBlock>) {
         return;
     }
     blocks.push(MarkdownBlock::Quote(std::mem::take(quote)));
+}
+
+/// 尝试从 `header_line` 起吃掉一整张 GFM 表格。
+///
+/// 返回 `None` 表示「下一行不是合法分隔行」，调用方继续按段落等普通块处理，
+/// 迭代器不会前进；返回 `Some` 时分隔行与全部数据行都已被消费。单元格数量
+/// 不足的补齐空串、多余的丢弃，渲染时列数恒定。
+fn take_markdown_table<'a>(
+    header_line: &str,
+    lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
+) -> Option<MarkdownBlock> {
+    let header = split_table_row(header_line);
+    let separator = split_table_row(lines.peek()?.trim_end());
+    if separator.len() != header.len() || !separator.iter().all(|cell| is_table_separator(cell)) {
+        return None;
+    }
+    let align = separator.iter().map(|cell| table_align(cell)).collect();
+    lines.next();
+    let mut rows = Vec::new();
+    while let Some(next) = lines.peek() {
+        let next = next.trim_end();
+        if !next.trim_start().starts_with('|') {
+            break;
+        }
+        let mut cells = split_table_row(next);
+        cells.truncate(header.len());
+        cells.resize(header.len(), String::new());
+        rows.push(cells);
+        lines.next();
+    }
+    Some(MarkdownBlock::Table {
+        header,
+        align,
+        rows,
+    })
+}
+
+/// 把 `| a | b |` 切成单元格：去首尾竖线，两侧空白裁掉。
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+/// 分隔行单元格：只含 `-`、`:` 与空格，且至少有一个 `-`。
+fn is_table_separator(cell: &str) -> bool {
+    cell.chars()
+        .all(|character| matches!(character, '-' | ':' | ' '))
+        && cell.contains('-')
+}
+
+/// 由分隔行单元格的冒号位置判定对齐方式。
+fn table_align(cell: &str) -> Align {
+    let cell = cell.trim();
+    match (cell.starts_with(':'), cell.ends_with(':')) {
+        (true, true) => Align::Center,
+        (false, true) => Align::Right,
+        _ => Align::Left,
+    }
 }
 
 /// Markdown 里可以安全降级的嵌入 HTML 标签名。
@@ -1792,6 +1902,11 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
                 let code = truncate_lines(&code, MAX_MARKDOWN_CODE_LINES);
                 render_code_body(&code, language.as_deref(), palette, None)
             }
+            MarkdownBlock::Table {
+                header,
+                align,
+                rows,
+            } => render_markdown_table(&header, &align, &rows, palette),
             MarkdownBlock::Rule => div()
                 .w_full()
                 .h(px(1.))
@@ -1825,36 +1940,105 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
     }
 }
 
+/// 表格单元格的横向内边距。
+const TABLE_CELL_PADDING_X: Pixels = px(8.);
+/// 表格单元格的纵向内边距。
+const TABLE_CELL_PADDING_Y: Pixels = px(5.);
+/// 表头行底色透明度（用前景色淡化出来，明暗两套主题都成立）。
+const TABLE_HEADER_ALPHA: f32 = 0.04;
+
+/// GFM 表格：圆角边框 + 淡底表头 + 行间 1px 分割线。
+///
+/// 单元格一律 `flex_1` + `min_w_0`：长文本在格内折行，不会把整张表撑出阅读
+/// 列；对齐只作用于格内文本，列宽仍然均分。颜色全部来自 [`TokenPalette`]。
+fn render_markdown_table(
+    header: &[String],
+    align: &[Align],
+    rows: &[Vec<String>],
+    palette: &TokenPalette,
+) -> AnyElement {
+    let columns = header.len();
+    // 一行单元格：格内文本走行内解析，`**加粗**` / `` `代码` `` 照样生效。
+    let row_cells = |cells: &[String], is_header: bool| {
+        h_flex()
+            .w_full()
+            .items_stretch()
+            .children((0..columns).map(move |column| {
+                let text = cells.get(column).map(String::as_str).unwrap_or_default();
+                let mut cell = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .px(TABLE_CELL_PADDING_X)
+                    .py(TABLE_CELL_PADDING_Y)
+                    .child(inline_line_aligned(text, palette, align.get(column)));
+                if is_header {
+                    cell = cell.font_weight(FontWeight::SEMIBOLD);
+                }
+                cell.into_any_element()
+            }))
+            .into_any_element()
+    };
+
+    let header_row = div()
+        .w_full()
+        .bg(palette.foreground.alpha(TABLE_HEADER_ALPHA))
+        .child(row_cells(header, true));
+
+    let body = v_flex().w_full().children(rows.iter().map(|cells| {
+        v_flex()
+            .w_full()
+            .child(div().w_full().h(px(1.)).bg(palette.border))
+            .child(row_cells(cells, false))
+            .into_any_element()
+    }));
+
+    v_flex()
+        .w_full()
+        .overflow_hidden()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.border)
+        .child(header_row)
+        .child(body)
+        .into_any_element()
+}
+
 fn inline_line(text: &str, palette: &TokenPalette) -> AnyElement {
+    inline_line_aligned(text, palette, None)
+}
+
+/// 与 [`inline_line`] 同一条行内解析，额外允许指定横向对齐（表格单元格用）。
+fn inline_line_aligned(text: &str, palette: &TokenPalette, align: Option<&Align>) -> AnyElement {
     let spans = parse_inline(text);
     let mono = "monospace";
-    h_flex()
-        .w_full()
-        .flex_wrap()
-        .items_center()
-        .gap(px(1.))
-        .children(spans.into_iter().map(|span| {
-            let mut element = div()
-                .text_size(px(MARKDOWN_BODY_SIZE))
-                .line_height(relative(MARKDOWN_LINE_HEIGHT))
-                .text_color(palette.foreground)
-                .child(span.text);
-            if span.bold {
-                element = element.font_weight(FontWeight::SEMIBOLD);
-            }
-            if span.italic {
-                element = element.italic();
-            }
-            if span.code {
-                element = element
-                    .px(px(3.))
-                    .rounded(px(4.))
-                    .bg(palette.surface)
-                    .font_family(mono);
-            }
-            element.into_any_element()
-        }))
-        .into_any_element()
+    let mut row = h_flex().w_full().flex_wrap().items_center().gap(px(1.));
+    row = match align {
+        Some(Align::Center) => row.justify_center(),
+        Some(Align::Right) => row.justify_end(),
+        _ => row,
+    };
+    row.children(spans.into_iter().map(|span| {
+        let mut element = div()
+            .text_size(px(MARKDOWN_BODY_SIZE))
+            .line_height(relative(MARKDOWN_LINE_HEIGHT))
+            .text_color(palette.foreground)
+            .child(span.text);
+        if span.bold {
+            element = element.font_weight(FontWeight::SEMIBOLD);
+        }
+        if span.italic {
+            element = element.italic();
+        }
+        if span.code {
+            element = element
+                .px(px(3.))
+                .rounded(px(4.))
+                .bg(palette.surface)
+                .font_family(mono);
+        }
+        element.into_any_element()
+    }))
+    .into_any_element()
 }
 
 fn truncate_lines(code: &str, max_lines: usize) -> String {
@@ -2168,7 +2352,7 @@ pub fn palette_from_app(cx: &App) -> TokenPalette {
 mod tests {
     use super::{
         hit_test, icon_for_name, parse_inline, parse_markdown, parse_widget_props, token_color,
-        InlineSpan, MarkdownBlock, TokenPalette, WidgetError, WidgetKind, WidgetProps,
+        Align, InlineSpan, MarkdownBlock, TokenPalette, WidgetError, WidgetKind, WidgetProps,
         WidgetRegistry,
     };
     use gpui_kit::assets::IconName;
@@ -2429,6 +2613,87 @@ mod tests {
         assert_eq!(
             parse_markdown("> <summary>引用里的标题</summary>"),
             vec![MarkdownBlock::Summary("引用里的标题".to_string())]
+        );
+    }
+
+    #[test]
+    fn markdown_parser_reads_gfm_tables() {
+        let blocks = parse_markdown(
+            "| 权限 | 说明 |\n| --- | --- |\n| 读取 | 读授权目录 |\n| 写入 | 写授权目录 |\n",
+        );
+        assert_eq!(
+            blocks,
+            vec![MarkdownBlock::Table {
+                header: vec!["权限".to_string(), "说明".to_string()],
+                align: vec![Align::Left, Align::Left],
+                rows: vec![
+                    vec!["读取".to_string(), "读授权目录".to_string()],
+                    vec!["写入".to_string(), "写授权目录".to_string()],
+                ],
+            }]
+        );
+        // 表格之后紧跟的普通段落照旧解析，不会被吃进表格。
+        assert_eq!(
+            parse_markdown("| a |\n| --- |\n| 1 |\n\n正文"),
+            vec![
+                MarkdownBlock::Table {
+                    header: vec!["a".to_string()],
+                    align: vec![Align::Left],
+                    rows: vec![vec!["1".to_string()]],
+                },
+                MarkdownBlock::Paragraph("正文".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_table_reads_column_alignment_markers() {
+        let blocks = parse_markdown("| 左 | 中 | 右 |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |\n");
+        assert_eq!(
+            blocks,
+            vec![MarkdownBlock::Table {
+                header: vec!["左".to_string(), "中".to_string(), "右".to_string()],
+                align: vec![Align::Left, Align::Center, Align::Right],
+                rows: vec![vec!["1".to_string(), "2".to_string(), "3".to_string()]],
+            }]
+        );
+    }
+
+    #[test]
+    fn markdown_table_pads_and_truncates_ragged_rows() {
+        // 数据行少一格补空、多一格丢弃：渲染时列数恒定，不会被撑歪。
+        assert_eq!(
+            parse_markdown("| a | b |\n| --- | --- |\n| 只有一列 |\n| 一 | 二 | 多余的第三列 |\n"),
+            vec![MarkdownBlock::Table {
+                header: vec!["a".to_string(), "b".to_string()],
+                align: vec![Align::Left, Align::Left],
+                rows: vec![
+                    vec!["只有一列".to_string(), String::new()],
+                    vec!["一".to_string(), "二".to_string()],
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn pipe_starting_paragraphs_are_not_mistaken_for_tables() {
+        // 下一行不是分隔行（或列数对不上）时，以 `|` 开头的行仍是普通段落。
+        assert_eq!(
+            parse_markdown("| 这只是一句话\n| 后面还有一行"),
+            vec![MarkdownBlock::Paragraph(
+                "| 这只是一句话 | 后面还有一行".to_string()
+            )]
+        );
+        assert_eq!(
+            parse_markdown("| 单列 |\n| --- | --- |\n正文"),
+            vec![MarkdownBlock::Paragraph(
+                "| 单列 | | --- | --- | 正文".to_string()
+            ),]
+        );
+        // 分隔行里没有 `-` 也不算表格。
+        assert_eq!(
+            parse_markdown("| a |\n| : |\n"),
+            vec![MarkdownBlock::Paragraph("| a | | : |".to_string())]
         );
     }
 

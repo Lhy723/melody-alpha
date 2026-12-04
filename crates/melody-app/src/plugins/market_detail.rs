@@ -4,10 +4,11 @@
 //!
 //! - [`paginate_slice`] / [`render_market_pager`]：市场列表按页渲染，避免插件
 //!   增多后一次性构建全部卡片（每页 [`MARKET_PAGE_SIZE`] 条）；
-//! - [`render_market_detail`]：点开任意市场卡片后的详情视图。顶部是「返回 +
-//!   面包屑」一级导航（详情态下插件中心不再挂自己的标题栏，不会出现双层顶
-//!   栏），其下依次是 Hero（图标 / 标题 / 状态 / 主操作 / 简介 / 标签）与两栏
-//!   正文（左侧 README 主阅读卡，右侧「权限 + 插件信息」合并侧栏）。
+//! - [`render_market_detail`]：点开任意市场卡片后的详情视图。顶部是一条可点击
+//!   面包屑 `← 插件市场 / 插件名` 作为一级导航（详情态下插件中心不再挂自己的
+//!   标题栏，不会出现双层顶栏），其下依次是 Hero（图标 / 标题 / 状态 / 主操作
+//!   / 简介 / 标签）与两栏正文（左侧 README 主阅读卡，右侧「权限 + 插件信息」
+//!   合并侧栏）。仓库主页收成 Hero 操作区里的一个图标按钮。
 //!
 //! README 的**网络拉取不在这里**：详情页只消费 [`ReadmeState`]，真正的后台
 //! 线程在 `melody_core::plugin::spawn_readme_fetch`，渲染层只做非阻塞取件。
@@ -392,6 +393,29 @@ pub fn detail_actions(
     }
 }
 
+/// 主页按钮的图标：`github.com` 用品牌图标，其余一律通用外链图标。
+///
+/// 只做 host 级宽松匹配（大小写不敏感、允许 `www.` 前缀、协议头可省略）：
+/// 认不出来的地址仍要能点开，一个图标不该让按钮消失。
+fn homepage_icon(homepage: &str) -> gpui_kit::assets::IconName {
+    let trimmed = homepage.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let host = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if host == "github.com" {
+        gpui_kit::assets::IconName::Github
+    } else {
+        gpui_kit::assets::IconName::ExternalLink
+    }
+}
+
 /// 渲染应用内插件详情页。
 ///
 /// `on_action` 统一回传 [`MarketDetailAction`]，把「返回 / 安装 / 打开 /
@@ -422,26 +446,29 @@ pub fn render_market_detail(
     let has_archive = !entry.download_url.trim().is_empty();
     let actions = detail_actions(state, has_archive, installing);
 
-    // ---- 一级导航：返回 + 面包屑 + 浏览器打开主页 ------------------------
-    // 详情页自带这条导航栏（插件中心在详情态不再挂自己的标题栏），因此这里
-    // 必须有回到列表的入口，`plugin-detail-back` 这个 id 保持不变。
+    // ---- 一级导航：一条可点击面包屑 --------------------------------------
+    // 详情页自带这条导航栏（插件中心在详情态不再挂自己的标题栏），因此必须
+    // 有回到列表的入口。独立的「返回」按钮和静态的「插件市场」文案是同一个
+    // 入口画了两遍，这里收成 `← 插件市场 / 插件名`：前半截可点（`plugin-detail-back`
+    // 这个 id 保持不变），后半截是当前页、不可点。
     let back = on_action.clone();
-    let back_button = Button::new("plugin-detail-back")
-        .ghost()
-        .small()
-        .label("← 返回市场")
-        .on_click(move |event, window, cx| {
-            back(MarketDetailAction::Back, event, window, cx);
-        });
-
     let breadcrumb = h_flex()
         .items_center()
         .gap(px(6.))
         .child(
-            div()
+            h_flex()
+                .id("plugin-detail-back")
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
                 .text_size(px(11.))
                 .text_color(palette.muted)
-                .child("插件市场"),
+                .hover(|style| style.text_color(palette.foreground))
+                .child("←")
+                .child("插件市场")
+                .on_click(move |event, window, cx| {
+                    back(MarketDetailAction::Back, event, window, cx);
+                }),
         )
         .child(
             div()
@@ -459,7 +486,8 @@ pub fn render_market_detail(
                 .child(entry.name.clone()),
         );
 
-    // 主页入口只放在导航栏：Hero 里再挂一次就是同一动作出现两遍。
+    // 主页入口收成 Hero 里的一个图标按钮：导航栏只留面包屑，不再在右侧挂
+    // 一条长文案按钮。
     let homepage_button: Option<AnyElement> = if entry.homepage.trim().is_empty() {
         None
     } else {
@@ -471,7 +499,8 @@ pub fn render_market_detail(
             )))
             .ghost()
             .small()
-            .label("浏览器打开主页")
+            .icon(Icon::new(homepage_icon(entry.homepage.trim())).size_4())
+            .tooltip("打开仓库主页")
             .on_click(move |event, window, cx| {
                 homepage(MarketDetailAction::Homepage, event, window, cx);
             })
@@ -481,18 +510,10 @@ pub fn render_market_detail(
 
     let nav = h_flex()
         .w_full()
+        .min_w_0()
         .items_center()
-        .justify_between()
         .gap(px(8.))
-        .child(
-            h_flex()
-                .min_w_0()
-                .items_center()
-                .gap(px(8.))
-                .child(back_button)
-                .child(breadcrumb),
-        )
-        .when_some(homepage_button, |this, button| this.child(button));
+        .child(breadcrumb);
 
     // ---- 主操作（安装 / 更新 + 打开） -----------------------------------
     // 「打开」与「安装 / 更新」是两个独立动作：有新版本时既能立即更新，也能
@@ -639,13 +660,15 @@ pub fn render_market_detail(
                         ),
                 )
                 .child(
-                    // 主操作单行水平并排：主页入口在导航栏，这里不再重复。
+                    // 主操作单行水平并排：安装 / 更新、打开，最后一个图标按钮
+                    // 是仓库主页（github.com 用品牌图标，其余用外链图标）。
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(8.))
                         .when_some(install_button, |this, button| this.child(button))
-                        .when_some(open_button, |this, button| this.child(button)),
+                        .when_some(open_button, |this, button| this.child(button))
+                        .when_some(homepage_button, |this, button| this.child(button)),
                 ),
         );
 
@@ -944,9 +967,10 @@ pub fn render_market_detail(
 #[cfg(test)]
 mod tests {
     use super::{
-        category_label, clamp_readme, detail_actions, format_index_timestamp, pager_slots,
-        paginate_slice, permission_chips, DetailActions, MARKET_PAGE_SIZE,
+        category_label, clamp_readme, detail_actions, format_index_timestamp, homepage_icon,
+        pager_slots, paginate_slice, permission_chips, DetailActions, MARKET_PAGE_SIZE,
     };
+    use gpui_kit::assets::IconName;
     use melody_core::plugin::MarketplaceInstallState;
     use melody_plugin_api::PermissionSpec;
 
@@ -1205,6 +1229,33 @@ mod tests {
     }
 
     #[test]
+    fn homepage_button_picks_the_github_mark_only_for_github_hosts() {
+        // github.com 用品牌图标；大小写、`www.` 前缀、省略协议头都要认得出来。
+        for homepage in [
+            "https://github.com/melody/notes",
+            "https://www.github.com/melody/notes",
+            "HTTPS://WWW.GitHub.com/melody/notes",
+            "github.com/melody/notes",
+            "  https://GitHub.com  ",
+        ] {
+            assert_eq!(homepage_icon(homepage), IconName::Github, "{homepage}");
+        }
+        // 其余地址（含把 github.com 当子串的仿冒域名）一律退回通用外链图标。
+        for homepage in [
+            "https://gitlab.com/melody/notes",
+            "https://github.com.evil.example/melody/notes",
+            "https://notgithub.com/melody/notes",
+            "",
+        ] {
+            assert_eq!(
+                homepage_icon(homepage),
+                IconName::ExternalLink,
+                "{homepage}"
+            );
+        }
+    }
+
+    #[test]
     fn detail_page_keeps_one_progress_surface_and_one_nav_bar() {
         // 回归守卫：详情页曾经同时画「队列进度条 + 页内进度条」两根条，返回
         // 按钮又单独占一行，和插件中心的标题栏叠成双层顶栏。
@@ -1220,11 +1271,18 @@ mod tests {
         assert!(!render.contains("install_progress_bar"));
         assert!(!render.contains("render_compact_install_progress"));
 
-        // 返回按钮 + 面包屑同在一条一级导航里（不再有独立的 back_row）。
+        // 一级导航只有一条可点击面包屑（不再有独立的 back_row / 独立返回按钮）。
         assert!(render.contains("let breadcrumb"));
+        assert!(render.contains("plugin-detail-back"));
         assert!(render.contains("\"插件市场\""));
-        assert!(render.contains("\"← 返回市场\""));
         assert!(!render.contains("back_row"));
+
+        // 「返回」与「插件市场」不再各画一个元素，导航右侧也不再挂长文字按钮：
+        // 主页入口收成 Hero 里的图标按钮。
+        assert!(!render.contains("← 返回市场"));
+        assert!(!render.contains("浏览器打开主页"));
+        assert!(render.contains("plugin-detail-home-"));
+        assert!(render.contains("打开仓库主页"));
 
         // README 不再叠一层「仓库说明」标题：Markdown 直接落进阅读卡。
         assert!(!render.contains("child(\"仓库说明\")"));
