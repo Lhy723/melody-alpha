@@ -237,7 +237,10 @@ pub enum MarketDetailAction {
 /// 风险判定复用 [`PermissionKind::is_risky`]，与列表卡片的权限徽章是同一套
 /// 规则；着色交给 `render_permission_chip`，三处界面不会各画各的。
 fn permission_chips(permissions: &PermissionSpec) -> Vec<(String, bool)> {
-    use PermissionKind::{Bus, FsRead, FsWrite, Http, Kv, Notifications, ProcessExec};
+    use PermissionKind::{
+        BackgroundDaemon, Bus, FsRead, FsWrite, Http, Kv, LocalServer, Notifications, OsAutomation,
+        ProcessExec, Pty,
+    };
 
     let mut chips: Vec<(String, PermissionKind)> = Vec::new();
     if permissions.fs_read {
@@ -248,6 +251,18 @@ fn permission_chips(permissions: &PermissionSpec) -> Vec<(String, bool)> {
     }
     if permissions.process_exec {
         chips.push(("执行命令".to_string(), ProcessExec));
+    }
+    if permissions.pty {
+        chips.push(("交互式终端".to_string(), Pty));
+    }
+    if permissions.background_daemon {
+        chips.push(("后台守护进程".to_string(), BackgroundDaemon));
+    }
+    if permissions.local_server {
+        chips.push(("监听本地端口".to_string(), LocalServer));
+    }
+    if permissions.os_automation {
+        chips.push(("驱动系统自动化".to_string(), OsAutomation));
     }
     for domain in &permissions.http_domains {
         chips.push((format!("联网：{domain}"), Http));
@@ -704,6 +719,35 @@ pub fn render_market_detail(
         );
     }
 
+    // 安装确认：只要存在待安装动作、且插件声明了高危权限，就在主操作下方
+    // 明确提示一次。详情页的权限胶囊会逐条列出，这一行负责让人在按「安装」
+    // 之前先停一秒（与列表卡片的权限徽章共用同一套风险判定）。
+    let risky_permissions = permission_chips(&entry.permissions)
+        .into_iter()
+        .filter(|(_, risky)| *risky)
+        .count();
+    if risky_permissions > 0 && actions.install_label.is_some() && !installing {
+        hero = hero.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::TriangleAlert)
+                        .with_size(px(13.))
+                        .text_color(palette.danger),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.danger)
+                        .child(format!(
+                            "该插件声明了 {risky_permissions} 项高危权限，安装前请确认来源可信。"
+                        )),
+                ),
+        );
+    }
+
     // 安装 / 更新进行中：这里只留一行阶段文案。进度条只在顶部队列里出现一次，
     // 详情页再画一根就是同一份进度画两遍。
     if installing {
@@ -1146,6 +1190,10 @@ mod tests {
             notifications: true,
             process_exec: true,
             bus_invoke: vec!["*".to_string()],
+            pty: false,
+            background_daemon: false,
+            local_server: false,
+            os_automation: false,
         };
         let chips = permission_chips(&permissions);
         assert_eq!(

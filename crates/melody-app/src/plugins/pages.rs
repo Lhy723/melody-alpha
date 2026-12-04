@@ -15,7 +15,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -48,6 +48,8 @@ use melody_plugin_api::{
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
 use crate::plugins::manager::{BuiltinDemoBackend, PluginBackend, PluginHost, PluginStatus};
+use crate::plugins::mention_input::{detect_mention, MentionEntry, MentionSeed, MentionShared};
+use crate::plugins::push_bridge::PushSignal;
 use crate::plugins::renderer::{
     palette_from_app, render_view, InputSeed, PluginSelectItem, PluginViewHost, PluginViewState,
     PresenceFrame, SliderSeed, TokenPalette, ViewEventHandler, WidgetRegistry,
@@ -81,6 +83,14 @@ pub enum PermissionKind {
     Notifications,
     /// 执行命令。
     ProcessExec,
+    /// 申请伪终端（交互式 shell / REPL）。
+    Pty,
+    /// 注册开机自启的后台守护进程。
+    BackgroundDaemon,
+    /// 监听本地端口（HTTP / WebSocket 服务）。
+    LocalServer,
+    /// 驱动系统自动化（AppleScript / 无障碍接口等）。
+    OsAutomation,
     /// 联网。
     Http,
     /// 调用其他插件的能力。
@@ -88,10 +98,19 @@ pub enum PermissionKind {
 }
 
 impl PermissionKind {
-    /// 是否高风险：写入 / 执行 / 联网会碰到用户数据、系统进程或外部网络，
-    /// 其余都是纯本地、影响有限的能力。
+    /// 是否高风险：写入 / 执行 / 四项 V3 高危权限 / 联网会碰到用户数据、
+    /// 系统进程、常驻进程、本地端口或外部网络，其余都是纯本地、影响有限的能力。
     pub fn is_risky(self) -> bool {
-        matches!(self, Self::FsWrite | Self::ProcessExec | Self::Http)
+        matches!(
+            self,
+            Self::FsWrite
+                | Self::ProcessExec
+                | Self::Pty
+                | Self::BackgroundDaemon
+                | Self::LocalServer
+                | Self::OsAutomation
+                | Self::Http
+        )
     }
 }
 
@@ -121,7 +140,10 @@ pub fn permission_badges_with_risk(permissions: &PermissionSpec) -> Vec<(String,
 
 /// 带语义类别的权限徽章（[`permission_badges_with_risk`] 的内部形态）。
 fn permission_badges_by_kind(permissions: &PermissionSpec) -> Vec<(String, PermissionKind)> {
-    use PermissionKind::{Bus, FsRead, FsWrite, Http, Kv, Notifications, ProcessExec};
+    use PermissionKind::{
+        BackgroundDaemon, Bus, FsRead, FsWrite, Http, Kv, LocalServer, Notifications, OsAutomation,
+        ProcessExec, Pty,
+    };
 
     let mut badges = Vec::new();
     if permissions.fs_read {
@@ -138,6 +160,18 @@ fn permission_badges_by_kind(permissions: &PermissionSpec) -> Vec<(String, Permi
     }
     if permissions.process_exec {
         badges.push(("执行命令".to_string(), ProcessExec));
+    }
+    if permissions.pty {
+        badges.push(("申请终端".to_string(), Pty));
+    }
+    if permissions.background_daemon {
+        badges.push(("后台常驻".to_string(), BackgroundDaemon));
+    }
+    if permissions.local_server {
+        badges.push(("本地端口".to_string(), LocalServer));
+    }
+    if permissions.os_automation {
+        badges.push(("系统自动化".to_string(), OsAutomation));
     }
     if !permissions.http_domains.is_empty() {
         badges.push((
@@ -334,19 +368,37 @@ pub struct PluginCenter {
     /// 正在被安装 / 更新替换的插件：临时暂停「按配置自动恢复启用」，
     /// 避免后台下载期间又把旧实例拉起来占住文件句柄（Windows 必需）。
     suspended: BTreeSet<String>,
+    /// 渲染线程上的常驻推流任务：`wait` → 合批应用 → `cx.notify()`。
+    /// 保存句柄只为「随插件中心一起存活」，Drop 时任务自然取消。
+    _push_task: Option<Task<()>>,
+    /// 终端字节流的接收缓冲（Transient，按面板 id 索引）。
+    terminal_output: BTreeMap<String, Vec<u8>>,
     _app_state_observation: Subscription,
 }
 
 impl PluginCenter {
-    /// 构造插件中心：装配 WASM 运行时、扫描目录、按配置恢复启停，并订阅配置变化。
+    /// 构造插件中心：装配 WASM + Sidecar 复合后端、扫描目录、按配置恢复启停，
+    /// 注册推流唤醒桥并订阅配置变化。
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let config_root = app_state.read(cx).config_root();
         let plugin_notifications = Arc::new(melody_plugin_host::QueueNotificationSink::default());
+        // 复合后端：WASM 与旁路进程按清单里的 `runtime_tier` 路由。Tier 1 插件
+        // 继续走原 Wasmtime 后端，行为与 PL-18 完全一致；sidecar 是新增路径。
         let (backend, last_error) = match melody_plugin_host::WasmPluginBackend::new(
             melody_plugin_host::WasmPluginConfig::new(&config_root)
                 .with_notifications(plugin_notifications.clone()),
         ) {
-            Ok(backend) => (Box::new(backend) as Box<dyn PluginBackend>, None),
+            Ok(wasm) => {
+                let sidecar = melody_plugin_host::SidecarPluginBackend::new(
+                    melody_plugin_host::SidecarConfig::new(&config_root),
+                );
+                (
+                    Box::new(melody_plugin_host::CompositePluginBackend::new(
+                        wasm, sidecar,
+                    )) as Box<dyn PluginBackend>,
+                    None,
+                )
+            }
             Err(error) => {
                 // 引擎初始化失败（例如内存耗尽）不允许拖垮宿主：降级到进程内示范
                 // 后端，并把原因写进管理页提示，用户仍能看到「重新加载」入口。
@@ -358,9 +410,31 @@ impl PluginCenter {
             }
         };
         let mut host = PluginHost::new(config_root, backend);
+        host.set_push_notification_sink(plugin_notifications.clone());
+
+        // 唤醒桥：读线程只碰 `PushSignal`（Send + Sync），渲染线程上的任务被
+        // `Waker` 唤醒后回到 `PluginCenter` 合批应用补丁。回调里不捕获
+        // `AsyncApp`（`AppCell` 不是 `Sync`，捕获了就没法当 `WakeCallback`）。
+        let push_signal = Arc::new(PushSignal::new());
+        let wake_signal = Arc::clone(&push_signal);
+        host.set_wake_callback(Arc::new(move |_plugin_id| {
+            wake_signal.notify(_plugin_id);
+        }));
+
         let settings = app_state.read(cx).plugins_settings().clone();
         host.apply_enabled(&settings);
         let observation = cx.observe(&app_state, |this, _, cx| this.sync_from_config(cx));
+
+        // 常驻前台任务：没有推流时停在 `Pending`，零定时器、零轮询。
+        let task_signal = Arc::clone(&push_signal);
+        let push_task = cx.spawn(async move |this, cx| loop {
+            let plugin_id = task_signal.wait().await;
+            let alive = this.update(cx, |center, cx| center.handle_push_wakeup(&plugin_id, cx));
+            if alive.is_err() {
+                break;
+            }
+        });
+
         let center = Self {
             host,
             app_state,
@@ -369,6 +443,8 @@ impl PluginCenter {
             revision: 0,
             last_error,
             suspended: BTreeSet::new(),
+            _push_task: Some(push_task),
+            terminal_output: BTreeMap::new(),
             _app_state_observation: observation,
         };
         // 构造期不直接改 `AppState`（此时 `cx.new` 还没返回）：把「Path 设置项
@@ -444,6 +520,10 @@ impl PluginCenter {
     /// 启用 / 停用一个插件：先改运行时，再把配置写回 `AppState`（防抖原子落盘）。
     pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool, cx: &mut Context<Self>) {
         self.host.set_enabled(plugin_id, enabled);
+        if !enabled {
+            // 停用即卸载：终端缓冲与拖拽/滚动缓存都不该跨会话残留。
+            self.clear_plugin_push_cache(plugin_id);
+        }
         if let Err(error) = self.app_state.update(cx, |state, cx| {
             state.set_plugin_enabled(plugin_id, enabled, cx)
         }) {
@@ -508,6 +588,7 @@ impl PluginCenter {
     /// 热重载一个插件。
     pub fn reload(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
         self.last_error = None;
+        self.clear_plugin_push_cache(plugin_id);
         if let Err(error) = self.host.reload(plugin_id) {
             self.last_error = Some(error.to_string());
         }
@@ -528,6 +609,9 @@ impl PluginCenter {
     /// 重新扫描插件目录，并按当前配置恢复启停。
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
         self.last_error = None;
+        // 重扫可能换掉插件目录：所有面板缓冲一律作废，避免旧插件复活后
+        // 终端里读到上一次会话的字节。
+        self.terminal_output.clear();
         self.host.rescan();
         let settings = self.effective_plugins_settings(cx);
         self.host.apply_enabled(&settings);
@@ -543,6 +627,7 @@ impl PluginCenter {
     /// [`Self::finish_marketplace_install`] 重新扫描即可自动恢复。
     pub fn suspend_for_marketplace_install(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
         self.suspended.insert(plugin_id.to_string());
+        self.clear_plugin_push_cache(plugin_id);
         if self.host.plugin(plugin_id).is_some() {
             self.host.set_enabled(plugin_id, false);
         }
@@ -653,6 +738,105 @@ impl PluginCenter {
         }
         self.drain_plugin_notifications(cx);
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // 旁路进程推流（PL-19）
+    // -----------------------------------------------------------------------
+
+    /// 唤醒桥的回调目标：合批应用一个插件的全部待处理推流。
+    ///
+    /// 由常驻前台任务在**渲染线程**上调用；`push_bridge` 保证同一插件的连续
+    /// 唤醒只排队一次，因此一帧内的多次推流在这里一次处理完。
+    pub fn handle_push_wakeup(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let terminal = self.host.drain_push_events(plugin_id);
+        for push in terminal {
+            if let melody_plugin_host::PluginPush::TerminalOutput { pane_id, bytes } = push {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let buffer = self.terminal_output.entry(pane_id).or_default();
+                buffer.extend_from_slice(&bytes);
+                // 终端转录只保留最近 256 KiB：没有终端面板消费时也不无限增长。
+                const MAX_TERMINAL_BACKLOG: usize = 256 * 1024;
+                if buffer.len() > MAX_TERMINAL_BACKLOG {
+                    let overflow = buffer.len() - MAX_TERMINAL_BACKLOG;
+                    buffer.drain(..overflow);
+                }
+            }
+        }
+        // 同一次唤醒里可能还夹着 `host:notifications` 的 WASM 侧入队。
+        self.drain_plugin_notifications(cx);
+        cx.notify();
+    }
+
+    /// 当前积压的终端字节（只读）。
+    #[allow(dead_code)]
+    pub fn terminal_output(&self, pane_id: &str) -> &[u8] {
+        self.terminal_output
+            .get(pane_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// 取走某个终端面板的积压字节（终端控件渲染时消费）。
+    #[allow(dead_code)]
+    pub fn drain_terminal_output(&mut self, pane_id: &str) -> Vec<u8> {
+        self.terminal_output.remove(pane_id).unwrap_or_default()
+    }
+
+    /// 向终端面板写用户输入（转发给旁路进程）。
+    ///
+    /// 由后续的原生 terminal 槽调用；当前先作为宿主集成入口保留并单测覆盖。
+    #[allow(dead_code)]
+    pub fn send_terminal_input(
+        &mut self,
+        plugin_id: &str,
+        pane_id: &str,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self
+            .host
+            .send_terminal_input(plugin_id, pane_id, bytes)
+            .map_err(|error| error.to_string());
+        if let Err(error) = &result {
+            self.last_error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    /// 通知终端面板尺寸变化（转发给旁路进程）。
+    #[allow(dead_code)]
+    pub fn resize_terminal(
+        &mut self,
+        plugin_id: &str,
+        pane_id: &str,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self
+            .host
+            .resize_terminal(plugin_id, pane_id, cols, rows)
+            .map_err(|error| error.to_string());
+        if let Err(error) = &result {
+            self.last_error = Some(error.clone());
+        }
+        cx.notify();
+        result
+    }
+
+    /// 清掉某个插件在本地的推流缓存（停用 / 卸载 / 重载时调用）。
+    ///
+    /// 终端缓冲区按面板 id 前缀归属插件；插件一停，面板就没有消费者了，
+    /// 留着只会让旧会话的字节越积越多。后端侧的唤醒回调是全局的，不需要
+    /// 按插件清（进程回收后不会再有该插件的唤醒）。
+    fn clear_plugin_push_cache(&mut self, plugin_id: &str) {
+        let prefix = format!("{plugin_id}:");
+        self.terminal_output
+            .retain(|pane_id, _| !pane_id.starts_with(&prefix));
     }
 
     /// 打开 `<config_root>/plugins/`。
@@ -786,7 +970,9 @@ pub struct PluginInputCache {
     sliders: HashMap<String, Entity<SliderState>>,
     /// 滑块刻度：`min` / `max` / `step` 变化时重建实体。
     slider_specs: HashMap<String, SliderSeed>,
-    /// 显隐 / 过渡的宿主状态（按 `(plugin_id, node_id)` 索引）。
+    /// 提及输入框的实体与候选共享状态（PL-19）。
+    mentions: HashMap<String, MentionEntry>,
+    /// 显隐 / 过渡 / 分栏 / 虚拟列表的宿主状态（按 `(plugin_id, node_id)` 索引）。
     view_state: PluginViewState,
     subscriptions: Vec<Subscription>,
 }
@@ -825,6 +1011,7 @@ impl PluginInputCache {
             select_signatures: HashMap::new(),
             sliders: HashMap::new(),
             slider_specs: HashMap::new(),
+            mentions: HashMap::new(),
             view_state: PluginViewState::new(),
             subscriptions: Vec::new(),
         }
@@ -845,6 +1032,7 @@ impl PluginInputCache {
         self.select_signatures.clear();
         self.sliders.clear();
         self.slider_specs.clear();
+        self.mentions.clear();
         // 订阅回调持有值缓存与插件中心，实体没了就一并丢掉。
         self.subscriptions.clear();
         self.view_state.clear();
@@ -1106,6 +1294,165 @@ impl PluginInputCache {
         self.sliders.insert(node_id.to_string(), entity.clone());
         entity
     }
+
+    /// 取得（必要时创建）一个提及输入框的实体与候选共享状态。
+    ///
+    /// 多行输入框复用 [`TextareaState`]，但事件语义与普通 `Textarea` 不同：
+    /// 变化时上报 `MentionQuery`，回车由输入框的 `PressEnter` 事件统一裁决
+    /// （候选打开 → `MentionSelected`；否则按插件语义提交）。
+    fn mention_entity(
+        &mut self,
+        node_id: &str,
+        seed: MentionSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> MentionEntry {
+        if let Some(entry) = self.mentions.get(node_id) {
+            // 插件真的换了文本才回写：sidecar 是异步的，拿上一帧的旧值回写
+            // 会把用户刚敲的字吞掉。
+            let plugin_value_changed = {
+                let mut shared = entry.shared.borrow_mut();
+                let changed = shared.plugin_value != seed.value;
+                if changed {
+                    shared.plugin_value = seed.value.to_string();
+                    shared.value = seed.value.to_string();
+                    shared.highlight = 0;
+                    shared.dismissed = None;
+                    shared.last_query = None;
+                }
+                shared.submit_on_enter = seed.submit_on_enter;
+                shared.busy = seed.busy;
+                changed
+            };
+            if plugin_value_changed {
+                let value = seed.value.to_string();
+                entry
+                    .entity
+                    .update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+            // 回车语义随时可能被插件翻转（例如从「写作模式」切到「聊天模式」）。
+            entry.entity.update(cx, |state, cx| {
+                state.set_submit_on_enter(seed.submit_on_enter, cx);
+            });
+            return entry.clone();
+        }
+
+        let placeholder = seed.placeholder.unwrap_or_default().to_string();
+        let initial = seed.value.to_string();
+        let submit_on_enter = seed.submit_on_enter;
+        let entity = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(initial)
+                .rows(3)
+                // 回车走 `PressEnter` 事件，由订阅统一裁决：候选打开时确认、
+                // 插件要求提交时提交；`submit_on_enter = false` 时输入框自己换行。
+                .submit_on_enter(submit_on_enter)
+        });
+        let shared = Rc::new(RefCell::new(MentionShared {
+            value: seed.value.to_string(),
+            plugin_value: seed.value.to_string(),
+            submit_on_enter,
+            busy: seed.busy,
+            ..MentionShared::default()
+        }));
+
+        let center = self.center.clone();
+        let plugin_id = self.plugin_id.clone();
+        let event_id = node_id.to_string();
+        let shared_state = Rc::clone(&shared);
+        let subscription =
+            cx.subscribe(&entity, move |entity, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let (value, cursor) = {
+                        let state = entity.read(cx);
+                        (state.value().to_string(), state.cursor())
+                    };
+                    let trigger = detect_mention(value.get(..cursor).unwrap_or(value.as_str()));
+                    let next_query = trigger
+                        .as_ref()
+                        .map(|trigger| (trigger.trigger.clone(), trigger.query.clone()));
+                    let changed = {
+                        let mut shared = shared_state.borrow_mut();
+                        shared.value = value;
+                        if shared.last_query != next_query {
+                            shared.last_query = next_query;
+                            shared.highlight = 0;
+                            shared.dismissed = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        if let Some(trigger) = trigger {
+                            center.update(cx, |center, cx| {
+                                center.dispatch(
+                                    &plugin_id,
+                                    UiEvent::MentionQuery {
+                                        id: event_id.clone(),
+                                        trigger: trigger.trigger,
+                                        query: trigger.query,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    let (selected, submitted) = {
+                        let shared = shared_state.borrow();
+                        if shared.busy {
+                            (None, None)
+                        } else if shared.open {
+                            (
+                                shared
+                                    .suggestions
+                                    .get(shared.highlight)
+                                    .map(|option| option.value.clone()),
+                                None,
+                            )
+                        } else if shared.submit_on_enter {
+                            (None, Some(shared.value.clone()))
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    if let Some(value) = selected {
+                        center.update(cx, |center, cx| {
+                            center.dispatch(
+                                &plugin_id,
+                                UiEvent::MentionSelected {
+                                    id: event_id.clone(),
+                                    value,
+                                },
+                                cx,
+                            );
+                        });
+                    } else if let Some(value) = submitted {
+                        center.update(cx, |center, cx| {
+                            center.dispatch(
+                                &plugin_id,
+                                UiEvent::ComposerSubmitted {
+                                    id: event_id.clone(),
+                                    value,
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            });
+        self.subscriptions.push(subscription);
+        let entry = MentionEntry {
+            entity: entity.clone(),
+            shared,
+        };
+        self.mentions.insert(node_id.to_string(), entry.clone());
+        entry
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,6 +1554,24 @@ impl PluginViewHost for PluginPageView {
         cx: &mut App,
     ) -> Entity<SliderState> {
         self.cache.slider_entity(node_id, seed, window, cx)
+    }
+
+    fn mention_entity(
+        &mut self,
+        node_id: &str,
+        seed: MentionSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> MentionEntry {
+        self.cache.mention_entity(node_id, seed, window, cx)
+    }
+
+    fn scope_key(&self, key: &str) -> String {
+        format!("{}:{key}", self.plugin_id)
+    }
+
+    fn view_state_mut(&mut self) -> Option<&mut PluginViewState> {
+        Some(&mut self.cache.view_state)
     }
 
     fn presence_frame(
@@ -1489,6 +1854,24 @@ impl PluginViewHost for PluginSidebarView {
         cx: &mut App,
     ) -> Entity<SliderState> {
         self.cache.slider_entity(node_id, seed, window, cx)
+    }
+
+    fn mention_entity(
+        &mut self,
+        node_id: &str,
+        seed: MentionSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> MentionEntry {
+        self.cache.mention_entity(node_id, seed, window, cx)
+    }
+
+    fn scope_key(&self, key: &str) -> String {
+        format!("{}:{key}", self.plugin_id)
+    }
+
+    fn view_state_mut(&mut self) -> Option<&mut PluginViewState> {
+        Some(&mut self.cache.view_state)
     }
 
     fn presence_frame(
@@ -2368,6 +2751,10 @@ mod tests {
             notifications: true,
             process_exec: true,
             bus_invoke: vec!["*".to_string()],
+            pty: false,
+            background_daemon: false,
+            local_server: false,
+            os_automation: false,
         };
         assert_eq!(
             permission_badges(&permissions),
@@ -2403,6 +2790,10 @@ mod tests {
             notifications: true,
             process_exec: true,
             bus_invoke: vec!["*".to_string()],
+            pty: false,
+            background_daemon: false,
+            local_server: false,
+            os_automation: false,
         };
         let badges = permission_badges_with_risk(&permissions);
         let risky: Vec<(&str, bool)> = badges
@@ -2449,6 +2840,62 @@ mod tests {
     }
 
     #[test]
+    fn v3_permissions_are_all_high_risk_badges() {
+        // PL-19 的四个新权限（终端 / 后台常驻 / 本地端口 / 系统自动化）在协议层
+        // 默认关闭；一旦声明，它们在列表卡片、详情页与安装确认处都必须是
+        // 「高风险」徽章，不能被静默漏掉。
+        let permissions = PermissionSpec {
+            pty: true,
+            background_daemon: true,
+            local_server: true,
+            os_automation: true,
+            ..PermissionSpec::default()
+        };
+        assert_eq!(
+            permission_badges(&permissions),
+            vec!["申请终端", "后台常驻", "本地端口", "系统自动化"]
+        );
+        assert_eq!(
+            permission_badges_with_risk(&permissions),
+            vec![
+                ("申请终端".to_string(), true),
+                ("后台常驻".to_string(), true),
+                ("本地端口".to_string(), true),
+                ("系统自动化".to_string(), true),
+            ]
+        );
+        for kind in [
+            PermissionKind::Pty,
+            PermissionKind::BackgroundDaemon,
+            PermissionKind::LocalServer,
+            PermissionKind::OsAutomation,
+        ] {
+            assert!(kind.is_risky(), "{kind:?} 必须算高风险权限");
+        }
+        // 与旧权限的组合顺序稳定：执行命令之后、联网之前。
+        let combined = PermissionSpec {
+            process_exec: true,
+            pty: true,
+            background_daemon: true,
+            local_server: true,
+            os_automation: true,
+            http_domains: vec!["example.com".to_string()],
+            ..PermissionSpec::default()
+        };
+        assert_eq!(
+            permission_badges(&combined),
+            vec![
+                "执行命令",
+                "申请终端",
+                "后台常驻",
+                "本地端口",
+                "系统自动化",
+                "网络：1 个域名",
+            ]
+        );
+    }
+
+    #[test]
     fn plugin_view_cache_is_dropped_on_revision_change_and_view_loss() {
         // 复核回归：`sync_revision` 曾经只清动效状态，`Select` / `Slider` /
         // `Input` 实体在插件重载后一直挂在页面实体上（长生命周期泄漏）。
@@ -2473,6 +2920,7 @@ mod tests {
             "self.select_signatures.clear()",
             "self.sliders.clear()",
             "self.slider_specs.clear()",
+            "self.mentions.clear()",
             "self.subscriptions.clear()",
             "self.view_state.clear()",
         ] {

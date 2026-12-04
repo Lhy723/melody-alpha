@@ -30,9 +30,9 @@ use melody_core::{
     },
 };
 use melody_plugin_api::{
-    ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem, PluginManifest, Point, SettingField,
-    SettingValue, SettingsSchema, SettingsValues, Spacing, StackAlign, StackJustify, TextSize,
-    TextStyle, TextWeight, UiEvent, ViewNode,
+    apply_patches, ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem, PluginManifest, Point,
+    SettingField, SettingValue, SettingsSchema, SettingsValues, Spacing, StackAlign, StackJustify,
+    TextSize, TextStyle, TextWeight, UiEvent, ViewNode,
 };
 
 /// 内置示范后端的标识。
@@ -53,7 +53,8 @@ pub const DEMO_CANVAS: &str = "demo-canvas";
 // PL-2 时它们住在 `melody-app`，因为只有进程内示范后端；PL-3 的 Wasmtime 后端
 // 属于微内核 crate，trait 必须跟着下沉，否则会出现 `melody-app → host` 与
 // `host → app` 的双向依赖。这里重新导出，调用方（`pages.rs` / 测试）的路径不变。
-pub use melody_plugin_host::{PluginBackend, PluginHostError, PluginStatus};
+use melody_plugin_host::{NotificationSink as _, QueueNotificationSink, WakeCallback};
+pub use melody_plugin_host::{PluginBackend, PluginHostError, PluginPush, PluginStatus};
 
 struct PluginRuntime {
     status: PluginStatus,
@@ -71,6 +72,8 @@ pub struct PluginHost {
     settings_store: PluginSettingsStore,
     bus: Arc<CapabilityBus>,
     runtime: BTreeMap<String, PluginRuntime>,
+    /// 插件主动推流里的系统通知落到这条队列（与 `host:notifications` 同链路）。
+    push_notifications: Option<Arc<QueueNotificationSink>>,
 }
 
 impl PluginHost {
@@ -89,6 +92,7 @@ impl PluginHost {
             settings_store,
             bus: Arc::new(CapabilityBus::new()),
             runtime: BTreeMap::new(),
+            push_notifications: None,
         };
         host.rebuild_runtime();
         host.log_scan_summary();
@@ -349,6 +353,133 @@ impl PluginHost {
         }
     }
 
+    /// 接入推流通知接收器（PL-19）。
+    ///
+    /// 与 WASM 的 `host:notifications` 共用同一条队列：旁路进程推来的
+    /// [`PluginPush::Notification`] 只会入队，真正的系统通知投递仍由宿主在
+    /// UI 帧末统一消费，渲染线程不做阻塞 IO。
+    pub fn set_push_notification_sink(&mut self, sink: Arc<QueueNotificationSink>) {
+        self.push_notifications = Some(sink);
+    }
+
+    /// 注入「有推流到达」的唤醒回调（交给后端）。
+    pub fn set_wake_callback(&mut self, callback: WakeCallback) {
+        self.backend.set_wake_callback(callback);
+    }
+
+    /// 清掉后端侧的唤醒回调（宿主退出 / 全部停用时调用）。
+    #[allow(dead_code)]
+    pub fn clear_wake_callback(&mut self) {
+        self.backend.set_wake_callback(Arc::new(|_| {}));
+    }
+
+    /// 取走并应用一个插件的推流（PL-19）。
+    ///
+    /// - [`PluginPush::ViewReplaced`] / [`PluginPush::ViewPatched`]：就地应用到该
+    ///   插件的缓存视图。补丁由 [`apply_patches`] 在克隆上应用，失败时旧视图
+    ///   一个字节都不会变，这里只记日志（绝不 panic，也不把插件标成
+    ///   `Faulted`——一次坏补丁不该让整个插件下线）；
+    /// - [`PluginPush::Notification`]：转成现有通知机制（入队）；
+    /// - [`PluginPush::TerminalOutput`]：原样返回给渲染层（终端面板自己消费）。
+    ///
+    /// 协议层的视图推流不带插件 id，调用方必须以**唤醒回调的目标插件**为准；
+    /// 同一帧里多个 sidecar 插件同时推视图时，非唤醒目标的补丁会因节点缺失
+    /// 被拒绝并保留旧视图（降级为「下一帧重推」，不会污染别人的树）。
+    pub fn drain_push_events(&mut self, plugin_id: &str) -> Vec<PluginPush> {
+        let pushes = self.backend.drain_push_events();
+        if pushes.is_empty() {
+            return Vec::new();
+        }
+        let running = self
+            .runtime
+            .get(plugin_id)
+            .is_some_and(|runtime| runtime.status.is_running());
+        let mut terminal = Vec::new();
+        for push in pushes {
+            match push {
+                PluginPush::ViewReplaced(view) => {
+                    if !running {
+                        tracing::debug!(plugin = %plugin_id, "插件未运行，丢弃推来的整树视图");
+                        continue;
+                    }
+                    if let Err(error) = view.validate() {
+                        tracing::warn!(
+                            plugin = %plugin_id,
+                            %error,
+                            "推来的整树视图未通过校验，保留旧视图"
+                        );
+                        continue;
+                    }
+                    if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+                        runtime.view = view;
+                    }
+                }
+                PluginPush::ViewPatched(ops) => {
+                    if !running {
+                        tracing::debug!(plugin = %plugin_id, "插件未运行，丢弃推来的视图补丁");
+                        continue;
+                    }
+                    let Some(runtime) = self.runtime.get_mut(plugin_id) else {
+                        continue;
+                    };
+                    if let Err(error) = apply_patches(&mut runtime.view, &ops) {
+                        tracing::warn!(
+                            plugin = %plugin_id,
+                            %error,
+                            ops = ops.len(),
+                            "增量补丁应用失败，保留旧视图"
+                        );
+                    }
+                }
+                PluginPush::TerminalOutput { pane_id, bytes } => {
+                    terminal.push(PluginPush::TerminalOutput { pane_id, bytes });
+                }
+                PluginPush::Notification(notification) => match &self.push_notifications {
+                    Some(sink) => sink.enqueue(notification),
+                    None => {
+                        tracing::debug!(
+                            plugin = %plugin_id,
+                            title = %notification.title,
+                            "宿主未接入通知队列，丢弃插件推来的通知"
+                        );
+                    }
+                },
+            }
+        }
+        terminal
+    }
+
+    /// 向终端面板写用户输入（PL-19）。
+    ///
+    /// 只允许写该插件自己的面板（`<plugin_id>:<局部 id>`），避免插件之间互相
+    /// 注入按键；后端把字节原样转给旁路进程。
+    ///
+    /// 当前还没有终端面板控件消费它（三个原生槽在后续任务接入），先作为宿主
+    /// 集成 API 保留并单测覆盖。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn send_terminal_input(
+        &mut self,
+        plugin_id: &str,
+        pane_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), PluginHostError> {
+        ensure_own_pane(plugin_id, pane_id)?;
+        self.backend.send_terminal_input(pane_id, bytes)
+    }
+
+    /// 通知终端面板尺寸变化（PL-19）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn resize_terminal(
+        &mut self,
+        plugin_id: &str,
+        pane_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), PluginHostError> {
+        ensure_own_pane(plugin_id, pane_id)?;
+        self.backend.resize_terminal(pane_id, cols, rows)
+    }
+
     fn running_settings(&self, plugin_id: &str) -> Result<SettingsValues, PluginHostError> {
         let Some(runtime) = self.runtime.get(plugin_id) else {
             return Err(PluginHostError::UnknownPlugin(plugin_id.to_string()));
@@ -492,6 +623,20 @@ impl PluginHost {
                 "插件目录未通过校验"
             );
         }
+    }
+}
+
+/// 终端面板 id 必须属于发起请求的插件（`<plugin_id>:<局部 id>`）。
+///
+/// 插件 id 只含 `[a-z0-9.-]`，因此首个 `:` 一定是分隔符，拆分无歧义。
+fn ensure_own_pane(plugin_id: &str, pane_id: &str) -> Result<(), PluginHostError> {
+    let prefix = format!("{plugin_id}:");
+    if pane_id.len() > prefix.len() && pane_id.starts_with(&prefix) {
+        Ok(())
+    } else {
+        Err(PluginHostError::Backend(format!(
+            "终端面板 `{pane_id}` 不属于插件 `{plugin_id}`"
+        )))
     }
 }
 
@@ -1033,14 +1178,20 @@ fn demo_canvas_commands() -> Vec<DrawCmd> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BuiltinDemoBackend, PluginBackend, PluginHost, PluginHostError, PluginStatus,
-        BUILTIN_BACKEND_KIND, DEMO_CLICK_BUTTON,
+        BuiltinDemoBackend, PluginBackend, PluginHost, PluginHostError, PluginPush, PluginStatus,
+        BUILTIN_BACKEND_KIND, DEMO_CLICK_BUTTON, DEMO_QUERY_INPUT,
     };
     use melody_core::plugin::{CapabilityRequest, PluginSettingsStore, PluginsSettings};
     use melody_plugin_api::{
-        ButtonStyle, PermissionSpec, SettingValue, SettingsValues, UiEvent, ViewNode,
+        ButtonStyle, PermissionSpec, SettingValue, SettingsValues, UiEvent, ViewNode, ViewPatchOp,
     };
-    use std::{fs, path::Path, sync::Arc};
+    use melody_plugin_host::{PluginNotification, QueueNotificationSink};
+    use std::{
+        collections::VecDeque,
+        fs,
+        path::Path,
+        sync::{Arc, Mutex},
+    };
     use tempfile::TempDir;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1539,6 +1690,277 @@ default = "未命名"
             panic!("{error}");
         }
         settings
+    }
+
+    /// 会「主动推流」的测试后端：其余行为全部委托给示范后端。
+    ///
+    /// 队列放在 `Arc<Mutex<_>>` 里，测试可以在宿主启动之后继续往里塞推流，
+    /// 模拟 sidecar 读线程在无请求时到达的补丁 / 终端输出 / 通知。
+    struct PushBackend {
+        inner: BuiltinDemoBackend,
+        queue: Arc<Mutex<VecDeque<PluginPush>>>,
+    }
+
+    impl PluginBackend for PushBackend {
+        fn kind(&self) -> &'static str {
+            "push-test"
+        }
+
+        fn load(
+            &mut self,
+            plugin: &melody_core::plugin::DiscoveredPlugin,
+            settings: &SettingsValues,
+        ) -> Result<(), PluginHostError> {
+            self.inner.load(plugin, settings)
+        }
+
+        fn unload(&mut self, plugin_id: &str) -> Result<(), PluginHostError> {
+            self.inner.unload(plugin_id)
+        }
+
+        fn start(
+            &mut self,
+            plugin: &melody_core::plugin::DiscoveredPlugin,
+            settings: &SettingsValues,
+            bus: &Arc<melody_core::plugin::CapabilityBus>,
+        ) -> Result<(), PluginHostError> {
+            self.inner.start(plugin, settings, bus)
+        }
+
+        fn stop(
+            &mut self,
+            plugin_id: &str,
+            bus: &Arc<melody_core::plugin::CapabilityBus>,
+        ) -> Result<(), PluginHostError> {
+            self.inner.stop(plugin_id, bus)
+        }
+
+        fn render(
+            &mut self,
+            plugin_id: &str,
+            settings: &SettingsValues,
+        ) -> Result<ViewNode, PluginHostError> {
+            self.inner.render(plugin_id, settings)
+        }
+
+        fn dispatch(
+            &mut self,
+            plugin_id: &str,
+            event: &UiEvent,
+            settings: &SettingsValues,
+        ) -> Result<Option<ViewNode>, PluginHostError> {
+            self.inner.dispatch(plugin_id, event, settings)
+        }
+
+        fn settings_changed(
+            &mut self,
+            plugin_id: &str,
+            settings: &SettingsValues,
+        ) -> Result<Option<ViewNode>, PluginHostError> {
+            self.inner.settings_changed(plugin_id, settings)
+        }
+
+        fn drain_push_events(&mut self) -> Vec<PluginPush> {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.drain(..).collect()
+        }
+    }
+
+    /// 测试后端的推流队列把手。
+    type PushQueue = Arc<Mutex<VecDeque<PluginPush>>>;
+
+    /// 构造一个带推流后端的宿主，并返回队列把手。
+    fn push_host() -> Result<(TempDir, PluginHost, PushQueue), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        write_plugin(dir.path(), "melody.demo", MANIFEST);
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let backend = PushBackend {
+            inner: BuiltinDemoBackend::default(),
+            queue: Arc::clone(&queue),
+        };
+        let mut host = PluginHost::new(dir.path(), Box::new(backend));
+        host.apply_enabled(&enabled_settings());
+        Ok((dir, host, queue))
+    }
+
+    fn enqueue(queue: &PushQueue, push: PluginPush) -> Result<(), Box<dyn std::error::Error>> {
+        queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(push);
+        Ok(())
+    }
+
+    fn view_json(host: &PluginHost) -> Result<String, Box<dyn std::error::Error>> {
+        let view = host.view("melody.demo").ok_or("运行中必须有视图")?;
+        Ok(serde_json::to_string(view)?)
+    }
+
+    #[test]
+    fn push_view_patches_apply_to_the_cached_view() -> TestResult {
+        let (_dir, mut host, queue) = push_host()?;
+        let before = view_json(&host)?;
+
+        enqueue(
+            &queue,
+            PluginPush::ViewPatched(vec![ViewPatchOp::AppendText {
+                id: DEMO_QUERY_INPUT.to_string(),
+                delta: "你好".to_string(),
+            }]),
+        )?;
+        assert!(host.drain_push_events("melody.demo").is_empty());
+        let after = host.view("melody.demo").ok_or("视图不能消失")?;
+        after.validate()?;
+        let encoded = serde_json::to_string(after)?;
+        assert_ne!(before, encoded, "合法补丁必须改变缓存视图");
+        assert!(encoded.contains("你好"), "追加的文本必须落到视图里");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_push_patches_keep_the_previous_view() -> TestResult {
+        let (_dir, mut host, queue) = push_host()?;
+        let before = view_json(&host)?;
+
+        // 节点不存在：apply_patches 报错，旧视图一个字节都不变。
+        enqueue(
+            &queue,
+            PluginPush::ViewPatched(vec![ViewPatchOp::RemoveNode {
+                id: "不存在的节点".to_string(),
+            }]),
+        )?;
+        assert!(host.drain_push_events("melody.demo").is_empty());
+        assert_eq!(view_json(&host)?, before);
+
+        // 补丁单独看合法、合起来非法（重复 id）：整树校验拒绝，仍保留旧视图。
+        enqueue(
+            &queue,
+            PluginPush::ViewPatched(vec![ViewPatchOp::ReplaceNode {
+                id: DEMO_CLICK_BUTTON.to_string(),
+                node: ViewNode::Button {
+                    id: "demo-query".to_string(),
+                    label: "重复 id".to_string(),
+                    style: ButtonStyle::Primary,
+                    disabled: false,
+                    icon: None,
+                    tooltip: None,
+                    loading: false,
+                    size: Default::default(),
+                },
+            }]),
+        )?;
+        assert!(host.drain_push_events("melody.demo").is_empty());
+        assert_eq!(view_json(&host)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn push_view_replacement_is_validated_before_it_lands() -> TestResult {
+        let (_dir, mut host, queue) = push_host()?;
+
+        enqueue(
+            &queue,
+            PluginPush::ViewReplaced(ViewNode::text("推流替换的整树视图")),
+        )?;
+        assert!(host.drain_push_events("melody.demo").is_empty());
+        assert!(view_json(&host)?.contains("推流替换的整树视图"));
+
+        let before = view_json(&host)?;
+        // 两棵子树用了同一个 id：整树校验失败，保留上一份视图。
+        enqueue(
+            &queue,
+            PluginPush::ViewReplaced(ViewNode::VStack {
+                gap: melody_plugin_api::Spacing::Sm,
+                align: melody_plugin_api::StackAlign::Start,
+                justify: melody_plugin_api::StackJustify::Start,
+                children: vec![
+                    ViewNode::Button {
+                        id: "dup".to_string(),
+                        label: "A".to_string(),
+                        style: ButtonStyle::Primary,
+                        disabled: false,
+                        icon: None,
+                        tooltip: None,
+                        loading: false,
+                        size: Default::default(),
+                    },
+                    ViewNode::Button {
+                        id: "dup".to_string(),
+                        label: "B".to_string(),
+                        style: ButtonStyle::Primary,
+                        disabled: false,
+                        icon: None,
+                        tooltip: None,
+                        loading: false,
+                        size: Default::default(),
+                    },
+                ],
+            }),
+        )?;
+        host.drain_push_events("melody.demo");
+        assert_eq!(view_json(&host)?, before, "非法整树不能覆盖旧视图");
+        Ok(())
+    }
+
+    #[test]
+    fn push_notifications_join_the_existing_queue_and_terminal_bytes_pass_through() -> TestResult {
+        let (_dir, mut host, queue) = push_host()?;
+        let sink = Arc::new(QueueNotificationSink::default());
+        host.set_push_notification_sink(Arc::clone(&sink));
+
+        enqueue(
+            &queue,
+            PluginPush::Notification(PluginNotification {
+                plugin_id: "melody.demo".to_string(),
+                plugin_name: "演示插件".to_string(),
+                title: "推流通知".to_string(),
+                subtitle: None,
+                body: "正文".to_string(),
+                silent: false,
+            }),
+        )?;
+        enqueue(
+            &queue,
+            PluginPush::TerminalOutput {
+                pane_id: "melody.demo:main".to_string(),
+                bytes: b"hello".to_vec(),
+            },
+        )?;
+
+        let kept = host.drain_push_events("melody.demo");
+        assert_eq!(kept.len(), 1, "只把终端输出交还给渲染层");
+        match &kept[0] {
+            PluginPush::TerminalOutput { pane_id, bytes } => {
+                assert_eq!(pane_id, "melody.demo:main");
+                assert_eq!(bytes, b"hello");
+            }
+            other => panic!("意外的推流类型：{other:?}"),
+        }
+        let notifications = sink.drain();
+        assert_eq!(notifications.len(), 1, "通知必须进入现有通知队列");
+        assert_eq!(notifications[0].title, "推流通知");
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_input_is_scoped_to_the_owning_plugin() -> TestResult {
+        let (_dir, mut host, _queue) = push_host()?;
+        assert!(host
+            .send_terminal_input("melody.demo", "melody.demo:main", b"ls\n")
+            .is_ok());
+        assert!(host
+            .send_terminal_input("melody.demo", "melody.other:main", b"ls\n")
+            .is_err());
+        assert!(host
+            .resize_terminal("melody.demo", "melody.demo:main", 80, 24)
+            .is_ok());
+        assert!(host
+            .resize_terminal("melody.demo", "melody.demo:", 80, 24)
+            .is_err());
+        Ok(())
     }
 
     #[test]

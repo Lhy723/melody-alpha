@@ -40,7 +40,6 @@ use gpui_kit::component::{
     skeleton::Skeleton,
     slider::{Slider, SliderState},
     switch::Switch,
-    tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _, Size as KitSize,
 };
 use gpui_kit::prelude::{
@@ -58,6 +57,9 @@ use crate::motion::{
     animated_enter_directional, animated_fade, presence_offset, presence_opacity, transition_id,
     MotionDirection, PresenceTransition, DURATION_STANDARD,
 };
+use crate::plugins::mention_input::{MentionEntry, MentionSeed};
+use crate::plugins::split_view::{clamp_split_ratio, SplitDrag, SplitRatioEntry};
+use crate::plugins::virtual_list::VirtualScrollCache;
 
 /// 画布点击的命中容差（逻辑像素）：细线也要点得中。
 pub const CANVAS_HIT_TOLERANCE: f32 = 4.0;
@@ -68,9 +70,9 @@ pub const MAX_MARKDOWN_CODE_LINES: usize = 256;
 /// 代码块最多渲染的行数（超出部分提示截断）。
 pub const MAX_CODE_BLOCK_LINES: usize = 512;
 /// 卡片圆角。
-const CARD_RADIUS: Pixels = px(10.);
+pub(crate) const CARD_RADIUS: Pixels = px(10.);
 /// 控件圆角。
-const CONTROL_RADIUS: Pixels = px(7.);
+pub(crate) const CONTROL_RADIUS: Pixels = px(7.);
 /// `ViewNode::Page` 兜底渲染时侧栏的固定宽度（真正的插件侧栏由壳层托管）。
 const PAGE_SIDEBAR_WIDTH: Pixels = px(240.);
 /// Markdown 正文的最大阅读宽度：可读性优先于铺满整块内容区。
@@ -1169,12 +1171,31 @@ struct TransitionEntry {
 /// 双向显隐、渐出后卸载与入场代次由宿主记住。缓存按 `(plugin_id, node_id)`
 /// 与渲染路径分别索引，视图树里消失的条目在 [`Self::end_view_frame`] 回收，
 /// 插件停用 / 卸载时随视图实体一起销毁，不会留下游魂动画。
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PluginViewState {
     presences: HashMap<String, PresenceEntry>,
     transitions: HashMap<String, TransitionEntry>,
+    /// 分栏比例缓存（键 = `plugin_id:split:node_id`）。
+    splits: HashMap<String, SplitRatioEntry>,
+    /// 当前正在拖拽的分隔条（同一时刻只可能有一个）。
+    split_drag: Rc<RefCell<Option<SplitDrag>>>,
+    /// `VirtualList` 的滚动句柄（键 = `plugin_id:virtual:node_id`）。
+    virtual_scrolls: VirtualScrollCache,
     /// 过渡代次全局自增：只在某个位置的 `key` 真正变化时递增。
     generation: u64,
+}
+
+impl std::fmt::Debug for PluginViewState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginViewState")
+            .field("presences", &self.presences.len())
+            .field("transitions", &self.transitions.len())
+            .field("splits", &self.splits.len())
+            .field("virtual_scrolls", &self.virtual_scrolls.len())
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PluginViewState {
@@ -1187,6 +1208,11 @@ impl PluginViewState {
     pub fn clear(&mut self) {
         self.presences.clear();
         self.transitions.clear();
+        self.splits.clear();
+        self.virtual_scrolls.clear();
+        if let Some(drag) = self.split_drag.borrow_mut().take() {
+            tracing::debug!(key = %drag.key, "插件停用，丢弃进行中的分栏拖拽");
+        }
     }
 
     /// 标记新一帧开始：所有条目先视为「本帧未出现」。
@@ -1197,12 +1223,48 @@ impl PluginViewState {
         for entry in self.transitions.values_mut() {
             entry.seen = false;
         }
+        for entry in self.splits.values_mut() {
+            entry.seen = false;
+        }
+        self.virtual_scrolls.begin_frame();
     }
 
     /// 结算一帧：回收本帧未出现的条目（视图树已变化的节点不再占内存）。
     pub fn end_frame(&mut self) {
         self.presences.retain(|_, entry| entry.seen);
         self.transitions.retain(|_, entry| entry.seen);
+        self.splits.retain(|_, entry| entry.seen);
+        self.virtual_scrolls.end_frame();
+    }
+
+    /// 取（或建）一个分栏节点的比例缓存，并同步插件声明值。
+    ///
+    /// 返回的条目还带着 `Rc` 把手给鼠标事件闭包用；调用方应在克隆把手后
+    /// 尽快结束对 `self` 的借用。
+    pub fn split_entry(&mut self, key: &str, declared: f32) -> &mut SplitRatioEntry {
+        let entry = self
+            .splits
+            .entry(key.to_string())
+            .or_insert_with(|| SplitRatioEntry::new(clamp_split_ratio(declared)));
+        entry.seen = true;
+        entry.sync_declared(declared);
+        entry
+    }
+
+    /// 当前拖拽状态的共享把手（鼠标事件闭包与渲染共用）。
+    pub fn split_drag_handle(&self) -> Rc<RefCell<Option<SplitDrag>>> {
+        Rc::clone(&self.split_drag)
+    }
+
+    /// 取（或建）一个 `VirtualList` 的滚动句柄。
+    pub fn virtual_scroll(&mut self, key: &str) -> ScrollHandle {
+        self.virtual_scrolls.handle(key)
+    }
+
+    /// 已缓存的分栏数（单测 / 诊断用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn split_count(&self) -> usize {
+        self.splits.len()
     }
 
     /// 采样一个 `Presence` 节点。
@@ -1313,6 +1375,30 @@ pub trait PluginViewHost {
         cx: &mut App,
     ) -> Entity<SliderState>;
 
+    /// 取得（必要时创建）某个提及输入节点的实体与共享状态（PL-19）。
+    fn mention_entity(
+        &mut self,
+        node_id: &str,
+        seed: MentionSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> MentionEntry;
+
+    /// 给视图缓存键加插件作用域（主卡片与侧栏共用同一份缓存时避免串味）。
+    ///
+    /// 默认恒等；`PluginPageView` / `PluginSidebarView` 覆写成 `plugin_id:key`。
+    fn scope_key(&self, key: &str) -> String {
+        key.to_string()
+    }
+
+    /// 视图级缓存（分栏比例、虚拟列表滚动句柄、显隐动效）。
+    ///
+    /// 默认返回 `None`：不缓存这些状态的调用方（测试替身 / 设置页预览）走
+    /// 无状态渲染路径，不影响任何控件实体。
+    fn view_state_mut(&mut self) -> Option<&mut PluginViewState> {
+        None
+    }
+
     /// 采样一个显隐节点。
     fn presence_frame(
         &mut self,
@@ -1366,7 +1452,7 @@ pub fn render_view(
 }
 
 /// 递归渲染的路径片段：`Transition` 没有 id，用树内位置作为稳定身份。
-fn child_path(path: &str, index: usize) -> String {
+pub(crate) fn child_path(path: &str, index: usize) -> String {
     format!("{path}/{index}")
 }
 
@@ -1388,7 +1474,7 @@ fn render_children(
         .collect()
 }
 
-fn render_view_at(
+pub(crate) fn render_view_at(
     node: &ViewNode,
     path: &str,
     ctx: &ViewRenderContext<'_>,
@@ -1499,33 +1585,25 @@ fn render_view_at(
             }
         }
         ViewNode::Split {
+            id,
+            direction,
+            resizable,
             first,
             second,
             ratio,
-        } => {
-            let ratio = ratio.clamp(0.05, 0.95);
-            h_flex()
-                .w_full()
-                .items_stretch()
-                .gap(px(Spacing::Md.value()))
-                .child(div().w(relative(ratio)).min_w_0().child(render_view_at(
-                    first,
-                    &child_path(path, 0),
-                    ctx,
-                    host,
-                    window,
-                    cx,
-                )))
-                .child(div().flex_1().min_w_0().child(render_view_at(
-                    second,
-                    &child_path(path, 1),
-                    ctx,
-                    host,
-                    window,
-                    cx,
-                )))
-                .into_any_element()
-        }
+        } => crate::plugins::split_view::render_split(
+            id.as_deref(),
+            *direction,
+            *resizable,
+            first,
+            second,
+            *ratio,
+            path,
+            ctx,
+            host,
+            window,
+            cx,
+        ),
         // `.id()` 让容器变成有状态的 `Stateful<Div>`，因为 GPUI 只把
         // overflow 滚动方法挂在 `StatefulInteractiveElement` 上。
         ViewNode::Scroll { child } => div()
@@ -1778,31 +1856,43 @@ fn render_view_at(
             )
         }
         ViewNode::Tabs { id, tabs, selected } => {
-            let index = selected
-                .as_ref()
-                .and_then(|selected| tabs.iter().position(|tab| &tab.id == selected))
-                .unwrap_or(0);
-            let on_event = ctx.on_event.clone();
-            let event_id = id.clone();
-            let tabs_source = tabs.clone();
-            let bar = TabBar::new(SharedString::from(format!("plugin-tabs-{id}")))
-                .pill()
-                .selected_index(index)
-                .children(tabs.iter().map(|tab| Tab::new().label(tab.label.clone())))
-                .on_click(move |index: &usize, window, cx| {
-                    if let Some(tab) = tabs_source.get(*index) {
-                        on_event(
-                            UiEvent::TabSelected {
-                                id: event_id.clone(),
-                                tab_id: tab.id.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                });
-            div().w_full().child(bar).into_any_element()
+            crate::plugins::tabs_bar::render_tabs(id, tabs, selected.as_deref(), ctx)
         }
+        ViewNode::VirtualList {
+            id,
+            stick_to_bottom,
+            children,
+        } => crate::plugins::virtual_list::render_virtual_list(
+            id,
+            *stick_to_bottom,
+            children,
+            path,
+            ctx,
+            host,
+            window,
+            cx,
+        ),
+        ViewNode::MentionInput {
+            id,
+            value,
+            placeholder,
+            attachments,
+            suggestions,
+            submit_on_enter,
+            busy,
+        } => crate::plugins::mention_input::render_mention_input(
+            id,
+            value,
+            placeholder.as_deref(),
+            attachments,
+            suggestions,
+            *submit_on_enter,
+            *busy,
+            ctx,
+            host,
+            window,
+            cx,
+        ),
         ViewNode::List {
             id,
             items,
@@ -3320,8 +3410,8 @@ mod tests {
     use super::{
         alert_variant, button_size_for, grid_slots, hit_test, icon_for_name, motion_direction,
         parse_inline, parse_markdown, parse_widget_props, token_color, Align, InlineSpan,
-        MarkdownBlock, PluginViewState, TokenPalette, WidgetError, WidgetKind, WidgetProps,
-        WidgetRegistry,
+        MarkdownBlock, PluginViewState, SplitDrag, TokenPalette, WidgetError, WidgetKind,
+        WidgetProps, WidgetRegistry,
     };
     use gpui_kit::assets::IconName;
     use gpui_kit::component::alert::AlertVariant;
@@ -3383,6 +3473,44 @@ mod tests {
     }
 
     #[test]
+    fn view_state_recycles_split_ratios_and_virtual_scroll_handles_per_frame() {
+        // 分栏比例与虚拟列表滚动句柄都按「本帧是否出现」回收：视图树里消失
+        // 的节点不该永远占着缓存（插件重载 / 切页时尤其明显）。
+        let mut state = PluginViewState::default();
+        state.begin_frame();
+        {
+            let entry = state.split_entry("melody.demo:split:main", 0.5);
+            entry.ratio_handle().set(0.72);
+        }
+        let _scroll = state.virtual_scroll("melody.demo:virtual:log");
+        state.end_frame();
+        assert_eq!(state.split_count(), 1);
+        assert_eq!(state.virtual_scrolls.len(), 1);
+
+        // 下一帧什么都不访问：帧末全部回收。
+        state.begin_frame();
+        state.end_frame();
+        assert_eq!(state.split_count(), 0);
+        assert_eq!(state.virtual_scrolls.len(), 0);
+
+        // `clear` 同时丢弃进行中的拖拽，避免插件停用后还残留半截状态。
+        state.begin_frame();
+        let handle = state
+            .split_entry("melody.demo:split:main", 0.5)
+            .ratio_handle();
+        handle.set(0.4);
+        *state.split_drag_handle().borrow_mut() = Some(SplitDrag {
+            key: "melody.demo:split:main".to_string(),
+            start_ratio: 0.5,
+            start_position: 0.0,
+            current_position: 12.0,
+        });
+        state.clear();
+        assert!(state.split_drag_handle().borrow().is_none());
+        assert_eq!(state.split_count(), 0);
+    }
+
+    #[test]
     fn renderer_has_no_hard_coded_colors() {
         // 硬约束：颜色只允许来自 ColorToken → 主题映射。源码里出现 Hex / 主题
         // 之外的色值构造时，主题一致性立刻被破坏，这里直接拦下。
@@ -3395,6 +3523,11 @@ mod tests {
             include_str!("install_queue.rs"),
             include_str!("icon_asset.rs"),
             include_str!("market_detail.rs"),
+            // PL-19 的新渲染面：分栏 / 标签条 / 虚拟列表 / 提及输入。
+            include_str!("split_view.rs"),
+            include_str!("tabs_bar.rs"),
+            include_str!("virtual_list.rs"),
+            include_str!("mention_input.rs"),
             // Icon Rail 的 `...` 浮层菜单：与插件渲染层同一套颜色纪律。
             include_str!("../shell/rail_menu.rs"),
         ];
