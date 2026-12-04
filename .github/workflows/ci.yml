@@ -1,21 +1,41 @@
 name: CI
 
-# 双平台持续验证：macOS 与 Windows 各跑一遍 fmt / clippy / test，
-# 再分别产出可真机测试的 macOS `.app` 与 Windows `.zip`。
+# 日常持续验证：macOS 与 Windows 各跑一遍 fmt / clippy / test，
+# 外加轻量脚本语法守卫（macOS bash 3.2 / Windows PowerShell 5.1）。
+#
+# 打包不再跟随每次 push / PR：
+# - 日常只做检查，节省 macOS/Windows 分钟的排队与计费；
+# - 需要临时产物时用 workflow_dispatch 并勾选 run_package；
+# - 正式发版由 release.yml 在推 `v*` tag 时执行（双端打包 + GitHub Release）。
 #
 # 设计取舍：
-# - 检查与打包拆成两个 job：matrix 里的两个平台都必须先「全绿」才进入打包，
-#   避免在编译不过的提交上浪费两个平台的打包时间；
-# - 只用一个 workflow 文件：三个 job 共享同一份触发条件与并发策略，
-#   比拆成 ci.yml + package.yml 少一份需要同步维护的上下文；
+# - 检查与打包仍是同一个 workflow 的 job：matrix 里的两个平台都必须先「全绿」
+#   才进入打包，避免在编译不过的提交上浪费两个平台的打包时间；
 # - Linux 不在矩阵内：gpui-kit 的 Linux 后端（x11/wayland）在本工程未开启，
 #   本卡的目标平台只有 macOS 与 Windows（见 docs/11-WINDOWS-ADAPTATION-SPEC.md）。
 
 on:
   push:
     branches: [main]
+    # 纯文档改动不跑 CI（只影响说明，不改变任何构建产物）。
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - '*.md'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - '*.md'
+      - 'LICENSE'
   workflow_dispatch:
+    inputs:
+      # 手动试跑时可选：检查全绿后额外产出双端安装包（只上传 artifact，不建 Release）。
+      run_package:
+        description: 'Also build package artifacts (macOS .app + Windows .zip)'
+        type: boolean
+        default: false
 
 # 同一分支的旧运行在推送新提交后自动取消，节省 macOS/Windows 分钟数。
 concurrency:
@@ -43,6 +63,55 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # 轻量脚本守卫放在装工具链之前：它们不需要 Rust，能最早暴露问题。
+      # 规则原样保留自旧版打包 job，见 release.yml 中同名步骤（发版路径同样生效）。
+      - name: Check shell script syntax (bash 3.2) + non-ASCII guard
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 用 runner 的 /bin/bash（macOS 上仍是 3.2）做语法检查：本地 homebrew bash 5
+          # 会把不少 3.2 的坑放过，这里的失败才是 CI 真实的失败。
+          /bin/bash -n scripts/bundle-macos.sh scripts/measure-macos-app.sh
+
+          # 守卫：`$VAR` 紧跟非 ASCII 字符（如全角括号「）」，或中文标点）时，
+          # bash 3.2 会把这些字节吞进变量名，运行期报
+          #   `bundle-macos.sh: line 72: PROFILE）: unbound variable`
+          # （实测踩过：本地 bash 5 正常、CI 直接死在第一步）。
+          # 规则：变量后接非 ASCII 字符时一律写 ${VAR}。
+          if perl -ne 'exit 1 if /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/' scripts/*.sh; then
+            echo "OK: no bare \$VAR immediately followed by a non-ASCII character"
+          else
+            echo "ERROR: 变量后接非 ASCII 字符时请写 \${VAR}：" >&2
+            perl -ne 'print "$ARGV:$.: $_" if /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/' scripts/*.sh >&2
+            exit 1
+          fi
+
+      # package-windows.ps1 声明兼容 Windows PowerShell 5.1；默认编码与语法差异
+      # 很容易被改坏（例如误用 `??` 或编辑器去掉 UTF-8 BOM 导致中文乱码）。
+      #
+      # 注意：本步骤必须全 ASCII。runner 把内联脚本落盘为「UTF-8 无 BOM」，而
+      # Windows PowerShell 5.1 按系统 ANSI 代码页读取无 BOM 脚本，内联文案里的
+      # 中文会变成乱码，甚至会吃掉引号导致解析报 "The string is missing the
+      # terminator"（实测踩过）。中文提示请留在仓库内的 .ps1 文件里（它有 BOM）。
+      - name: Windows PowerShell 5.1 dialect check
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $script = Join-Path $PWD "scripts\package-windows.ps1"
+          $bytes = [System.IO.File]::ReadAllBytes($script)
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+              throw "$script must be saved as UTF-8 with BOM; Windows PowerShell 5.1 would read it as ANSI and garble the Chinese text."
+          }
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host $_.Message }
+              throw "package-windows.ps1 uses syntax that Windows PowerShell 5.1 cannot parse ($($errors.Count) error(s))."
+          }
+          Write-Host "OK: package-windows.ps1 parses under Windows PowerShell 5.1 (UTF-8 BOM + syntax)."
 
       # 版本以 rust-toolchain.toml 为单一真源（当前 1.100.1），
       # 这里按该文件安装，避免「CI 用 stable、本地用固定版本」的静默漂移；
@@ -91,6 +160,8 @@ jobs:
   package-macos:
     name: Package (macOS .app)
     needs: check-and-test
+    # 只在手动 dispatch 且显式勾选 run_package 时打包；日常 push / PR 跳过。
+    if: github.event_name == 'workflow_dispatch' && inputs.run_package == true
     # 显式固定镜像而不是 `macos-latest`：别名会随 GitHub 升级镜像而漂移，
     # 且实测 `macos-latest`（arm64 池）在高峰期会长时间拿不到机器，
     # 15 分钟后以 `The job was not acquired by Runner of type hosted` 被取消；
@@ -113,26 +184,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: macos-latest-package
-
-      - name: Check shell script syntax
-        run: |
-          set -euo pipefail
-          # 用 runner 的 /bin/bash（macOS 上仍是 3.2）做语法检查：本地 homebrew bash 5
-          # 会把不少 3.2 的坑放过，这里的失败才是 CI 真实的失败。
-          /bin/bash -n scripts/bundle-macos.sh scripts/measure-macos-app.sh
-
-          # 守卫：`$VAR` 紧跟非 ASCII 字符（如全角括号「）」，或中文标点）时，
-          # bash 3.2 会把这些字节吞进变量名，运行期报
-          #   `bundle-macos.sh: line 72: PROFILE）: unbound variable`
-          # （实测踩过：本地 bash 5 正常、CI 直接死在第一步）。
-          # 规则：变量后接非 ASCII 字符时一律写 ${VAR}。
-          if perl -ne 'exit 1 if /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/' scripts/*.sh; then
-            echo "OK: no bare \$VAR immediately followed by a non-ASCII character"
-          else
-            echo "ERROR: 变量后接非 ASCII 字符时请写 \${VAR}：" >&2
-            perl -ne 'print "$ARGV:$.: $_" if /\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]/' scripts/*.sh >&2
-            exit 1
-          fi
 
       - name: Bundle .app
         run: ./scripts/bundle-macos.sh
@@ -163,6 +214,8 @@ jobs:
   package-windows:
     name: Package (Windows .zip)
     needs: check-and-test
+    # 只在手动 dispatch 且显式勾选 run_package 时打包；日常 push / PR 跳过。
+    if: github.event_name == 'workflow_dispatch' && inputs.run_package == true
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -184,32 +237,11 @@ jobs:
         with:
           key: windows-latest-package
 
+      # PowerShell 5.1 方言守卫已在 check-and-test（同平台、同提交）跑过，
+      # 这里不再重复；发版路径由 release.yml 自带同一份守卫。
+
       # package-windows.ps1 自己负责「构建 → 组装 → 压缩 → 打印体积/SHA-256」，
       # 失败时抛异常并以非零码退出，因此这里不需要额外判定。
-      # 先做 Windows PowerShell 5.1 方言检查：脚本声明兼容 5.1，但默认编码与语法
-      # 差异很容易被改坏（例如误用 `??` 或编辑器去掉 UTF-8 BOM 导致中文乱码）。
-      #
-      # 注意：本步骤必须全 ASCII。runner 把内联脚本落盘为「UTF-8 无 BOM」，而
-      # Windows PowerShell 5.1 按系统 ANSI 代码页读取无 BOM 脚本，内联文案里的
-      # 中文会变成乱码，甚至会吃掉引号导致解析报 "The string is missing the
-      # terminator"（实测踩过）。中文提示请留在仓库内的 .ps1 文件里（它有 BOM）。
-      - name: Windows PowerShell 5.1 dialect check
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $script = Join-Path $PWD "scripts\package-windows.ps1"
-          $bytes = [System.IO.File]::ReadAllBytes($script)
-          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
-              throw "$script must be saved as UTF-8 with BOM; Windows PowerShell 5.1 would read it as ANSI and garble the Chinese text."
-          }
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$errors) | Out-Null
-          if ($errors.Count -gt 0) {
-              $errors | ForEach-Object { Write-Host $_.Message }
-              throw "package-windows.ps1 uses syntax that Windows PowerShell 5.1 cannot parse ($($errors.Count) error(s))."
-          }
-          Write-Host "OK: package-windows.ps1 parses under Windows PowerShell 5.1 (UTF-8 BOM + syntax)."
-
       - name: Package Windows portable .zip
         shell: pwsh
         run: pwsh -NoProfile -File scripts/package-windows.ps1 -Profile release

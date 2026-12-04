@@ -6,7 +6,7 @@
 
 基于 **Rust + GPUI Kit (`0.11`)** 构建的本地优先跨平台桌面应用壳层（macOS / Windows），也是面向下一阶段 **WASM 微内核插件系统** 的原生桌面基座。
 
-> 仓库：<https://github.com/Lhy723/melody-alpha>　·　CI：[双平台工作流](https://github.com/Lhy723/melody-alpha/actions/workflows/ci.yml)（`macos-latest` + `windows-latest`：fmt / clippy / test，并各自产出 `.app` 与 `.zip`）
+> 仓库：<https://github.com/Lhy723/melody-alpha>　·　CI：[日常双平台工作流](https://github.com/Lhy723/melody-alpha/actions/workflows/ci.yml)（`macos-latest` + `windows-latest`：fmt / clippy / test + 脚本语法守卫）　·　发版：[Release 工作流](https://github.com/Lhy723/melody-alpha/actions/workflows/release.yml)（推 `v*` tag 自动双端打包并发布 GitHub Release）
 
 ## 核心特性
 
@@ -50,7 +50,8 @@ melody-alpha/
 │   ├── measure-macos-app.sh# macOS 体积与空闲 phys_footprint / CPU 基线采集
 │   └── package-windows.ps1 # Windows x86_64 便携版目录 + .zip 打包与 SHA-256 校验
 ├── .github/workflows/
-│   └── ci.yml              # macOS + Windows 双平台检查、单测与自动打包 CI
+│   ├── ci.yml              # 日常 macOS + Windows 双平台检查、单测与脚本语法守卫
+│   └── release.yml         # 推 v* tag 自动双端打包并发布 GitHub Release
 ├── assets/                 # Mock Appcast 等内置演示资源
 └── docs/                   # 架构规范、分阶段开发指南与验收报告
 ```
@@ -108,6 +109,15 @@ cargo test -p melody-plugin-host --test example_plugins
 # 构建 Release 并生成 target/bundle/melody-alpha-windows-x86_64.zip
 pwsh -File scripts/package-windows.ps1 -Profile release
 ```
+
+### CI 与发版
+
+- **日常 CI**（[`ci.yml`](./.github/workflows/ci.yml)）：`push` 到 `main` 或任意 `pull_request` 触发，macOS + Windows 双平台跑 `cargo fmt --check`、插件工作区 fmt / clippy / test、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`，并附带轻量脚本语法守卫（macOS：`/bin/bash -n` + 禁止裸 `$VAR` 紧跟非 ASCII 字符；Windows：`package-windows.ps1` 的 UTF-8 BOM 与 PowerShell 5.1 语法检查）。纯文档改动（`docs/**`、`README.md`、根目录 `*.md`、`LICENSE`）不触发 CI。
+- **手动打包**：`ci.yml` 的 `workflow_dispatch` 提供布尔输入 `run_package`（默认 `false`）；勾选后在双平台检查全绿的前提下额外产出 macOS `.app` 与 Windows `.zip` 的 workflow artifact（只供试跑，不进 Release）。
+- **正式发版**（[`release.yml`](./.github/workflows/release.yml)）：推送 `v*` tag 触发，自动完成双端打包并创建 GitHub Release（自动生成 Release Notes；版本号含 `-` 时自动标记为 pre-release）。**tag 必须与根 `Cargo.toml` 的 `[workspace.package].version` 严格一致**——例如 `Cargo.toml` 为 `0.1.0` 时只能推 `v0.1.0`，不一致会在 `prepare` 阶段立即失败。Release 资产：
+  - `melody-alpha-<version>-macos-arm64.zip` + 同名 `.sha256`
+  - `melody-alpha-<version>-windows-x86_64.zip` + 同名 `.sha256`
+- `release.yml` 也支持 `workflow_dispatch` 手动试跑：只构建并上传 artifacts，不创建正式 Release。
 
 ## 常用快捷键
 
