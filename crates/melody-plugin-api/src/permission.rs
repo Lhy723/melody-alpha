@@ -26,6 +26,14 @@ pub struct PermissionSpec {
     pub notifications: bool,
     /// 允许执行受控子进程。
     pub process_exec: bool,
+    /// 允许申请伪终端（交互式 shell / REPL）。
+    pub pty: bool,
+    /// 允许注册开机自启的后台守护进程。
+    pub background_daemon: bool,
+    /// 允许监听本地端口（HTTP / WebSocket 服务）。
+    pub local_server: bool,
+    /// 允许通过宿主驱动系统自动化（AppleScript / 无障碍接口等）。
+    pub os_automation: bool,
     /// 允许通过能力总线调用的目标白名单。
     ///
     /// 支持四种写法：
@@ -138,6 +146,11 @@ mod tests {
         assert!(!permissions.kv);
         assert!(!permissions.notifications);
         assert!(!permissions.process_exec);
+        // v3 新增的四项权限同样默认关闭。
+        assert!(!permissions.pty);
+        assert!(!permissions.background_daemon);
+        assert!(!permissions.local_server);
+        assert!(!permissions.os_automation);
         assert!(permissions.http_domains.is_empty());
         assert!(permissions.bus_invoke.is_empty());
         assert!(!permissions.allows_bus_target("melody.notes", "notes.search"));
@@ -239,6 +252,72 @@ bus_invoke = ["melody.assistant::assistant.chat"]
         assert!(!manifest
             .permissions
             .allows_bus_target("melody.assistant", "assistant.other"));
+        Ok(())
+    }
+
+    #[test]
+    fn v3_permissions_roundtrip_in_toml_and_json() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = PluginManifest::from_toml(
+            r#"
+id = "melody.shell"
+name = "命令面板"
+entry = "plugin.wasm"
+
+[navigation]
+label = "命令"
+
+[permissions]
+process_exec = true
+pty = true
+background_daemon = true
+local_server = true
+os_automation = true
+"#,
+        )?;
+        assert!(manifest.permissions.process_exec);
+        assert!(manifest.permissions.pty);
+        assert!(manifest.permissions.background_daemon);
+        assert!(manifest.permissions.local_server);
+        assert!(manifest.permissions.os_automation);
+
+        // TOML 往返。
+        let encoded = manifest.to_toml()?;
+        assert!(encoded.contains("pty = true"));
+        assert!(encoded.contains("os_automation = true"));
+        assert_eq!(PluginManifest::from_toml(&encoded)?, manifest);
+
+        // JSON 往返。
+        let json = serde_json::to_string(&manifest)?;
+        assert!(json.contains("\"background_daemon\":true"));
+        let decoded: PluginManifest = serde_json::from_str(&json)?;
+        assert_eq!(decoded, manifest);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_permissions_without_v3_flags_stay_false() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = PluginManifest::from_toml(
+            r#"
+id = "melody.legacy"
+name = "旧插件"
+
+[navigation]
+label = "旧"
+
+[permissions]
+fs_read = true
+"#,
+        )?;
+        assert!(manifest.permissions.fs_read);
+        assert!(!manifest.permissions.pty);
+        assert!(!manifest.permissions.background_daemon);
+        assert!(!manifest.permissions.local_server);
+        assert!(!manifest.permissions.os_automation);
+
+        // 旧 JSON 只写部分字段时同样按 `serde(default)` 补全。
+        let legacy: PermissionSpec = serde_json::from_str(r#"{"fs_read":true}"#)?;
+        assert!(legacy.fs_read);
+        assert!(!legacy.pty);
         Ok(())
     }
 }

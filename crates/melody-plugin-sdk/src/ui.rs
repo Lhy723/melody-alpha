@@ -5,8 +5,8 @@
 
 use melody_plugin_api::{
     AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem,
-    RadiusToken, Spacing, StackAlign, StackJustify, TabSpec, TextSize, TextStyle, TextWeight,
-    TransitionKind, TreeNode, ViewNode, ViewSelectOption,
+    RadiusToken, Spacing, SplitDirection, StackAlign, StackJustify, TabSpec, TextSize, TextStyle,
+    TextWeight, TransitionKind, TreeNode, ViewNode, ViewSelectOption,
 };
 
 /// 正文文本。
@@ -100,6 +100,38 @@ pub fn scroll(child: ViewNode) -> ViewNode {
     }
 }
 
+/// 固定分栏（不可拖拽，`ratio` 在 0.05..=0.95）。
+pub fn split(direction: SplitDirection, ratio: f32, first: ViewNode, second: ViewNode) -> ViewNode {
+    ViewNode::Split {
+        id: None,
+        direction,
+        resizable: false,
+        first: Box::new(first),
+        second: Box::new(second),
+        ratio,
+    }
+}
+
+/// 可拖拽分栏：拖拽结束回传 `UiEvent::SplitResized`。
+///
+/// `id` 是拖拽事件的来源节点 id（必须全局唯一）。
+pub fn split_resizable(
+    id: impl Into<String>,
+    direction: SplitDirection,
+    ratio: f32,
+    first: ViewNode,
+    second: ViewNode,
+) -> ViewNode {
+    ViewNode::Split {
+        id: Some(id.into()),
+        direction,
+        resizable: true,
+        first: Box::new(first),
+        second: Box::new(second),
+        ratio,
+    }
+}
+
 /// 带标题的卡片。
 pub fn card(title: impl Into<String>, child: ViewNode) -> ViewNode {
     ViewNode::Card {
@@ -184,6 +216,33 @@ pub fn input(
     }
 }
 
+/// 提及输入框（聊天 / 评论输入框）。
+///
+/// 宿主负责输入法、光标与候选弹层；事件为 `UiEvent::MentionQuery` /
+/// `MentionSelected` / `ComposerSubmitted` / `ComposerCancelled`。
+///
+/// `attachments` 是附件标识（如 `file:a.md`），`suggestions` 是当前候选；
+/// `submit_on_enter` 为 `false` 时回车换行而不是提交。
+pub fn mention_input(
+    id: impl Into<String>,
+    value: impl Into<String>,
+    placeholder: Option<&str>,
+    attachments: Vec<String>,
+    suggestions: Vec<ViewSelectOption>,
+    submit_on_enter: bool,
+    busy: bool,
+) -> ViewNode {
+    ViewNode::MentionInput {
+        id: id.into(),
+        value: value.into(),
+        placeholder: placeholder.map(str::to_string),
+        attachments,
+        suggestions,
+        submit_on_enter,
+        busy,
+    }
+}
+
 /// 页面布局：可选左侧插件侧边栏 + 主内容区。
 ///
 /// 传 `Some(sidebar)` 时宿主把 Icon Rail 右侧的中间侧栏整块交给插件渲染；
@@ -230,6 +289,21 @@ pub fn list(id: impl Into<String>, items: Vec<ListItem>) -> ViewNode {
         id: id.into(),
         items,
         selected: None,
+    }
+}
+
+/// 虚拟列表：宿主只挂载可视窗口内的子节点，适合聊天记录 / 日志等长列表。
+///
+/// `stick_to_bottom` 为真时，追加内容后宿主自动滚到底部。
+pub fn virtual_list(
+    id: impl Into<String>,
+    stick_to_bottom: bool,
+    children: Vec<ViewNode>,
+) -> ViewNode {
+    ViewNode::VirtualList {
+        id: id.into(),
+        stick_to_bottom,
+        children,
     }
 }
 
@@ -513,6 +587,25 @@ pub fn tab(id: impl Into<String>, label: impl Into<String>, badge: Option<&str>)
         id: id.into(),
         label: label.into(),
         badge: badge.map(str::to_string),
+        closable: false,
+        dirty: false,
+    }
+}
+
+/// 可关闭 / 带脏标记的标签页。
+pub fn closable_tab(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    badge: Option<&str>,
+    closable: bool,
+    dirty: bool,
+) -> TabSpec {
+    TabSpec {
+        id: id.into(),
+        label: label.into(),
+        badge: badge.map(str::to_string),
+        closable,
+        dirty,
     }
 }
 
@@ -626,7 +719,18 @@ mod tests {
                     collect_ids(child, ids);
                 }
             }
-            ViewNode::Split { first, second, .. } => {
+            ViewNode::VirtualList { id, children, .. } => {
+                ids.push(id.clone());
+                for child in children {
+                    collect_ids(child, ids);
+                }
+            }
+            ViewNode::Split {
+                id, first, second, ..
+            } => {
+                if let Some(id) = id {
+                    ids.push(id.clone());
+                }
                 collect_ids(first, ids);
                 collect_ids(second, ids);
             }
@@ -657,6 +761,7 @@ mod tests {
             ViewNode::Button { id, .. }
             | ViewNode::Input { id, .. }
             | ViewNode::Textarea { id, .. }
+            | ViewNode::MentionInput { id, .. }
             | ViewNode::Switch { id, .. }
             | ViewNode::Checkbox { id, .. }
             | ViewNode::Select { id, .. }
@@ -923,6 +1028,19 @@ mod tests {
                 id: "new".to_string(),
                 label: "新建".to_string(),
                 badge: Some("3".to_string()),
+                closable: false,
+                dirty: false,
+            }
+        );
+
+        assert_eq!(
+            closable_tab("draft", "草稿", None, true, true),
+            TabSpec {
+                id: "draft".to_string(),
+                label: "草稿".to_string(),
+                badge: None,
+                closable: true,
+                dirty: true,
             }
         );
 
@@ -961,6 +1079,122 @@ mod tests {
                 assert!(!visible);
             }
             other => panic!("期望 presence，得到 {}", other.kind()),
+        }
+    }
+
+    #[test]
+    fn v3_helpers_produce_a_valid_view_tree() -> Result<(), melody_plugin_api::ViewError> {
+        let view = vstack(vec![
+            split_resizable(
+                "main-split",
+                SplitDirection::Horizontal,
+                0.35,
+                vstack(vec![tree(
+                    "files",
+                    vec![tree_node("a.md", "a.md", Some("file-text"), false, vec![])],
+                    None,
+                )]),
+                virtual_list(
+                    "chat",
+                    true,
+                    vec![
+                        text("第一条"),
+                        mention_input(
+                            "composer",
+                            String::new(),
+                            Some("说点什么"),
+                            vec!["file:a.md".to_string()],
+                            vec![select_option("user:1", "星音")],
+                            true,
+                            false,
+                        ),
+                    ],
+                ),
+            ),
+            split(SplitDirection::Vertical, 0.5, text("上"), text("下")),
+            tabs(
+                "docs",
+                vec![
+                    closable_tab("a.md", "a.md", None, true, false),
+                    closable_tab("b.md", "b.md", Some("2"), true, true),
+                ],
+                Some("a.md"),
+            ),
+        ]);
+        view.validate()?;
+
+        let ids = leftmost_ids(&view);
+        for expected in ["main-split", "files", "chat", "composer", "docs"] {
+            assert!(ids.contains(&expected.to_string()), "缺少 id：{expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v3_helpers_fill_fields_as_documented() {
+        match split_resizable("split", SplitDirection::Vertical, 0.4, text("a"), text("b")) {
+            ViewNode::Split {
+                id,
+                direction,
+                resizable,
+                ratio,
+                ..
+            } => {
+                assert_eq!(id.as_deref(), Some("split"));
+                assert_eq!(direction, SplitDirection::Vertical);
+                assert!(resizable);
+                assert_eq!(ratio, 0.4);
+            }
+            other => panic!("期望 split，得到 {}", other.kind()),
+        }
+        match split(SplitDirection::Horizontal, 0.5, text("a"), text("b")) {
+            ViewNode::Split { id, resizable, .. } => {
+                assert!(id.is_none());
+                assert!(!resizable);
+            }
+            other => panic!("期望 split，得到 {}", other.kind()),
+        }
+
+        match virtual_list("chat", true, vec![text("x")]) {
+            ViewNode::VirtualList {
+                id,
+                stick_to_bottom,
+                children,
+            } => {
+                assert_eq!(id, "chat");
+                assert!(stick_to_bottom);
+                assert_eq!(children.len(), 1);
+            }
+            other => panic!("期望 virtual_list，得到 {}", other.kind()),
+        }
+
+        match mention_input(
+            "composer",
+            "hi",
+            None,
+            Vec::new(),
+            vec![select_option("user:1", "星音")],
+            false,
+            true,
+        ) {
+            ViewNode::MentionInput {
+                id,
+                value,
+                placeholder,
+                attachments,
+                suggestions,
+                submit_on_enter,
+                busy,
+            } => {
+                assert_eq!(id, "composer");
+                assert_eq!(value, "hi");
+                assert!(placeholder.is_none());
+                assert!(attachments.is_empty());
+                assert_eq!(suggestions.len(), 1);
+                assert!(!submit_on_enter);
+                assert!(busy);
+            }
+            other => panic!("期望 mention_input，得到 {}", other.kind()),
         }
     }
 }

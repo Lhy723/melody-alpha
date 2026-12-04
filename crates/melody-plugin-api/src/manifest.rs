@@ -5,6 +5,8 @@
 //! 决定设置页。任何字段都必须先通过 [`PluginManifest::validate`]，宿主才可以
 //! 把它注册进总线或渲染进 UI。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -36,6 +38,8 @@ pub const MAX_CAPABILITY_TITLE_LEN: usize = 128;
 pub const MAX_CAPABILITY_DESCRIPTION_LEN: usize = 4096;
 /// 导航顺序的合法区间。
 pub const NAVIGATION_ORDER_RANGE: std::ops::RangeInclusive<i32> = 0..=10_000;
+/// 旁路进程逻辑名长度上限。
+pub const MAX_SIDECAR_KEY_LEN: usize = 64;
 
 /// 自定义图标文件允许的扩展名（小写）。
 pub const CUSTOM_ICON_EXTENSIONS: [&str; 2] = ["svg", "png"];
@@ -74,6 +78,20 @@ impl Default for NavigationSpec {
             order: 100,
         }
     }
+}
+
+/// 插件的运行时档位。
+///
+/// 默认是进程内 WASM 沙箱；`Sidecar` 表示插件把重活交给包内的本地进程，
+/// 由宿主按 [`PluginManifest::sidecar_entries`] 拉起并托管生命周期。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeTier {
+    /// 进程内 WASM 沙箱（默认）。
+    #[default]
+    Wasm,
+    /// 旁路本地进程。
+    Sidecar,
 }
 
 /// 插件通过 `[[exports]]` 声明的一个能力。
@@ -144,6 +162,16 @@ pub struct PluginManifest {
     /// 包内入口文件相对路径。
     #[serde(default = "default_entry")]
     pub entry: String,
+    /// 运行时档位（默认 `wasm`）。
+    #[serde(default)]
+    pub runtime_tier: RuntimeTier,
+    /// 旁路进程入口表：逻辑名 → 包内相对路径。
+    ///
+    /// 只有 `runtime_tier = "sidecar"` 时才会被宿主使用；无论档位如何，这里
+    /// 声明的每个路径都必须通过 [`is_safe_relative_path`]，逻辑名必须匹配
+    /// `[a-z0-9_-]+-[a-z0-9_-]+`（至少含一个 `-` 分隔的逻辑名-角色）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidecar_entries: BTreeMap<String, String>,
     /// Icon Rail 挂载信息。
     #[serde(default)]
     pub navigation: NavigationSpec,
@@ -192,6 +220,18 @@ impl PluginManifest {
         }
         if !is_safe_relative_path(&self.entry) {
             return Err(ManifestError::InvalidEntry(self.entry.clone()));
+        }
+        for (name, path) in &self.sidecar_entries {
+            if !is_valid_sidecar_key(name) {
+                return Err(ManifestError::InvalidSidecarEntry(format!(
+                    "逻辑名非法：`{name}`（要求 [a-z0-9_-]+-[a-z0-9_-]+）"
+                )));
+            }
+            if !is_safe_relative_path(path) {
+                return Err(ManifestError::InvalidSidecarEntry(format!(
+                    "`{name}` 的路径非法：`{path}`（必须是包内安全相对路径）"
+                )));
+            }
         }
         self.navigation.validate()?;
         self.permissions
@@ -332,6 +372,25 @@ pub fn is_valid_bus_rule(rule: &str) -> bool {
     }
 }
 
+/// 旁路进程逻辑名是否合法：`[a-z0-9_-]+-[a-z0-9_-]+`。
+///
+/// 即长度不超过 [`MAX_SIDECAR_KEY_LEN`]、只含小写字母/数字/`-`/`_`，且**至少
+/// 含一个 `-` 分隔符**（形如 `worker-http`、`daemon-gpu-0`）。这条规则只做
+/// 「能安全拼进日志/文件名、且不是单个裸单词」的基本约束，不承担语义校验。
+pub fn is_valid_sidecar_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > MAX_SIDECAR_KEY_LEN {
+        return false;
+    }
+    if !key
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+    {
+        return false;
+    }
+    // `[a-z0-9_-]+` + `-` + `[a-z0-9_-]+`：分隔符不在首尾，且两侧都有字符。
+    key.len() >= 3 && key.as_bytes()[1..key.len() - 1].contains(&b'-')
+}
+
 /// 版本号是否形如 `MAJOR.MINOR[.PATCH][-pre][+build]`。
 pub fn is_valid_version(version: &str) -> bool {
     if version.is_empty() || version.len() > 64 {
@@ -411,6 +470,9 @@ pub enum ManifestError {
     /// 入口路径非法。
     #[error("插件入口路径非法：`{0}`（必须是包内相对路径，不允许 .. / 绝对路径 / 反斜杠）")]
     InvalidEntry(String),
+    /// 旁路进程声明非法。
+    #[error("旁路进程声明非法：{0}")]
+    InvalidSidecarEntry(String),
     /// 导航信息非法。
     #[error("导航配置非法：{0}")]
     InvalidNavigation(String),
@@ -817,5 +879,125 @@ input_schema = "not-an-object"
             PluginManifest::from_toml(toml),
             Err(ManifestError::InvalidCapability(_))
         ));
+    }
+
+    const SIDECAR_MANIFEST: &str = r#"
+id = "melody.sidecar"
+name = "旁路插件"
+version = "0.3.0"
+runtime_tier = "sidecar"
+
+[navigation]
+label = "旁路"
+
+[sidecar_entries]
+worker-http = "bin/worker"
+helper-cpu = "bin/helper.exe"
+"#;
+
+    #[test]
+    fn runtime_tier_and_sidecar_entries_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = PluginManifest::from_toml(SIDECAR_MANIFEST)?;
+        assert_eq!(manifest.runtime_tier, RuntimeTier::Sidecar);
+        assert_eq!(manifest.sidecar_entries.len(), 2);
+        assert_eq!(
+            manifest
+                .sidecar_entries
+                .get("worker-http")
+                .map(String::as_str),
+            Some("bin/worker")
+        );
+
+        // TOML 往返。
+        let encoded = manifest.to_toml()?;
+        assert!(encoded.contains("runtime_tier = \"sidecar\""));
+        let decoded = PluginManifest::from_toml(&encoded)?;
+        assert_eq!(decoded, manifest);
+
+        // JSON 往返。
+        let json = serde_json::to_string(&manifest)?;
+        assert!(json.contains("\"runtime_tier\":\"sidecar\""));
+        let decoded: PluginManifest = serde_json::from_str(&json)?;
+        assert_eq!(decoded, manifest);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_manifest_without_runtime_fields_uses_defaults(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = PluginManifest::from_toml(FULL_MANIFEST)?;
+        assert_eq!(manifest.runtime_tier, RuntimeTier::Wasm);
+        assert!(manifest.sidecar_entries.is_empty());
+        // 空表不参与序列化，旧清单回写不会凭空多出一段。
+        let encoded = manifest.to_toml()?;
+        assert!(!encoded.contains("[sidecar_entries]"));
+
+        // 旧 JSON（完全没有这两个字段）同样可解析。
+        let legacy_json = r#"{
+            "id": "melody.legacy",
+            "name": "旧插件",
+            "entry": "plugin.wasm",
+            "navigation": {"icon": "puzzle", "label": "旧", "order": 100}
+        }"#;
+        let decoded: PluginManifest = serde_json::from_str(legacy_json)?;
+        assert_eq!(decoded.runtime_tier, RuntimeTier::Wasm);
+        assert!(decoded.sidecar_entries.is_empty());
+        decoded.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_sidecar_entries_are_rejected() {
+        for (entry, path) in [
+            ("Worker", "bin/worker"),
+            ("worker", "bin/worker"),
+            ("worker-", "bin/worker"),
+            ("-worker", "bin/worker"),
+            ("worker http", "bin/worker"),
+            ("worker-http", "../worker"),
+            ("worker-http", "/usr/bin/worker"),
+            ("worker-http", "bin\\\\worker"),
+            ("worker-http", ""),
+        ] {
+            let toml = format!(
+                "id = \"melody.x\"\nname = \"X\"\n\n[navigation]\nlabel = \"X\"\n\n[sidecar_entries]\n\"{entry}\" = \"{path}\"\n"
+            );
+            assert!(
+                matches!(
+                    PluginManifest::from_toml(&toml),
+                    Err(ManifestError::InvalidSidecarEntry(_))
+                ),
+                "非法旁路声明必须被拒绝：{entry} = {path}"
+            );
+        }
+
+        // 逻辑名规则本身。
+        for ok in ["worker-http", "daemon-gpu-0", "a--b", "a_b-c1"] {
+            assert!(is_valid_sidecar_key(ok), "必须接受：{ok}");
+        }
+        for bad in [
+            "",
+            "worker",
+            "-worker",
+            "worker-",
+            "Worker-Http",
+            "worker.http",
+            "a b-c",
+        ] {
+            assert!(!is_valid_sidecar_key(bad), "必须拒绝：{bad}");
+        }
+        assert!(!is_valid_sidecar_key(&format!(
+            "{}-x",
+            "a".repeat(MAX_SIDECAR_KEY_LEN)
+        )));
+    }
+
+    #[test]
+    fn runtime_tier_serializes_as_snake_case() -> Result<(), serde_json::Error> {
+        assert_eq!(RuntimeTier::default(), RuntimeTier::Wasm);
+        assert_eq!(serde_json::to_string(&RuntimeTier::Wasm)?, "\"wasm\"");
+        assert_eq!(serde_json::to_string(&RuntimeTier::Sidecar)?, "\"sidecar\"");
+        assert!(serde_json::from_str::<RuntimeTier>("\"process\"").is_err());
+        Ok(())
     }
 }

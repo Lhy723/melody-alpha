@@ -124,6 +124,48 @@ pub enum UiEvent {
         /// 节点 id。
         id: String,
     },
+    /// 分栏拖拽结束（`ratio` 为拖拽后的首侧占比，0..=1）。
+    SplitResized {
+        /// 分栏节点 id。
+        id: String,
+        /// 新占比。
+        ratio: f32,
+    },
+    /// 标签页关闭按钮点击。
+    TabClosed {
+        /// 节点 id。
+        id: String,
+        /// 被关闭的标签 id。
+        tab_id: String,
+    },
+    /// 提及输入框的候选查询（`trigger` 为触发字符，如 `@` / `/`）。
+    MentionQuery {
+        /// 节点 id。
+        id: String,
+        /// 触发字符。
+        trigger: String,
+        /// 触发字符后的查询串。
+        query: String,
+    },
+    /// 提及候选项被选中。
+    MentionSelected {
+        /// 节点 id。
+        id: String,
+        /// 被选中的候选项 `value`。
+        value: String,
+    },
+    /// 提及输入框提交。
+    ComposerSubmitted {
+        /// 节点 id。
+        id: String,
+        /// 提交时的文本。
+        value: String,
+    },
+    /// 提及输入框取消（如 Esc）或清空。
+    ComposerCancelled {
+        /// 节点 id。
+        id: String,
+    },
     /// 画布点击；`hit_id` 为被点中的指令 `hit_id`，点空白处为 `None`。
     CanvasClick {
         /// 画布节点 id。
@@ -166,6 +208,12 @@ impl UiEvent {
             | Self::PageChanged { id, .. }
             | Self::ModalClosed { id }
             | Self::BoxClick { id }
+            | Self::SplitResized { id, .. }
+            | Self::TabClosed { id, .. }
+            | Self::MentionQuery { id, .. }
+            | Self::MentionSelected { id, .. }
+            | Self::ComposerSubmitted { id, .. }
+            | Self::ComposerCancelled { id }
             | Self::CanvasClick { id, .. }
             | Self::WidgetEvent { id, .. } => id,
         }
@@ -190,6 +238,12 @@ impl UiEvent {
             Self::PageChanged { .. } => "page_changed",
             Self::ModalClosed { .. } => "modal_closed",
             Self::BoxClick { .. } => "box_click",
+            Self::SplitResized { .. } => "split_resized",
+            Self::TabClosed { .. } => "tab_closed",
+            Self::MentionQuery { .. } => "mention_query",
+            Self::MentionSelected { .. } => "mention_selected",
+            Self::ComposerSubmitted { .. } => "composer_submitted",
+            Self::ComposerCancelled { .. } => "composer_cancelled",
             Self::CanvasClick { .. } => "canvas_click",
             Self::WidgetEvent { .. } => "widget_event",
         }
@@ -229,7 +283,32 @@ impl UiEvent {
                     return Err(UiEventError::InvalidField("page"));
                 }
             }
-            Self::ModalClosed { .. } | Self::BoxClick { .. } => {}
+            Self::ModalClosed { .. } | Self::BoxClick { .. } | Self::ComposerCancelled { .. } => {}
+            Self::SplitResized { ratio, .. } => {
+                if !ratio.is_finite() || !(0.0..=1.0).contains(ratio) {
+                    return Err(UiEventError::InvalidField("ratio"));
+                }
+            }
+            Self::TabClosed { tab_id, .. } => validate_id(tab_id)?,
+            Self::MentionQuery { trigger, query, .. } => {
+                if trigger.is_empty() || trigger.chars().count() > 32 {
+                    return Err(UiEventError::InvalidField("trigger"));
+                }
+                if query.chars().count() > 1024 {
+                    return Err(UiEventError::InvalidField("query"));
+                }
+            }
+            Self::MentionSelected { value, .. } => {
+                if value.is_empty() || value.chars().count() > 1024 {
+                    return Err(UiEventError::InvalidField("value"));
+                }
+            }
+            Self::ComposerSubmitted { value, .. } => {
+                // 与 `InputChanged` 同一上限：一次提交最多 1 MiB 文本。
+                if value.len() > 1024 * 1024 {
+                    return Err(UiEventError::PayloadTooLarge);
+                }
+            }
             Self::WidgetEvent {
                 kind,
                 event,
@@ -347,6 +426,30 @@ mod tests {
             UiEvent::BoxClick {
                 id: "tile".to_string(),
             },
+            UiEvent::SplitResized {
+                id: "main-split".to_string(),
+                ratio: 0.35,
+            },
+            UiEvent::TabClosed {
+                id: "tabs".to_string(),
+                tab_id: "a".to_string(),
+            },
+            UiEvent::MentionQuery {
+                id: "composer".to_string(),
+                trigger: "@".to_string(),
+                query: "星".to_string(),
+            },
+            UiEvent::MentionSelected {
+                id: "composer".to_string(),
+                value: "user:1".to_string(),
+            },
+            UiEvent::ComposerSubmitted {
+                id: "composer".to_string(),
+                value: "你好 @星音".to_string(),
+            },
+            UiEvent::ComposerCancelled {
+                id: "composer".to_string(),
+            },
             UiEvent::CanvasClick {
                 id: "canvas".to_string(),
                 hit_id: Some("bar".to_string()),
@@ -452,6 +555,157 @@ mod tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn v3_events_validate_their_payloads() {
+        assert!(UiEvent::SplitResized {
+            id: "split".to_string(),
+            ratio: 0.0,
+        }
+        .validate()
+        .is_ok());
+        assert!(UiEvent::SplitResized {
+            id: "split".to_string(),
+            ratio: 1.0,
+        }
+        .validate()
+        .is_ok());
+        for ratio in [1.5, -0.1, f32::NAN, f32::INFINITY] {
+            assert!(UiEvent::SplitResized {
+                id: "split".to_string(),
+                ratio,
+            }
+            .validate()
+            .is_err());
+        }
+
+        assert!(UiEvent::TabClosed {
+            id: "tabs".to_string(),
+            tab_id: String::new(),
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::TabClosed {
+            id: "tabs".to_string(),
+            tab_id: "a".to_string(),
+        }
+        .validate()
+        .is_ok());
+
+        assert!(UiEvent::MentionQuery {
+            id: "composer".to_string(),
+            trigger: String::new(),
+            query: String::new(),
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::MentionQuery {
+            id: "composer".to_string(),
+            trigger: "t".repeat(33),
+            query: String::new(),
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::MentionQuery {
+            id: "composer".to_string(),
+            trigger: "@".to_string(),
+            query: "q".repeat(1025),
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::MentionQuery {
+            id: "composer".to_string(),
+            trigger: "@".to_string(),
+            query: "星".to_string(),
+        }
+        .validate()
+        .is_ok());
+
+        assert!(UiEvent::MentionSelected {
+            id: "composer".to_string(),
+            value: String::new(),
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::MentionSelected {
+            id: "composer".to_string(),
+            value: "v".repeat(1025),
+        }
+        .validate()
+        .is_err());
+
+        assert!(UiEvent::ComposerSubmitted {
+            id: "composer".to_string(),
+            value: "x".repeat(1024 * 1024 + 1),
+        }
+        .validate()
+        .is_err());
+        assert!(
+            UiEvent::ComposerSubmitted {
+                id: "composer".to_string(),
+                value: String::new(),
+            }
+            .validate()
+            .is_ok(),
+            "空文本提交是合法的（列表会忽略）"
+        );
+
+        assert!(UiEvent::ComposerCancelled { id: String::new() }
+            .validate()
+            .is_err());
+        assert!(UiEvent::ComposerCancelled {
+            id: "composer".to_string(),
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn v3_event_kinds_are_stable() {
+        let kinds = [
+            UiEvent::SplitResized {
+                id: "a".to_string(),
+                ratio: 0.5,
+            }
+            .kind(),
+            UiEvent::TabClosed {
+                id: "a".to_string(),
+                tab_id: "b".to_string(),
+            }
+            .kind(),
+            UiEvent::MentionQuery {
+                id: "a".to_string(),
+                trigger: "@".to_string(),
+                query: String::new(),
+            }
+            .kind(),
+            UiEvent::MentionSelected {
+                id: "a".to_string(),
+                value: "v".to_string(),
+            }
+            .kind(),
+            UiEvent::ComposerSubmitted {
+                id: "a".to_string(),
+                value: String::new(),
+            }
+            .kind(),
+            UiEvent::ComposerCancelled {
+                id: "a".to_string(),
+            }
+            .kind(),
+        ];
+        assert_eq!(
+            kinds,
+            [
+                "split_resized",
+                "tab_closed",
+                "mention_query",
+                "mention_selected",
+                "composer_submitted",
+                "composer_cancelled",
+            ]
+        );
     }
 
     #[test]

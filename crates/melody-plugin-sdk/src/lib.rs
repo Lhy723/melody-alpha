@@ -64,10 +64,10 @@ pub use plugin::{CapabilityError, Plugin};
 // `melody-plugin-api` 的类型是插件最常用的词汇，直接在这里再导出一次，
 // 插件 crate 里只需要 `use melody_plugin_sdk::*;` 一行。
 pub use melody_plugin_api::{
-    AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem, Point,
-    RadiusToken, SettingValue, SettingsValues, Spacing, StackAlign, StackJustify, TabSpec,
-    TextAlign, TextSize, TextStyle, TextWeight, TransitionKind, TreeNode, UiEvent, ViewNode,
-    ViewSelectOption,
+    apply_patches, AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ControlSize, DrawCmd,
+    ListItem, Point, RadiusToken, RuntimeTier, SettingValue, SettingsValues, Spacing,
+    SplitDirection, StackAlign, StackJustify, TabSpec, TextAlign, TextSize, TextStyle, TextWeight,
+    TransitionKind, TreeNode, UiEvent, ViewError, ViewNode, ViewPatchOp, ViewSelectOption,
 };
 
 /// 把 [`Plugin`] 实现导出成宿主 ABI 要求的 8 个 WASM 符号。
@@ -174,6 +174,8 @@ mod tests {
             id: "all".to_string(),
             label: "全部".to_string(),
             badge: None,
+            closable: false,
+            dirty: false,
         };
         assert!(spec.badge.is_none());
         let entry = AccordionItem {
@@ -183,5 +185,23 @@ mod tests {
             content: Box::new(ViewNode::text("答案")),
         };
         assert!(!entry.expanded);
+
+        // UI v3 协议类型同样在 SDK 根级可用。
+        assert_eq!(RuntimeTier::default(), RuntimeTier::Wasm);
+        assert_eq!(SplitDirection::default(), SplitDirection::Horizontal);
+        let op = ViewPatchOp::AppendText {
+            id: "log".to_string(),
+            delta: "\n".to_string(),
+        };
+        assert_eq!(op.kind(), "append_text");
+        let mut tree = ViewNode::Text {
+            content: "a".to_string(),
+            style: TextStyle::default(),
+        };
+        // 根节点没有 id，补丁必须明确报错而不是静默失败。
+        assert!(matches!(
+            apply_patches(&mut tree, &[op]),
+            Err(ViewError::PatchNodeNotFound(_))
+        ));
     }
 }

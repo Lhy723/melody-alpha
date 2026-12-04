@@ -52,6 +52,15 @@ pub const MAX_TABLE_CELL_LEN: usize = 4096;
 pub const MAX_ACCORDION_ITEMS: usize = 24;
 /// 分页最大页数。
 pub const MAX_PAGINATION_PAGES: u32 = 100_000;
+/// 虚拟列表最大子节点数。
+///
+/// 宿主只渲染可视窗口，节点本身仍是协议树的一部分，因此上限取值比普通列表
+/// 宽松得多（2000 项 ≈ 一个中等聊天/日志会话），同时保证一次序列化不会失控。
+pub const MAX_VIRTUAL_LIST_CHILDREN: usize = 2000;
+/// 提及输入框的附件数量上限。
+pub const MAX_MENTION_ATTACHMENTS: usize = 16;
+/// 提及输入框单条附件标识长度上限（字符数）。
+pub const MAX_MENTION_ATTACHMENT_LEN: usize = 512;
 
 /// 语义颜色 Token：宿主把它映射到当前主题，插件无法指定具体色值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +183,17 @@ pub enum StackJustify {
     End,
     /// 两端对齐，剩余空间均分到间隙（`Spacer` 的常见搭档）。
     Between,
+}
+
+/// 分栏方向。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    /// 左右分栏（首侧在左）。
+    #[default]
+    Horizontal,
+    /// 上下分栏（首侧在上）。
+    Vertical,
 }
 
 /// 圆角刻度（映射到宿主设计系统）。
@@ -334,6 +354,12 @@ pub struct TabSpec {
     /// 可选角标。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
+    /// 是否显示关闭按钮（点击回传 [`UiEvent::TabClosed`]）。
+    #[serde(default)]
+    pub closable: bool,
+    /// 是否有未保存修改（宿主在标签上画一个小圆点）。
+    #[serde(default)]
+    pub dirty: bool,
 }
 
 /// 下拉框的一个选项。
@@ -621,8 +647,17 @@ pub enum ViewNode {
         /// 内容。
         child: Box<ViewNode>,
     },
-    /// 左右分栏。
+    /// 左右/上下分栏。
     Split {
+        /// 拖拽事件 id；`resizable == true` 时必填且全局唯一。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// 分栏方向。
+        #[serde(default)]
+        direction: SplitDirection,
+        /// 是否允许用户拖拽分隔条（拖动结束回传 [`UiEvent::SplitResized`]）。
+        #[serde(default)]
+        resizable: bool,
         /// 左/上侧内容。
         first: Box<ViewNode>,
         /// 右/下侧内容。
@@ -748,6 +783,33 @@ pub enum ViewNode {
         /// 行数。
         #[serde(default = "default_rows")]
         rows: u32,
+    },
+    /// 提及输入框：聊天/评论输入框，支持 `@` 触发候选与附件。
+    ///
+    /// 宿主负责输入法、光标与候选弹层；插件只描述当前值、候选与忙碌态。
+    MentionInput {
+        /// 事件 id。
+        id: String,
+        /// 当前文本。
+        #[serde(default)]
+        value: String,
+        /// 占位文案。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        /// 附件标识列表（如 `file:a.md` / `image:0`，不超过
+        /// [`MAX_MENTION_ATTACHMENTS`] 条，每条不超过
+        /// [`MAX_MENTION_ATTACHMENT_LEN`] 字符）。
+        #[serde(default)]
+        attachments: Vec<String>,
+        /// 候选列表（规则与 `Select` 的选项一致：`value` 非空且唯一）。
+        #[serde(default)]
+        suggestions: Vec<SelectOption>,
+        /// 回车是否直接提交（默认 `true`；`false` 时回车换行）。
+        #[serde(default = "default_true")]
+        submit_on_enter: bool,
+        /// 是否处于提交中（宿主禁用输入并显示指示器）。
+        #[serde(default)]
+        busy: bool,
     },
     /// 开关。
     Switch {
@@ -890,6 +952,20 @@ pub enum ViewNode {
         #[serde(default)]
         rows: Vec<Vec<String>>,
     },
+    /// 虚拟列表：宿主只挂载可视窗口内的子节点，适合聊天记录/日志等长列表。
+    ///
+    /// 子节点仍是普通视图节点；`stick_to_bottom` 为真时宿主在追加内容后自动
+    /// 滚到底部（聊天场景）。
+    VirtualList {
+        /// 事件 id（用于滚动位置回报等扩展事件）。
+        id: String,
+        /// 是否保持贴底。
+        #[serde(default)]
+        stick_to_bottom: bool,
+        /// 子节点（按顺序排列）。
+        #[serde(default)]
+        children: Vec<ViewNode>,
+    },
     /// 折叠面板。
     Accordion {
         /// 事件 id。
@@ -982,6 +1058,10 @@ fn default_split_ratio() -> f32 {
     0.5
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_icon_size() -> f32 {
     16.0
 }
@@ -1023,6 +1103,7 @@ impl ViewNode {
             Self::Button { .. } => "button",
             Self::Input { .. } => "input",
             Self::Textarea { .. } => "textarea",
+            Self::MentionInput { .. } => "mention_input",
             Self::Switch { .. } => "switch",
             Self::Tabs { .. } => "tabs",
             Self::List { .. } => "list",
@@ -1035,6 +1116,7 @@ impl ViewNode {
             Self::Avatar { .. } => "avatar",
             Self::Skeleton { .. } => "skeleton",
             Self::Table { .. } => "table",
+            Self::VirtualList { .. } => "virtual_list",
             Self::Accordion { .. } => "accordion",
             Self::Pagination { .. } => "pagination",
             Self::Modal { .. } => "modal",
@@ -1052,6 +1134,7 @@ impl ViewNode {
             Self::Button { .. }
             | Self::Input { .. }
             | Self::Textarea { .. }
+            | Self::MentionInput { .. }
             | Self::Switch { .. }
             | Self::Checkbox { .. }
             | Self::Select { .. }
@@ -1066,6 +1149,8 @@ impl ViewNode {
             | Self::Widget { .. }
             | Self::Canvas { .. } => true,
             Self::Box { clickable, .. } => *clickable,
+            // 只有可拖拽的分栏才会把 `SplitResized` 回传插件。
+            Self::Split { resizable, .. } => *resizable,
             _ => false,
         }
     }
@@ -1175,12 +1260,25 @@ impl ViewNode {
                 child.validate_node(depth + 1, inside_page, ids)?;
             }
             Self::Split {
+                id,
+                resizable,
                 first,
                 second,
                 ratio,
+                ..
             } => {
                 if !ratio.is_finite() || !(0.05..=0.95).contains(ratio) {
                     return Err(invalid("split", "ratio 必须在 0.05..=0.95"));
+                }
+                // 不可拖拽的分栏不需要 id；可拖拽时必须能定位到唯一节点，
+                // 否则宿主无法把拖动结果回报给具体哪一个分栏。
+                match id {
+                    Some(id) => check_id("split", id, ids)?,
+                    None => {
+                        if *resizable {
+                            return Err(invalid("split", "可拖拽分栏必须提供 id"));
+                        }
+                    }
                 }
                 first.validate_node(depth + 1, inside_page, ids)?;
                 second.validate_node(depth + 1, inside_page, ids)?;
@@ -1266,6 +1364,58 @@ impl ViewNode {
                 check_optional_text("textarea", placeholder.as_deref(), 256)?;
                 if !(1..=64).contains(rows) {
                     return Err(invalid("textarea", "rows 必须在 1..=64 内"));
+                }
+            }
+            Self::MentionInput {
+                id,
+                value,
+                placeholder,
+                attachments,
+                suggestions,
+                ..
+            } => {
+                check_id("mention_input", id, ids)?;
+                check_text("mention_input", value, MAX_TEXT_LEN)?;
+                check_optional_text("mention_input", placeholder.as_deref(), 256)?;
+                if attachments.len() > MAX_MENTION_ATTACHMENTS {
+                    return Err(invalid(
+                        "mention_input",
+                        format!("附件超过 {MAX_MENTION_ATTACHMENTS} 条"),
+                    ));
+                }
+                for attachment in attachments {
+                    if attachment.is_empty()
+                        || attachment.chars().count() > MAX_MENTION_ATTACHMENT_LEN
+                    {
+                        return Err(invalid(
+                            "mention_input",
+                            format!("附件标识必须非空且不超过 {MAX_MENTION_ATTACHMENT_LEN} 字符"),
+                        ));
+                    }
+                }
+                // 候选项与 `Select` 的 `options` 同一套规则：宿主复用同一个
+                // 下拉弹层渲染两边，规则分叉只会制造「一边能渲染、一边报错」。
+                if suggestions.len() > MAX_VIEW_SELECT_OPTIONS {
+                    return Err(invalid(
+                        "mention_input",
+                        format!("候选项超过 {MAX_VIEW_SELECT_OPTIONS} 个"),
+                    ));
+                }
+                let mut values = BTreeSet::new();
+                for option in suggestions {
+                    check_text("mention_input", &option.label, 256)?;
+                    if option.value.is_empty() || option.value.chars().count() > 256 {
+                        return Err(invalid(
+                            "mention_input",
+                            "候选项 value 必须非空且不超过 256 字符",
+                        ));
+                    }
+                    if !values.insert(option.value.as_str()) {
+                        return Err(invalid(
+                            "mention_input",
+                            format!("候选项 value 重复：`{}`", option.value),
+                        ));
+                    }
                 }
             }
             Self::Switch {
@@ -1476,6 +1626,18 @@ impl ViewNode {
                     for cell in row {
                         check_text("table", cell, MAX_TABLE_CELL_LEN)?;
                     }
+                }
+            }
+            Self::VirtualList { id, children, .. } => {
+                check_id("virtual_list", id, ids)?;
+                if children.len() > MAX_VIRTUAL_LIST_CHILDREN {
+                    return Err(invalid(
+                        "virtual_list",
+                        format!("子节点超过 {MAX_VIRTUAL_LIST_CHILDREN} 个"),
+                    ));
+                }
+                for child in children {
+                    child.validate_node(depth + 1, inside_page, ids)?;
                 }
             }
             Self::Accordion { id, items } => {
@@ -1786,6 +1948,31 @@ pub enum ViewError {
     /// 交互 id 重复。
     #[error("视图节点 id 重复：`{0}`")]
     DuplicateId(String),
+    /// 增量补丁引用的节点不存在（或该节点没有 id，无法定位）。
+    #[error("补丁引用的节点不存在或没有 id：`{0}`")]
+    PatchNodeNotFound(String),
+    /// 增量补丁与目标节点类型不匹配。
+    #[error("补丁 `{op}` 不能作用于 {node} 节点")]
+    PatchTypeMismatch {
+        /// 操作名（`replace_node` / `append_text` / …）。
+        op: &'static str,
+        /// 目标节点类型。
+        node: &'static str,
+    },
+    /// 增量补丁的插入下标越界。
+    #[error("补丁插入下标越界：{index}（当前子节点数 {len}）")]
+    PatchIndexOutOfBounds {
+        /// 请求的下标。
+        index: usize,
+        /// 当前子节点数。
+        len: usize,
+    },
+    /// 增量补丁试图删除根节点。
+    #[error("补丁不允许删除根节点")]
+    PatchCannotRemoveRoot,
+    /// 增量补丁追加文本后超过上限。
+    #[error("追加文本后超过 {MAX_TEXT_LEN} 字符上限")]
+    PatchTextTooLong,
 }
 
 /// 画布点击的便捷构造。
@@ -1995,6 +2182,9 @@ mod tests {
                 label: None,
             },
             ViewNode::Split {
+                id: None,
+                direction: SplitDirection::Horizontal,
+                resizable: false,
                 first: Box::new(ViewNode::text("a")),
                 second: Box::new(ViewNode::text("b")),
                 ratio: 0.01,
@@ -2069,6 +2259,8 @@ mod tests {
                 id: "a".to_string(),
                 label: "A".to_string(),
                 badge: None,
+                closable: false,
+                dirty: false,
             }],
             selected: Some("b".to_string()),
         };
@@ -2833,5 +3025,274 @@ mod tests {
             let decoded: ControlSize = serde_json::from_str(&json).unwrap_or_default();
             assert_eq!(decoded, size);
         }
+    }
+
+    fn v3_nodes() -> Vec<ViewNode> {
+        vec![
+            ViewNode::Split {
+                id: Some("main-split".to_string()),
+                direction: SplitDirection::Vertical,
+                resizable: true,
+                first: Box::new(ViewNode::text("上")),
+                second: Box::new(ViewNode::text("下")),
+                ratio: 0.6,
+            },
+            ViewNode::Tabs {
+                id: "tabs".to_string(),
+                tabs: vec![
+                    TabSpec {
+                        id: "a".to_string(),
+                        label: "A".to_string(),
+                        badge: None,
+                        closable: true,
+                        dirty: false,
+                    },
+                    TabSpec {
+                        id: "b".to_string(),
+                        label: "B".to_string(),
+                        badge: Some("2".to_string()),
+                        closable: false,
+                        dirty: true,
+                    },
+                ],
+                selected: Some("a".to_string()),
+            },
+            ViewNode::VirtualList {
+                id: "messages".to_string(),
+                stick_to_bottom: true,
+                children: vec![ViewNode::text("第一条"), ViewNode::text("第二条")],
+            },
+            ViewNode::MentionInput {
+                id: "composer".to_string(),
+                value: "hi @".to_string(),
+                placeholder: Some("说点什么".to_string()),
+                attachments: vec!["file:a.md".to_string(), "image:0".to_string()],
+                suggestions: vec![
+                    SelectOption {
+                        value: "user:1".to_string(),
+                        label: "星音".to_string(),
+                    },
+                    SelectOption {
+                        value: "file:a.md".to_string(),
+                        label: "a.md".to_string(),
+                    },
+                ],
+                submit_on_enter: false,
+                busy: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn v3_nodes_roundtrip_and_validate() -> Result<(), Box<dyn std::error::Error>> {
+        for node in v3_nodes() {
+            node.validate()?;
+            let json = serde_json::to_string(&node)?;
+            let decoded: ViewNode = serde_json::from_str(&json)?;
+            assert_eq!(decoded, node);
+        }
+        let names: Vec<&str> = v3_nodes().iter().map(ViewNode::kind).collect();
+        assert_eq!(names, ["split", "tabs", "virtual_list", "mention_input"]);
+        Ok(())
+    }
+
+    #[test]
+    fn v3_defaults_and_legacy_json_still_deserialize() -> Result<(), Box<dyn std::error::Error>> {
+        // 旧版 Split / TabSpec / Tabs JSON 里没有新字段，必须照旧解析。
+        let legacy_split = r#"{
+            "type": "split",
+            "ratio": 0.3,
+            "first": {"type": "text", "content": "a"},
+            "second": {"type": "text", "content": "b"}
+        }"#;
+        let split: ViewNode = serde_json::from_str(legacy_split)?;
+        split.validate()?;
+        let ViewNode::Split {
+            id,
+            direction,
+            resizable,
+            ratio,
+            ..
+        } = &split
+        else {
+            panic!("旧 JSON 必须反序列化成 split");
+        };
+        assert!(id.is_none());
+        assert_eq!(*direction, SplitDirection::Horizontal);
+        assert!(!*resizable);
+        assert_eq!(*ratio, 0.3);
+        assert!(!split.is_interactive(), "不可拖拽的旧分栏不产生事件");
+
+        let legacy_tabs = r#"{
+            "type": "tabs",
+            "id": "tabs",
+            "tabs": [{"id": "a", "label": "A"}],
+            "selected": "a"
+        }"#;
+        let tabs: ViewNode = serde_json::from_str(legacy_tabs)?;
+        tabs.validate()?;
+        let ViewNode::Tabs { tabs, .. } = &tabs else {
+            panic!("旧 JSON 必须反序列化成 tabs");
+        };
+        assert!(!tabs[0].closable);
+        assert!(!tabs[0].dirty);
+
+        // 缺省值也要在序列化里省略（不污染旧宿主的 diff）。
+        let json = serde_json::to_string(&split)?;
+        assert!(!json.contains("\"id\""), "None 不应序列化出 id");
+        assert!(!json.contains("\"resizable\"") || json.contains("\"resizable\":false"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_resizable_requires_a_unique_id() {
+        let split = |id: Option<&str>, resizable: bool, ratio: f32| ViewNode::Split {
+            id: id.map(str::to_string),
+            direction: SplitDirection::Horizontal,
+            resizable,
+            first: Box::new(ViewNode::text("左")),
+            second: Box::new(ViewNode::text("右")),
+            ratio,
+        };
+        assert!(split(None, false, 0.5).validate().is_ok());
+        assert!(split(Some("split"), false, 0.5).validate().is_ok());
+        assert!(split(None, true, 0.5).validate().is_err());
+        assert!(split(Some("split"), true, 0.5).validate().is_ok());
+        assert!(split(Some("bad id"), true, 0.5).validate().is_err());
+        // 可拖拽时 id 参与全局唯一性校验。
+        let duplicate = ViewNode::vstack(vec![
+            split(Some("split"), true, 0.5),
+            ViewNode::button("split", "同名按钮"),
+        ]);
+        assert!(matches!(
+            duplicate.validate(),
+            Err(ViewError::DuplicateId(id)) if id == "split"
+        ));
+        for ratio in [0.0, 0.01, 0.96, 1.0, f32::NAN] {
+            assert!(split(Some("split"), true, ratio).validate().is_err());
+        }
+        assert!(split(Some("split"), true, 0.05).validate().is_ok());
+        assert!(split(Some("split"), true, 0.95).validate().is_ok());
+    }
+
+    #[test]
+    fn virtual_list_and_mention_input_bounds_are_enforced() {
+        let list = |count: usize| ViewNode::VirtualList {
+            id: "messages".to_string(),
+            stick_to_bottom: true,
+            children: (0..count)
+                .map(|index| ViewNode::text(format!("{index}")))
+                .collect(),
+        };
+        assert!(list(0).validate().is_ok());
+        assert!(list(MAX_VIRTUAL_LIST_CHILDREN).validate().is_ok());
+        assert!(list(MAX_VIRTUAL_LIST_CHILDREN + 1).validate().is_err());
+        let duplicate_child = ViewNode::VirtualList {
+            id: "messages".to_string(),
+            stick_to_bottom: false,
+            children: vec![ViewNode::button("same", "A"), ViewNode::button("same", "B")],
+        };
+        assert!(matches!(
+            duplicate_child.validate(),
+            Err(ViewError::DuplicateId(_))
+        ));
+
+        let mention =
+            |attachments: Vec<String>, suggestions: Vec<SelectOption>| ViewNode::MentionInput {
+                id: "composer".to_string(),
+                value: String::new(),
+                placeholder: None,
+                attachments,
+                suggestions,
+                submit_on_enter: true,
+                busy: false,
+            };
+        assert!(mention(Vec::new(), Vec::new()).validate().is_ok());
+        assert!(mention(vec!["file:a.md".to_string()], Vec::new())
+            .validate()
+            .is_ok());
+        assert!(mention(vec![String::new()], Vec::new()).validate().is_err());
+        assert!(
+            mention(vec!["x".repeat(MAX_MENTION_ATTACHMENT_LEN + 1)], Vec::new())
+                .validate()
+                .is_err()
+        );
+        let too_many: Vec<String> = (0..=MAX_MENTION_ATTACHMENTS)
+            .map(|index| format!("file:{index}.md"))
+            .collect();
+        assert!(mention(too_many, Vec::new()).validate().is_err());
+
+        let option = |value: &str| SelectOption {
+            value: value.to_string(),
+            label: value.to_uppercase(),
+        };
+        assert!(mention(Vec::new(), vec![option("user:1")])
+            .validate()
+            .is_ok());
+        assert!(
+            mention(Vec::new(), vec![option("user:1"), option("user:1")])
+                .validate()
+                .is_err()
+        );
+        assert!(mention(
+            Vec::new(),
+            vec![SelectOption {
+                value: String::new(),
+                label: "空".to_string(),
+            }]
+        )
+        .validate()
+        .is_err());
+        let too_many_options: Vec<SelectOption> = (0..=MAX_VIEW_SELECT_OPTIONS)
+            .map(|index| option(&format!("v{index}")))
+            .collect();
+        assert!(mention(Vec::new(), too_many_options).validate().is_err());
+
+        // `submit_on_enter` 缺省为 true；显式 false 往返后不丢失。
+        let defaulted: ViewNode =
+            serde_json::from_str(r#"{"type":"mention_input","id":"composer","value":"hi"}"#)
+                .unwrap_or_else(|error| panic!("旧 JSON 必须可解析：{error}"));
+        let ViewNode::MentionInput {
+            submit_on_enter,
+            busy,
+            attachments,
+            ..
+        } = &defaulted
+        else {
+            panic!("必须是 mention_input");
+        };
+        assert!(*submit_on_enter);
+        assert!(!*busy);
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn split_direction_and_tab_extension_roundtrip() -> Result<(), serde_json::Error> {
+        for direction in [SplitDirection::Horizontal, SplitDirection::Vertical] {
+            let json = serde_json::to_string(&direction)?;
+            let decoded: SplitDirection = serde_json::from_str(&json)?;
+            assert_eq!(decoded, direction);
+        }
+        assert_eq!(
+            serde_json::to_string(&SplitDirection::Vertical)?,
+            "\"vertical\""
+        );
+
+        let spec = TabSpec {
+            id: "a".to_string(),
+            label: "A".to_string(),
+            badge: None,
+            closable: true,
+            dirty: true,
+        };
+        let json = serde_json::to_string(&spec)?;
+        assert!(json.contains("\"closable\":true"));
+        assert!(json.contains("\"dirty\":true"));
+        assert_eq!(serde_json::from_str::<TabSpec>(&json)?, spec);
+
+        let legacy: TabSpec = serde_json::from_str(r#"{"id":"a","label":"A"}"#)?;
+        assert!(!legacy.closable);
+        assert!(!legacy.dirty);
+        Ok(())
     }
 }

@@ -12,6 +12,7 @@
 
 pub mod event;
 pub mod manifest;
+pub mod patch;
 pub mod permission;
 pub mod settings;
 pub mod view;
@@ -24,12 +25,13 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub use event::{UiEvent, UiEventError, MAX_WIDGET_PAYLOAD_BYTES};
 pub use manifest::{
     is_custom_icon_path, is_safe_relative_path, is_valid_bus_rule, is_valid_method_name,
-    is_valid_plugin_id, is_valid_version, CapabilitySpec, ManifestError, NavigationSpec,
-    PluginManifest, CUSTOM_ICON_EXTENSIONS, DEFAULT_ENTRY_FILE_NAME, MANIFEST_FILE_NAME,
-    MAX_CAPABILITIES, MAX_CAPABILITY_DESCRIPTION_LEN, MAX_CAPABILITY_TITLE_LEN,
+    is_valid_plugin_id, is_valid_sidecar_key, is_valid_version, CapabilitySpec, ManifestError,
+    NavigationSpec, PluginManifest, RuntimeTier, CUSTOM_ICON_EXTENSIONS, DEFAULT_ENTRY_FILE_NAME,
+    MANIFEST_FILE_NAME, MAX_CAPABILITIES, MAX_CAPABILITY_DESCRIPTION_LEN, MAX_CAPABILITY_TITLE_LEN,
     MAX_DESCRIPTION_LEN, MAX_ENTRY_PATH_LEN, MAX_MANIFEST_BYTES, MAX_METHOD_LEN, MAX_PLUGIN_ID_LEN,
-    MAX_PLUGIN_NAME_LEN, NAVIGATION_ORDER_RANGE,
+    MAX_PLUGIN_NAME_LEN, MAX_SIDECAR_KEY_LEN, NAVIGATION_ORDER_RANGE,
 };
+pub use patch::{apply_patches, ViewPatchOp};
 pub use permission::{bus_rule_matches, is_valid_http_domain, PermissionSpec};
 pub use settings::{
     is_valid_setting_key, is_valid_setting_path, SelectOption, SettingField, SettingValue,
@@ -40,10 +42,11 @@ pub use settings::{
 pub use view::{
     canvas_click_event, is_valid_node_id, AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken,
     ControlSize, DrawCmd, ListItem, Point, RadiusToken, SelectOption as ViewSelectOption, Spacing,
-    StackAlign, StackJustify, TabSpec, TextAlign, TextSize, TextStyle, TextWeight, TransitionKind,
-    TreeNode, ViewError, ViewNode, MAX_ACCORDION_ITEMS, MAX_AVATAR_SIZE, MAX_BREADCRUMB_ITEMS,
-    MAX_CANVAS_COMMANDS, MAX_CANVAS_DIMENSION, MAX_GRID_CHILDREN, MAX_GRID_COLUMNS,
-    MAX_LAYOUT_DIMENSION, MAX_NODE_ID_LEN, MAX_PAGINATION_PAGES, MAX_TABLE_CELL_LEN,
-    MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, MAX_TEXT_LEN, MAX_TREE_DEPTH, MAX_VIEW_DEPTH,
-    MAX_VIEW_SELECT_OPTIONS, MAX_WIDGET_PROPS_BYTES,
+    SplitDirection, StackAlign, StackJustify, TabSpec, TextAlign, TextSize, TextStyle, TextWeight,
+    TransitionKind, TreeNode, ViewError, ViewNode, MAX_ACCORDION_ITEMS, MAX_AVATAR_SIZE,
+    MAX_BREADCRUMB_ITEMS, MAX_CANVAS_COMMANDS, MAX_CANVAS_DIMENSION, MAX_GRID_CHILDREN,
+    MAX_GRID_COLUMNS, MAX_LAYOUT_DIMENSION, MAX_MENTION_ATTACHMENTS, MAX_MENTION_ATTACHMENT_LEN,
+    MAX_NODE_ID_LEN, MAX_PAGINATION_PAGES, MAX_TABLE_CELL_LEN, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS,
+    MAX_TEXT_LEN, MAX_TREE_DEPTH, MAX_VIEW_DEPTH, MAX_VIEW_SELECT_OPTIONS,
+    MAX_VIRTUAL_LIST_CHILDREN, MAX_WIDGET_PROPS_BYTES,
 };
