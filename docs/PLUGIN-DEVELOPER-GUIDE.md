@@ -17,7 +17,8 @@
 5. [声明式 UI](#5-声明式-ui)
 6. [宿主能力 API](#6-宿主能力-api)
 7. [打包、发版与上架官方市场](#7-打包发版与上架官方市场)
-8. [进阶参考与常见坑](#8-进阶参考与常见坑)
+8. [伴生进程与推流式 UI](#8-伴生进程与推流式-ui)
+9. [进阶参考与常见坑](#9-进阶参考与常见坑)
 
 ---
 
@@ -858,7 +859,7 @@ ui::clickable_box("notes.card.a", Spacing::Md, RadiusToken::Lg, ui::text("A.md")
 | --- | --- | --- |
 | `StackJustify` | `Start` / `Center` / `End` / `Between` | 堆叠容器主轴分布（默认 `Start`） |
 | `RadiusToken` | `None` / `Sm` / `Md` / `Lg` / `Full` | 圆角刻度（0 / 6 / 10 / 16 / 胶囊，默认 `Md`） |
-| `ControlSize` | `Sm` / `Md` / `Lg` | 控件高度（28 / 32 / 40px，默认 `Md`） |
+| `ControlSize` | `Sm` / `Md` / `Lg` | 控件高度（24 / 32 / 32px，默认 `Md`；`Lg` 只放大水平内边距，与宿主渲染层一致） |
 
 `Box` 的字段：`id: Option<String>`、`padding`、`radius`、`background`、`border`、`max_width`、`clickable`、`child`。`border` 有值时固定 1px；`max_width` 用来限制表单 / 阅读宽度（≤4096）。`clickable = false` 时 `id` 可以省略；一旦提供就参与全局唯一性校验。
 
@@ -1384,9 +1385,286 @@ python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review
 
 ---
 
-## 8. 进阶参考与常见坑
+## 8. 伴生进程与推流式 UI
 
-### 8.1 官方示例
+> 本章对应 PL-19，完整契约见 [`19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md`](./19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md)。
+>
+> **状态提醒**：协议层已落地——`runtime_tier` / `sidecar_entries`、四项高危权限、`ViewPatchOp` 与 `apply_patches`、`Split` 的拖拽字段、`TabSpec.closable` / `dirty`、`VirtualList`、`MentionInput` 与 6 个新事件都在 `melody-plugin-api` / `melody-plugin-sdk` 里。**还没接上的**是运行时与渲染层：sidecar 进程托管、NDJSON 传输、补丁的宿主应用、`code-view` / `diff-view` / `terminal` 三个原生槽。所以：清单字段与构造器今天就能写、能编译、能通过校验，但真正跑起来要等运行时接入。旧插件不受影响，一行都不用改。
+
+### 8.1 Sidecar 插件
+
+WASM 够用就别迁：只有**必须碰本机资源**的插件才需要 sidecar（PTY、常驻索引、本机端口、系统自动化）。
+
+**清单**
+
+```toml
+id = "melody.notes"
+name = "本地文档库"
+version = "1.3.0"
+entry = "plugin.wasm"        # 回退入口：本平台缺 sidecar 键时用它
+runtime_tier = "sidecar"     # 缺省 = "wasm"（写错字段名会被忽略，插件仍按 wasm 加载）
+
+[sidecar_entries]            # 逻辑名 → 包内相对路径；约定用 <os>-<arch> 命名
+macos-aarch64 = "bin/notes-macos-aarch64"
+windows-x86_64 = "bin/notes-windows-x86_64.exe"
+```
+
+```text
+melody.notes-1.3.0.zip
+├── plugin.toml
+├── plugin.wasm                  # 可选：降级入口
+├── bin/
+│   ├── notes-macos-aarch64
+│   └── notes-windows-x86_64.exe
+└── assets/icon.svg
+```
+
+**规则速记**
+
+- 键是**逻辑名**：3–64 字符，只含小写字母 / 数字 / `-` / `_`，且至少含一个 `-`（`worker` 不合法，`macos-aarch64`、`daemon-index` 合法）；键或值不合法 → 整份清单校验失败，不会静默忽略；
+- 约定按 `<os>-<arch>` 命名（`macos` / `windows` / `linux` × `aarch64` / `x86_64`），宿主据此挑当前平台的入口；本平台没有对应键 → 回退 `entry`；`entry` 也不是可执行文件 → 插件进入「异常」，错误信息会写缺哪个平台键；
+- 入口路径走与 `entry` 完全相同的校验：包内安全相对路径 → 非符号链接 → 普通文件 → ≤ 64 MiB → `canonicalize` 后仍在包内；
+- 宿主在 spawn 前会显式补 `0o755`（安装引擎不还原 zip 的权限位）；
+- 启动后 5 s 内必须发 `{"type":"ready","protocol":1}`，否则判定启动失败；
+- stdout **只走协议帧**（一行一个 JSON），日志一律 stderr，会出现在插件中心「错误详情」里；
+- 收到 `{"type":"shutdown"}` 后 2 s 内应退出，超时被强杀；没有 `background_daemon` 权限时宿主会连同子进程组一起终止。
+
+**最小主循环（Rust）**
+
+```rust
+use std::io::{BufRead, Write};
+
+fn main() -> std::io::Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    let mut state = State::default();
+
+    writeln!(stdout, r#"{{"type":"ready","protocol":1,"plugin_version":"1.3.0"}}"#)?;
+    stdout.flush()?;
+
+    for line in stdin.lock().lines() {
+        let frame: serde_json::Value = serde_json::from_str(&line?)?;
+        match frame["type"].as_str().unwrap_or_default() {
+            "init" => state.apply_init(&frame),
+            "render" => {
+                let view = state.render();
+                writeln!(stdout, r#"{{"type":"view","seq":{},"revision":0,"view":{}}}"#,
+                    frame["seq"], view)?;
+            }
+            "event" => {
+                if let Some(view) = state.dispatch(&frame["event"]) {
+                    writeln!(stdout, r#"{{"type":"view","revision":{},"view":{}}}"#,
+                        state.revision, view)?;
+                }
+            }
+            "shutdown" => break,
+            other => eprintln!("未知帧类型：{other}"),
+        }
+        stdout.flush()?;
+    }
+    Ok(())
+}
+```
+
+**宿主注入的环境变量**
+
+| 变量 | 说明 |
+| --- | --- |
+| `MELODY_PLUGIN_ID` | 插件 id |
+| `MELODY_CONFIG_DIR` | 配置根绝对路径（不要自己再猜路径） |
+| `MELODY_AUTHORIZED_DIRS` | 授权目录，平台路径分隔符连接（Unix `:` / Windows `;`）；**顺序不稳定**，别按索引取「第 0 个」 |
+| `MELODY_PLUGIN_DIR` | 插件包目录（定位 `assets/`） |
+| `MELODY_PROTOCOL_VERSION` | `1` |
+
+**四项高危权限**（已在 `PermissionSpec` 落地，默认全关，全部高风险；能力入口随运行时接入）：
+
+```toml
+[permissions]
+pty = true               # 开终端：以你的身份执行任意命令
+background_daemon = false # 关窗口后仍驻留
+local_server = false     # 本机监听端口（仅回环，不允许 0.0.0.0）
+os_automation = false    # AppleScript / PowerShell / 辅助功能
+```
+
+未授予时**不阻止插件加载**：调用对应能力返回 `permission_denied`，插件页里依赖它的功能自己降级；`terminal` 槽会显示「需要终端权限」。用户在插件中心撤销后立即生效。
+
+### 8.2 增量推流
+
+整树替换对「聊天流 / 日志 / 终端镜像」这类高频小改动太重。V3 允许按节点 id 提交补丁（`ViewPatchOp` 与 `apply_patches` 已落地，宿主应用随运行时接入）：
+
+```json
+{
+  "type": "patch",
+  "base_revision": 7,
+  "revision": 8,
+  "ops": [
+    { "op": "append_text", "id": "chat.input", "delta": "\n第 42 行" },
+    { "op": "insert_child", "parent_id": "chat.list", "index": 12, "node": { "type": "text", "content": "新消息" } },
+    { "op": "remove_node", "id": "chat.row.3" }
+  ]
+}
+```
+
+五种操作：
+
+| `op` | 字段 | 目标 |
+| --- | --- | --- |
+| `replace_node` | `id`、`node` | 任意带 id 的节点（根有 id 时也能整棵替换） |
+| `append_text` | `id`、`delta` | 带 id 且**有主文本字段**的节点：`Button.label`、`Badge.label`、`Alert.title`、`Card.title`、`Empty.title`、`Progress.label`、`Switch.label`、`Checkbox.label`、`Modal.title`、`Input.value`、`Textarea.value`、`MentionInput.value` |
+| `set_widget_props` | `id`、`props` | `Widget` 节点；**整块替换**，不合并 |
+| `insert_child` | `parent_id`、`index`、`node` | `VStack` / `HStack` / `Grid` / `VirtualList`（`index == len` 即追加） |
+| `remove_node` | `id` | 任意带 id 的非根节点（连子树一起删） |
+
+几条必须记住的规则：
+
+- **按 id 定位，不认路径**；`Text`、`VStack` 这类没有 id 的节点**定位不到**（`PatchNodeNotFound`）。想流式追加纯文本，别指望 `Text`：要么追加到 `Input` / `Textarea` / `MentionInput` 的 `value`，要么把内容作为 `VirtualList` 的子节点用 `insert_child` 加进去；
+- **原子性**（`apply_patches` 已实现）：在副本上依次应用，全部成功后再对**整棵树**跑一次 `validate()`；任一环节失败 → 原树一个字节都不变，返回类型化错误（`PatchNodeNotFound` / `PatchTypeMismatch` / `PatchIndexOutOfBounds` / `PatchCannotRemoveRoot` / `PatchTextTooLong`）。所以「补丁写错」永远不会把界面搞成半截；
+- **`append_text` 只有一条上限**：追加后目标字段 ≤ 16 Ki 字符（`MAX_TEXT_LEN`，按字符数不按字节），超了整批失败而不是静默截断——流式输出请自己裁旧行（先 `remove_node` 再追加）；
+- `base_revision` / `revision` / `resync` 是**传输层**的约定（宿主接入中）：补丁链断了就整树重发，别接着打补丁；`validate` 失败时宿主会给出节点类型与原因，照着改。
+
+宿主侧是「推流队列 + 唤醒 + 合批」：读取线程只把帧塞进有界队列并唤醒渲染线程，渲染线程每帧排空一次、合并连续补丁、只重绘一次。所以插件刷得再快也不会把宿主拖进逐帧重建，空闲时依旧 0% CPU。
+
+现状边界：`apply_patches` 已是可用的纯函数（`melody_plugin_sdk::apply_patches`），但宿主渲染层与 `dispatch` 的返回值还只支持整树——「把补丁交给宿主」这一步随运行时接入。sidecar 与 WASM 的区别在于：sidecar **不用等请求**就能推。
+
+什么时候别用补丁：切页面、换 tab 内容、结构大改——整树一次发完更省心，也更不容易撞上「补丁链断掉 → resync」。
+
+### 8.3 UI V3 组件
+
+四项新能力，全部**向后兼容**（旧 JSON 缺字段落到 V2 行为）：
+
+**`Split`：可拖拽分栏**
+
+```rust
+use melody_plugin_sdk::{ui, SplitDirection};
+
+// 固定比例（不可拖拽）：行为与 V2 一致
+ui::split(SplitDirection::Horizontal, 0.3, sidebar, content);
+
+// 可拖拽：id 必填且全局唯一，松手回传 UiEvent::SplitResized
+ui::split_resizable(
+    "notes.split",
+    SplitDirection::Horizontal,          // 或 Vertical（上下分栏）
+    0.3,                                 // 0.05..=0.95
+    ui::list("notes.docs", self.items()), // 左：文档列表
+    self.render_preview(),                // 右：预览
+);
+```
+
+`SplitResized { id, ratio }` 在**拖拽结束**时回传一次（拖动过程宿主只改本地视觉位置，不发事件）；事件里的 `ratio` 校验范围是 `0.0..=1.0`，但回写时 `ratio` 必须落在 `0.05..=0.95`，否则整树校验失败。`resizable = false` 时不发事件。
+
+**`Tabs`：可关闭 + 未保存标记**（按标签控制，不是整个 `Tabs`）
+
+```rust
+ViewNode::Tabs {
+    id: "notes.tabs".into(),
+    tabs: self.open_docs.iter().map(|doc| TabSpec {
+        id: doc.tab_id.clone(),
+        label: doc.title.clone(),
+        badge: None,
+        closable: !doc.pinned,     // V3：这一页显示关闭按钮
+        dirty: doc.unsaved,        // V3：这一页画未保存圆点
+    }).collect(),
+    selected: self.active_tab.clone(),
+}
+```
+
+收到 `UiEvent::TabClosed { id, tab_id }` 后自己移除标签并决定是否切到相邻页；要「未保存确认」就弹自己的 `Modal`（`dirty = true` 时宿主不会替你弹框）。注意：删到 0 个标签的话，下一帧 `Tabs` 会因为「至少一个标签页」校验失败——记得换成 `Empty` 或至少留一页。
+
+**`VirtualList`：长列表容器**
+
+```rust
+// 子节点就是普通 ViewNode；宿主只布局可视区。≤ 2000 个子节点
+ui::virtual_list(
+    "chat.list",
+    true,                 // stick_to_bottom：贴底跟随新内容
+    self.messages.iter().map(|m| ui::text(m.render())).collect(),
+);
+```
+
+用户主动上滚时**停止**贴底（保留阅读位置），滚回底部才恢复——别在用户读历史时把他弹回最新。本版不新增滚动事件；「滚到顶加载更多」用子节点里的按钮或哨兵节点自己处理。
+
+**`MentionInput`：`@` 提及输入框**
+
+```rust
+use melody_plugin_sdk::{ui, ViewSelectOption};
+
+ui::mention_input(
+    "chat.composer",
+    self.draft.clone(),
+    Some("输入消息，@ 提及文档"),
+    self.attachments.clone(),   // Vec<String>，如 "file:a.md"；≤ 16 条、每条 ≤ 512 字符
+    self.mentions.clone(),      // Vec<ViewSelectOption>；≤ 64 项，rules 同 Select.options
+    true,                       // submit_on_enter
+    self.streaming,             // busy：只读 + 发送键变「停止」
+);
+```
+
+四个事件与触发时机：
+
+| 事件 | 什么时候来 | 你该做什么 |
+| --- | --- | --- |
+| `MentionQuery { id, trigger, query }` | 光标前的触发符（默认 `@`）之后，`query` 每次变化（含空串）。`trigger` 是触发字符，`query` ≤ 1024 字符 | 查候选，回写 `suggestions` |
+| `MentionSelected { id, value }` | 用户点选 / 回车选中候选；`value` 是候选项的 `SelectOption.value` | 按 `value` 补元数据；宿主已把 label 插进正文 |
+| `ComposerSubmitted { id, value }` | Enter（`submit_on_enter`）或点发送；`busy` 时不触发 | 发消息，然后回写 `value: ""` |
+| `ComposerCancelled { id }` | 候选未开时按 Esc，或 `busy` 时点「停止」 | 中断请求 / 决定是否清空草稿 |
+
+Esc 是两级的：候选打开时只关候选（不发事件），否则才算取消——用户不会因为想关候选而丢草稿。事件里不带附件列表，提交时以节点当前的 `attachments` 为准。
+
+**三个新原生槽**（`Widget`；注册表机制与 `markdown-preview` / `code-block` 完全一致，SDK 暂无通用构造器，直接构造 `ViewNode::Widget`）
+
+```rust
+use melody_plugin_sdk::ViewNode;
+
+// 代码视图：行号 + 语法高亮 + 选中行「加入对话」
+ViewNode::Widget {
+    kind: "code-view".into(),
+    id: "chat.code".into(),
+    props: serde_json::json!({
+        "code": snippet,              // 受 props 64 KiB 上限约束
+        "language": "rust",
+        "filename": "src/main.rs",
+        "start_line": 120,
+        "highlight_lines": [122, 123],
+    }),
+};
+
+// 差异视图：Unified / Side-by-Side，冲突块三选一
+ViewNode::Widget {
+    kind: "diff-view".into(),
+    id: "notes.diff".into(),
+    props: serde_json::json!({
+        "old": old_text, "new": new_text,
+        "layout": "side_by_side",
+        "conflicts": [{ "id": "h1", "ours": "…", "theirs": "…" }],
+    }),
+};
+
+// 终端：宿主直连 PTY，字节流不经过视图树
+ViewNode::Widget {
+    kind: "terminal".into(),
+    id: "notes.term".into(),
+    props: serde_json::json!({
+        "session_id": session_id,     // 由 host:pty 创建；需要 pty 权限
+        "cols": 120, "rows": 32,
+    }),
+};
+```
+
+| 槽 | 事件（`WidgetEvent.event`） | payload |
+| --- | --- | --- |
+| `code-view` | `add_to_chat` | `{ start_line, end_line, text, truncated }` |
+| `code-view` | `copy` | `{ start_line, end_line }` |
+| `diff-view` | `resolve_hunk` | `{ hunk_id, choice: "ours" / "theirs" / "both" }` |
+| `terminal` | `input` | `{ data: "<base64>" }`（每帧最多一条，≤ 8 KiB） |
+| `terminal` | `resize` | `{ cols, rows }` |
+
+未注册的 `kind` 仍按现状降级成提示卡；`payload` ≤ 64 KiB；白名单外的事件会被宿主丢弃并记错误。
+
+---
+
+## 9. 进阶参考与常见坑
+
+### 9.1 官方示例
 
 | 示例 | 位置 | 演示内容 |
 | --- | --- | --- |
@@ -1394,7 +1672,7 @@ python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review
 | 联动助手 | 本仓库 `plugins/example-assistant` | `host:bus` 动态发现并调用其他插件的能力 |
 | 独立插件仓库 | <https://github.com/Lhy723/melody-plugin-notes> | 单插件独立仓库、GitHub Actions 发版、上架官方市场 |
 
-### 8.2 深入规范
+### 9.2 深入规范
 
 - [`12-PLUGIN-SYSTEM-SPEC.md`](./12-PLUGIN-SYSTEM-SPEC.md) — 微内核架构、协议底座与 SDK 设计
 - [`13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md`](./13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md) — `ViewNode::Page` 布局所有权与树/列表选中态
@@ -1402,9 +1680,10 @@ python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review
 - [`15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md`](./15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md) — 插件中心与市场索引协议
 - [`16-MARKETPLACE-INSTALL-SPEC.md`](./16-MARKETPLACE-INSTALL-SPEC.md) — 一键安装 / 更新 / 卸载与解压安全
 - [`18-PLUGIN-UI-V2-SPEC.md`](./18-PLUGIN-UI-V2-SPEC.md) — 插件 UI 与动效协议 V2：布局原语、业务组件与声明式动效
+- [`19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md`](./19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md) — 伴生进程、增量推流与 UI V3：运行形态分级、四项高危权限、`ViewPatchOp`、原生槽
 - [`../README.md`](../README.md) — 宿主构建、测试与打包命令
 
-### 8.3 常见坑
+### 9.3 常见坑
 
 1. **`render` 里做重 I/O**：`render` 在启动 / 热重载时调用，负责产出初始视图；之后界面由你返回的视图树驱动（事件里返回 `Some(view)` 才替换，`None` 表示保持不变）。磁盘/总线操作放到 `on_start`、`dispatch`、`invoke` 里，`render` 只读状态。
 2. **写死 `root = 0`**：用户换授权目录后会读写到旧根，务必用 `host::fs::root_index`。
