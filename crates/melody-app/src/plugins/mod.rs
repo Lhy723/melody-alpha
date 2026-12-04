@@ -32,3 +32,4 @@ pub mod renderer;
 pub mod split_view;
 pub mod tabs_bar;
 pub mod virtual_list;
+pub mod widgets;

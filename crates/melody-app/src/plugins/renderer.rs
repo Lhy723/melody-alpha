@@ -132,6 +132,8 @@ pub struct TokenPalette {
     pub danger: Hsla,
     /// 卡片 / 面板背景。
     pub surface: Hsla,
+    /// 窗口 / 终端底色（终端槽的行底色用它，保证与整窗主题一致）。
+    pub background: Hsla,
 }
 
 impl TokenPalette {
@@ -149,6 +151,7 @@ impl TokenPalette {
             warning: theme.warning,
             danger: theme.danger,
             surface: theme.muted,
+            background: theme.background,
         }
     }
 
@@ -281,6 +284,12 @@ pub enum WidgetKind {
     MarkdownPreview,
     /// 等宽代码块 + 复制按钮。
     CodeBlock,
+    /// 带行号 / 高亮 / 行选择的代码视图（PL-19）。
+    CodeView,
+    /// unified diff 视图（PL-19）。
+    DiffView,
+    /// 终端（`alacritty_terminal` VT 解析，PL-19）。
+    Terminal,
 }
 
 impl WidgetKind {
@@ -289,6 +298,9 @@ impl WidgetKind {
         match self {
             Self::MarkdownPreview => "markdown-preview",
             Self::CodeBlock => "code-block",
+            Self::CodeView => "code-view",
+            Self::DiffView => "diff-view",
+            Self::Terminal => "terminal",
         }
     }
 
@@ -297,14 +309,23 @@ impl WidgetKind {
         match self {
             Self::MarkdownPreview => "Markdown 预览",
             Self::CodeBlock => "代码块",
+            Self::CodeView => "代码视图",
+            Self::DiffView => "差异视图",
+            Self::Terminal => "终端",
         }
     }
 
     /// 从协议字符串解析。
     pub fn from_id(id: &str) -> Option<Self> {
-        [Self::MarkdownPreview, Self::CodeBlock]
-            .into_iter()
-            .find(|kind| kind.id() == id)
+        [
+            Self::MarkdownPreview,
+            Self::CodeBlock,
+            Self::CodeView,
+            Self::DiffView,
+            Self::Terminal,
+        ]
+        .into_iter()
+        .find(|kind| kind.id() == id)
     }
 }
 
@@ -341,7 +362,7 @@ impl Default for WidgetRegistry {
 }
 
 impl WidgetRegistry {
-    /// 首批内置槽：`markdown-preview` 与 `code-block`。
+    /// 内置槽：Markdown / 代码块 / 代码视图 / 差异视图 / 终端。
     pub fn builtin() -> Self {
         let entries = [
             WidgetEntry {
@@ -357,6 +378,27 @@ impl WidgetRegistry {
                 description: "等宽代码块，带语言标签与一键复制",
                 required_props: &["code"],
                 optional_props: &["language", "title"],
+            },
+            WidgetEntry {
+                kind: WidgetKind::CodeView,
+                title: WidgetKind::CodeView.title(),
+                description: "带行号、轻量高亮与行选择的只读代码视图（选中可加入对话）",
+                required_props: &["code"],
+                optional_props: &["language", "path", "start_line", "selected"],
+            },
+            WidgetEntry {
+                kind: WidgetKind::DiffView,
+                title: WidgetKind::DiffView.title(),
+                description: "unified / 左右对照的差异视图，冲突块可逐块裁决",
+                required_props: &["diff"],
+                optional_props: &["path", "mode"],
+            },
+            WidgetEntry {
+                kind: WidgetKind::Terminal,
+                title: WidgetKind::Terminal.title(),
+                description: "终端网格（VT 解析旁路进程推流），支持键盘输入与回滚",
+                required_props: &["pane_id"],
+                optional_props: &["title", "cols", "rows"],
             },
         ];
         Self {
@@ -374,7 +416,7 @@ impl WidgetRegistry {
 
     /// 全部声明（按 `kind` 排序）。
     ///
-    /// 界面只按 `kind` 查单个组件，整体枚举目前由单测用来钉住「首批两个槽位」。
+    /// 界面只按 `kind` 查单个组件，整体枚举目前由单测用来钉住内置槽位清单。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn entries(&self) -> impl Iterator<Item = &WidgetEntry> {
         self.entries.values()
@@ -398,6 +440,12 @@ pub enum WidgetProps {
         /// 语言标签。
         language: Option<String>,
     },
+    /// 代码视图参数。
+    CodeView(crate::plugins::widgets::code_view::CodeViewProps),
+    /// 差异视图参数。
+    DiffView(crate::plugins::widgets::diff_view::DiffViewProps),
+    /// 终端参数。
+    Terminal(crate::plugins::widgets::terminal::TerminalProps),
 }
 
 /// Widget 参数错误。
@@ -430,6 +478,22 @@ pub enum WidgetError {
         /// 期望类型。
         expected: &'static str,
     },
+    /// 字段体积超限。
+    #[error("组件 `{kind}` 的字段 `{prop}` 超过 {limit} 字节上限")]
+    PropTooLarge {
+        /// 组件类型。
+        kind: String,
+        /// 字段名。
+        prop: &'static str,
+        /// 上限（字节）。
+        limit: usize,
+    },
+    /// 宿主认识这个组件类型，但注册表里没有（插件停用 / 宿主版本过低）。
+    #[error("宿主未启用原生组件 `{kind}`：插件可能已停用，或宿主版本过低")]
+    Unregistered {
+        /// 组件类型。
+        kind: String,
+    },
 }
 
 /// 按注册表解析并校验 Widget 参数。
@@ -439,9 +503,12 @@ pub fn parse_widget_props(
     props: &serde_json::Value,
 ) -> Result<WidgetProps, WidgetError> {
     WidgetKind::from_id(kind).ok_or_else(|| WidgetError::UnknownKind(kind.to_string()))?;
+    // 类型认识但注册表里没有：插件停用 / 宿主版本过低，给中文占位。
     let entry = registry
         .get(kind)
-        .ok_or_else(|| WidgetError::UnknownKind(kind.to_string()))?;
+        .ok_or_else(|| WidgetError::Unregistered {
+            kind: kind.to_string(),
+        })?;
     let map = props.as_object().ok_or_else(|| WidgetError::NotObject {
         kind: kind.to_string(),
     })?;
@@ -502,6 +569,15 @@ pub fn parse_widget_props(
                 code: code.to_string(),
                 language,
             })
+        }
+        WidgetKind::CodeView => {
+            crate::plugins::widgets::code_view::parse_props(kind, map).map(WidgetProps::CodeView)
+        }
+        WidgetKind::DiffView => {
+            crate::plugins::widgets::diff_view::parse_props(kind, map).map(WidgetProps::DiffView)
+        }
+        WidgetKind::Terminal => {
+            crate::plugins::widgets::terminal::parse_props(kind, map).map(WidgetProps::Terminal)
         }
     }
 }
@@ -1183,6 +1259,11 @@ pub struct PluginViewState {
     virtual_scrolls: VirtualScrollCache,
     /// 过渡代次全局自增：只在某个位置的 `key` 真正变化时递增。
     generation: u64,
+    /// 三个新原生槽（`code-view` / `diff-view` / `terminal`）的跨帧状态。
+    ///
+    /// 用 `Rc<RefCell<_>>` 是因为渲染出来的鼠标 / 键盘闭包是 `'static` 的，
+    /// 必须和渲染函数共享同一份运行时；帧开始 / 结束时由本结构统一驱动。
+    widgets: crate::plugins::widgets::WidgetRuntimeHandle,
 }
 
 impl std::fmt::Debug for PluginViewState {
@@ -1194,6 +1275,7 @@ impl std::fmt::Debug for PluginViewState {
             .field("splits", &self.splits.len())
             .field("virtual_scrolls", &self.virtual_scrolls.len())
             .field("generation", &self.generation)
+            .field("widgets", &self.widgets.borrow())
             .finish_non_exhaustive()
     }
 }
@@ -1210,6 +1292,8 @@ impl PluginViewState {
         self.transitions.clear();
         self.splits.clear();
         self.virtual_scrolls.clear();
+        // 终端 `Term`、行选择、待发送输入一并释放：插件停用后不再有消费者。
+        self.widgets.borrow_mut().clear();
         if let Some(drag) = self.split_drag.borrow_mut().take() {
             tracing::debug!(key = %drag.key, "插件停用，丢弃进行中的分栏拖拽");
         }
@@ -1217,6 +1301,7 @@ impl PluginViewState {
 
     /// 标记新一帧开始：所有条目先视为「本帧未出现」。
     pub fn begin_frame(&mut self) {
+        self.widgets.borrow_mut().begin_frame();
         for entry in self.presences.values_mut() {
             entry.seen = false;
         }
@@ -1235,6 +1320,17 @@ impl PluginViewState {
         self.transitions.retain(|_, entry| entry.seen);
         self.splits.retain(|_, entry| entry.seen);
         self.virtual_scrolls.end_frame();
+        self.widgets.borrow_mut().end_frame();
+    }
+
+    /// 三个新原生槽的共享运行时句柄。
+    pub fn widgets(&self) -> crate::plugins::widgets::WidgetRuntimeHandle {
+        self.widgets.clone()
+    }
+
+    /// 是否有终端面板持有焦点（页面据此决定要不要挂光标闪烁任务）。
+    pub fn any_terminal_focused(&self, window: &Window) -> bool {
+        self.widgets.borrow().any_terminal_focused(window)
     }
 
     /// 取（或建）一个分栏节点的比例缓存，并同步插件声明值。
@@ -1396,6 +1492,14 @@ pub trait PluginViewHost {
     /// 默认返回 `None`：不缓存这些状态的调用方（测试替身 / 设置页预览）走
     /// 无状态渲染路径，不影响任何控件实体。
     fn view_state_mut(&mut self) -> Option<&mut PluginViewState> {
+        None
+    }
+
+    /// 三个新原生槽（`code-view` / `diff-view` / `terminal`）的共享运行时。
+    ///
+    /// 默认返回 `None`：测试替身 / 设置页预览没有跨帧状态，槽会渲染一条
+    /// 中文提示而不是假装可交互。
+    fn widget_state(&mut self) -> Option<crate::plugins::widgets::WidgetRuntimeHandle> {
         None
     }
 
@@ -2115,7 +2219,9 @@ pub(crate) fn render_view_at(
                 None => render_view_at(content, &child_path(path, 0), ctx, host, window, cx),
             }
         }
-        ViewNode::Widget { kind, id, props } => render_widget(kind, id, props, ctx),
+        ViewNode::Widget { kind, id, props } => {
+            render_widget(kind, id, props, ctx, host, window, cx)
+        }
         ViewNode::Canvas {
             id,
             width,
@@ -2812,6 +2918,9 @@ fn render_widget(
     id: &str,
     props: &serde_json::Value,
     ctx: &ViewRenderContext<'_>,
+    host: &mut dyn PluginViewHost,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     match parse_widget_props(ctx.registry, kind, props) {
         Ok(WidgetProps::MarkdownPreview { markdown, wrap }) => {
@@ -2820,27 +2929,46 @@ fn render_widget(
         Ok(WidgetProps::CodeBlock { code, language }) => {
             render_code_block(id, &code, language.as_deref(), ctx)
         }
+        Ok(WidgetProps::CodeView(code)) => {
+            let runtime = host.widget_state();
+            crate::plugins::widgets::code_view::render(&code, id, ctx, runtime.as_ref())
+        }
+        Ok(WidgetProps::DiffView(diff)) => {
+            let runtime = host.widget_state();
+            crate::plugins::widgets::diff_view::render(&diff, id, ctx, runtime.as_ref())
+        }
+        Ok(WidgetProps::Terminal(term)) => {
+            let runtime = host.widget_state();
+            crate::plugins::widgets::terminal::render(&term, id, ctx, runtime.as_ref(), window, cx)
+        }
         Err(error) => {
             tracing::warn!(kind = %kind, %error, "插件请求了无法渲染的原生组件");
-            let palette = &ctx.palette;
-            v_flex()
-                .w_full()
-                .gap(px(Spacing::Xs.value()))
-                .p(px(Spacing::Sm.value()))
-                .rounded(CONTROL_RADIUS)
-                .border_1()
-                .border_color(palette.warning.alpha(0.4))
-                .bg(palette.warning.alpha(0.08))
-                .child(
-                    div()
-                        .text_size(px(TextSize::Sm.value()))
-                        .text_color(palette.warning)
-                        .child(error.to_string()),
-                )
-                .into_any_element()
+            render_widget_placeholder(error.to_string(), &ctx.palette)
         }
     }
 }
+
+/// 原生组件的错误 / 未注册占位（中文提示，语义色）。
+pub fn render_widget_placeholder(message: String, palette: &TokenPalette) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap(px(Spacing::Xs.value()))
+        .p(px(Spacing::Sm.value()))
+        .rounded(CONTROL_RADIUS)
+        .border_1()
+        .border_color(palette.warning.alpha(0.4))
+        .bg(palette.warning.alpha(0.08))
+        .child(
+            div()
+                .text_size(px(TextSize::Sm.value()))
+                .text_color(palette.warning)
+                .child(message),
+        )
+        .into_any_element()
+}
+
+/// 三个新槽共用的跨帧运行时句柄（页面缓存 ↔ 渲染器共享）。
+pub type WidgetRuntimeHandle = Rc<RefCell<crate::plugins::widgets::WidgetRuntime>>;
 
 fn render_markdown(markdown: &str, wrap: bool, ctx: &ViewRenderContext<'_>) -> AnyElement {
     render_markdown_blocks(markdown, wrap, &ctx.palette)
@@ -3433,6 +3561,7 @@ mod tests {
             warning: gpui_kit::hsla(0.6, 0.5, 0.5, 1.0),
             danger: gpui_kit::hsla(0.7, 0.5, 0.5, 1.0),
             surface: gpui_kit::hsla(0.8, 0.5, 0.5, 1.0),
+            background: gpui_kit::hsla(0.9, 0.5, 0.5, 1.0),
         }
     }
 
@@ -3528,6 +3657,11 @@ mod tests {
             include_str!("tabs_bar.rs"),
             include_str!("virtual_list.rs"),
             include_str!("mention_input.rs"),
+            // PL-19 三个新原生槽：代码视图 / 差异视图 / 终端。
+            include_str!("widgets/mod.rs"),
+            include_str!("widgets/code_view.rs"),
+            include_str!("widgets/diff_view.rs"),
+            include_str!("widgets/terminal.rs"),
             // Icon Rail 的 `...` 浮层菜单：与插件渲染层同一套颜色纪律。
             include_str!("../shell/rail_menu.rs"),
         ];
@@ -3547,10 +3681,25 @@ mod tests {
     #[test]
     fn widget_registry_ships_markdown_and_code_block() {
         let registry = WidgetRegistry::builtin();
-        assert_eq!(registry.entries().count(), 2);
+        assert_eq!(registry.entries().count(), 5);
         assert!(registry.get("markdown-preview").is_some());
         assert!(registry.get("code-block").is_some());
+        // PL-19 的三个新槽。
+        for (kind, required) in [
+            ("code-view", "code"),
+            ("diff-view", "diff"),
+            ("terminal", "pane_id"),
+        ] {
+            let entry = registry
+                .get(kind)
+                .unwrap_or_else(|| panic!("必须内置 {kind}"));
+            assert_eq!(entry.kind.id(), kind);
+            assert!(entry.required_props.contains(&required));
+        }
         assert!(registry.get("markdown-editor").is_none());
+        assert_eq!(WidgetKind::from_id("code-view"), Some(WidgetKind::CodeView));
+        assert_eq!(WidgetKind::from_id("diff-view"), Some(WidgetKind::DiffView));
+        assert_eq!(WidgetKind::from_id("terminal"), Some(WidgetKind::Terminal));
 
         let markdown = registry
             .get("markdown-preview")
@@ -3626,6 +3775,49 @@ mod tests {
                 language: Some("rust".to_string()),
             })
         );
+        // 三个新槽：缺必填字段 / 类型错误的错误分类与占位文案。
+        assert!(matches!(
+            parse_widget_props(&registry, "code-view", &serde_json::json!({})),
+            Err(WidgetError::MissingProp { .. })
+        ));
+        assert!(matches!(
+            parse_widget_props(
+                &registry,
+                "code-view",
+                &serde_json::json!({ "code": "x", "selected": [1] })
+            ),
+            Err(WidgetError::InvalidProp {
+                prop: "selected",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_widget_props(
+                &registry,
+                "diff-view",
+                &serde_json::json!({ "diff": "x", "mode": "triple" })
+            ),
+            Err(WidgetError::InvalidProp { prop: "mode", .. })
+        ));
+        assert!(matches!(
+            parse_widget_props(&registry, "terminal", &serde_json::json!({ "pane_id": "" })),
+            Err(WidgetError::InvalidProp {
+                prop: "pane_id",
+                ..
+            })
+        ));
+        // 类型认识但注册表里没有 → 中文「未启用」占位。
+        let empty = WidgetRegistry {
+            entries: Default::default(),
+        };
+        let unregistered =
+            parse_widget_props(&empty, "terminal", &serde_json::json!({ "pane_id": "a:b" }));
+        match unregistered {
+            Err(error @ WidgetError::Unregistered { .. }) => {
+                assert!(error.to_string().contains("宿主未启用原生组件"));
+            }
+            other => panic!("必须报 Unregistered，实际：{other:?}"),
+        }
     }
 
     #[test]

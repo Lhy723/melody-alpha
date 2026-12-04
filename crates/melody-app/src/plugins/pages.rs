@@ -755,6 +755,11 @@ impl PluginCenter {
                 if bytes.is_empty() {
                     continue;
                 }
+                if !pane_belongs_to(plugin_id, &pane_id) {
+                    // 面板 id 不是这个插件报的：拒绝写入，防止跨插件投毒。
+                    tracing::warn!(plugin = %plugin_id, %pane_id, "丢弃归属不符的终端推流");
+                    continue;
+                }
                 let buffer = self.terminal_output.entry(pane_id).or_default();
                 buffer.extend_from_slice(&bytes);
                 // 终端转录只保留最近 256 KiB：没有终端面板消费时也不无限增长。
@@ -780,15 +785,13 @@ impl PluginCenter {
     }
 
     /// 取走某个终端面板的积压字节（终端控件渲染时消费）。
-    #[allow(dead_code)]
     pub fn drain_terminal_output(&mut self, pane_id: &str) -> Vec<u8> {
         self.terminal_output.remove(pane_id).unwrap_or_default()
     }
 
     /// 向终端面板写用户输入（转发给旁路进程）。
     ///
-    /// 由后续的原生 terminal 槽调用；当前先作为宿主集成入口保留并单测覆盖。
-    #[allow(dead_code)]
+    /// 面板 id 必须是 `<plugin_id>:<local>`：不属于该插件时直接拒绝。
     pub fn send_terminal_input(
         &mut self,
         plugin_id: &str,
@@ -796,6 +799,12 @@ impl PluginCenter {
         bytes: &[u8],
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !pane_belongs_to(plugin_id, pane_id) {
+            let message = format!("终端面板 `{pane_id}` 不属于插件 `{plugin_id}`，已拒绝");
+            self.last_error = Some(message.clone());
+            cx.notify();
+            return Err(message);
+        }
         let result = self
             .host
             .send_terminal_input(plugin_id, pane_id, bytes)
@@ -808,7 +817,6 @@ impl PluginCenter {
     }
 
     /// 通知终端面板尺寸变化（转发给旁路进程）。
-    #[allow(dead_code)]
     pub fn resize_terminal(
         &mut self,
         plugin_id: &str,
@@ -817,6 +825,12 @@ impl PluginCenter {
         rows: u16,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !pane_belongs_to(plugin_id, pane_id) {
+            let message = format!("终端面板 `{pane_id}` 不属于插件 `{plugin_id}`，已拒绝");
+            self.last_error = Some(message.clone());
+            cx.notify();
+            return Err(message);
+        }
         let result = self
             .host
             .resize_terminal(plugin_id, pane_id, cols, rows)
@@ -1455,6 +1469,102 @@ impl PluginInputCache {
     }
 }
 
+/// 终端面板 id 是否属于某个插件（`<plugin_id>:<local>`）。
+///
+/// 面板 id 由插件自己上报；不校验前缀的话，插件可以拿着别的插件的面板 id
+/// 往对方进程里写字节（跨插件越权），或者把推流字节灌进别人的终端。
+pub(crate) fn pane_belongs_to(plugin_id: &str, pane_id: &str) -> bool {
+    !plugin_id.is_empty()
+        && pane_id
+            .strip_prefix(plugin_id)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// 终端：把插件中心里按面板缓冲的推流字节转存进槽运行时。
+///
+/// 只取「已挂载」的面板：还没渲染出来的面板不在这里消费，等它第一帧
+/// 挂载之后再取，字节不会丢。
+fn pump_widget_terminal_output(
+    cache: &mut PluginInputCache,
+    center: &Entity<PluginCenter>,
+    cx: &mut App,
+) {
+    let panes = {
+        let widgets = cache.view_state.widgets();
+        let widgets = widgets.borrow();
+        widgets.mounted_panes()
+    };
+    if panes.is_empty() {
+        return;
+    }
+    for pane_id in panes {
+        let bytes = center.update(cx, |center, _| center.drain_terminal_output(&pane_id));
+        if !bytes.is_empty() {
+            cache
+                .view_state
+                .widgets()
+                .borrow_mut()
+                .push_output(&pane_id, &bytes);
+        }
+    }
+}
+
+/// 终端：把渲染期间入队的键盘输入 / 尺寸变化转交给插件中心。
+///
+/// 用 `defer_in` 放到本帧渲染之后执行：渲染期间不跨实体 `update`。
+fn flush_widget_terminal_outbox<T: 'static>(
+    cache: &mut PluginInputCache,
+    center: &Entity<PluginCenter>,
+    plugin_id: &str,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let outbox = cache.view_state.widgets().borrow_mut().take_outbox();
+    if outbox.is_empty() {
+        return;
+    }
+    let center = center.clone();
+    let plugin_id = plugin_id.to_string();
+    cx.defer_in(window, move |_this, _window, cx| {
+        for item in outbox {
+            match item {
+                crate::plugins::widgets::TerminalOutbound::Input { pane_id, bytes } => {
+                    center.update(cx, |center, cx| {
+                        if let Err(error) =
+                            center.send_terminal_input(&plugin_id, &pane_id, &bytes, cx)
+                        {
+                            tracing::warn!(
+                                plugin = %plugin_id,
+                                %pane_id,
+                                %error,
+                                "终端输入回传失败"
+                            );
+                        }
+                    });
+                }
+                crate::plugins::widgets::TerminalOutbound::Resize {
+                    pane_id,
+                    cols,
+                    rows,
+                } => {
+                    center.update(cx, |center, cx| {
+                        if let Err(error) =
+                            center.resize_terminal(&plugin_id, &pane_id, cols, rows, cx)
+                        {
+                            tracing::warn!(
+                                plugin = %plugin_id,
+                                %pane_id,
+                                %error,
+                                "终端尺寸同步失败"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // 插件页面（主卡片）
 // ---------------------------------------------------------------------------
@@ -1467,6 +1577,8 @@ pub struct PluginPageView {
     cache: PluginInputCache,
     /// 上一次渲染时的插件中心代次（启停 / 重载 / 重扫会 bump）。
     last_revision: u64,
+    /// 终端光标闪烁任务：只在「终端有焦点且开启动效」时挂一个自终止循环。
+    blink_task: Option<Task<()>>,
     _center_observation: Subscription,
 }
 
@@ -1486,6 +1598,7 @@ impl PluginPageView {
             center,
             registry,
             last_revision: 0,
+            blink_task: None,
             _center_observation: observation,
         }
     }
@@ -1510,6 +1623,49 @@ impl PluginPageView {
             self.cache.clear_view_cache();
             self.last_revision = revision;
         }
+    }
+
+    /// 终端：把插件中心里按面板缓冲的推流字节转存进槽运行时。
+    fn pump_terminal_output(&mut self, cx: &mut App) {
+        pump_widget_terminal_output(&mut self.cache, &self.center, cx);
+    }
+
+    /// 终端：把渲染期间入队的键盘输入 / 尺寸变化转交给插件中心。
+    fn flush_terminal_outbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        flush_widget_terminal_outbox(&mut self.cache, &self.center, &self.plugin_id, window, cx);
+    }
+
+    /// 终端：光标闪烁。
+    ///
+    /// 只在「有终端焦点 + 未开启 reduce_motion」时挂一个 520ms 的自终止循环；
+    /// 焦点离开或视图卸载后循环自己退出。
+    fn ensure_terminal_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self
+            .blink_task
+            .as_ref()
+            .is_some_and(|task| !task.is_ready())
+        {
+            return;
+        }
+        let motion_enabled = !self.center.read(cx).reduce_motion(cx);
+        if !motion_enabled || !self.cache.view_state.any_terminal_focused(window) {
+            return;
+        }
+        let widgets = self.cache.view_state.widgets();
+        self.blink_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(520))
+                .await;
+            let widgets = widgets.clone();
+            let keep = this.update_in(cx, |view, window, cx| {
+                widgets.borrow_mut().toggle_blink();
+                cx.notify();
+                view.cache.view_state.any_terminal_focused(window)
+            });
+            if !matches!(keep, Ok(true)) {
+                break;
+            }
+        }));
     }
 }
 
@@ -1574,6 +1730,10 @@ impl PluginViewHost for PluginPageView {
         Some(&mut self.cache.view_state)
     }
 
+    fn widget_state(&mut self) -> Option<crate::plugins::widgets::WidgetRuntimeHandle> {
+        Some(self.cache.view_state.widgets())
+    }
+
     fn presence_frame(
         &mut self,
         node_id: &str,
@@ -1635,6 +1795,8 @@ impl Render for PluginPageView {
         if view.is_none() {
             self.cache.clear_view_cache();
         }
+        // 终端推流：渲染前把积压字节交给槽运行时（已挂载的面板才消费）。
+        self.pump_terminal_output(cx);
         let palette = palette_from_app(cx);
         // 注册表很小（首批两个槽），复制一份让 `ctx` 与 `&mut self`（输入框缓存）
         // 不再互相借用。
@@ -1656,6 +1818,9 @@ impl Render for PluginPageView {
             .map(|view| split_page(view).1.clone())
             .unwrap_or_else(|| ViewNode::text("插件尚未产生视图"));
         let body = render_view(&content_view, &ctx, self, window, cx);
+        // 终端：键盘输入 / 尺寸变化在渲染结束后回传，光标闪烁只在有焦点时挂任务。
+        self.flush_terminal_outbox(window, cx);
+        self.ensure_terminal_blink(window, cx);
         let body = animated_enter_flow(
             transition_id("plugin-page", &self.plugin_id, revision),
             motion_enabled,
@@ -1811,6 +1976,16 @@ impl PluginSidebarView {
             self.last_revision = revision;
         }
     }
+
+    /// 终端：把插件中心里按面板缓冲的推流字节转存进槽运行时。
+    fn pump_terminal_output(&mut self, cx: &mut App) {
+        pump_widget_terminal_output(&mut self.cache, &self.center, cx);
+    }
+
+    /// 终端：把渲染期间入队的键盘输入 / 尺寸变化转交给插件中心。
+    fn flush_terminal_outbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        flush_widget_terminal_outbox(&mut self.cache, &self.center, &self.plugin_id, window, cx);
+    }
 }
 
 impl PluginViewHost for PluginSidebarView {
@@ -1874,6 +2049,10 @@ impl PluginViewHost for PluginSidebarView {
         Some(&mut self.cache.view_state)
     }
 
+    fn widget_state(&mut self) -> Option<crate::plugins::widgets::WidgetRuntimeHandle> {
+        Some(self.cache.view_state.widgets())
+    }
+
     fn presence_frame(
         &mut self,
         node_id: &str,
@@ -1927,6 +2106,8 @@ impl Render for PluginSidebarView {
             // 这里整份清掉防止残留。
             self.cache.clear_view_cache();
         }
+        // 侧栏也可能挂终端槽：推流与回传走同一套运行时（光标闪烁只在主卡片）。
+        self.pump_terminal_output(cx);
         let body = match sidebar_view {
             Some(sidebar) => render_view(&sidebar, &ctx, self, window, cx),
             None => div()
@@ -1936,6 +2117,7 @@ impl Render for PluginSidebarView {
                 .child("插件没有提供侧边栏")
                 .into_any_element(),
         };
+        self.flush_terminal_outbox(window, cx);
         let body = animated_enter_flow(
             transition_id("plugin-sidebar", &self.plugin_id, revision),
             motion_enabled,
@@ -2521,9 +2703,9 @@ impl Render for PluginSettingsPage {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_renderable, path_picker_label, path_prompt_options, permission_badges,
-        permission_badges_with_risk, setting_control, setting_display_value, text_control_width,
-        PermissionKind, SettingControl,
+        check_renderable, pane_belongs_to, path_picker_label, path_prompt_options,
+        permission_badges, permission_badges_with_risk, setting_control, setting_display_value,
+        text_control_width, PermissionKind, SettingControl,
     };
     use gpui_kit::px;
     use melody_plugin_api::{
@@ -2952,5 +3134,16 @@ mod tests {
             !production.contains("self.cache.view_state.clear()"),
             "清理必须走 clear_view_cache()，不能只清动效状态"
         );
+    }
+
+    #[test]
+    fn terminal_pane_ids_must_belong_to_the_plugin() {
+        assert!(pane_belongs_to("melody.demo", "melody.demo:main"));
+        assert!(pane_belongs_to("melody.demo", "melody.demo:"));
+        // 前缀相同但不是同一个插件（缺冒号 / 多一层名字）都要拒绝。
+        assert!(!pane_belongs_to("melody.demo", "melody.demo2:main"));
+        assert!(!pane_belongs_to("melody.demo", "melody.demox"));
+        assert!(!pane_belongs_to("melody.demo", "other:main"));
+        assert!(!pane_belongs_to("", "melody.demo:main"));
     }
 }

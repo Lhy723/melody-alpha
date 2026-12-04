@@ -12,6 +12,8 @@ default = []
 updater-velopack = ["melody-core/updater-velopack"]
 
 [dependencies]
+# 原生 terminal 槽的 VT 解析器（PL-19）。只开内核，不需要 serde / 事件循环。
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 gpui-kit = { workspace = true }
 gpui-tray = { version = "0.3", default-features = false, features = [
     "gpui-kit",
