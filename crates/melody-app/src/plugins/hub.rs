@@ -14,7 +14,11 @@
 //!
 //! 颜色一律走 `cx.theme()` / [`TokenPalette`]，不存在任何硬编码色值。
 
-use std::{collections::BTreeMap, sync::mpsc::TryRecvError, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::mpsc::TryRecvError,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -37,7 +41,10 @@ use melody_core::{
 };
 
 use crate::app_state::AppState;
-use crate::motion::{animated_enter_flow, transition_id};
+use crate::motion::{
+    animated_enter_directional, animated_enter_flow, presence_offset, presence_opacity,
+    transition_id, MotionDirection, PresenceTransition, DURATION_STANDARD,
+};
 use crate::plugins::icon_asset::{
     remote_icon_revision, remote_icons_pending, render_plugin_icon, PluginIconSource,
 };
@@ -163,6 +170,11 @@ pub struct PluginHubView {
     market: MarketplaceState,
     /// 「市场源配置」区是否展开。
     source_expanded: bool,
+    /// 「市场源配置」面板的双向显隐：关闭时渐出播完才卸载节点。
+    source_presence: PresenceTransition,
+    /// 当前 body 的入场方向：同级切换 `Up`、列表 → 详情 `Forward`、
+    /// 详情 → 列表 `Backward`。
+    body_direction: MotionDirection,
     /// 市场源输入框。
     source_input: Entity<InputState>,
     /// 市场源配置区的操作回执。
@@ -240,6 +252,8 @@ impl PluginHubView {
             readme_task: None,
             market: MarketplaceState::default(),
             source_expanded: false,
+            source_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            body_direction: MotionDirection::Up,
             source_input,
             source_notice: None,
             fetch_task: None,
@@ -266,6 +280,8 @@ impl PluginHubView {
         }
         self.tab = next;
         self.generation = self.generation.wrapping_add(1);
+        // 标签页是同级切换：轻量上浮，不带层级方向。
+        self.body_direction = MotionDirection::Up;
         // 离开市场页时收起详情：回来先看到列表（README 缓存保留，下次秒开）。
         if next == HubTab::Installed {
             self.selected_market_plugin = None;
@@ -291,6 +307,21 @@ impl PluginHubView {
         self.market_page = 0;
         // 只让列表区域重播入场，工具条保持不动。
         self.market_list_generation = self.market_list_generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// 展开 / 收起「市场源配置」面板。
+    ///
+    /// 显隐交给 [`PresenceTransition`]：关闭时先渐出、播完才卸载，途中再次
+    /// 点击会从当前进度无缝折返；`reduce_motion` 开启时瞬时完成。
+    fn set_source_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.source_expanded == expanded {
+            return;
+        }
+        self.source_expanded = expanded;
+        let reduce_motion = self.center.read(cx).reduce_motion(cx);
+        self.source_presence
+            .set_open(expanded, Instant::now(), reduce_motion);
         cx.notify();
     }
 
@@ -453,6 +484,8 @@ impl PluginHubView {
         self.selected_market_plugin = Some(plugin_id.clone());
         // 列表 → 详情是一次真正的目标切换：代次自增，详情页入场重新起跑。
         self.generation = self.generation.wrapping_add(1);
+        // 钻取方向：详情页自右侧推入。
+        self.body_direction = MotionDirection::Forward;
         if self.readme_cache.contains_key(&plugin_id) {
             cx.notify();
             return;
@@ -538,6 +571,8 @@ impl PluginHubView {
                 self.selected_market_plugin = None;
                 // 详情 → 列表同样是一次目标切换：代次自增，列表入场重新起跑。
                 self.generation = self.generation.wrapping_add(1);
+                // 返回上一级：列表自左侧回退。
+                self.body_direction = MotionDirection::Backward;
                 cx.notify();
             }
             MarketDetailAction::Install => {
@@ -1148,7 +1183,7 @@ impl PluginHubView {
     fn render_market_toolbar(
         &self,
         palette: &TokenPalette,
-        motion_enabled: bool,
+        now: Instant,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let toolbar = h_flex()
@@ -1202,25 +1237,30 @@ impl PluginHubView {
                             .small()
                             .label("市场源配置")
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.source_expanded = !view.source_expanded;
-                                cx.notify();
+                                let expanded = !view.source_expanded;
+                                view.set_source_expanded(expanded, cx);
                             })),
                     ),
             );
 
         // 「市场源配置」是可展开的整行面板，永远排在工具条下方（不能塞进
         // 上面这条 `h_flex`，否则会跟搜索框、分类胶囊挤在同一行）。
-        // 展开 / 收起是一次出现 / 消失，套一层标准入场；id 固定，不随重绘变。
+        //
+        // 显隐走 `PresenceTransition`：打开 / 关闭都是双向动画，关闭时先渐出、
+        // 进度落到阈值以下才卸载节点；中途再次点击会从当前进度折返。
+        let source_progress = self.source_presence.progress(now);
         v_flex()
             .w_full()
             .gap(px(8.))
             .child(toolbar)
-            .when(self.source_expanded, |this| {
-                this.child(animated_enter_flow(
-                    transition_id("plugin-market-source", "panel", 0),
-                    motion_enabled,
-                    self.render_source_config(palette, cx),
-                ))
+            .when(self.source_presence.is_mounted(now), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .opacity(presence_opacity(source_progress))
+                        .pt(presence_offset(source_progress))
+                        .child(self.render_source_config(palette, cx)),
+                )
             })
             .into_any_element()
     }
@@ -1352,8 +1392,7 @@ impl PluginHubView {
                             .small()
                             .label("配置自定义源")
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.source_expanded = true;
-                                cx.notify();
+                                view.set_source_expanded(true, cx);
                             })),
                     ),
             )
@@ -1649,12 +1688,13 @@ impl PluginHubView {
         &self,
         palette: &TokenPalette,
         motion_enabled: bool,
+        now: Instant,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut content = v_flex()
             .w_full()
             .gap(HUB_CARD_GAP)
-            .child(self.render_market_toolbar(palette, motion_enabled, cx));
+            .child(self.render_market_toolbar(palette, now, cx));
 
         match &self.market {
             MarketplaceState::Idle | MarketplaceState::Loading => {
@@ -1900,12 +1940,20 @@ impl PluginHubView {
 }
 
 impl Render for PluginHubView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette_from_app(cx);
         let motion_enabled = !self.center.read(cx).reduce_motion(cx);
+        // 「市场源配置」的显隐推进：每帧把真实开关同步给状态机（目标没变时
+        // 内部直接返回）；渐出还没播完就继续请求下一帧，播完自动停止调度。
+        let now = Instant::now();
+        self.source_presence
+            .set_open(self.source_expanded, now, !motion_enabled);
+        if self.source_presence.is_running(now) {
+            window.request_animation_frame();
+        }
         let body = match self.tab {
             HubTab::Installed => self.render_installed(&palette, cx),
-            HubTab::Marketplace => self.render_marketplace(&palette, motion_enabled, cx),
+            HubTab::Marketplace => self.render_marketplace(&palette, motion_enabled, now, cx),
         };
         // 有远程图标在下载时挂一个轻量轮询，下载完成立即重绘。
         //
@@ -1925,8 +1973,10 @@ impl Render for PluginHubView {
         } else {
             self.tab.key().to_string()
         };
-        let body = animated_enter_flow(
+        // 层级方向感：标签页切换上浮，列表 ↔ 详情按钻取 / 返回方向推拉。
+        let body = animated_enter_directional(
             transition_id("plugin-hub-body", &body_key, self.generation),
+            self.body_direction,
             motion_enabled,
             body,
         );
@@ -2393,5 +2443,74 @@ label = "文档库"
         assert!(!render_impl.is_empty(), "PluginHubView 必须实现 Render");
         assert!(render_impl.contains("self.market_detail_active()"));
         assert!(render_impl.contains("render_header"));
+    }
+
+    #[test]
+    fn market_body_enters_with_the_layer_direction() {
+        // 回归守卫：列表 ↔ 详情必须带层级方向（详情右推入、返回左回退），
+        // 标签页级切换保持上浮；不能退回成不区分方向的单一入场。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert!(production.contains("animated_enter_directional"));
+        assert!(production.contains("self.body_direction"));
+
+        let select = production
+            .split("fn select_market_plugin(")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            select.contains("MotionDirection::Forward"),
+            "列表 → 详情必须标记 Forward"
+        );
+
+        let back = production
+            .split("MarketDetailAction::Back =>")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            back.contains("MotionDirection::Backward"),
+            "详情 → 列表必须标记 Backward"
+        );
+
+        let tab = production
+            .split("fn on_tab_click(")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(tab.contains("MotionDirection::Up"), "标签页切换必须回到 Up");
+    }
+
+    #[test]
+    fn market_source_panel_uses_a_two_way_presence_transition() {
+        // 回归守卫：市场源面板曾经「打开有入场、关闭直接消失」。现在必须由
+        // PresenceTransition 驱动：关闭时渐出播完才卸载，途中折返不闪跳。
+        let production = include_str!("hub.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert!(production.contains("source_presence"));
+        assert!(
+            production.contains(".set_open(self.source_expanded, now, !motion_enabled)"),
+            "每帧必须把真实开关同步给显隐状态机"
+        );
+        assert!(
+            production.contains("self.source_presence.is_mounted(now)"),
+            "面板挂载 / 卸载必须由 is_mounted 决定"
+        );
+        assert!(
+            !production.contains(".when(self.source_expanded"),
+            "不能再按布尔值瞬切面板，必须走 PresenceTransition"
+        );
+
+        let render_impl = production
+            .split("impl Render for PluginHubView")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            render_impl.contains("self.source_presence.is_running(now)"),
+            "渐出未播完时必须继续请求下一帧"
+        );
+        assert!(render_impl.contains("window.request_animation_frame()"));
     }
 }

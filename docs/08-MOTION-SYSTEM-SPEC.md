@@ -53,8 +53,31 @@ GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `t
    - 使用 `DURATION_MICRO` + `ease_out_cubic`，只动 `opacity: 0.0 → 1.0`，零布局抖动。
 4. **`staggered_enter`（轻量错峰入场，用于 Card M2 列表/网格）**
    - 仅对前 `8` 个条目施加 `index * 18ms` 的相位偏移，超出 8 项的条目直接以 `1.0` 就位，总视觉完成时间控制在 `260ms` 以内，轻快不拖沓。
+5. **`PresenceTransition`（双向显隐状态机，M-3 新增）**
+   - 内部封装 `InterruptibleTransition`，进度为 `0.0`（完全收起）`↔ 1.0`（完全展开）。
+   - `new(initially_open: bool, duration: Duration)`：以静止态创建，初始进度由 `initially_open` 决定。
+   - `set_open(&mut self, open: bool, now: Instant, reduce_motion: bool)`：打开 `0 → 1`、关闭 `1 → 0`；每帧重复调用安全（目标未变即返回）；关闭途中再次打开会以当前采样值为起点无缝折返；`reduce_motion == true` 时瞬切到目标值并停止调度。
+   - `is_mounted(&self, now: Instant) -> bool`：打开中，或渐出尚未结束（进度 `> PRESENCE_EPSILON = 0.001`）期间保持挂载；渐出播完自动返回 `false`，调用方据此卸载节点。
+   - `progress(&self, now: Instant) -> f32`：供透明度与收起位移采样。
+   - `is_running(&self, now: Instant) -> bool`：渐出未播完时继续 `window.request_animation_frame()`，播完即停，空闲 CPU 保持 `0.0%`。
+   - 纯函数 `presence_opacity(progress)` 与 `presence_offset(progress)`（`6px → 0`）保证渐入 / 渐出走同一条曲线，可独立单测。
+6. **`MotionDirection` / `animated_enter_directional`（方向性入场原语，M-3 新增）**
+   - `MotionDirection { Up, Forward, Backward }`：`Up` 轻量上浮 6px + 淡入（同级 Tab / 分类 / 设置子页切换）；`Forward` 自右侧 12px 推入 + 淡入（列表 → 详情钻取）；`Backward` 自左侧 12px 回退 + 淡入（详情 → 返回列表）。
+   - `animated_enter_directional(id, direction, enabled, content)`：自然流式高度，适用于滚动内容区；水平位移用 `relative + left` 只改绘制偏移、不触发 Taffy 重排；`enabled == false`（`reduce_motion == true`）时零开销直接返回原元素。
+   - 纯函数 `directional_offset(direction, delta)` 把方向语义编码为 `+12px → 0` / `-12px → 0` / `0`，可单测。
 
-### 3.3 配置层改动（`crates/melody-core/src/appearance.rs`）
+### 3.3 四大动效家族与使用规范（M-3）
+
+| 动效家族 | 原语 | 时长 Token | 适用场景 | 关键约束 |
+| :--- | :--- | :--- | :--- | :--- |
+| **显隐（双向）** | `PresenceTransition` + `presence_opacity` / `presence_offset` | `DURATION_STANDARD`（面板 / 队列 / 弹层）、`DURATION_MICRO`（轻量提示） | 「市场源配置」面板、安装队列、弹层、可折叠说明区 | 打开即挂载；关闭必须渐出播完（`progress <= 0.001`）才卸载；途中点击从当前进度折返；播完立即停止重绘调度 |
+| **层级钻取** | `MotionDirection::Forward` / `Backward` + `animated_enter_directional` | `DURATION_STANDARD` | 列表 → 详情（右推入）、详情 → 返回（左回退） | 只动 `opacity` 与 12px 水平偏移，不参与布局；方向必须由导航动作显式决定，不能按重绘猜 |
+| **同级切换** | `animated_enter_flow` / `animated_enter` | `DURATION_STANDARD` | 标签页、分类筛选、设置子页、主路由卡片 | `ElementId` 必须由「目标键 + 切换代次」拼出，页面内普通重绘不重播 |
+| **空间缩放** | `InterruptibleTransition` | `DURATION_SPATIAL` | 侧边栏展开 / 收起、折叠态顶栏衔接 | 插值「值」而非进度；连按从当前值折返；动画中间值不得回写配置 |
+
+> 选型口诀：**出现 / 消失 → Presence；往里钻 → Forward；返回 → Backward；平级换页 → Up；空间骨架伸缩 → Interruptible。**
+
+### 3.4 配置层改动（`crates/melody-core/src/appearance.rs`）
 
 - 在 `AppearanceSettings` 中新增：
   ```rust
@@ -94,6 +117,8 @@ GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `t
 - **静态质量**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全部零警告零失败；遵守 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`。
 - **单元测试**：
   - `InterruptibleTransition` 覆盖：初始静止态、正向展开、反向收起、途中打断反向无缝衔接、超时自动收敛且 `is_running == false`、`reduce_motion == true` 瞬间到位。
+  - `PresenceTransition` 覆盖：初始开 / 关静止态、打开 `0 → 1`、关闭保持挂载直到渐出播完、播完 `is_mounted == false` 且 `is_running == false`、途中反向无缝折返、重复目标不重播、`reduce_motion == true` 瞬切并立即卸载。
+  - `MotionDirection` 覆盖：`Up` 无水平位移、`Forward` 从 `+12px` 推入归零、`Backward` 从 `-12px` 回退归零、越界输入夹紧。
   - `AppearanceSettings::reduce_motion` 覆盖：默认值、旧配置缺字段反序列化兼容、`reset()` 恢复。
 - **行为回归**：
   - 连续快速按 `Cmd+B` 10 次后，侧边栏准确回到原宽度，配置文件 `sidebar_width` 未被中间值覆盖。

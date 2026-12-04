@@ -1,4 +1,4 @@
-//! 统一动效底座：时长阶梯、缓动曲线、可打断状态机与入场原语。
+//! 统一动效底座：时长阶梯、缓动曲线、可打断状态机、双向显隐与方向性入场原语。
 //!
 //! 设计规范见 `docs/08-MOTION-SYSTEM-SPEC.md`。这里的原则与
 //! [`crate::theme_bridge`] 管理颜色完全一致：所有时长、缓动与可打断插值
@@ -33,6 +33,24 @@ pub const DURATION_SPATIAL: Duration = Duration::from_millis(210);
 ///
 /// 只动 `opacity` 与几像素的位移，避免大面积 Taffy 重排。
 pub const ENTER_OFFSET: f32 = 6.0;
+
+/// 显隐状态机「已经收起到位」的最小进度阈值。
+///
+/// 渐出到 `<= 0.001` 视为完全不可见，可以卸载节点；再小的残值继续渲染只会
+/// 白白占用布局与重绘预算。
+pub const PRESENCE_EPSILON: f32 = 0.001;
+
+/// 显隐收起 / 展开的轻量位移（px）。
+///
+/// 面板出现时从下方 6px 处上浮归位，收起时反向；和 [`ENTER_OFFSET`] 保持
+/// 同一节奏，避免「淡入上浮、淡出直接消失」的手感割裂。
+pub const PRESENCE_OFFSET: f32 = 6.0;
+
+/// 方向性页面切换的水平位移（px）。
+///
+/// 只作用于 `opacity` 与视觉偏移，不参与布局；12px 足以让「钻取 / 返回」
+/// 有方向感，又不会让文字在动画期间明显横向晃动。
+pub const DIRECTION_OFFSET: f32 = 12.0;
 
 /// 错峰入场的步长：第 `index` 项比前一项晚这么多入场。
 ///
@@ -176,6 +194,100 @@ impl InterruptibleTransition {
     }
 }
 
+/// 双向显隐状态机：`0.0`（完全收起）`↔ 1.0`（完全展开）。
+///
+/// [`InterruptibleTransition`] 只回答「当前值是多少」；本类型额外记住
+/// 「面板是否应该打开」，从而补齐三件显隐场景必须有、普通入场包装却做不到
+/// 的事：
+///
+/// 1. **渐出**：关闭时进度从 `1 → 0`，而不是瞬间消失；
+/// 2. **延迟卸载**：渐出播完（进度 `<=` [`PRESENCE_EPSILON`]）之前
+///    [`Self::is_mounted`] 保持 `true`，节点继续渲染；
+/// 3. **中途折返**：关闭途中再次打开，从当前采样值无缝反向，不闪跳。
+///
+/// 典型用法（视图持有 `source_presence: PresenceTransition`）：
+///
+/// ```ignore
+/// self.source_presence.set_open(self.source_expanded, now, !motion_enabled);
+/// if self.source_presence.is_running(now) {
+///     window.request_animation_frame();
+/// }
+/// if self.source_presence.is_mounted(now) {
+///     let progress = self.source_presence.progress(now);
+///     panel
+///         .opacity(presence_opacity(progress))
+///         .pt(presence_offset(progress))
+/// }
+/// ```
+///
+/// `reduce_motion == true` 时显隐瞬时完成，不留下任何待调度帧；播完后
+/// [`Self::is_running`] 返回 `false`，空闲 CPU 回到 `0.0%`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresenceTransition {
+    transition: InterruptibleTransition,
+    open: bool,
+}
+
+impl PresenceTransition {
+    /// 以静止态创建：`initially_open` 决定初始进度是 `1.0` 还是 `0.0`。
+    pub fn new(initially_open: bool, duration: Duration) -> Self {
+        let value = if initially_open { 1.0 } else { 0.0 };
+        Self {
+            transition: InterruptibleTransition::new(value, duration),
+            open: initially_open,
+        }
+    }
+
+    /// 设置目标显隐状态；每帧重复调用是安全的（目标没变时内部直接返回）。
+    ///
+    /// - 打开：进度 `0 → 1`；
+    /// - 关闭：进度 `1 → 0`，渐出播完前 [`Self::is_mounted`] 仍为 `true`；
+    /// - 途中反向：以当前采样值为新起点无缝折返；
+    /// - `reduce_motion == true`：瞬切到目标值并停止调度。
+    pub fn set_open(&mut self, open: bool, now: Instant, reduce_motion: bool) {
+        self.open = open;
+        let target = if open { 1.0 } else { 0.0 };
+        if reduce_motion {
+            self.transition.set_immediate(target);
+            return;
+        }
+        if self.transition.target() == target {
+            return;
+        }
+        self.transition.retarget(target, now, false);
+    }
+
+    /// 是否需要保持挂载：打开中，或渐出尚未结束（进度 > [`PRESENCE_EPSILON`]）。
+    ///
+    /// 返回 `false` 时调用方应卸载节点；此时 [`Self::is_running`] 也必然为
+    /// `false`，不会再有下一帧。
+    pub fn is_mounted(&self, now: Instant) -> bool {
+        self.open || self.transition.value_at(now) > PRESENCE_EPSILON
+    }
+
+    /// 是否仍需请求下一帧重绘；播完即返回 `false`（零残留调度）。
+    pub fn is_running(&self, now: Instant) -> bool {
+        self.transition.is_running(now)
+    }
+
+    /// 当前显隐进度（`0.0..=1.0`），用于驱动透明度与收起位移。
+    pub fn progress(&self, now: Instant) -> f32 {
+        self.transition.value_at(now).clamp(0.0, 1.0)
+    }
+}
+
+/// 显隐透明度：进度即透明度，越界输入夹紧。
+///
+/// 与 [`presence_offset`] 成对使用，保证渐入与渐出走同一条曲线。
+pub fn presence_opacity(progress: f32) -> f32 {
+    progress.clamp(0.0, 1.0)
+}
+
+/// 显隐收起位移：展开时 `PRESENCE_OFFSET → 0`，收起时反向，越界输入夹紧。
+pub fn presence_offset(progress: f32) -> Pixels {
+    px(PRESENCE_OFFSET * (1.0 - progress.clamp(0.0, 1.0)))
+}
+
 /// 标准入场包装：`opacity: 0 → 1` 叠加 6px 下沉归位。
 ///
 /// 用于占满父容器的主内容（主路由卡片、侧栏模式切换）。`enabled == false`
@@ -198,6 +310,65 @@ pub fn animated_enter_flow(
     content: impl IntoElement + 'static,
 ) -> AnyElement {
     enter_wrapper(div().w_full(), id, enabled, content)
+}
+
+/// 页面层级切换的方向（只影响入场起点，不影响布局）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionDirection {
+    /// 同级切换：轻量上浮 6px + 淡入（标签页、分类、设置子页）。
+    Up,
+    /// 向下钻取：自右侧 12px 推入 + 淡入（列表 → 详情）。
+    Forward,
+    /// 返回上一级：自左侧 12px 回退 + 淡入（详情 → 列表）。
+    Backward,
+}
+
+/// 方向性入场的水平起点（px）。
+///
+/// `Forward` 从 `+12px` 推入，`Backward` 从 `-12px` 回退，`Up` 不做水平
+/// 位移（垂直方向复用 [`enter_offset`]）。纯函数，方便单测方向语义。
+pub fn directional_offset(direction: MotionDirection, delta: f32) -> Pixels {
+    let remaining = 1.0 - delta.clamp(0.0, 1.0);
+    match direction {
+        MotionDirection::Up => px(0.0),
+        MotionDirection::Forward => px(DIRECTION_OFFSET * remaining),
+        MotionDirection::Backward => px(-DIRECTION_OFFSET * remaining),
+    }
+}
+
+/// 方向性入场包装：自然流式高度，适用于滚动内容区。
+///
+/// 与 [`animated_enter_flow`] 一样只动 `opacity` 与轻量位移，但多了层级
+/// 方向感：`Forward` 向右推入、`Backward` 向左回退。水平位移用
+/// `relative + left` 实现，只改变绘制偏移、不触发布局重排。
+///
+/// `reduce_motion == true` 时零开销直接返回原元素。
+pub fn animated_enter_directional(
+    id: impl Into<ElementId>,
+    direction: MotionDirection,
+    enabled: bool,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    if !enabled {
+        return content.into_any_element();
+    }
+    div()
+        .w_full()
+        .child(content)
+        .with_animation(
+            id,
+            Animation::new(DURATION_STANDARD).with_easing(ease_out_cubic),
+            move |this, delta| {
+                let this = this.opacity(enter_opacity(delta));
+                match direction {
+                    MotionDirection::Up => this.pt(enter_offset(delta)),
+                    MotionDirection::Forward | MotionDirection::Backward => {
+                        this.relative().left(directional_offset(direction, delta))
+                    }
+                }
+            },
+        )
+        .into_any_element()
 }
 
 /// 轻量淡入原语：只动 `opacity`，零布局抖动。
@@ -271,9 +442,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ease_out, enter_offset, enter_opacity, stagger_delay, transition_id,
-        InterruptibleTransition, DURATION_MICRO, DURATION_SPATIAL, DURATION_STANDARD, ENTER_OFFSET,
-        STAGGER_LIMIT, STAGGER_STEP,
+        directional_offset, ease_out, enter_offset, enter_opacity, presence_offset,
+        presence_opacity, stagger_delay, transition_id, InterruptibleTransition, MotionDirection,
+        PresenceTransition, DIRECTION_OFFSET, DURATION_MICRO, DURATION_SPATIAL, DURATION_STANDARD,
+        ENTER_OFFSET, PRESENCE_OFFSET, STAGGER_LIMIT, STAGGER_STEP,
     };
 
     /// 采样步长（16ms ≈ 60fps）。
@@ -557,5 +729,208 @@ mod tests {
         assert_ne!(base, transition_id("route-card", "workbench", 3));
         assert_ne!(base, transition_id("route-card", "library", 4));
         assert_ne!(base, transition_id("settings-body", "library", 3));
+    }
+
+    #[test]
+    fn presence_starts_at_its_declared_state() {
+        let now = Instant::now();
+
+        let open = PresenceTransition::new(true, DURATION_STANDARD);
+        assert!(open.is_mounted(now), "初始展开必须挂载");
+        assert!((open.progress(now) - 1.0).abs() < f32::EPSILON);
+        assert!(!open.is_running(now), "初始静止态不得请求重绘");
+
+        let closed = PresenceTransition::new(false, DURATION_STANDARD);
+        assert!(!closed.is_mounted(now), "初始收起不得空挂节点");
+        assert!((closed.progress(now) - 0.0).abs() < f32::EPSILON);
+        assert!(!closed.is_running(now));
+    }
+
+    #[test]
+    fn presence_opens_from_zero_to_one_and_stays_mounted() {
+        let start = Instant::now();
+        let mut presence = PresenceTransition::new(false, DURATION_STANDARD);
+        presence.set_open(true, start, false);
+
+        // 打开的那一帧就要挂载：否则进度从 0 起跑时根本没有节点可画。
+        assert!(presence.is_mounted(start));
+        assert!(presence.is_running(start));
+        assert!((presence.progress(start) - 0.0).abs() < 0.01);
+
+        let middle = presence.progress(start + step(60));
+        assert!(middle > 0.0 && middle < 1.0, "中途进度越界：{middle}");
+        // 与 InterruptibleTransition 同一条 ease_out 曲线：前半程先快后慢。
+        assert!(middle > 0.5, "缓动曲线必须先快后慢，实际 {middle}");
+
+        assert!((presence.progress(start + DURATION_STANDARD) - 1.0).abs() < f32::EPSILON);
+        assert!(presence.is_mounted(start + step(1000)));
+        assert!(!presence.is_running(start + DURATION_STANDARD));
+    }
+
+    #[test]
+    fn presence_keeps_mounted_until_fade_out_finishes() {
+        let start = Instant::now();
+        let mut presence = PresenceTransition::new(true, DURATION_STANDARD);
+        presence.set_open(false, start, false);
+
+        // 关闭瞬间仍在挂载：渐出过程中面板必须继续渲染。
+        assert!(presence.is_mounted(start), "渐出未播完前不得卸载");
+        assert!(presence.is_running(start));
+        let middle = presence.progress(start + step(60));
+        assert!(middle > 0.0 && middle < 1.0, "中途进度越界：{middle}");
+
+        let finished = start + DURATION_STANDARD;
+        assert!((presence.progress(finished) - 0.0).abs() < f32::EPSILON);
+        assert!(!presence.is_mounted(finished), "渐出播完必须卸载");
+        assert!(!presence.is_running(finished), "卸载后不得再请求重绘");
+    }
+
+    #[test]
+    fn presence_reverses_midflight_from_the_sampled_progress() {
+        let start = Instant::now();
+        let mut presence = PresenceTransition::new(true, DURATION_STANDARD);
+        presence.set_open(false, start, false);
+
+        // 渐出到一半再次点开：必须从当前采样值折返，不能跳回 0 或 1。
+        let interrupt_at = start + step(60);
+        let sampled = presence.progress(interrupt_at);
+        presence.set_open(true, interrupt_at, false);
+
+        assert!(
+            (presence.progress(interrupt_at) - sampled).abs() < f32::EPSILON,
+            "折返瞬间不得跳变"
+        );
+        assert!(presence.is_running(interrupt_at));
+        assert!(presence.is_mounted(interrupt_at));
+        assert!(
+            (presence.progress(interrupt_at + DURATION_STANDARD) - 1.0).abs() < f32::EPSILON,
+            "折返后必须准确收敛到展开态"
+        );
+    }
+
+    #[test]
+    fn presence_closing_during_opening_returns_to_unmounted() {
+        // 打开到一半立刻关闭：从采样值回落，播完后卸载。
+        let start = Instant::now();
+        let mut presence = PresenceTransition::new(false, DURATION_STANDARD);
+        presence.set_open(true, start, false);
+
+        let interrupt_at = start + step(50);
+        let sampled = presence.progress(interrupt_at);
+        presence.set_open(false, interrupt_at, false);
+        assert!((presence.progress(interrupt_at) - sampled).abs() < f32::EPSILON);
+
+        let finished = interrupt_at + DURATION_STANDARD;
+        assert!((presence.progress(finished) - 0.0).abs() < f32::EPSILON);
+        assert!(!presence.is_mounted(finished));
+        assert!(!presence.is_running(finished));
+    }
+
+    #[test]
+    fn presence_repeating_the_same_target_does_not_replay() {
+        let start = Instant::now();
+        let mut presence = PresenceTransition::new(false, DURATION_STANDARD);
+        presence.set_open(true, start, false);
+
+        // 每帧都会调用 set_open：目标没变时绝不能重播或改起点。
+        let halfway = start + step(60);
+        let sampled = presence.progress(halfway);
+        presence.set_open(true, halfway, false);
+        assert!((presence.progress(halfway) - sampled).abs() < f32::EPSILON);
+        assert!(!presence.is_running(start + DURATION_STANDARD));
+    }
+
+    #[test]
+    fn presence_reduce_motion_snaps_without_scheduling() {
+        let now = Instant::now();
+
+        let mut presence = PresenceTransition::new(false, DURATION_STANDARD);
+        presence.set_open(true, now, true);
+        assert!((presence.progress(now) - 1.0).abs() < f32::EPSILON);
+        assert!(presence.is_mounted(now));
+        assert!(!presence.is_running(now), "减弱动态效果时不得请求重绘");
+
+        let mut presence = PresenceTransition::new(true, DURATION_STANDARD);
+        presence.set_open(false, now, true);
+        assert!((presence.progress(now) - 0.0).abs() < f32::EPSILON);
+        assert!(!presence.is_mounted(now), "瞬切收起必须立即卸载");
+        assert!(!presence.is_running(now));
+
+        // 渐出途中打开「减弱动态效果」：立即落到目标并停止调度。
+        let mut presence = PresenceTransition::new(true, DURATION_STANDARD);
+        presence.set_open(false, now, false);
+        assert!(presence.is_running(now));
+        presence.set_open(false, now + step(16), true);
+        assert!((presence.progress(now + step(16)) - 0.0).abs() < f32::EPSILON);
+        assert!(!presence.is_mounted(now + step(16)));
+        assert!(!presence.is_running(now + step(16)));
+    }
+
+    #[test]
+    fn presence_helpers_map_progress_to_opacity_and_offset() {
+        // 透明度：进度即透明度，越界输入被夹紧。
+        assert!((presence_opacity(0.0) - 0.0).abs() < f32::EPSILON);
+        assert!((presence_opacity(0.5) - 0.5).abs() < f32::EPSILON);
+        assert!((presence_opacity(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((presence_opacity(-1.0) - 0.0).abs() < f32::EPSILON);
+        assert!((presence_opacity(2.0) - 1.0).abs() < f32::EPSILON);
+
+        // 位移：6px → 0，渐入与渐出共用同一条曲线（对称）。
+        assert_eq!(PRESENCE_OFFSET, 6.0);
+        assert!((presence_offset(0.0).as_f32() - PRESENCE_OFFSET).abs() < f32::EPSILON);
+        assert!((presence_offset(0.5).as_f32() - PRESENCE_OFFSET / 2.0).abs() < f32::EPSILON);
+        assert!(presence_offset(1.0).as_f32().abs() < f32::EPSILON);
+        assert!((presence_offset(-3.0).as_f32() - PRESENCE_OFFSET).abs() < f32::EPSILON);
+        assert!(presence_offset(3.0).as_f32().abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn directional_offsets_encode_layer_direction() {
+        assert_eq!(DIRECTION_OFFSET, 12.0);
+
+        // Up 只做垂直上浮（复用 enter_offset），没有水平位移。
+        assert!(directional_offset(MotionDirection::Up, 0.0).as_f32().abs() < f32::EPSILON);
+        assert!(directional_offset(MotionDirection::Up, 0.5).as_f32().abs() < f32::EPSILON);
+
+        // Forward 自右侧推入：+12 → +6 → 0。
+        assert!(
+            (directional_offset(MotionDirection::Forward, 0.0).as_f32() - DIRECTION_OFFSET).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (directional_offset(MotionDirection::Forward, 0.5).as_f32() - DIRECTION_OFFSET / 2.0)
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            directional_offset(MotionDirection::Forward, 1.0)
+                .as_f32()
+                .abs()
+                < f32::EPSILON
+        );
+
+        // Backward 自左侧回退：-12 → -6 → 0。
+        assert!(
+            (directional_offset(MotionDirection::Backward, 0.0).as_f32() + DIRECTION_OFFSET).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            directional_offset(MotionDirection::Backward, 1.0)
+                .as_f32()
+                .abs()
+                < f32::EPSILON
+        );
+
+        // 越界输入夹紧，不能把内容推飞。
+        assert!(
+            directional_offset(MotionDirection::Forward, 2.0)
+                .as_f32()
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (directional_offset(MotionDirection::Forward, -1.0).as_f32() - DIRECTION_OFFSET).abs()
+                < f32::EPSILON
+        );
     }
 }
