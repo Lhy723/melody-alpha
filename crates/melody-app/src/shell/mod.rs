@@ -16,7 +16,7 @@ pub mod workspace_shell;
 use std::{borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, time::Instant};
 
 use gpui_kit::component::{
-    input::{Escape, InputEvent, InputState},
+    input::{InputEvent, InputState},
     v_flex, ActiveTheme as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -664,13 +664,26 @@ impl ShellView {
         self.close_rail_menu(cx);
     }
 
-    /// `Esc` 只在菜单展开时被消费：关闭菜单并停止传播，其余页面行为不变。
-    fn on_rail_menu_escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.rail_menu_open {
+    /// `Esc` 关闭 `...` 菜单：在壳层根元素的**捕获阶段**处理原始按键。
+    ///
+    /// 不能用 gpui 的 `Escape` 动作：它只绑定在 `Input` 键上下文里，而菜单
+    /// 打开时不抢焦点——焦点停在壳层根或插件页（非输入框）时，该动作根本
+    /// 不会产生，回调永远不触发。这里改为原始 key down：
+    ///
+    /// - 捕获阶段先于焦点元素，焦点在任意位置（含输入框）都能收到；
+    /// - 只在菜单展开时动作，其余场景原样放行；
+    /// - 不 `stop_propagation`：输入框仍能收到自己的 `Esc`，语义不被抢走；
+    /// - 不改焦点：菜单从未抢走焦点，关闭后焦点原地不动。
+    fn on_rail_menu_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.rail_menu_open || event.keystroke.key != "escape" {
             return;
         }
         self.close_rail_menu(cx);
-        cx.stop_propagation();
     }
 
     /// 菜单行悬停：未固定插件的图钉只在悬停行出现。
@@ -1526,8 +1539,9 @@ impl Render for ShellView {
             // 插件图标拖拽排序：根容器先清空上一帧的插入位置，槽位监听再按
             // 命中重设（捕获阶段从根到叶，顺序有保证）。
             .on_drag_move(cx.listener(Self::on_rail_drag_move))
-            // `Esc` 关闭 `...` 菜单：只在菜单展开时消费，其余场景原样穿透。
-            .capture_action(cx.listener(Self::on_rail_menu_escape))
+            // `Esc` 关闭 `...` 菜单：原始按键捕获（不依赖只存在于 Input
+            // 键上下文的 Escape 动作，见 `on_rail_menu_key_down`）。
+            .capture_key_down(cx.listener(Self::on_rail_menu_key_down))
             .child(WorkspaceShell {
                 icon_rail: IconRail {
                     top_entries: rail_sections.pinned,
@@ -2338,5 +2352,51 @@ mod tests {
         // 激活的是系统页：临时区永远为空（系统页不属于插件）。
         let settings_active = rail_plugin_sections(&plugins, &ShellRoute::Settings, |_| false);
         assert!(settings_active.temporary.is_none());
+    }
+
+    #[test]
+    fn rail_menu_escape_uses_root_key_capture_not_input_only_action() {
+        let source = include_str!("mod.rs");
+        // 只扫描生产代码：测试模块自己的字符串字面量不能影响判定。
+        // 注意不能按第一个 `#[cfg(test)]` 截断——`rail_entries_for` 等测试
+        // 辅助函数也带这个属性，会提前把 render 实现切掉。
+        let production = source.split("mod tests {").next().unwrap_or(source);
+        let render_impl = production
+            .split("impl Render for ShellView")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            !render_impl.is_empty(),
+            "找不到 ShellView::render，守卫失效"
+        );
+        assert!(
+            render_impl.contains(".capture_key_down(cx.listener(Self::on_rail_menu_key_down))"),
+            "Esc 关闭菜单必须在壳层根做原始按键捕获：Escape 动作只绑在 Input 键上下文，菜单不抢焦点时不会触发"
+        );
+
+        let handler = production
+            .split("fn on_rail_menu_key_down")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    fn ").next())
+            .unwrap_or_default();
+        assert!(
+            !handler.is_empty(),
+            "找不到 on_rail_menu_key_down，守卫失效"
+        );
+        assert!(
+            handler.contains("rail_menu_open"),
+            "只在菜单展开时响应 Esc，不能影响其它页面的 Esc 行为"
+        );
+        assert!(handler.contains("\"escape\""), "只响应 Esc 键");
+        assert!(
+            !handler.contains("stop_propagation"),
+            "不能吞掉输入框自己的 Esc 语义"
+        );
+        // 旧实现依赖只在 Input 上下文生效的 Escape 动作：菜单不抢焦点时
+        // 回调永远不触发，禁止回退。
+        assert!(
+            !production.contains("on_rail_menu_escape"),
+            "不能回退到 Escape 动作（菜单不抢焦点时永不触发）"
+        );
     }
 }
