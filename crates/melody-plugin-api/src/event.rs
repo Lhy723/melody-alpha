@@ -174,6 +174,39 @@ pub enum UiEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hit_id: Option<String>,
     },
+    /// 可编辑代码视图的内容变化（失焦 / 去抖后回传）。
+    CodeEditorChanged {
+        /// 节点 id。
+        id: String,
+        /// 新文本。
+        value: String,
+    },
+    /// 可编辑代码视图的保存请求（回车 / `Cmd+S`）。
+    CodeEditorSave {
+        /// 节点 id。
+        id: String,
+        /// 当前文本。
+        value: String,
+    },
+    /// 页面级快捷键触发。
+    Shortcut {
+        /// 快捷键声明里的 id。
+        id: String,
+        /// 实际按键组合（与声明一致，便于插件区分）。
+        key: String,
+    },
+    /// 右键菜单项被点击。
+    ContextMenuAction {
+        /// 挂载菜单的容器 id。
+        id: String,
+        /// 被点击的菜单项 id。
+        item_id: String,
+    },
+    /// 系统通知被点击（`id` 为通知声明里的 `action_id`）。
+    NotificationClicked {
+        /// 通知动作 id。
+        id: String,
+    },
     /// 原生高阶组件的自定义事件（如代码块「复制」按钮）。
     WidgetEvent {
         /// 节点 id。
@@ -214,6 +247,11 @@ impl UiEvent {
             | Self::MentionSelected { id, .. }
             | Self::ComposerSubmitted { id, .. }
             | Self::ComposerCancelled { id }
+            | Self::CodeEditorChanged { id, .. }
+            | Self::CodeEditorSave { id, .. }
+            | Self::Shortcut { id, .. }
+            | Self::ContextMenuAction { id, .. }
+            | Self::NotificationClicked { id }
             | Self::CanvasClick { id, .. }
             | Self::WidgetEvent { id, .. } => id,
         }
@@ -245,6 +283,11 @@ impl UiEvent {
             Self::ComposerSubmitted { .. } => "composer_submitted",
             Self::ComposerCancelled { .. } => "composer_cancelled",
             Self::CanvasClick { .. } => "canvas_click",
+            Self::CodeEditorChanged { .. } => "code_editor_changed",
+            Self::CodeEditorSave { .. } => "code_editor_save",
+            Self::Shortcut { .. } => "shortcut",
+            Self::ContextMenuAction { .. } => "context_menu_action",
+            Self::NotificationClicked { .. } => "notification_clicked",
             Self::WidgetEvent { .. } => "widget_event",
         }
     }
@@ -309,6 +352,18 @@ impl UiEvent {
                     return Err(UiEventError::PayloadTooLarge);
                 }
             }
+            Self::CodeEditorChanged { value, .. } | Self::CodeEditorSave { value, .. } => {
+                if value.chars().count() > crate::view::MAX_CODE_EDITOR_LEN {
+                    return Err(UiEventError::PayloadTooLarge);
+                }
+            }
+            Self::Shortcut { key, .. } => {
+                if !crate::view::is_valid_shortcut_key(key) {
+                    return Err(UiEventError::InvalidField("key"));
+                }
+            }
+            Self::ContextMenuAction { item_id, .. } => validate_id(item_id)?,
+            Self::NotificationClicked { .. } => {}
             Self::WidgetEvent {
                 kind,
                 event,

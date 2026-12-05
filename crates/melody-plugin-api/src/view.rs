@@ -28,6 +28,20 @@ pub const MAX_NODE_ID_LEN: usize = 128;
 pub const MAX_TEXT_LEN: usize = 16 * 1024;
 /// Widget 的 props 序列化后大小上限。
 pub const MAX_WIDGET_PROPS_BYTES: usize = 64 * 1024;
+/// 可编辑代码视图的文本长度上限（字符数）。
+///
+/// 刻意比 [`MAX_TEXT_LEN`]（16 KiB）大一个量级：代码编辑器存在的意义就是编辑
+/// 真实文件，`Textarea` 的 16 KiB 上限会把中等规模的源码挡在门外。上限仍然
+/// 存在，避免一帧序列化出几百 MB 文本拖垮宿主。
+pub const MAX_CODE_EDITOR_LEN: usize = 256 * 1024;
+/// 可编辑代码视图的行数上限。
+pub const MAX_CODE_EDITOR_ROWS: u32 = 200;
+/// 图片节点 `src` 的长度上限。
+pub const MAX_IMAGE_SRC_LEN: usize = 1024;
+/// 页面级快捷键的数量上限。
+pub const MAX_PAGE_SHORTCUTS: usize = 24;
+/// 单个右键菜单的条目上限。
+pub const MAX_CONTEXT_MENU_ITEMS: usize = 16;
 /// 树节点最大嵌套层数。
 pub const MAX_TREE_DEPTH: usize = 16;
 /// 网格最大列数。
@@ -571,6 +585,47 @@ impl DrawCmd {
     }
 }
 
+/// 图片的缩放方式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFit {
+    /// 保持比例完整显示（可能留白）。
+    #[default]
+    Contain,
+    /// 保持比例填满（可能裁切）。
+    Cover,
+    /// 拉伸填满。
+    Fill,
+}
+
+/// 页面级快捷键声明。
+///
+/// 快捷键只在插件页面获得焦点时生效，触发后回传 [`UiEvent::Shortcut`]。
+/// `key` 采用宿主统一写法：`cmd+k` / `ctrl+shift+p` / `alt+enter`（`cmd` 在
+/// Windows / Linux 上映射为 `ctrl`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutSpec {
+    /// 事件 id（页面内唯一，回传事件时原样带回）。
+    pub id: String,
+    /// 按键组合。
+    pub key: String,
+    /// 可选的展示文案（右键菜单 / 提示里使用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// 右键菜单的一项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextMenuItem {
+    /// 条目 id（菜单内唯一）。
+    pub id: String,
+    /// 展示文案。
+    pub label: String,
+    /// 是否禁用。
+    #[serde(default)]
+    pub disabled: bool,
+}
+
 /// 插件提交给宿主渲染的一棵视图树。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -644,6 +699,10 @@ pub enum ViewNode {
         /// 整卡是否可点击（点击回传 [`UiEvent::BoxClick`]）。
         #[serde(default)]
         clickable: bool,
+        /// 右键菜单项（非空时宿主在容器上挂上下文菜单，点击回传
+        /// [`UiEvent::ContextMenuAction`]）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_menu: Vec<ContextMenuItem>,
         /// 内容。
         child: Box<ViewNode>,
     },
@@ -682,7 +741,13 @@ pub enum ViewNode {
     /// 分割线。
     Divider,
     /// 文本。
+    ///
+    /// 可选 `id` 让纯文本节点也能被 [`crate::ViewPatchOp`] 直接定位（追加
+    /// 流式输出时不必整树重发）；旧插件不写 `id` 时行为与之前完全一致。
     Text {
+        /// 可选节点 id（提供后参与全局唯一性校验，可被补丁定位）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         /// 内容。
         content: String,
         /// 样式。
@@ -783,6 +848,59 @@ pub enum ViewNode {
         /// 行数。
         #[serde(default = "default_rows")]
         rows: u32,
+    },
+    /// 可编辑代码视图：带行号 / 高亮的代码编辑器。
+    ///
+    /// 与 [`Self::Textarea`] 的区别：文本上限是
+    /// [`MAX_CODE_EDITOR_LEN`]（256 KiB 字符）而不是 16 KiB，宿主用等宽字体 +
+    /// 行号槽渲染，并在失焦 / 回车 / 保存快捷键时回传
+    /// [`UiEvent::CodeEditorChanged`] / [`UiEvent::CodeEditorSave`]。
+    /// `read_only` 为真时退化为带行号的高亮代码视图。
+    CodeEditor {
+        /// 事件 id。
+        id: String,
+        /// 当前文本。
+        #[serde(default)]
+        value: String,
+        /// 语言标识（`rust` / `json` / `markdown` …；未知语言按纯文本渲染）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        /// 是否只读。
+        #[serde(default)]
+        read_only: bool,
+        /// 可视行数（1..=[`MAX_CODE_EDITOR_ROWS`]）。
+        #[serde(default = "default_rows")]
+        rows: u32,
+        /// 是否显示行号（默认显示）。
+        #[serde(default = "default_true")]
+        line_numbers: bool,
+    },
+    /// 图片：展示包内 / 授权目录内的本地图片（Office、PDF 缩略图、浏览器截图）。
+    ///
+    /// `src` 只接受 `plugin:<包内相对路径>` 与 `file:<绝对路径>` 两种前缀；
+    /// 后者必须落在该插件的授权目录（或包目录 / 配置目录）内，否则宿主渲染
+    /// 一张「图片被拒绝」的占位卡而不是读文件。
+    Image {
+        /// 可选节点 id。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// 图片来源（`plugin:` / `file:`）。
+        src: String,
+        /// 替代文本。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt: Option<String>,
+        /// 宽度（逻辑像素，`None` 表示撑满可用宽度）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        /// 高度（逻辑像素，`None` 表示按图片比例）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f32>,
+        /// 缩放方式。
+        #[serde(default)]
+        fit: ImageFit,
+        /// 圆角。
+        #[serde(default)]
+        radius: RadiusToken,
     },
     /// 提及输入框：聊天/评论输入框，支持 `@` 触发候选与附件。
     ///
@@ -1004,6 +1122,9 @@ pub enum ViewNode {
         /// 可选侧边栏内容；为 `None` 时壳层自动隐藏中间侧栏。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sidebar: Option<Box<ViewNode>>,
+        /// 页面级快捷键（页面获得焦点时生效）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shortcuts: Vec<ShortcutSpec>,
         /// 主内容区。
         content: Box<ViewNode>,
     },
@@ -1125,6 +1246,8 @@ impl ViewNode {
             Self::Canvas { .. } => "canvas",
             Self::Transition { .. } => "transition",
             Self::Presence { .. } => "presence",
+            Self::CodeEditor { .. } => "code_editor",
+            Self::Image { .. } => "image",
         }
     }
 
@@ -1134,6 +1257,7 @@ impl ViewNode {
             Self::Button { .. }
             | Self::Input { .. }
             | Self::Textarea { .. }
+            | Self::CodeEditor { .. }
             | Self::MentionInput { .. }
             | Self::Switch { .. }
             | Self::Checkbox { .. }
@@ -1158,6 +1282,16 @@ impl ViewNode {
     /// 便捷构造：文本节点。
     pub fn text(content: impl Into<String>) -> Self {
         Self::Text {
+            id: None,
+            content: content.into(),
+            style: TextStyle::default(),
+        }
+    }
+
+    /// 便捷构造：带 id 的文本节点（可被增量补丁定位）。
+    pub fn text_with_id(id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::Text {
+            id: Some(id.into()),
             content: content.into(),
             style: TextStyle::default(),
         }
@@ -1235,9 +1369,21 @@ impl ViewNode {
                 id,
                 max_width,
                 clickable,
+                context_menu,
                 child,
                 ..
             } => {
+                if context_menu.len() > MAX_CONTEXT_MENU_ITEMS {
+                    return Err(invalid(
+                        "box",
+                        format!("右键菜单超过 {MAX_CONTEXT_MENU_ITEMS} 项"),
+                    ));
+                }
+                let mut menu_ids = BTreeSet::new();
+                for item in context_menu {
+                    check_id("box", &item.id, &mut menu_ids)?;
+                    check_text("box", &item.label, 128)?;
+                }
                 match id {
                     Some(id) => check_id("box", id, ids)?,
                     None => {
@@ -1291,10 +1437,66 @@ impl ViewNode {
                 child.validate_node(depth + 1, inside_page, ids)?;
             }
             Self::Divider => {}
-            Self::Text { content, style } => {
+            Self::Text { id, content, style } => {
+                if let Some(id) = id {
+                    check_id("text", id, ids)?;
+                }
                 check_text("text", content, MAX_TEXT_LEN)?;
                 if style.max_lines == Some(0) {
                     return Err(invalid("text", "max_lines 不能为 0"));
+                }
+            }
+            Self::CodeEditor {
+                id,
+                value,
+                language,
+                rows,
+                ..
+            } => {
+                check_id("code_editor", id, ids)?;
+                check_text("code_editor", value, MAX_CODE_EDITOR_LEN)?;
+                if let Some(language) = language {
+                    if language.is_empty()
+                        || language.len() > 32
+                        || !language
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+                    {
+                        return Err(invalid("code_editor", "language 标识非法"));
+                    }
+                }
+                if !(1..=MAX_CODE_EDITOR_ROWS).contains(rows) {
+                    return Err(invalid(
+                        "code_editor",
+                        format!("rows 必须在 1..={MAX_CODE_EDITOR_ROWS} 内"),
+                    ));
+                }
+            }
+            Self::Image {
+                id,
+                src,
+                alt,
+                width,
+                height,
+                ..
+            } => {
+                if let Some(id) = id {
+                    check_id("image", id, ids)?;
+                }
+                check_image_src(src)?;
+                check_optional_text("image", alt.as_deref(), 256)?;
+                for (name, dimension) in [("width", width), ("height", height)] {
+                    if let Some(dimension) = dimension {
+                        if !dimension.is_finite()
+                            || *dimension <= 0.0
+                            || *dimension > MAX_LAYOUT_DIMENSION
+                        {
+                            return Err(invalid(
+                                "image",
+                                format!("{name} 必须在 (0, {MAX_LAYOUT_DIMENSION}] 内"),
+                            ));
+                        }
+                    }
                 }
             }
             Self::Badge { label, .. } => check_text("badge", label, 128)?,
@@ -1681,11 +1883,33 @@ impl ViewNode {
                 check_text("modal", title, 256)?;
                 child.validate_node(depth + 1, inside_page, ids)?;
             }
-            Self::Page { sidebar, content } => {
+            Self::Page {
+                sidebar,
+                shortcuts,
+                content,
+            } => {
                 // 「侧栏套侧栏」在视觉上没有意义，只会让插件把布局责任推回宿主，
                 // 因此 Page 只允许出现一次（根节点）。
                 if inside_page {
                     return Err(invalid("page", "Page 不允许嵌套在另一个 Page 内"));
+                }
+                if shortcuts.len() > MAX_PAGE_SHORTCUTS {
+                    return Err(invalid(
+                        "page",
+                        format!("快捷键超过 {MAX_PAGE_SHORTCUTS} 条"),
+                    ));
+                }
+                let mut shortcut_ids = BTreeSet::new();
+                let mut shortcut_keys = BTreeSet::new();
+                for shortcut in shortcuts {
+                    check_id("page", &shortcut.id, &mut shortcut_ids)?;
+                    if !is_valid_shortcut_key(&shortcut.key) {
+                        return Err(invalid("page", format!("快捷键非法：`{}`", shortcut.key)));
+                    }
+                    if !shortcut_keys.insert(shortcut.key.to_ascii_lowercase()) {
+                        return Err(invalid("page", format!("快捷键重复：`{}`", shortcut.key)));
+                    }
+                    check_optional_text("page", shortcut.label.as_deref(), 64)?;
                 }
                 // 侧栏与主内容区共享同一份 id 集合：跨区域的重复 id 会让事件
                 // 无法判断来源，必须在协议层就拒绝。
@@ -1763,6 +1987,57 @@ pub fn is_valid_node_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+/// 快捷键写法是否合法：`cmd+k` / `ctrl+shift+p` / `alt+enter`。
+///
+/// 只校验形状（修饰键 + 一个主键），不枚举按键：宿主把无法映射的组合静默
+/// 跳过即可，协议层不该因为新增一个键名就拒绝整棵树。
+pub fn is_valid_shortcut_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > 64 {
+        return false;
+    }
+    let mut parts = key.split('+');
+    let Some(main) = parts.next_back() else {
+        return false;
+    };
+    if main.is_empty() || !main.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    for modifier in parts {
+        let modifier = modifier.to_ascii_lowercase();
+        if !matches!(
+            modifier.as_str(),
+            "cmd" | "command" | "ctrl" | "control" | "alt" | "option" | "shift" | "super"
+        ) {
+            return false;
+        }
+        if !seen.insert(modifier) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 图片 `src` 的形状校验：只允许 `plugin:` 与 `file:` 两种前缀。
+///
+/// 这里**不做**文件系统判断（协议 crate 不碰 IO）：`file:` 的真实性由宿主在
+/// 渲染时按授权目录解析，解析失败渲染占位卡。
+fn check_image_src(src: &str) -> Result<(), ViewError> {
+    if src.is_empty() || src.len() > MAX_IMAGE_SRC_LEN {
+        return Err(invalid("image", "src 长度非法"));
+    }
+    if src.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        return Err(invalid("image", "src 含非法字符"));
+    }
+    let Some((scheme, rest)) = src.split_once(':') else {
+        return Err(invalid("image", "src 必须以 plugin: 或 file: 开头"));
+    };
+    if !matches!(scheme, "plugin" | "file") || rest.is_empty() {
+        return Err(invalid("image", "src 必须以 plugin: 或 file: 开头"));
+    }
+    Ok(())
 }
 
 fn check_id(node: &'static str, id: &str, ids: &mut BTreeSet<String>) -> Result<(), ViewError> {
@@ -2005,6 +2280,7 @@ mod tests {
                             tone: ColorToken::Primary,
                         },
                         ViewNode::Text {
+                            id: None,
                             content: "本地文档库".to_string(),
                             style: TextStyle {
                                 color: ColorToken::Foreground,
@@ -2350,6 +2626,7 @@ mod tests {
     #[test]
     fn page_roundtrips_and_shares_the_id_space() -> Result<(), serde_json::Error> {
         let page = ViewNode::Page {
+            shortcuts: Vec::new(),
             sidebar: Some(Box::new(ViewNode::vstack(vec![ViewNode::button(
                 "search", "搜索",
             )]))),
@@ -2364,6 +2641,7 @@ mod tests {
 
         // 无侧栏的 Page 也必须合法（壳层据此自动全宽）。
         let full_width = ViewNode::Page {
+            shortcuts: Vec::new(),
             sidebar: None,
             content: Box::new(ViewNode::text("全宽")),
         };
@@ -2378,6 +2656,7 @@ mod tests {
     #[test]
     fn page_rejects_duplicate_ids_across_sidebar_and_content() {
         let duplicate = ViewNode::Page {
+            shortcuts: Vec::new(),
             sidebar: Some(Box::new(ViewNode::button("same", "A"))),
             content: Box::new(ViewNode::button("same", "B")),
         };
@@ -2390,7 +2669,9 @@ mod tests {
     #[test]
     fn page_cannot_be_nested_inside_another_page() {
         let nested = ViewNode::Page {
+            shortcuts: Vec::new(),
             sidebar: Some(Box::new(ViewNode::Page {
+                shortcuts: Vec::new(),
                 sidebar: None,
                 content: Box::new(ViewNode::text("内层")),
             })),
@@ -2400,10 +2681,12 @@ mod tests {
 
         // 深层嵌套（藏在 Card 里）同样被拒绝。
         let deep = ViewNode::Page {
+            shortcuts: Vec::new(),
             sidebar: None,
             content: Box::new(ViewNode::Card {
                 title: None,
                 child: Box::new(ViewNode::Page {
+                    shortcuts: Vec::new(),
                     sidebar: None,
                     content: Box::new(ViewNode::text("内层")),
                 }),
@@ -2450,6 +2733,7 @@ mod tests {
                         children: vec![ViewNode::text("a"), ViewNode::text("b")],
                     },
                     ViewNode::Box {
+                        context_menu: Vec::new(),
                         id: Some("hero".to_string()),
                         padding: Spacing::Lg,
                         radius: RadiusToken::Lg,
@@ -2715,6 +2999,7 @@ mod tests {
     #[test]
     fn clickable_box_requires_a_unique_id() {
         let boxed = |id: Option<&str>, clickable: bool| ViewNode::Box {
+            context_menu: Vec::new(),
             id: id.map(str::to_string),
             padding: Spacing::Sm,
             radius: RadiusToken::Md,
@@ -2762,6 +3047,7 @@ mod tests {
         assert!(crowded.validate().is_err());
 
         let sized = |max_width: Option<f32>| ViewNode::Box {
+            context_menu: Vec::new(),
             id: None,
             padding: Spacing::None,
             radius: RadiusToken::None,
@@ -2964,6 +3250,7 @@ mod tests {
     #[test]
     fn interactivity_reflects_node_semantics() {
         let boxed = |clickable: bool| ViewNode::Box {
+            context_menu: Vec::new(),
             id: clickable.then(|| "tile".to_string()),
             padding: Spacing::Sm,
             radius: RadiusToken::Md,
@@ -3294,5 +3581,178 @@ mod tests {
         assert!(!legacy.closable);
         assert!(!legacy.dirty);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pl20_validation {
+    use super::*;
+
+    fn assert_invalid(node: ViewNode, needle: &str) {
+        match node.validate() {
+            Ok(()) => panic!("必须拒绝：{needle}"),
+            Err(error) => {
+                let text = error.to_string();
+                assert!(text.contains(needle), "错误信息应包含 `{needle}`：{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_sources_are_restricted_to_two_schemes() {
+        assert!(ViewNode::Image {
+            id: None,
+            src: "plugin:thumbs/a.png".to_string(),
+            alt: None,
+            width: Some(320.0),
+            height: None,
+            fit: ImageFit::Cover,
+            radius: RadiusToken::Sm,
+        }
+        .validate()
+        .is_ok());
+        assert!(ViewNode::Image {
+            id: None,
+            src: "file:/tmp/a.png".to_string(),
+            alt: Some("缩略图".to_string()),
+            width: None,
+            height: None,
+            fit: ImageFit::Contain,
+            radius: RadiusToken::Sm,
+        }
+        .validate()
+        .is_ok());
+        assert_invalid(
+            ViewNode::Image {
+                id: None,
+                src: "https://example.com/a.png".to_string(),
+                alt: None,
+                width: None,
+                height: None,
+                fit: ImageFit::Contain,
+                radius: RadiusToken::Sm,
+            },
+            "plugin: 或 file:",
+        );
+        assert_invalid(
+            ViewNode::Image {
+                id: None,
+                src: "plugin:../escape.png".to_string(),
+                alt: None,
+                width: Some(0.0),
+                height: None,
+                fit: ImageFit::Contain,
+                radius: RadiusToken::Sm,
+            },
+            "width",
+        );
+    }
+
+    #[test]
+    fn page_shortcuts_are_validated() {
+        let page = |shortcuts: Vec<ShortcutSpec>| ViewNode::Page {
+            sidebar: None,
+            shortcuts,
+            content: Box::new(ViewNode::text("正文")),
+        };
+        assert!(page(vec![ShortcutSpec {
+            id: "clear".to_string(),
+            key: "cmd+k".to_string(),
+            label: Some("清屏".to_string()),
+        }])
+        .validate()
+        .is_ok());
+        assert_invalid(
+            page(vec![ShortcutSpec {
+                id: "clear".to_string(),
+                key: "cmd+".to_string(),
+                label: None,
+            }]),
+            "快捷键非法",
+        );
+        assert_invalid(
+            page(vec![
+                ShortcutSpec {
+                    id: "a".to_string(),
+                    key: "cmd+k".to_string(),
+                    label: None,
+                },
+                ShortcutSpec {
+                    id: "b".to_string(),
+                    key: "CMD+K".to_string(),
+                    label: None,
+                },
+            ]),
+            "快捷键重复",
+        );
+    }
+
+    #[test]
+    fn context_menu_items_are_validated() {
+        let boxed = |items: Vec<ContextMenuItem>| ViewNode::Box {
+            id: Some("panel".to_string()),
+            padding: Spacing::Sm,
+            radius: RadiusToken::Sm,
+            background: None,
+            border: None,
+            max_width: None,
+            clickable: false,
+            context_menu: items,
+            child: Box::new(ViewNode::text("内容")),
+        };
+        assert!(boxed(vec![ContextMenuItem {
+            id: "copy".to_string(),
+            label: "复制".to_string(),
+            disabled: false,
+        }])
+        .validate()
+        .is_ok());
+        assert_invalid(
+            boxed(vec![
+                ContextMenuItem {
+                    id: "copy".to_string(),
+                    label: "复制".to_string(),
+                    disabled: false,
+                };
+                MAX_CONTEXT_MENU_ITEMS + 1
+            ]),
+            "右键菜单超过",
+        );
+    }
+
+    #[test]
+    fn code_editor_limit_is_larger_than_textarea() {
+        let value = "a".repeat(MAX_TEXT_LEN + 1);
+        assert!(ViewNode::CodeEditor {
+            id: "editor".to_string(),
+            value: value.clone(),
+            language: Some("rust".to_string()),
+            read_only: false,
+            rows: 20,
+            line_numbers: true,
+        }
+        .validate()
+        .is_ok());
+        assert!(ViewNode::CodeEditor {
+            id: "editor".to_string(),
+            value: "a".repeat(MAX_CODE_EDITOR_LEN + 1),
+            language: None,
+            read_only: false,
+            rows: 20,
+            line_numbers: true,
+        }
+        .validate()
+        .is_err());
+        assert_invalid(
+            ViewNode::CodeEditor {
+                id: "editor".to_string(),
+                value,
+                language: None,
+                read_only: false,
+                rows: 0,
+                line_numbers: true,
+            },
+            "rows",
+        );
     }
 }

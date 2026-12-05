@@ -195,6 +195,7 @@ mod tests {
         };
         assert_eq!(op.kind(), "append_text");
         let mut tree = ViewNode::Text {
+            id: None,
             content: "a".to_string(),
             style: TextStyle::default(),
         };
