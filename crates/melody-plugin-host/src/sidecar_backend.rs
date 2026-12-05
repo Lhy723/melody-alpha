@@ -47,7 +47,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     io::{BufRead, BufReader, ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -2138,7 +2138,7 @@ fn verify_program(plugin: &DiscoveredPlugin) -> Result<PathBuf, PluginHostError>
 
 /// Unix 上补可执行位（市场安装解压不还原权限位，spawn 前必须显式设置）。
 #[cfg(unix)]
-fn ensure_executable(path: &Path) -> Result<(), PluginHostError> {
+fn ensure_executable(path: &std::path::Path) -> Result<(), PluginHostError> {
     use std::os::unix::fs::PermissionsExt;
 
     let metadata = std::fs::metadata(path).map_err(|error| {
