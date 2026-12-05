@@ -1313,3 +1313,128 @@ fn stale_reader_eof_does_not_cancel_new_generation_requests() -> TestResult {
     backend.stop(PLUGIN, &bus)?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// 异步启动失败：结局必须按新代际送达，宿主不能停在 Starting
+// ---------------------------------------------------------------------------
+
+/// `start_async` 的进程拉起失败必须变成一条**新代际**的失败结局。
+///
+/// `spawn_process` 第一件事就是切代；若失败结局用调用前的旧代际投递，代际
+/// 校验会把它静默丢弃，宿主就永远停在 `Starting`，也永远不计入故障计数。
+#[test]
+fn async_start_failure_settles_with_the_new_generation() -> TestResult {
+    const PLUGIN: &str = "melody.mock.nobinary";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    // 先正常加载（加载期会校验入口），再把入口清空：失败点因此落在
+    // `spawn_process` 内部，也就是 `begin_new_process()` 之后。
+    backend.load(&plugin, &settings)?;
+    let entry = package.join(format!("bin/{}", sidecar_binary_name()));
+    std::fs::write(&entry, b"")?;
+
+    let queued = Instant::now();
+    backend.start_async(&plugin, &settings, &bus)?;
+    assert!(
+        queued.elapsed() < Duration::from_millis(200),
+        "start_async 必须立刻返回，实际耗时 {:?}",
+        queued.elapsed()
+    );
+
+    let settled = collect_pushes(&mut backend, PLUGIN, Duration::from_secs(5), |pushes| {
+        pushes.iter().any(|push| {
+            matches!(
+                push,
+                PluginPush::RequestSettled(outcome)
+                    if outcome.request == melody_plugin_host::BackendRequestKind::Start
+            )
+        })
+    })?;
+    let outcome = settled
+        .iter()
+        .find_map(|push| match push {
+            PluginPush::RequestSettled(outcome)
+                if outcome.request == melody_plugin_host::BackendRequestKind::Start =>
+            {
+                Some(outcome)
+            }
+            _ => None,
+        })
+        .ok_or("启动失败必须交付一条 Start 结局")?;
+    assert!(
+        !outcome.ok,
+        "空入口文件必须失败，而不是报告启动成功：{outcome:?}"
+    );
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("旁路")),
+        "失败原因必须可诊断：{outcome:?}"
+    );
+    // worker 线程按插件长期存活（供重试），但绝不能留下子进程。
+    assert!(
+        backend.process_id(PLUGIN).is_none(),
+        "启动失败后不能留下活进程"
+    );
+
+    backend.unload(PLUGIN)?;
+    Ok(())
+}
+
+/// 真实 spawn 失败的异步启动必须能驱动宿主的故障计数与自动停用。
+///
+/// 这条覆盖的是「失败结局是否到达渲染线程」：只要结局按新代际投递，宿主就会
+/// 把它计入 `Faulted`；连续三次即可自动停用，而不是永远停在 `Starting`。
+#[test]
+fn repeated_async_start_failures_are_observable_by_the_host() -> TestResult {
+    const PLUGIN: &str = "melody.mock.nobinary";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+    std::fs::write(package.join(format!("bin/{}", sidecar_binary_name())), b"")?;
+
+    for round in 0..3 {
+        backend.start_async(&plugin, &settings, &bus)?;
+        let settled = collect_pushes(&mut backend, PLUGIN, Duration::from_secs(5), |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::RequestSettled(outcome)
+                        if outcome.request == melody_plugin_host::BackendRequestKind::Start
+                )
+            })
+        })?;
+        let failed = settled.iter().any(|push| {
+            matches!(
+                push,
+                PluginPush::RequestSettled(outcome)
+                    if outcome.request == melody_plugin_host::BackendRequestKind::Start
+                        && !outcome.ok
+            )
+        });
+        assert!(
+            failed,
+            "第 {round} 次启动失败必须交付可观察的失败结局：{settled:?}"
+        );
+        assert!(
+            backend.process_id(PLUGIN).is_none(),
+            "第 {round} 次失败后不能留下活进程"
+        );
+    }
+
+    backend.unload(PLUGIN)?;
+    Ok(())
+}

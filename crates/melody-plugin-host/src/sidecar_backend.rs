@@ -1513,16 +1513,21 @@ fn handle_command(
                         }
                     }
                 }
-                Err(error) => {
-                    // 只交付一条失败结局：再发 `Fault` 会让「一次启动失败」被计成
-                    // 两次故障，三次自动停用的阈值就被提前触发。
+                Err(StartFailure {
+                    error,
+                    generation: failed_generation,
+                }) => {
+                    // 用**这次尝试的代际**投递：`spawn_process` 内部已经切代，
+                    // 用入口处捕获的旧代际会被代际校验静默丢弃，宿主就会一直
+                    // 停在 `Starting`。只交付一条失败结局：再发 `Fault` 会让
+                    // 一次启动失败被计成两次故障。
                     match reply {
                         Some(reply) => {
                             let _ = reply.send(Err(error));
                         }
                         None => {
                             shared.channel.deliver_push_for(
-                                generation,
+                                failed_generation,
                                 PluginPush::RequestSettled(PluginRequestOutcome {
                                     request: BackendRequestKind::Start,
                                     request_id: 0,
@@ -1707,6 +1712,22 @@ fn handle_command(
     Ok(())
 }
 
+/// 一次启动尝试的失败：带上**这次尝试实际使用的代际**。
+///
+/// 启动失败必须按新代际交付结局：`spawn_process` 第一件事就是
+/// `begin_new_process()`，用调用前的旧代际投递会被代际校验静默丢弃，
+/// 宿主于是永远停在 `Starting`。
+struct StartFailure {
+    error: String,
+    generation: u64,
+}
+
+impl From<(String, u64)> for StartFailure {
+    fn from((error, generation): (String, u64)) -> Self {
+        Self { error, generation }
+    }
+}
+
 /// 拉起进程、发送 `start` 帧并完成 `ready` 握手。
 fn spawn_process(
     plugin: &DiscoveredPlugin,
@@ -1715,21 +1736,29 @@ fn spawn_process(
     config: &SidecarConfig,
     shared: &Arc<WorkerShared>,
     plugin_name: &str,
-) -> Result<(RunningProcess, u32, u64), String> {
+) -> Result<(RunningProcess, u32, u64), StartFailure> {
     // 先清掉上一个进程的协商结果、通道状态与在途请求，再拉起新进程：
     // `ready` 帧只写一次，若沿用旧值，重启后的协议版本就永远停在上一次协商
     // 的结果上；旧请求留在表里则会在新进程运行后推一条失败结局。
     let generation = shared.begin_new_process();
     let Some(loaded_program) = verify_program(plugin).ok() else {
-        return Err(format!("旁路入口校验失败：{}", plugin.entry_path.display()));
+        return Err(StartFailure {
+            error: format!("旁路入口校验失败：{}", plugin.entry_path.display()),
+            generation,
+        });
     };
     #[cfg(unix)]
-    ensure_executable(&loaded_program).map_err(|error| error.to_string())?;
+    ensure_executable(&loaded_program).map_err(|error| StartFailure {
+        error: error.to_string(),
+        generation,
+    })?;
 
     let plugin_id = plugin.id().to_string();
     let package_dir = plugin.package_dir.clone();
-    let authorized_json = serde_json::to_string(authorized)
-        .map_err(|error| format!("序列化授权目录失败：{error}"))?;
+    let authorized_json = serde_json::to_string(authorized).map_err(|error| StartFailure {
+        error: format!("序列化授权目录失败：{error}"),
+        generation,
+    })?;
 
     let mut command = Command::new(&loaded_program);
     command
@@ -1752,27 +1781,28 @@ fn spawn_process(
         command.process_group(0);
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("启动旁路进程失败：{}：{error}", loaded_program.display()))?;
+    let mut child = command.spawn().map_err(|error| StartFailure {
+        error: format!("启动旁路进程失败：{}：{error}", loaded_program.display()),
+        generation,
+    })?;
     shared.pid.store(child.id(), Ordering::Relaxed);
     let Some(stdin) = child.stdin.take() else {
-        return Err(abort_child(
-            child,
-            "启动旁路进程失败：标准输入不可用".to_string(),
-        ));
+        return Err(StartFailure {
+            error: abort_child(child, "启动旁路进程失败：标准输入不可用".to_string()),
+            generation,
+        });
     };
     let Some(stdout) = child.stdout.take() else {
-        return Err(abort_child(
-            child,
-            "启动旁路进程失败：标准输出不可用".to_string(),
-        ));
+        return Err(StartFailure {
+            error: abort_child(child, "启动旁路进程失败：标准输出不可用".to_string()),
+            generation,
+        });
     };
     let Some(stderr) = child.stderr.take() else {
-        return Err(abort_child(
-            child,
-            "启动旁路进程失败：标准错误不可用".to_string(),
-        ));
+        return Err(StartFailure {
+            error: abort_child(child, "启动旁路进程失败：标准错误不可用".to_string()),
+            generation,
+        });
     };
 
     let reader = {
@@ -1784,10 +1814,10 @@ fn spawn_process(
         {
             Ok(handle) => handle,
             Err(error) => {
-                return Err(abort_child(
-                    child,
-                    format!("启动旁路进程读线程失败：{error}"),
-                ))
+                return Err(StartFailure {
+                    error: abort_child(child, format!("启动旁路进程读线程失败：{error}")),
+                    generation,
+                })
             }
         }
     };
@@ -1803,7 +1833,10 @@ fn spawn_process(
         };
         process.close_stdin();
         terminate_process_group(&mut process.child);
-        return Err(format!("启动旁路进程日志线程失败：{error}"));
+        return Err(StartFailure {
+            error: format!("启动旁路进程日志线程失败：{error}"),
+            generation,
+        });
     }
 
     let mut process = RunningProcess {
@@ -1825,7 +1858,10 @@ fn spawn_process(
             reply: PendingReply::Sync(tx),
         },
     ) {
-        return Err("旁路进程代际已切换，放弃启动".to_string());
+        return Err(StartFailure {
+            error: "旁路进程代际已切换，放弃启动".to_string(),
+            generation,
+        });
     }
     let start_frame = OutgoingFrame {
         request_id: Some(start_request_id),
@@ -1841,27 +1877,33 @@ fn spawn_process(
     if let Err(error) = process.send(&start_frame) {
         // 发送失败：清理刚注册的 pending，避免超时路径误报一条陈旧请求。
         shared.channel.take_for(generation, start_request_id);
-        return Err(error);
+        return Err(StartFailure { error, generation });
     }
     match rx.recv_timeout(config.request_timeout) {
         Ok(Ok(_)) => {}
-        Ok(Err(error)) => return Err(error),
+        Ok(Err(error)) => return Err(StartFailure { error, generation }),
         Err(_) => {
-            return Err(format!(
-                "旁路进程 `{plugin_id}` 在 {:?} 内没有响应 start 请求",
-                config.request_timeout
-            ))
+            return Err(StartFailure {
+                error: format!(
+                    "旁路进程 `{plugin_id}` 在 {:?} 内没有响应 start 请求",
+                    config.request_timeout
+                ),
+                generation,
+            })
         }
     }
     // `ready` 握手：旧插件不发 `ready`，超时后按 v1 兼容继续。
     let protocol = match shared.channel.wait_ready(generation, config.ready_timeout) {
         Some(protocol) => {
             if !(SIDECAR_PROTOCOL_MIN..=SIDECAR_PROTOCOL_VERSION).contains(&protocol) {
-                return Err(format!(
-                    "旁路进程 `{plugin_id}` 的协议版本 {protocol} 不在支持范围 \
-                     {}..={SIDECAR_PROTOCOL_VERSION} 内",
-                    SIDECAR_PROTOCOL_MIN
-                ));
+                return Err(StartFailure {
+                    error: format!(
+                        "旁路进程 `{plugin_id}` 的协议版本 {protocol} 不在支持范围 \
+                         {}..={SIDECAR_PROTOCOL_VERSION} 内",
+                        SIDECAR_PROTOCOL_MIN
+                    ),
+                    generation,
+                });
             }
             protocol
         }

@@ -129,6 +129,7 @@ plugin: response(ok) → ready(protocol=2 | 1 | 省略)
 - **协商状态属于单个进程，不属于插件**：worker 线程按插件长期存活，重启只换进程；每次 spawn 前 `begin_new_process` 清空 `ready` 握手、`negotiated`、整个推流队列与全部在途请求。否则 v2 重载为 v1 会继续按 v2 发帧，v1 升级到 v2 则永远停在 v1。重启前还会注销上一次注册的能力，避免 v1 进程背后挂着已死的 handler。
 - **进程代际（generation）**：每次 spawn 递增一个代际号，读线程按自己 spawn 时的代际投递。旧进程的迟到帧（视图、补丁、终端字节、通知、宿主动作、故障）与 EOF 一律丢弃，不会写进新进程的界面或请求表。旧代际的在途请求在切换时即被取消：同步等待者收到「进程已重启」，异步结局**不**推流——否则它们会在新进程启动后经 `expire()` 推一条失败结局，把新进程误标成 `Faulted`。
 - **代际与状态在同一把锁内**：代际、推流队列、关闭标记、`ready` 握手与在途请求都放在 `Channel.state` 这一个 `Mutex` 里，所有入口是 `*_for(generation, …)` 形式，在同一临界区完成「校验代际 + 消费」。锁外只做唤醒与同步回填，因此不存在「检查代际 → 释放锁 → 改状态」的 TOCTOU 窗口。
+- **失败结局用「这次尝试的代际」**：`spawn_process` 的第一件事就是切代，因此它失败时返回 `StartFailure { error, generation }`，把**本次尝试实际使用的代际**一起交回；异步启动失败按该代际投递 `RequestSettled(Start, ok=false)`。用调用前的旧代际投递会被代际校验静默丢弃，宿主会永远停在 `Starting`，也不会计入故障计数。
 - **没有无代际的投递入口**：`deliver_push` / `fail` 这类「读取当前代际」的版本已删除，编译期就不可能从读线程漏掉代际参数。`dispatch_line` 也不做前置预检——代际校验只发生在各分支自己的临界区内，避免「预检通过、消费时已切代」。`fault` 帧走 `fail_for`：代际不匹配时既不投递也不关闭通道。
 - **`request_id` 跨重启单调递增**：编号由 worker 的原子计数器分配，重启不归零。即使某条旧应答迟到，它的编号也不可能命中新进程的请求——这是代际判定之外的第二道保险。
 - `negotiated_protocol(plugin_id)` 暴露给诊断 / 测试。
@@ -328,6 +329,7 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 | 重启时旧代际 pending / 推流不污染新进程 | `restart_isolates_previous_generation_pending_and_pushes`、`generation_tests::*` |
 | 代际校验与消费原子（TOCTOU） | `generation_tests::stale_generation_cannot_take_new_generation_pending`、`stale_generation_host_action_and_fault_do_not_reach_new_generation`、`request_ids_stay_monotonic_across_restarts` |
 | `dispatch_line` 的 HostAction / Fault 分支带代际 | `generation_tests::dispatch_line_drops_stale_host_action_and_fault_frames` |
+| 异步启动失败按新代际交付（不会卡在 Starting） | `async_start_failure_settles_with_the_new_generation`、`repeated_async_start_failures_are_observable_by_the_host` |
 | 动态授权目录实时推送（且不发给 v1） | `authorized_dirs_change_reaches_running_v2_sidecar` |
 | `[[exports]]` → `invoke` → `result` | `sidecar_exports_bridge_bus_invoke` |
 | 进程组整组回收 | `stop_reclaims_the_whole_process_group`（Unix） |
