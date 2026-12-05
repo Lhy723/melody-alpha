@@ -696,22 +696,19 @@ mod desktop {
             let handle = notification
                 .show()
                 .map_err(|error| NotificationError::Delivery(error.to_string()))?;
-            match (on_click, request.action_id.is_some()) {
-                (Some(on_click), true) => {
-                    let spawned = std::thread::Builder::new()
-                        .name("melody-notification-click".to_string())
-                        .spawn(move || {
-                            handle.wait_for_action(move |action| {
-                                if action == "default" {
-                                    on_click();
-                                }
-                            });
+            if let (Some(on_click), true) = (on_click, request.action_id.is_some()) {
+                let spawned = std::thread::Builder::new()
+                    .name("melody-notification-click".to_string())
+                    .spawn(move || {
+                        handle.wait_for_action(move |action| {
+                            if action == "default" {
+                                on_click();
+                            }
                         });
-                    if let Err(error) = spawned {
-                        tracing::warn!(%error, "启动通知点击监听线程失败");
-                    }
+                    });
+                if let Err(error) = spawned {
+                    tracing::warn!(%error, "启动通知点击监听线程失败");
                 }
-                _ => {}
             }
             Ok(())
         }
