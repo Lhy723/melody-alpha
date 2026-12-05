@@ -999,9 +999,12 @@ mod tests {
 
     use super::{
         install_marketplace_plugin, sha256_hex, spawn_marketplace_install_with_progress,
-        uninstall_plugin, validate_staged_package, InstallEvent, InstallPhase, InstallProgress,
-        MarketplaceEntry, MarketplaceInstallError, MAX_PLUGIN_ARCHIVE_ENTRIES,
+        uninstall_plugin, InstallEvent, InstallPhase, InstallProgress, MarketplaceEntry,
+        MarketplaceInstallError, MAX_PLUGIN_ARCHIVE_ENTRIES,
     };
+    // 只有 `#[cfg(unix)]` 的暂存校验用例直接调它，Windows 上避免 unused import。
+    #[cfg(unix)]
+    use super::validate_staged_package;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1072,6 +1075,10 @@ mod tests {
     }
 
     /// 断言暂存目录校验失败并取回错误。
+    ///
+    /// 仅被 `#[cfg(unix)]` 的符号链接逃逸用例使用，这里必须同条件裁掉，
+    /// 否则 Windows 上会成为 dead_code（`-D warnings` 直接失败）。
+    #[cfg(unix)]
     fn staging_failure(staging: &Path) -> MarketplaceInstallError {
         match validate_staged_package(staging, PLUGIN_ID) {
             Ok(version) => panic!("校验必须失败，但通过了：{version}"),
