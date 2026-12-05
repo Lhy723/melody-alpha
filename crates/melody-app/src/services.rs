@@ -416,6 +416,18 @@ impl NotificationController {
         request_permission: bool,
         cx: &mut Context<Self>,
     ) {
+        self.send_with_click(settings, request, request_permission, None, cx);
+    }
+
+    /// 发送通知，并在用户点击时执行 `on_click`（在后台线程调用）。
+    pub fn send_with_click(
+        &mut self,
+        settings: NotificationSettings,
+        request: NotificationRequest,
+        request_permission: bool,
+        on_click: Option<Box<dyn FnOnce() + Send>>,
+        cx: &mut Context<Self>,
+    ) {
         if self.sending {
             return;
         }
@@ -430,7 +442,7 @@ impl NotificationController {
                     let permission = service.request_permission();
                     tracing::debug!(?permission, "系统通知权限状态");
                 }
-                let outcome = service.send(&settings, &request);
+                let outcome = service.send_with_click(&settings, &request, on_click);
                 let _ = sender.send(outcome);
             })
             .detach();

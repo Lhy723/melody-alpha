@@ -199,6 +199,88 @@ const PERMISSION_CHIP_NEUTRAL_ALPHA: f32 = 0.05;
 /// 三处界面（已安装卡片、市场列表卡片、插件详情页）共用这一份实现，同一份
 /// 权限声明在任何位置的颜色、尺寸、圆角都完全一致；此前各处自己画，列表里
 /// 一排权限全被刷成警示黄，读起来像满屏报错。
+/// 运行档位的展示名。
+pub fn runtime_tier_label(tier: melody_plugin_api::RuntimeTier) -> &'static str {
+    match tier {
+        melody_plugin_api::RuntimeTier::Wasm => "WASM 沙箱",
+        melody_plugin_api::RuntimeTier::Sidecar => "原生可信进程",
+    }
+}
+
+/// Sidecar 档位的信任提示正文。
+pub const SIDECAR_TRUST_TEXT: &str = "原生可信进程，运行于本机用户权限，不受 WASM 权限沙箱限制。下方能力声明是运行提示，不是宿主沙箱的拦截项。";
+/// WASM 档位的权限说明。
+pub const WASM_SANDBOX_TEXT: &str = "WASM 沙箱内运行：文件、网络与命令权限由宿主逐项拦截。";
+
+/// 运行档位胶囊（列表卡 / 详情页共用）。
+pub fn render_runtime_tier_chip(
+    tier: melody_plugin_api::RuntimeTier,
+    palette: &TokenPalette,
+) -> AnyElement {
+    let (tone, background) = match tier {
+        melody_plugin_api::RuntimeTier::Wasm => (palette.muted, palette.foreground.alpha(0.06)),
+        melody_plugin_api::RuntimeTier::Sidecar => (palette.warning, palette.warning.alpha(0.12)),
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(999.))
+        .bg(background)
+        .text_size(px(10.))
+        .text_color(tone)
+        .child(runtime_tier_label(tier))
+        .into_any_element()
+}
+
+/// 运行档位信任提示卡：市场详情页与插件卡片共用同一套文案。
+pub fn render_runtime_tier_notice(
+    tier: melody_plugin_api::RuntimeTier,
+    palette: &TokenPalette,
+) -> AnyElement {
+    let (tone, title, body) = match tier {
+        melody_plugin_api::RuntimeTier::Wasm => {
+            (palette.muted, "WASM 沙箱运行档", WASM_SANDBOX_TEXT)
+        }
+        melody_plugin_api::RuntimeTier::Sidecar => {
+            (palette.warning, "原生可信运行档", SIDECAR_TRUST_TEXT)
+        }
+    };
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap(px(6.))
+        .p(px(8.))
+        .rounded(px(8.))
+        .bg(tone.alpha(0.08))
+        .border_1()
+        .border_color(tone.alpha(0.28))
+        .child(
+            Icon::new(gpui_kit::assets::IconName::TriangleAlert)
+                .with_size(px(13.))
+                .text_color(tone),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tone)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette.muted)
+                        .child(body),
+                ),
+        )
+        .into_any_element()
+}
+
 pub fn render_permission_chip(
     label: impl Into<SharedString>,
     risky: bool,
@@ -1162,6 +1244,8 @@ pub struct InputSeed<'a> {
     pub secret: bool,
     /// 多行行数（`Some` 表示多行输入框）。
     pub rows: Option<u32>,
+    /// 是否为可编辑代码视图（事件类型与去抖策略不同）。
+    pub code_editor: bool,
 }
 
 /// 滑块的初始参数（插件提交的权威值 + 刻度）。
@@ -1495,6 +1579,14 @@ pub trait PluginViewHost {
         None
     }
 
+    /// 把协议里的图片 `src` 解析成可读的本地路径。
+    ///
+    /// 默认拒绝：没有插件目录 / 授权目录上下文的渲染路径（设置页预览、测试
+    /// 替身）不该读到用户磁盘上的任意文件。
+    fn resolve_image(&mut self, _src: &str, _cx: &App) -> Result<std::path::PathBuf, String> {
+        Err("当前渲染上下文不支持图片".to_string())
+    }
+
     /// 三个新原生槽（`code-view` / `diff-view` / `terminal`）的共享运行时。
     ///
     /// 默认返回 `None`：测试替身 / 设置页预览没有跨帧状态，槽会渲染一条
@@ -1644,7 +1736,9 @@ pub(crate) fn render_view_at(
             border,
             max_width,
             clickable,
+            context_menu,
             child,
+            ..
         } => {
             let mut container = v_flex()
                 .w_full()
@@ -1664,7 +1758,7 @@ pub(crate) fn render_view_at(
                     .mx_auto();
             }
             let inner = render_view_at(child, &child_path(path, 0), ctx, host, window, cx);
-            match (*clickable, id) {
+            let element: AnyElement = match (*clickable, id) {
                 (true, Some(id)) => {
                     let on_event = ctx.on_event.clone();
                     let event_id = id.clone();
@@ -1686,6 +1780,18 @@ pub(crate) fn render_view_at(
                         .into_any_element()
                 }
                 _ => container.child(inner).into_any_element(),
+            };
+            if context_menu.is_empty() {
+                element
+            } else {
+                // 右键菜单必须挂在具体元素上（`ContextMenu<Div>` 不能再追加子节点），
+                // 因此把已完成的元素包进一个无样式容器再挂菜单。
+                attach_context_menu(
+                    div().w_full().child(element),
+                    id.clone().unwrap_or_else(|| format!("menu-{path}")),
+                    context_menu,
+                    ctx,
+                )
             }
         }
         ViewNode::Split {
@@ -1757,7 +1863,7 @@ pub(crate) fn render_view_at(
             .h(px(1.))
             .bg(palette.border.alpha(0.7))
             .into_any_element(),
-        ViewNode::Text { content, style } => {
+        ViewNode::Text { content, style, .. } => {
             let color = palette.color(style.color);
             let mut text = div()
                 .w_full()
@@ -1904,6 +2010,7 @@ pub(crate) fn render_view_at(
                     placeholder: placeholder.as_deref(),
                     secret: *secret,
                     rows: None,
+                    code_editor: false,
                 },
                 window,
                 cx,
@@ -1925,6 +2032,7 @@ pub(crate) fn render_view_at(
                     placeholder: placeholder.as_deref(),
                     secret: false,
                     rows: Some(*rows),
+                    code_editor: false,
                 },
                 window,
                 cx,
@@ -1932,6 +2040,44 @@ pub(crate) fn render_view_at(
             let control = div().w_full().child(Textarea::new(&state));
             field_shell(label.as_deref(), None, palette, control.into_any_element())
         }
+        ViewNode::CodeEditor {
+            id,
+            value,
+            language,
+            read_only,
+            rows,
+            line_numbers,
+        } => render_code_editor(
+            id,
+            value,
+            language.as_deref(),
+            *read_only,
+            *rows,
+            *line_numbers,
+            ctx,
+            host,
+            window,
+            cx,
+        ),
+        ViewNode::Image {
+            src,
+            alt,
+            width,
+            height,
+            fit,
+            radius,
+            ..
+        } => render_image(
+            src,
+            alt.as_deref(),
+            *width,
+            *height,
+            *fit,
+            *radius,
+            ctx,
+            host,
+            cx,
+        ),
         ViewNode::Switch {
             id,
             label,
@@ -2198,8 +2344,12 @@ pub(crate) fn render_view_at(
         }
         // 壳层会把 `Page` 拆成「原生侧栏容器 + 主卡片」；这里是单独渲染
         // （例如设置页预览、测试）时的兜底：有侧栏就左右分栏，否则全宽。
-        ViewNode::Page { sidebar, content } => {
-            match sidebar {
+        ViewNode::Page {
+            sidebar,
+            shortcuts,
+            content,
+        } => {
+            let rendered = match sidebar {
                 Some(sidebar) => h_flex()
                     .w_full()
                     .items_stretch()
@@ -2217,7 +2367,8 @@ pub(crate) fn render_view_at(
                     )))
                     .into_any_element(),
                 None => render_view_at(content, &child_path(path, 0), ctx, host, window, cx),
-            }
+            };
+            attach_page_shortcuts(rendered, shortcuts, ctx, window, cx)
         }
         ViewNode::Widget { kind, id, props } => {
             render_widget(kind, id, props, ctx, host, window, cx)
@@ -2906,6 +3057,329 @@ fn push_tree_rows(
         for child in &node.children {
             push_tree_rows(child, depth + 1, tree_id, selected, ctx, rows);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PL-20 原语：可编辑代码视图 / 图片 / 快捷键 / 右键菜单
+// ---------------------------------------------------------------------------
+
+/// 给容器挂上插件声明的右键菜单。
+fn attach_context_menu(
+    container: Div,
+    node_id: String,
+    items: &[melody_plugin_api::ContextMenuItem],
+    ctx: &ViewRenderContext<'_>,
+) -> AnyElement {
+    use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+
+    let on_event = ctx.on_event.clone();
+    let items: Vec<melody_plugin_api::ContextMenuItem> = items.to_vec();
+    container
+        .context_menu(move |mut menu, _window, _cx| {
+            for item in &items {
+                let on_event = on_event.clone();
+                let node_id = node_id.clone();
+                let item_id = item.id.clone();
+                let label: SharedString = item.label.clone().into();
+                menu = menu.item(PopupMenuItem::Item {
+                    icon: None,
+                    label,
+                    disabled: item.disabled,
+                    checked: false,
+                    is_link: false,
+                    action: None,
+                    handler: Some(Rc::new(move |_event, window, cx| {
+                        on_event(
+                            UiEvent::ContextMenuAction {
+                                id: node_id.clone(),
+                                item_id: item_id.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+                });
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+/// 把按键事件规范化成协议写法（`cmd+k` / `ctrl+shift+p`）。
+fn normalized_keystroke(keystroke: &Keystroke) -> String {
+    let modifiers = &keystroke.modifiers;
+    let mut parts: Vec<&str> = Vec::new();
+    if modifiers.platform {
+        parts.push("cmd");
+    }
+    if modifiers.control {
+        parts.push("ctrl");
+    }
+    if modifiers.alt {
+        parts.push("alt");
+    }
+    if modifiers.shift {
+        parts.push("shift");
+    }
+    parts.push(keystroke.key.as_str());
+    parts.join("+").to_ascii_lowercase()
+}
+
+/// 页面级快捷键：页面根元素获得焦点时匹配并回传 `UiEvent::Shortcut`。
+fn attach_page_shortcuts(
+    rendered: AnyElement,
+    shortcuts: &[melody_plugin_api::ShortcutSpec],
+    ctx: &ViewRenderContext<'_>,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    if shortcuts.is_empty() {
+        return rendered;
+    }
+    let declared: Vec<(String, String)> = shortcuts
+        .iter()
+        .map(|shortcut| (shortcut.id.clone(), shortcut.key.to_ascii_lowercase()))
+        .collect();
+    let on_event = ctx.on_event.clone();
+    let focus = cx.focus_handle();
+    div()
+        .size_full()
+        .track_focus(&focus)
+        .tab_stop(true)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            let pressed = normalized_keystroke(&event.keystroke);
+            if let Some((id, key)) = declared.iter().find(|(_, key)| key_matches(key, &pressed)) {
+                on_event(
+                    UiEvent::Shortcut {
+                        id: id.clone(),
+                        key: key.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+        })
+        .child(rendered)
+        .into_any_element()
+}
+
+/// 声明键与按下键是否匹配：`cmd` 在非 macOS 上等价 `ctrl`，其余逐项相等。
+fn key_matches(declared: &str, pressed: &str) -> bool {
+    let normalize = |raw: &str| {
+        let mut parts: Vec<String> = raw
+            .split('+')
+            .map(|part| match part {
+                "command" => "cmd".to_string(),
+                "control" => "ctrl".to_string(),
+                "option" => "alt".to_string(),
+                other => other.to_ascii_lowercase(),
+            })
+            .collect();
+        parts.sort();
+        parts.join("+")
+    };
+    if normalize(declared) == normalize(pressed) {
+        return true;
+    }
+    // `cmd` / `ctrl` 跨平台等价：把两边的主修饰键统一成 `primary` 再比一次。
+    let unify = |raw: &str| {
+        let normalized = normalize(raw);
+        normalized
+            .split('+')
+            .map(|part| {
+                if part == "cmd" || part == "ctrl" {
+                    "primary"
+                } else {
+                    part
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    };
+    unify(declared) == unify(pressed)
+}
+
+/// 渲染可编辑代码视图：只读时复用 `code-view`（行号 + 高亮），可编辑时用
+/// 等宽多行输入框 + 行号槽 + 保存按钮。
+#[allow(clippy::too_many_arguments)]
+fn render_code_editor(
+    id: &str,
+    value: &str,
+    language: Option<&str>,
+    read_only: bool,
+    rows: u32,
+    line_numbers: bool,
+    ctx: &ViewRenderContext<'_>,
+    host: &mut dyn PluginViewHost,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let palette = ctx.palette;
+    if read_only {
+        let props = crate::plugins::widgets::code_view::CodeViewProps {
+            code: value.to_string(),
+            language: language.map(str::to_string),
+            path: None,
+            start_line: 1,
+            selected: None,
+        };
+        let runtime = host.widget_state();
+        return div()
+            .w_full()
+            .rounded(CONTROL_RADIUS)
+            .border_1()
+            .border_color(palette.border)
+            .overflow_hidden()
+            .child(crate::plugins::widgets::code_view::render(
+                &props,
+                id,
+                ctx,
+                runtime.as_ref(),
+            ))
+            .into_any_element();
+    }
+
+    let state = host.textarea_entity(
+        &format!("code-editor:{id}"),
+        InputSeed {
+            value,
+            placeholder: None,
+            secret: false,
+            rows: Some(rows),
+            code_editor: true,
+        },
+        window,
+        cx,
+    );
+    let line_count = value.lines().count().max(1);
+    let mut gutter = v_flex().flex_shrink_0().py(px(8.)).px(px(6.)).gap(px(0.));
+    if line_numbers {
+        for line in 1..=line_count.min(rows as usize).max(1) {
+            gutter = gutter.child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(18.))
+                    .text_color(palette.muted.alpha(0.7))
+                    .child(format!("{line}")),
+            );
+        }
+    }
+    let on_event = ctx.on_event.clone();
+    let event_id = id.to_string();
+    let save_state = state.clone();
+    let save = Button::new(SharedString::from(format!("code-editor-save-{id}")))
+        .ghost()
+        .small()
+        .label("保存")
+        .on_click(move |_, window, cx| {
+            // 点击时读取实体当前值：按钮闭包捕获的 `value` 是上一帧的快照。
+            let value = save_state.read(cx).value().to_string();
+            on_event(
+                UiEvent::CodeEditorSave {
+                    id: event_id.clone(),
+                    value,
+                },
+                window,
+                cx,
+            );
+        });
+    v_flex()
+        .w_full()
+        .gap(px(4.))
+        .rounded(CONTROL_RADIUS)
+        .border_1()
+        .border_color(palette.border)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px(px(8.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child(format!(
+                            "{} · {line_count} 行",
+                            language.unwrap_or("纯文本")
+                        )),
+                )
+                .child(save),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .child(div().bg(palette.surface).child(gutter))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family("Menlo")
+                        .child(Textarea::new(&state)),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染图片节点：`plugin:` 走包目录，`file:` 由宿主按授权目录校验。
+#[allow(clippy::too_many_arguments)]
+fn render_image(
+    src: &str,
+    alt: Option<&str>,
+    width: Option<f32>,
+    height: Option<f32>,
+    fit: melody_plugin_api::ImageFit,
+    radius: RadiusToken,
+    ctx: &ViewRenderContext<'_>,
+    host: &mut dyn PluginViewHost,
+    cx: &App,
+) -> AnyElement {
+    let palette = ctx.palette;
+    match host.resolve_image(src, cx) {
+        Ok(path) => {
+            let object_fit = match fit {
+                melody_plugin_api::ImageFit::Contain => ObjectFit::Contain,
+                melody_plugin_api::ImageFit::Cover => ObjectFit::Cover,
+                melody_plugin_api::ImageFit::Fill => ObjectFit::Fill,
+            };
+            let mut image = img(path)
+                .object_fit(object_fit)
+                .rounded(radius_value(radius));
+            if let Some(width) = width {
+                image = image.w(px(width.clamp(1.0, MAX_LAYOUT_DIMENSION)));
+            } else {
+                image = image.w_full();
+            }
+            if let Some(height) = height {
+                image = image.h(px(height.clamp(1.0, MAX_LAYOUT_DIMENSION)));
+            }
+            image.into_any_element()
+        }
+        Err(reason) => v_flex()
+            .w_full()
+            .gap(px(2.))
+            .p(px(Spacing::Sm.value()))
+            .rounded(CONTROL_RADIUS)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(palette.muted)
+                    .child(alt.unwrap_or("图片").to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.danger)
+                    .child(reason),
+            )
+            .into_any_element(),
     }
 }
 

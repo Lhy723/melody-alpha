@@ -586,6 +586,13 @@ impl ShellView {
         self.app_state.read(cx).save_now()
     }
 
+    /// 退出前回收全部插件：sidecar 的进程组、WASM 实例与能力总线一起停掉，
+    /// 不允许任何插件进程活过宿主。
+    pub fn shutdown_plugins(&self, cx: &mut App) {
+        self.plugin_center
+            .update(cx, |center, cx| center.stop_all(cx));
+    }
+
     /// 已启用插件的快照（Icon Rail / 侧栏 / 命令面板共用一份顺序）。
     pub fn plugin_summaries(&self, cx: &App) -> Vec<PluginSummary> {
         self.plugin_center.read(cx).enabled_summaries(cx)
@@ -1178,6 +1185,15 @@ impl ShellView {
 
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 通知点击：激活窗口并切到对应插件页（插件中心在后台线程收到点击后
+        // 只记一个待办，跳转必须发生在渲染线程）。
+        if let Some(plugin_id) = self
+            .plugin_center
+            .update(cx, |center, _| center.take_pending_open_plugin())
+        {
+            cx.activate(true);
+            self.navigate_to(ShellRoute::Plugin(plugin_id), cx);
+        }
         let (appearance, stored_collapsed, configured_width) = {
             let state = self.app_state.read(cx);
             (
@@ -1753,10 +1769,12 @@ mod tests {
         use super::{effective_collapsed, route_has_sidebar};
 
         let with_sidebar = ViewNode::Page {
+            shortcuts: Vec::new(),
             sidebar: Some(Box::new(ViewNode::text("插件侧栏"))),
             content: Box::new(ViewNode::text("正文")),
         };
         let full_width = ViewNode::Page {
+            shortcuts: Vec::new(),
             sidebar: None,
             content: Box::new(ViewNode::text("正文")),
         };
