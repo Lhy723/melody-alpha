@@ -100,6 +100,23 @@ fn write_sidecar_package(
     Ok(package)
 }
 
+/// 带 `[[exports]]` 的旁路插件包（能力总线桥接测试）。
+fn write_sidecar_package_with_exports(
+    config_root: &Path,
+    plugin_id: &str,
+    program: &Path,
+    method: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let package = write_sidecar_package(config_root, plugin_id, program)?;
+    let manifest = format!(
+        "id = \"{plugin_id}\"\nname = \"旁路测试 {plugin_id}\"\nversion = \"0.1.0\"\nruntime_tier = \"sidecar\"\n\n[navigation]\nlabel = \"旁路\"\n\n[sidecar_entries]\n\"{key}\" = \"bin/{bin}\"\n\n[[exports]]\nmethod = \"{method}\"\ntitle = \"检索\"\n",
+        key = platform_key(),
+        bin = sidecar_binary_name(),
+    );
+    std::fs::write(package.join("plugin.toml"), manifest)?;
+    Ok(package)
+}
+
 fn write_wasm_package(
     config_root: &Path,
     plugin_id: &str,
@@ -226,7 +243,7 @@ fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
         env_value(&dump, "MELODY_PLUGIN_DIR")?,
         package.display().to_string()
     );
-    assert_eq!(env_value(&dump, "MELODY_PROTOCOL_VERSION")?, "1");
+    assert_eq!(env_value(&dump, "MELODY_PROTOCOL_VERSION")?, "2");
     let dirs_json = env_value(&dump, "MELODY_AUTHORIZED_DIRS")?;
     assert_eq!(
         serde_json::from_str::<Vec<String>>(dirs_json)?,
@@ -239,8 +256,12 @@ fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
         "原始 start 帧：{start_frame}"
     );
     assert!(
-        start_frame.contains("\"protocol\":1"),
+        start_frame.contains("\"protocol\":2"),
         "原始 start 帧：{start_frame}"
+    );
+    assert!(
+        start_frame.contains("\"min_protocol\":1"),
+        "start 帧必须声明最低兼容版本：{start_frame}"
     );
     assert!(
         start_frame.contains("\"authorized_dirs\":["),
@@ -675,5 +696,361 @@ fn two_sidecars_pushing_at_once_keep_their_own_queues() -> TestResult {
 
     backend.stop(PLUGIN_A, &bus)?;
     backend.stop(PLUGIN_B, &bus)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// PL-20：异步请求 / ready 握手 / 动态授权目录 / 能力桥 / 进程组 / 动作回填
+// ---------------------------------------------------------------------------
+
+/// 异步请求：投递立刻返回，结局通过推流回到调用方。
+#[test]
+fn async_requests_settle_through_push_events() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), "melody.mock.async", &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+
+    let queued = Instant::now();
+    backend.start_async(&plugin, &settings, &bus)?;
+    assert!(
+        queued.elapsed() < Duration::from_millis(200),
+        "start_async 必须立刻返回，实际耗时 {:?}",
+        queued.elapsed()
+    );
+    let started = collect_pushes(
+        &mut backend,
+        "melody.mock.async",
+        Duration::from_secs(5),
+        |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::RequestSettled(outcome)
+                        if outcome.request == melody_plugin_host::BackendRequestKind::Start && outcome.ok
+                )
+            })
+        },
+    )?;
+    assert!(started.iter().any(|push| matches!(
+        push,
+        PluginPush::RequestSettled(outcome)
+            if outcome.request == melody_plugin_host::BackendRequestKind::Start
+    )));
+
+    backend.render_async("melody.mock.async", &settings)?;
+    let rendered = collect_pushes(
+        &mut backend,
+        "melody.mock.async",
+        Duration::from_secs(5),
+        |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::RequestSettled(outcome)
+                        if outcome.request == melody_plugin_host::BackendRequestKind::Render
+                            && outcome.ok
+                            && outcome.view.is_some()
+                )
+            })
+        },
+    )?;
+    let view = rendered.iter().find_map(|push| match push {
+        PluginPush::RequestSettled(outcome) if outcome.view.is_some() => outcome.view.clone(),
+        _ => None,
+    });
+    assert!(
+        matches!(view, Some(ViewNode::Empty { title, .. }) if title == "sidecar ok"),
+        "异步渲染必须带回视图：{rendered:?}"
+    );
+
+    backend.stop("melody.mock.async", &bus)?;
+    Ok(())
+}
+
+/// `ready` 协商：v2 插件声明版本 2；不发 ready 的旧插件回落到 v1。
+#[test]
+fn ready_handshake_negotiates_v2_and_legacy_falls_back_to_v1() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let mut backend = sidecar_backend(config_root.path());
+
+    let modern = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.modern",
+        &program,
+    )?)?;
+    backend.load(&modern, &settings)?;
+    backend.start(&modern, &settings, &bus)?;
+    assert_eq!(backend.negotiated_protocol("melody.mock.modern"), Some(2));
+
+    let legacy = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.legacy",
+        &program,
+    )?)?;
+    backend.load(&legacy, &settings)?;
+    backend.start(&legacy, &settings, &bus)?;
+    assert_eq!(
+        backend.negotiated_protocol("melody.mock.legacy"),
+        Some(1),
+        "没有 ready 帧的旧插件必须按 v1 兼容"
+    );
+
+    backend.stop("melody.mock.modern", &bus)?;
+    backend.stop("melody.mock.legacy", &bus)?;
+    Ok(())
+}
+
+/// 动态授权目录：v2 插件运行中收到 `authorized_dirs_changed`，无需重启。
+#[test]
+fn authorized_dirs_change_reaches_running_v2_sidecar() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let mut backend = sidecar_backend(config_root.path());
+
+    let package = write_sidecar_package(config_root.path(), "melody.mock.dirs", &program)?;
+    let plugin = discover(&package)?;
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+
+    let docs = config_root.path().join("new-docs");
+    std::fs::create_dir_all(&docs)?;
+    let mut authorized = BTreeMap::new();
+    authorized.insert("melody.mock.dirs".to_string(), vec![docs.clone()]);
+    backend.set_authorized_dirs(&authorized);
+
+    let log = config_root.path().join("mock-frames.log");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("authorized_dirs_changed") && text.contains("new-docs") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待 authorized_dirs_changed 超时，已收到：{text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 旧插件（v1）不接收 v2 帧：同一次授权不能往它的 stdin 写未知类型。
+    let legacy = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.dirs.legacy",
+        &program,
+    )?)?;
+    backend.load(&legacy, &settings)?;
+    backend.start(&legacy, &settings, &bus)?;
+    let mut legacy_dirs = BTreeMap::new();
+    legacy_dirs.insert("melody.mock.dirs".to_string(), vec![docs.clone()]);
+    legacy_dirs.insert("melody.mock.dirs.legacy".to_string(), vec![docs.clone()]);
+    backend.set_authorized_dirs(&legacy_dirs);
+    std::thread::sleep(Duration::from_millis(200));
+    // 两个插件共用一个日志文件：旧插件没有记录自己的授权帧（只有新插件的）。
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        text.matches("authorized_dirs_changed").count(),
+        1,
+        "v1 插件不应收到 v2 帧：{text}"
+    );
+
+    backend.stop("melody.mock.dirs", &bus)?;
+    backend.stop("melody.mock.dirs.legacy", &bus)?;
+    Ok(())
+}
+
+/// `[[exports]]` 接回能力总线：宿主 `bus.invoke` → sidecar `invoke` 帧 → result。
+#[test]
+fn sidecar_exports_bridge_bus_invoke() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package_with_exports(
+        config_root.path(),
+        "melody.mock.bus",
+        &program,
+        "notes.search",
+    )?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+
+    let output = bus.invoke(
+        melody_core::plugin::HOST_CALLER_ID,
+        "melody.mock.bus",
+        "notes.search",
+        "{\"q\":\"a\"}",
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(value["echo"], "notes.search", "能力结果必须回填：{output}");
+
+    backend.stop("melody.mock.bus", &bus)?;
+    assert!(!bus.is_running("melody.mock.bus")?, "停用后必须注销能力");
+    Ok(())
+}
+
+/// 进程组：停止插件时连孙进程一起回收（ACP / PTY 孤儿问题的回归守卫）。
+#[cfg(unix)]
+#[test]
+fn stop_reclaims_the_whole_process_group() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), "melody.mock.tree", &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+    let pid = backend.process_id("melody.mock.tree").ok_or("缺少进程号")?;
+
+    let child_pid_path = config_root.path().join("mock-child.pid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !child_pid_path.is_file() {
+        if Instant::now() >= deadline {
+            return Err("等待 mock 孙进程启动超时".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let child_pid = std::fs::read_to_string(&child_pid_path)?.trim().to_string();
+    assert!(
+        process_group_members(&pid.to_string())?.contains(&child_pid),
+        "孙进程必须与 sidecar 同组"
+    );
+
+    backend.stop("melody.mock.tree", &bus)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let members = process_group_members(&pid.to_string())?;
+        if members.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("停止后进程组仍有成员：{members:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// `ps` 里属于指定进程组的 pid 列表。
+#[cfg(unix)]
+fn process_group_members(pgid: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pid=,pgid="])
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?;
+            let group = parts.next()?;
+            (group == pgid && pid != pgid).then(|| pid.to_string())
+        })
+        .collect())
+}
+
+/// 宿主动作：`pick_path` 到达渲染线程，结果经 `host_action_result` 回填。
+#[test]
+fn host_actions_round_trip_to_the_plugin() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let mut backend = sidecar_backend(config_root.path());
+
+    let pick = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.pick",
+        &program,
+    )?)?;
+    backend.load(&pick, &settings)?;
+    backend.start(&pick, &settings, &bus)?;
+    backend.render("melody.mock.pick", &settings)?;
+    let action = collect_pushes(
+        &mut backend,
+        "melody.mock.pick",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::HostAction(melody_plugin_host::HostActionRequest::PickPath { .. })
+                )
+            })
+        },
+    )?;
+    let request_id = action.iter().find_map(|push| match push {
+        PluginPush::HostAction(melody_plugin_host::HostActionRequest::PickPath {
+            request_id,
+            mode,
+            ..
+        }) => Some((*request_id, *mode)),
+        _ => None,
+    });
+    let (request_id, mode) = request_id.ok_or("缺少 pick_path 请求")?;
+    assert_eq!(mode, melody_plugin_host::PathPickMode::Directory);
+    backend.respond_host_action(
+        "melody.mock.pick",
+        request_id,
+        true,
+        Some("/tmp/picked"),
+        None,
+    )?;
+    let log = config_root.path().join("mock-frames.log");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("host_action_result") && text.contains("/tmp/picked") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待 host_action_result 超时，已收到：{text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 剪贴板请求走同一队列，只是不需要回填。
+    let clip = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.clip",
+        &program,
+    )?)?;
+    backend.load(&clip, &settings)?;
+    backend.start(&clip, &settings, &bus)?;
+    let clip_action = collect_pushes(
+        &mut backend,
+        "melody.mock.clip",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::HostAction(
+                        melody_plugin_host::HostActionRequest::ClipboardWrite { .. }
+                    )
+                )
+            })
+        },
+    )?;
+    assert!(clip_action.iter().any(|push| matches!(
+        push,
+        PluginPush::HostAction(melody_plugin_host::HostActionRequest::ClipboardWrite { text, .. })
+            if text == "来自旁路"
+    )));
+
+    backend.stop("melody.mock.pick", &bus)?;
+    backend.stop("melody.mock.clip", &bus)?;
     Ok(())
 }

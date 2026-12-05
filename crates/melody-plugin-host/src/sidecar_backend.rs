@@ -5,27 +5,38 @@
 //! stdin / stdout 各一行一个 JSON（NDJSON）：
 //!
 //! ```text
-//! 宿主 → 插件  start / render / dispatch / settings_changed / stop（都带 request_id）
+//! 宿主 → 插件  start / render / dispatch / settings_changed（带 request_id，等应答）
 //!              terminal_input / terminal_resize / shutdown（单向，无应答）
-//! 插件 → 宿主  response（回显 request_id，可带 view）
-//!              view_replaced / view_patched / terminal_output / notification（主动推流）
+//!              authorized_dirs_changed（协议 ≥ 2，单向）
+//!              invoke（协议 ≥ 2，带 request_id，等 result）
+//!              host_action_result（原生选择器 / 授权结果回填）
+//! 插件 → 宿主  ready（握手：协议版本）
+//!              response（回显 request_id；可带 view 或 invoke 的 result）
+//!              view_replaced / view_patched / terminal_output / notification
+//!              clipboard_write / pick_path / authorize_dir（宿主动作请求）
+//!              fault（插件自认故障）
 //!              log（结构化日志，可缺省）
 //! ```
 //!
 //! stderr 是旁路日志通道：按行读出后写进 `tracing`，永远不参与协议解析。
 //!
-//! # 线程模型
+//! # 线程模型（PL-20：渲染线程永不阻塞）
 //!
-//! 每个进程两条守护线程：stdout 读线程（阻塞在 `fill_buf` 上，空闲 0% CPU）
-//! 与 stderr 读线程。读线程只做「解析 → 入队 → 唤醒」，绝不碰视图树；请求线程
-//! 用 `Condvar` 等应答，超时返回 [`PluginHostError::Backend`]，不做轮询。
+//! 每个插件一个 **worker 线程**，独占子进程的 stdin / 生命周期；另有一条
+//! stdout 读线程与一条 stderr 读线程。宿主（GPUI 渲染线程）只做两件事：
+//! 把请求投进 worker 的命令队列、从推流队列取结果。所有请求-应答的等待都
+//! 发生在 worker / 调用方线程上，渲染线程拿到的是 `PluginPush::RequestSettled`。
+//!
+//! 同步接口（[`PluginBackend::render`] 等）保留给测试与宿主内部工具：它们把
+//! 同一个请求以「等应答」模式提交，worker 的读线程解析后经 one-shot 通道回填，
+//! 因此不会与异步路径抢同一个队列。
 //!
 //! # 进程回收
 //!
-//! `stop` / `unload` / `Drop` 走同一条阶梯：`stop` 请求 → `shutdown` 帧 →
-//! 关 stdin → 等 [`SidecarConfig::stop_grace`] → `kill` + `wait`。stdout 读到
-//! EOF 后读线程自然结束，`Drop` 里 join 回收；异常退出只会让**这个**插件报错，
-//! 其它插件与宿主不受影响。
+//! Unix 上子进程以 `process_group(0)` 启动，成为独立进程组组长。停机阶梯：
+//! `stop` 请求 → `shutdown` 帧 → 关 stdin → 等 [`SidecarConfig::stop_grace`] →
+//! `kill -TERM -<pgid>` → `kill -KILL -<pgid>` → `wait`。整个进程组一起回收，
+//! ACP / PTY 孙进程不会成为孤儿。Windows 走 `taskkill /T /F`。
 //!
 //! # 安全
 //!
@@ -34,23 +45,32 @@
 //! （市场安装不还原权限位）。锁中毒一律 `match` 后取回内部值，不 `unwrap`。
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::{BufRead, BufReader, ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use melody_core::plugin::{CapabilityBus, DiscoveredPlugin};
+use melody_core::plugin::{
+    BusError, CapabilityBus, CapabilityHandler, CapabilityRequest, DiscoveredPlugin,
+};
 use melody_plugin_api::{
     PluginManifest, RuntimeTier, SettingsValues, UiEvent, ViewNode, ViewPatchOp,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    backend::{PluginBackend, PluginPush, WakeCallback},
+    backend::{
+        BackendRequestKind, HostActionRequest, PathPickMode, PluginBackend, PluginPush,
+        PluginRequestOutcome, WakeCallback,
+    },
     error::PluginHostError,
     notifications::{
         PluginNotification, MAX_NOTIFICATION_BODY_LEN, MAX_NOTIFICATION_SUBTITLE_LEN,
@@ -61,15 +81,29 @@ use crate::{
 /// 后端类型标识。
 pub const SIDECAR_BACKEND_KIND: &str = "sidecar";
 /// 旁路进程协议版本（与 WASM `ABI_VERSION` 独立编号）。
-pub const SIDECAR_PROTOCOL_VERSION: u32 = 1;
-/// 单帧（一行 NDJSON）字节上限：1 MiB，与 WASM 返回值上限一致。
-pub const MAX_SIDECAR_FRAME_BYTES: usize = 1024 * 1024;
+///
+/// - v1：`start` / `render` / `dispatch` / `settings_changed` + `response`；
+/// - v2（当前）：新增 `ready` 握手、`invoke`（能力总线）、
+///   `authorized_dirs_changed`（动态授权目录）、`pick_path` / `authorize_dir` /
+///   `clipboard_write`（宿主动作）、`fault` 与 `notification.action_id`。
+///
+/// 宿主按 `ready` 帧协商：未发 `ready` 的旧插件按 v1 运行（不发送任何 v2 帧）。
+pub const SIDECAR_PROTOCOL_VERSION: u32 = 2;
+/// 宿主仍接受的最低协议版本。
+pub const SIDECAR_PROTOCOL_MIN: u32 = 1;
+/// 单帧（一行 NDJSON）字节上限。
+///
+/// PL-20 从 1 MiB 提到 4 MiB：可编辑代码视图（256 KiB 字符）与整树补丁都需要
+/// 更大的单帧预算；仍然有界，避免插件用一行 JSON 撑爆内存。
+pub const MAX_SIDECAR_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// 待处理推流队列容量：满了丢弃新帧并记错误，绝不阻塞读线程。
-pub const MAX_PENDING_PUSHES: usize = 64;
+pub const MAX_PENDING_PUSHES: usize = 256;
 /// 单个终端输出块的字节上限（超出丢弃并记错误）。
 pub const MAX_TERMINAL_CHUNK_BYTES: usize = 64 * 1024;
 /// 默认请求-响应超时。
 pub const DEFAULT_SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
+/// 默认 `ready` 握手等待：旧插件不发 `ready` 时按 v1 兼容继续。
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(2);
 /// 默认优雅退出等待（关 stdin 之后）。
 pub const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(2);
 /// `stop` 请求的应答等待上限（尽力而为，超时继续走强杀阶梯）。
@@ -78,6 +112,8 @@ const STOP_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// stderr 单行记录上限（超出截断后记日志，避免一行 spam 撑爆终端）。
 const MAX_STDERR_LINE_BYTES: usize = 8192;
+/// worker 空闲时最长阻塞时间（只影响超时检查的粒度，不是轮询）。
+const WORKER_IDLE_TICK: Duration = Duration::from_secs(30);
 /// 全局终端面板 id 的分隔符：`<plugin_id>:<局部 id>`。
 ///
 /// 插件 id 只含 `[a-z0-9.-]`，不可能包含 `:`，因此拆分无歧义。
@@ -90,6 +126,8 @@ pub struct SidecarConfig {
     pub config_root: PathBuf,
     /// 单次请求-响应超时。
     pub request_timeout: Duration,
+    /// `ready` 握手等待（超时按 v1 兼容）。
+    pub ready_timeout: Duration,
     /// 关 stdin 之后等待进程自行退出的时间。
     pub stop_grace: Duration,
 }
@@ -100,6 +138,7 @@ impl SidecarConfig {
         Self {
             config_root: config_root.into(),
             request_timeout: DEFAULT_SIDECAR_TIMEOUT,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
             stop_grace: DEFAULT_STOP_GRACE,
         }
     }
@@ -107,6 +146,12 @@ impl SidecarConfig {
     /// 调整请求超时（测试用）。
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// 调整 `ready` 握手等待（测试用）。
+    pub fn with_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
         self
     }
 
@@ -121,58 +166,93 @@ impl SidecarConfig {
 #[derive(Debug, Clone)]
 struct LoadedSidecar {
     manifest: PluginManifest,
-    package_dir: PathBuf,
-    program: PathBuf,
 }
 
-/// 宿主发给旁路进程的一帧。
-///
-/// 用一个「宽结构 + 可选字段」而不是每种请求一个类型：协议是自描述的
-/// （`type` 字段决定语义），宽结构让序列化路径只有一条，也方便测试直接核对
-/// 原始 JSON。
-#[derive(Debug, Default, Serialize)]
-struct OutgoingFrame<'a> {
+/// 宿主发给旁路进程的一帧（拥有所有字段，便于跨线程入队）。
+#[derive(Debug, Clone, Serialize)]
+struct OutgoingFrame {
     #[serde(rename = "type")]
-    kind: &'a str,
+    kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    plugin_id: Option<&'a str>,
+    min_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    plugin_dir: Option<&'a str>,
+    plugin_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    config_dir: Option<&'a str>,
+    plugin_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    authorized_dirs: Option<&'a [String]>,
+    config_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    settings: Option<&'a SettingsValues>,
+    authorized_dirs: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    event: Option<&'a UiEvent>,
+    settings: Option<SettingsValues>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pane_id: Option<&'a str>,
+    event: Option<UiEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    bytes: Option<&'a [u8]>,
+    pane_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cols: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
-/// 一个请求的应答。
-#[derive(Debug, Clone)]
-struct SidecarResponse {
-    request_id: u64,
-    ok: bool,
-    error: Option<String>,
-    view: Option<ViewNode>,
+impl OutgoingFrame {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            request_id: None,
+            protocol: None,
+            min_protocol: None,
+            plugin_id: None,
+            plugin_dir: None,
+            config_dir: None,
+            authorized_dirs: None,
+            settings: None,
+            event: None,
+            pane_id: None,
+            bytes: None,
+            cols: None,
+            rows: None,
+            method: None,
+            caller: None,
+            depth: None,
+            params: None,
+            ok: None,
+            path: None,
+            error: None,
+        }
+    }
 }
 
 /// 旁路进程可能发来的帧。
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum IncomingFrame {
+    Ready {
+        #[serde(default)]
+        protocol: u32,
+        #[serde(default)]
+        plugin_version: Option<String>,
+    },
     Response {
         request_id: u64,
         #[serde(default)]
@@ -181,6 +261,8 @@ enum IncomingFrame {
         error: Option<String>,
         #[serde(default)]
         view: Option<ViewNode>,
+        #[serde(default)]
+        result: Option<serde_json::Value>,
     },
     ViewReplaced {
         view: ViewNode,
@@ -202,6 +284,28 @@ enum IncomingFrame {
         body: String,
         #[serde(default)]
         silent: bool,
+        #[serde(default)]
+        action_id: Option<String>,
+    },
+    ClipboardWrite {
+        #[serde(default)]
+        text: String,
+    },
+    PickPath {
+        request_id: u64,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    AuthorizeDir {
+        request_id: u64,
+        #[serde(default)]
+        path: String,
+    },
+    Fault {
+        #[serde(default)]
+        message: String,
     },
     Log {
         #[serde(default)]
@@ -212,37 +316,36 @@ enum IncomingFrame {
 }
 
 /// 已知的帧类型：未知 `type` 只记日志后丢弃（向前兼容），不当作协议错误。
-const KNOWN_FRAME_KINDS: [&str; 6] = [
+const KNOWN_FRAME_KINDS: [&str; 11] = [
+    "ready",
     "response",
     "view_replaced",
     "view_patched",
     "terminal_output",
     "notification",
+    "clipboard_write",
+    "pick_path",
+    "authorize_dir",
+    "fault",
     "log",
 ];
 
 /// 进程读写之间共享的状态。
 #[derive(Default)]
 struct ChannelState {
-    responses: VecDeque<SidecarResponse>,
     /// 只属于本通道（= 本进程 = 本插件）的推流队列。
-    ///
-    /// 一个 [`Channel`] 在 spawn 时绑定唯一的 `plugin_id`，读线程投递时天然
-    /// 按「产生该帧的进程」入队；后端按插件取用时也只碰对应进程的通道，
-    /// 因此不同 sidecar 插件的推流永远不会混进同一个队列。
     pushes: VecDeque<PluginPush>,
     closed: Option<String>,
 }
 
-/// 读线程与请求线程之间的同步点。
-///
-/// `Condvar` 让请求线程在「没有应答」时真正睡眠：空闲时整条链路只有两次阻塞
-/// 的管道读（stdout / stderr），没有任何定时器。
+/// 读线程与宿主线程之间的同步点。
 struct Channel {
     plugin_id: String,
     state: Mutex<ChannelState>,
-    ready: Condvar,
     wake: Mutex<Option<WakeCallback>>,
+    /// `ready` 握手结果（`Some(protocol)` 表示插件已声明版本）。
+    handshake: Mutex<Option<u32>>,
+    handshake_cv: Condvar,
 }
 
 impl Channel {
@@ -250,8 +353,9 @@ impl Channel {
         Self {
             plugin_id: plugin_id.to_string(),
             state: Mutex::new(ChannelState::default()),
-            ready: Condvar::new(),
             wake: Mutex::new(wake),
+            handshake: Mutex::new(None),
+            handshake_cv: Condvar::new(),
         }
     }
 
@@ -260,11 +364,7 @@ impl Channel {
         *slot = callback;
     }
 
-    fn is_closed(&self) -> bool {
-        lock(&self.state).closed.is_some()
-    }
-
-    /// 记录关闭原因并唤醒所有等待者（首个原因优先，后续只是补充）。
+    /// 记录关闭原因（首个原因优先）。
     fn close(&self, reason: String) {
         {
             let mut state = lock(&self.state);
@@ -272,15 +372,23 @@ impl Channel {
                 state.closed = Some(reason);
             }
         }
-        self.ready.notify_all();
     }
 
-    fn deliver_response(&self, response: SidecarResponse) {
-        {
+    /// 关闭并把原因作为一条故障推给宿主（只推一次）。
+    fn fail(&self, reason: String) {
+        let first = {
             let mut state = lock(&self.state);
-            state.responses.push_back(response);
+            match &state.closed {
+                Some(_) => false,
+                None => {
+                    state.closed = Some(reason.clone());
+                    true
+                }
+            }
+        };
+        if first {
+            self.deliver_push(PluginPush::Fault { reason });
         }
-        self.ready.notify_all();
     }
 
     /// 入队一条推流并唤醒渲染线程；队列满时丢弃新帧并记错误。
@@ -311,293 +419,325 @@ impl Channel {
         let mut state = lock(&self.state);
         std::mem::take(&mut state.pushes).into_iter().collect()
     }
-}
 
-/// 一个运行中的旁路进程。
-struct SidecarProcess {
-    plugin_id: String,
-    child: Child,
-    stdin: Option<ChildStdin>,
-    channel: Arc<Channel>,
-    reader: Option<JoinHandle<()>>,
-    stderr_reader: Option<JoinHandle<()>>,
-    next_request_id: u64,
-}
-
-impl SidecarProcess {
-    /// 拉起进程并启动两条读线程。
-    fn spawn(
-        plugin_id: &str,
-        plugin_name: &str,
-        program: &Path,
-        package_dir: &Path,
-        config: &SidecarConfig,
-        authorized: &[PathBuf],
-        wake: Option<WakeCallback>,
-    ) -> Result<Self, PluginHostError> {
-        #[cfg(unix)]
-        ensure_executable(program)?;
-
-        let authorized_dirs: Vec<String> = authorized
-            .iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect();
-        let authorized_json = serde_json::to_string(&authorized_dirs)
-            .map_err(|error| PluginHostError::Backend(format!("序列化授权目录失败：{error}")))?;
-
-        let mut child = Command::new(program)
-            .current_dir(package_dir)
-            .env("MELODY_PLUGIN_ID", plugin_id)
-            .env("MELODY_CONFIG_DIR", &config.config_root)
-            .env("MELODY_AUTHORIZED_DIRS", authorized_json)
-            .env("MELODY_PLUGIN_DIR", package_dir)
-            .env(
-                "MELODY_PROTOCOL_VERSION",
-                SIDECAR_PROTOCOL_VERSION.to_string(),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                PluginHostError::Backend(format!(
-                    "启动旁路进程失败：{}：{error}",
-                    program.display()
-                ))
-            })?;
-
-        let Some(stdin) = child.stdin.take() else {
-            return Err(abort_child(
-                child,
-                "启动旁路进程失败：标准输入不可用".to_string(),
-            ));
-        };
-        let Some(stdout) = child.stdout.take() else {
-            return Err(abort_child(
-                child,
-                "启动旁路进程失败：标准输出不可用".to_string(),
-            ));
-        };
-        let Some(stderr) = child.stderr.take() else {
-            return Err(abort_child(
-                child,
-                "启动旁路进程失败：标准错误不可用".to_string(),
-            ));
-        };
-
-        let channel = Arc::new(Channel::new(plugin_id, wake));
-        let reader = match thread::Builder::new()
-            .name(format!("sidecar-stdout-{plugin_id}"))
-            .spawn({
-                let channel = Arc::clone(&channel);
-                let plugin_name = plugin_name.to_string();
-                move || read_stdout(stdout, channel, &plugin_name)
-            }) {
-            Ok(handle) => handle,
-            Err(error) => {
-                return Err(abort_child(
-                    child,
-                    format!("启动旁路进程读线程失败：{error}"),
-                ));
-            }
-        };
-        let stderr_plugin_id = plugin_id.to_string();
-        let stderr_reader = match thread::Builder::new()
-            .name(format!("sidecar-stderr-{plugin_id}"))
-            .spawn(move || read_stderr(stderr, &stderr_plugin_id))
+    /// 记录 `ready` 握手版本并唤醒等待者。
+    fn mark_ready(&self, protocol: u32) {
         {
-            Ok(handle) => handle,
-            Err(error) => {
-                // 读线程已经起来了：先杀子进程让管道 EOF，再回收线程，避免泄漏。
-                return Err(abort_child_with_reader(
-                    child,
-                    reader,
-                    format!("启动旁路进程日志线程失败：{error}"),
-                ));
+            let mut handshake = lock(&self.handshake);
+            if handshake.is_none() {
+                *handshake = Some(protocol);
             }
-        };
-
-        Ok(Self {
-            plugin_id: plugin_id.to_string(),
-            child,
-            stdin: Some(stdin),
-            channel,
-            reader: Some(reader),
-            stderr_reader: Some(stderr_reader),
-            next_request_id: 0,
-        })
+        }
+        self.handshake_cv.notify_all();
     }
 
-    fn send_frame<T: Serialize>(&mut self, frame: &T) -> Result<(), PluginHostError> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(PluginHostError::Backend(format!(
-                "旁路进程 `{}` 的标准输入已关闭",
-                self.plugin_id
-            )));
+    /// 等待 `ready`；超时返回 `None`（旧插件，按 v1 兼容）。
+    fn wait_ready(&self, timeout: Duration) -> Option<u32> {
+        let deadline = Instant::now() + timeout;
+        let mut handshake = lock(&self.handshake);
+        loop {
+            if let Some(protocol) = *handshake {
+                return Some(protocol);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = match self.handshake_cv.wait_timeout(handshake, deadline - now) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            handshake = guard;
+        }
+    }
+}
+
+/// 请求的应答去向：同步等待（one-shot）或异步推流。
+enum PendingReply {
+    /// 同步请求：把结果回填给调用方线程。
+    Sync(SyncSender<Result<Option<ViewNode>, String>>),
+    /// 异步请求：结果变成一条 `PluginPush::RequestSettled`。
+    Async,
+    /// 能力总线调用：只关心 `result` 字段。
+    Invoke(SyncSender<Result<String, String>>),
+}
+
+/// 一个在途请求。
+struct PendingRequest {
+    kind: BackendRequestKind,
+    deadline: Instant,
+    reply: PendingReply,
+}
+
+/// worker 与读线程共享的状态。
+struct WorkerShared {
+    plugin_id: String,
+    channel: Arc<Channel>,
+    pending: Mutex<HashMap<u64, PendingRequest>>,
+    pid: AtomicU32,
+    /// 协商后的协议版本（0 表示尚未握手；旧插件落到 1）。
+    negotiated: AtomicU32,
+}
+
+impl WorkerShared {
+    fn new(plugin_id: &str, wake: Option<WakeCallback>) -> Self {
+        Self {
+            plugin_id: plugin_id.to_string(),
+            channel: Arc::new(Channel::new(plugin_id, wake)),
+            pending: Mutex::new(HashMap::new()),
+            pid: AtomicU32::new(0),
+            negotiated: AtomicU32::new(0),
+        }
+    }
+
+    fn negotiated(&self) -> u32 {
+        self.negotiated.load(Ordering::Relaxed)
+    }
+
+    fn register(&self, request_id: u64, pending: PendingRequest) {
+        lock(&self.pending).insert(request_id, pending);
+    }
+
+    /// 取走一个在途请求（应答到达时调用）。
+    fn take(&self, request_id: u64) -> Option<PendingRequest> {
+        lock(&self.pending).remove(&request_id)
+    }
+
+    /// 到期的请求：回填超时错误，不阻塞 worker 的事件循环。
+    fn expire(&self) {
+        let now = Instant::now();
+        let expired: Vec<(u64, PendingRequest)> = {
+            let mut pending = lock(&self.pending);
+            let ids: Vec<u64> = pending
+                .iter()
+                .filter(|(_, request)| request.deadline <= now)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| pending.remove(&id).map(|request| (id, request)))
+                .collect()
         };
-        let mut line = serde_json::to_string(frame)
-            .map_err(|error| PluginHostError::Backend(format!("序列化旁路请求失败：{error}")))?;
+        for (request_id, request) in expired {
+            let reason = format!(
+                "旁路进程 `{}` 在 {:?} 内没有响应 `{}` 请求",
+                self.plugin_id,
+                request.deadline.saturating_duration_since(Instant::now()),
+                request.kind.as_str()
+            );
+            tracing::warn!(plugin = %self.plugin_id, request_id, %reason, "旁路请求超时");
+            deliver_settled(self, request_id, request, false, Some(reason), None);
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        lock(&self.pending)
+            .values()
+            .map(|request| request.deadline)
+            .min()
+    }
+
+    /// 进程退出 / 管道断开：所有在途请求立刻失败，不等各自的超时。
+    fn fail_pending(&self, reason: &str) {
+        let drained: Vec<(u64, PendingRequest)> = {
+            let mut pending = lock(&self.pending);
+            let ids: Vec<u64> = pending.keys().copied().collect();
+            ids.into_iter()
+                .filter_map(|id| pending.remove(&id).map(|request| (id, request)))
+                .collect()
+        };
+        for (request_id, request) in drained {
+            deliver_settled(
+                self,
+                request_id,
+                request,
+                false,
+                Some(reason.to_string()),
+                None,
+            );
+        }
+    }
+}
+
+/// 把一次请求的结局交给正确的去向（同步回填 / 异步推流）。
+fn deliver_settled(
+    shared: &WorkerShared,
+    request_id: u64,
+    request: PendingRequest,
+    ok: bool,
+    error: Option<String>,
+    view: Option<ViewNode>,
+) {
+    match request.reply {
+        PendingReply::Sync(reply) => {
+            let result = if ok {
+                Ok(view)
+            } else {
+                Err(error.unwrap_or_else(|| "未提供原因".to_string()))
+            };
+            let _ = reply.send(result);
+        }
+        PendingReply::Async => {
+            shared
+                .channel
+                .deliver_push(PluginPush::RequestSettled(PluginRequestOutcome {
+                    request: request.kind,
+                    request_id,
+                    ok,
+                    error,
+                    view,
+                }));
+        }
+        PendingReply::Invoke(reply) => {
+            let _ = reply.send(Err(error.unwrap_or_else(|| "未提供原因".to_string())));
+        }
+    }
+}
+
+/// 一个运行中的子进程（worker 独占）。
+struct RunningProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl RunningProcess {
+    /// 写一帧 NDJSON（单帧上限 [`MAX_SIDECAR_FRAME_BYTES`]）。
+    fn send(&mut self, frame: &OutgoingFrame) -> Result<(), String> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("标准输入已关闭".to_string());
+        };
+        let mut line =
+            serde_json::to_string(frame).map_err(|error| format!("序列化旁路请求失败：{error}"))?;
+        if line.len() > MAX_SIDECAR_FRAME_BYTES {
+            return Err(format!(
+                "旁路请求帧过大（{} 字节，上限 {MAX_SIDECAR_FRAME_BYTES}）",
+                line.len()
+            ));
+        }
         line.push('\n');
         stdin
             .write_all(line.as_bytes())
             .and_then(|()| stdin.flush())
-            .map_err(|error| {
-                PluginHostError::Backend(format!("写入旁路进程 `{}` 失败：{error}", self.plugin_id))
-            })
-    }
-
-    /// 发一个带 `request_id` 的请求并等待对应应答。
-    fn request(
-        &mut self,
-        mut frame: OutgoingFrame<'_>,
-        timeout: Duration,
-    ) -> Result<SidecarResponse, PluginHostError> {
-        self.next_request_id = self.next_request_id.saturating_add(1);
-        let request_id = self.next_request_id;
-        frame.request_id = Some(request_id);
-        let kind = frame.kind;
-
-        if self.channel.is_closed() {
-            if let Some(detail) = self.exit_detail() {
-                return Err(PluginHostError::Backend(detail));
-            }
-        }
-        self.send_frame(&frame)?;
-        self.wait_response(request_id, kind, timeout)
-    }
-
-    fn wait_response(
-        &mut self,
-        request_id: u64,
-        kind: &str,
-        timeout: Duration,
-    ) -> Result<SidecarResponse, PluginHostError> {
-        let channel = Arc::clone(&self.channel);
-        let deadline = Instant::now() + timeout;
-        let mut state = lock(&channel.state);
-        loop {
-            if let Some(index) = state
-                .responses
-                .iter()
-                .position(|response| response.request_id == request_id)
-            {
-                if let Some(response) = state.responses.remove(index) {
-                    return Ok(response);
-                }
-            }
-            // 后续请求的应答都回来了，说明这一条的应答被插件丢了：别再等满超时。
-            if state
-                .responses
-                .iter()
-                .any(|response| response.request_id > request_id)
-            {
-                return Err(PluginHostError::Backend(format!(
-                    "旁路进程 `{}` 丢失了 `{kind}` 请求的应答",
-                    self.plugin_id
-                )));
-            }
-            if let Some(reason) = state.closed.clone() {
-                drop(state);
-                let detail = self.exit_detail().unwrap_or(reason);
-                return Err(PluginHostError::Backend(detail));
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(PluginHostError::Backend(format!(
-                    "旁路进程 `{}` 在 {timeout:?} 内没有响应 `{kind}` 请求",
-                    self.plugin_id
-                )));
-            }
-            let (guard, _) = match channel.ready.wait_timeout(state, deadline - now) {
-                Ok(pair) => pair,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state = guard;
-        }
-    }
-
-    /// 查询进程退出状态（`None` 表示仍在运行）。
-    fn exit_detail(&mut self) -> Option<String> {
-        match self.child.try_wait() {
-            Ok(Some(status)) => Some(format!(
-                "旁路进程 `{}` 已退出（{}）",
-                self.plugin_id,
-                describe_exit(status)
-            )),
-            Ok(None) => None,
-            Err(error) => Some(format!(
-                "无法获取旁路进程 `{}` 的退出状态：{error}",
-                self.plugin_id
-            )),
-        }
+            .map_err(|error| format!("写入旁路进程失败：{error}"))
     }
 
     fn close_stdin(&mut self) {
-        // `ChildStdin` 的 `Drop` 会关闭管道：插件读到 EOF 就该自行退出。
         self.stdin.take();
     }
 
-    fn send_terminal_input(&mut self, pane_id: &str, bytes: &[u8]) -> Result<(), PluginHostError> {
-        self.send_frame(&OutgoingFrame {
-            kind: "terminal_input",
-            pane_id: Some(pane_id),
-            bytes: Some(bytes),
-            ..OutgoingFrame::default()
-        })
-    }
-
-    fn resize_terminal(
-        &mut self,
-        pane_id: &str,
-        cols: u16,
-        rows: u16,
-    ) -> Result<(), PluginHostError> {
-        self.send_frame(&OutgoingFrame {
-            kind: "terminal_resize",
-            pane_id: Some(pane_id),
-            cols: Some(cols),
-            rows: Some(rows),
-            ..OutgoingFrame::default()
-        })
-    }
-
-    fn join_readers(&mut self) {
-        if let Some(handle) = self.reader.take() {
-            if handle.join().is_err() {
-                tracing::error!(plugin = %self.plugin_id, "旁路进程读线程 panic");
+    /// 停机阶梯：stop 请求 → shutdown → 关 stdin → 有界等待 → 杀进程组。
+    fn stop(mut self, config: &SidecarConfig) -> Result<(), String> {
+        let _ = self.send(&OutgoingFrame {
+            kind: "stop",
+            ..OutgoingFrame::new("stop")
+        });
+        let _ = self.send(&OutgoingFrame::new("shutdown"));
+        self.close_stdin();
+        let deadline = Instant::now() + config.stop_grace;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(STOP_POLL_INTERVAL);
+                }
+                Err(_) => break,
             }
         }
-        if let Some(handle) = self.stderr_reader.take() {
-            if handle.join().is_err() {
-                tracing::error!(plugin = %self.plugin_id, "旁路进程日志线程 panic");
+        // 即使直接子进程已经退出，也要回收整个进程组：它可能留下了孙进程
+        // （ACP / PTY / 后台索引），这正是孤儿进程的来源。
+        terminate_group(self.child.id());
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+        }
+        let result = match self.child.wait() {
+            Ok(status) => {
+                tracing::debug!(exit = %describe_exit(status), "旁路进程已回收");
+                Ok(())
             }
+            Err(error) => Err(format!("回收旁路进程失败：{error}")),
+        };
+        if let Some(reader) = self.reader.take() {
+            if reader.join().is_err() {
+                tracing::error!("旁路进程读线程 panic");
+            }
+        }
+        result
+    }
+}
+
+impl Drop for RunningProcess {
+    fn drop(&mut self) {
+        // 兜底：无论从哪条路径离开，都不允许留下孤儿进程组。
+        self.close_stdin();
+        terminate_group(self.child.id());
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
         }
     }
 }
 
-impl Drop for SidecarProcess {
-    fn drop(&mut self) {
-        // 兜底：无论从哪条路径离开（含未 `stop` 就 `unload` / 后端整体析构），
-        // 都不允许留下孤儿进程。正常路径已经在 `stop_process` 里回收过了，
-        // 这里再 `try_wait`/`kill`/`wait` 一次是幂等的。
-        self.close_stdin();
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            if let Err(error) = self.child.kill() {
-                tracing::warn!(plugin = %self.plugin_id, %error, "兜底强杀旁路进程失败");
-            }
-        }
-        if let Err(error) = self.child.wait() {
-            tracing::warn!(plugin = %self.plugin_id, %error, "兜底回收旁路进程失败");
-        }
-        self.join_readers();
-    }
+/// worker 命令。
+enum WorkerCommand {
+    Start {
+        plugin: DiscoveredPlugin,
+        settings: SettingsValues,
+        authorized: Vec<String>,
+        bus: Option<Arc<CapabilityBus>>,
+        reply: Option<SyncSender<Result<(), String>>>,
+    },
+    Request {
+        kind: BackendRequestKind,
+        frame: OutgoingFrame,
+        reply: Option<SyncSender<Result<Option<ViewNode>, String>>>,
+    },
+    TerminalInput {
+        pane_id: String,
+        bytes: Vec<u8>,
+    },
+    TerminalResize {
+        pane_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    AuthorizedDirs {
+        dirs: Vec<String>,
+    },
+    HostActionResult {
+        request_id: u64,
+        ok: bool,
+        path: Option<String>,
+        error: Option<String>,
+    },
+    Invoke {
+        method: String,
+        params_json: String,
+        caller: String,
+        depth: usize,
+        reply: SyncSender<Result<String, String>>,
+    },
+    Stop {
+        reply: SyncSender<()>,
+    },
+}
+
+/// 后端持有的 worker 句柄。
+struct SidecarHandle {
+    commands: Sender<WorkerCommand>,
+    shared: Arc<WorkerShared>,
 }
 
 /// 旁路进程后端。
 pub struct SidecarPluginBackend {
     config: SidecarConfig,
     loaded: BTreeMap<String, LoadedSidecar>,
-    processes: BTreeMap<String, SidecarProcess>,
+    workers: BTreeMap<String, SidecarHandle>,
     authorized: BTreeMap<String, Vec<PathBuf>>,
     wake: Option<WakeCallback>,
 }
@@ -608,7 +748,7 @@ impl std::fmt::Debug for SidecarPluginBackend {
             .debug_struct("SidecarPluginBackend")
             .field("config", &self.config)
             .field("loaded", &self.loaded.keys().collect::<Vec<_>>())
-            .field("running", &self.processes.keys().collect::<Vec<_>>())
+            .field("running", &self.workers.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -619,7 +759,7 @@ impl SidecarPluginBackend {
         Self {
             config,
             loaded: BTreeMap::new(),
-            processes: BTreeMap::new(),
+            workers: BTreeMap::new(),
             authorized: BTreeMap::new(),
             wake: None,
         }
@@ -632,87 +772,188 @@ impl SidecarPluginBackend {
 
     /// 插件当前是否有活进程。
     pub fn is_running(&self, plugin_id: &str) -> bool {
-        self.processes.contains_key(plugin_id)
+        self.workers.contains_key(plugin_id)
     }
 
     /// 活进程的操作系统进程号（诊断 / 测试用）。
     pub fn process_id(&self, plugin_id: &str) -> Option<u32> {
-        self.processes
+        self.workers
             .get(plugin_id)
-            .map(|process| process.child.id())
+            .map(|handle| handle.shared.pid.load(Ordering::Relaxed))
+            .filter(|pid| *pid != 0)
     }
 
-    fn process(&mut self, plugin_id: &str) -> Result<&mut SidecarProcess, PluginHostError> {
-        self.processes
-            .get_mut(plugin_id)
-            .ok_or_else(|| PluginHostError::NotRunning(plugin_id.to_string()))
+    /// 协商后的协议版本（`None` 表示未运行 / 未握手）。
+    pub fn negotiated_protocol(&self, plugin_id: &str) -> Option<u32> {
+        self.workers.get(plugin_id).and_then(|handle| {
+            let version = handle.shared.negotiated();
+            (version != 0).then_some(version)
+        })
     }
 
-    /// 停止并回收一个进程（幂等；不依赖能力总线）。
-    fn stop_process(&mut self, plugin_id: &str) -> Result<(), PluginHostError> {
-        let Some(mut process) = self.processes.remove(plugin_id) else {
+    /// 把宿主动作的结果回填给插件（原生选择器 / 动态授权目录）。
+    pub fn respond_host_action(
+        &mut self,
+        plugin_id: &str,
+        request_id: u64,
+        ok: bool,
+        path: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), PluginHostError> {
+        let handle = self
+            .workers
+            .get(plugin_id)
+            .ok_or_else(|| PluginHostError::NotRunning(plugin_id.to_string()))?;
+        handle
+            .commands
+            .send(WorkerCommand::HostActionResult {
+                request_id,
+                ok,
+                path: path.map(str::to_string),
+                error: error.map(str::to_string),
+            })
+            .map_err(|_| {
+                PluginHostError::Backend(format!("旁路进程 `{plugin_id}` 的 worker 已退出"))
+            })
+    }
+
+    /// 确保 worker 已创建；返回是否新建。
+    fn ensure_worker(&mut self, plugin_id: &str, plugin_name: &str) -> bool {
+        if self.workers.contains_key(plugin_id) {
+            return false;
+        }
+        let (commands, receiver) = mpsc::channel();
+        let shared = Arc::new(WorkerShared::new(plugin_id, self.wake.clone()));
+        let worker_commands = commands.clone();
+        let worker_shared = Arc::clone(&shared);
+        let config = self.config.clone();
+        let name = plugin_name.to_string();
+        let spawned = thread::Builder::new()
+            .name(format!("sidecar-worker-{plugin_id}"))
+            .spawn(move || run_worker(receiver, worker_commands, worker_shared, config, name));
+        if let Err(error) = spawned {
+            tracing::error!(plugin = %plugin_id, %error, "启动旁路进程 worker 线程失败");
+            return false;
+        }
+        self.workers
+            .insert(plugin_id.to_string(), SidecarHandle { commands, shared });
+        true
+    }
+
+    fn start_inner(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        settings: &SettingsValues,
+        bus: &Arc<CapabilityBus>,
+        async_mode: bool,
+    ) -> Result<(), PluginHostError> {
+        let plugin_id = plugin.id().to_string();
+        if !self.loaded.contains_key(&plugin_id) {
+            self.load(plugin, settings)?;
+        }
+        let Some(loaded) = self.loaded.get(&plugin_id).cloned() else {
+            return Err(PluginHostError::Backend(format!(
+                "插件 `{plugin_id}` 尚未加载，无法启动旁路进程"
+            )));
+        };
+        // 已在运行：先回收旧进程，保证同一插件只有一个进程。
+        if self.workers.contains_key(&plugin_id) {
+            self.stop_process(&plugin_id, bus)?;
+        }
+        let plugin_name = loaded.manifest.name.clone();
+        if !self.ensure_worker(&plugin_id, &plugin_name) {
+            return Err(PluginHostError::Backend(format!(
+                "无法为插件 `{plugin_id}` 启动旁路 worker"
+            )));
+        }
+        let authorized: Vec<String> = self
+            .authorized
+            .get(&plugin_id)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect();
+        let handle = self.workers.get(&plugin_id).ok_or_else(|| {
+            PluginHostError::Backend(format!("旁路 worker 未创建：`{plugin_id}`"))
+        })?;
+        let (reply, receiver) = if async_mode {
+            (None, None)
+        } else {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (Some(tx), Some(rx))
+        };
+        handle
+            .commands
+            .send(WorkerCommand::Start {
+                plugin: plugin.clone(),
+                settings: settings.clone(),
+                authorized,
+                bus: Some(Arc::clone(bus)),
+                reply,
+            })
+            .map_err(|_| {
+                PluginHostError::Backend(format!("旁路进程 `{plugin_id}` 的 worker 已退出"))
+            })?;
+        match receiver {
+            None => Ok(()),
+            Some(receiver) => match receiver.recv_timeout(
+                self.config.request_timeout + self.config.ready_timeout + Duration::from_secs(2),
+            ) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(PluginHostError::Backend(error)),
+                Err(_) => Err(PluginHostError::Backend(format!(
+                    "旁路进程 `{plugin_id}` 启动超时"
+                ))),
+            },
+        }
+    }
+
+    /// 提交一个请求；`reply` 为 `None` 时结果走推流队列。
+    fn submit(
+        &mut self,
+        plugin_id: &str,
+        kind: BackendRequestKind,
+        frame: OutgoingFrame,
+        reply: Option<SyncSender<Result<Option<ViewNode>, String>>>,
+    ) -> Result<(), PluginHostError> {
+        let handle = self
+            .workers
+            .get(plugin_id)
+            .ok_or_else(|| PluginHostError::NotRunning(plugin_id.to_string()))?;
+        handle
+            .commands
+            .send(WorkerCommand::Request { kind, frame, reply })
+            .map_err(|_| {
+                PluginHostError::Backend(format!("旁路进程 `{plugin_id}` 的 worker 已退出"))
+            })
+    }
+
+    /// 停止并回收一个进程（幂等）。
+    fn stop_process(
+        &mut self,
+        plugin_id: &str,
+        bus: &Arc<CapabilityBus>,
+    ) -> Result<(), PluginHostError> {
+        if let Err(error) = bus.unregister_plugin(plugin_id) {
+            tracing::warn!(plugin = %plugin_id, %error, "注销旁路能力失败");
+        }
+        let Some(handle) = self.workers.remove(plugin_id) else {
             return Ok(());
         };
-        // 1. 尽力发 `stop` 请求（插件可据此落盘状态）；超时/失败都不影响后续。
-        let _ = process.request(
-            OutgoingFrame {
-                kind: "stop",
-                ..OutgoingFrame::default()
-            },
-            STOP_REQUEST_TIMEOUT,
-        );
-        // 2. `shutdown` 帧 + 关 stdin：正常实现读到 EOF 应自行退出。
-        let _ = process.send_frame(&serde_json::json!({ "type": "shutdown" }));
-        process.close_stdin();
-        // 3. 有界等待：只在停机路径上轮询，空闲路径零轮询。
-        let deadline = Instant::now() + self.config.stop_grace;
-        loop {
-            match process.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    thread::sleep(STOP_POLL_INTERVAL);
-                }
-                Err(error) => {
-                    tracing::warn!(plugin = %plugin_id, %error, "查询旁路进程状态失败");
-                    break;
-                }
+        let (reply, receiver) = mpsc::sync_channel(1);
+        if handle.commands.send(WorkerCommand::Stop { reply }).is_err() {
+            return Ok(());
+        }
+        match receiver
+            .recv_timeout(self.config.stop_grace + STOP_REQUEST_TIMEOUT + Duration::from_secs(3))
+        {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                tracing::warn!(plugin = %plugin_id, "等待旁路进程停机超时");
+                Ok(())
             }
         }
-        // 4. 仍未退出就强杀，然后 `wait` 回收（`Drop` 里还有一道兜底）。
-        if !matches!(process.child.try_wait(), Ok(Some(_))) {
-            if let Err(error) = process.child.kill() {
-                tracing::warn!(plugin = %plugin_id, %error, "强杀旁路进程失败");
-            }
-        }
-        match process.child.wait() {
-            Ok(status) => tracing::debug!(
-                plugin = %plugin_id,
-                exit = %describe_exit(status),
-                "旁路进程已回收"
-            ),
-            Err(error) => tracing::warn!(plugin = %plugin_id, %error, "回收旁路进程失败"),
-        }
-        // 5. 等两条读线程结束（进程已死，管道 EOF 后它们会自行退出）。
-        process.join_readers();
-        Ok(())
-    }
-
-    /// 把应答翻译成 `Ok(view?)`。
-    fn accept_response(
-        plugin_id: &str,
-        kind: &str,
-        response: SidecarResponse,
-    ) -> Result<Option<ViewNode>, PluginHostError> {
-        if response.ok {
-            return Ok(response.view);
-        }
-        let reason = response.error.unwrap_or_else(|| "未提供原因".to_string());
-        Err(PluginHostError::Backend(format!(
-            "旁路进程 `{plugin_id}` 拒绝了 `{kind}` 请求：{reason}"
-        )))
     }
 }
 
@@ -732,22 +973,27 @@ impl PluginBackend for SidecarPluginBackend {
                 plugin.id()
             )));
         }
-        let program = verify_program(plugin)?;
+        // 发现期已经校验过入口；这里再校验一次，覆盖「加载后被热替换」的窗口。
+        verify_program(plugin)?;
         self.loaded.insert(
             plugin.id().to_string(),
             LoadedSidecar {
                 manifest: plugin.manifest.clone(),
-                package_dir: plugin.package_dir.clone(),
-                program,
             },
         );
         Ok(())
     }
 
     fn unload(&mut self, plugin_id: &str) -> Result<(), PluginHostError> {
-        let result = self.stop_process(plugin_id);
+        if let Some(handle) = self.workers.remove(plugin_id) {
+            let (reply, receiver) = mpsc::sync_channel(1);
+            let _ = handle.commands.send(WorkerCommand::Stop { reply });
+            let _ = receiver.recv_timeout(
+                self.config.stop_grace + STOP_REQUEST_TIMEOUT + Duration::from_secs(3),
+            );
+        }
         self.loaded.remove(plugin_id);
-        result
+        Ok(())
     }
 
     fn start(
@@ -756,57 +1002,11 @@ impl PluginBackend for SidecarPluginBackend {
         settings: &SettingsValues,
         bus: &Arc<CapabilityBus>,
     ) -> Result<(), PluginHostError> {
-        // 旁路进程的能力导出目前还没有进程内桥接：装不了 handler 就不要假装注册了。
-        // 能力桥接（把 `invoke` 转成 NDJSON 帧）留待后续，见 docs/19 §1.6。
-        let _ = bus;
-        let plugin_id = plugin.id().to_string();
-        if self.processes.contains_key(&plugin_id) {
-            self.stop_process(&plugin_id)?;
-        }
-        if !self.loaded.contains_key(&plugin_id) {
-            self.load(plugin, settings)?;
-        }
-        let Some(loaded) = self.loaded.get(&plugin_id) else {
-            return Err(PluginHostError::Backend(format!(
-                "插件 `{plugin_id}` 尚未加载，无法启动旁路进程"
-            )));
-        };
-        let authorized = self.authorized.get(&plugin_id).cloned().unwrap_or_default();
-        let plugin_dir = loaded.package_dir.to_string_lossy().to_string();
-        let config_dir = self.config.config_root.to_string_lossy().to_string();
-
-        let mut process = SidecarProcess::spawn(
-            &plugin_id,
-            &loaded.manifest.name,
-            &loaded.program,
-            &loaded.package_dir,
-            &self.config,
-            &authorized,
-            self.wake.clone(),
-        )?;
-        let authorized_strings: Vec<String> = authorized
-            .iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect();
-        let frame = OutgoingFrame {
-            kind: "start",
-            protocol: Some(SIDECAR_PROTOCOL_VERSION),
-            plugin_id: Some(&plugin_id),
-            plugin_dir: Some(&plugin_dir),
-            config_dir: Some(&config_dir),
-            authorized_dirs: Some(&authorized_strings),
-            settings: Some(settings),
-            ..OutgoingFrame::default()
-        };
-        let response = process.request(frame, self.config.request_timeout)?;
-        Self::accept_response(&plugin_id, "start", response)?;
-        // 失败时 `process` 会在 `?` 处 drop，`Drop` 负责 kill + wait。
-        self.processes.insert(plugin_id, process);
-        Ok(())
+        self.start_inner(plugin, settings, bus, false)
     }
 
-    fn stop(&mut self, plugin_id: &str, _bus: &Arc<CapabilityBus>) -> Result<(), PluginHostError> {
-        self.stop_process(plugin_id)
+    fn stop(&mut self, plugin_id: &str, bus: &Arc<CapabilityBus>) -> Result<(), PluginHostError> {
+        self.stop_process(plugin_id, bus)
     }
 
     fn render(
@@ -814,17 +1014,20 @@ impl PluginBackend for SidecarPluginBackend {
         plugin_id: &str,
         settings: &SettingsValues,
     ) -> Result<ViewNode, PluginHostError> {
-        let timeout = self.config.request_timeout;
+        let (tx, rx) = mpsc::sync_channel(1);
         let frame = OutgoingFrame {
-            kind: "render",
-            settings: Some(settings),
-            ..OutgoingFrame::default()
+            settings: Some(settings.clone()),
+            ..OutgoingFrame::new("render")
         };
-        let response = self.process(plugin_id)?.request(frame, timeout)?;
-        match Self::accept_response(plugin_id, "render", response)? {
-            Some(view) => Ok(view),
-            None => Err(PluginHostError::Backend(format!(
+        self.submit(plugin_id, BackendRequestKind::Render, frame, Some(tx))?;
+        match rx.recv_timeout(self.config.request_timeout + Duration::from_secs(1)) {
+            Ok(Ok(Some(view))) => Ok(view),
+            Ok(Ok(None)) => Err(PluginHostError::Backend(format!(
                 "旁路进程 `{plugin_id}` 的 render 应答缺少 view 字段"
+            ))),
+            Ok(Err(error)) => Err(PluginHostError::Backend(error)),
+            Err(_) => Err(PluginHostError::Backend(format!(
+                "旁路进程 `{plugin_id}` 的 render 请求超时"
             ))),
         }
     }
@@ -835,15 +1038,20 @@ impl PluginBackend for SidecarPluginBackend {
         event: &UiEvent,
         settings: &SettingsValues,
     ) -> Result<Option<ViewNode>, PluginHostError> {
-        let timeout = self.config.request_timeout;
+        let (tx, rx) = mpsc::sync_channel(1);
         let frame = OutgoingFrame {
-            kind: "dispatch",
-            event: Some(event),
-            settings: Some(settings),
-            ..OutgoingFrame::default()
+            event: Some(event.clone()),
+            settings: Some(settings.clone()),
+            ..OutgoingFrame::new("dispatch")
         };
-        let response = self.process(plugin_id)?.request(frame, timeout)?;
-        Self::accept_response(plugin_id, "dispatch", response)
+        self.submit(plugin_id, BackendRequestKind::Dispatch, frame, Some(tx))?;
+        match rx.recv_timeout(self.config.request_timeout + Duration::from_secs(1)) {
+            Ok(Ok(view)) => Ok(view),
+            Ok(Err(error)) => Err(PluginHostError::Backend(error)),
+            Err(_) => Err(PluginHostError::Backend(format!(
+                "旁路进程 `{plugin_id}` 的 dispatch 请求超时"
+            ))),
+        }
     }
 
     fn settings_changed(
@@ -851,44 +1059,71 @@ impl PluginBackend for SidecarPluginBackend {
         plugin_id: &str,
         settings: &SettingsValues,
     ) -> Result<Option<ViewNode>, PluginHostError> {
-        let timeout = self.config.request_timeout;
+        let (tx, rx) = mpsc::sync_channel(1);
         let frame = OutgoingFrame {
-            kind: "settings_changed",
-            settings: Some(settings),
-            ..OutgoingFrame::default()
+            settings: Some(settings.clone()),
+            ..OutgoingFrame::new("settings_changed")
         };
-        let response = self.process(plugin_id)?.request(frame, timeout)?;
-        Self::accept_response(plugin_id, "settings_changed", response)
+        self.submit(
+            plugin_id,
+            BackendRequestKind::SettingsChanged,
+            frame,
+            Some(tx),
+        )?;
+        match rx.recv_timeout(self.config.request_timeout + Duration::from_secs(1)) {
+            Ok(Ok(view)) => Ok(view),
+            Ok(Err(error)) => Err(PluginHostError::Backend(error)),
+            Err(_) => Err(PluginHostError::Backend(format!(
+                "旁路进程 `{plugin_id}` 的 settings_changed 请求超时"
+            ))),
+        }
     }
 
     fn set_authorized_dirs(&mut self, dirs: &BTreeMap<String, Vec<PathBuf>>) {
-        // 环境变量只能在 spawn 时注入：已经在跑的进程要等下一次启动（热重载 /
-        // 重新启用）才会看到新的授权目录。这与 WASM 侧「随时同步」的语义不同，
-        // 但插件进程本来就无法改自己继承的环境，属于操作系统层面的硬约束。
-        self.authorized = dirs.clone();
+        let previous = std::mem::replace(&mut self.authorized, dirs.clone());
+        for (plugin_id, handle) in &self.workers {
+            // 没有变化的插件不推送：避免每次同步都制造一帧无意义的 v2 消息。
+            if previous.get(plugin_id) == dirs.get(plugin_id) {
+                continue;
+            }
+            let dirs: Vec<String> = dirs
+                .get(plugin_id)
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect();
+            let _ = handle.commands.send(WorkerCommand::AuthorizedDirs { dirs });
+        }
     }
 
     fn set_wake_callback(&mut self, callback: WakeCallback) {
         self.wake = Some(Arc::clone(&callback));
-        // 已经在跑的进程也要换成新回调，否则热重载前起的插件永远叫不醒 UI。
-        for process in self.processes.values() {
-            process.channel.set_wake(Some(Arc::clone(&callback)));
+        for handle in self.workers.values() {
+            handle.shared.channel.set_wake(Some(Arc::clone(&callback)));
         }
     }
 
     fn drain_push_events(&mut self, plugin_id: &str) -> Vec<PluginPush> {
-        // 每个插件一个进程、一个 `Channel`，队列本身就是按插件隔离的；
-        // 只取请求方自己的通道，绝不合并其它进程的帧。插件没在跑时没有队列，
-        // 返回空列表（推流只属于活着的进程）。
-        match self.processes.get_mut(plugin_id) {
-            Some(process) => process.channel.drain_pushes(),
+        match self.workers.get(plugin_id) {
+            Some(handle) => handle.shared.channel.drain_pushes(),
             None => Vec::new(),
         }
     }
 
     fn send_terminal_input(&mut self, pane_id: &str, bytes: &[u8]) -> Result<(), PluginHostError> {
         let (plugin_id, local) = split_pane_id(pane_id)?;
-        self.process(plugin_id)?.send_terminal_input(local, bytes)
+        let handle = self
+            .workers
+            .get(plugin_id)
+            .ok_or_else(|| PluginHostError::NotRunning(plugin_id.to_string()))?;
+        handle
+            .commands
+            .send(WorkerCommand::TerminalInput {
+                pane_id: local.to_string(),
+                bytes: bytes.to_vec(),
+            })
+            .map_err(|_| PluginHostError::Backend("旁路 worker 已退出".to_string()))
     }
 
     fn resize_terminal(
@@ -898,17 +1133,578 @@ impl PluginBackend for SidecarPluginBackend {
         rows: u16,
     ) -> Result<(), PluginHostError> {
         let (plugin_id, local) = split_pane_id(pane_id)?;
-        self.process(plugin_id)?.resize_terminal(local, cols, rows)
+        let handle = self
+            .workers
+            .get(plugin_id)
+            .ok_or_else(|| PluginHostError::NotRunning(plugin_id.to_string()))?;
+        handle
+            .commands
+            .send(WorkerCommand::TerminalResize {
+                pane_id: local.to_string(),
+                cols,
+                rows,
+            })
+            .map_err(|_| PluginHostError::Backend("旁路 worker 已退出".to_string()))
+    }
+
+    fn supports_async_requests(&self) -> bool {
+        true
+    }
+
+    fn start_async(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        settings: &SettingsValues,
+        bus: &Arc<CapabilityBus>,
+    ) -> Result<(), PluginHostError> {
+        self.start_inner(plugin, settings, bus, true)
+    }
+
+    fn render_async(
+        &mut self,
+        plugin_id: &str,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        let frame = OutgoingFrame {
+            settings: Some(settings.clone()),
+            ..OutgoingFrame::new("render")
+        };
+        self.submit(plugin_id, BackendRequestKind::Render, frame, None)
+    }
+
+    fn dispatch_async(
+        &mut self,
+        plugin_id: &str,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        let frame = OutgoingFrame {
+            event: Some(event.clone()),
+            settings: Some(settings.clone()),
+            ..OutgoingFrame::new("dispatch")
+        };
+        self.submit(plugin_id, BackendRequestKind::Dispatch, frame, None)
+    }
+
+    fn settings_changed_async(
+        &mut self,
+        plugin_id: &str,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        let frame = OutgoingFrame {
+            settings: Some(settings.clone()),
+            ..OutgoingFrame::new("settings_changed")
+        };
+        self.submit(plugin_id, BackendRequestKind::SettingsChanged, frame, None)
+    }
+
+    fn respond_host_action(
+        &mut self,
+        plugin_id: &str,
+        request_id: u64,
+        ok: bool,
+        path: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), PluginHostError> {
+        SidecarPluginBackend::respond_host_action(self, plugin_id, request_id, ok, path, error)
+    }
+
+    fn stop_all(&mut self) {
+        let ids: Vec<String> = self.workers.keys().cloned().collect();
+        for plugin_id in ids {
+            if let Some(handle) = self.workers.remove(&plugin_id) {
+                let (reply, receiver) = mpsc::sync_channel(1);
+                let _ = handle.commands.send(WorkerCommand::Stop { reply });
+                let _ = receiver.recv_timeout(
+                    self.config.stop_grace + STOP_REQUEST_TIMEOUT + Duration::from_secs(3),
+                );
+            }
+        }
     }
 }
 
 impl Drop for SidecarPluginBackend {
     fn drop(&mut self) {
-        let plugin_ids: Vec<String> = self.processes.keys().cloned().collect();
-        for plugin_id in plugin_ids {
-            if let Err(error) = self.stop_process(&plugin_id) {
-                tracing::warn!(plugin = %plugin_id, %error, "后端析构时停止旁路进程失败");
+        self.stop_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// worker 线程
+// ---------------------------------------------------------------------------
+
+/// worker 主循环：独占子进程，串行处理命令；空闲时阻塞在命令队列上。
+fn run_worker(
+    receiver: Receiver<WorkerCommand>,
+    commands: Sender<WorkerCommand>,
+    shared: Arc<WorkerShared>,
+    config: SidecarConfig,
+    plugin_name: String,
+) {
+    let mut process: Option<RunningProcess> = None;
+    let mut next_request_id: u64 = 0;
+    loop {
+        let timeout = match shared.next_deadline() {
+            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+            None => WORKER_IDLE_TICK,
+        };
+        match receiver.recv_timeout(timeout.max(Duration::from_millis(1))) {
+            Ok(command) => {
+                if let Err(error) = handle_command(
+                    command,
+                    &mut process,
+                    &shared,
+                    &commands,
+                    &config,
+                    &plugin_name,
+                    &mut next_request_id,
+                ) {
+                    tracing::error!(plugin = %shared.plugin_id, %error, "旁路 worker 处理命令失败");
+                    shared.channel.fail(error);
+                }
             }
+            Err(RecvTimeoutError::Timeout) => shared.expire(),
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if let Some(process) = process.take() {
+        if let Err(error) = process.stop(&config) {
+            tracing::warn!(plugin = %shared.plugin_id, %error, "worker 退出时回收旁路进程失败");
+        }
+    }
+    shared.channel.close("旁路 worker 已退出".to_string());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_command(
+    command: WorkerCommand,
+    process: &mut Option<RunningProcess>,
+    shared: &Arc<WorkerShared>,
+    commands: &Sender<WorkerCommand>,
+    config: &SidecarConfig,
+    plugin_name: &str,
+    next_request_id: &mut u64,
+) -> Result<(), String> {
+    match command {
+        WorkerCommand::Start {
+            plugin,
+            settings,
+            authorized,
+            bus,
+            reply,
+        } => {
+            if let Some(running) = process.take() {
+                let _ = running.stop(config);
+            }
+            match spawn_process(&plugin, &settings, &authorized, config, shared, plugin_name) {
+                Ok((running, protocol)) => {
+                    *process = Some(running);
+                    shared.negotiated.store(protocol, Ordering::Relaxed);
+                    if protocol >= 2 {
+                        register_capabilities(shared, commands, &plugin, bus.as_ref(), config);
+                    }
+                    match reply {
+                        Some(reply) => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        None => {
+                            // 异步启动：结局走推流，渲染线程据此决定是否投递首帧渲染。
+                            shared.channel.deliver_push(PluginPush::RequestSettled(
+                                PluginRequestOutcome {
+                                    request: BackendRequestKind::Start,
+                                    request_id: 0,
+                                    ok: true,
+                                    error: None,
+                                    view: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    match reply {
+                        Some(reply) => {
+                            let _ = reply.send(Err(error.clone()));
+                        }
+                        None => {
+                            shared.channel.deliver_push(PluginPush::RequestSettled(
+                                PluginRequestOutcome {
+                                    request: BackendRequestKind::Start,
+                                    request_id: 0,
+                                    ok: false,
+                                    error: Some(error.clone()),
+                                    view: None,
+                                },
+                            ));
+                        }
+                    }
+                    shared.channel.fail(error);
+                }
+            }
+        }
+        WorkerCommand::Request {
+            kind,
+            mut frame,
+            reply,
+        } => {
+            let Some(running) = process.as_mut() else {
+                let error = format!("旁路进程 `{}` 未运行", shared.plugin_id);
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error.clone()));
+                } else {
+                    shared
+                        .channel
+                        .deliver_push(PluginPush::RequestSettled(PluginRequestOutcome {
+                            request: kind,
+                            request_id: 0,
+                            ok: false,
+                            error: Some(error),
+                            view: None,
+                        }));
+                }
+                return Ok(());
+            };
+            *next_request_id = next_request_id.saturating_add(1);
+            let request_id = *next_request_id;
+            frame.request_id = Some(request_id);
+            if let Err(error) = running.send(&frame) {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error));
+                } else {
+                    shared
+                        .channel
+                        .deliver_push(PluginPush::RequestSettled(PluginRequestOutcome {
+                            request: kind,
+                            request_id,
+                            ok: false,
+                            error: Some(error),
+                            view: None,
+                        }));
+                }
+                return Ok(());
+            }
+            let pending_reply = match reply {
+                Some(reply) => PendingReply::Sync(reply),
+                None => PendingReply::Async,
+            };
+            shared.register(
+                request_id,
+                PendingRequest {
+                    kind,
+                    deadline: Instant::now() + config.request_timeout,
+                    reply: pending_reply,
+                },
+            );
+        }
+        WorkerCommand::TerminalInput { pane_id, bytes } => {
+            if let Some(running) = process.as_mut() {
+                running.send(&OutgoingFrame {
+                    pane_id: Some(pane_id),
+                    bytes: Some(bytes),
+                    ..OutgoingFrame::new("terminal_input")
+                })?;
+            }
+        }
+        WorkerCommand::TerminalResize {
+            pane_id,
+            cols,
+            rows,
+        } => {
+            if let Some(running) = process.as_mut() {
+                running.send(&OutgoingFrame {
+                    pane_id: Some(pane_id),
+                    cols: Some(cols),
+                    rows: Some(rows),
+                    ..OutgoingFrame::new("terminal_resize")
+                })?;
+            }
+        }
+        WorkerCommand::AuthorizedDirs { dirs } => {
+            // 旧插件（v1）不理解这一帧：只在协商到 v2 之后发送。
+            if shared.negotiated() >= 2 {
+                if let Some(running) = process.as_mut() {
+                    running.send(&OutgoingFrame {
+                        authorized_dirs: Some(dirs),
+                        ..OutgoingFrame::new("authorized_dirs_changed")
+                    })?;
+                }
+            }
+        }
+        WorkerCommand::HostActionResult {
+            request_id,
+            ok,
+            path,
+            error,
+        } => {
+            if let Some(running) = process.as_mut() {
+                running.send(&OutgoingFrame {
+                    request_id: Some(request_id),
+                    ok: Some(ok),
+                    path,
+                    error,
+                    ..OutgoingFrame::new("host_action_result")
+                })?;
+            }
+        }
+        WorkerCommand::Invoke {
+            method,
+            params_json,
+            caller,
+            depth,
+            reply,
+        } => {
+            let Some(running) = process.as_mut() else {
+                let _ = reply.send(Err("旁路进程未运行".to_string()));
+                return Ok(());
+            };
+            if shared.negotiated() < 2 {
+                let _ = reply.send(Err(
+                    "旁路进程协议版本过低（< 2），不支持能力调用".to_string()
+                ));
+                return Ok(());
+            }
+            *next_request_id = next_request_id.saturating_add(1);
+            let request_id = *next_request_id;
+            let params = serde_json::from_str::<serde_json::Value>(&params_json)
+                .unwrap_or(serde_json::Value::String(params_json));
+            running.send(&OutgoingFrame {
+                request_id: Some(request_id),
+                method: Some(method),
+                caller: Some(caller),
+                depth: Some(depth),
+                params: Some(params),
+                ..OutgoingFrame::new("invoke")
+            })?;
+            shared.register(
+                request_id,
+                PendingRequest {
+                    kind: BackendRequestKind::Invoke,
+                    deadline: Instant::now() + config.request_timeout,
+                    reply: PendingReply::Invoke(reply),
+                },
+            );
+        }
+        WorkerCommand::Stop { reply } => {
+            if let Some(running) = process.take() {
+                if let Err(error) = running.stop(config) {
+                    tracing::warn!(plugin = %shared.plugin_id, %error, "回收旁路进程失败");
+                }
+            }
+            shared.pid.store(0, Ordering::Relaxed);
+            shared.fail_pending("旁路进程已停止");
+            let _ = reply.send(());
+        }
+    }
+    Ok(())
+}
+
+/// 拉起进程、发送 `start` 帧并完成 `ready` 握手。
+fn spawn_process(
+    plugin: &DiscoveredPlugin,
+    settings: &SettingsValues,
+    authorized: &[String],
+    config: &SidecarConfig,
+    shared: &Arc<WorkerShared>,
+    plugin_name: &str,
+) -> Result<(RunningProcess, u32), String> {
+    let Some(loaded_program) = verify_program(plugin).ok() else {
+        return Err(format!("旁路入口校验失败：{}", plugin.entry_path.display()));
+    };
+    #[cfg(unix)]
+    ensure_executable(&loaded_program).map_err(|error| error.to_string())?;
+
+    let plugin_id = plugin.id().to_string();
+    let package_dir = plugin.package_dir.clone();
+    let authorized_json = serde_json::to_string(authorized)
+        .map_err(|error| format!("序列化授权目录失败：{error}"))?;
+
+    let mut command = Command::new(&loaded_program);
+    command
+        .current_dir(&package_dir)
+        .env("MELODY_PLUGIN_ID", &plugin_id)
+        .env("MELODY_CONFIG_DIR", &config.config_root)
+        .env("MELODY_AUTHORIZED_DIRS", authorized_json)
+        .env("MELODY_PLUGIN_DIR", &package_dir)
+        .env(
+            "MELODY_PROTOCOL_VERSION",
+            SIDECAR_PROTOCOL_VERSION.to_string(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Unix：独立进程组，停机时整组回收（ACP / PTY 孙进程不会成孤儿）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("启动旁路进程失败：{}：{error}", loaded_program.display()))?;
+    shared.pid.store(child.id(), Ordering::Relaxed);
+    let Some(stdin) = child.stdin.take() else {
+        return Err(abort_child(
+            child,
+            "启动旁路进程失败：标准输入不可用".to_string(),
+        ));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return Err(abort_child(
+            child,
+            "启动旁路进程失败：标准输出不可用".to_string(),
+        ));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return Err(abort_child(
+            child,
+            "启动旁路进程失败：标准错误不可用".to_string(),
+        ));
+    };
+
+    let reader = {
+        let shared = Arc::clone(shared);
+        let name = plugin_name.to_string();
+        match thread::Builder::new()
+            .name(format!("sidecar-stdout-{plugin_id}"))
+            .spawn(move || read_stdout(stdout, shared, &name))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Err(abort_child(
+                    child,
+                    format!("启动旁路进程读线程失败：{error}"),
+                ))
+            }
+        }
+    };
+    let stderr_plugin_id = plugin_id.clone();
+    if let Err(error) = thread::Builder::new()
+        .name(format!("sidecar-stderr-{plugin_id}"))
+        .spawn(move || read_stderr(stderr, &stderr_plugin_id))
+    {
+        let mut process = RunningProcess {
+            child,
+            stdin: Some(stdin),
+            reader: Some(reader),
+        };
+        process.close_stdin();
+        terminate_process_group(&mut process.child);
+        return Err(format!("启动旁路进程日志线程失败：{error}"));
+    }
+
+    let mut process = RunningProcess {
+        child,
+        stdin: Some(stdin),
+        reader: Some(reader),
+    };
+    let start_frame = OutgoingFrame {
+        request_id: Some(1),
+        protocol: Some(SIDECAR_PROTOCOL_VERSION),
+        min_protocol: Some(SIDECAR_PROTOCOL_MIN),
+        plugin_id: Some(plugin_id.clone()),
+        plugin_dir: Some(package_dir.to_string_lossy().to_string()),
+        config_dir: Some(config.config_root.to_string_lossy().to_string()),
+        authorized_dirs: Some(authorized.to_vec()),
+        settings: Some(settings.clone()),
+        ..OutgoingFrame::new("start")
+    };
+    process.send(&start_frame)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    shared.register(
+        1,
+        PendingRequest {
+            kind: BackendRequestKind::Start,
+            deadline: Instant::now() + config.request_timeout,
+            reply: PendingReply::Sync(tx),
+        },
+    );
+    match rx.recv_timeout(config.request_timeout) {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            return Err(format!(
+                "旁路进程 `{plugin_id}` 在 {:?} 内没有响应 start 请求",
+                config.request_timeout
+            ))
+        }
+    }
+    // `ready` 握手：旧插件不发 `ready`，超时后按 v1 兼容继续。
+    let protocol = match shared.channel.wait_ready(config.ready_timeout) {
+        Some(protocol) => {
+            if !(SIDECAR_PROTOCOL_MIN..=SIDECAR_PROTOCOL_VERSION).contains(&protocol) {
+                return Err(format!(
+                    "旁路进程 `{plugin_id}` 的协议版本 {protocol} 不在支持范围 \
+                     {}..={SIDECAR_PROTOCOL_VERSION} 内",
+                    SIDECAR_PROTOCOL_MIN
+                ));
+            }
+            protocol
+        }
+        None => {
+            tracing::info!(
+                plugin = %plugin_id,
+                "旁路进程未发送 ready 帧，按协议 v1 兼容运行"
+            );
+            1
+        }
+    };
+    tracing::info!(plugin = %plugin_id, protocol, "旁路进程已就绪");
+    Ok((process, protocol))
+}
+
+/// 把清单里的 `[[exports]]` 注册到能力总线：`invoke` 转成 NDJSON 帧。
+fn register_capabilities(
+    shared: &Arc<WorkerShared>,
+    commands: &Sender<WorkerCommand>,
+    plugin: &DiscoveredPlugin,
+    bus: Option<&Arc<CapabilityBus>>,
+    config: &SidecarConfig,
+) {
+    let Some(bus) = bus else {
+        return;
+    };
+    if plugin.manifest.exports.is_empty() {
+        return;
+    }
+    let handler = Arc::new(SidecarCapabilityHandler {
+        plugin_id: shared.plugin_id.clone(),
+        commands: commands.clone(),
+        timeout: config.request_timeout,
+    });
+    if let Err(error) = bus.register_plugin(&plugin.manifest, handler) {
+        tracing::warn!(plugin = %shared.plugin_id, %error, "旁路能力注册失败");
+    }
+}
+
+/// 把能力总线调用转发给旁路进程。
+struct SidecarCapabilityHandler {
+    plugin_id: String,
+    commands: Sender<WorkerCommand>,
+    timeout: Duration,
+}
+
+impl CapabilityHandler for SidecarCapabilityHandler {
+    fn invoke(&self, request: &CapabilityRequest<'_>) -> Result<String, BusError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.commands
+            .send(WorkerCommand::Invoke {
+                method: request.method.to_string(),
+                params_json: request.params_json.to_string(),
+                caller: request.caller_id.to_string(),
+                depth: request.depth,
+                reply: tx,
+            })
+            .map_err(|_| {
+                BusError::HandlerFailed(format!("旁路进程 `{}` 的 worker 已退出", self.plugin_id))
+            })?;
+        match rx.recv_timeout(self.timeout) {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(BusError::HandlerFailed(error)),
+            Err(_) => Err(BusError::HandlerFailed(format!(
+                "旁路进程 `{}` 的能力调用超时（{:?}）",
+                self.plugin_id, self.timeout
+            ))),
         }
     }
 }
@@ -917,31 +1713,35 @@ impl Drop for SidecarPluginBackend {
 // 读线程
 // ---------------------------------------------------------------------------
 
-/// stdout 读线程：阻塞按行读，解析后入队 + 唤醒。
-fn read_stdout(stdout: ChildStdout, channel: Arc<Channel>, plugin_name: &str) {
+/// stdout 读线程：阻塞按行读，解析后入队 / 回填应答。
+fn read_stdout(stdout: ChildStdout, shared: Arc<WorkerShared>, plugin_name: &str) {
     let mut reader = BufReader::new(stdout);
     loop {
         match read_frame_line(&mut reader, MAX_SIDECAR_FRAME_BYTES) {
             Ok(None) => {
-                channel.close(format!(
+                let reason = format!(
                     "旁路进程 `{}` 已关闭标准输出（进程退出或主动关闭）",
-                    channel.plugin_id
-                ));
+                    shared.plugin_id
+                );
+                shared.fail_pending(&reason);
+                shared.channel.fail(reason);
                 return;
             }
             Ok(Some(line)) => {
                 if line.trim().is_empty() {
                     continue;
                 }
-                if !dispatch_line(&line, &channel, plugin_name) {
+                if !dispatch_line(&line, &shared, plugin_name) {
                     return;
                 }
             }
             Err(error) => {
-                channel.close(format!(
+                let reason = format!(
                     "读取旁路进程 `{}` 的标准输出失败：{error}",
-                    channel.plugin_id
-                ));
+                    shared.plugin_id
+                );
+                shared.fail_pending(&reason);
+                shared.channel.fail(reason);
                 return;
             }
         }
@@ -949,14 +1749,16 @@ fn read_stdout(stdout: ChildStdout, channel: Arc<Channel>, plugin_name: &str) {
 }
 
 /// 解析一行并投递；返回 `false` 表示协议错误，读线程必须停下。
-fn dispatch_line(line: &str, channel: &Channel, plugin_name: &str) -> bool {
+fn dispatch_line(line: &str, shared: &Arc<WorkerShared>, plugin_name: &str) -> bool {
     let value: serde_json::Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => {
-            channel.close(format!(
+            let reason = format!(
                 "旁路进程 `{}` 输出了非法 JSON（帧边界已不可信）：{error}",
-                channel.plugin_id
-            ));
+                shared.plugin_id
+            );
+            shared.fail_pending(&reason);
+            shared.channel.fail(reason);
             return false;
         }
     };
@@ -966,51 +1768,79 @@ fn dispatch_line(line: &str, channel: &Channel, plugin_name: &str) -> bool {
         .unwrap_or_default()
         .to_string();
     if !KNOWN_FRAME_KINDS.contains(&kind.as_str()) {
-        tracing::warn!(plugin = %channel.plugin_id, frame = %kind, "忽略未知的旁路帧类型");
+        tracing::warn!(plugin = %shared.plugin_id, frame = %kind, "忽略未知的旁路帧类型");
         return true;
     }
     let Ok(frame) = serde_json::from_value::<IncomingFrame>(value) else {
-        channel.close(format!(
-            "旁路进程 `{}` 的 `{kind}` 帧字段非法",
-            channel.plugin_id
-        ));
+        let reason = format!("旁路进程 `{}` 的 `{kind}` 帧字段非法", shared.plugin_id);
+        shared.fail_pending(&reason);
+        shared.channel.fail(reason);
         return false;
     };
 
     match frame {
+        IncomingFrame::Ready {
+            protocol,
+            plugin_version,
+        } => {
+            tracing::info!(
+                plugin = %shared.plugin_id,
+                protocol,
+                version = plugin_version.as_deref().unwrap_or("-"),
+                "旁路进程 ready"
+            );
+            shared.channel.mark_ready(protocol);
+        }
         IncomingFrame::Response {
             request_id,
             ok,
             error,
             view,
-        } => channel.deliver_response(SidecarResponse {
-            request_id,
-            ok,
-            error,
-            view,
-        }),
+            result,
+        } => {
+            let Some(pending) = shared.take(request_id) else {
+                tracing::warn!(
+                    plugin = %shared.plugin_id,
+                    request_id,
+                    "收到没有对应在途请求的应答，已忽略"
+                );
+                return true;
+            };
+            if let PendingReply::Invoke(reply) = pending.reply {
+                let outcome = if ok {
+                    Ok(result
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "null".to_string()))
+                } else {
+                    Err(error.unwrap_or_else(|| "未提供原因".to_string()))
+                };
+                let _ = reply.send(outcome);
+            } else {
+                deliver_settled(shared, request_id, pending, ok, error, view);
+            }
+        }
         IncomingFrame::ViewReplaced { view } => match view.validate() {
-            Ok(()) => channel.deliver_push(PluginPush::ViewReplaced(view)),
+            Ok(()) => shared.channel.deliver_push(PluginPush::ViewReplaced(view)),
             Err(error) => {
                 // 视图错误只丢这一帧（不重排、不自动重推），不判进程死刑。
-                tracing::error!(plugin = %channel.plugin_id, %error, "旁路进程推送的视图非法，已丢弃");
+                tracing::error!(plugin = %shared.plugin_id, %error, "旁路进程推送的视图非法，已丢弃");
             }
         },
         IncomingFrame::ViewPatched { ops } => {
-            channel.deliver_push(PluginPush::ViewPatched(ops));
+            shared.channel.deliver_push(PluginPush::ViewPatched(ops));
         }
         IncomingFrame::TerminalOutput { pane_id, bytes } => {
             if bytes.len() > MAX_TERMINAL_CHUNK_BYTES {
                 tracing::error!(
-                    plugin = %channel.plugin_id,
+                    plugin = %shared.plugin_id,
                     size = bytes.len(),
                     limit = MAX_TERMINAL_CHUNK_BYTES,
                     "旁路进程终端输出块过大，已丢弃"
                 );
                 return true;
             }
-            channel.deliver_push(PluginPush::TerminalOutput {
-                pane_id: qualify_pane_id(&channel.plugin_id, &pane_id),
+            shared.channel.deliver_push(PluginPush::TerminalOutput {
+                pane_id: qualify_pane_id(&shared.plugin_id, &pane_id),
                 bytes,
             });
         }
@@ -1019,18 +1849,72 @@ fn dispatch_line(line: &str, channel: &Channel, plugin_name: &str) -> bool {
             subtitle,
             body,
             silent,
+            action_id,
         } => {
-            channel.deliver_push(PluginPush::Notification(PluginNotification {
-                plugin_id: channel.plugin_id.clone(),
-                plugin_name: plugin_name.to_string(),
-                title: truncate_chars(&title, MAX_NOTIFICATION_TITLE_LEN),
-                subtitle: subtitle.map(|text| truncate_chars(&text, MAX_NOTIFICATION_SUBTITLE_LEN)),
-                body: truncate_chars(&body, MAX_NOTIFICATION_BODY_LEN),
-                silent,
-            }));
+            shared
+                .channel
+                .deliver_push(PluginPush::Notification(PluginNotification {
+                    plugin_id: shared.plugin_id.clone(),
+                    plugin_name: plugin_name.to_string(),
+                    title: truncate_chars(&title, MAX_NOTIFICATION_TITLE_LEN),
+                    subtitle: subtitle
+                        .map(|text| truncate_chars(&text, MAX_NOTIFICATION_SUBTITLE_LEN)),
+                    body: truncate_chars(&body, MAX_NOTIFICATION_BODY_LEN),
+                    silent,
+                    action_id: action_id.map(|id| {
+                        truncate_chars(&id, crate::notifications::MAX_NOTIFICATION_ACTION_ID_LEN)
+                    }),
+                }));
+        }
+        IncomingFrame::ClipboardWrite { text } => {
+            shared.channel.deliver_push(PluginPush::HostAction(
+                HostActionRequest::ClipboardWrite {
+                    plugin_id: shared.plugin_id.clone(),
+                    text: truncate_chars(&text, crate::notifications::MAX_CLIPBOARD_TEXT_LEN),
+                },
+            ));
+        }
+        IncomingFrame::PickPath {
+            request_id,
+            mode,
+            title,
+        } => {
+            let mode = match mode.as_str() {
+                "directory" => PathPickMode::Directory,
+                _ => PathPickMode::File,
+            };
+            shared
+                .channel
+                .deliver_push(PluginPush::HostAction(HostActionRequest::PickPath {
+                    plugin_id: shared.plugin_id.clone(),
+                    request_id,
+                    mode,
+                    title: title.map(|text| truncate_chars(&text, 128)),
+                }));
+        }
+        IncomingFrame::AuthorizeDir { request_id, path } => {
+            shared
+                .channel
+                .deliver_push(PluginPush::HostAction(HostActionRequest::AuthorizeDir {
+                    plugin_id: shared.plugin_id.clone(),
+                    request_id,
+                    path,
+                }));
+        }
+        IncomingFrame::Fault { message } => {
+            let reason = format!(
+                "旁路进程 `{}` 报告故障：{}",
+                shared.plugin_id,
+                if message.is_empty() {
+                    "未提供原因"
+                } else {
+                    &message
+                }
+            );
+            shared.channel.deliver_push(PluginPush::Fault { reason });
         }
         IncomingFrame::Log { level, message } => {
-            log_from_plugin(&channel.plugin_id, &level, &message);
+            log_from_plugin(&shared.plugin_id, &level, &message);
         }
     }
     true
@@ -1124,27 +2008,47 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// spawn 失败时回收 Child，避免泄漏。
-fn abort_child(mut child: Child, message: String) -> PluginHostError {
-    if let Err(error) = child.kill() {
-        tracing::warn!(%error, "中止旁路进程失败");
-    }
-    if let Err(error) = child.wait() {
-        tracing::warn!(%error, "回收失败的旁路进程失败");
-    }
-    PluginHostError::Backend(message)
+fn abort_child(mut child: Child, message: String) -> String {
+    terminate_process_group(&mut child);
+    let _ = child.wait();
+    message
 }
 
-/// spawn 读到一半失败：杀进程 + 回收已经起来的读线程。
-fn abort_child_with_reader(
-    child: Child,
-    reader: JoinHandle<()>,
-    message: String,
-) -> PluginHostError {
-    let error = abort_child(child, message);
-    if reader.join().is_err() {
-        tracing::error!("旁路进程读线程 panic");
+/// 终止整个进程组（Unix）/ 进程树（Windows）。
+///
+/// 不引入 `unsafe`：Unix 上调用系统 `kill` 命令给负 pid（进程组）发信号，
+/// Windows 上调用 `taskkill /T /F`。先 TERM 再 KILL，给插件一次清理机会。
+fn terminate_process_group(child: &mut Child) {
+    terminate_group(child.id());
+    // 兜底：进程组命令失败时至少杀掉直接子进程。
+    let _ = child.kill();
+}
+
+/// 只终止进程组 / 进程树，不碰直接子进程的句柄（它可能已经被 `wait` 回收）。
+fn terminate_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let group = format!("-{pid}");
+        let _ = Command::new("kill")
+            .args(["-TERM", group.as_str()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        thread::sleep(Duration::from_millis(100));
+        let _ = Command::new("kill")
+            .args(["-KILL", group.as_str()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    error
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// 退出状态的中文描述。

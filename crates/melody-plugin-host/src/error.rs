@@ -40,6 +40,8 @@ pub enum PluginHostError {
 pub enum PluginStatus {
     /// 未启用（或已停用）。
     Disabled,
+    /// 启动中：请求已投递，等待后端异步返回首帧视图。
+    Starting,
     /// 运行中，可以渲染视图与响应事件。
     Running,
     /// 加载/运行失败。宿主保留错误原因，UI 显示「重新加载」。
@@ -54,6 +56,7 @@ impl PluginStatus {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Disabled => "未启用",
+            Self::Starting => "启动中",
             Self::Running => "运行中",
             Self::Faulted { .. } => "异常",
         }
@@ -63,6 +66,7 @@ impl PluginStatus {
     pub fn key(&self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
+            Self::Starting => "starting",
             Self::Running => "running",
             Self::Faulted { .. } => "faulted",
         }
@@ -77,7 +81,7 @@ impl PluginStatus {
     pub fn fault_reason(&self) -> Option<&str> {
         match self {
             Self::Faulted { reason } => Some(reason),
-            Self::Disabled | Self::Running => None,
+            Self::Disabled | Self::Starting | Self::Running => None,
         }
     }
 }

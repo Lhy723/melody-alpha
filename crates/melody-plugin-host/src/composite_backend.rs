@@ -196,4 +196,71 @@ impl PluginBackend for CompositePluginBackend {
     ) -> Result<(), PluginHostError> {
         self.sidecar.resize_terminal(pane_id, cols, rows)
     }
+
+    fn supports_async_requests(&self) -> bool {
+        self.sidecar.supports_async_requests()
+    }
+
+    fn start_async(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+        settings: &SettingsValues,
+        bus: &Arc<CapabilityBus>,
+    ) -> Result<(), PluginHostError> {
+        match self.note_tier(plugin) {
+            RuntimeTier::Wasm => self.wasm.start_async(plugin, settings, bus),
+            RuntimeTier::Sidecar => self.sidecar.start_async(plugin, settings, bus),
+        }
+    }
+
+    fn render_async(
+        &mut self,
+        plugin_id: &str,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        match self.tier_of(plugin_id)? {
+            RuntimeTier::Wasm => self.wasm.render_async(plugin_id, settings),
+            RuntimeTier::Sidecar => self.sidecar.render_async(plugin_id, settings),
+        }
+    }
+
+    fn dispatch_async(
+        &mut self,
+        plugin_id: &str,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        match self.tier_of(plugin_id)? {
+            RuntimeTier::Wasm => self.wasm.dispatch_async(plugin_id, event, settings),
+            RuntimeTier::Sidecar => self.sidecar.dispatch_async(plugin_id, event, settings),
+        }
+    }
+
+    fn settings_changed_async(
+        &mut self,
+        plugin_id: &str,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        match self.tier_of(plugin_id)? {
+            RuntimeTier::Wasm => self.wasm.settings_changed_async(plugin_id, settings),
+            RuntimeTier::Sidecar => self.sidecar.settings_changed_async(plugin_id, settings),
+        }
+    }
+
+    fn respond_host_action(
+        &mut self,
+        plugin_id: &str,
+        request_id: u64,
+        ok: bool,
+        path: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), PluginHostError> {
+        self.sidecar
+            .respond_host_action(plugin_id, request_id, ok, path, error)
+    }
+
+    fn stop_all(&mut self) {
+        self.wasm.stop_all();
+        self.sidecar.stop_all();
+    }
 }

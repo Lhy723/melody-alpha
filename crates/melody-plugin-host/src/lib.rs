@@ -32,7 +32,10 @@ pub mod sidecar_backend;
 pub mod wasm_backend;
 pub mod wasm_runtime;
 
-pub use backend::{PluginBackend, PluginPush, QueuedPluginNotification, WakeCallback};
+pub use backend::{
+    BackendRequestKind, HostActionRequest, PathPickMode, PluginBackend, PluginPush,
+    PluginRequestOutcome, QueuedPluginNotification, WakeCallback,
+};
 pub use composite_backend::{CompositePluginBackend, COMPOSITE_BACKEND_KIND};
 pub use error::{HostApiError, PluginHostError, PluginStatus};
 pub use host_api::{Capability, HostApi};
@@ -42,13 +45,13 @@ pub use http::{
 };
 pub use kv::{KvStore, MAX_KV_ENTRIES, MAX_KV_KEY_LEN, MAX_KV_VALUE_BYTES};
 pub use notifications::{
-    NotificationSink, PluginNotification, QueueNotificationSink, MAX_NOTIFICATION_BODY_LEN,
-    MAX_NOTIFICATION_TITLE_LEN,
+    NotificationSink, PluginNotification, QueueNotificationSink, MAX_CLIPBOARD_TEXT_LEN,
+    MAX_NOTIFICATION_ACTION_ID_LEN, MAX_NOTIFICATION_BODY_LEN, MAX_NOTIFICATION_TITLE_LEN,
 };
 pub use sidecar_backend::{
-    SidecarConfig, SidecarPluginBackend, DEFAULT_SIDECAR_TIMEOUT, DEFAULT_STOP_GRACE,
-    MAX_PENDING_PUSHES, MAX_SIDECAR_FRAME_BYTES, MAX_TERMINAL_CHUNK_BYTES, SIDECAR_BACKEND_KIND,
-    SIDECAR_PROTOCOL_VERSION,
+    SidecarConfig, SidecarPluginBackend, DEFAULT_READY_TIMEOUT, DEFAULT_SIDECAR_TIMEOUT,
+    DEFAULT_STOP_GRACE, MAX_PENDING_PUSHES, MAX_SIDECAR_FRAME_BYTES, MAX_TERMINAL_CHUNK_BYTES,
+    SIDECAR_BACKEND_KIND, SIDECAR_PROTOCOL_MIN, SIDECAR_PROTOCOL_VERSION,
 };
 pub use wasm_backend::{WasmPluginBackend, WasmPluginConfig, WASM_BACKEND_KIND};
 pub use wasm_runtime::{

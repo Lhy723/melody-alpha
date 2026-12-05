@@ -43,6 +43,39 @@ fn main() {
             "start" => {
                 dump_start(&line);
                 respond(&mut stdout, request_id, true, None, None);
+                // 默认声明 v2；`.legacy` 后缀模拟只实现 v1 的旧插件（不发 ready）。
+                if !plugin_id.ends_with(".legacy") {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"ready\",\"protocol\":2,\"plugin_version\":\"0.1.0\"}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                }
+                // `.tree` 后缀：拉起一个孙进程，验证宿主按进程组回收。
+                if plugin_id.ends_with(".tree") {
+                    if let Ok(mut child) = std::process::Command::new("sleep")
+                        .arg("60")
+                        .spawn()
+                    {
+                        if let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") {
+                            let path =
+                                std::path::PathBuf::from(config_dir).join("mock-child.pid");
+                            std::fs::write(path, child.id().to_string()).ok();
+                        }
+                        // 不 wait：孙进程活到进程组被宿主杀掉为止。
+                        std::mem::forget(child);
+                    }
+                }
+                // `.clip` 后缀：启动后请求写剪贴板。
+                if plugin_id.ends_with(".clip") {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"clipboard_write\",\"text\":\"来自旁路\"}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                }
                 // `.push` 后缀：各推一帧整树 + 一帧补丁，内容带自身插件 id，
                 // 供「两个 sidecar 同时推流、队列按插件隔离」的测试断言归属。
                 if plugin_id.ends_with(".push") {
@@ -73,6 +106,14 @@ fn main() {
                     Some("{\"type\":\"empty\",\"title\":\"sidecar ok\"}"),
                     None,
                 );
+                if plugin_id.ends_with(".pick") {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"pick_path\",\"request_id\":900,\"mode\":\"directory\",\"title\":\"选择目录\"}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                }
                 // 主动推流：一个补丁 + 一条通知。
                 writeln!(
                     stdout,
@@ -131,6 +172,22 @@ fn main() {
                 .ok();
                 stdout.flush().ok();
             }
+            "invoke" => {
+                let method = field(&line, "method").unwrap_or_default();
+                record_frame(&line);
+                writeln!(
+                    stdout,
+                    "{{\"type\":\"response\",\"request_id\":{request_id},\"ok\":true,\"result\":{{\"echo\":\"{method}\"}}}}"
+                )
+                .ok();
+                stdout.flush().ok();
+            }
+            "authorized_dirs_changed" => {
+                record_frame(&line);
+            }
+            "host_action_result" => {
+                record_frame(&line);
+            }
             "stop" => {
                 if let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") {
                     let path = std::path::PathBuf::from(config_dir).join("mock-stopped.marker");
@@ -142,6 +199,18 @@ fn main() {
             _ => {}
         }
     }
+}
+
+/// 把收到的帧追加到 `<MELODY_CONFIG_DIR>/mock-frames.log`（供测试断言）。
+fn record_frame(line: &str) {
+    let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(config_dir).join("mock-frames.log");
+    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+    existing.push_str(line.trim());
+    existing.push('\n');
+    std::fs::write(path, existing).ok();
 }
 
 /// 把注入的环境变量与 `start` 原始帧落盘（测试据此断言握手内容）。
