@@ -458,7 +458,13 @@ impl PluginHost {
                     self.handle_request_outcome(plugin_id, outcome);
                 }
                 PluginPush::Fault { reason } => {
-                    self.fault(plugin_id, &PluginHostError::Backend(reason));
+                    // 停用 / 卸载后进程退出也会让读线程推一条 Fault；此时插件
+                    // 已经不是活动状态，不能把它重新标成异常。
+                    if self.is_active(plugin_id) {
+                        self.fault(plugin_id, &PluginHostError::Backend(reason));
+                    } else {
+                        tracing::debug!(plugin = %plugin_id, %reason, "忽略已停用插件的故障推流");
+                    }
                 }
             }
         }
@@ -477,6 +483,14 @@ impl PluginHost {
 
     /// 处理一次异步请求的结局（sidecar 的 start / render / dispatch / settings）。
     fn handle_request_outcome(&mut self, plugin_id: &str, outcome: PluginRequestOutcome) {
+        if !self.is_active(plugin_id) {
+            tracing::debug!(
+                plugin = %plugin_id,
+                request = %outcome.request.as_str(),
+                "忽略已停用插件的请求结局"
+            );
+            return;
+        }
         if !outcome.ok {
             let reason = outcome.error.unwrap_or_else(|| "未提供原因".to_string());
             self.fault(
