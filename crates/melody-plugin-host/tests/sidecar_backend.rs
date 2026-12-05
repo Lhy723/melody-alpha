@@ -1177,3 +1177,139 @@ fn wait_for_log(
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+// ---------------------------------------------------------------------------
+// 代际隔离：重启时旧进程的 pending 与推流不得污染新进程
+// ---------------------------------------------------------------------------
+
+/// 重启时旧进程还有在途异步请求、队列里还有旧推流：
+/// 新进程不得继承这些状态（否则旧请求超时会把新进程标成 Faulted，
+/// 旧视图 / 终端字节会画到新进程界面上）。
+#[test]
+fn restart_isolates_previous_generation_pending_and_pushes() -> TestResult {
+    const PLUGIN: &str = "melody.mock.stale";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    // 短超时：旧代际的在途请求会在重启后很快到期，能真实检验「是否会被
+    // expire() 推一条失败结局」。
+    let mut backend = SidecarPluginBackend::new(
+        SidecarConfig::new(config_root.path())
+            .with_request_timeout(Duration::from_millis(700))
+            .with_stop_grace(Duration::from_secs(1)),
+    );
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let stale_marker = config_root.path().join("mock-stale-once");
+
+    // 第一代进程：render 不回应答，只推旧视图 + 旧终端字节。
+    std::fs::write(&stale_marker, b"1")?;
+    backend.start(&plugin, &settings, &bus)?;
+    backend.render_async(PLUGIN, &settings)?;
+    let stale = collect_pushes(&mut backend, PLUGIN, Duration::from_secs(3), |pushes| {
+        pushes
+            .iter()
+            .any(|push| matches!(push, PluginPush::ViewPatched(_)))
+            && pushes
+                .iter()
+                .any(|push| matches!(push, PluginPush::TerminalOutput { .. }))
+    })?;
+    assert!(
+        stale
+            .iter()
+            .any(|push| matches!(push, PluginPush::ViewPatched(_))),
+        "第一代必须推出过旧补丁：{stale:?}"
+    );
+    // 故意不 drain：旧推流留在队列里，模拟「重启时还有未取走的帧」。
+
+    // 重启：新进程正常应答。
+    backend.start(&plugin, &settings, &bus)?;
+
+    // 旧代际的推流必须已被丢弃，新进程的队列里不能有 stale 内容。
+    let after_restart = backend.drain_push_events(PLUGIN);
+    assert!(
+        !after_restart.iter().any(|push| match push {
+            PluginPush::ViewPatched(ops) => ops
+                .iter()
+                .any(|op| matches!(op, ViewPatchOp::AppendText { delta, .. } if delta == "stale")),
+            PluginPush::TerminalOutput { bytes, .. } => bytes == b"stale",
+            _ => false,
+        }),
+        "重启后不得残留上一代推流：{after_restart:?}"
+    );
+
+    // 旧的在途 render 已作废：不会被 `expire()` 推一条失败结局。
+    // 等到远超旧请求的超时时间，仍不应出现失败结局。
+    std::thread::sleep(Duration::from_millis(1200));
+    let settled = backend.drain_push_events(PLUGIN);
+    assert!(
+        !settled.iter().any(|push| matches!(
+            push,
+            PluginPush::RequestSettled(outcome) if !outcome.ok
+        )),
+        "旧代际的在途请求不得在新进程上产生失败结局：{settled:?}"
+    );
+    assert!(
+        !settled
+            .iter()
+            .any(|push| matches!(push, PluginPush::Fault { .. })),
+        "旧代际不得把新进程标成故障：{settled:?}"
+    );
+
+    // 新进程本身仍然可用。
+    let view = backend.render(PLUGIN, &settings)?;
+    assert!(
+        matches!(&view, ViewNode::Empty { title, .. } if title == "sidecar ok"),
+        "重启后新进程必须正常渲染：{view:?}"
+    );
+
+    backend.stop(PLUGIN, &bus)?;
+    Ok(())
+}
+
+/// 旧进程退出时的 EOF 不能清掉新进程刚注册的在途请求。
+#[test]
+fn stale_reader_eof_does_not_cancel_new_generation_requests() -> TestResult {
+    const PLUGIN: &str = "melody.mock.stale";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    std::fs::write(config_root.path().join("mock-stale-once"), b"1")?;
+
+    backend.start(&plugin, &settings, &bus)?;
+    // 旧进程的 render 永远不答，第一代读线程会在重启时收到 EOF。
+    backend.render_async(PLUGIN, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+
+    // 新进程的 render 必须正常完成，而不是被旧读线程的 EOF 提前取消。
+    backend.render_async(PLUGIN, &settings)?;
+    let settled = collect_pushes(&mut backend, PLUGIN, Duration::from_secs(5), |pushes| {
+        pushes.iter().any(|push| {
+            matches!(
+                push,
+                PluginPush::RequestSettled(outcome)
+                    if outcome.request == melody_plugin_host::BackendRequestKind::Render && outcome.ok
+            )
+        })
+    })?;
+    let render_ok = settled.iter().any(|push| {
+        matches!(
+            push,
+            PluginPush::RequestSettled(outcome)
+                if outcome.request == melody_plugin_host::BackendRequestKind::Render
+                    && outcome.ok
+                    && outcome.view.is_some()
+        )
+    });
+    assert!(render_ok, "新代际的 render 必须成功：{settled:?}");
+
+    backend.stop(PLUGIN, &bus)?;
+    Ok(())
+}

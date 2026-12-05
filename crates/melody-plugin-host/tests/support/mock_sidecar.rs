@@ -100,6 +100,22 @@ fn main() {
                 }
             }
             "render" => {
+                // `.stale` + 一次性标记：第一次 render 故意不回应答，只推一帧
+                // 旧视图与终端字节，模拟「重启时仍有在途请求」的进程。
+                if plugin_id.ends_with(".stale") && take_stale_marker() {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"view_patched\",\"ops\":[{{\"op\":\"append_text\",\"id\":\"log-view\",\"delta\":\"stale\"}}]}}"
+                    )
+                    .ok();
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"terminal_output\",\"pane_id\":\"pane\",\"bytes\":[115,116,97,108,101]}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                    continue;
+                }
                 if plugin_id.ends_with(".crash") {
                     std::process::exit(1);
                 }
@@ -206,6 +222,19 @@ fn main() {
             _ => {}
         }
     }
+}
+
+/// 消费一次性标记 `<MELODY_CONFIG_DIR>/mock-stale-once`（存在即删除并返回 true）。
+fn take_stale_marker() -> bool {
+    let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") else {
+        return false;
+    };
+    let path = std::path::PathBuf::from(config_dir).join("mock-stale-once");
+    if !path.is_file() {
+        return false;
+    }
+    std::fs::remove_file(&path).ok();
+    true
 }
 
 /// 读取 `<MELODY_CONFIG_DIR>/mock-protocol` 里的协议版本覆盖值。

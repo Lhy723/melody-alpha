@@ -50,7 +50,7 @@ use std::{
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
         Arc, Condvar, Mutex, MutexGuard,
     },
@@ -346,6 +346,9 @@ struct Channel {
     /// `ready` 握手结果（`Some(protocol)` 表示插件已声明版本）。
     handshake: Mutex<Option<u32>>,
     handshake_cv: Condvar,
+    /// 进程代际：每拉起一个新进程 +1。读线程按自己 spawn 时的代际投递，
+    /// 旧进程的迟到帧（视图、终端、故障）因此不会写进新进程的状态。
+    generation: AtomicU64,
 }
 
 impl Channel {
@@ -356,6 +359,7 @@ impl Channel {
             wake: Mutex::new(wake),
             handshake: Mutex::new(None),
             handshake_cv: Condvar::new(),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -425,7 +429,8 @@ impl Channel {
     /// `Channel` 属于长期存活的 worker（一次 `SidecarHandle` 可能先后托管多个
     /// 进程），握手结果与「已关闭」标记都是**进程级**状态：不重置的话，
     /// v2 重载为 v1 会继续按 v2 发帧，v1 升级到 v2 则永远停在 v1。
-    fn begin_new_process(&self) {
+    fn begin_new_process(&self) -> u64 {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         {
             let mut handshake = lock(&self.handshake);
             *handshake = None;
@@ -434,11 +439,52 @@ impl Channel {
         {
             let mut state = lock(&self.state);
             state.closed = None;
-            // 旧进程退出时读线程推的 `Fault` 属于上一个进程，不能算到新进程头上。
-            state
-                .pushes
-                .retain(|push| !matches!(push, PluginPush::Fault { .. }));
+            // 旧进程的全部推流都属于上一代：视图、补丁、终端字节、通知、
+            // 请求结局、故障，一条都不能漏到新进程的界面上。
+            if !state.pushes.is_empty() {
+                tracing::debug!(
+                    plugin = %self.plugin_id,
+                    dropped = state.pushes.len(),
+                    generation,
+                    "丢弃上一代进程的残留推流"
+                );
+                state.pushes.clear();
+            }
         }
+        generation
+    }
+
+    /// 当前进程代际。
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// 只在代际仍然匹配时报告故障（旧进程退出不能把新进程标成异常）。
+    fn fail_for(&self, generation: u64, reason: String) {
+        if self.generation() != generation {
+            tracing::debug!(
+                plugin = %self.plugin_id,
+                generation,
+                %reason,
+                "忽略上一代进程的故障"
+            );
+            return;
+        }
+        self.fail(reason);
+    }
+
+    /// 只在代际仍然匹配时入队（读线程的迟到帧用这个入口）。
+    fn deliver_push_for(&self, generation: u64, push: PluginPush) {
+        if self.generation() != generation {
+            tracing::debug!(
+                plugin = %self.plugin_id,
+                generation,
+                current = self.generation(),
+                "丢弃上一代进程的迟到推流"
+            );
+            return;
+        }
+        self.deliver_push(push);
     }
 
     /// 记录 `ready` 握手版本并唤醒等待者。
@@ -515,10 +561,44 @@ impl WorkerShared {
         self.negotiated.load(Ordering::Relaxed)
     }
 
-    /// 开始托管一个新进程：协商结果与通道状态都回到「未握手」。
-    fn begin_new_process(&self) {
+    /// 开始托管一个新进程：协商结果、通道状态与在途请求都回到初始态。
+    ///
+    /// 返回新进程的代际，读线程据此丢弃属于旧进程的迟到帧。
+    fn begin_new_process(&self) -> u64 {
         self.negotiated.store(0, Ordering::Relaxed);
-        self.channel.begin_new_process();
+        let generation = self.channel.begin_new_process();
+        // 旧进程的在途请求必须在这里结束：留在表里等 `expire()` 的话，它们会在
+        // 新进程已经启动之后推一条失败结局，把新进程误标成 `Faulted`。
+        self.cancel_pending("旁路进程已重启，上一代请求作废");
+        generation
+    }
+
+    /// 当前进程代际。
+    fn generation(&self) -> u64 {
+        self.channel.generation()
+    }
+
+    /// 结束全部在途请求（同步等待者收到取消结果，异步结局不再推流）。
+    fn cancel_pending(&self, reason: &str) {
+        let drained: Vec<(u64, PendingRequest)> = {
+            let mut pending = lock(&self.pending);
+            let ids: Vec<u64> = pending.keys().copied().collect();
+            ids.into_iter()
+                .filter_map(|id| pending.remove(&id).map(|request| (id, request)))
+                .collect()
+        };
+        if drained.is_empty() {
+            return;
+        }
+        tracing::debug!(
+            plugin = %self.plugin_id,
+            count = drained.len(),
+            %reason,
+            "取消上一代进程的在途请求"
+        );
+        for (request_id, request) in drained {
+            cancel_settled(request_id, request, reason);
+        }
     }
 
     fn register(&self, request_id: u64, pending: PendingRequest) {
@@ -563,6 +643,20 @@ impl WorkerShared {
             .min()
     }
 
+    /// 只在代际匹配时结束在途请求（旧进程 EOF 不能清掉新进程的请求表）。
+    fn fail_pending_for(&self, generation: u64, reason: &str) {
+        if self.generation() != generation {
+            tracing::debug!(
+                plugin = %self.plugin_id,
+                generation,
+                %reason,
+                "忽略上一代进程的在途请求失败"
+            );
+            return;
+        }
+        self.fail_pending(reason);
+    }
+
     /// 进程退出 / 管道断开：所有在途请求立刻失败，不等各自的超时。
     fn fail_pending(&self, reason: &str) {
         let drained: Vec<(u64, PendingRequest)> = {
@@ -582,6 +676,22 @@ impl WorkerShared {
                 None,
             );
         }
+    }
+}
+
+/// 取消一个请求：同步等待者拿到错误，异步结局**不**推流。
+///
+/// 异步结局一旦推流，渲染线程会把「上一代进程没答完」误当成新进程的失败。
+fn cancel_settled(request_id: u64, request: PendingRequest, reason: &str) {
+    let _ = request_id;
+    match request.reply {
+        PendingReply::Sync(reply) => {
+            let _ = reply.send(Err(reason.to_string()));
+        }
+        PendingReply::Invoke(reply) => {
+            let _ = reply.send(Err(reason.to_string()));
+        }
+        PendingReply::Async => {}
     }
 }
 
@@ -1549,9 +1659,10 @@ fn spawn_process(
     shared: &Arc<WorkerShared>,
     plugin_name: &str,
 ) -> Result<(RunningProcess, u32), String> {
-    // 先清掉上一个进程的协商结果与通道状态，再拉起新进程：`ready` 帧只写
-    // 一次，若沿用旧值，重启后的协议版本就永远停在上一次协商的结果上。
-    shared.begin_new_process();
+    // 先清掉上一个进程的协商结果、通道状态与在途请求，再拉起新进程：
+    // `ready` 帧只写一次，若沿用旧值，重启后的协议版本就永远停在上一次协商
+    // 的结果上；旧请求留在表里则会在新进程运行后推一条失败结局。
+    let generation = shared.begin_new_process();
     let Some(loaded_program) = verify_program(plugin).ok() else {
         return Err(format!("旁路入口校验失败：{}", plugin.entry_path.display()));
     };
@@ -1612,7 +1723,7 @@ fn spawn_process(
         let name = plugin_name.to_string();
         match thread::Builder::new()
             .name(format!("sidecar-stdout-{plugin_id}"))
-            .spawn(move || read_stdout(stdout, shared, &name))
+            .spawn(move || read_stdout(stdout, shared, &name, generation))
         {
             Ok(handle) => handle,
             Err(error) => {
@@ -1765,7 +1876,7 @@ impl CapabilityHandler for SidecarCapabilityHandler {
 // ---------------------------------------------------------------------------
 
 /// stdout 读线程：阻塞按行读，解析后入队 / 回填应答。
-fn read_stdout(stdout: ChildStdout, shared: Arc<WorkerShared>, plugin_name: &str) {
+fn read_stdout(stdout: ChildStdout, shared: Arc<WorkerShared>, plugin_name: &str, generation: u64) {
     let mut reader = BufReader::new(stdout);
     loop {
         match read_frame_line(&mut reader, MAX_SIDECAR_FRAME_BYTES) {
@@ -1774,15 +1885,15 @@ fn read_stdout(stdout: ChildStdout, shared: Arc<WorkerShared>, plugin_name: &str
                     "旁路进程 `{}` 已关闭标准输出（进程退出或主动关闭）",
                     shared.plugin_id
                 );
-                shared.fail_pending(&reason);
-                shared.channel.fail(reason);
+                shared.fail_pending_for(generation, &reason);
+                shared.channel.fail_for(generation, reason);
                 return;
             }
             Ok(Some(line)) => {
                 if line.trim().is_empty() {
                     continue;
                 }
-                if !dispatch_line(&line, &shared, plugin_name) {
+                if !dispatch_line(&line, &shared, plugin_name, generation) {
                     return;
                 }
             }
@@ -1791,8 +1902,8 @@ fn read_stdout(stdout: ChildStdout, shared: Arc<WorkerShared>, plugin_name: &str
                     "读取旁路进程 `{}` 的标准输出失败：{error}",
                     shared.plugin_id
                 );
-                shared.fail_pending(&reason);
-                shared.channel.fail(reason);
+                shared.fail_pending_for(generation, &reason);
+                shared.channel.fail_for(generation, reason);
                 return;
             }
         }
@@ -1800,7 +1911,12 @@ fn read_stdout(stdout: ChildStdout, shared: Arc<WorkerShared>, plugin_name: &str
 }
 
 /// 解析一行并投递；返回 `false` 表示协议错误，读线程必须停下。
-fn dispatch_line(line: &str, shared: &Arc<WorkerShared>, plugin_name: &str) -> bool {
+fn dispatch_line(
+    line: &str,
+    shared: &Arc<WorkerShared>,
+    plugin_name: &str,
+    generation: u64,
+) -> bool {
     let value: serde_json::Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => {
@@ -1808,11 +1924,20 @@ fn dispatch_line(line: &str, shared: &Arc<WorkerShared>, plugin_name: &str) -> b
                 "旁路进程 `{}` 输出了非法 JSON（帧边界已不可信）：{error}",
                 shared.plugin_id
             );
-            shared.fail_pending(&reason);
-            shared.channel.fail(reason);
+            shared.fail_pending_for(generation, &reason);
+            shared.channel.fail_for(generation, reason);
             return false;
         }
     };
+    if shared.generation() != generation {
+        // 旧进程的迟到帧：整帧丢弃，连应答都不回填（它属于已作废的请求表）。
+        tracing::debug!(
+            plugin = %shared.plugin_id,
+            generation,
+            "丢弃上一代进程的迟到帧"
+        );
+        return true;
+    }
     let kind = value
         .get("type")
         .and_then(serde_json::Value::as_str)
@@ -1824,8 +1949,8 @@ fn dispatch_line(line: &str, shared: &Arc<WorkerShared>, plugin_name: &str) -> b
     }
     let Ok(frame) = serde_json::from_value::<IncomingFrame>(value) else {
         let reason = format!("旁路进程 `{}` 的 `{kind}` 帧字段非法", shared.plugin_id);
-        shared.fail_pending(&reason);
-        shared.channel.fail(reason);
+        shared.fail_pending_for(generation, &reason);
+        shared.channel.fail_for(generation, reason);
         return false;
     };
 
@@ -1871,14 +1996,18 @@ fn dispatch_line(line: &str, shared: &Arc<WorkerShared>, plugin_name: &str) -> b
             }
         }
         IncomingFrame::ViewReplaced { view } => match view.validate() {
-            Ok(()) => shared.channel.deliver_push(PluginPush::ViewReplaced(view)),
+            Ok(()) => shared
+                .channel
+                .deliver_push_for(generation, PluginPush::ViewReplaced(view)),
             Err(error) => {
                 // 视图错误只丢这一帧（不重排、不自动重推），不判进程死刑。
                 tracing::error!(plugin = %shared.plugin_id, %error, "旁路进程推送的视图非法，已丢弃");
             }
         },
         IncomingFrame::ViewPatched { ops } => {
-            shared.channel.deliver_push(PluginPush::ViewPatched(ops));
+            shared
+                .channel
+                .deliver_push_for(generation, PluginPush::ViewPatched(ops));
         }
         IncomingFrame::TerminalOutput { pane_id, bytes } => {
             if bytes.len() > MAX_TERMINAL_CHUNK_BYTES {
@@ -1890,10 +2019,13 @@ fn dispatch_line(line: &str, shared: &Arc<WorkerShared>, plugin_name: &str) -> b
                 );
                 return true;
             }
-            shared.channel.deliver_push(PluginPush::TerminalOutput {
-                pane_id: qualify_pane_id(&shared.plugin_id, &pane_id),
-                bytes,
-            });
+            shared.channel.deliver_push_for(
+                generation,
+                PluginPush::TerminalOutput {
+                    pane_id: qualify_pane_id(&shared.plugin_id, &pane_id),
+                    bytes,
+                },
+            );
         }
         IncomingFrame::Notification {
             title,
@@ -1902,9 +2034,9 @@ fn dispatch_line(line: &str, shared: &Arc<WorkerShared>, plugin_name: &str) -> b
             silent,
             action_id,
         } => {
-            shared
-                .channel
-                .deliver_push(PluginPush::Notification(PluginNotification {
+            shared.channel.deliver_push_for(
+                generation,
+                PluginPush::Notification(PluginNotification {
                     plugin_id: shared.plugin_id.clone(),
                     plugin_name: plugin_name.to_string(),
                     title: truncate_chars(&title, MAX_NOTIFICATION_TITLE_LEN),
@@ -1915,7 +2047,8 @@ fn dispatch_line(line: &str, shared: &Arc<WorkerShared>, plugin_name: &str) -> b
                     action_id: action_id.map(|id| {
                         truncate_chars(&id, crate::notifications::MAX_NOTIFICATION_ACTION_ID_LEN)
                     }),
-                }));
+                }),
+            );
         }
         IncomingFrame::ClipboardWrite { text } => {
             shared.channel.deliver_push(PluginPush::HostAction(
@@ -2205,4 +2338,137 @@ fn ensure_executable(path: &std::path::Path) -> Result<(), PluginHostError> {
             path.display()
         ))
     })
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    fn shared() -> WorkerShared {
+        WorkerShared::new("melody.test.gen", None)
+    }
+
+    /// 重启时旧代际的在途请求必须立刻作废：同步等待者收到取消结果，
+    /// 异步结局不再推流（否则会把新进程标成故障）。
+    #[test]
+    fn begin_new_process_cancels_pending_of_the_previous_generation() {
+        let shared = shared();
+        let (sync_tx, sync_rx) = mpsc::sync_channel(1);
+        shared.register(
+            1,
+            PendingRequest {
+                kind: BackendRequestKind::Render,
+                deadline: Instant::now() + Duration::from_secs(60),
+                reply: PendingReply::Sync(sync_tx),
+            },
+        );
+        shared.register(
+            2,
+            PendingRequest {
+                kind: BackendRequestKind::Dispatch,
+                deadline: Instant::now() + Duration::from_secs(60),
+                reply: PendingReply::Async,
+            },
+        );
+
+        let generation = shared.begin_new_process();
+
+        assert_eq!(generation, 1);
+        assert!(lock(&shared.pending).is_empty(), "旧代际请求必须全部移除");
+        match sync_rx.try_recv() {
+            Ok(Err(reason)) => assert!(reason.contains("重启"), "取消原因应说明重启：{reason}"),
+            Ok(Ok(_)) => panic!("旧代际的同步请求必须失败，不能返回视图"),
+            Err(error) => panic!("旧代际的同步等待者必须立刻收到取消结果：{error}"),
+        }
+        assert!(
+            shared.channel.drain_pushes().is_empty(),
+            "旧代际的异步结局不得推给新进程"
+        );
+    }
+
+    /// 旧代际的推流（视图 / 终端 / 故障）一律丢弃，新代际正常入队。
+    #[test]
+    fn stale_generation_pushes_are_dropped() {
+        let shared = shared();
+        let stale = shared.generation();
+        let current = shared.begin_new_process();
+
+        shared
+            .channel
+            .deliver_push_for(stale, PluginPush::ViewReplaced(ViewNode::text("旧视图")));
+        shared.channel.deliver_push_for(
+            stale,
+            PluginPush::TerminalOutput {
+                pane_id: "melody.test.gen:pane".to_string(),
+                bytes: b"stale".to_vec(),
+            },
+        );
+        shared.channel.deliver_push_for(
+            stale,
+            PluginPush::Fault {
+                reason: "旧进程退出".to_string(),
+            },
+        );
+        assert!(
+            shared.channel.drain_pushes().is_empty(),
+            "旧代际的推流一条都不能进新进程队列"
+        );
+
+        shared
+            .channel
+            .deliver_push_for(current, PluginPush::ViewReplaced(ViewNode::text("新视图")));
+        let pushes = shared.channel.drain_pushes();
+        assert_eq!(pushes.len(), 1);
+        assert!(
+            matches!(&pushes[0], PluginPush::ViewReplaced(view) if view == &ViewNode::text("新视图"))
+        );
+    }
+
+    /// 重启前已经入队的推流（读线程在代际切换的瞬间写进队列）也必须清空：
+    /// 新进程的界面不能显示上一代的视图或终端字节。
+    #[test]
+    fn queued_pushes_from_before_the_restart_are_cleared() {
+        let shared = shared();
+        shared
+            .channel
+            .deliver_push(PluginPush::ViewReplaced(ViewNode::text("旧视图")));
+        shared.channel.deliver_push(PluginPush::TerminalOutput {
+            pane_id: "melody.test.gen:pane".to_string(),
+            bytes: b"stale".to_vec(),
+        });
+        assert_eq!(shared.channel.drain_pushes().len(), 2, "前提：队列里有两帧");
+
+        shared
+            .channel
+            .deliver_push(PluginPush::ViewReplaced(ViewNode::text("旧视图")));
+        shared.channel.deliver_push(PluginPush::TerminalOutput {
+            pane_id: "melody.test.gen:pane".to_string(),
+            bytes: b"stale".to_vec(),
+        });
+        shared.begin_new_process();
+        assert!(
+            shared.channel.drain_pushes().is_empty(),
+            "重启必须清空上一代已经入队的推流"
+        );
+    }
+
+    /// 旧代际的 `fail` 不能把新进程标成故障。
+    #[test]
+    fn stale_generation_fault_does_not_close_the_new_process() {
+        let shared = shared();
+        let stale = shared.generation();
+        shared.begin_new_process();
+
+        shared
+            .channel
+            .fail_for(stale, "旧进程标准输出关闭".to_string());
+        assert!(
+            shared.channel.drain_pushes().is_empty(),
+            "旧代际的故障不得推流"
+        );
+        assert!(
+            lock(&shared.channel.state).closed.is_none(),
+            "新进程不能被旧代际的故障关闭"
+        );
+    }
 }
