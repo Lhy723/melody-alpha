@@ -1322,9 +1322,11 @@ fn handle_command(
                     }
                 }
                 Err(error) => {
+                    // 只交付一条失败结局：再发 `Fault` 会让「一次启动失败」被计成
+                    // 两次故障，三次自动停用的阈值就被提前触发。
                     match reply {
                         Some(reply) => {
-                            let _ = reply.send(Err(error.clone()));
+                            let _ = reply.send(Err(error));
                         }
                         None => {
                             shared.channel.deliver_push(PluginPush::RequestSettled(
@@ -1332,13 +1334,12 @@ fn handle_command(
                                     request: BackendRequestKind::Start,
                                     request_id: 0,
                                     ok: false,
-                                    error: Some(error.clone()),
+                                    error: Some(error),
                                     view: None,
                                 },
                             ));
                         }
                     }
-                    shared.channel.fail(error);
                 }
             }
         }
