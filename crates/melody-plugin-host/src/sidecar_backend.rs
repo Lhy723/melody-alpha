@@ -396,20 +396,6 @@ impl Channel {
         }
     }
 
-    /// 关闭并把原因作为一条故障推给宿主（只推一次，作用于当前代际）。
-    fn fail(&self, reason: String) {
-        let mut state = lock(&self.state);
-        let wake = state.fail_locked(reason);
-        drop(state);
-        self.wake_if(wake);
-    }
-
-    /// 入队一条推流并唤醒渲染线程；队列满时丢弃新帧并记错误。
-    fn deliver_push(&self, push: PluginPush) {
-        let generation = self.generation();
-        self.deliver_push_for(generation, push);
-    }
-
     /// 代际匹配才入队：校验与入队在同一个临界区完成。
     fn deliver_push_for(&self, generation: u64, push: PluginPush) {
         let mut state = lock(&self.state);
@@ -1451,7 +1437,7 @@ fn run_worker(
                     &plugin_name,
                 ) {
                     tracing::error!(plugin = %shared.plugin_id, %error, "旁路 worker 处理命令失败");
-                    shared.channel.fail(error);
+                    shared.channel.fail_for(shared.generation(), error);
                 }
                 if stop {
                     // 后端已经移除了 worker 句柄；这里必须退出循环，否则本线程
@@ -1560,15 +1546,16 @@ fn handle_command(
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error.clone()));
                 } else {
-                    shared
-                        .channel
-                        .deliver_push(PluginPush::RequestSettled(PluginRequestOutcome {
+                    shared.channel.deliver_push_for(
+                        generation,
+                        PluginPush::RequestSettled(PluginRequestOutcome {
                             request: kind,
                             request_id: 0,
                             ok: false,
                             error: Some(error),
                             view: None,
-                        }));
+                        }),
+                    );
                 }
                 return Ok(());
             };
@@ -2004,15 +1991,9 @@ fn dispatch_line(
             return false;
         }
     };
-    if shared.generation() != generation {
-        // 旧进程的迟到帧：整帧丢弃，连应答都不回填（它属于已作废的请求表）。
-        tracing::debug!(
-            plugin = %shared.plugin_id,
-            generation,
-            "丢弃上一代进程的迟到帧"
-        );
-        return true;
-    }
+    // 刻意**不**在这里做「先检查代际」的预检：预检与后续消费之间存在
+    // TOCTOU 窗口。代际校验全部下沉到每个分支的 `*_for(generation, …)`，
+    // 在各自临界区内与消费一起完成。
     let kind = value
         .get("type")
         .and_then(serde_json::Value::as_str)
@@ -2134,12 +2115,13 @@ fn dispatch_line(
             );
         }
         IncomingFrame::ClipboardWrite { text } => {
-            shared.channel.deliver_push(PluginPush::HostAction(
-                HostActionRequest::ClipboardWrite {
+            shared.channel.deliver_push_for(
+                generation,
+                PluginPush::HostAction(HostActionRequest::ClipboardWrite {
                     plugin_id: shared.plugin_id.clone(),
                     text: truncate_chars(&text, crate::notifications::MAX_CLIPBOARD_TEXT_LEN),
-                },
-            ));
+                }),
+            );
         }
         IncomingFrame::PickPath {
             request_id,
@@ -2150,23 +2132,25 @@ fn dispatch_line(
                 "directory" => PathPickMode::Directory,
                 _ => PathPickMode::File,
             };
-            shared
-                .channel
-                .deliver_push(PluginPush::HostAction(HostActionRequest::PickPath {
+            shared.channel.deliver_push_for(
+                generation,
+                PluginPush::HostAction(HostActionRequest::PickPath {
                     plugin_id: shared.plugin_id.clone(),
                     request_id,
                     mode,
                     title: title.map(|text| truncate_chars(&text, 128)),
-                }));
+                }),
+            );
         }
         IncomingFrame::AuthorizeDir { request_id, path } => {
-            shared
-                .channel
-                .deliver_push(PluginPush::HostAction(HostActionRequest::AuthorizeDir {
+            shared.channel.deliver_push_for(
+                generation,
+                PluginPush::HostAction(HostActionRequest::AuthorizeDir {
                     plugin_id: shared.plugin_id.clone(),
                     request_id,
                     path,
-                }));
+                }),
+            );
         }
         IncomingFrame::Fault { message } => {
             let reason = format!(
@@ -2178,7 +2162,9 @@ fn dispatch_line(
                     &message
                 }
             );
-            shared.channel.deliver_push(PluginPush::Fault { reason });
+            // 用 `fail_for` 而不是入队一条普通故障：它同时把通道标记为关闭，
+            // 且代际不匹配时两件事都不做（旧进程的 fault 不能关闭新代状态）。
+            shared.channel.fail_for(generation, reason);
         }
         IncomingFrame::Log { level, message } => {
             log_from_plugin(&shared.plugin_id, &level, &message);
@@ -2518,22 +2504,30 @@ mod generation_tests {
     #[test]
     fn queued_pushes_from_before_the_restart_are_cleared() {
         let shared = shared();
+        let current = shared.generation();
         shared
             .channel
-            .deliver_push(PluginPush::ViewReplaced(ViewNode::text("旧视图")));
-        shared.channel.deliver_push(PluginPush::TerminalOutput {
-            pane_id: "melody.test.gen:pane".to_string(),
-            bytes: b"stale".to_vec(),
-        });
+            .deliver_push_for(current, PluginPush::ViewReplaced(ViewNode::text("旧视图")));
+        shared.channel.deliver_push_for(
+            current,
+            PluginPush::TerminalOutput {
+                pane_id: "melody.test.gen:pane".to_string(),
+                bytes: b"stale".to_vec(),
+            },
+        );
         assert_eq!(shared.channel.drain_pushes().len(), 2, "前提：队列里有两帧");
 
+        let current = shared.generation();
         shared
             .channel
-            .deliver_push(PluginPush::ViewReplaced(ViewNode::text("旧视图")));
-        shared.channel.deliver_push(PluginPush::TerminalOutput {
-            pane_id: "melody.test.gen:pane".to_string(),
-            bytes: b"stale".to_vec(),
-        });
+            .deliver_push_for(current, PluginPush::ViewReplaced(ViewNode::text("旧视图")));
+        shared.channel.deliver_push_for(
+            current,
+            PluginPush::TerminalOutput {
+                pane_id: "melody.test.gen:pane".to_string(),
+                bytes: b"stale".to_vec(),
+            },
+        );
         shared.begin_new_process();
         assert!(
             shared.channel.drain_pushes().is_empty(),
@@ -2638,6 +2632,71 @@ mod generation_tests {
         assert_eq!(first, vec![1, 2, 3]);
         assert_eq!(second, vec![4, 5, 6], "重启后不得从 1 重新编号");
         assert_eq!(third, 7);
+    }
+
+    /// 走真实 `dispatch_line`：旧代际读线程送来的宿主动作与故障帧一条都不能
+    /// 落到新代际队列里，旧 `fault` 也不能关闭新代际。
+    ///
+    /// 这一条与 `stale_generation_host_action_and_fault_do_not_reach_new_generation`
+    /// 互补：后者直接调 `deliver_push_for`，只覆盖投递函数本身；这里覆盖
+    /// `dispatch_line` 的四个分支是否真的带上了读线程的代际。
+    #[test]
+    fn dispatch_line_drops_stale_host_action_and_fault_frames() {
+        let shared = Arc::new(shared());
+        let stale = shared.generation();
+        shared.begin_new_process();
+
+        let frames = [
+            r#"{"type":"clipboard_write","text":"旧进程"}"#,
+            r#"{"type":"pick_path","request_id":7,"mode":"directory","title":"旧"}"#,
+            r#"{"type":"authorize_dir","request_id":8,"path":"/tmp/old"}"#,
+            r#"{"type":"fault","message":"旧进程故障"}"#,
+        ];
+        for line in frames {
+            assert!(
+                dispatch_line(line, &shared, "测试插件", stale),
+                "旧代际的帧应被静默丢弃而不是判成协议错误：{line}"
+            );
+        }
+        assert!(
+            shared.channel.drain_pushes().is_empty(),
+            "旧代际的宿主动作与故障都不能进入新代际队列"
+        );
+        assert!(
+            lock(&shared.channel.state).closed.is_none(),
+            "旧代际的 fault 不能关闭新代际"
+        );
+
+        // 同一个通道、同样的帧，用当前代际就必须全部生效。
+        let current = shared.generation();
+        for line in &frames[..3] {
+            assert!(dispatch_line(line, &shared, "测试插件", current));
+        }
+        let pushes = shared.channel.drain_pushes();
+        assert_eq!(pushes.len(), 3, "当前代际的宿主动作必须入队：{pushes:?}");
+        assert!(matches!(
+            &pushes[0],
+            PluginPush::HostAction(HostActionRequest::ClipboardWrite { text, .. }) if text == "旧进程"
+        ));
+        assert!(matches!(
+            &pushes[1],
+            PluginPush::HostAction(HostActionRequest::PickPath { request_id: 7, .. })
+        ));
+        assert!(matches!(
+            &pushes[2],
+            PluginPush::HostAction(HostActionRequest::AuthorizeDir { request_id: 8, .. })
+        ));
+
+        assert!(dispatch_line(frames[3], &shared, "测试插件", current));
+        let fault = shared.channel.drain_pushes();
+        assert!(
+            matches!(&fault[0], PluginPush::Fault { reason } if reason.contains("旧进程故障")),
+            "当前代际的 fault 必须入队：{fault:?}"
+        );
+        assert!(
+            lock(&shared.channel.state).closed.is_some(),
+            "当前代际的 fault 必须关闭通道"
+        );
     }
 
     /// 旧代际的 `fail` 不能把新进程标成故障。
