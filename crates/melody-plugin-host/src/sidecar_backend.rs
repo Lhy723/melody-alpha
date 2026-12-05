@@ -1242,7 +1242,8 @@ fn run_worker(
     plugin_name: String,
 ) {
     let mut process: Option<RunningProcess> = None;
-    let mut next_request_id: u64 = 0;
+    // 1 已被 `start` 占用；后续请求从 2 开始，避免 request_id 复用。
+    let mut next_request_id: u64 = 1;
     loop {
         let timeout = match shared.next_deadline() {
             Some(deadline) => deadline.saturating_duration_since(Instant::now()),
@@ -1250,6 +1251,7 @@ fn run_worker(
         };
         match receiver.recv_timeout(timeout.max(Duration::from_millis(1))) {
             Ok(command) => {
+                let stop = matches!(&command, WorkerCommand::Stop { .. });
                 if let Err(error) = handle_command(
                     command,
                     &mut process,
@@ -1261,6 +1263,11 @@ fn run_worker(
                 ) {
                     tracing::error!(plugin = %shared.plugin_id, %error, "旁路 worker 处理命令失败");
                     shared.channel.fail(error);
+                }
+                if stop {
+                    // 后端已经移除了 worker 句柄；这里必须退出循环，否则本线程
+                    // 会一直持有 sender 并永久阻塞在命令队列上（每轮启停泄漏一个）。
+                    break;
                 }
             }
             Err(RecvTimeoutError::Timeout) => shared.expire(),
@@ -1599,6 +1606,17 @@ fn spawn_process(
         stdin: Some(stdin),
         reader: Some(reader),
     };
+    // 先注册 pending 再发送：插件可能在 `write` 返回后的下一纳秒就回帧，
+    // 读线程若在注册之前看到 response，会把它当作过期应答丢掉。
+    let (tx, rx) = mpsc::sync_channel(1);
+    shared.register(
+        1,
+        PendingRequest {
+            kind: BackendRequestKind::Start,
+            deadline: Instant::now() + config.request_timeout,
+            reply: PendingReply::Sync(tx),
+        },
+    );
     let start_frame = OutgoingFrame {
         request_id: Some(1),
         protocol: Some(SIDECAR_PROTOCOL_VERSION),
@@ -1610,16 +1628,11 @@ fn spawn_process(
         settings: Some(settings.clone()),
         ..OutgoingFrame::new("start")
     };
-    process.send(&start_frame)?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    shared.register(
-        1,
-        PendingRequest {
-            kind: BackendRequestKind::Start,
-            deadline: Instant::now() + config.request_timeout,
-            reply: PendingReply::Sync(tx),
-        },
-    );
+    if let Err(error) = process.send(&start_frame) {
+        // 发送失败：清理刚注册的 pending，避免超时路径误报一条陈旧请求。
+        shared.take(1);
+        return Err(error);
+    }
     match rx.recv_timeout(config.request_timeout) {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => return Err(error),

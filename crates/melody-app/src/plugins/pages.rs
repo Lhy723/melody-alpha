@@ -911,7 +911,18 @@ impl PluginCenter {
                 request_id,
                 path,
             } => {
-                let result = self.authorize_picked_dir(&plugin_id, std::path::Path::new(&path), cx);
+                // 只接受「本次会话里用户刚通过原生选择器选过」的目录，并且
+                // 用掉即消费：插件不能拿一个历史路径反复扩大授权面。
+                let allowed = take_picked_dir(
+                    &mut self.picked_dirs,
+                    &plugin_id,
+                    std::path::Path::new(&path),
+                );
+                let result = if allowed {
+                    self.authorize_picked_dir(&plugin_id, std::path::Path::new(&path), cx)
+                } else {
+                    Err("只能授权用户刚刚通过原生选择器选定的目录".to_string())
+                };
                 let (ok, error) = match &result {
                     Ok(()) => (true, None),
                     Err(error) => (false, Some(error.clone())),
@@ -947,10 +958,12 @@ impl PluginCenter {
                 if let Err(reason) = self.authorize_picked_dir(plugin_id, &picked, cx) {
                     error = Some(reason);
                 } else {
+                    let canonical =
+                        std::fs::canonicalize(&picked).unwrap_or_else(|_| picked.clone());
                     self.picked_dirs
                         .entry(plugin_id.to_string())
                         .or_default()
-                        .insert(picked.clone());
+                        .insert(canonical);
                     path = Some(text);
                 }
             } else {
@@ -1325,6 +1338,23 @@ fn same_slider_spec(left: &SliderSeed, right: &SliderSeed) -> bool {
     (left.min - right.min).abs() < EPSILON
         && (left.max - right.max).abs() < EPSILON
         && (left.step - right.step).abs() < EPSILON
+}
+
+/// 消费一个「用户刚选过」的目录：命中则移除并返回 `true`。
+///
+/// 动态授权（`authorize_dir`）必须经过这道校验：sidecar 是原生进程，能自己
+/// 读到任意路径，但宿主不能因此把任意路径写进 `authorized_dirs` 配置。
+fn take_picked_dir(
+    picked: &mut BTreeMap<String, BTreeSet<PathBuf>>,
+    plugin_id: &str,
+    path: &std::path::Path,
+) -> bool {
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    picked
+        .get_mut(plugin_id)
+        .is_some_and(|dirs| dirs.remove(&canonical))
 }
 
 /// 安排一次去抖提交：本地状态已更新，停顿 [`INPUT_DEBOUNCE`] 后才回传插件。
@@ -3131,12 +3161,13 @@ mod tests {
     use super::{
         check_renderable, pane_belongs_to, path_picker_label, path_prompt_options,
         permission_badges, permission_badges_with_risk, setting_control, setting_display_value,
-        text_control_width, PermissionKind, SettingControl,
+        take_picked_dir, text_control_width, PermissionKind, SettingControl,
     };
     use gpui_kit::px;
     use melody_plugin_api::{
         PermissionSpec, SelectOption, SettingField, SettingValue, SettingsSchema, SettingsValues,
     };
+    use std::collections::BTreeMap;
 
     fn all_fields() -> Vec<SettingField> {
         vec![
@@ -3559,6 +3590,35 @@ mod tests {
         assert!(
             !production.contains("self.cache.view_state.clear()"),
             "清理必须走 clear_view_cache()，不能只清动效状态"
+        );
+    }
+
+    #[test]
+    fn authorize_dir_only_accepts_directories_the_user_picked() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let path = dir.path().to_path_buf();
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|error| panic!("{error}"));
+        let mut picked = BTreeMap::new();
+
+        assert!(
+            !take_picked_dir(&mut picked, "melody.demo", &path),
+            "没有选择记录的目录必须拒绝"
+        );
+        picked
+            .entry("melody.demo".to_string())
+            .or_default()
+            .insert(canonical);
+        assert!(
+            take_picked_dir(&mut picked, "melody.demo", &path),
+            "用户刚选过的目录必须放行"
+        );
+        assert!(
+            !take_picked_dir(&mut picked, "melody.demo", &path),
+            "授权必须一次消费，不能反复复用"
+        );
+        assert!(
+            !take_picked_dir(&mut picked, "other.plugin", &path),
+            "选择记录按插件隔离"
         );
     }
 
