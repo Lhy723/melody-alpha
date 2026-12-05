@@ -593,6 +593,7 @@ impl PluginCenter {
             tracing::warn!(plugin = %plugin_id, %error, "插件启停状态写入配置失败");
         }
         self.revision = self.revision.wrapping_add(1);
+        self.apply_auto_disabled(cx);
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -665,6 +666,7 @@ impl PluginCenter {
             self.host.set_enabled(plugin_id, false);
         }
         self.revision = self.revision.wrapping_add(1);
+        self.apply_auto_disabled(cx);
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -679,6 +681,7 @@ impl PluginCenter {
         let settings = self.effective_plugins_settings(cx);
         self.host.apply_enabled(&settings);
         self.revision = self.revision.wrapping_add(1);
+        self.apply_auto_disabled(cx);
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -799,6 +802,7 @@ impl PluginCenter {
         if let Err(error) = self.host.dispatch(plugin_id, event) {
             self.last_error = Some(error.to_string());
         }
+        self.apply_auto_disabled(cx);
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
