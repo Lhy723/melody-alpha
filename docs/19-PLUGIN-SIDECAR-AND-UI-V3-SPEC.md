@@ -126,6 +126,7 @@ plugin: response(ok) → ready(protocol=2 | 1 | 省略)
 - 插件在 `start` 应答后 **`ready_timeout`（默认 2 s）** 内发 `ready`；超时按 **v1 兼容**继续（记一条 info 日志）。
 - 协商结果：`protocol ∈ [1, 2]` 接受；超出范围 → 启动失败并回收进程。
 - **v2-only 帧只在协商到 2 时发送**：`authorized_dirs_changed` / `invoke`。这样旧 sidecar 不会收到它不认识的帧。
+- **协商状态属于单个进程，不属于插件**：worker 线程按插件长期存活，重启只换进程；每次 spawn 前 `begin_new_process` 清空 `ready` 握手、`negotiated` 与上一进程的 `Fault` 推流。否则 v2 重载为 v1 会继续按 v2 发帧，v1 升级到 v2 则永远停在 v1。重启前还会注销上一次注册的能力，避免 v1 进程背后挂着已死的 handler。
 - `negotiated_protocol(plugin_id)` 暴露给诊断 / 测试。
 
 ### 2.3 线程模型（UI 永不阻塞）
@@ -319,6 +320,7 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 | sidecar 握手 / 渲染 / 推流 / 终端 / 停机 | `melody-plugin-host/tests/sidecar_backend.rs::sidecar_lifecycle_handshake_render_pushes_and_terminal` |
 | 异步请求投递即返回 + 推流结局 | `async_requests_settle_through_push_events` |
 | `ready` 协商 v2 / v1 回落 | `ready_handshake_negotiates_v2_and_legacy_falls_back_to_v1` |
+| 重启后重新协商（v2→v1→v2，含能力注销与重注册） | `protocol_negotiation_is_reset_on_every_restart` |
 | 动态授权目录实时推送（且不发给 v1） | `authorized_dirs_change_reaches_running_v2_sidecar` |
 | `[[exports]]` → `invoke` → `result` | `sidecar_exports_bridge_bus_invoke` |
 | 进程组整组回收 | `stop_reclaims_the_whole_process_group`（Unix） |
