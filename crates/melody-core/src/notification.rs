@@ -107,6 +107,8 @@ pub struct NotificationRequest {
     pub body: String,
     /// 静默发送（不播放提示音）。
     pub silent: bool,
+    /// 可选动作 id：用户点击通知时宿主据此激活窗口并回传插件事件。
+    pub action_id: Option<String>,
 }
 
 impl NotificationRequest {
@@ -117,6 +119,7 @@ impl NotificationRequest {
             subtitle: None,
             body: body.into(),
             silent: false,
+            action_id: None,
         }
     }
 
@@ -129,6 +132,12 @@ impl NotificationRequest {
     /// 设置静默。
     pub fn with_silent(mut self, silent: bool) -> Self {
         self.silent = silent;
+        self
+    }
+
+    /// 设置点击动作 id（非空时才启用「点击跳转」）。
+    pub fn with_action_id(mut self, action_id: Option<String>) -> Self {
+        self.action_id = action_id.filter(|id| !id.trim().is_empty());
         self
     }
 
@@ -275,6 +284,17 @@ pub trait NotificationBackend: Send + Sync {
     fn request_permission(&self) -> NotificationPermission;
     /// 真正投递一条通知（可能阻塞调用线程）。
     fn deliver(&self, request: &NotificationRequest) -> Result<(), NotificationError>;
+
+    /// 投递并在用户点击通知时回调。
+    ///
+    /// 默认实现忽略回调（平台不支持动作）：至少通知本身仍然送达。
+    fn deliver_with_action(
+        &self,
+        request: &NotificationRequest,
+        _on_click: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), NotificationError> {
+        self.deliver(request)
+    }
 }
 
 /// 通知服务：策略层 + 可替换的平台后端。
@@ -345,6 +365,16 @@ impl NotificationService {
         settings: &NotificationSettings,
         request: &NotificationRequest,
     ) -> NotificationOutcome {
+        self.send_with_click(settings, request, None)
+    }
+
+    /// 发送并在用户点击时回调（回调在后台线程执行，不得触碰 UI）。
+    pub fn send_with_click(
+        &self,
+        settings: &NotificationSettings,
+        request: &NotificationRequest,
+        on_click: Option<Box<dyn FnOnce() + Send>>,
+    ) -> NotificationOutcome {
         let bundle = self.backend.bundle_status();
 
         if !settings.enabled {
@@ -384,7 +414,7 @@ impl NotificationService {
             ..request.clone()
         };
 
-        match self.backend.deliver(&request) {
+        match self.backend.deliver_with_action(&request, on_click) {
             Ok(()) => {
                 tracing::debug!(title = %request.title, "系统通知已投递");
                 NotificationOutcome {
@@ -542,6 +572,14 @@ mod macos {
         }
 
         fn deliver(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
+            self.deliver_with_action(request, None)
+        }
+
+        fn deliver_with_action(
+            &self,
+            request: &NotificationRequest,
+            on_click: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Result<(), NotificationError> {
             use notify_rust::Notification as NativeNotification;
 
             let mut notification = NativeNotification::new();
@@ -552,13 +590,35 @@ mod macos {
             if !request.silent {
                 notification.sound_name("default");
             }
+            if request.action_id.is_some() {
+                notification.action("default", "打开");
+            }
 
-            notification
+            let handle = notification
                 .show()
-                .map(|_handle| {
+                .map_err(|error| NotificationError::Delivery(error.to_string()))?;
+            match (on_click, request.action_id.is_some()) {
+                (Some(on_click), true) => {
+                    // `wait_for_action` 会阻塞到用户点击 / 关闭通知：必须离开
+                    // 投递线程，否则后续通知会被一起拖住。
+                    let spawned = std::thread::Builder::new()
+                        .name("melody-notification-click".to_string())
+                        .spawn(move || {
+                            handle.wait_for_action(move |action| {
+                                if action == "default" {
+                                    on_click();
+                                }
+                            });
+                        });
+                    if let Err(error) = spawned {
+                        tracing::warn!(%error, "启动通知点击监听线程失败");
+                    }
+                }
+                _ => {
                     // 句柄被丢弃后通知仍然留在通知中心，这里不需要保留它。
-                })
-                .map_err(|error| NotificationError::Delivery(error.to_string()))
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -611,6 +671,14 @@ mod desktop {
         }
 
         fn deliver(&self, request: &NotificationRequest) -> Result<(), NotificationError> {
+            self.deliver_with_action(request, None)
+        }
+
+        fn deliver_with_action(
+            &self,
+            request: &NotificationRequest,
+            on_click: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Result<(), NotificationError> {
             use notify_rust::Notification as NativeNotification;
 
             let mut notification = NativeNotification::new();
@@ -621,11 +689,31 @@ mod desktop {
             if !request.silent {
                 notification.sound_name("default");
             }
+            if request.action_id.is_some() {
+                notification.action("default", "打开");
+            }
 
-            notification
+            let handle = notification
                 .show()
-                .map(|_handle| {})
-                .map_err(|error| NotificationError::Delivery(error.to_string()))
+                .map_err(|error| NotificationError::Delivery(error.to_string()))?;
+            match (on_click, request.action_id.is_some()) {
+                (Some(on_click), true) => {
+                    let spawned = std::thread::Builder::new()
+                        .name("melody-notification-click".to_string())
+                        .spawn(move || {
+                            handle.wait_for_action(move |action| {
+                                if action == "default" {
+                                    on_click();
+                                }
+                            });
+                        });
+                    if let Err(error) = spawned {
+                        tracing::warn!(%error, "启动通知点击监听线程失败");
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
         }
     }
 }
