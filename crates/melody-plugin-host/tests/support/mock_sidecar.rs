@@ -43,11 +43,18 @@ fn main() {
             "start" => {
                 dump_start(&line);
                 respond(&mut stdout, request_id, true, None, None);
-                // 默认声明 v2；`.legacy` 后缀模拟只实现 v1 的旧插件（不发 ready）。
-                if !plugin_id.ends_with(".legacy") {
+                // 协议版本：`<MELODY_CONFIG_DIR>/mock-protocol` 可覆盖（重启回归测试
+                // 用它模拟同一个插件从 v2 降级到 v1、再升级回 v2）；`.legacy` 后缀
+                // 固定模拟只实现 v1 的旧插件（不发 ready）。
+                let protocol = if plugin_id.ends_with(".legacy") {
+                    1
+                } else {
+                    protocol_override().unwrap_or(2)
+                };
+                if protocol >= 2 {
                     writeln!(
                         stdout,
-                        "{{\"type\":\"ready\",\"protocol\":2,\"plugin_version\":\"0.1.0\"}}"
+                        "{{\"type\":\"ready\",\"protocol\":{protocol},\"plugin_version\":\"0.1.0\"}}"
                     )
                     .ok();
                     stdout.flush().ok();
@@ -199,6 +206,14 @@ fn main() {
             _ => {}
         }
     }
+}
+
+/// 读取 `<MELODY_CONFIG_DIR>/mock-protocol` 里的协议版本覆盖值。
+fn protocol_override() -> Option<u32> {
+    let config_dir = std::env::var_os("MELODY_CONFIG_DIR")?;
+    let text = std::fs::read_to_string(std::path::PathBuf::from(config_dir).join("mock-protocol"))
+        .ok()?;
+    text.trim().parse().ok()
 }
 
 /// 把收到的帧追加到 `<MELODY_CONFIG_DIR>/mock-frames.log`（供测试断言）。

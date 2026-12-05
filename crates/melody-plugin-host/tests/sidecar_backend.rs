@@ -1054,3 +1054,126 @@ fn host_actions_round_trip_to_the_plugin() -> TestResult {
     backend.stop("melody.mock.clip", &bus)?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// 重启回归：协议协商状态不得跨进程复用
+// ---------------------------------------------------------------------------
+
+/// 同一个插件在 v2 → v1 → v2 之间反复重启：每次都必须按**新进程**的 `ready`
+/// 重新协商，不能沿用上一个进程的结果。
+///
+/// - v2 → v1：旧实现会立即返回缓存的 v2，继续发 `authorized_dirs_changed`；
+/// - v1 → v2：旧实现会停在 v1，`[[exports]]` 永远不注册、v2 帧永远不发。
+#[test]
+fn protocol_negotiation_is_reset_on_every_restart() -> TestResult {
+    const PLUGIN: &str = "melody.mock.restart";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package =
+        write_sidecar_package_with_exports(config_root.path(), PLUGIN, &program, "notes.search")?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let protocol_file = config_root.path().join("mock-protocol");
+    let frames_log = config_root.path().join("mock-frames.log");
+
+    let restart = |backend: &mut SidecarPluginBackend,
+                   bus: &Arc<CapabilityBus>,
+                   protocol: u32|
+     -> Result<(), Box<dyn std::error::Error>> {
+        std::fs::write(&protocol_file, protocol.to_string())?;
+        backend.start(&plugin, &settings, bus)?;
+        Ok(())
+    };
+
+    // 1) v2：注册能力，`authorized_dirs_changed` 允许发送。
+    restart(&mut backend, &bus, 2)?;
+    assert_eq!(backend.negotiated_protocol(PLUGIN), Some(2));
+    assert!(bus.is_running(PLUGIN)?, "v2 必须注册 [[exports]]");
+    let docs = config_root.path().join("docs");
+    std::fs::create_dir_all(&docs)?;
+    let mut authorized = BTreeMap::new();
+    authorized.insert(PLUGIN.to_string(), vec![docs.clone()]);
+    backend.set_authorized_dirs(&authorized);
+    wait_for_log(
+        &frames_log,
+        "authorized_dirs_changed",
+        Duration::from_secs(3),
+    )?;
+
+    // 2) v2 → v1：协商结果必须回到 1，能力注销，v2-only 帧不再发送。
+    std::fs::remove_file(&frames_log).ok();
+    restart(&mut backend, &bus, 1)?;
+    assert_eq!(
+        backend.negotiated_protocol(PLUGIN),
+        Some(1),
+        "重启为 v1 后不能沿用上一次的 v2"
+    );
+    assert!(
+        !bus.is_running(PLUGIN)?,
+        "v1 进程不得继续挂着上一次注册的能力"
+    );
+    let other = config_root.path().join("other");
+    std::fs::create_dir_all(&other)?;
+    let mut changed = BTreeMap::new();
+    changed.insert(PLUGIN.to_string(), vec![other]);
+    backend.set_authorized_dirs(&changed);
+    std::thread::sleep(Duration::from_millis(200));
+    let text = std::fs::read_to_string(&frames_log).unwrap_or_default();
+    assert!(
+        !text.contains("authorized_dirs_changed"),
+        "v1 进程不能收到 v2-only 帧：{text}"
+    );
+
+    // 3) v1 → v2：协商结果必须回到 2，能力重新注册，v2 帧恢复发送。
+    restart(&mut backend, &bus, 2)?;
+    assert_eq!(
+        backend.negotiated_protocol(PLUGIN),
+        Some(2),
+        "从 v1 升级回 v2 后不能继续停在 v1"
+    );
+    assert!(bus.is_running(PLUGIN)?, "v2 重启后必须重新注册能力");
+    let output = bus.invoke(
+        melody_core::plugin::HOST_CALLER_ID,
+        PLUGIN,
+        "notes.search",
+        "{\"q\":\"a\"}",
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(value["echo"], "notes.search", "重启后的能力调用必须可用");
+
+    let third = config_root.path().join("third");
+    std::fs::create_dir_all(&third)?;
+    let mut changed = BTreeMap::new();
+    changed.insert(PLUGIN.to_string(), vec![third]);
+    backend.set_authorized_dirs(&changed);
+    wait_for_log(
+        &frames_log,
+        "authorized_dirs_changed",
+        Duration::from_secs(3),
+    )?;
+
+    backend.stop(PLUGIN, &bus)?;
+    Ok(())
+}
+
+/// 等日志里出现某个帧类型（mock 把收到的帧追加到 `mock-frames.log`）。
+fn wait_for_log(
+    path: &Path,
+    needle: &str,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待 `{needle}` 超时，已收到：{text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

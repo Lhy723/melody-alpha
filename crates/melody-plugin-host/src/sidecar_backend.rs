@@ -420,6 +420,27 @@ impl Channel {
         std::mem::take(&mut state.pushes).into_iter().collect()
     }
 
+    /// 为新进程重置握手与关闭状态。
+    ///
+    /// `Channel` 属于长期存活的 worker（一次 `SidecarHandle` 可能先后托管多个
+    /// 进程），握手结果与「已关闭」标记都是**进程级**状态：不重置的话，
+    /// v2 重载为 v1 会继续按 v2 发帧，v1 升级到 v2 则永远停在 v1。
+    fn begin_new_process(&self) {
+        {
+            let mut handshake = lock(&self.handshake);
+            *handshake = None;
+        }
+        self.handshake_cv.notify_all();
+        {
+            let mut state = lock(&self.state);
+            state.closed = None;
+            // 旧进程退出时读线程推的 `Fault` 属于上一个进程，不能算到新进程头上。
+            state
+                .pushes
+                .retain(|push| !matches!(push, PluginPush::Fault { .. }));
+        }
+    }
+
     /// 记录 `ready` 握手版本并唤醒等待者。
     fn mark_ready(&self, protocol: u32) {
         {
@@ -492,6 +513,12 @@ impl WorkerShared {
 
     fn negotiated(&self) -> u32 {
         self.negotiated.load(Ordering::Relaxed)
+    }
+
+    /// 开始托管一个新进程：协商结果与通道状态都回到「未握手」。
+    fn begin_new_process(&self) {
+        self.negotiated.store(0, Ordering::Relaxed);
+        self.channel.begin_new_process();
     }
 
     fn register(&self, request_id: u64, pending: PendingRequest) {
@@ -817,10 +844,10 @@ impl SidecarPluginBackend {
             })
     }
 
-    /// 确保 worker 已创建；返回是否新建。
+    /// 确保 worker 可用（已存在或成功新建）；返回是否可用。
     fn ensure_worker(&mut self, plugin_id: &str, plugin_name: &str) -> bool {
         if self.workers.contains_key(plugin_id) {
-            return false;
+            return true;
         }
         let (commands, receiver) = mpsc::channel();
         let shared = Arc::new(WorkerShared::new(plugin_id, self.wake.clone()));
@@ -856,10 +883,10 @@ impl SidecarPluginBackend {
                 "插件 `{plugin_id}` 尚未加载，无法启动旁路进程"
             )));
         };
-        // 已在运行：先回收旧进程，保证同一插件只有一个进程。
-        if self.workers.contains_key(&plugin_id) {
-            self.stop_process(&plugin_id, bus)?;
-        }
+        // worker 按插件长期存活，重启只换进程：`WorkerCommand::Start` 内部会
+        // 回收旧进程并重置协议协商状态。这里不销毁 worker，避免每次重启都
+        // 新建线程、也避免把「同一 worker 先后托管多个进程」的状态复用问题
+        // 藏到线程重建里。
         let plugin_name = loaded.manifest.name.clone();
         if !self.ensure_worker(&plugin_id, &plugin_name) {
             return Err(PluginHostError::Backend(format!(
@@ -1303,6 +1330,13 @@ fn handle_command(
             if let Some(running) = process.take() {
                 let _ = running.stop(config);
             }
+            // 重启前先注销上一次进程注册的能力：新进程若是 v1（或不导出能力），
+            // 旧 handler 指向的是已经死掉的进程，留在总线里只会让调用全部超时。
+            if let Some(bus) = bus.as_ref() {
+                if let Err(error) = bus.unregister_plugin(&shared.plugin_id) {
+                    tracing::warn!(plugin = %shared.plugin_id, %error, "重启前注销旁路能力失败");
+                }
+            }
             match spawn_process(&plugin, &settings, &authorized, config, shared, plugin_name) {
                 Ok((running, protocol)) => {
                     *process = Some(running);
@@ -1515,6 +1549,9 @@ fn spawn_process(
     shared: &Arc<WorkerShared>,
     plugin_name: &str,
 ) -> Result<(RunningProcess, u32), String> {
+    // 先清掉上一个进程的协商结果与通道状态，再拉起新进程：`ready` 帧只写
+    // 一次，若沿用旧值，重启后的协议版本就永远停在上一次协商的结果上。
+    shared.begin_new_process();
     let Some(loaded_program) = verify_program(plugin).ok() else {
         return Err(format!("旁路入口校验失败：{}", plugin.entry_path.display()));
     };
