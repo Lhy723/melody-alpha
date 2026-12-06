@@ -48,6 +48,8 @@ use melody_plugin_api::Spacing;
 
 /// 终端可视区最大高度。
 pub const TERMINAL_MAX_HEIGHT: f32 = 480.0;
+/// 终端内容容器的内边距（四边各 4px，与 `.p(px(4.))` 保持一致）。
+pub const TERMINAL_PADDING: f32 = 4.0;
 /// 滚动历史行数（每面板）。
 pub const TERMINAL_SCROLLBACK: usize = 2000;
 /// 单帧最多消费的字节数（宿主每面板缓冲上限就是 256 KiB）。
@@ -827,7 +829,10 @@ pub fn render(
         let cols = (width / MONO_CHAR_WIDTH)
             .floor()
             .clamp(f32::from(MIN_COLUMNS), f32::from(MAX_COLUMNS)) as u16;
-        let rows = (height / WIDGET_LINE_HEIGHT)
+        // 量到的是**含内边距**的外框：上下各 4px 不属于文字区域，不扣掉的话
+        // 会多算一行，最末一行被 `overflow_hidden` 拦腰截断。
+        let text_height = (height - TERMINAL_PADDING * 2.).max(0.);
+        let rows = (text_height / WIDGET_LINE_HEIGHT)
             .floor()
             .clamp(f32::from(MIN_ROWS), f32::from(MAX_ROWS)) as u16;
         let current = {
@@ -1079,7 +1084,7 @@ pub fn render(
                 .on_mouse_up(MouseButton::Left, on_up)
                 .on_scroll(on_wheel)
                 .on_key_down(on_key)
-                .p(px(4.))
+                .p(px(TERMINAL_PADDING))
                 .child(grid),
         )
         .into_any_element()

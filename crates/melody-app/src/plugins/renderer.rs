@@ -18,8 +18,9 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
+    sync::{LazyLock, Mutex},
     time::Instant,
 };
 
@@ -102,6 +103,10 @@ const ROW_HOVER_ALPHA: f32 = 0.05;
 const MODAL_SCRIM_ALPHA: f32 = 0.35;
 /// 模态框卡片宽度。
 const MODAL_CARD_WIDTH: Pixels = px(520.);
+/// 工具栏里无标签 `Select` 的紧凑宽度下界。
+const SELECT_COMPACT_MIN_WIDTH: Pixels = px(108.);
+/// 工具栏里无标签 `Select` 的紧凑宽度上界。
+const SELECT_COMPACT_MAX_WIDTH: Pixels = px(220.);
 /// 表格内部滚动的最大高度（超过后表头固定在顶部、行内滚动）。
 const TABLE_MAX_HEIGHT: Pixels = px(320.);
 
@@ -320,40 +325,123 @@ pub fn render_permission_chip(
 // 图标名映射
 // ---------------------------------------------------------------------------
 
+/// 历史上手写的图标名兼容映射（协议 v2 插件清单里已经在用的写法）。
+///
+/// 这些名字要么是语义别名（`terminal` / `notebook` 与对应的 Lucide 原始名
+/// 不同），要么必须与旧版本行为逐字一致，因此不参与自动反推、直接覆盖。
+const LEGACY_ICON_NAMES: &[(&str, IconName)] = &[
+    ("book-open", IconName::BookOpen),
+    ("book", IconName::Book),
+    ("code", IconName::Code),
+    ("terminal", IconName::SquareTerminal),
+    ("file-text", IconName::FileText),
+    ("notebook", IconName::NotebookPen),
+    ("bot", IconName::Bot),
+    ("scroll-text", IconName::ScrollText),
+    ("sparkles", IconName::Sparkles),
+    ("database", IconName::Database),
+    ("globe", IconName::Globe),
+    ("image", IconName::Image),
+    ("music", IconName::Music),
+    ("settings", IconName::Settings),
+    ("search", IconName::Search),
+    ("star", IconName::Star),
+    ("wrench", IconName::Wrench),
+    ("triangle-alert", IconName::TriangleAlert),
+    ("circle-check", IconName::CircleCheck),
+    ("clock", IconName::Clock),
+    ("folder", IconName::Folder),
+    ("folder-open", IconName::FolderOpen),
+    ("cpu", IconName::Cpu),
+    ("layers", IconName::Layers),
+    ("bell", IconName::Bell),
+    ("palette", IconName::Palette),
+    ("user", IconName::User),
+    // 当前内置图标集是较早的 Lucide 版本，没有 `history.svg`；Lucide 的
+    // `history` 就是「时钟 + 逆时针箭头」，视觉上与 `rotate-ccw-clock` 一致。
+    // 用别名兜住，插件写 `history` 不会掉成拼图。
+    ("history", IconName::RotateCcwClock),
+    // 同版本图标集里只有 `trash` 没有 `trash-2`：语义相同（删除），
+    // 别名保证插件写 Lucide 原始名也能命中。
+    ("trash-2", IconName::Trash),
+];
+
+/// 图标名 → `gpui-kit` 图标。
+///
+/// 键由 [`IconName::ALL`] 在首次使用时反推（`RefreshCw` → `refresh-cw`），
+/// 因此整套 Lucide 目录都能直接命中，插件不再需要宿主逐个白名单登记；
+/// [`LEGACY_ICON_NAMES`] 在其上覆盖历史别名。
+static ICON_BY_NAME: LazyLock<HashMap<String, IconName>> = LazyLock::new(|| {
+    let mut map = HashMap::with_capacity(IconName::ALL.len() + LEGACY_ICON_NAMES.len());
+    for icon in IconName::ALL {
+        // `IconName` 由构建脚本生成并派生 `Debug`，变体名就是 PascalCase 原名。
+        map.entry(kebab_case(&format!("{icon:?}"))).or_insert(*icon);
+    }
+    for (name, icon) in LEGACY_ICON_NAMES {
+        map.insert((*name).to_string(), *icon);
+    }
+    map
+});
+
+/// `PascalCase` 变体名 → Lucide 的 kebab-case 名字（`Trash2` → `trash-2`）。
+fn kebab_case(variant: &str) -> String {
+    let chars: Vec<char> = variant.chars().collect();
+    let mut out = String::with_capacity(variant.len() + 8);
+    for (index, ch) in chars.iter().enumerate() {
+        let prev = index.checked_sub(1).map(|prev| chars[prev]);
+        let next = chars.get(index + 1).copied();
+        if ch.is_ascii_uppercase() {
+            let boundary = match prev {
+                Some(prev) if prev.is_ascii_lowercase() || prev.is_ascii_digit() => true,
+                // `AAarrow` 这类连续大写只在「最后一个大写 + 后面小写」处断开。
+                Some(prev) if prev.is_ascii_uppercase() => {
+                    next.is_some_and(|next| next.is_ascii_lowercase())
+                }
+                _ => false,
+            };
+            if boundary {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_digit() {
+            if prev.is_some_and(|prev| !prev.is_ascii_digit()) {
+                out.push('-');
+            }
+            out.push(*ch);
+        } else {
+            out.push(*ch);
+        }
+    }
+    out
+}
+
+/// 未命中图标的告警去重：同一批错误名字只提醒一次，且总量封顶，避免刷屏。
+fn warn_unknown_icon(name: &str) {
+    static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    const MAX_WARNED: usize = 64;
+    let Ok(mut warned) = WARNED.lock() else {
+        return;
+    };
+    if warned.len() >= MAX_WARNED {
+        return;
+    }
+    if warned.insert(name.to_string()) {
+        tracing::warn!(
+            icon = %name,
+            "插件声明的图标名未命中内置 Lucide 目录，回退为拼图图标"
+        );
+    }
+}
+
 /// 把插件清单里的语义图标名映射到 `gpui-kit` 图标。
 ///
 /// 未知名字一律回退到 `Puzzle`：插件写错图标名只会少一点辨识度，不会白屏。
 pub fn icon_for_name(name: &str) -> IconName {
-    match name {
-        "book-open" => IconName::BookOpen,
-        "book" => IconName::Book,
-        "code" => IconName::Code,
-        "terminal" => IconName::SquareTerminal,
-        "file-text" => IconName::FileText,
-        "notebook" => IconName::NotebookPen,
-        "bot" => IconName::Bot,
-        "scroll-text" => IconName::ScrollText,
-        "sparkles" => IconName::Sparkles,
-        "database" => IconName::Database,
-        "globe" => IconName::Globe,
-        "image" => IconName::Image,
-        "music" => IconName::Music,
-        "settings" => IconName::Settings,
-        "search" => IconName::Search,
-        "star" => IconName::Star,
-        "wrench" => IconName::Wrench,
-        "triangle-alert" => IconName::TriangleAlert,
-        "circle-check" => IconName::CircleCheck,
-        "clock" => IconName::Clock,
-        "folder" => IconName::Folder,
-        "folder-open" => IconName::FolderOpen,
-        "cpu" => IconName::Cpu,
-        "layers" => IconName::Layers,
-        "bell" => IconName::Bell,
-        "palette" => IconName::Palette,
-        "user" => IconName::User,
-        _ => IconName::Puzzle,
+    if let Some(icon) = ICON_BY_NAME.get(name) {
+        return *icon;
     }
+    warn_unknown_icon(name);
+    IconName::Puzzle
 }
 
 // ---------------------------------------------------------------------------
@@ -1628,6 +1716,90 @@ pub struct ViewRenderContext<'a> {
     pub motion_enabled: bool,
     /// UI 事件回传（宿主把它转成 `PluginHost::dispatch`）。
     pub on_event: ViewEventHandler,
+    /// 本帧最顶层 Modal 的选择结果（单弹窗不变量）。
+    modal_layer: ModalLayer,
+}
+
+/// 同一 `(plugin, window)` 一帧内只允许一个 Modal 生效。
+///
+/// 插件可能同时把多个 `open: true` 的 `Modal` 留在树里（例如「确认框」与
+/// 「详情弹层」都打开）。全部渲染会叠出多层遮罩：最上面那层吃掉所有点击，
+/// 关掉它之后下面那层还在，页面看起来彻底点不动。这里按树内顺序挑最后一个
+/// （绘制顺序上最顶层）作为唯一生效的 Modal，其余直接不挂载。
+#[derive(Default)]
+struct ModalLayer {
+    topmost: RefCell<Option<String>>,
+}
+
+impl ModalLayer {
+    fn select(&self, root: &ViewNode) {
+        *self.topmost.borrow_mut() = topmost_open_modal(root);
+    }
+
+    /// 没有记录到任何 Modal 时保持宽松（直接渲染），只在实际选出最顶层后
+    /// 才压制其余同帧 Modal。
+    fn is_topmost(&self, id: &str) -> bool {
+        self.topmost
+            .borrow()
+            .as_deref()
+            .is_none_or(|topmost| topmost == id)
+    }
+}
+
+/// 深度优先找出树里最后一个 `open: true` 的 Modal id。
+///
+/// Modal id 由协议层保证全局唯一（[`ViewNode::validate`] 的 id 集合），因此
+/// 用 id 而不是渲染路径做身份，不受容器包裹层数影响。
+/// 宿主层面（Esc 兜底）也用它判断「当前页有没有打开的弹窗」。
+pub fn topmost_open_modal(view: &ViewNode) -> Option<String> {
+    let mut topmost = None;
+    collect_topmost_modal(view, &mut topmost);
+    topmost
+}
+
+fn collect_topmost_modal(node: &ViewNode, topmost: &mut Option<String>) {
+    match node {
+        ViewNode::VStack { children, .. }
+        | ViewNode::HStack { children, .. }
+        | ViewNode::Grid { children, .. }
+        | ViewNode::VirtualList { children, .. } => {
+            for child in children {
+                collect_topmost_modal(child, topmost);
+            }
+        }
+        ViewNode::Box { child, .. }
+        | ViewNode::Scroll { child }
+        | ViewNode::Card { child, .. }
+        | ViewNode::Transition { child, .. }
+        | ViewNode::Presence { child, .. } => collect_topmost_modal(child, topmost),
+        ViewNode::Modal {
+            id, open, child, ..
+        } => {
+            if *open {
+                *topmost = Some(id.clone());
+            }
+            // 弹层里再开弹层时，内层更靠上。
+            collect_topmost_modal(child, topmost);
+        }
+        ViewNode::Split { first, second, .. } => {
+            collect_topmost_modal(first, topmost);
+            collect_topmost_modal(second, topmost);
+        }
+        ViewNode::Page {
+            sidebar, content, ..
+        } => {
+            if let Some(sidebar) = sidebar {
+                collect_topmost_modal(sidebar, topmost);
+            }
+            collect_topmost_modal(content, topmost);
+        }
+        ViewNode::Accordion { items, .. } => {
+            for item in items {
+                collect_topmost_modal(&item.content, topmost);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// 把一棵 [`ViewNode`] 树渲染成原生元素。
@@ -1642,6 +1814,8 @@ pub fn render_view(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    // 先选出本帧唯一生效的 Modal，再渲染：同帧多个 `open` Modal 只挂载最顶层。
+    ctx.modal_layer.select(node);
     host.begin_view_frame();
     let rendered = render_view_at(node, "", ctx, host, window, cx);
     host.end_view_frame();
@@ -1717,6 +1891,14 @@ pub(crate) fn render_view_at(
                         ViewNode::Input { .. } | ViewNode::Text { .. } => {
                             div().flex_1().min_w_0().child(rendered).into_any_element()
                         }
+                        // 工具栏里「无标签」的下拉框保持自然宽度：`w_full`
+                        // 会让 HStack 里每个 Select 各占一整行，4 个筛选器叠成 4 行。
+                        ViewNode::Select { label: None, .. } => div()
+                            .flex_shrink_0()
+                            .min_w(SELECT_COMPACT_MIN_WIDTH)
+                            .max_w(SELECT_COMPACT_MAX_WIDTH)
+                            .child(rendered)
+                            .into_any_element(),
                         _ => rendered,
                     }
                 }))
@@ -1829,8 +2011,9 @@ pub(crate) fn render_view_at(
         ),
         // `.id()` 让容器变成有状态的 `Stateful<Div>`，因为 GPUI 只把
         // overflow 滚动方法挂在 `StatefulInteractiveElement` 上。
+        // id 必须按树内路径唯一：固定 id 会让同页多个滚动容器共用一份滚动状态。
         ViewNode::Scroll { child } => div()
-            .id("plugin-scroll")
+            .id(SharedString::from(format!("plugin-scroll-{path}")))
             .w_full()
             .overflow_y_scroll()
             .child(render_view_at(
@@ -2332,6 +2515,10 @@ pub(crate) fn render_view_at(
             if !*open {
                 return div().into_any_element();
             }
+            // 单弹窗不变量：同帧只画最顶层那个，避免多层遮罩互压后页面点不动。
+            if !ctx.modal_layer.is_topmost(id) {
+                return div().into_any_element();
+            }
             render_modal(id, title, child, path, ctx, host, window, cx)
         }
         ViewNode::Transition { key, kind, child } => {
@@ -2729,7 +2916,12 @@ fn render_modal(
     cx: &mut App,
 ) -> AnyElement {
     let palette = ctx.palette;
+    // 遮罩必须正好铺满窗口的**客户区**：带客户装饰（无边框窗的阴影内边距）
+    // 时直接用 `viewport_size()` 会多算一圈，卡片随之偏心 / 溢出窗口。
+    let inset = window.client_inset().unwrap_or(px(0.));
     let viewport = window.viewport_size();
+    let layer_width = (viewport.width - inset * 2.).max(px(0.));
+    let layer_height = (viewport.height - inset * 2.).max(px(0.));
     let body = render_view_at(child, &child_path(path, 0), ctx, host, window, cx);
 
     let close_event = ctx.on_event.clone();
@@ -2788,13 +2980,13 @@ fn render_modal(
 
     deferred(
         anchored()
-            .position(point(px(0.), px(0.)))
+            .position(point(inset, inset))
             .snap_to_window()
             .child(
                 div()
                     .occlude()
-                    .w(viewport.width)
-                    .h(viewport.height)
+                    .w(layer_width)
+                    .h(layer_height)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -4075,6 +4267,7 @@ pub fn context_for<'a>(
         registry,
         motion_enabled,
         on_event,
+        modal_layer: ModalLayer::default(),
     }
 }
 
@@ -4086,15 +4279,17 @@ pub fn palette_from_app(cx: &App) -> TokenPalette {
 #[cfg(test)]
 mod tests {
     use super::{
-        alert_variant, button_size_for, grid_slots, hit_test, icon_for_name, motion_direction,
-        parse_inline, parse_markdown, parse_widget_props, token_color, Align, InlineSpan,
-        MarkdownBlock, PluginViewState, SplitDrag, TokenPalette, WidgetError, WidgetKind,
-        WidgetProps, WidgetRegistry,
+        alert_variant, button_size_for, grid_slots, hit_test, icon_for_name, kebab_case,
+        motion_direction, parse_inline, parse_markdown, parse_widget_props, token_color, Align,
+        InlineSpan, MarkdownBlock, ModalLayer, PluginViewState, SplitDrag, TokenPalette,
+        WidgetError, WidgetKind, WidgetProps, WidgetRegistry,
     };
     use gpui_kit::assets::IconName;
     use gpui_kit::component::alert::AlertVariant;
     use gpui_kit::component::Size as KitSize;
-    use melody_plugin_api::{ColorToken, ControlSize, DrawCmd, Point, TransitionKind};
+    use melody_plugin_api::{
+        ColorToken, ControlSize, DrawCmd, Point, SplitDirection, TransitionKind, ViewNode,
+    };
     use std::time::{Duration, Instant};
 
     use crate::motion::MotionDirection;
@@ -4709,6 +4904,140 @@ mod tests {
         assert_eq!(icon_for_name("book-open"), IconName::BookOpen);
         assert_eq!(icon_for_name("puzzle"), IconName::Puzzle);
         assert_eq!(icon_for_name("not-a-real-icon"), IconName::Puzzle);
+    }
+
+    #[test]
+    fn legacy_icon_aliases_stay_compatible() {
+        // 历史白名单里的名字必须逐个保持不变（含两个语义别名）。
+        let legacy = [
+            ("book-open", IconName::BookOpen),
+            ("book", IconName::Book),
+            ("code", IconName::Code),
+            ("terminal", IconName::SquareTerminal),
+            ("file-text", IconName::FileText),
+            ("notebook", IconName::NotebookPen),
+            ("bot", IconName::Bot),
+            ("scroll-text", IconName::ScrollText),
+            ("sparkles", IconName::Sparkles),
+            ("database", IconName::Database),
+            ("globe", IconName::Globe),
+            ("image", IconName::Image),
+            ("music", IconName::Music),
+            ("settings", IconName::Settings),
+            ("search", IconName::Search),
+            ("star", IconName::Star),
+            ("wrench", IconName::Wrench),
+            ("triangle-alert", IconName::TriangleAlert),
+            ("circle-check", IconName::CircleCheck),
+            ("clock", IconName::Clock),
+            ("folder", IconName::Folder),
+            ("folder-open", IconName::FolderOpen),
+            ("cpu", IconName::Cpu),
+            ("layers", IconName::Layers),
+            ("bell", IconName::Bell),
+            ("palette", IconName::Palette),
+            ("user", IconName::User),
+        ];
+        for (name, expected) in legacy {
+            assert_eq!(icon_for_name(name), expected, "{name} 必须保持历史映射");
+        }
+    }
+
+    #[test]
+    fn lucide_names_resolve_without_puzzle_fallback() {
+        let lucide = [
+            "plus",
+            "x",
+            "send",
+            "save",
+            "refresh-cw",
+            "rotate-ccw",
+            "eraser",
+            "history",
+            "download",
+            "message-square",
+            "package-plus",
+            "layout-dashboard",
+            "archive-restore",
+            "trash-2",
+            "git-branch",
+            "terminal",
+            "notebook",
+        ];
+        for name in lucide {
+            assert_ne!(
+                icon_for_name(name),
+                IconName::Puzzle,
+                "{name} 必须命中真实 Lucide 图标"
+            );
+        }
+    }
+
+    #[test]
+    fn every_generated_icon_name_resolves() {
+        assert!(!IconName::ALL.is_empty());
+        for icon in IconName::ALL {
+            // `puzzle` 本身就是兜底图标，命中的就是它。
+            if *icon == IconName::Puzzle {
+                continue;
+            }
+            let name = kebab_case(&format!("{icon:?}"));
+            assert_ne!(
+                icon_for_name(&name),
+                IconName::Puzzle,
+                "{name}（来自 {icon:?}）必须命中图标"
+            );
+        }
+    }
+
+    #[test]
+    fn kebab_case_splits_camel_and_digit_boundaries() {
+        assert_eq!(kebab_case("RefreshCw"), "refresh-cw");
+        assert_eq!(kebab_case("RotateCcw"), "rotate-ccw");
+        assert_eq!(kebab_case("Trash2"), "trash-2");
+        assert_eq!(kebab_case("PackagePlus"), "package-plus");
+        assert_eq!(kebab_case("X"), "x");
+        assert_eq!(kebab_case("UserRoundCheck"), "user-round-check");
+    }
+
+    #[test]
+    fn only_topmost_open_modal_is_selected() {
+        let modal = |id: &str, open: bool| ViewNode::Modal {
+            id: id.to_string(),
+            open,
+            title: id.to_string(),
+            child: Box::new(ViewNode::text("正文")),
+        };
+        let tree = ViewNode::vstack(vec![
+            modal("first", true),
+            ViewNode::Card {
+                title: None,
+                child: Box::new(ViewNode::Split {
+                    id: None,
+                    direction: SplitDirection::Vertical,
+                    resizable: false,
+                    first: Box::new(modal("second", true)),
+                    second: Box::new(modal("nested-closing", false)),
+                    ratio: 0.5,
+                }),
+            },
+            // 关闭的 Modal 不算最顶层。
+            modal("closed", false),
+        ]);
+
+        let layer = ModalLayer::default();
+        layer.select(&tree);
+        assert!(!layer.is_topmost("first"), "先出现的弹窗必须被压制");
+        assert!(layer.is_topmost("second"), "最后一个 open Modal 才生效");
+        assert!(
+            !layer.is_topmost("closed"),
+            "未打开的 Modal 不参与最顶层选择"
+        );
+
+        let empty = ViewNode::vstack(vec![ViewNode::text("无弹窗")]);
+        let layer = ModalLayer::default();
+        layer.select(&empty);
+        assert!(layer.is_topmost("anything"), "无弹窗时保持宽松");
     }
 
     #[test]

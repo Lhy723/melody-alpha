@@ -23,6 +23,7 @@ use std::{
 };
 
 use gpui_kit::component::{
+    alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, TextareaState},
@@ -376,6 +377,12 @@ pub struct PluginCenter {
     terminal_output: BTreeMap<String, Vec<u8>>,
     /// 用户在本次会话里通过原生选择器选过的目录（动态授权只接受这些路径）。
     picked_dirs: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// 原生选择器在途标记（按插件）：系统面板是 App 级模态，同一插件同时只能
+    /// 开一个，重复请求必须立刻回填失败而不是叠出第二个面板。
+    ///
+    /// 用 `Rc<RefCell<..>>` 而不是普通字段，是为了让 [`PickPathGuard`] 在没有
+    /// `App` 上下文的 `Drop` 里也能清掉标记。
+    pick_path_in_flight: Rc<RefCell<BTreeSet<String>>>,
     /// 通知点击请求的插件页跳转（壳层在下一帧渲染时消费）。
     pending_open_plugin: Option<String>,
     /// 插件子窗口记账（句柄 + 内容树 + 用户关闭队列）。
@@ -456,6 +463,7 @@ impl PluginCenter {
             _push_task: Some(push_task),
             terminal_output: BTreeMap::new(),
             picked_dirs: BTreeMap::new(),
+            pick_path_in_flight: Rc::new(RefCell::new(BTreeSet::new())),
             pending_open_plugin: None,
             windows: crate::plugins::window_manager::PluginWindowManager::new(),
             window_closed_subs: BTreeMap::new(),
@@ -1189,15 +1197,33 @@ impl PluginCenter {
                 mode,
                 title,
             } => {
+                // 原生面板是 App 级模态：同一插件已经有面板在途时绝不能再弹一个，
+                // 否则两个 `NSOpenPanel` 互相挡在前面，整个 App 看起来像假死。
+                let in_flight = self.pick_path_in_flight.clone();
+                if !in_flight.borrow_mut().insert(plugin_id.clone()) {
+                    self.reject_pick_path(&plugin_id, request_id, PICK_PATH_IN_FLIGHT_REASON, cx);
+                    return;
+                }
+                // 任务被丢弃（插件停用 / 中心销毁）时也要清标记：`Drop` 里清。
+                let guard = PickPathGuard {
+                    in_flight,
+                    plugin_id: plugin_id.clone(),
+                };
                 let options = PathPromptOptions {
                     files: mode == PathPickMode::File,
                     directories: mode == PathPickMode::Directory,
                     multiple: false,
                     prompt: title.map(SharedString::from),
                 };
+                // macOS 把原生面板挂在 App 上：宿主不置前时面板会落到主窗口
+                // 后面，用户只看到「点了没反应」。`activate(true)` 把本 App
+                // 拉到最前（只是在调用瞬间前移，不抢后续焦点）。
+                cx.activate(true);
                 let receiver = cx.prompt_for_paths(options);
                 let center = cx.weak_entity();
                 cx.spawn(async move |_, cx| {
+                    // 守卫随任务一起存活到面板返回；任何出口都会清掉在途标记。
+                    let _guard = guard;
                     let picked = match receiver.await {
                         Ok(Ok(Some(paths))) => paths.into_iter().next(),
                         Ok(Ok(None)) => None,
@@ -1266,6 +1292,23 @@ impl PluginCenter {
                 }
             }
         }
+    }
+
+    /// 拒绝一次选择请求（该插件已有面板在途）：立刻回填失败，插件不会一直等。
+    fn reject_pick_path(
+        &mut self,
+        plugin_id: &str,
+        request_id: u64,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) =
+            self.host
+                .respond_host_action(plugin_id, request_id, false, None, Some(reason))
+        {
+            tracing::warn!(plugin = %plugin_id, %error, "回填原生选择器拒绝结果失败");
+        }
+        cx.notify();
     }
 
     /// 原生选择器返回：记录用户选过的目录、回填路径，目录型选择直接授权。
@@ -1702,6 +1745,24 @@ fn same_slider_spec(left: &SliderSeed, right: &SliderSeed) -> bool {
     (left.min - right.min).abs() < EPSILON
         && (left.max - right.max).abs() < EPSILON
         && (left.step - right.step).abs() < EPSILON
+}
+
+/// 上一次原生选择器仍打开时的回填原因（插件据此提示用户）。
+const PICK_PATH_IN_FLIGHT_REASON: &str = "已有系统文件选择面板打开，请先完成或取消它";
+
+/// `PickPath` 在途标记的 RAII 守卫。
+///
+/// 面板返回、任务被丢弃、插件停用等任何出口都会 `Drop`，标记一定被清掉；
+/// 否则一次异常路径就会让该插件的原生选择器永久停留在「已在途」。
+struct PickPathGuard {
+    in_flight: Rc<RefCell<BTreeSet<String>>>,
+    plugin_id: String,
+}
+
+impl Drop for PickPathGuard {
+    fn drop(&mut self) {
+        self.in_flight.borrow_mut().remove(&self.plugin_id);
+    }
 }
 
 /// 消费一个「用户刚选过」的目录：命中则移除并返回 `true`。
@@ -2779,7 +2840,7 @@ impl PluginViewHost for PluginPageView {
 
 impl Render for PluginPageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (name, version, status, view, revision, motion_enabled) = {
+        let (name, version, status, view, view_warning, revision, motion_enabled) = {
             let center = self.center.read(cx);
             let plugin = center.host().plugin(&self.plugin_id);
             let name = plugin
@@ -2794,11 +2855,18 @@ impl Render for PluginPageView {
                 .cloned()
                 .unwrap_or(PluginStatus::Disabled);
             let view = center.host().view(&self.plugin_id).cloned();
+            // 最近一次被拒绝的推流（校验没通过）：页面顶部给一条非破坏提示，
+            // 否则界面会静默停在旧树，用户和开发者都看不出插件在发坏视图。
+            let view_warning = center
+                .host()
+                .view_warning(&self.plugin_id)
+                .map(str::to_string);
             (
                 name,
                 version,
                 status,
                 view,
+                view_warning,
                 center.revision(),
                 !center.reduce_motion(cx),
             )
@@ -2922,6 +2990,24 @@ impl Render for PluginPageView {
                     .pt(px(20.))
                     .pb(px(14.))
                     .child(header),
+            );
+        }
+        // 视图校验失败提示：保留旧树的同时把原因摆到页面顶部，非破坏、可自行
+        // 消失（下一次成功推流会清掉记录）。
+        if let Some(warning) = view_warning {
+            page = page.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(PLUGIN_PAGE_PADDING)
+                    .pt(if has_sidebar { px(20.) } else { px(12.) })
+                    .child(
+                        Alert::warning(
+                            "plugin-view-warning",
+                            format!("插件推来的视图未通过校验，正在显示上一次有效视图：{warning}"),
+                        )
+                        .w_full(),
+                    ),
             );
         }
         let content = div()
@@ -3751,13 +3837,34 @@ mod tests {
     use super::{
         check_renderable, pane_belongs_to, path_picker_label, path_prompt_options,
         permission_badges, permission_badges_with_risk, setting_control, setting_display_value,
-        take_picked_dir, text_control_width, PermissionKind, SettingControl,
+        take_picked_dir, text_control_width, PermissionKind, PickPathGuard, SettingControl,
+        PICK_PATH_IN_FLIGHT_REASON,
     };
     use gpui_kit::px;
     use melody_plugin_api::{
         PermissionSpec, SelectOption, SettingField, SettingValue, SettingsSchema, SettingsValues,
     };
-    use std::collections::BTreeMap;
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, BTreeSet},
+        rc::Rc,
+    };
+
+    #[test]
+    fn pick_path_guard_clears_the_in_flight_marker_on_drop() {
+        let in_flight = Rc::new(RefCell::new(BTreeSet::from(["melody.demo".to_string()])));
+        {
+            // 只有拿到守卫的调用才能继续；离开作用域（面板返回 / 任务被丢弃）
+            // 必须把插件从「在途」集合里摘掉，否则该插件再也打不开选择器。
+            let _guard = PickPathGuard {
+                in_flight: Rc::clone(&in_flight),
+                plugin_id: "melody.demo".to_string(),
+            };
+            assert!(in_flight.borrow().contains("melody.demo"));
+        }
+        assert!(in_flight.borrow().is_empty(), "守卫 Drop 必须清掉在途标记");
+        assert!(!PICK_PATH_IN_FLIGHT_REASON.is_empty());
+    }
 
     fn all_fields() -> Vec<SettingField> {
         vec![
