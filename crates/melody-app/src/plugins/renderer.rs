@@ -2698,8 +2698,10 @@ pub(crate) fn render_view_at(
                     if *fill_viewport {
                         row = row.flex_1().min_h_0().min_w_0();
                     }
-                    let mut sidebar_box =
-                        div().w(px(sidebar_width.unwrap_or(f32::from(PAGE_SIDEBAR_WIDTH))));
+                    let mut sidebar_box = div().w(px(sidebar_width.map_or(
+                        f32::from(PAGE_SIDEBAR_WIDTH),
+                        melody_core::clamp_sidebar_width,
+                    )));
                     sidebar_box = if *fill_viewport {
                         sidebar_box
                             .flex()
@@ -4647,6 +4649,7 @@ mod tests {
             start_ratio: 0.5,
             start_position: 0.0,
             current_position: 12.0,
+            horizontal: true,
         });
         state.clear();
         assert!(state.split_drag_handle().borrow().is_none());

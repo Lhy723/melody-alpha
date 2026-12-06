@@ -1269,7 +1269,7 @@ pub enum ViewNode {
         /// `fill_viewport == true` 时主内容区外边距（逻辑像素，默认 0）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         padding: Option<f32>,
-        /// 自定义插件侧栏宽度（180..=480，缺省沿用宿主宽度）。
+        /// 自定义插件侧栏宽度（180..=380，缺省沿用宿主宽度）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sidebar_width: Option<f32>,
         /// 主内容区。
@@ -2118,8 +2118,8 @@ impl ViewNode {
                     }
                 }
                 if let Some(sidebar_width) = sidebar_width {
-                    if !sidebar_width.is_finite() || !(180.0..=480.0).contains(sidebar_width) {
-                        return Err(invalid("page", "sidebar_width 必须在 180..=480 内"));
+                    if !sidebar_width.is_finite() || !(180.0..=380.0).contains(sidebar_width) {
+                        return Err(invalid("page", "sidebar_width 必须在 180..=380 内"));
                     }
                 }
                 // 侧栏与主内容区共享同一份 id 集合：跨区域的重复 id 会让事件
@@ -4237,9 +4237,16 @@ mod pl20_validation {
         assert!(json.contains("\"fill_viewport\":true"));
         assert_eq!(serde_json::from_str::<ViewNode>(&json)?, page);
 
+        let mut widest = page.clone();
+        if let ViewNode::Page { sidebar_width, .. } = &mut widest {
+            *sidebar_width = Some(380.0);
+        }
+        widest
+            .validate()
+            .unwrap_or_else(|error| panic!("380px 侧栏应合法：{error}"));
         let mut too_wide = page.clone();
         if let ViewNode::Page { sidebar_width, .. } = &mut too_wide {
-            *sidebar_width = Some(481.0);
+            *sidebar_width = Some(381.0);
         }
         assert!(too_wide.validate().is_err());
         let mut negative_padding = page.clone();

@@ -6,8 +6,8 @@
 use melody_plugin_api::{
     AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ContextMenuItem, ControlSize, DrawCmd,
     ImageFit, ListItem, RadiusToken, ShortcutSpec, Spacing, SplitDirection, StackAlign,
-    StackJustify, TabSpec, TextSize, TextStyle, TextWeight, TransitionKind, TreeNode, ViewNode,
-    ViewSelectOption,
+    StackJustify, TabSpec, TextSize, TextStyle, TextWeight, TransitionKind, TreeAction, TreeNode,
+    ViewNode, ViewSelectOption,
 };
 
 /// 正文文本。
@@ -322,6 +322,53 @@ pub fn mention_input(
     submit_on_enter: bool,
     busy: bool,
 ) -> ViewNode {
+    mention_input_with_fused(
+        id,
+        value,
+        placeholder,
+        attachments,
+        suggestions,
+        submit_on_enter,
+        busy,
+        false,
+    )
+}
+
+/// 一体化 Composer 的提及输入框：不画外层背景与边框，由调用方用 `Box`
+/// 把输入框和底部工具条包成同一张卡片（见 `ViewNode::MentionInput.fused`）。
+#[allow(clippy::too_many_arguments)]
+pub fn mention_input_fused(
+    id: impl Into<String>,
+    value: impl Into<String>,
+    placeholder: Option<&str>,
+    attachments: Vec<String>,
+    suggestions: Vec<ViewSelectOption>,
+    submit_on_enter: bool,
+    busy: bool,
+) -> ViewNode {
+    mention_input_with_fused(
+        id,
+        value,
+        placeholder,
+        attachments,
+        suggestions,
+        submit_on_enter,
+        busy,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mention_input_with_fused(
+    id: impl Into<String>,
+    value: impl Into<String>,
+    placeholder: Option<&str>,
+    attachments: Vec<String>,
+    suggestions: Vec<ViewSelectOption>,
+    submit_on_enter: bool,
+    busy: bool,
+    fused: bool,
+) -> ViewNode {
     ViewNode::MentionInput {
         id: id.into(),
         value: value.into(),
@@ -330,7 +377,7 @@ pub fn mention_input(
         suggestions,
         submit_on_enter,
         busy,
-        fused: false,
+        fused,
         accept_drops: true,
     }
 }
@@ -453,6 +500,29 @@ pub fn tree_node(
         expanded,
         children,
     }
+}
+
+/// 树节点行尾操作按钮。
+pub fn tree_action(id: impl Into<String>, icon: impl Into<String>) -> TreeAction {
+    TreeAction::new(id, icon)
+}
+
+/// 给树节点加行内徽标（可继续链式调用其他构造糖）。
+pub fn tree_node_with_badge(mut node: TreeNode, badge: impl Into<String>) -> TreeNode {
+    node.badge = Some(badge.into());
+    node
+}
+
+/// 给树节点挂行尾操作按钮（最多 4 个，由协议层校验）。
+pub fn tree_node_with_actions(mut node: TreeNode, actions: Vec<TreeAction>) -> TreeNode {
+    node.actions = actions;
+    node
+}
+
+/// 给树节点挂节点级右键菜单。
+pub fn tree_node_with_context_menu(mut node: TreeNode, items: Vec<ContextMenuItem>) -> TreeNode {
+    node.context_menu = items;
+    node
 }
 
 /// 列表。
@@ -1493,5 +1563,39 @@ mod tests {
         assert!(node.badge.is_none());
         assert!(node.actions.is_empty());
         assert!(node.context_menu.is_empty());
+
+        match mention_input_fused(
+            "composer",
+            "",
+            Some("输入消息"),
+            Vec::new(),
+            Vec::new(),
+            true,
+            false,
+        ) {
+            ViewNode::MentionInput { fused, .. } => assert!(fused),
+            other => panic!("期望 mention_input，得到 {}", other.kind()),
+        }
+
+        let decorated = tree_node_with_context_menu(
+            tree_node_with_actions(
+                tree_node_with_badge(
+                    tree_node("dir", "目录", Some("folder"), true, Vec::new()),
+                    "3",
+                ),
+                vec![tree_action("pin", "pin")],
+            ),
+            vec![ContextMenuItem {
+                id: "rename".to_string(),
+                label: "重命名".to_string(),
+                disabled: false,
+            }],
+        );
+        assert_eq!(decorated.badge.as_deref(), Some("3"));
+        assert_eq!(decorated.actions.len(), 1);
+        assert_eq!(decorated.context_menu.len(), 1);
+        tree("tree", vec![decorated], None)
+            .validate()
+            .unwrap_or_else(|error| panic!("树节点构造糖必须产出合法节点：{error}"));
     }
 }

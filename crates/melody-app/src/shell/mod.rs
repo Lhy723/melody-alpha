@@ -305,6 +305,33 @@ pub fn effective_collapsed(stored_collapsed: bool, route_has_sidebar: bool) -> b
     stored_collapsed || !route_has_sidebar
 }
 
+/// 当前路由的 `Page.sidebar_width` 初值状态。
+///
+/// 插件声明的宽度只是**首次进入该路由时的初值**：用户一旦拖动/调节分割条，
+/// 就清掉本路由的声明值，后续渲染始终以 `AppState` 里的用户宽度为准。声明值
+/// 不写回 `AppState`，因此不会污染其他路由。
+#[derive(Debug, Default)]
+struct SidebarRouteWidth {
+    route: Option<ShellRoute>,
+    declared: Option<f32>,
+}
+
+impl SidebarRouteWidth {
+    /// 解析当前路由的声明宽度；同一路由内只采纳第一次看到的声明值。
+    fn resolve(&mut self, route: &ShellRoute, declared: Option<f32>) -> Option<f32> {
+        if self.route.as_ref() != Some(route) {
+            self.route = Some(route.clone());
+            self.declared = declared.map(clamp_sidebar_width);
+        }
+        self.declared
+    }
+
+    /// 用户手动调整宽度后，本路由不再接受插件声明值。
+    fn user_resized(&mut self) {
+        self.declared = None;
+    }
+}
+
 /// 壳层根视图。
 pub struct ShellView {
     app_state: Entity<AppState>,
@@ -331,6 +358,8 @@ pub struct ShellView {
     /// 宽度必须在这里记一份：拖拽过程中 `AppState` 会不断被写成本次拖拽的
     /// 新宽度，若用「当前宽度 + 累计位移」会一路累加漂移。
     sidebar_drag_origin: Option<(f32, f32)>,
+    /// 当前路由的插件侧栏宽度初值（用户拖动后失效）。
+    sidebar_route_width: SidebarRouteWidth,
     /// 插件中心（启停 / 设置 / 事件分发 / 能力总线）。
     plugin_center: Entity<PluginCenter>,
     /// 已启用插件的页面（按插件 id 缓存，启停时整体重建）。
@@ -543,6 +572,7 @@ impl ShellView {
             sidebar_motion,
             generations: MotionGenerations::default(),
             sidebar_drag_origin: None,
+            sidebar_route_width: SidebarRouteWidth::default(),
             drag_state: Rc::new(Cell::new(false)),
             focus_handle,
             _app_state_observation: app_state_observation,
@@ -938,6 +968,8 @@ impl ShellView {
     /// `AppState`（内部防抖落盘）。折叠态下侧栏渲染宽度必须保持 0，
     /// 否则下一帧会从宽度“反向展开”出一闪。
     fn apply_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        // 用户已经手动定宽：本路由不再让 `Page.sidebar_width` 覆盖它。
+        self.sidebar_route_width.user_resized();
         let width = clamp_sidebar_width(width);
         let collapsed = self.app_state.read(cx).sidebar_collapsed();
         self.sidebar_motion
@@ -1251,18 +1283,22 @@ impl Render for ShellView {
             }
             _ => route_has_sidebar(&self.route, None),
         };
-        // 插件可以通过 `Page.sidebar_width` 定制填充式布局的侧栏宽度；
-        // 未声明时沿用用户设置。只影响本次渲染，不写回 `AppState`。
-        let configured_width = match &self.route {
+        // 插件可以通过 `Page.sidebar_width` 定制填充式布局的侧栏初值；
+        // 只在首次进入该路由、且用户尚未手动定宽时生效。声明值统一走
+        // `clamp_sidebar_width`，且绝不写回 `AppState`，不会污染其他路由。
+        let declared_width = match &self.route {
             ShellRoute::Plugin(plugin_id) => self
                 .plugin_center
                 .read(cx)
                 .host()
                 .view(plugin_id)
-                .and_then(page_sidebar_width)
-                .unwrap_or(configured_width),
-            _ => configured_width,
+                .and_then(page_sidebar_width),
+            _ => None,
         };
+        let configured_width = self
+            .sidebar_route_width
+            .resolve(&self.route, declared_width)
+            .unwrap_or(configured_width);
         // 有效折叠态：只影响本次渲染，**不写回** `AppState`（用户偏好原样保留）。
         let collapsed = effective_collapsed(stored_collapsed, has_sidebar);
 
@@ -1730,7 +1766,8 @@ mod tests {
     };
 
     use super::{
-        fallback_route_for, sidebar_content_opacity, start_route_for, MotionGenerations, ShellRoute,
+        fallback_route_for, sidebar_content_opacity, start_route_for, MotionGenerations,
+        ShellRoute, SidebarRouteWidth,
     };
     use crate::plugins::pages::PluginSummary;
     use crate::theme_bridge::ShellPalette;
@@ -2139,6 +2176,23 @@ mod tests {
             crate::motion::transition_id("route-card", &ShellRoute::Settings.key(), entered.card),
             crate::motion::transition_id("route-card", &ShellRoute::Settings.key(), entered.card)
         );
+    }
+
+    #[test]
+    fn plugin_sidebar_width_is_only_a_clamped_route_entry_default() {
+        let mut widths = SidebarRouteWidth::default();
+        let plugin = ShellRoute::Plugin("melody.notes".to_string());
+        // 首次进入插件路由：声明值经宿主上限收敛后作为初值。
+        assert_eq!(widths.resolve(&plugin, Some(480.0)), Some(380.0));
+        assert_eq!(widths.resolve(&plugin, Some(200.0)), Some(380.0));
+        // 用户拖动后本路由以用户宽度为准，即使插件仍声明旧值。
+        widths.user_resized();
+        assert_eq!(widths.resolve(&plugin, Some(200.0)), None);
+        // 进入另一个声明宽度的路由时才启用它自己的初值。
+        let other = ShellRoute::Plugin("melody.other".to_string());
+        assert_eq!(widths.resolve(&other, Some(300.0)), Some(300.0));
+        // 切到内置路由不会沿用任何插件声明。
+        assert_eq!(widths.resolve(&ShellRoute::Settings, None), None);
     }
 
     #[test]
