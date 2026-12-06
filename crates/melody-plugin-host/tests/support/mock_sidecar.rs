@@ -154,6 +154,8 @@ fn main() {
                 if plugin_id.ends_with(".silent") {
                     continue;
                 }
+                // 落盘原始帧：测试据此断言窗口上下文是否随事件送达。
+                record_frame(&line);
                 respond(&mut stdout, request_id, true, None, None);
                 // 回推一整棵树，验证 `view_replaced` 推流。
                 writeln!(

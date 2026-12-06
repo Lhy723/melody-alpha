@@ -703,6 +703,14 @@ pub enum ViewNode {
         /// [`UiEvent::ContextMenuAction`]）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         context_menu: Vec<ContextMenuItem>,
+        /// 是否接收本地文件 / 目录拖放。
+        ///
+        /// 开启后宿主把拖入的路径规范化、去重、校验存在性，再回传
+        /// [`UiEvent::FilesDropped`]（`target_id` = 本容器的 `id`，因此
+        /// `accept_drops == true` 时 `id` 必填）。默认 `false`：旧插件 JSON
+        /// 没有这个键，行为与之前完全一致。
+        #[serde(default)]
+        accept_drops: bool,
         /// 内容。
         child: Box<ViewNode>,
     },
@@ -928,6 +936,13 @@ pub enum ViewNode {
         /// 是否处于提交中（宿主禁用输入并显示指示器）。
         #[serde(default)]
         busy: bool,
+        /// 是否接收本地文件 / 目录拖放。
+        ///
+        /// `MentionInput` 是聊天 / 评论输入框，拖文件进来即「添加附件」是最自然
+        /// 的语义，因此默认 `true`；宿主回传 [`UiEvent::FilesDropped`]
+        /// （`target_id` = 本输入框的 `id`）。显式 `false` 可关掉。
+        #[serde(default = "default_true")]
+        accept_drops: bool,
     },
     /// 开关。
     Switch {
@@ -1125,6 +1140,13 @@ pub enum ViewNode {
         /// 页面级快捷键（页面获得焦点时生效）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shortcuts: Vec<ShortcutSpec>,
+        /// 页面级拖放接收 id。
+        ///
+        /// 为 `Some(id)` 时整页（侧栏 + 主内容区）接收本地文件拖放，宿主回传
+        /// [`UiEvent::FilesDropped`]（`target_id` = 该 id）。`id` 与节点 id 同一
+        /// 套规则且必须全局唯一；`None`（旧插件 JSON 缺这个键）表示整页不接收。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_target: Option<String>,
         /// 主内容区。
         content: Box<ViewNode>,
     },
@@ -1370,6 +1392,7 @@ impl ViewNode {
                 max_width,
                 clickable,
                 context_menu,
+                accept_drops,
                 child,
                 ..
             } => {
@@ -1389,6 +1412,10 @@ impl ViewNode {
                     None => {
                         if *clickable {
                             return Err(invalid("box", "可点击容器必须提供 id"));
+                        }
+                        // 拖放事件靠节点 id 定位接收方，没有 id 就无从回传。
+                        if *accept_drops {
+                            return Err(invalid("box", "接收拖放的容器必须提供 id"));
                         }
                     }
                 }
@@ -1886,6 +1913,7 @@ impl ViewNode {
             Self::Page {
                 sidebar,
                 shortcuts,
+                drop_target,
                 content,
             } => {
                 // 「侧栏套侧栏」在视觉上没有意义，只会让插件把布局责任推回宿主，
@@ -1910,6 +1938,11 @@ impl ViewNode {
                         return Err(invalid("page", format!("快捷键重复：`{}`", shortcut.key)));
                     }
                     check_optional_text("page", shortcut.label.as_deref(), 64)?;
+                }
+                // 拖放接收 id 与节点 id 同一套规则，且占用同一份 id 空间：
+                // 页面级拖放目标若与树内节点重名，事件来源就无法区分。
+                if let Some(drop_target) = drop_target {
+                    check_id("page", drop_target, ids)?;
                 }
                 // 侧栏与主内容区共享同一份 id 集合：跨区域的重复 id 会让事件
                 // 无法判断来源，必须在协议层就拒绝。
@@ -2630,6 +2663,7 @@ mod tests {
             sidebar: Some(Box::new(ViewNode::vstack(vec![ViewNode::button(
                 "search", "搜索",
             )]))),
+            drop_target: None,
             content: Box::new(ViewNode::vstack(vec![ViewNode::text("正文")])),
         };
         page.validate()
@@ -2643,6 +2677,7 @@ mod tests {
         let full_width = ViewNode::Page {
             shortcuts: Vec::new(),
             sidebar: None,
+            drop_target: None,
             content: Box::new(ViewNode::text("全宽")),
         };
         full_width
@@ -2658,6 +2693,7 @@ mod tests {
         let duplicate = ViewNode::Page {
             shortcuts: Vec::new(),
             sidebar: Some(Box::new(ViewNode::button("same", "A"))),
+            drop_target: None,
             content: Box::new(ViewNode::button("same", "B")),
         };
         assert!(matches!(
@@ -2670,9 +2706,11 @@ mod tests {
     fn page_cannot_be_nested_inside_another_page() {
         let nested = ViewNode::Page {
             shortcuts: Vec::new(),
+            drop_target: None,
             sidebar: Some(Box::new(ViewNode::Page {
                 shortcuts: Vec::new(),
                 sidebar: None,
+                drop_target: None,
                 content: Box::new(ViewNode::text("内层")),
             })),
             content: Box::new(ViewNode::text("外层")),
@@ -2683,16 +2721,129 @@ mod tests {
         let deep = ViewNode::Page {
             shortcuts: Vec::new(),
             sidebar: None,
+            drop_target: None,
             content: Box::new(ViewNode::Card {
                 title: None,
                 child: Box::new(ViewNode::Page {
                     shortcuts: Vec::new(),
                     sidebar: None,
+                    drop_target: None,
                     content: Box::new(ViewNode::text("内层")),
                 }),
             }),
         };
         assert!(deep.validate().is_err());
+    }
+
+    #[test]
+    fn drop_fields_default_off_and_roundtrip() -> Result<(), serde_json::Error> {
+        // 旧 JSON（没有 accept_drops / drop_target 键）必须落到旧语义。
+        let legacy: ViewNode = serde_json::from_str(
+            r#"{"type":"box","padding":"md","child":{"type":"text","content":"x"}}"#,
+        )?;
+        let ViewNode::Box {
+            accept_drops, id, ..
+        } = &legacy
+        else {
+            panic!("必须是 box");
+        };
+        assert!(!accept_drops, "旧 JSON 缺 accept_drops 时默认不接收拖放");
+        assert!(id.is_none());
+        legacy
+            .validate()
+            .unwrap_or_else(|error| panic!("旧 JSON 必须仍然合法：{error}"));
+
+        // 页面：没有 drop_target 时整页不接收。
+        let page: ViewNode =
+            serde_json::from_str(r#"{"type":"page","content":{"type":"text","content":"x"}}"#)?;
+        let ViewNode::Page { drop_target, .. } = &page else {
+            panic!("必须是 page");
+        };
+        assert!(drop_target.is_none());
+        page.validate()
+            .unwrap_or_else(|error| panic!("旧 page 必须合法：{error}"));
+
+        // MentionInput：缺字段时默认接收（聊天框拖文件 = 加附件）。
+        let mention: ViewNode =
+            serde_json::from_str(r#"{"type":"mention_input","id":"composer","value":""}"#)?;
+        let ViewNode::MentionInput { accept_drops, .. } = &mention else {
+            panic!("必须是 mention_input");
+        };
+        assert!(*accept_drops, "MentionInput 默认接收拖放");
+        mention
+            .validate()
+            .unwrap_or_else(|error| panic!("mention_input 必须合法：{error}"));
+        Ok(())
+    }
+
+    #[test]
+    fn drop_targets_need_ids_and_share_the_id_space() {
+        // 无 id 的容器不能接收拖放：事件没有接收方。
+        let anonymous = ViewNode::Box {
+            context_menu: Vec::new(),
+            id: None,
+            padding: Spacing::Sm,
+            radius: Default::default(),
+            background: None,
+            border: None,
+            max_width: None,
+            clickable: false,
+            accept_drops: true,
+            child: Box::new(ViewNode::text("内容")),
+        };
+        let error = anonymous
+            .validate()
+            .err()
+            .unwrap_or_else(|| panic!("必须被拒绝"));
+        assert!(
+            error.to_string().contains("必须提供 id"),
+            "错误信息应指向缺失的 id：{error}"
+        );
+
+        let named = ViewNode::Box {
+            context_menu: Vec::new(),
+            id: Some("drop".to_string()),
+            padding: Spacing::Sm,
+            radius: Default::default(),
+            background: None,
+            border: None,
+            max_width: None,
+            clickable: false,
+            accept_drops: true,
+            child: Box::new(ViewNode::text("内容")),
+        };
+        named
+            .validate()
+            .unwrap_or_else(|error| panic!("有 id 的拖放容器必须合法：{error}"));
+
+        // 页面级 drop_target 与树内节点重名 → 拒绝（事件来源无法区分）。
+        let clash = ViewNode::Page {
+            sidebar: None,
+            shortcuts: Vec::new(),
+            drop_target: Some("dup".to_string()),
+            content: Box::new(ViewNode::Box {
+                context_menu: Vec::new(),
+                id: Some("dup".to_string()),
+                padding: Spacing::Sm,
+                radius: Default::default(),
+                background: None,
+                border: None,
+                max_width: None,
+                clickable: false,
+                accept_drops: false,
+                child: Box::new(ViewNode::text("内容")),
+            }),
+        };
+        assert!(clash.validate().is_err(), "重名必须被拒绝");
+
+        // 非法 drop_target（含空格）→ 拒绝。
+        let bad = ViewNode::Page {
+            sidebar: None,
+            shortcuts: Vec::new(),
+            drop_target: Some("has space".to_string()),
+            content: Box::new(ViewNode::text("内容")),
+        };
+        assert!(bad.validate().is_err());
     }
 
     #[test]
@@ -2741,6 +2892,7 @@ mod tests {
                         border: Some(ColorToken::Border),
                         max_width: Some(720.0),
                         clickable: true,
+                        accept_drops: false,
                         child: Box::new(ViewNode::text("内容")),
                     },
                 ],
@@ -3007,6 +3159,7 @@ mod tests {
             border: None,
             max_width: None,
             clickable,
+            accept_drops: false,
             child: Box::new(ViewNode::text("底托")),
         };
 
@@ -3055,6 +3208,7 @@ mod tests {
             border: None,
             max_width,
             clickable: false,
+            accept_drops: false,
             child: Box::new(ViewNode::text("栏")),
         };
         for max_width in [Some(0.0), Some(-8.0), Some(f32::NAN), Some(f32::INFINITY)] {
@@ -3258,6 +3412,7 @@ mod tests {
             border: None,
             max_width: None,
             clickable,
+            accept_drops: false,
             child: Box::new(ViewNode::text("内容")),
         };
         assert!(boxed(true).is_interactive());
@@ -3366,6 +3521,7 @@ mod tests {
                 ],
                 submit_on_enter: false,
                 busy: true,
+                accept_drops: true,
             },
         ]
     }
@@ -3493,6 +3649,7 @@ mod tests {
                 suggestions,
                 submit_on_enter: true,
                 busy: false,
+                accept_drops: true,
             };
         assert!(mention(Vec::new(), Vec::new()).validate().is_ok());
         assert!(mention(vec!["file:a.md".to_string()], Vec::new())
@@ -3653,6 +3810,7 @@ mod pl20_validation {
         let page = |shortcuts: Vec<ShortcutSpec>| ViewNode::Page {
             sidebar: None,
             shortcuts,
+            drop_target: None,
             content: Box::new(ViewNode::text("正文")),
         };
         assert!(page(vec![ShortcutSpec {
@@ -3698,6 +3856,7 @@ mod pl20_validation {
             max_width: None,
             clickable: false,
             context_menu: items,
+            accept_drops: false,
             child: Box::new(ViewNode::text("内容")),
         };
         assert!(boxed(vec![ContextMenuItem {

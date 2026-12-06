@@ -236,6 +236,40 @@ impl PluginBackend for CompositePluginBackend {
         }
     }
 
+    fn dispatch_in_window(
+        &mut self,
+        plugin_id: &str,
+        window_id: Option<&str>,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<Option<ViewNode>, PluginHostError> {
+        match self.tier_of(plugin_id)? {
+            RuntimeTier::Wasm => self
+                .wasm
+                .dispatch_in_window(plugin_id, window_id, event, settings),
+            RuntimeTier::Sidecar => self
+                .sidecar
+                .dispatch_in_window(plugin_id, window_id, event, settings),
+        }
+    }
+
+    fn dispatch_in_window_async(
+        &mut self,
+        plugin_id: &str,
+        window_id: Option<&str>,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        match self.tier_of(plugin_id)? {
+            RuntimeTier::Wasm => self
+                .wasm
+                .dispatch_in_window_async(plugin_id, window_id, event, settings),
+            RuntimeTier::Sidecar => self
+                .sidecar
+                .dispatch_in_window_async(plugin_id, window_id, event, settings),
+        }
+    }
+
     fn settings_changed_async(
         &mut self,
         plugin_id: &str,

@@ -1194,6 +1194,10 @@ impl Render for ShellView {
             cx.activate(true);
             self.navigate_to(ShellRoute::Plugin(plugin_id), cx);
         }
+        // 用户关掉插件子窗口：把 `WindowClosed` 派发给插件并清掉宿主侧登记。
+        // 每帧一次、队列为空时是空操作，不引入定时器。
+        self.plugin_center
+            .update(cx, |center, cx| center.flush_closed_windows(cx));
         let (appearance, stored_collapsed, configured_width) = {
             let state = self.app_state.read(cx);
             (
@@ -1771,11 +1775,13 @@ mod tests {
         let with_sidebar = ViewNode::Page {
             shortcuts: Vec::new(),
             sidebar: Some(Box::new(ViewNode::text("插件侧栏"))),
+            drop_target: None,
             content: Box::new(ViewNode::text("正文")),
         };
         let full_width = ViewNode::Page {
             shortcuts: Vec::new(),
             sidebar: None,
+            drop_target: None,
             content: Box::new(ViewNode::text("正文")),
         };
         let plain = ViewNode::vstack(vec![ViewNode::text("助手")]);

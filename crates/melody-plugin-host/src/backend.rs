@@ -16,7 +16,9 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use melody_core::plugin::{CapabilityBus, DiscoveredPlugin};
-use melody_plugin_api::{SettingsValues, UiEvent, ViewNode, ViewPatchOp};
+use melody_plugin_api::{
+    SettingsValues, UiEvent, ViewNode, ViewPatchOp, WindowClose, WindowSpec, WindowUpdate,
+};
 
 use crate::error::PluginHostError;
 
@@ -52,6 +54,37 @@ pub enum PluginPush {
     },
     /// 插件请求宿主执行一个原生动作（剪贴板 / 文件选择器 / 动态授权目录）。
     HostAction(HostActionRequest),
+    /// 插件请求宿主管理一个子窗口（打开 / 更新 / 关闭）。
+    ///
+    /// 窗口是渲染线程独占的资源（GPUI `Window` 句柄不能跨线程），因此传输层
+    /// 只把**已校验的请求**排队，真正的开窗 / 改树 / 关窗由宿主在渲染线程上
+    /// 完成。
+    Window(WindowRequest),
+}
+
+/// 插件发起的一次子窗口请求。
+///
+/// 传输层只做反序列化与排队：窗口数量上限、窗口是否存在、渲染树是否合法都
+/// 由**渲染线程**判定（那是唯一持有窗口句柄的地方）。判定结果经
+/// [`PluginBackend::respond_host_action`] 回填，`request_id` 为 `None` 时插件
+/// 明确表示「不需要应答」，宿主只记日志。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowRequest {
+    /// 插件给的请求 id（回填 `host_action_result` 时原样带回）。
+    pub request_id: Option<u64>,
+    /// 具体动作。
+    pub action: WindowAction,
+}
+
+/// 子窗口请求的具体动作。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowAction {
+    /// 打开子窗口；`window_id` 已存在时宿主应聚焦并更新它，而不是再开一个。
+    Open(WindowSpec),
+    /// 更新已存在的子窗口。
+    Update(WindowUpdate),
+    /// 关闭子窗口。
+    Close(WindowClose),
 }
 
 /// 异步请求的种类。
@@ -203,6 +236,22 @@ pub trait PluginBackend {
         settings: &SettingsValues,
     ) -> Result<Option<ViewNode>, PluginHostError>;
 
+    /// 分发一个来自插件子窗口的 UI 事件。
+    ///
+    /// `window_id` 是事件来源窗口（`None` = 主窗口）。默认实现直接转给
+    /// [`PluginBackend::dispatch`]：进程内后端只有一个窗口，忽略上下文即可；
+    /// sidecar 后端把它写进 `dispatch` 帧，插件据此区分「哪个窗口发来的」。
+    fn dispatch_in_window(
+        &mut self,
+        plugin_id: &str,
+        window_id: Option<&str>,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<Option<ViewNode>, PluginHostError> {
+        let _ = window_id;
+        self.dispatch(plugin_id, event, settings)
+    }
+
     /// 设置变更推送；返回新的视图树（`None` 表示视图不变）。
     fn settings_changed(
         &mut self,
@@ -296,6 +345,20 @@ pub trait PluginBackend {
         Err(PluginHostError::Backend(
             "该后端不支持异步事件分发".to_string(),
         ))
+    }
+
+    /// 异步分发一个来自插件子窗口的事件（`window_id` = `None` 表示主窗口）。
+    ///
+    /// 默认实现忽略窗口上下文，转给 [`PluginBackend::dispatch_async`]。
+    fn dispatch_in_window_async(
+        &mut self,
+        plugin_id: &str,
+        window_id: Option<&str>,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        let _ = window_id;
+        self.dispatch_async(plugin_id, event, settings)
     }
 
     /// 异步设置变更：结局是 [`PluginPush::RequestSettled`]（`SettingsChanged`）。

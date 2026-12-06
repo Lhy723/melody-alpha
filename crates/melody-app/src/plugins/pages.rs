@@ -378,6 +378,11 @@ pub struct PluginCenter {
     picked_dirs: BTreeMap<String, BTreeSet<PathBuf>>,
     /// 通知点击请求的插件页跳转（壳层在下一帧渲染时消费）。
     pending_open_plugin: Option<String>,
+    /// 插件子窗口记账（句柄 + 内容树 + 用户关闭队列）。
+    windows: crate::plugins::window_manager::PluginWindowManager,
+    /// 每个子窗口的「用户关闭」观察者。随窗口登记一起释放，否则长会话里
+    /// 每次开窗都会在 App 上留一个永不触发的闭包。
+    window_closed_subs: BTreeMap<(String, String), Subscription>,
     _app_state_observation: Subscription,
 }
 
@@ -452,6 +457,8 @@ impl PluginCenter {
             terminal_output: BTreeMap::new(),
             picked_dirs: BTreeMap::new(),
             pending_open_plugin: None,
+            windows: crate::plugins::window_manager::PluginWindowManager::new(),
+            window_closed_subs: BTreeMap::new(),
             _app_state_observation: observation,
         };
         // 构造期不直接改 `AppState`（此时 `cx.new` 还没返回）：把「Path 设置项
@@ -584,8 +591,10 @@ impl PluginCenter {
     pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool, cx: &mut Context<Self>) {
         self.host.set_enabled(plugin_id, enabled);
         if !enabled {
-            // 停用即卸载：终端缓冲与拖拽/滚动缓存都不该跨会话残留。
+            // 停用即卸载：终端缓冲与拖拽/滚动缓存都不该跨会话残留，
+            // 插件名下所有子窗口必须立刻关闭（不留悬空窗口）。
             self.clear_plugin_push_cache(plugin_id);
+            self.close_windows_for(plugin_id, cx);
         }
         if let Err(error) = self.app_state.update(cx, |state, cx| {
             state.set_plugin_enabled(plugin_id, enabled, cx)
@@ -653,6 +662,9 @@ impl PluginCenter {
     pub fn reload(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
         self.last_error = None;
         self.clear_plugin_push_cache(plugin_id);
+        // 重载会销毁旧实例：旧实例开的窗口必须一起走，否则新实例拿到的
+        // `window_id` 会撞上一个还活着的旧窗口。
+        self.close_windows_for(plugin_id, cx);
         if let Err(error) = self.host.reload(plugin_id) {
             self.last_error = Some(error.to_string());
         }
@@ -675,8 +687,12 @@ impl PluginCenter {
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
         self.last_error = None;
         // 重扫可能换掉插件目录：所有面板缓冲一律作废，避免旧插件复活后
-        // 终端里读到上一次会话的字节。
+        // 终端里读到上一次会话的字节；子窗口同理，一律关闭后重新按需打开。
         self.terminal_output.clear();
+        let known: Vec<String> = self.windows.plugin_ids();
+        for plugin_id in known {
+            self.close_windows_for(&plugin_id, cx);
+        }
         self.host.rescan();
         let settings = self.effective_plugins_settings(cx);
         self.host.apply_enabled(&settings);
@@ -694,6 +710,7 @@ impl PluginCenter {
     pub fn suspend_for_marketplace_install(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
         self.suspended.insert(plugin_id.to_string());
         self.clear_plugin_push_cache(plugin_id);
+        self.close_windows_for(plugin_id, cx);
         if self.host.plugin(plugin_id).is_some() {
             self.host.set_enabled(plugin_id, false);
         }
@@ -719,6 +736,7 @@ impl PluginCenter {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.suspended.insert(plugin_id.to_string());
+        self.close_windows_for(plugin_id, cx);
         if self.host.plugin(plugin_id).is_some() {
             self.host.set_enabled(plugin_id, false);
         }
@@ -807,6 +825,25 @@ impl PluginCenter {
         cx.notify();
     }
 
+    /// 把来自插件子窗口的 UI 事件转交插件（带窗口上下文）。
+    ///
+    /// 与 [`Self::dispatch`] 的唯一区别是事件信封里的 `window_id`：插件据此
+    /// 知道「哪个窗口里的按钮被点了」，主窗口的事件仍然走 `dispatch`。
+    pub fn dispatch_in_window(
+        &mut self,
+        plugin_id: &str,
+        window_id: Option<&str>,
+        event: UiEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.host.dispatch_in_window(plugin_id, window_id, event) {
+            self.last_error = Some(error.to_string());
+        }
+        self.apply_auto_disabled(cx);
+        self.drain_plugin_notifications(cx);
+        cx.notify();
+    }
+
     // -----------------------------------------------------------------------
     // 旁路进程推流（PL-19）
     // -----------------------------------------------------------------------
@@ -840,6 +877,9 @@ impl PluginCenter {
                 melody_plugin_host::PluginPush::HostAction(action) => {
                     self.handle_host_action(action, cx);
                 }
+                melody_plugin_host::PluginPush::Window(request) => {
+                    self.handle_window_request(plugin_id, request, cx);
+                }
                 _ => {}
             }
         }
@@ -847,6 +887,292 @@ impl PluginCenter {
         // 同一次唤醒里可能还夹着 `host:notifications` 的 WASM 侧入队。
         self.drain_plugin_notifications(cx);
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // 插件子窗口（open_window / update_window / close_window）
+    // -----------------------------------------------------------------------
+
+    /// 处理一次子窗口请求。
+    ///
+    /// 校验与真正的窗口操作都在渲染线程上完成（`PluginWindowManager` 是唯一
+    /// 持有句柄的地方）。结果经 `respond_host_action` 回填；插件没给
+    /// `request_id` 时只记日志。
+    fn handle_window_request(
+        &mut self,
+        plugin_id: &str,
+        request: melody_plugin_host::WindowRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = match &request.action {
+            melody_plugin_host::WindowAction::Open(spec) => {
+                self.open_plugin_window(plugin_id, spec, cx)
+            }
+            melody_plugin_host::WindowAction::Update(update) => {
+                self.update_plugin_window(plugin_id, update, cx)
+            }
+            melody_plugin_host::WindowAction::Close(close) => {
+                self.close_plugin_window(plugin_id, &close.window_id, cx)
+            }
+        };
+        if let Some(request_id) = request.request_id {
+            let (ok, error) = (outcome.is_ok(), outcome.error());
+            if let Err(error) = self
+                .host
+                .respond_host_action(plugin_id, request_id, ok, None, error)
+            {
+                tracing::warn!(plugin = %plugin_id, %error, "回填窗口请求结果失败");
+            }
+        } else if let Some(reason) = outcome.error() {
+            tracing::warn!(plugin = %plugin_id, %reason, "插件窗口请求被拒绝");
+        }
+    }
+
+    /// 打开（或聚焦）一个子窗口。
+    ///
+    /// 同一 `window_id` 已经存在时不再开新窗口：把内容更新进已有窗口并聚焦，
+    /// 这既符合「幂等 open」的直觉，也堵住了插件用重复 open 刷屏的路径。
+    fn open_plugin_window(
+        &mut self,
+        plugin_id: &str,
+        spec: &melody_plugin_api::WindowSpec,
+        cx: &mut Context<Self>,
+    ) -> crate::plugins::window_manager::WindowOutcome {
+        use crate::plugins::window_manager::WindowOutcome;
+
+        let Ok(spec) = spec.clone().normalized() else {
+            return WindowOutcome::Rejected("窗口参数非法".to_string());
+        };
+        // 重复 open = 聚焦 + 更新，不开第二个窗口。
+        if self.windows.contains(plugin_id, &spec.window_id) {
+            let outcome = self
+                .windows
+                .update_view(plugin_id, &spec.window_id, spec.view.clone());
+            if outcome.is_ok() {
+                if let Some(handle) = self.windows.handle_of(plugin_id, &spec.window_id) {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                        window.refresh();
+                    });
+                }
+                // 窗口根视图订阅了插件中心：通知它才会重绘成新树。
+                cx.notify();
+            }
+            return outcome;
+        }
+        // 先登记再开窗：开窗失败时把登记回滚，避免留下「有记录没窗口」。
+        let registered = self.windows.register(plugin_id, &spec);
+        if !registered.is_ok() {
+            return registered;
+        }
+        match self.spawn_plugin_window(plugin_id, &spec, cx) {
+            Ok(handle) => {
+                self.windows
+                    .attach_handle(plugin_id, &spec.window_id, handle);
+                WindowOutcome::Opened
+            }
+            Err(error) => {
+                // 开窗失败：回滚登记，避免留下「有记录没窗口」。
+                let _ = self.windows.take(plugin_id, &spec.window_id);
+                WindowOutcome::Rejected(error)
+            }
+        }
+    }
+
+    /// 更新子窗口内容（整树或补丁）。
+    fn update_plugin_window(
+        &mut self,
+        plugin_id: &str,
+        update: &melody_plugin_api::WindowUpdate,
+        cx: &mut Context<Self>,
+    ) -> crate::plugins::window_manager::WindowOutcome {
+        use crate::plugins::window_manager::WindowOutcome;
+
+        if let Err(error) = update.validate() {
+            return WindowOutcome::Rejected(error.to_string());
+        }
+        let outcome = match (&update.view, &update.patches) {
+            (Some(view), _) => self
+                .windows
+                .update_view(plugin_id, &update.window_id, view.clone()),
+            (None, Some(patches)) => self
+                .windows
+                .patch_view(plugin_id, &update.window_id, patches),
+            (None, None) => WindowOutcome::Rejected("update_window 缺少内容".to_string()),
+        };
+        // 内容变了就刷新窗口（句柄失效时静默忽略：窗口可能刚被用户关掉）。
+        if outcome.is_ok() {
+            if let Some(handle) = self.windows.handle_of(plugin_id, &update.window_id) {
+                let _ = handle.update(cx, |_, window, _| window.refresh());
+            }
+            cx.notify();
+        }
+        outcome
+    }
+
+    /// 关闭一个子窗口（插件主动请求）。
+    fn close_plugin_window(
+        &mut self,
+        plugin_id: &str,
+        window_id: &str,
+        cx: &mut Context<Self>,
+    ) -> crate::plugins::window_manager::WindowOutcome {
+        use crate::plugins::window_manager::WindowOutcome;
+
+        self.window_closed_subs
+            .remove(&(plugin_id.to_string(), window_id.to_string()));
+        let Some((_, handle)) = self.windows.take(plugin_id, window_id) else {
+            return WindowOutcome::Rejected(format!("窗口 `{window_id}` 不存在"));
+        };
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        WindowOutcome::Closed
+    }
+
+    /// 真正创建一个 GPUI 窗口并把内容交给 [`PluginWindowView`] 渲染。
+    fn spawn_plugin_window(
+        &mut self,
+        plugin_id: &str,
+        spec: &melody_plugin_api::WindowSpec,
+        cx: &mut Context<Self>,
+    ) -> Result<AnyWindowHandle, String> {
+        use melody_plugin_api::{
+            MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+        };
+
+        let width = spec
+            .width_or_default()
+            .clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+        let height = spec
+            .height_or_default()
+            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        // 以主显示器的可见区域中心摆放，多窗口时按已有窗口数错开一点，
+        // 避免插件一口气开三个窗口时完全重叠。`register` 已经把这个新窗口
+        // 记进表里，因此要减 1 才是「之前已有几个」。
+        let offset = (self.windows.count_for(plugin_id).saturating_sub(1) as f32) * 28.0;
+        let (origin_x, origin_y) = cx
+            .primary_display()
+            .map(|display| {
+                let bounds = display.visible_bounds();
+                let x = bounds.origin.x + (bounds.size.width - px(width)) / 2.0 + px(offset);
+                let y = bounds.origin.y + (bounds.size.height - px(height)) / 2.0 + px(offset);
+                (x, y)
+            })
+            .unwrap_or_else(|| (px(120.) + px(offset), px(120.) + px(offset)));
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(origin_x, origin_y),
+                size: size(px(width), px(height)),
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(spec.title.clone().into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            focus: true,
+            show: true,
+            // 置顶浮窗用 `Floating`（在父窗口之上），普通子窗口用 `Normal`。
+            kind: if spec.floating {
+                WindowKind::Floating
+            } else {
+                WindowKind::Normal
+            },
+            is_resizable: true,
+            is_minimizable: true,
+            window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+            window_background: WindowBackgroundAppearance::Opaque,
+            ..WindowOptions::default()
+        };
+
+        let center = cx.entity();
+        let plugin_id_owned = plugin_id.to_string();
+        let window_id_owned = spec.window_id.clone();
+        let handle = cx
+            .open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    PluginWindowView::new(
+                        plugin_id_owned.clone(),
+                        window_id_owned.clone(),
+                        center.clone(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .map_err(|error| format!("打开插件窗口失败：{error}"))?;
+
+        // 用户点关闭按钮时：登记一条「待通知插件」，并清掉宿主侧句柄。
+        // 订阅随窗口登记一起保存，窗口回收时一并释放。
+        let closed_center = cx.entity();
+        let closed_plugin = plugin_id.to_string();
+        let closed_window = spec.window_id.clone();
+        let closed_handle = handle.window_id();
+        let subscription = cx.on_window_closed(move |cx, closed_id| {
+            if closed_id != closed_handle {
+                return;
+            }
+            closed_center.update(cx, |center, _| {
+                center.windows.detach_handle(&closed_plugin, &closed_window);
+                center
+                    .windows
+                    .note_user_closed(&closed_plugin, &closed_window);
+            });
+        });
+        self.window_closed_subs.insert(
+            (plugin_id.to_string(), spec.window_id.clone()),
+            subscription,
+        );
+
+        Ok(handle.into())
+    }
+
+    /// 把「用户关闭了子窗口」的通知派发给插件，并清掉记账。
+    ///
+    /// 由壳层每帧调用一次；插件收到 [`UiEvent::WindowClosed`] 后应把该
+    /// `window_id` 当成已不存在。
+    pub fn flush_closed_windows(&mut self, _cx: &mut Context<Self>) {
+        let closed = self.windows.drain_user_closed();
+        for (plugin_id, window_id) in closed {
+            self.window_closed_subs
+                .remove(&(plugin_id.clone(), window_id.clone()));
+            self.windows.take(&plugin_id, &window_id);
+            if let Err(error) = self.host.dispatch(
+                &plugin_id,
+                UiEvent::WindowClosed {
+                    window_id: window_id.clone(),
+                },
+            ) {
+                tracing::warn!(plugin = %plugin_id, %window_id, %error, "派发窗口关闭事件失败");
+            }
+        }
+    }
+
+    /// 某个插件当前打开的子窗口数（诊断 / 测试）。
+    #[allow(dead_code)]
+    pub fn window_count_for(&self, plugin_id: &str) -> usize {
+        self.windows.count_for(plugin_id)
+    }
+
+    /// 关闭某个插件名下的全部子窗口（停用 / 重载 / 卸载 / 故障时调用）。
+    ///
+    /// 先摘登记再关窗口：即使 `remove_window` 因为窗口已销毁而失败，也不会
+    /// 留下「有登记没窗口」的幽灵条目。
+    fn close_windows_for(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        self.window_closed_subs
+            .retain(|(owner, _), _| owner != plugin_id);
+        let windows = self.windows.take_all_for(plugin_id);
+        for (window, handle) in windows {
+            if let Some(handle) = handle {
+                let _ = handle.update(cx, |_, window_ref, _| window_ref.remove_window());
+            }
+            tracing::debug!(
+                plugin = %plugin_id,
+                window = %window.window_id,
+                "插件停用，已关闭其子窗口"
+            );
+        }
     }
 
     /// 执行插件请求的宿主动作（剪贴板 / 原生选择器 / 动态授权目录）。
@@ -1014,7 +1340,24 @@ impl PluginCenter {
 
     /// 连续故障自动停用：把 `enabled = false` 写回配置并提示用户。
     fn apply_auto_disabled(&mut self, cx: &mut Context<Self>) {
+        // 单次故障（`Faulted`）与连续故障自动停用一样，都不该留着插件窗口：
+        // 窗口内容已经是死的，留着只会让用户对着一个不响应的空壳点。
+        let faulted: Vec<String> = self
+            .windows
+            .plugin_ids()
+            .into_iter()
+            .filter(|plugin_id| {
+                matches!(
+                    self.host.status(plugin_id),
+                    Some(PluginStatus::Faulted { .. }) | Some(PluginStatus::Disabled)
+                )
+            })
+            .collect();
+        for plugin_id in faulted {
+            self.close_windows_for(&plugin_id, cx);
+        }
         for plugin_id in self.host.take_auto_disabled() {
+            self.close_windows_for(&plugin_id, cx);
             self.last_error = Some(format!("插件 `{plugin_id}` 连续故障，已自动停用"));
             if let Err(error) = self.app_state.update(cx, |state, cx| {
                 state.set_plugin_enabled(&plugin_id, false, cx)
@@ -1027,6 +1370,10 @@ impl PluginCenter {
     /// 应用退出：回收全部插件进程（sidecar 进程组不会成为孤儿）。
     pub fn stop_all(&mut self, cx: &mut Context<Self>) {
         self.host.stop_all();
+        let known: Vec<String> = self.windows.plugin_ids();
+        for plugin_id in known {
+            self.close_windows_for(&plugin_id, cx);
+        }
         self.terminal_output.clear();
         self.picked_dirs.clear();
         cx.notify();
@@ -2010,6 +2357,205 @@ fn flush_widget_terminal_outbox<T: 'static>(
             }
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// 插件子窗口
+// ---------------------------------------------------------------------------
+
+/// 插件子窗口的根视图。
+///
+/// 与 [`PluginPageView`] 共用同一套渲染器、控件缓存与事件回传路径，区别只有
+/// 两点：内容取自窗口自己的 `window_id`（不是插件的页面视图），以及所有回传
+/// 事件都带上窗口上下文（[`PluginCenter::dispatch_in_window`]）。
+///
+/// 窗口内容是**快照式**的：插件通过 `update_window` 推新树，宿主在这里读到
+/// 最新一份再渲染；没有推流时窗口停在自己的状态上，零轮询。
+pub struct PluginWindowView {
+    plugin_id: String,
+    window_id: String,
+    center: Entity<PluginCenter>,
+    registry: WidgetRegistry,
+    cache: PluginInputCache,
+    /// 上一次渲染时的插件中心代次（启停 / 重载 / 重扫会 bump）。
+    last_revision: u64,
+    _center_observation: Subscription,
+}
+
+impl PluginWindowView {
+    /// 构造子窗口根视图。
+    pub fn new(
+        plugin_id: impl Into<String>,
+        window_id: impl Into<String>,
+        center: Entity<PluginCenter>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let registry = center.read(cx).registry().clone();
+        let observation = cx.observe(&center, |_, _, cx| cx.notify());
+        let plugin_id = plugin_id.into();
+        Self {
+            cache: PluginInputCache::new(center.clone(), plugin_id.clone()),
+            plugin_id,
+            window_id: window_id.into(),
+            center,
+            registry,
+            last_revision: 0,
+            _center_observation: observation,
+        }
+    }
+
+    /// 事件回传闭包：带上窗口上下文。
+    fn emitter(&self) -> ViewEventHandler {
+        let center = self.center.clone();
+        let plugin_id = self.plugin_id.clone();
+        let window_id = self.window_id.clone();
+        Rc::new(move |event, _window, cx| {
+            center.update(cx, |center, cx| {
+                center.dispatch_in_window(&plugin_id, Some(&window_id), event, cx)
+            });
+        })
+    }
+}
+
+impl PluginViewHost for PluginWindowView {
+    fn input_entity(
+        &mut self,
+        node_id: &str,
+        seed: InputSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<InputState> {
+        self.cache.input_entity(node_id, seed, window, cx)
+    }
+
+    fn textarea_entity(
+        &mut self,
+        node_id: &str,
+        seed: InputSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TextareaState> {
+        self.cache.textarea_entity(node_id, seed, window, cx)
+    }
+
+    fn select_entity(
+        &mut self,
+        node_id: &str,
+        options: &[ViewSelectOption],
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SelectState<SearchableVec<PluginSelectItem>>> {
+        self.cache
+            .select_entity(node_id, options, selected, window, cx)
+    }
+
+    fn slider_entity(
+        &mut self,
+        node_id: &str,
+        seed: SliderSeed,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<SliderState> {
+        self.cache.slider_entity(node_id, seed, window, cx)
+    }
+
+    fn mention_entity(
+        &mut self,
+        node_id: &str,
+        seed: MentionSeed<'_>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> MentionEntry {
+        self.cache.mention_entity(node_id, seed, window, cx)
+    }
+
+    fn scope_key(&self, key: &str) -> String {
+        // 同一插件的多个窗口各自独立缓存：`window_id` 进键，输入框不串味。
+        format!("{}:{}:{key}", self.plugin_id, self.window_id)
+    }
+
+    fn view_state_mut(&mut self) -> Option<&mut PluginViewState> {
+        Some(&mut self.cache.view_state)
+    }
+
+    fn resolve_image(&mut self, src: &str, cx: &App) -> Result<PathBuf, String> {
+        self.cache.resolve_image(cx, src)
+    }
+
+    fn widget_state(&mut self) -> Option<crate::plugins::widgets::WidgetRuntimeHandle> {
+        Some(self.cache.view_state.widgets())
+    }
+
+    fn presence_frame(
+        &mut self,
+        node_id: &str,
+        visible: bool,
+        motion_enabled: bool,
+        now: Instant,
+    ) -> PresenceFrame {
+        let key = format!("{}:{}:{node_id}", self.plugin_id, self.window_id);
+        self.cache
+            .view_state
+            .presence_frame(&key, visible, motion_enabled, now)
+    }
+
+    fn transition_generation(&mut self, path: &str, key: &str) -> u64 {
+        let scoped = format!("{}:{}:{path}", self.plugin_id, self.window_id);
+        self.cache.view_state.transition_generation(&scoped, key)
+    }
+
+    fn begin_view_frame(&mut self) {
+        self.cache.view_state.begin_frame();
+    }
+
+    fn end_view_frame(&mut self) {
+        self.cache.view_state.end_frame();
+    }
+}
+
+impl Render for PluginWindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (view, revision, motion_enabled) = {
+            let center = self.center.read(cx);
+            let view = center
+                .windows
+                .get(&self.plugin_id, &self.window_id)
+                .map(|window| window.view.clone());
+            (view, center.revision(), !center.reduce_motion(cx))
+        };
+        if revision != self.last_revision {
+            self.cache.clear_view_cache();
+            self.last_revision = revision;
+        }
+        let palette = palette_from_app(cx);
+        // 窗口登记已被回收（插件停用 / 崩溃 / 被宿主关掉）：显示占位而不是
+        // 空白。真正的窗口关闭由 `PluginCenter` 负责，这里不重复 `remove_window`。
+        let Some(view) = view else {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    gpui_kit::component::label::Label::new("窗口已关闭").text_color(palette.muted),
+                )
+                .into_any_element();
+        };
+        let registry = self.registry.clone();
+        let ctx = crate::plugins::renderer::context_for(
+            palette,
+            &registry,
+            motion_enabled,
+            self.emitter(),
+        );
+        v_flex()
+            .size_full()
+            .p(px(16.))
+            .bg(palette.surface)
+            .child(render_view(&view, &ctx, self, window, cx))
+            .into_any_element()
+    }
 }
 
 // ---------------------------------------------------------------------------

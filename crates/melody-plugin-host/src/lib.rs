@@ -34,7 +34,7 @@ pub mod wasm_runtime;
 
 pub use backend::{
     BackendRequestKind, HostActionRequest, PathPickMode, PluginBackend, PluginPush,
-    PluginRequestOutcome, QueuedPluginNotification, WakeCallback,
+    PluginRequestOutcome, QueuedPluginNotification, WakeCallback, WindowAction, WindowRequest,
 };
 pub use composite_backend::{CompositePluginBackend, COMPOSITE_BACKEND_KIND};
 pub use error::{HostApiError, PluginHostError, PluginStatus};

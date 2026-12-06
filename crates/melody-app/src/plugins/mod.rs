@@ -20,6 +20,7 @@
 //!   `.svg`·`.png` / 市场远程图标 + 后台缓存）；
 //! - [`market_detail`]：插件市场的分页切片与插件详情页（懒加载仓库 README）。
 
+pub mod drop_target;
 pub mod hub;
 pub mod icon_asset;
 pub mod install_queue;
@@ -33,3 +34,4 @@ pub mod split_view;
 pub mod tabs_bar;
 pub mod virtual_list;
 pub mod widgets;
+pub mod window_manager;

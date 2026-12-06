@@ -16,13 +16,16 @@ pub mod patch;
 pub mod permission;
 pub mod settings;
 pub mod view;
+pub mod window;
 
 /// 当前插件协议版本。
 ///
 /// 后续出现破坏性协议变更时递增；宿主可据此拒绝过旧/过新的插件包。
 pub const PROTOCOL_VERSION: u32 = 1;
 
-pub use event::{UiEvent, UiEventError, MAX_WIDGET_PAYLOAD_BYTES};
+pub use event::{
+    UiEvent, UiEventError, MAX_DROPPED_PATHS, MAX_DROPPED_PATH_LEN, MAX_WIDGET_PAYLOAD_BYTES,
+};
 pub use manifest::{
     is_custom_icon_path, is_safe_relative_path, is_valid_bus_rule, is_valid_method_name,
     is_valid_plugin_id, is_valid_sidecar_key, is_valid_version, CapabilitySpec, ManifestError,
@@ -51,4 +54,9 @@ pub use view::{
     MAX_PAGE_SHORTCUTS, MAX_PAGINATION_PAGES, MAX_TABLE_CELL_LEN, MAX_TABLE_COLUMNS,
     MAX_TABLE_ROWS, MAX_TEXT_LEN, MAX_TREE_DEPTH, MAX_VIEW_DEPTH, MAX_VIEW_SELECT_OPTIONS,
     MAX_VIRTUAL_LIST_CHILDREN, MAX_WIDGET_PROPS_BYTES,
+};
+pub use window::{
+    WindowClose, WindowError, WindowSpec, WindowUpdate, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, MAX_PLUGIN_WINDOWS, MAX_WINDOW_HEIGHT, MAX_WINDOW_TITLE_LEN,
+    MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };

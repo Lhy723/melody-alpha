@@ -245,6 +245,7 @@ pub fn mention_input(
         suggestions,
         submit_on_enter,
         busy,
+        accept_drops: true,
     }
 }
 
@@ -256,6 +257,7 @@ pub fn page(sidebar: Option<ViewNode>, content: ViewNode) -> ViewNode {
     ViewNode::Page {
         shortcuts: Vec::new(),
         sidebar: sidebar.map(Box::new),
+        drop_target: None,
         content: Box::new(content),
     }
 }
@@ -269,6 +271,7 @@ pub fn page_with_shortcuts(
     ViewNode::Page {
         shortcuts,
         sidebar: sidebar.map(Box::new),
+        drop_target: None,
         content: Box::new(content),
     }
 }
@@ -290,6 +293,7 @@ pub fn context_menu_box(
         border: None,
         max_width: None,
         clickable: false,
+        accept_drops: false,
         child: Box::new(child),
     }
 }
@@ -475,6 +479,7 @@ pub fn container(padding: Spacing, radius: RadiusToken, child: ViewNode) -> View
         border: None,
         max_width: None,
         clickable: false,
+        accept_drops: false,
         child: Box::new(child),
     }
 }
@@ -495,7 +500,45 @@ pub fn clickable_box(
         border: None,
         max_width: None,
         clickable: true,
+        accept_drops: false,
         child: Box::new(child),
+    }
+}
+
+/// 接收文件拖放的容器（拖入回传 `UiEvent::FilesDropped`）。
+///
+/// `id` 同时是拖放事件的 `target_id`，因此必须全局唯一。
+pub fn drop_box(
+    id: impl Into<String>,
+    padding: Spacing,
+    radius: RadiusToken,
+    child: ViewNode,
+) -> ViewNode {
+    ViewNode::Box {
+        context_menu: Vec::new(),
+        id: Some(id.into()),
+        padding,
+        radius,
+        background: None,
+        border: None,
+        max_width: None,
+        clickable: false,
+        accept_drops: true,
+        child: Box::new(child),
+    }
+}
+
+/// 接收整页文件拖放的页面布局（拖入回传 `UiEvent::FilesDropped`）。
+pub fn page_with_drops(
+    drop_target: impl Into<String>,
+    sidebar: Option<ViewNode>,
+    content: ViewNode,
+) -> ViewNode {
+    ViewNode::Page {
+        shortcuts: Vec::new(),
+        sidebar: sidebar.map(Box::new),
+        drop_target: Some(drop_target.into()),
+        content: Box::new(content),
     }
 }
 
@@ -1259,7 +1302,9 @@ mod tests {
                 suggestions,
                 submit_on_enter,
                 busy,
+                accept_drops,
             } => {
+                assert!(accept_drops, "MentionInput 默认接收文件拖放");
                 assert_eq!(id, "composer");
                 assert_eq!(value, "hi");
                 assert!(placeholder.is_none());

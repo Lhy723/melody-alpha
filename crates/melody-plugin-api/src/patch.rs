@@ -595,6 +595,7 @@ mod tests {
             border: None,
             max_width: None,
             clickable: false,
+            accept_drops: false,
             child: Box::new(ViewNode::text("内容")),
         };
         let error = failure(apply_patches(
@@ -821,6 +822,7 @@ mod tests {
                     }],
                     submit_on_enter: true,
                     busy: false,
+                    accept_drops: true,
                 },
             ],
         };
