@@ -4,9 +4,10 @@
 //! （自定义 `TextStyle`、树形结构、裸 `DrawCmd`）时直接构造 `ViewNode` 即可。
 
 use melody_plugin_api::{
-    AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ControlSize, DrawCmd, ListItem,
-    RadiusToken, Spacing, SplitDirection, StackAlign, StackJustify, TabSpec, TextSize, TextStyle,
-    TextWeight, TransitionKind, TreeNode, ViewNode, ViewSelectOption,
+    AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ContextMenuItem, ControlSize, DrawCmd,
+    ImageFit, ListItem, RadiusToken, ShortcutSpec, Spacing, SplitDirection, StackAlign,
+    StackJustify, TabSpec, TextSize, TextStyle, TextWeight, TransitionKind, TreeNode, ViewNode,
+    ViewSelectOption,
 };
 
 /// 正文文本。
@@ -17,6 +18,7 @@ pub fn text(content: impl Into<String>) -> ViewNode {
 /// 次要说明文本（`muted` + `sm`）。
 pub fn muted(content: impl Into<String>) -> ViewNode {
     ViewNode::Text {
+        id: None,
         content: content.into(),
         style: TextStyle {
             color: ColorToken::Muted,
@@ -29,6 +31,7 @@ pub fn muted(content: impl Into<String>) -> ViewNode {
 /// 错误 / 失败提示（`danger`）。
 pub fn error_text(content: impl Into<String>) -> ViewNode {
     ViewNode::Text {
+        id: None,
         content: content.into(),
         style: TextStyle {
             color: ColorToken::Danger,
@@ -41,6 +44,7 @@ pub fn error_text(content: impl Into<String>) -> ViewNode {
 /// 页面标题。
 pub fn heading(content: impl Into<String>) -> ViewNode {
     ViewNode::Text {
+        id: None,
         content: content.into(),
         style: TextStyle {
             size: TextSize::Title,
@@ -53,6 +57,7 @@ pub fn heading(content: impl Into<String>) -> ViewNode {
 /// 章节标题（`lg` + 中等字重）。
 pub fn section(content: impl Into<String>) -> ViewNode {
     ViewNode::Text {
+        id: None,
         content: content.into(),
         style: TextStyle {
             size: TextSize::Lg,
@@ -249,8 +254,73 @@ pub fn mention_input(
 /// 传 `None` 时宿主自动隐藏中间侧栏，让主内容区铺满 Icon Rail 右侧。
 pub fn page(sidebar: Option<ViewNode>, content: ViewNode) -> ViewNode {
     ViewNode::Page {
+        shortcuts: Vec::new(),
         sidebar: sidebar.map(Box::new),
         content: Box::new(content),
+    }
+}
+
+/// 页面布局 + 页面级快捷键。
+pub fn page_with_shortcuts(
+    sidebar: Option<ViewNode>,
+    shortcuts: Vec<ShortcutSpec>,
+    content: ViewNode,
+) -> ViewNode {
+    ViewNode::Page {
+        shortcuts,
+        sidebar: sidebar.map(Box::new),
+        content: Box::new(content),
+    }
+}
+
+/// 带右键菜单的容器。
+pub fn context_menu_box(
+    id: impl Into<String>,
+    menu: Vec<ContextMenuItem>,
+    padding: Spacing,
+    radius: RadiusToken,
+    child: ViewNode,
+) -> ViewNode {
+    ViewNode::Box {
+        context_menu: menu,
+        id: Some(id.into()),
+        padding,
+        radius,
+        background: None,
+        border: None,
+        max_width: None,
+        clickable: false,
+        child: Box::new(child),
+    }
+}
+
+/// 可编辑代码视图（带行号 / 高亮，文本上限 256 KiB 字符）。
+pub fn code_editor(
+    id: impl Into<String>,
+    value: impl Into<String>,
+    language: Option<&str>,
+    read_only: bool,
+) -> ViewNode {
+    ViewNode::CodeEditor {
+        id: id.into(),
+        value: value.into(),
+        language: language.map(str::to_string),
+        read_only,
+        rows: 12,
+        line_numbers: true,
+    }
+}
+
+/// 图片（`src` 只接受 `plugin:` / `file:` 前缀）。
+pub fn image(src: impl Into<String>, alt: Option<&str>) -> ViewNode {
+    ViewNode::Image {
+        id: None,
+        src: src.into(),
+        alt: alt.map(str::to_string),
+        width: None,
+        height: None,
+        fit: ImageFit::Contain,
+        radius: RadiusToken::default(),
     }
 }
 
@@ -397,6 +467,7 @@ pub fn grid(columns: u8, gap: Spacing, children: Vec<ViewNode>) -> ViewNode {
 /// 需要背景色 / 描边 / 最大宽度时直接构造 [`ViewNode::Box`]。
 pub fn container(padding: Spacing, radius: RadiusToken, child: ViewNode) -> ViewNode {
     ViewNode::Box {
+        context_menu: Vec::new(),
         id: None,
         padding,
         radius,
@@ -416,6 +487,7 @@ pub fn clickable_box(
     child: ViewNode,
 ) -> ViewNode {
     ViewNode::Box {
+        context_menu: Vec::new(),
         id: Some(id.into()),
         padding,
         radius,
@@ -752,7 +824,9 @@ mod tests {
                     collect_ids(&item.content, ids);
                 }
             }
-            ViewNode::Page { sidebar, content } => {
+            ViewNode::Page {
+                sidebar, content, ..
+            } => {
                 if let Some(sidebar) = sidebar {
                     collect_ids(sidebar, ids);
                 }

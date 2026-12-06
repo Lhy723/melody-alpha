@@ -41,8 +41,8 @@ use crate::{
     http::{domain_allowed, HttpJob, HttpRequest, HttpRuntime},
     kv::KvStore,
     notifications::{
-        NotificationSink, PluginNotification, MAX_NOTIFICATION_BODY_LEN,
-        MAX_NOTIFICATION_SUBTITLE_LEN, MAX_NOTIFICATION_TITLE_LEN,
+        NotificationSink, PluginNotification, MAX_NOTIFICATION_ACTION_ID_LEN,
+        MAX_NOTIFICATION_BODY_LEN, MAX_NOTIFICATION_SUBTITLE_LEN, MAX_NOTIFICATION_TITLE_LEN,
     },
 };
 
@@ -484,6 +484,9 @@ impl HostApi {
                     subtitle,
                     body: parsed.body,
                     silent: parsed.silent,
+                    action_id: parsed.action_id.filter(|id| {
+                        !id.is_empty() && id.chars().count() <= MAX_NOTIFICATION_ACTION_ID_LEN
+                    }),
                 });
                 Ok(json!({ "queued": true }))
             }
@@ -628,6 +631,8 @@ struct NotificationCall {
     subtitle: Option<String>,
     #[serde(default)]
     silent: bool,
+    #[serde(default)]
+    action_id: Option<String>,
 }
 
 #[derive(Deserialize)]

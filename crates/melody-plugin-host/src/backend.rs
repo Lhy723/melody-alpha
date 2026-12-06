@@ -40,6 +40,102 @@ pub enum PluginPush {
     },
     /// 插件请求发一条系统通知。
     Notification(QueuedPluginNotification),
+    /// 一次异步请求的结局（启动 / 渲染 / 事件 / 设置变更）。
+    ///
+    /// 宿主把请求投进后端后立刻返回；结果（成功视图或失败原因）在渲染线程上
+    /// 通过这条推流到达，因此 UI 永远不会阻塞在插件 IO 上。
+    RequestSettled(PluginRequestOutcome),
+    /// 插件 / 传输层故障（`fault` 帧、协议错误、进程退出、请求超时）。
+    Fault {
+        /// 面向用户的中文原因。
+        reason: String,
+    },
+    /// 插件请求宿主执行一个原生动作（剪贴板 / 文件选择器 / 动态授权目录）。
+    HostAction(HostActionRequest),
+}
+
+/// 异步请求的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendRequestKind {
+    /// 启动。
+    Start,
+    /// 整树渲染。
+    Render,
+    /// UI 事件分发。
+    Dispatch,
+    /// 设置变更。
+    SettingsChanged,
+    /// 跨插件能力调用（`invoke`）。
+    Invoke,
+}
+
+impl BackendRequestKind {
+    /// 稳定标识（日志 / 错误信息用）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Render => "render",
+            Self::Dispatch => "dispatch",
+            Self::SettingsChanged => "settings_changed",
+            Self::Invoke => "invoke",
+        }
+    }
+}
+
+/// 一次异步请求的结局。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginRequestOutcome {
+    /// 请求种类。
+    pub request: BackendRequestKind,
+    /// 请求 id（后端内部单调递增；诊断用）。
+    pub request_id: u64,
+    /// 是否成功。
+    pub ok: bool,
+    /// 失败原因（`ok == false` 时必填）。
+    pub error: Option<String>,
+    /// 成功时的视图（`render` 必有；`dispatch` / `settings_changed` 可无）。
+    pub view: Option<ViewNode>,
+}
+
+/// 原生选择器的选择模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathPickMode {
+    /// 选择文件。
+    File,
+    /// 选择目录。
+    Directory,
+}
+
+/// 插件请求宿主执行的原生动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostActionRequest {
+    /// 写入系统剪贴板。
+    ClipboardWrite {
+        /// 发起插件 id。
+        plugin_id: String,
+        /// 文本内容（已按上限截断）。
+        text: String,
+    },
+    /// 打开原生文件 / 目录选择器，结果通过 `host_action_result` 帧回填。
+    PickPath {
+        /// 发起插件 id。
+        plugin_id: String,
+        /// 请求 id（回填时原样带回）。
+        request_id: u64,
+        /// 选择模式。
+        mode: PathPickMode,
+        /// 面板标题（可选）。
+        title: Option<String>,
+    },
+    /// 把用户刚刚选定的目录动态加入授权目录。
+    AuthorizeDir {
+        /// 发起插件 id。
+        plugin_id: String,
+        /// 请求 id（回填时原样带回）。
+        request_id: u64,
+        /// 目录绝对路径。
+        path: String,
+    },
 }
 
 /// 通知队列里的条目。
@@ -161,4 +257,72 @@ pub trait PluginBackend {
     ) -> Result<(), PluginHostError> {
         Ok(())
     }
+
+    /// 后端是否支持异步请求（请求入队即返回，结果走推流）。
+    ///
+    /// 只有 sidecar 后端返回 `true`：WASM 调用在进程内执行、天然有 fuel 与
+    /// 墙钟预算，宿主继续走同步路径；sidecar 是真实 IO，必须异步。
+    fn supports_async_requests(&self) -> bool {
+        false
+    }
+
+    /// 异步启动：投递请求后立刻返回，结局是
+    /// [`PluginPush::RequestSettled`]（`Start`）。
+    fn start_async(
+        &mut self,
+        _plugin: &DiscoveredPlugin,
+        _settings: &SettingsValues,
+        _bus: &Arc<CapabilityBus>,
+    ) -> Result<(), PluginHostError> {
+        Err(PluginHostError::Backend("该后端不支持异步启动".to_string()))
+    }
+
+    /// 异步渲染：结局是 [`PluginPush::RequestSettled`]（`Render`，带整树）。
+    fn render_async(
+        &mut self,
+        _plugin_id: &str,
+        _settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        Err(PluginHostError::Backend("该后端不支持异步渲染".to_string()))
+    }
+
+    /// 异步事件分发：结局是 [`PluginPush::RequestSettled`]（`Dispatch`）。
+    fn dispatch_async(
+        &mut self,
+        _plugin_id: &str,
+        _event: &UiEvent,
+        _settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        Err(PluginHostError::Backend(
+            "该后端不支持异步事件分发".to_string(),
+        ))
+    }
+
+    /// 异步设置变更：结局是 [`PluginPush::RequestSettled`]（`SettingsChanged`）。
+    fn settings_changed_async(
+        &mut self,
+        _plugin_id: &str,
+        _settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
+        Err(PluginHostError::Backend(
+            "该后端不支持异步设置推送".to_string(),
+        ))
+    }
+
+    /// 回填宿主动作结果（原生选择器 / 动态授权目录）。
+    fn respond_host_action(
+        &mut self,
+        _plugin_id: &str,
+        _request_id: u64,
+        _ok: bool,
+        _path: Option<&str>,
+        _error: Option<&str>,
+    ) -> Result<(), PluginHostError> {
+        Err(PluginHostError::Backend(
+            "该后端不支持宿主动作回填".to_string(),
+        ))
+    }
+
+    /// 回收全部运行中的插件（应用退出时调用）。
+    fn stop_all(&mut self) {}
 }

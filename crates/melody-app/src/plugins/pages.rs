@@ -55,6 +55,7 @@ use crate::plugins::renderer::{
     PresenceFrame, SliderSeed, TokenPalette, ViewEventHandler, WidgetRegistry,
 };
 use crate::services::AppServices;
+use melody_plugin_host::{HostActionRequest, PathPickMode};
 
 /// 插件页面的内容内边距。
 const PLUGIN_PAGE_PADDING: Pixels = px(24.);
@@ -373,6 +374,10 @@ pub struct PluginCenter {
     _push_task: Option<Task<()>>,
     /// 终端字节流的接收缓冲（Transient，按面板 id 索引）。
     terminal_output: BTreeMap<String, Vec<u8>>,
+    /// 用户在本次会话里通过原生选择器选过的目录（动态授权只接受这些路径）。
+    picked_dirs: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// 通知点击请求的插件页跳转（壳层在下一帧渲染时消费）。
+    pending_open_plugin: Option<String>,
     _app_state_observation: Subscription,
 }
 
@@ -445,6 +450,8 @@ impl PluginCenter {
             suspended: BTreeSet::new(),
             _push_task: Some(push_task),
             terminal_output: BTreeMap::new(),
+            picked_dirs: BTreeMap::new(),
+            pending_open_plugin: None,
             _app_state_observation: observation,
         };
         // 构造期不直接改 `AppState`（此时 `cx.new` 还没返回）：把「Path 设置项
@@ -459,6 +466,62 @@ impl PluginCenter {
     /// 底层插件管理器（只读）。
     pub fn host(&self) -> &PluginHost {
         &self.host
+    }
+
+    /// 把插件声明的图片 `src` 解析成本地路径。
+    ///
+    /// 安全边界与 `host:fs` 一致：`plugin:` 只能落在插件包内；`file:` 只能
+    /// 落在插件包、配置目录或该插件的授权目录内（`canonicalize` 后再比对，
+    /// 包内软链指向包外同样被拒绝）。文件大小超过
+    /// [`MAX_PLUGIN_IMAGE_BYTES`] 也拒绝，避免一帧解码几百 MB 的图片。
+    pub fn resolve_image_path(&self, plugin_id: &str, src: &str) -> Result<PathBuf, String> {
+        const MAX_PLUGIN_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+        let Some((scheme, rest)) = src.split_once(':') else {
+            return Err("图片地址必须以 plugin: 或 file: 开头".to_string());
+        };
+        let plugin = self
+            .host
+            .plugin(plugin_id)
+            .ok_or_else(|| format!("未找到插件 `{plugin_id}`"))?;
+        let candidate = match scheme {
+            "plugin" => {
+                if !melody_plugin_api::is_safe_relative_path(rest) {
+                    return Err("图片路径不是安全的包内相对路径".to_string());
+                }
+                plugin.package_dir.join(rest)
+            }
+            "file" => PathBuf::from(rest),
+            _ => return Err("图片地址必须以 plugin: 或 file: 开头".to_string()),
+        };
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|error| format!("图片不可读：{}：{error}", candidate.display()))?;
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Ok(root) = std::fs::canonicalize(&plugin.package_dir) {
+            roots.push(root);
+        }
+        if let Ok(root) = std::fs::canonicalize(self.host.config_root()) {
+            roots.push(root);
+        }
+        for root in self.host.authorized_roots(plugin_id) {
+            if let Ok(root) = std::fs::canonicalize(root) {
+                roots.push(root);
+            }
+        }
+        if !roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err("图片路径不在插件包或授权目录内".to_string());
+        }
+        let metadata =
+            std::fs::metadata(&canonical).map_err(|error| format!("读取图片信息失败：{error}"))?;
+        if !metadata.is_file() {
+            return Err("图片路径不是普通文件".to_string());
+        }
+        if metadata.len() > MAX_PLUGIN_IMAGE_BYTES {
+            return Err(format!(
+                "图片过大（{} 字节，上限 {MAX_PLUGIN_IMAGE_BYTES}）",
+                metadata.len()
+            ));
+        }
+        Ok(canonical)
     }
 
     /// 原生高阶组件注册表。
@@ -530,6 +593,7 @@ impl PluginCenter {
             tracing::warn!(plugin = %plugin_id, %error, "插件启停状态写入配置失败");
         }
         self.revision = self.revision.wrapping_add(1);
+        self.apply_auto_disabled(cx);
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -602,6 +666,7 @@ impl PluginCenter {
             self.host.set_enabled(plugin_id, false);
         }
         self.revision = self.revision.wrapping_add(1);
+        self.apply_auto_disabled(cx);
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -616,6 +681,7 @@ impl PluginCenter {
         let settings = self.effective_plugins_settings(cx);
         self.host.apply_enabled(&settings);
         self.revision = self.revision.wrapping_add(1);
+        self.apply_auto_disabled(cx);
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -736,6 +802,7 @@ impl PluginCenter {
         if let Err(error) = self.host.dispatch(plugin_id, event) {
             self.last_error = Some(error.to_string());
         }
+        self.apply_auto_disabled(cx);
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -749,29 +816,219 @@ impl PluginCenter {
     /// 由常驻前台任务在**渲染线程**上调用；`push_bridge` 保证同一插件的连续
     /// 唤醒只排队一次，因此一帧内的多次推流在这里一次处理完。
     pub fn handle_push_wakeup(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
-        let terminal = self.host.drain_push_events(plugin_id);
-        for push in terminal {
-            if let melody_plugin_host::PluginPush::TerminalOutput { pane_id, bytes } = push {
-                if bytes.is_empty() {
-                    continue;
+        let pushes = self.host.drain_push_events(plugin_id);
+        for push in pushes {
+            match push {
+                melody_plugin_host::PluginPush::TerminalOutput { pane_id, bytes } => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    if !pane_belongs_to(plugin_id, &pane_id) {
+                        // 面板 id 不是这个插件报的：拒绝写入，防止跨插件投毒。
+                        tracing::warn!(plugin = %plugin_id, %pane_id, "丢弃归属不符的终端推流");
+                        continue;
+                    }
+                    let buffer = self.terminal_output.entry(pane_id).or_default();
+                    buffer.extend_from_slice(&bytes);
+                    // 终端转录只保留最近 1 MiB：没有终端面板消费时也不无限增长。
+                    const MAX_TERMINAL_BACKLOG: usize = 1024 * 1024;
+                    if buffer.len() > MAX_TERMINAL_BACKLOG {
+                        let overflow = buffer.len() - MAX_TERMINAL_BACKLOG;
+                        buffer.drain(..overflow);
+                    }
                 }
-                if !pane_belongs_to(plugin_id, &pane_id) {
-                    // 面板 id 不是这个插件报的：拒绝写入，防止跨插件投毒。
-                    tracing::warn!(plugin = %plugin_id, %pane_id, "丢弃归属不符的终端推流");
-                    continue;
+                melody_plugin_host::PluginPush::HostAction(action) => {
+                    self.handle_host_action(action, cx);
                 }
-                let buffer = self.terminal_output.entry(pane_id).or_default();
-                buffer.extend_from_slice(&bytes);
-                // 终端转录只保留最近 256 KiB：没有终端面板消费时也不无限增长。
-                const MAX_TERMINAL_BACKLOG: usize = 256 * 1024;
-                if buffer.len() > MAX_TERMINAL_BACKLOG {
-                    let overflow = buffer.len() - MAX_TERMINAL_BACKLOG;
-                    buffer.drain(..overflow);
+                _ => {}
+            }
+        }
+        self.apply_auto_disabled(cx);
+        // 同一次唤醒里可能还夹着 `host:notifications` 的 WASM 侧入队。
+        self.drain_plugin_notifications(cx);
+        cx.notify();
+    }
+
+    /// 执行插件请求的宿主动作（剪贴板 / 原生选择器 / 动态授权目录）。
+    fn handle_host_action(&mut self, action: HostActionRequest, cx: &mut Context<Self>) {
+        match action {
+            HostActionRequest::ClipboardWrite { text, .. } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            HostActionRequest::PickPath {
+                plugin_id,
+                request_id,
+                mode,
+                title,
+            } => {
+                let options = PathPromptOptions {
+                    files: mode == PathPickMode::File,
+                    directories: mode == PathPickMode::Directory,
+                    multiple: false,
+                    prompt: title.map(SharedString::from),
+                };
+                let receiver = cx.prompt_for_paths(options);
+                let center = cx.weak_entity();
+                cx.spawn(async move |_, cx| {
+                    let picked = match receiver.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                        Ok(Ok(None)) => None,
+                        Ok(Err(error)) => {
+                            let _ = center.update(cx, |center, cx| {
+                                center.finish_pick_path(
+                                    &plugin_id,
+                                    request_id,
+                                    mode,
+                                    None,
+                                    Some(error.to_string()),
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                        Err(error) => {
+                            let _ = center.update(cx, |center, cx| {
+                                center.finish_pick_path(
+                                    &plugin_id,
+                                    request_id,
+                                    mode,
+                                    None,
+                                    Some(error.to_string()),
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                    };
+                    let _ = center.update(cx, |center, cx| {
+                        center.finish_pick_path(&plugin_id, request_id, mode, picked, None, cx);
+                    });
+                })
+                .detach();
+            }
+            HostActionRequest::AuthorizeDir {
+                plugin_id,
+                request_id,
+                path,
+            } => {
+                // 只接受「本次会话里用户刚通过原生选择器选过」的目录，并且
+                // 用掉即消费：插件不能拿一个历史路径反复扩大授权面。
+                let allowed = take_picked_dir(
+                    &mut self.picked_dirs,
+                    &plugin_id,
+                    std::path::Path::new(&path),
+                );
+                let result = if allowed {
+                    self.authorize_picked_dir(&plugin_id, std::path::Path::new(&path), cx)
+                } else {
+                    Err("只能授权用户刚刚通过原生选择器选定的目录".to_string())
+                };
+                let (ok, error) = match &result {
+                    Ok(()) => (true, None),
+                    Err(error) => (false, Some(error.clone())),
+                };
+                if let Err(error) = self.host.respond_host_action(
+                    &plugin_id,
+                    request_id,
+                    ok,
+                    result.is_ok().then_some(path.as_str()),
+                    error.as_deref(),
+                ) {
+                    tracing::warn!(plugin = %plugin_id, %error, "回填授权目录结果失败");
                 }
             }
         }
-        // 同一次唤醒里可能还夹着 `host:notifications` 的 WASM 侧入队。
-        self.drain_plugin_notifications(cx);
+    }
+
+    /// 原生选择器返回：记录用户选过的目录、回填路径，目录型选择直接授权。
+    fn finish_pick_path(
+        &mut self,
+        plugin_id: &str,
+        request_id: u64,
+        mode: PathPickMode,
+        picked: Option<PathBuf>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut error = error;
+        let mut path: Option<String> = None;
+        if let Some(picked) = picked {
+            let text = picked.to_string_lossy().to_string();
+            if mode == PathPickMode::Directory {
+                if let Err(reason) = self.authorize_picked_dir(plugin_id, &picked, cx) {
+                    error = Some(reason);
+                } else {
+                    let canonical =
+                        std::fs::canonicalize(&picked).unwrap_or_else(|_| picked.clone());
+                    self.picked_dirs
+                        .entry(plugin_id.to_string())
+                        .or_default()
+                        .insert(canonical);
+                    path = Some(text);
+                }
+            } else {
+                path = Some(text);
+            }
+        } else if error.is_none() {
+            error = Some("已取消选择".to_string());
+        }
+        let ok = path.is_some();
+        if let Err(reason) = self.host.respond_host_action(
+            plugin_id,
+            request_id,
+            ok,
+            path.as_deref(),
+            error.as_deref(),
+        ) {
+            tracing::warn!(plugin = %plugin_id, %reason, "回填选择器结果失败");
+        }
+        cx.notify();
+    }
+
+    /// 把一个用户已选定的目录加入 `authorized_dirs` 并实时推送给运行中的插件。
+    fn authorize_picked_dir(
+        &mut self,
+        plugin_id: &str,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|error| format!("目录不可用：{}：{error}", path.display()))?;
+        if !canonical.is_dir() {
+            return Err("只能授权目录".to_string());
+        }
+        let mut settings = self.app_state.read(cx).plugins_settings().clone();
+        let entry = settings
+            .authorized_dirs
+            .entry(plugin_id.to_string())
+            .or_default();
+        if !entry.iter().any(|existing| existing == &canonical) {
+            entry.push(canonical);
+        }
+        self.app_state
+            .update(cx, |state, cx| state.set_plugins_settings(settings, cx));
+        let synced = self.app_state.read(cx).plugins_settings().clone();
+        self.host.sync_authorized_dirs(&synced);
+        Ok(())
+    }
+
+    /// 连续故障自动停用：把 `enabled = false` 写回配置并提示用户。
+    fn apply_auto_disabled(&mut self, cx: &mut Context<Self>) {
+        for plugin_id in self.host.take_auto_disabled() {
+            self.last_error = Some(format!("插件 `{plugin_id}` 连续故障，已自动停用"));
+            if let Err(error) = self.app_state.update(cx, |state, cx| {
+                state.set_plugin_enabled(&plugin_id, false, cx)
+            }) {
+                tracing::warn!(plugin = %plugin_id, %error, "写回自动停用状态失败");
+            }
+        }
+    }
+
+    /// 应用退出：回收全部插件进程（sidecar 进程组不会成为孤儿）。
+    pub fn stop_all(&mut self, cx: &mut Context<Self>) {
+        self.host.stop_all();
+        self.terminal_output.clear();
+        self.picked_dirs.clear();
         cx.notify();
     }
 
@@ -883,14 +1140,68 @@ impl PluginCenter {
                 item.title,
                 format!("{}\n\n—— {}", item.body, item.plugin_name),
             )
-            .with_silent(item.silent);
+            .with_silent(item.silent)
+            .with_action_id(item.action_id.clone());
             if let Some(subtitle) = item.subtitle {
                 request = request.with_subtitle(subtitle);
             }
+            let on_click = item.action_id.as_ref().map(|action_id| {
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                let center = cx.weak_entity();
+                let plugin_id = item.plugin_id.clone();
+                let action_id = action_id.clone();
+                // 平台点击回调在后台线程：只投递信号，UI 更新回到渲染线程。
+                cx.spawn(async move |_, cx| {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+                    loop {
+                        if rx.try_recv().is_ok() {
+                            let _ = center.update(cx, |center, cx| {
+                                center.notification_clicked(&plugin_id, &action_id, cx)
+                            });
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(250))
+                            .await;
+                    }
+                })
+                .detach();
+                Box::new(move || {
+                    let _ = tx.send(());
+                }) as Box<dyn FnOnce() + Send>
+            });
             notification.update(cx, |controller, cx| {
-                controller.send(settings.clone(), request, false, cx);
+                controller.send_with_click(settings.clone(), request, false, on_click, cx);
             });
         }
+    }
+
+    /// 通知被点击：激活窗口、切到该插件页，并把点击事件派发给插件。
+    pub fn notification_clicked(
+        &mut self,
+        plugin_id: &str,
+        action_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_open_plugin = Some(plugin_id.to_string());
+        if let Err(error) = self.host.dispatch(
+            plugin_id,
+            UiEvent::NotificationClicked {
+                id: action_id.to_string(),
+            },
+        ) {
+            tracing::warn!(plugin = %plugin_id, %error, "派发通知点击事件失败");
+        }
+        self.revision = self.revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// 取走「通知点击要打开的插件页」（壳层渲染时消费一次）。
+    pub fn take_pending_open_plugin(&mut self) -> Option<String> {
+        self.pending_open_plugin.take()
     }
 
     /// 配置被外部整体替换（导入 / 恢复出厂）后按新配置恢复启停。
@@ -954,7 +1265,9 @@ fn summary_of(plugin: &DiscoveredPlugin, settings: &PluginsSettings) -> PluginSu
 /// [`crate::shell::route_has_sidebar`]）。
 pub fn split_page(view: &ViewNode) -> (Option<&ViewNode>, &ViewNode) {
     match view {
-        ViewNode::Page { sidebar, content } => (sidebar.as_deref(), content.as_ref()),
+        ViewNode::Page {
+            sidebar, content, ..
+        } => (sidebar.as_deref(), content.as_ref()),
         other => (None, other),
     }
 }
@@ -989,7 +1302,23 @@ pub struct PluginInputCache {
     /// 显隐 / 过渡 / 分栏 / 虚拟列表的宿主状态（按 `(plugin_id, node_id)` 索引）。
     view_state: PluginViewState,
     subscriptions: Vec<Subscription>,
+    /// 待提交的输入事件（本地状态优先 + 去抖，见 [`Self::schedule_input_dispatch`]）。
+    pending_inputs: Rc<RefCell<HashMap<String, PendingInput>>>,
+    /// 去抖任务句柄：保留引用避免 `Task` 被丢弃即取消；完成的任务在下次入队时清理。
+    debounce_tasks: Rc<RefCell<Vec<Task<()>>>>,
 }
+
+/// 一条等待提交的输入事件。
+#[derive(Clone)]
+struct PendingInput {
+    /// 单调代次：只有最新一次输入允许提交，旧任务自然作废。
+    generation: u64,
+    /// 待提交事件。
+    event: UiEvent,
+}
+
+/// 输入去抖窗口：连续敲键只在停顿后回传一次，失焦 / 回车立即提交。
+const INPUT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(180);
 
 /// 下拉框选项签名：只关心 `value` 与 `label`，用于判断是否需要重建 delegate。
 fn select_signature(options: &[ViewSelectOption]) -> String {
@@ -1011,6 +1340,88 @@ fn same_slider_spec(left: &SliderSeed, right: &SliderSeed) -> bool {
         && (left.step - right.step).abs() < EPSILON
 }
 
+/// 消费一个「用户刚选过」的目录：命中则移除并返回 `true`。
+///
+/// 动态授权（`authorize_dir`）必须经过这道校验：sidecar 是原生进程，能自己
+/// 读到任意路径，但宿主不能因此把任意路径写进 `authorized_dirs` 配置。
+fn take_picked_dir(
+    picked: &mut BTreeMap<String, BTreeSet<PathBuf>>,
+    plugin_id: &str,
+    path: &std::path::Path,
+) -> bool {
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    picked
+        .get_mut(plugin_id)
+        .is_some_and(|dirs| dirs.remove(&canonical))
+}
+
+/// 安排一次去抖提交：本地状态已更新，停顿 [`INPUT_DEBOUNCE`] 后才回传插件。
+///
+/// 代次检查保证只有最后一次输入生效；旧任务自然到期后什么也不做，不需要
+/// 逐个取消。任务句柄保留在缓存里（`Task` 被丢弃即取消），完成的任务在下次
+/// 入队时清理。
+fn schedule_input_dispatch(
+    center: &Entity<PluginCenter>,
+    plugin_id: &str,
+    pending: &Rc<RefCell<HashMap<String, PendingInput>>>,
+    tasks: &Rc<RefCell<Vec<Task<()>>>>,
+    node_id: String,
+    event: UiEvent,
+    cx: &mut App,
+) {
+    let generation = pending
+        .borrow()
+        .get(&node_id)
+        .map(|entry| entry.generation)
+        .unwrap_or(0)
+        .wrapping_add(1);
+    pending
+        .borrow_mut()
+        .insert(node_id.clone(), PendingInput { generation, event });
+    let pending = pending.clone();
+    let center = center.clone();
+    let plugin_id = plugin_id.to_string();
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(INPUT_DEBOUNCE).await;
+        let event = {
+            let mut pending = pending.borrow_mut();
+            match pending.get(&node_id) {
+                Some(entry) if entry.generation == generation => {
+                    pending.remove(&node_id).map(|entry| entry.event)
+                }
+                _ => None,
+            }
+        };
+        if let Some(event) = event {
+            cx.update(|cx| {
+                center.update(cx, |center, cx| center.dispatch(&plugin_id, event, cx));
+            });
+        }
+    });
+    let mut tasks = tasks.borrow_mut();
+    tasks.retain(|task| !task.is_ready());
+    tasks.push(task);
+}
+
+/// 立即提交（失焦 / 回车）：取消该节点的去抖等待，把最新事件直接交给插件。
+fn flush_input_dispatch(
+    center: &Entity<PluginCenter>,
+    plugin_id: &str,
+    pending: &Rc<RefCell<HashMap<String, PendingInput>>>,
+    node_id: &str,
+    cx: &mut App,
+) {
+    let event = pending
+        .borrow_mut()
+        .remove(node_id)
+        .map(|entry| entry.event);
+    if let Some(event) = event {
+        center.update(cx, |center, cx| center.dispatch(plugin_id, event, cx));
+    }
+}
+
 impl PluginInputCache {
     /// 为某个插件绑定一份空缓存。
     pub fn new(center: Entity<PluginCenter>, plugin_id: impl Into<String>) -> Self {
@@ -1028,6 +1439,8 @@ impl PluginInputCache {
             mentions: HashMap::new(),
             view_state: PluginViewState::new(),
             subscriptions: Vec::new(),
+            pending_inputs: Rc::new(RefCell::new(HashMap::new())),
+            debounce_tasks: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -1049,7 +1462,16 @@ impl PluginInputCache {
         self.mentions.clear();
         // 订阅回调持有值缓存与插件中心，实体没了就一并丢掉。
         self.subscriptions.clear();
+        self.pending_inputs.borrow_mut().clear();
+        self.debounce_tasks.borrow_mut().clear();
         self.view_state.clear();
+    }
+
+    /// 把图片 `src` 交给插件中心做授权校验并解析成真实路径。
+    fn resolve_image(&self, cx: &App, src: &str) -> Result<PathBuf, String> {
+        self.center
+            .read(cx)
+            .resolve_image_path(&self.plugin_id, src)
     }
 
     fn input_entity(
@@ -1088,20 +1510,28 @@ impl PluginInputCache {
         let plugin_id = self.plugin_id.clone();
         let event_id = node_id.to_string();
         let values = self.values.clone();
+        let pending = self.pending_inputs.clone();
+        let tasks = self.debounce_tasks.clone();
         let subscription = cx.subscribe(&entity, move |entity, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let value = entity.read(cx).value().to_string();
-                values.borrow_mut().insert(event_id.clone(), value.clone());
-                center.update(cx, |center, cx| {
-                    center.dispatch(
-                        &plugin_id,
-                        UiEvent::InputChanged {
-                            id: event_id.clone(),
-                            value,
-                        },
-                        cx,
-                    );
-                });
+            let value = entity.read(cx).value().to_string();
+            values.borrow_mut().insert(event_id.clone(), value.clone());
+            match event {
+                InputEvent::Change => schedule_input_dispatch(
+                    &center,
+                    &plugin_id,
+                    &pending,
+                    &tasks,
+                    event_id.clone(),
+                    UiEvent::InputChanged {
+                        id: event_id.clone(),
+                        value,
+                    },
+                    cx,
+                ),
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    flush_input_dispatch(&center, &plugin_id, &pending, &event_id, cx);
+                }
+                _ => {}
             }
         });
         self.subscriptions.push(subscription);
@@ -1150,20 +1580,37 @@ impl PluginInputCache {
         let plugin_id = self.plugin_id.clone();
         let event_id = node_id.to_string();
         let values = self.textarea_values.clone();
+        let pending = self.pending_inputs.clone();
+        let tasks = self.debounce_tasks.clone();
+        let code_editor = seed.code_editor;
         let subscription = cx.subscribe(&entity, move |entity, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                let value = entity.read(cx).value().to_string();
-                values.borrow_mut().insert(event_id.clone(), value.clone());
-                center.update(cx, |center, cx| {
-                    center.dispatch(
-                        &plugin_id,
-                        UiEvent::TextareaChanged {
-                            id: event_id.clone(),
-                            value,
-                        },
-                        cx,
-                    );
-                });
+            let value = entity.read(cx).value().to_string();
+            values.borrow_mut().insert(event_id.clone(), value.clone());
+            let changed = if code_editor {
+                UiEvent::CodeEditorChanged {
+                    id: event_id.clone(),
+                    value,
+                }
+            } else {
+                UiEvent::TextareaChanged {
+                    id: event_id.clone(),
+                    value,
+                }
+            };
+            match event {
+                InputEvent::Change => schedule_input_dispatch(
+                    &center,
+                    &plugin_id,
+                    &pending,
+                    &tasks,
+                    event_id.clone(),
+                    changed,
+                    cx,
+                ),
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    flush_input_dispatch(&center, &plugin_id, &pending, &event_id, cx);
+                }
+                _ => {}
             }
         });
         self.subscriptions.push(subscription);
@@ -1730,6 +2177,10 @@ impl PluginViewHost for PluginPageView {
         Some(&mut self.cache.view_state)
     }
 
+    fn resolve_image(&mut self, src: &str, cx: &App) -> Result<PathBuf, String> {
+        self.cache.resolve_image(cx, src)
+    }
+
     fn widget_state(&mut self) -> Option<crate::plugins::widgets::WidgetRuntimeHandle> {
         Some(self.cache.view_state.widgets())
     }
@@ -2049,6 +2500,10 @@ impl PluginViewHost for PluginSidebarView {
         Some(&mut self.cache.view_state)
     }
 
+    fn resolve_image(&mut self, src: &str, cx: &App) -> Result<PathBuf, String> {
+        self.cache.resolve_image(cx, src)
+    }
+
     fn widget_state(&mut self) -> Option<crate::plugins::widgets::WidgetRuntimeHandle> {
         Some(self.cache.view_state.widgets())
     }
@@ -2142,6 +2597,7 @@ impl Render for PluginSidebarView {
 pub(crate) fn status_badge(status: &PluginStatus, palette: &TokenPalette) -> AnyElement {
     let color = match status {
         PluginStatus::Disabled => palette.muted,
+        PluginStatus::Starting => palette.warning,
         PluginStatus::Running => palette.success,
         PluginStatus::Faulted { .. } => palette.danger,
     };
@@ -2705,12 +3161,13 @@ mod tests {
     use super::{
         check_renderable, pane_belongs_to, path_picker_label, path_prompt_options,
         permission_badges, permission_badges_with_risk, setting_control, setting_display_value,
-        text_control_width, PermissionKind, SettingControl,
+        take_picked_dir, text_control_width, PermissionKind, SettingControl,
     };
     use gpui_kit::px;
     use melody_plugin_api::{
         PermissionSpec, SelectOption, SettingField, SettingValue, SettingsSchema, SettingsValues,
     };
+    use std::collections::BTreeMap;
 
     fn all_fields() -> Vec<SettingField> {
         vec![
@@ -3133,6 +3590,35 @@ mod tests {
         assert!(
             !production.contains("self.cache.view_state.clear()"),
             "清理必须走 clear_view_cache()，不能只清动效状态"
+        );
+    }
+
+    #[test]
+    fn authorize_dir_only_accepts_directories_the_user_picked() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let path = dir.path().to_path_buf();
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|error| panic!("{error}"));
+        let mut picked = BTreeMap::new();
+
+        assert!(
+            !take_picked_dir(&mut picked, "melody.demo", &path),
+            "没有选择记录的目录必须拒绝"
+        );
+        picked
+            .entry("melody.demo".to_string())
+            .or_default()
+            .insert(canonical);
+        assert!(
+            take_picked_dir(&mut picked, "melody.demo", &path),
+            "用户刚选过的目录必须放行"
+        );
+        assert!(
+            !take_picked_dir(&mut picked, "melody.demo", &path),
+            "授权必须一次消费，不能反复复用"
+        );
+        assert!(
+            !take_picked_dir(&mut picked, "other.plugin", &path),
+            "选择记录按插件隔离"
         );
     }
 

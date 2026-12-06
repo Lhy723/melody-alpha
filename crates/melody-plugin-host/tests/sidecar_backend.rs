@@ -100,6 +100,23 @@ fn write_sidecar_package(
     Ok(package)
 }
 
+/// 带 `[[exports]]` 的旁路插件包（能力总线桥接测试）。
+fn write_sidecar_package_with_exports(
+    config_root: &Path,
+    plugin_id: &str,
+    program: &Path,
+    method: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let package = write_sidecar_package(config_root, plugin_id, program)?;
+    let manifest = format!(
+        "id = \"{plugin_id}\"\nname = \"旁路测试 {plugin_id}\"\nversion = \"0.1.0\"\nruntime_tier = \"sidecar\"\n\n[navigation]\nlabel = \"旁路\"\n\n[sidecar_entries]\n\"{key}\" = \"bin/{bin}\"\n\n[[exports]]\nmethod = \"{method}\"\ntitle = \"检索\"\n",
+        key = platform_key(),
+        bin = sidecar_binary_name(),
+    );
+    std::fs::write(package.join("plugin.toml"), manifest)?;
+    Ok(package)
+}
+
 fn write_wasm_package(
     config_root: &Path,
     plugin_id: &str,
@@ -226,7 +243,7 @@ fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
         env_value(&dump, "MELODY_PLUGIN_DIR")?,
         package.display().to_string()
     );
-    assert_eq!(env_value(&dump, "MELODY_PROTOCOL_VERSION")?, "1");
+    assert_eq!(env_value(&dump, "MELODY_PROTOCOL_VERSION")?, "2");
     let dirs_json = env_value(&dump, "MELODY_AUTHORIZED_DIRS")?;
     assert_eq!(
         serde_json::from_str::<Vec<String>>(dirs_json)?,
@@ -239,8 +256,12 @@ fn sidecar_lifecycle_handshake_render_pushes_and_terminal() -> TestResult {
         "原始 start 帧：{start_frame}"
     );
     assert!(
-        start_frame.contains("\"protocol\":1"),
+        start_frame.contains("\"protocol\":2"),
         "原始 start 帧：{start_frame}"
+    );
+    assert!(
+        start_frame.contains("\"min_protocol\":1"),
+        "start 帧必须声明最低兼容版本：{start_frame}"
     );
     assert!(
         start_frame.contains("\"authorized_dirs\":["),
@@ -675,5 +696,745 @@ fn two_sidecars_pushing_at_once_keep_their_own_queues() -> TestResult {
 
     backend.stop(PLUGIN_A, &bus)?;
     backend.stop(PLUGIN_B, &bus)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// PL-20：异步请求 / ready 握手 / 动态授权目录 / 能力桥 / 进程组 / 动作回填
+// ---------------------------------------------------------------------------
+
+/// 异步请求：投递立刻返回，结局通过推流回到调用方。
+#[test]
+fn async_requests_settle_through_push_events() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), "melody.mock.async", &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+
+    let queued = Instant::now();
+    backend.start_async(&plugin, &settings, &bus)?;
+    assert!(
+        queued.elapsed() < Duration::from_millis(200),
+        "start_async 必须立刻返回，实际耗时 {:?}",
+        queued.elapsed()
+    );
+    let started = collect_pushes(
+        &mut backend,
+        "melody.mock.async",
+        Duration::from_secs(5),
+        |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::RequestSettled(outcome)
+                        if outcome.request == melody_plugin_host::BackendRequestKind::Start && outcome.ok
+                )
+            })
+        },
+    )?;
+    assert!(started.iter().any(|push| matches!(
+        push,
+        PluginPush::RequestSettled(outcome)
+            if outcome.request == melody_plugin_host::BackendRequestKind::Start
+    )));
+
+    backend.render_async("melody.mock.async", &settings)?;
+    let rendered = collect_pushes(
+        &mut backend,
+        "melody.mock.async",
+        Duration::from_secs(5),
+        |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::RequestSettled(outcome)
+                        if outcome.request == melody_plugin_host::BackendRequestKind::Render
+                            && outcome.ok
+                            && outcome.view.is_some()
+                )
+            })
+        },
+    )?;
+    let view = rendered.iter().find_map(|push| match push {
+        PluginPush::RequestSettled(outcome) if outcome.view.is_some() => outcome.view.clone(),
+        _ => None,
+    });
+    assert!(
+        matches!(view, Some(ViewNode::Empty { title, .. }) if title == "sidecar ok"),
+        "异步渲染必须带回视图：{rendered:?}"
+    );
+
+    backend.stop("melody.mock.async", &bus)?;
+    Ok(())
+}
+
+/// `ready` 协商：v2 插件声明版本 2；不发 ready 的旧插件回落到 v1。
+#[test]
+fn ready_handshake_negotiates_v2_and_legacy_falls_back_to_v1() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let mut backend = sidecar_backend(config_root.path());
+
+    let modern = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.modern",
+        &program,
+    )?)?;
+    backend.load(&modern, &settings)?;
+    backend.start(&modern, &settings, &bus)?;
+    assert_eq!(backend.negotiated_protocol("melody.mock.modern"), Some(2));
+
+    let legacy = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.legacy",
+        &program,
+    )?)?;
+    backend.load(&legacy, &settings)?;
+    backend.start(&legacy, &settings, &bus)?;
+    assert_eq!(
+        backend.negotiated_protocol("melody.mock.legacy"),
+        Some(1),
+        "没有 ready 帧的旧插件必须按 v1 兼容"
+    );
+
+    backend.stop("melody.mock.modern", &bus)?;
+    backend.stop("melody.mock.legacy", &bus)?;
+    Ok(())
+}
+
+/// 动态授权目录：v2 插件运行中收到 `authorized_dirs_changed`，无需重启。
+#[test]
+fn authorized_dirs_change_reaches_running_v2_sidecar() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let mut backend = sidecar_backend(config_root.path());
+
+    let package = write_sidecar_package(config_root.path(), "melody.mock.dirs", &program)?;
+    let plugin = discover(&package)?;
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+
+    let docs = config_root.path().join("new-docs");
+    std::fs::create_dir_all(&docs)?;
+    let mut authorized = BTreeMap::new();
+    authorized.insert("melody.mock.dirs".to_string(), vec![docs.clone()]);
+    backend.set_authorized_dirs(&authorized);
+
+    let log = config_root.path().join("mock-frames.log");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("authorized_dirs_changed") && text.contains("new-docs") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待 authorized_dirs_changed 超时，已收到：{text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 旧插件（v1）不接收 v2 帧：同一次授权不能往它的 stdin 写未知类型。
+    let legacy = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.dirs.legacy",
+        &program,
+    )?)?;
+    backend.load(&legacy, &settings)?;
+    backend.start(&legacy, &settings, &bus)?;
+    let mut legacy_dirs = BTreeMap::new();
+    legacy_dirs.insert("melody.mock.dirs".to_string(), vec![docs.clone()]);
+    legacy_dirs.insert("melody.mock.dirs.legacy".to_string(), vec![docs.clone()]);
+    backend.set_authorized_dirs(&legacy_dirs);
+    std::thread::sleep(Duration::from_millis(200));
+    // 两个插件共用一个日志文件：旧插件没有记录自己的授权帧（只有新插件的）。
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        text.matches("authorized_dirs_changed").count(),
+        1,
+        "v1 插件不应收到 v2 帧：{text}"
+    );
+
+    backend.stop("melody.mock.dirs", &bus)?;
+    backend.stop("melody.mock.dirs.legacy", &bus)?;
+    Ok(())
+}
+
+/// `[[exports]]` 接回能力总线：宿主 `bus.invoke` → sidecar `invoke` 帧 → result。
+#[test]
+fn sidecar_exports_bridge_bus_invoke() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package_with_exports(
+        config_root.path(),
+        "melody.mock.bus",
+        &program,
+        "notes.search",
+    )?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+
+    let output = bus.invoke(
+        melody_core::plugin::HOST_CALLER_ID,
+        "melody.mock.bus",
+        "notes.search",
+        "{\"q\":\"a\"}",
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(value["echo"], "notes.search", "能力结果必须回填：{output}");
+
+    backend.stop("melody.mock.bus", &bus)?;
+    assert!(!bus.is_running("melody.mock.bus")?, "停用后必须注销能力");
+    Ok(())
+}
+
+/// 进程组：停止插件时连孙进程一起回收（ACP / PTY 孤儿问题的回归守卫）。
+#[cfg(unix)]
+#[test]
+fn stop_reclaims_the_whole_process_group() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), "melody.mock.tree", &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+    let pid = backend.process_id("melody.mock.tree").ok_or("缺少进程号")?;
+
+    let child_pid_path = config_root.path().join("mock-child.pid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !child_pid_path.is_file() {
+        if Instant::now() >= deadline {
+            return Err("等待 mock 孙进程启动超时".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let child_pid = std::fs::read_to_string(&child_pid_path)?.trim().to_string();
+    assert!(
+        process_group_members(&pid.to_string())?.contains(&child_pid),
+        "孙进程必须与 sidecar 同组"
+    );
+
+    backend.stop("melody.mock.tree", &bus)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let members = process_group_members(&pid.to_string())?;
+        if members.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("停止后进程组仍有成员：{members:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// `ps` 里属于指定进程组的 pid 列表。
+#[cfg(unix)]
+fn process_group_members(pgid: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pid=,pgid="])
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?;
+            let group = parts.next()?;
+            (group == pgid && pid != pgid).then(|| pid.to_string())
+        })
+        .collect())
+}
+
+/// 宿主动作：`pick_path` 到达渲染线程，结果经 `host_action_result` 回填。
+#[test]
+fn host_actions_round_trip_to_the_plugin() -> TestResult {
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let mut backend = sidecar_backend(config_root.path());
+
+    let pick = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.pick",
+        &program,
+    )?)?;
+    backend.load(&pick, &settings)?;
+    backend.start(&pick, &settings, &bus)?;
+    backend.render("melody.mock.pick", &settings)?;
+    let action = collect_pushes(
+        &mut backend,
+        "melody.mock.pick",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::HostAction(melody_plugin_host::HostActionRequest::PickPath { .. })
+                )
+            })
+        },
+    )?;
+    let request_id = action.iter().find_map(|push| match push {
+        PluginPush::HostAction(melody_plugin_host::HostActionRequest::PickPath {
+            request_id,
+            mode,
+            ..
+        }) => Some((*request_id, *mode)),
+        _ => None,
+    });
+    let (request_id, mode) = request_id.ok_or("缺少 pick_path 请求")?;
+    assert_eq!(mode, melody_plugin_host::PathPickMode::Directory);
+    backend.respond_host_action(
+        "melody.mock.pick",
+        request_id,
+        true,
+        Some("/tmp/picked"),
+        None,
+    )?;
+    let log = config_root.path().join("mock-frames.log");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("host_action_result") && text.contains("/tmp/picked") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待 host_action_result 超时，已收到：{text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 剪贴板请求走同一队列，只是不需要回填。
+    let clip = discover(&write_sidecar_package(
+        config_root.path(),
+        "melody.mock.clip",
+        &program,
+    )?)?;
+    backend.load(&clip, &settings)?;
+    backend.start(&clip, &settings, &bus)?;
+    let clip_action = collect_pushes(
+        &mut backend,
+        "melody.mock.clip",
+        Duration::from_secs(3),
+        |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::HostAction(
+                        melody_plugin_host::HostActionRequest::ClipboardWrite { .. }
+                    )
+                )
+            })
+        },
+    )?;
+    assert!(clip_action.iter().any(|push| matches!(
+        push,
+        PluginPush::HostAction(melody_plugin_host::HostActionRequest::ClipboardWrite { text, .. })
+            if text == "来自旁路"
+    )));
+
+    backend.stop("melody.mock.pick", &bus)?;
+    backend.stop("melody.mock.clip", &bus)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 重启回归：协议协商状态不得跨进程复用
+// ---------------------------------------------------------------------------
+
+/// 同一个插件在 v2 → v1 → v2 之间反复重启：每次都必须按**新进程**的 `ready`
+/// 重新协商，不能沿用上一个进程的结果。
+///
+/// - v2 → v1：旧实现会立即返回缓存的 v2，继续发 `authorized_dirs_changed`；
+/// - v1 → v2：旧实现会停在 v1，`[[exports]]` 永远不注册、v2 帧永远不发。
+#[test]
+fn protocol_negotiation_is_reset_on_every_restart() -> TestResult {
+    const PLUGIN: &str = "melody.mock.restart";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package =
+        write_sidecar_package_with_exports(config_root.path(), PLUGIN, &program, "notes.search")?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let protocol_file = config_root.path().join("mock-protocol");
+    let frames_log = config_root.path().join("mock-frames.log");
+
+    let restart = |backend: &mut SidecarPluginBackend,
+                   bus: &Arc<CapabilityBus>,
+                   protocol: u32|
+     -> Result<(), Box<dyn std::error::Error>> {
+        std::fs::write(&protocol_file, protocol.to_string())?;
+        backend.start(&plugin, &settings, bus)?;
+        Ok(())
+    };
+
+    // 1) v2：注册能力，`authorized_dirs_changed` 允许发送。
+    restart(&mut backend, &bus, 2)?;
+    assert_eq!(backend.negotiated_protocol(PLUGIN), Some(2));
+    assert!(bus.is_running(PLUGIN)?, "v2 必须注册 [[exports]]");
+    let docs = config_root.path().join("docs");
+    std::fs::create_dir_all(&docs)?;
+    let mut authorized = BTreeMap::new();
+    authorized.insert(PLUGIN.to_string(), vec![docs.clone()]);
+    backend.set_authorized_dirs(&authorized);
+    wait_for_log(
+        &frames_log,
+        "authorized_dirs_changed",
+        Duration::from_secs(3),
+    )?;
+
+    // 2) v2 → v1：协商结果必须回到 1，能力注销，v2-only 帧不再发送。
+    std::fs::remove_file(&frames_log).ok();
+    restart(&mut backend, &bus, 1)?;
+    assert_eq!(
+        backend.negotiated_protocol(PLUGIN),
+        Some(1),
+        "重启为 v1 后不能沿用上一次的 v2"
+    );
+    assert!(
+        !bus.is_running(PLUGIN)?,
+        "v1 进程不得继续挂着上一次注册的能力"
+    );
+    let other = config_root.path().join("other");
+    std::fs::create_dir_all(&other)?;
+    let mut changed = BTreeMap::new();
+    changed.insert(PLUGIN.to_string(), vec![other]);
+    backend.set_authorized_dirs(&changed);
+    std::thread::sleep(Duration::from_millis(200));
+    let text = std::fs::read_to_string(&frames_log).unwrap_or_default();
+    assert!(
+        !text.contains("authorized_dirs_changed"),
+        "v1 进程不能收到 v2-only 帧：{text}"
+    );
+
+    // 3) v1 → v2：协商结果必须回到 2，能力重新注册，v2 帧恢复发送。
+    restart(&mut backend, &bus, 2)?;
+    assert_eq!(
+        backend.negotiated_protocol(PLUGIN),
+        Some(2),
+        "从 v1 升级回 v2 后不能继续停在 v1"
+    );
+    assert!(bus.is_running(PLUGIN)?, "v2 重启后必须重新注册能力");
+    let output = bus.invoke(
+        melody_core::plugin::HOST_CALLER_ID,
+        PLUGIN,
+        "notes.search",
+        "{\"q\":\"a\"}",
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&output)?;
+    assert_eq!(value["echo"], "notes.search", "重启后的能力调用必须可用");
+
+    let third = config_root.path().join("third");
+    std::fs::create_dir_all(&third)?;
+    let mut changed = BTreeMap::new();
+    changed.insert(PLUGIN.to_string(), vec![third]);
+    backend.set_authorized_dirs(&changed);
+    wait_for_log(
+        &frames_log,
+        "authorized_dirs_changed",
+        Duration::from_secs(3),
+    )?;
+
+    backend.stop(PLUGIN, &bus)?;
+    Ok(())
+}
+
+/// 等日志里出现某个帧类型（mock 把收到的帧追加到 `mock-frames.log`）。
+fn wait_for_log(
+    path: &Path,
+    needle: &str,
+    timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("等待 `{needle}` 超时，已收到：{text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 代际隔离：重启时旧进程的 pending 与推流不得污染新进程
+// ---------------------------------------------------------------------------
+
+/// 重启时旧进程还有在途异步请求、队列里还有旧推流：
+/// 新进程不得继承这些状态（否则旧请求超时会把新进程标成 Faulted，
+/// 旧视图 / 终端字节会画到新进程界面上）。
+#[test]
+fn restart_isolates_previous_generation_pending_and_pushes() -> TestResult {
+    const PLUGIN: &str = "melody.mock.stale";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    // 短超时：旧代际的在途请求会在重启后很快到期，能真实检验「是否会被
+    // expire() 推一条失败结局」。
+    let mut backend = SidecarPluginBackend::new(
+        SidecarConfig::new(config_root.path())
+            .with_request_timeout(Duration::from_millis(700))
+            .with_stop_grace(Duration::from_secs(1)),
+    );
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let stale_marker = config_root.path().join("mock-stale-once");
+
+    // 第一代进程：render 不回应答，只推旧视图 + 旧终端字节。
+    std::fs::write(&stale_marker, b"1")?;
+    backend.start(&plugin, &settings, &bus)?;
+    backend.render_async(PLUGIN, &settings)?;
+    let stale = collect_pushes(&mut backend, PLUGIN, Duration::from_secs(3), |pushes| {
+        pushes
+            .iter()
+            .any(|push| matches!(push, PluginPush::ViewPatched(_)))
+            && pushes
+                .iter()
+                .any(|push| matches!(push, PluginPush::TerminalOutput { .. }))
+    })?;
+    assert!(
+        stale
+            .iter()
+            .any(|push| matches!(push, PluginPush::ViewPatched(_))),
+        "第一代必须推出过旧补丁：{stale:?}"
+    );
+    // 故意不 drain：旧推流留在队列里，模拟「重启时还有未取走的帧」。
+
+    // 重启：新进程正常应答。
+    backend.start(&plugin, &settings, &bus)?;
+
+    // 旧代际的推流必须已被丢弃，新进程的队列里不能有 stale 内容。
+    let after_restart = backend.drain_push_events(PLUGIN);
+    assert!(
+        !after_restart.iter().any(|push| match push {
+            PluginPush::ViewPatched(ops) => ops
+                .iter()
+                .any(|op| matches!(op, ViewPatchOp::AppendText { delta, .. } if delta == "stale")),
+            PluginPush::TerminalOutput { bytes, .. } => bytes == b"stale",
+            _ => false,
+        }),
+        "重启后不得残留上一代推流：{after_restart:?}"
+    );
+
+    // 旧的在途 render 已作废：不会被 `expire()` 推一条失败结局。
+    // 等到远超旧请求的超时时间，仍不应出现失败结局。
+    std::thread::sleep(Duration::from_millis(1200));
+    let settled = backend.drain_push_events(PLUGIN);
+    assert!(
+        !settled.iter().any(|push| matches!(
+            push,
+            PluginPush::RequestSettled(outcome) if !outcome.ok
+        )),
+        "旧代际的在途请求不得在新进程上产生失败结局：{settled:?}"
+    );
+    assert!(
+        !settled
+            .iter()
+            .any(|push| matches!(push, PluginPush::Fault { .. })),
+        "旧代际不得把新进程标成故障：{settled:?}"
+    );
+
+    // 新进程本身仍然可用。
+    let view = backend.render(PLUGIN, &settings)?;
+    assert!(
+        matches!(&view, ViewNode::Empty { title, .. } if title == "sidecar ok"),
+        "重启后新进程必须正常渲染：{view:?}"
+    );
+
+    backend.stop(PLUGIN, &bus)?;
+    Ok(())
+}
+
+/// 旧进程退出时的 EOF 不能清掉新进程刚注册的在途请求。
+#[test]
+fn stale_reader_eof_does_not_cancel_new_generation_requests() -> TestResult {
+    const PLUGIN: &str = "melody.mock.stale";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    std::fs::write(config_root.path().join("mock-stale-once"), b"1")?;
+
+    backend.start(&plugin, &settings, &bus)?;
+    // 旧进程的 render 永远不答，第一代读线程会在重启时收到 EOF。
+    backend.render_async(PLUGIN, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+
+    // 新进程的 render 必须正常完成，而不是被旧读线程的 EOF 提前取消。
+    backend.render_async(PLUGIN, &settings)?;
+    let settled = collect_pushes(&mut backend, PLUGIN, Duration::from_secs(5), |pushes| {
+        pushes.iter().any(|push| {
+            matches!(
+                push,
+                PluginPush::RequestSettled(outcome)
+                    if outcome.request == melody_plugin_host::BackendRequestKind::Render && outcome.ok
+            )
+        })
+    })?;
+    let render_ok = settled.iter().any(|push| {
+        matches!(
+            push,
+            PluginPush::RequestSettled(outcome)
+                if outcome.request == melody_plugin_host::BackendRequestKind::Render
+                    && outcome.ok
+                    && outcome.view.is_some()
+        )
+    });
+    assert!(render_ok, "新代际的 render 必须成功：{settled:?}");
+
+    backend.stop(PLUGIN, &bus)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 异步启动失败：结局必须按新代际送达，宿主不能停在 Starting
+// ---------------------------------------------------------------------------
+
+/// `start_async` 的进程拉起失败必须变成一条**新代际**的失败结局。
+///
+/// `spawn_process` 第一件事就是切代；若失败结局用调用前的旧代际投递，代际
+/// 校验会把它静默丢弃，宿主就永远停在 `Starting`，也永远不计入故障计数。
+#[test]
+fn async_start_failure_settles_with_the_new_generation() -> TestResult {
+    const PLUGIN: &str = "melody.mock.nobinary";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    // 先正常加载（加载期会校验入口），再把入口清空：失败点因此落在
+    // `spawn_process` 内部，也就是 `begin_new_process()` 之后。
+    backend.load(&plugin, &settings)?;
+    let entry = package.join(format!("bin/{}", sidecar_binary_name()));
+    std::fs::write(&entry, b"")?;
+
+    let queued = Instant::now();
+    backend.start_async(&plugin, &settings, &bus)?;
+    assert!(
+        queued.elapsed() < Duration::from_millis(200),
+        "start_async 必须立刻返回，实际耗时 {:?}",
+        queued.elapsed()
+    );
+
+    let settled = collect_pushes(&mut backend, PLUGIN, Duration::from_secs(5), |pushes| {
+        pushes.iter().any(|push| {
+            matches!(
+                push,
+                PluginPush::RequestSettled(outcome)
+                    if outcome.request == melody_plugin_host::BackendRequestKind::Start
+            )
+        })
+    })?;
+    let outcome = settled
+        .iter()
+        .find_map(|push| match push {
+            PluginPush::RequestSettled(outcome)
+                if outcome.request == melody_plugin_host::BackendRequestKind::Start =>
+            {
+                Some(outcome)
+            }
+            _ => None,
+        })
+        .ok_or("启动失败必须交付一条 Start 结局")?;
+    assert!(
+        !outcome.ok,
+        "空入口文件必须失败，而不是报告启动成功：{outcome:?}"
+    );
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("旁路")),
+        "失败原因必须可诊断：{outcome:?}"
+    );
+    // worker 线程按插件长期存活（供重试），但绝不能留下子进程。
+    assert!(
+        backend.process_id(PLUGIN).is_none(),
+        "启动失败后不能留下活进程"
+    );
+
+    backend.unload(PLUGIN)?;
+    Ok(())
+}
+
+/// 真实 spawn 失败的异步启动必须能驱动宿主的故障计数与自动停用。
+///
+/// 这条覆盖的是「失败结局是否到达渲染线程」：只要结局按新代际投递，宿主就会
+/// 把它计入 `Faulted`；连续三次即可自动停用，而不是永远停在 `Starting`。
+#[test]
+fn repeated_async_start_failures_are_observable_by_the_host() -> TestResult {
+    const PLUGIN: &str = "melody.mock.nobinary";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    let mut backend = sidecar_backend(config_root.path());
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    backend.load(&plugin, &settings)?;
+    std::fs::write(package.join(format!("bin/{}", sidecar_binary_name())), b"")?;
+
+    for round in 0..3 {
+        backend.start_async(&plugin, &settings, &bus)?;
+        let settled = collect_pushes(&mut backend, PLUGIN, Duration::from_secs(5), |pushes| {
+            pushes.iter().any(|push| {
+                matches!(
+                    push,
+                    PluginPush::RequestSettled(outcome)
+                        if outcome.request == melody_plugin_host::BackendRequestKind::Start
+                )
+            })
+        })?;
+        let failed = settled.iter().any(|push| {
+            matches!(
+                push,
+                PluginPush::RequestSettled(outcome)
+                    if outcome.request == melody_plugin_host::BackendRequestKind::Start
+                        && !outcome.ok
+            )
+        });
+        assert!(
+            failed,
+            "第 {round} 次启动失败必须交付可观察的失败结局：{settled:?}"
+        );
+        assert!(
+            backend.process_id(PLUGIN).is_none(),
+            "第 {round} 次失败后不能留下活进程"
+        );
+    }
+
+    backend.unload(PLUGIN)?;
     Ok(())
 }

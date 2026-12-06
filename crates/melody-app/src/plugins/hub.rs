@@ -849,6 +849,7 @@ impl PluginHubView {
         let plugin_id = plugin.id().to_string();
         let badges = permission_badges_with_risk(&plugin.manifest.permissions);
         let control = self.center.clone();
+        let tier = plugin.manifest.runtime_tier;
 
         let mut card = v_flex()
             .w_full()
@@ -892,11 +893,23 @@ impl PluginHubView {
                                     )),
                             )
                             .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.foreground)
-                                    .child(plugin.manifest.name.clone()),
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.foreground)
+                                            .child(plugin.manifest.name.clone()),
+                                    )
+                                    .child(crate::plugins::renderer::render_runtime_tier_chip(
+                                        plugin.manifest.runtime_tier,
+                                        palette,
+                                    )),
                             )
                             .child(status_badge(&status, palette))
                             .child(
@@ -998,6 +1011,11 @@ impl PluginHubView {
                     capabilities,
                 )),
         );
+        // 运行档位提示：sidecar 的第一句话必须是「原生可信进程、不受沙箱限制」，
+        // 不能让用户把能力声明误读成宿主拦截项。
+        card = card.child(crate::plugins::renderer::render_runtime_tier_notice(
+            tier, palette,
+        ));
         if !badges.is_empty() {
             // 与市场卡片 / 详情页共用同一份着色：只有写入 / 执行 / 联网带警示色。
             card = card.child(
@@ -1536,12 +1554,24 @@ impl PluginHubView {
                                             })),
                                     )
                                     .child(
-                                        div()
+                                        h_flex()
                                             .min_w_0()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(palette.muted)
-                                            .child(market_entry_meta(entry)),
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.muted)
+                                                    .child(market_entry_meta(entry)),
+                                            )
+                                            .child(
+                                                crate::plugins::renderer::render_runtime_tier_chip(
+                                                    entry.runtime_tier,
+                                                    palette,
+                                                ),
+                                            ),
                                     ),
                             ),
                     )
@@ -2196,6 +2226,7 @@ mod tests {
             icon: "puzzle".to_string(),
             category: category.to_string(),
             tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+            runtime_tier: Default::default(),
             permissions: PermissionSpec {
                 fs_read: true,
                 ..PermissionSpec::default()

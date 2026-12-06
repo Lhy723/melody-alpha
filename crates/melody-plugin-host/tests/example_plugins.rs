@@ -154,7 +154,9 @@ fn walk<'a>(view: &'a ViewNode, visit: &mut impl FnMut(&'a ViewNode)) {
         }
         ViewNode::Scroll { child } | ViewNode::Card { child, .. } => walk(child, visit),
         // 插件独占布局：侧栏与主内容区都要被遍历到（文档库插件把目录树放在侧栏）。
-        ViewNode::Page { sidebar, content } => {
+        ViewNode::Page {
+            sidebar, content, ..
+        } => {
             if let Some(sidebar) = sidebar {
                 walk(sidebar, visit);
             }

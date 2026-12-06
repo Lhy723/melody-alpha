@@ -1389,11 +1389,13 @@ python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review
 
 > 本章对应 PL-19，完整契约见 [`19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md`](./19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md)。
 >
-> **状态提醒**：协议层已落地——`runtime_tier` / `sidecar_entries`、四项高危权限、`ViewPatchOp` 与 `apply_patches`、`Split` 的拖拽字段、`TabSpec.closable` / `dirty`、`VirtualList`、`MentionInput` 与 6 个新事件都在 `melody-plugin-api` / `melody-plugin-sdk` 里。**还没接上的**是运行时与渲染层：sidecar 进程托管、NDJSON 传输、补丁的宿主应用、`code-view` / `diff-view` / `terminal` 三个原生槽。所以：清单字段与构造器今天就能写、能编译、能通过校验，但真正跑起来要等运行时接入。旧插件不受影响，一行都不用改。
+> **状态**：运行时与渲染层**均已落地**（PL-20）。sidecar 进程托管、NDJSON v2、异步 IPC、能力总线桥接、动态授权目录、原生选择器、补丁宿主应用与 `code-view` / `code-editor` / `diff-view` / `terminal` 原生槽都可以直接使用。旧插件不受影响：WASM ABI 1 与既有 `ViewNode` 标签不变。
 
 ### 8.1 Sidecar 插件
 
 WASM 够用就别迁：只有**必须碰本机资源**的插件才需要 sidecar（PTY、常驻索引、本机端口、系统自动化）。
+
+> **信任模型**：sidecar 是**原生可信进程**，运行在你的用户权限下，**不受 WASM 权限沙箱限制**。插件中心与市场详情页会如实展示这句话；`[permissions]` 里的声明是运行提示，宿主不会（也无法）拦截原生进程的文件 / 网络 / 进程操作。WASM 档才是逐项拦截的沙箱。
 
 **清单**
 
@@ -1421,13 +1423,13 @@ melody.notes-1.3.0.zip
 
 **规则速记**
 
-- 键是**逻辑名**：3–64 字符，只含小写字母 / 数字 / `-` / `_`，且至少含一个 `-`（`worker` 不合法，`macos-aarch64`、`daemon-index` 合法）；键或值不合法 → 整份清单校验失败，不会静默忽略；
+- 键是**逻辑名**：1–64 字符，只含小写字母 / 数字 / `-` / `_`，首尾不能是 `-` / `_`（`worker`、`macos-aarch64`、`daemon-index` 都合法）；键或值不合法 → 整份清单校验失败，不会静默忽略；
 - 约定按 `<os>-<arch>` 命名（`macos` / `windows` / `linux` × `aarch64` / `x86_64`），宿主据此挑当前平台的入口；本平台没有对应键 → 回退 `entry`；`entry` 也不是可执行文件 → 插件进入「异常」，错误信息会写缺哪个平台键；
 - 入口路径走与 `entry` 完全相同的校验：包内安全相对路径 → 非符号链接 → 普通文件 → ≤ 64 MiB → `canonicalize` 后仍在包内；
 - 宿主在 spawn 前会显式补 `0o755`（安装引擎不还原 zip 的权限位）；
-- 启动后 5 s 内必须发 `{"type":"ready","protocol":1}`，否则判定启动失败；
-- stdout **只走协议帧**（一行一个 JSON），日志一律 stderr，会出现在插件中心「错误详情」里；
-- 收到 `{"type":"shutdown"}` 后 2 s 内应退出，超时被强杀；没有 `background_daemon` 权限时宿主会连同子进程组一起终止。
+- 收到 `start` 后**先回应答**，再发 `ready`（推荐；2 s 内没发按协议 v1 兼容继续）：`{"type":"ready","protocol":2,"plugin_version":"1.3.0"}`；
+- stdout **只走协议帧**（一行一个 JSON，单帧 ≤ 4 MiB），日志一律 stderr，会出现在插件中心「错误详情」里；
+- 收到 `{"type":"shutdown"}` 或 stdin EOF 后应尽快退出；超时由宿主 `kill -TERM/-KILL` **整个进程组**（孙进程一起回收）。
 
 **最小主循环（Rust）**
 
@@ -1439,24 +1441,26 @@ fn main() -> std::io::Result<()> {
     let mut stdout = std::io::stdout().lock();
     let mut state = State::default();
 
-    writeln!(stdout, r#"{{"type":"ready","protocol":1,"plugin_version":"1.3.0"}}"#)?;
-    stdout.flush()?;
-
     for line in stdin.lock().lines() {
         let frame: serde_json::Value = serde_json::from_str(&line?)?;
+        let request_id = frame["request_id"].as_u64().unwrap_or(0);
         match frame["type"].as_str().unwrap_or_default() {
-            "init" => state.apply_init(&frame),
+            "start" => {
+                state.apply_start(&frame);
+                respond(&mut stdout, request_id, Some(r#"{"type":"text","content":"加载中"}"#))?;
+                writeln!(stdout, r#"{{"type":"ready","protocol":2,"plugin_version":"1.3.0"}}"#)?;
+            }
             "render" => {
                 let view = state.render();
-                writeln!(stdout, r#"{{"type":"view","seq":{},"revision":0,"view":{}}}"#,
-                    frame["seq"], view)?;
+                respond(&mut stdout, request_id, Some(&view))?;
             }
-            "event" => {
-                if let Some(view) = state.dispatch(&frame["event"]) {
-                    writeln!(stdout, r#"{{"type":"view","revision":{},"view":{}}}"#,
-                        state.revision, view)?;
-                }
+            "dispatch" => {
+                let view = state.dispatch(&frame["event"]);
+                respond(&mut stdout, request_id, view.as_deref())?;
             }
+            "settings_changed" => respond(&mut stdout, request_id, None)?,
+            "authorized_dirs_changed" => state.update_dirs(&frame),
+            "stop" => respond(&mut stdout, request_id, None)?,
             "shutdown" => break,
             other => eprintln!("未知帧类型：{other}"),
         }
@@ -1472,11 +1476,11 @@ fn main() -> std::io::Result<()> {
 | --- | --- |
 | `MELODY_PLUGIN_ID` | 插件 id |
 | `MELODY_CONFIG_DIR` | 配置根绝对路径（不要自己再猜路径） |
-| `MELODY_AUTHORIZED_DIRS` | 授权目录，平台路径分隔符连接（Unix `:` / Windows `;`）；**顺序不稳定**，别按索引取「第 0 个」 |
+| `MELODY_AUTHORIZED_DIRS` | 授权目录，**JSON 字符串数组**（`["/a","/b"]`）；顺序不稳定，别按索引取「第 0 个」 |
 | `MELODY_PLUGIN_DIR` | 插件包目录（定位 `assets/`） |
-| `MELODY_PROTOCOL_VERSION` | `1` |
+| `MELODY_PROTOCOL_VERSION` | 宿主最高协议版本 `2` |
 
-**四项高危权限**（已在 `PermissionSpec` 落地，默认全关，全部高风险；能力入口随运行时接入）：
+**四项高危权限**（`PermissionSpec` 字段，默认全关；WASM 档逐项拦截，sidecar 档是能力声明）：
 
 ```toml
 [permissions]
@@ -1486,19 +1490,27 @@ local_server = false     # 本机监听端口（仅回环，不允许 0.0.0.0）
 os_automation = false    # AppleScript / PowerShell / 辅助功能
 ```
 
-未授予时**不阻止插件加载**：调用对应能力返回 `permission_denied`，插件页里依赖它的功能自己降级；`terminal` 槽会显示「需要终端权限」。用户在插件中心撤销后立即生效。
+WASM：未授予时调用对应能力返回 `permission_denied`，插件自行降级；用户在插件中心撤销后立即生效。Sidecar：宿主不拦截，权限即进程本身的用户权限——所以安装前的信任提示必须让用户看清这一点。
+
+**声明导出能力（`[[exports]]`）**
+
+```toml
+[[exports]]
+method = "notes.search"
+title = "检索笔记"
+```
+
+宿主把 `bus.invoke` 转成 `{"type":"invoke","request_id":N,"method":"notes.search","caller":"…","depth":1,"params":{…}}`；插件回 `{"type":"response","request_id":N,"ok":true,"result":{…}}`。只有协商到协议 v2 的插件会收到 `invoke`。
 
 ### 8.2 增量推流
 
-整树替换对「聊天流 / 日志 / 终端镜像」这类高频小改动太重。V3 允许按节点 id 提交补丁（`ViewPatchOp` 与 `apply_patches` 已落地，宿主应用随运行时接入）：
+整树替换对「聊天流 / 日志 / 终端镜像」这类高频小改动太重。V3 允许主动推补丁（`ViewPatchOp`；宿主在渲染线程应用并整树校验）：
 
 ```json
 {
-  "type": "patch",
-  "base_revision": 7,
-  "revision": 8,
+  "type": "view_patched",
   "ops": [
-    { "op": "append_text", "id": "chat.input", "delta": "\n第 42 行" },
+    { "op": "append_text", "id": "chat.stream", "delta": "\n第 42 行" },
     { "op": "insert_child", "parent_id": "chat.list", "index": 12, "node": { "type": "text", "content": "新消息" } },
     { "op": "remove_node", "id": "chat.row.3" }
   ]
@@ -1510,23 +1522,33 @@ os_automation = false    # AppleScript / PowerShell / 辅助功能
 | `op` | 字段 | 目标 |
 | --- | --- | --- |
 | `replace_node` | `id`、`node` | 任意带 id 的节点（根有 id 时也能整棵替换） |
-| `append_text` | `id`、`delta` | 带 id 且**有主文本字段**的节点：`Button.label`、`Badge.label`、`Alert.title`、`Card.title`、`Empty.title`、`Progress.label`、`Switch.label`、`Checkbox.label`、`Modal.title`、`Input.value`、`Textarea.value`、`MentionInput.value` |
+| `append_text` | `id`、`delta` | 带 id 且有主文本字段的节点：`Text`、`Button.label`、`Badge.label`、`Alert.title`、`Card.title`、`Empty.title`、`Progress.label`、`Switch.label`、`Checkbox.label`、`Modal.title`、`Input.value`、`Textarea.value`、`MentionInput.value`、`CodeEditor.value` |
 | `set_widget_props` | `id`、`props` | `Widget` 节点；**整块替换**，不合并 |
 | `insert_child` | `parent_id`、`index`、`node` | `VStack` / `HStack` / `Grid` / `VirtualList`（`index == len` 即追加） |
 | `remove_node` | `id` | 任意带 id 的非根节点（连子树一起删） |
 
 几条必须记住的规则：
 
-- **按 id 定位，不认路径**；`Text`、`VStack` 这类没有 id 的节点**定位不到**（`PatchNodeNotFound`）。想流式追加纯文本，别指望 `Text`：要么追加到 `Input` / `Textarea` / `MentionInput` 的 `value`，要么把内容作为 `VirtualList` 的子节点用 `insert_child` 加进去；
-- **原子性**（`apply_patches` 已实现）：在副本上依次应用，全部成功后再对**整棵树**跑一次 `validate()`；任一环节失败 → 原树一个字节都不变，返回类型化错误（`PatchNodeNotFound` / `PatchTypeMismatch` / `PatchIndexOutOfBounds` / `PatchCannotRemoveRoot` / `PatchTextTooLong`）。所以「补丁写错」永远不会把界面搞成半截；
-- **`append_text` 只有一条上限**：追加后目标字段 ≤ 16 Ki 字符（`MAX_TEXT_LEN`，按字符数不按字节），超了整批失败而不是静默截断——流式输出请自己裁旧行（先 `remove_node` 再追加）；
-- `base_revision` / `revision` / `resync` 是**传输层**的约定（宿主接入中）：补丁链断了就整树重发，别接着打补丁；`validate` 失败时宿主会给出节点类型与原因，照着改。
+- **按 id 定位，不认路径**；纯文本想流式追加，给 `Text` 加可选 `id`（旧插件不写时行为不变），或用 `VirtualList` 的 `insert_child`；
+- **原子性**：在副本上依次应用，全部成功后对整棵树跑 `validate()`；任一环节失败 → 原树一个字节都不变（`PatchNodeNotFound` / `PatchTypeMismatch` / `PatchIndexOutOfBounds` / `PatchCannotRemoveRoot` / `PatchTextTooLong`）；
+- **两条文本上限**：`Text` / `Textarea` 等旧节点仍是 16 KiB 字符；`CodeEditor` 是 256 KiB 字符，超了整批失败而不是静默截断；
+- 整树重发用 `{"type":"view_replaced","view":{…}}`；宿主不需要 `resync` 握手——补丁应用失败只丢这一帧并保留旧视图，下一条整树自然恢复。
+- 宿主侧是「推流队列 + 唤醒 + 合批」：读线程只把帧塞进有界队列并唤醒渲染线程，渲染线程每帧排空一次、合并连续补丁、只重绘一次；空闲时 0% CPU。
 
-宿主侧是「推流队列 + 唤醒 + 合批」：读取线程只把帧塞进有界队列并唤醒渲染线程，渲染线程每帧排空一次、合并连续补丁、只重绘一次。所以插件刷得再快也不会把宿主拖进逐帧重建，空闲时依旧 0% CPU。
+什么时候别用补丁：切页面、换 tab 内容、结构大改——整树一次发完更省心。
 
-现状边界：`apply_patches` 已是可用的纯函数（`melody_plugin_sdk::apply_patches`），但宿主渲染层与 `dispatch` 的返回值还只支持整树——「把补丁交给宿主」这一步随运行时接入。sidecar 与 WASM 的区别在于：sidecar **不用等请求**就能推。
+### 8.2.1 宿主动作与动态授权
 
-什么时候别用补丁：切页面、换 tab 内容、结构大改——整树一次发完更省心，也更不容易撞上「补丁链断掉 → resync」。
+```json
+{"type":"pick_path","request_id":7,"mode":"directory","title":"选择文档库"}
+{"type":"clipboard_write","text":"要复制的文本"}
+{"type":"authorize_dir","request_id":8,"path":"/Users/me/Docs"}
+```
+
+- `pick_path`：宿主打开原生选择器；目录选择成功即完成授权，回 `{"type":"host_action_result","request_id":7,"ok":true,"path":"/Users/me/Docs"}`（取消也回 `ok:false`）；
+- 授权目录变化会实时推给运行中的 v2 进程：`{"type":"authorized_dirs_changed","authorized_dirs":[…]}`，**不需要重启插件**；
+- `clipboard_write` 由宿主写系统剪贴板，文本上限 64 KiB 字符；
+- `notification` 可带 `action_id`：用户点击通知后宿主激活窗口、切到插件页并派发 `UiEvent::NotificationClicked { id }`。
 
 ### 8.3 UI V3 组件
 

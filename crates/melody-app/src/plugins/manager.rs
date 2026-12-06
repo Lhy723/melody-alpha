@@ -17,7 +17,7 @@
 //! 并保留原因供「插件管理」页显示与「重新加载」，绝不向上传播成宿主崩溃。
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -53,8 +53,18 @@ pub const DEMO_CANVAS: &str = "demo-canvas";
 // PL-2 时它们住在 `melody-app`，因为只有进程内示范后端；PL-3 的 Wasmtime 后端
 // 属于微内核 crate，trait 必须跟着下沉，否则会出现 `melody-app → host` 与
 // `host → app` 的双向依赖。这里重新导出，调用方（`pages.rs` / 测试）的路径不变。
-use melody_plugin_host::{NotificationSink as _, QueueNotificationSink, WakeCallback};
+use melody_plugin_host::{
+    BackendRequestKind, NotificationSink as _, PluginRequestOutcome, QueueNotificationSink,
+    WakeCallback,
+};
 pub use melody_plugin_host::{PluginBackend, PluginHostError, PluginPush, PluginStatus};
+
+/// 连续多少次故障后自动停用插件。
+///
+/// 一次崩溃可能是偶发（热替换、系统扫描）；连续三次说明插件本身不可用，
+/// 继续每次启动都拉起一个必然崩溃的进程只会制造噪音。自动停用后用户仍可
+/// 在插件中心手动重新启用（会重置计数）。
+pub const MAX_FAULT_STREAK: u32 = 3;
 
 struct PluginRuntime {
     status: PluginStatus,
@@ -74,6 +84,10 @@ pub struct PluginHost {
     runtime: BTreeMap<String, PluginRuntime>,
     /// 插件主动推流里的系统通知落到这条队列（与 `host:notifications` 同链路）。
     push_notifications: Option<Arc<QueueNotificationSink>>,
+    /// 每个插件连续进入 `Faulted` 的次数（成功启动后清零）。
+    fault_streak: BTreeMap<String, u32>,
+    /// 因连续故障被自动停用的插件（宿主 UI 负责把 `enabled = false` 写回配置）。
+    auto_disabled: BTreeSet<String>,
 }
 
 impl PluginHost {
@@ -93,6 +107,8 @@ impl PluginHost {
             bus: Arc::new(CapabilityBus::new()),
             runtime: BTreeMap::new(),
             push_notifications: None,
+            fault_streak: BTreeMap::new(),
+            auto_disabled: BTreeSet::new(),
         };
         host.rebuild_runtime();
         host.log_scan_summary();
@@ -205,7 +221,7 @@ impl PluginHost {
                     self.start_plugin(&plugin_id);
                     changed.push(plugin_id);
                 }
-                (true, PluginStatus::Running) => {}
+                (true, PluginStatus::Running | PluginStatus::Starting) => {}
                 (false, PluginStatus::Disabled) => {}
                 (false, _) => {
                     self.stop_plugin(&plugin_id);
@@ -343,6 +359,9 @@ impl PluginHost {
     pub fn dispatch(&mut self, plugin_id: &str, event: UiEvent) -> Result<(), PluginHostError> {
         event.validate()?;
         let settings = self.running_settings(plugin_id)?;
+        if self.backend.supports_async_requests() {
+            return self.backend.dispatch_async(plugin_id, &event, &settings);
+        }
         match self.backend.dispatch(plugin_id, &event, &settings) {
             Ok(None) => Ok(()),
             Ok(Some(view)) => self.store_view(plugin_id, view),
@@ -390,32 +409,24 @@ impl PluginHost {
         if pushes.is_empty() {
             return Vec::new();
         }
-        let running = self
-            .runtime
-            .get(plugin_id)
-            .is_some_and(|runtime| runtime.status.is_running());
-        let mut terminal = Vec::new();
+        let mut delivered = Vec::new();
         for push in pushes {
             match push {
                 PluginPush::ViewReplaced(view) => {
-                    if !running {
+                    if !self.is_active(plugin_id) {
                         tracing::debug!(plugin = %plugin_id, "插件未运行，丢弃推来的整树视图");
                         continue;
                     }
-                    if let Err(error) = view.validate() {
+                    if let Err(error) = self.store_view(plugin_id, view) {
                         tracing::warn!(
                             plugin = %plugin_id,
                             %error,
                             "推来的整树视图未通过校验，保留旧视图"
                         );
-                        continue;
-                    }
-                    if let Some(runtime) = self.runtime.get_mut(plugin_id) {
-                        runtime.view = view;
                     }
                 }
                 PluginPush::ViewPatched(ops) => {
-                    if !running {
+                    if !self.is_active(plugin_id) {
                         tracing::debug!(plugin = %plugin_id, "插件未运行，丢弃推来的视图补丁");
                         continue;
                     }
@@ -431,9 +442,8 @@ impl PluginHost {
                         );
                     }
                 }
-                PluginPush::TerminalOutput { pane_id, bytes } => {
-                    terminal.push(PluginPush::TerminalOutput { pane_id, bytes });
-                }
+                PluginPush::TerminalOutput { .. } => delivered.push(push),
+                PluginPush::HostAction(_) => delivered.push(push),
                 PluginPush::Notification(notification) => match &self.push_notifications {
                     Some(sink) => sink.enqueue(notification),
                     None => {
@@ -444,9 +454,132 @@ impl PluginHost {
                         );
                     }
                 },
+                PluginPush::RequestSettled(outcome) => {
+                    self.handle_request_outcome(plugin_id, outcome);
+                }
+                PluginPush::Fault { reason } => {
+                    // 停用 / 卸载后进程退出也会让读线程推一条 Fault；此时插件
+                    // 已经不是活动状态，不能把它重新标成异常。
+                    if self.is_active(plugin_id) {
+                        self.fault(plugin_id, &PluginHostError::Backend(reason));
+                    } else {
+                        tracing::debug!(plugin = %plugin_id, %reason, "忽略已停用插件的故障推流");
+                    }
+                }
             }
         }
-        terminal
+        delivered
+    }
+
+    /// 插件是否仍处于可接收视图推流的状态（运行中或启动中）。
+    fn is_active(&self, plugin_id: &str) -> bool {
+        self.runtime.get(plugin_id).is_some_and(|runtime| {
+            matches!(
+                runtime.status,
+                PluginStatus::Running | PluginStatus::Starting
+            )
+        })
+    }
+
+    /// 处理一次异步请求的结局（sidecar 的 start / render / dispatch / settings）。
+    fn handle_request_outcome(&mut self, plugin_id: &str, outcome: PluginRequestOutcome) {
+        if !self.is_active(plugin_id) {
+            tracing::debug!(
+                plugin = %plugin_id,
+                request = %outcome.request.as_str(),
+                "忽略已停用插件的请求结局"
+            );
+            return;
+        }
+        if !outcome.ok {
+            let reason = outcome.error.unwrap_or_else(|| "未提供原因".to_string());
+            self.fault(
+                plugin_id,
+                &PluginHostError::Backend(format!(
+                    "旁路进程 `{plugin_id}` 的 {} 请求失败：{reason}",
+                    outcome.request.as_str()
+                )),
+            );
+            return;
+        }
+        match outcome.request {
+            BackendRequestKind::Start => {
+                // 启动成功：立刻投递首帧渲染请求（异步，结果仍走推流）。
+                let settings = match self.runtime.get(plugin_id) {
+                    Some(runtime) => runtime.settings.clone(),
+                    None => return,
+                };
+                if let Err(error) = self.backend.render_async(plugin_id, &settings) {
+                    self.fault(plugin_id, &error);
+                }
+            }
+            BackendRequestKind::Render => match outcome.view {
+                Some(view) => {
+                    if let Err(error) = self.store_view(plugin_id, view) {
+                        self.fault(plugin_id, &error);
+                        return;
+                    }
+                    if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+                        runtime.status = PluginStatus::Running;
+                    }
+                    self.fault_streak.remove(plugin_id);
+                    tracing::info!(plugin = %plugin_id, "插件已启动");
+                }
+                None => {
+                    self.fault(
+                        plugin_id,
+                        &PluginHostError::Backend(format!(
+                            "旁路进程 `{plugin_id}` 的 render 应答缺少 view 字段"
+                        )),
+                    );
+                }
+            },
+            BackendRequestKind::Dispatch | BackendRequestKind::SettingsChanged => {
+                if let Some(view) = outcome.view {
+                    if let Err(error) = self.store_view(plugin_id, view) {
+                        self.fault(plugin_id, &error);
+                    }
+                }
+            }
+            BackendRequestKind::Invoke => {}
+        }
+    }
+
+    /// 回填宿主动作结果（原生选择器 / 动态授权目录）。
+    pub fn respond_host_action(
+        &mut self,
+        plugin_id: &str,
+        request_id: u64,
+        ok: bool,
+        path: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), PluginHostError> {
+        self.backend
+            .respond_host_action(plugin_id, request_id, ok, path, error)
+    }
+
+    /// 取走「因连续故障被自动停用」的插件 id（UI 据此把 `enabled = false`
+    /// 写回配置；取走后清空，避免重复写盘）。
+    pub fn take_auto_disabled(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.auto_disabled)
+            .into_iter()
+            .collect()
+    }
+
+    /// 应用退出：回收全部插件进程与能力注册。
+    pub fn stop_all(&mut self) {
+        self.backend.stop_all();
+        let ids: Vec<String> = self.runtime.keys().cloned().collect();
+        for plugin_id in ids {
+            if let Err(error) = self.bus.unregister_plugin(&plugin_id) {
+                tracing::warn!(plugin = %plugin_id, %error, "退出时注销能力失败（已忽略）");
+            }
+            if let Some(runtime) = self.runtime.get_mut(&plugin_id) {
+                runtime.status = PluginStatus::Disabled;
+                runtime.view = disabled_view();
+            }
+        }
+        self.fault_streak.clear();
     }
 
     /// 向终端面板写用户输入（PL-19）。
@@ -513,6 +646,12 @@ impl PluginHost {
             return;
         }
         let settings = runtime.settings.clone();
+        if self.backend.supports_async_requests() {
+            if let Err(error) = self.backend.settings_changed_async(plugin_id, &settings) {
+                self.fault(plugin_id, &error);
+            }
+            return;
+        }
         match self.backend.settings_changed(plugin_id, &settings) {
             Ok(Some(view)) => {
                 if let Err(error) = self.store_view(plugin_id, view) {
@@ -533,11 +672,37 @@ impl PluginHost {
     }
 
     /// 把插件标成 `Faulted`：记录原因、注销能力、换成错误占位视图。
+    ///
+    /// 连续 [`MAX_FAULT_STREAK`] 次故障后自动停用：回收进程、清空状态并记入
+    /// [`Self::auto_disabled`]，UI 取走后把 `enabled = false` 写回配置。
     fn fault(&mut self, plugin_id: &str, error: &PluginHostError) {
         tracing::error!(plugin = %plugin_id, %error, "插件运行失败，已隔离");
         let reason = error.to_string();
         if let Err(bus_error) = self.bus.unregister_plugin(plugin_id) {
             tracing::warn!(plugin = %plugin_id, %bus_error, "隔离插件时注销能力失败");
+        }
+        let streak = {
+            let entry = self.fault_streak.entry(plugin_id.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        if streak >= MAX_FAULT_STREAK {
+            tracing::warn!(
+                plugin = %plugin_id,
+                streak,
+                "插件连续故障达到上限，自动停用"
+            );
+            if let Err(error) = self.backend.stop(plugin_id, &self.bus) {
+                tracing::warn!(plugin = %plugin_id, %error, "自动停用时回收进程失败（已忽略）");
+            }
+            let _ = self.backend.unload(plugin_id);
+            self.fault_streak.remove(plugin_id);
+            self.auto_disabled.insert(plugin_id.to_string());
+            if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+                runtime.status = PluginStatus::Disabled;
+                runtime.view = disabled_view();
+            }
+            return;
         }
         if let Some(runtime) = self.runtime.get_mut(plugin_id) {
             runtime.status = PluginStatus::Faulted {
@@ -556,6 +721,25 @@ impl PluginHost {
             .get(plugin_id)
             .map(|runtime| runtime.settings.clone())
             .unwrap_or_default();
+        // sidecar：启动与首帧渲染都是真实 IO，投递后立刻返回；先展示加载占位
+        // 视图，结果由 `PluginPush::RequestSettled` 在渲染线程上落地。
+        if plugin.manifest.runtime_tier == melody_plugin_api::RuntimeTier::Sidecar
+            && self.backend.supports_async_requests()
+        {
+            if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+                runtime.status = PluginStatus::Starting;
+                runtime.view = starting_view(&plugin.manifest.name);
+            }
+            let result = self
+                .backend
+                .load(&plugin, &settings)
+                .and_then(|()| self.backend.start_async(&plugin, &settings, &self.bus));
+            if let Err(error) = result {
+                let _ = self.backend.stop(plugin_id, &self.bus);
+                self.fault(plugin_id, &error);
+            }
+            return;
+        }
         let result = self
             .backend
             .load(&plugin, &settings)
@@ -647,6 +831,31 @@ fn disabled_view() -> ViewNode {
     }
 }
 
+/// 启动中的加载占位视图（异步启动期间先给用户一个明确的反馈）。
+fn starting_view(name: &str) -> ViewNode {
+    ViewNode::VStack {
+        gap: Spacing::Sm,
+        align: StackAlign::Center,
+        justify: StackJustify::Center,
+        children: vec![
+            ViewNode::Skeleton {
+                width: Some(220.0),
+                height: 18.0,
+                radius: Default::default(),
+            },
+            ViewNode::Text {
+                id: None,
+                content: format!("正在启动《{name}》…"),
+                style: TextStyle {
+                    color: ColorToken::Muted,
+                    size: TextSize::Sm,
+                    ..TextStyle::default()
+                },
+            },
+        ],
+    }
+}
+
 fn fault_view(reason: &str) -> ViewNode {
     ViewNode::VStack {
         gap: Spacing::Sm,
@@ -665,6 +874,7 @@ fn fault_view(reason: &str) -> ViewNode {
                         tone: ColorToken::Danger,
                     },
                     ViewNode::Text {
+                        id: None,
                         content: "插件运行失败".to_string(),
                         style: TextStyle {
                             color: ColorToken::Danger,
@@ -676,6 +886,7 @@ fn fault_view(reason: &str) -> ViewNode {
                 ],
             },
             ViewNode::Text {
+                id: None,
                 content: reason.to_string(),
                 style: TextStyle {
                     color: ColorToken::Muted,
@@ -684,6 +895,7 @@ fn fault_view(reason: &str) -> ViewNode {
                 },
             },
             ViewNode::Text {
+                id: None,
                 content:
                     "宿主已隔离该插件，其他功能不受影响。在「设置 → 插件」点「重新加载」重试。"
                         .to_string(),
@@ -872,6 +1084,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
                     tone: ColorToken::Primary,
                 },
                 ViewNode::Text {
+                    id: None,
                     content: manifest.name.clone(),
                     style: TextStyle {
                         color: ColorToken::Foreground,
@@ -891,6 +1104,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
             ],
         },
         ViewNode::Text {
+            id: None,
             content: if manifest.description.is_empty() {
                 "由内置示范后端渲染的声明式界面。".to_string()
             } else {
@@ -915,6 +1129,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
                     .settings
                     .iter()
                     .map(|field| ViewNode::Text {
+                        id: None,
                         content: format!(
                             "{}：{}",
                             field.label(),
@@ -955,6 +1170,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
                             size: ControlSize::Sm,
                         },
                         ViewNode::Text {
+                            id: None,
                             content: format!("已点击 {} 次", state.clicks),
                             style: TextStyle {
                                 color: ColorToken::Foreground,
@@ -1025,6 +1241,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
                     commands: demo_canvas_commands(),
                 },
                 ViewNode::Text {
+                    id: None,
                     content: match &state.selected_hit {
                         Some(hit) => format!("命中：{hit}"),
                         None => "点击柱子或折线试试".to_string(),
@@ -1046,6 +1263,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
 
     children.push(ViewNode::Divider);
     children.push(ViewNode::Text {
+        id: None,
         content: format!(
             "最近事件：{} · 设置版本：{}",
             state.last_event.as_deref().unwrap_or("（暂无）"),
@@ -1520,6 +1738,137 @@ step = 0.5
     }
 
     #[test]
+    fn three_consecutive_faults_auto_disable_the_plugin() -> TestResult {
+        use melody_plugin_host::{BackendRequestKind, PluginRequestOutcome};
+
+        /// 异步启动永远失败的后端：每次启动推一条 `Start` 失败结局。
+        #[derive(Default)]
+        struct AsyncFailingBackend {
+            pushes: Vec<PluginPush>,
+        }
+
+        impl PluginBackend for AsyncFailingBackend {
+            fn kind(&self) -> &'static str {
+                "async-failing"
+            }
+
+            fn load(
+                &mut self,
+                _plugin: &melody_core::DiscoveredPlugin,
+                _settings: &SettingsValues,
+            ) -> Result<(), PluginHostError> {
+                Ok(())
+            }
+
+            fn unload(&mut self, _plugin_id: &str) -> Result<(), PluginHostError> {
+                Ok(())
+            }
+
+            fn start(
+                &mut self,
+                _plugin: &melody_core::DiscoveredPlugin,
+                _settings: &SettingsValues,
+                _bus: &Arc<melody_core::CapabilityBus>,
+            ) -> Result<(), PluginHostError> {
+                Err(PluginHostError::Backend("不应走同步启动".to_string()))
+            }
+
+            fn start_async(
+                &mut self,
+                _plugin: &melody_core::DiscoveredPlugin,
+                _settings: &SettingsValues,
+                _bus: &Arc<melody_core::CapabilityBus>,
+            ) -> Result<(), PluginHostError> {
+                self.pushes
+                    .push(PluginPush::RequestSettled(PluginRequestOutcome {
+                        request: BackendRequestKind::Start,
+                        request_id: 1,
+                        ok: false,
+                        error: Some("启动失败".to_string()),
+                        view: None,
+                    }));
+                Ok(())
+            }
+
+            fn supports_async_requests(&self) -> bool {
+                true
+            }
+
+            fn stop(
+                &mut self,
+                _plugin_id: &str,
+                _bus: &Arc<melody_core::CapabilityBus>,
+            ) -> Result<(), PluginHostError> {
+                Ok(())
+            }
+
+            fn render(
+                &mut self,
+                _plugin_id: &str,
+                _settings: &SettingsValues,
+            ) -> Result<ViewNode, PluginHostError> {
+                Ok(ViewNode::text("x"))
+            }
+
+            fn dispatch(
+                &mut self,
+                _plugin_id: &str,
+                _event: &UiEvent,
+                _settings: &SettingsValues,
+            ) -> Result<Option<ViewNode>, PluginHostError> {
+                Ok(None)
+            }
+
+            fn settings_changed(
+                &mut self,
+                _plugin_id: &str,
+                _settings: &SettingsValues,
+            ) -> Result<Option<ViewNode>, PluginHostError> {
+                Ok(None)
+            }
+
+            fn drain_push_events(&mut self, _plugin_id: &str) -> Vec<PluginPush> {
+                std::mem::take(&mut self.pushes)
+            }
+        }
+
+        const SIDECAR_MANIFEST: &str = "id = \"melody.demo.sidecar\"\nname = \"旁路演示\"\nversion = \"0.1.0\"\nruntime_tier = \"sidecar\"\n\n[navigation]\nlabel = \"旁路\"\n\n[sidecar_entries]\n\"macos-aarch64\" = \"bin/worker\"\n";
+
+        let dir = TempDir::new()?;
+        write_plugin(dir.path(), "melody.demo.sidecar", SIDECAR_MANIFEST);
+        let bin = dir.path().join("plugins/melody.demo.sidecar/bin");
+        fs::create_dir_all(&bin)?;
+        fs::write(bin.join("worker"), b"#!/bin/sh\nexit 0\n")?;
+        let mut host = PluginHost::new(dir.path(), Box::new(AsyncFailingBackend::default()));
+        let settings = PluginsSettings {
+            enabled: vec!["melody.demo.sidecar".to_string()],
+            ..PluginsSettings::default()
+        };
+        host.apply_enabled(&settings);
+        assert_eq!(
+            host.status("melody.demo.sidecar").map(|s| s.key()),
+            Some("starting")
+        );
+
+        for round in 0..3 {
+            let _ = host.drain_push_events("melody.demo.sidecar");
+            if round < 2 {
+                host.reload("melody.demo.sidecar")?;
+            }
+        }
+        assert!(
+            host.take_auto_disabled()
+                .contains(&"melody.demo.sidecar".to_string()),
+            "连续三次故障必须自动停用"
+        );
+        assert_eq!(
+            host.status("melody.demo.sidecar").map(|s| s.key()),
+            Some("disabled")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_packages_are_reported_without_stopping_the_scan() -> TestResult {
         let dir = TempDir::new()?;
         write_plugin(dir.path(), "melody.demo", MANIFEST);
@@ -1936,6 +2285,7 @@ default = "未命名"
                 subtitle: None,
                 body: "正文".to_string(),
                 silent: false,
+                action_id: None,
             }),
         )?;
         enqueue(

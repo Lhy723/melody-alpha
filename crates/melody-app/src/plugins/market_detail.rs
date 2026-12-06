@@ -748,6 +748,12 @@ pub fn render_market_detail(
         );
     }
 
+    // 运行档位信任提示：安装前必须让用户看清「沙箱拦截」还是「原生可信进程」。
+    hero = hero.child(crate::plugins::renderer::render_runtime_tier_notice(
+        entry.runtime_tier,
+        palette,
+    ));
+
     // 安装 / 更新进行中：这里只留一行阶段文案。进度条只在顶部队列里出现一次，
     // 详情页再画一根就是同一份进度画两遍。
     if installing {
@@ -809,13 +815,29 @@ pub fn render_market_detail(
 
     // ---- 合并侧栏·上半：权限 ---------------------------------------------
     let chips = permission_chips(&entry.permissions);
-    let mut permissions_section = v_flex().w_full().gap(px(8.)).child(
-        div()
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(palette.foreground)
-            .child("权限"),
-    );
+    let sidecar = entry.runtime_tier == melody_plugin_api::RuntimeTier::Sidecar;
+    let mut permissions_section = v_flex()
+        .w_full()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.foreground)
+                .child(if sidecar {
+                    "能力声明（原生进程）"
+                } else {
+                    "权限"
+                }),
+        )
+        .when(sidecar, |this| {
+            this.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(palette.warning)
+                    .child("以下声明由原生进程自行执行，宿主不提供沙箱拦截。"),
+            )
+        });
     if chips.is_empty() {
         permissions_section = permissions_section.child(
             div()

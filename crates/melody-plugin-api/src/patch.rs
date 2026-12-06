@@ -199,7 +199,9 @@ fn find_node_inner<'a>(node: &'a mut ViewNode, id: &str) -> Option<&'a mut ViewN
         ViewNode::Accordion { items, .. } => items
             .iter_mut()
             .find_map(|item| find_node_inner(&mut item.content, id)),
-        ViewNode::Page { sidebar, content } => {
+        ViewNode::Page {
+            sidebar, content, ..
+        } => {
             if let Some(sidebar) = sidebar.as_deref_mut() {
                 if let Some(found) = find_node_inner(sidebar, id) {
                     return Some(found);
@@ -247,7 +249,9 @@ fn remove_child(node: &mut ViewNode, id: &str) -> bool {
         ViewNode::Accordion { items, .. } => items
             .iter_mut()
             .any(|item| remove_child(&mut item.content, id)),
-        ViewNode::Page { sidebar, content } => {
+        ViewNode::Page {
+            sidebar, content, ..
+        } => {
             sidebar
                 .as_deref_mut()
                 .is_some_and(|sidebar| remove_child(sidebar, id))
@@ -268,7 +272,10 @@ fn remove_from_children(children: &mut Vec<ViewNode>, id: &str) -> bool {
 /// 节点的 id（无 id 的节点返回 `None`）。
 fn node_id(node: &ViewNode) -> Option<&str> {
     match node {
-        ViewNode::Box { id, .. } | ViewNode::Split { id, .. } => id.as_deref(),
+        ViewNode::Box { id, .. }
+        | ViewNode::Split { id, .. }
+        | ViewNode::Text { id, .. }
+        | ViewNode::Image { id, .. } => id.as_deref(),
         ViewNode::VirtualList { id, .. }
         | ViewNode::Button { id, .. }
         | ViewNode::Input { id, .. }
@@ -287,6 +294,7 @@ fn node_id(node: &ViewNode) -> Option<&str> {
         | ViewNode::Modal { id, .. }
         | ViewNode::Widget { id, .. }
         | ViewNode::Canvas { id, .. }
+        | ViewNode::CodeEditor { id, .. }
         | ViewNode::Presence { id, .. } => Some(id),
         _ => None,
     }
@@ -312,6 +320,7 @@ fn text_field_mut(node: &mut ViewNode) -> Option<&mut String> {
         ViewNode::Input { value, .. } => Some(value),
         ViewNode::Textarea { value, .. } => Some(value),
         ViewNode::MentionInput { value, .. } => Some(value),
+        ViewNode::CodeEditor { value, .. } => Some(value),
         _ => None,
     }
 }
@@ -334,6 +343,7 @@ mod tests {
     fn base_tree() -> ViewNode {
         ViewNode::vstack(vec![
             ViewNode::Text {
+                id: None,
                 content: "标题".to_string(),
                 style: TextStyle::default(),
             },
@@ -577,6 +587,7 @@ mod tests {
 
         // Box 是单子节点包装，不支持按下标插入。
         let mut wrapped = ViewNode::Box {
+            context_menu: Vec::new(),
             id: Some("panel".to_string()),
             padding: Spacing::Sm,
             radius: Default::default(),
@@ -849,5 +860,109 @@ mod tests {
         let before = tree.clone();
         apply_patches(&mut tree, &[]).unwrap_or_else(|error| panic!("空补丁必须成功：{error}"));
         assert_eq!(tree, before);
+    }
+}
+
+#[cfg(test)]
+mod pl20_tests {
+    use super::*;
+    use crate::view::TextStyle;
+
+    /// 带 id 的 `Text` 可以被补丁直接定位（流式文本不必整树重发）。
+    #[test]
+    fn text_with_id_is_addressable() {
+        let mut tree = ViewNode::vstack(vec![ViewNode::Text {
+            id: Some("stream".to_string()),
+            content: "第一行".to_string(),
+            style: TextStyle::default(),
+        }]);
+        apply_patches(
+            &mut tree,
+            &[ViewPatchOp::AppendText {
+                id: "stream".to_string(),
+                delta: "\n第二行".to_string(),
+            }],
+        )
+        .unwrap_or_else(|error| panic!("追加必须成功：{error}"));
+        assert!(matches!(
+            &tree,
+            ViewNode::VStack { children, .. }
+                if matches!(&children[0], ViewNode::Text { content, .. } if content.ends_with("第二行"))
+        ));
+
+        let error = apply_patches(
+            &mut tree,
+            &[ViewPatchOp::ReplaceNode {
+                id: "stream".to_string(),
+                node: ViewNode::text("替换"),
+            }],
+        );
+        assert!(error.is_ok(), "带 id 的 Text 必须可整体替换");
+    }
+
+    /// 可编辑代码视图可被 `AppendText` 定位，且不受 16 KiB 文本上限约束。
+    #[test]
+    fn code_editor_is_addressable_and_has_a_larger_limit() {
+        let mut node = ViewNode::CodeEditor {
+            id: "editor".to_string(),
+            value: "fn main() {}".to_string(),
+            language: Some("rust".to_string()),
+            read_only: false,
+            rows: 20,
+            line_numbers: true,
+        };
+        apply_patches(
+            &mut node,
+            &[ViewPatchOp::AppendText {
+                id: "editor".to_string(),
+                delta: "\n// 注释".to_string(),
+            }],
+        )
+        .unwrap_or_else(|error| panic!("代码视图必须可追加：{error}"));
+        assert!(matches!(&node, ViewNode::CodeEditor { value, .. } if value.contains("// 注释")));
+
+        // 16 KiB 文本对 `Textarea` 是上限，对代码视图不是。
+        let big = "x".repeat(crate::view::MAX_TEXT_LEN + 1024);
+        assert!(ViewNode::Textarea {
+            id: "area".to_string(),
+            value: big.clone(),
+            label: None,
+            placeholder: None,
+            rows: 4,
+        }
+        .validate()
+        .is_err());
+        assert!(ViewNode::CodeEditor {
+            id: "editor".to_string(),
+            value: big,
+            language: None,
+            read_only: false,
+            rows: 20,
+            line_numbers: true,
+        }
+        .validate()
+        .is_ok());
+    }
+
+    /// 新节点的 `id` 参与全局唯一性校验：重复 id 必须在协议层拒绝。
+    #[test]
+    fn new_node_ids_take_part_in_global_uniqueness() {
+        let tree = ViewNode::vstack(vec![
+            ViewNode::Text {
+                id: Some("dup".to_string()),
+                content: "a".to_string(),
+                style: TextStyle::default(),
+            },
+            ViewNode::Image {
+                id: Some("dup".to_string()),
+                src: "plugin:thumb.png".to_string(),
+                alt: None,
+                width: None,
+                height: None,
+                fit: crate::view::ImageFit::Contain,
+                radius: Default::default(),
+            },
+        ]);
+        assert!(tree.validate().is_err());
     }
 }

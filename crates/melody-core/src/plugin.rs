@@ -1092,6 +1092,12 @@ pub struct MarketplaceEntry {
     pub tags: Vec<String>,
     /// 权限声明（与插件清单同构，界面直接复用权限徽章）。
     pub permissions: PermissionSpec,
+    /// 运行档位（`wasm` / `sidecar`）。旧索引没有这个字段时按 `wasm` 处理。
+    ///
+    /// 市场详情页据此展示「WASM 沙箱」或「原生可信运行档」的信任提示：档位
+    /// 决定权限是**被宿主拦截**还是**仅作运行声明**，必须在安装前讲清楚。
+    #[serde(default)]
+    pub runtime_tier: melody_plugin_api::RuntimeTier,
     /// 项目主页（可空）。
     pub homepage: String,
     /// 仓库 README 的原始文件地址（可空；旧索引没有这个字段时向后兼容）。
@@ -3973,6 +3979,7 @@ default = true
                 icon_url: "https://example.com/notes.svg".to_string(),
                 category: "knowledge".to_string(),
                 tags: vec!["markdown".to_string(), "笔记".to_string()],
+                runtime_tier: Default::default(),
                 permissions: PermissionSpec {
                     fs_read: true,
                     fs_write: true,

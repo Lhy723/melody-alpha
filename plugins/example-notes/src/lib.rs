@@ -836,6 +836,7 @@ impl NotesPlugin {
                     .unwrap_or(0);
                 let mut header = vec![
                     ViewNode::Text {
+                        id: None,
                         content: breadcrumb(&path),
                         style: TextStyle {
                             color: ColorToken::Muted,
@@ -1204,7 +1205,9 @@ mod tests {
             ViewNode::Scroll { child } | ViewNode::Card { child, .. } => {
                 collect_control_ids(child, ids)
             }
-            ViewNode::Page { sidebar, content } => {
+            ViewNode::Page {
+                sidebar, content, ..
+            } => {
                 if let Some(sidebar) = sidebar {
                     collect_control_ids(sidebar, ids);
                 }
@@ -1245,7 +1248,9 @@ mod tests {
                 collect_texts(second, out);
             }
             ViewNode::Scroll { child } | ViewNode::Card { child, .. } => collect_texts(child, out),
-            ViewNode::Page { sidebar, content } => {
+            ViewNode::Page {
+                sidebar, content, ..
+            } => {
                 if let Some(sidebar) = sidebar {
                     collect_texts(sidebar, out);
                 }

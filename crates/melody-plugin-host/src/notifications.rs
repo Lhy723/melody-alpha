@@ -19,6 +19,10 @@ pub const MAX_NOTIFICATION_TITLE_LEN: usize = 128;
 pub const MAX_NOTIFICATION_BODY_LEN: usize = 1024;
 /// 通知副标题长度上限。
 pub const MAX_NOTIFICATION_SUBTITLE_LEN: usize = 128;
+/// 通知动作 id 长度上限。
+pub const MAX_NOTIFICATION_ACTION_ID_LEN: usize = 128;
+/// 插件请求写入剪贴板的文本上限（字符数）。
+pub const MAX_CLIPBOARD_TEXT_LEN: usize = 64 * 1024;
 
 /// 一条来自插件的通知请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +39,10 @@ pub struct PluginNotification {
     pub body: String,
     /// 是否静音。
     pub silent: bool,
+    /// 可选动作 id：用户点击通知时宿主激活窗口、切到该插件页并回传
+    /// `UiEvent::NotificationClicked { id }`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
 }
 
 /// 通知接收器（宿主实现）。
@@ -98,6 +106,7 @@ mod tests {
             subtitle: None,
             body: "正文".to_string(),
             silent: false,
+            action_id: None,
         }
     }
 

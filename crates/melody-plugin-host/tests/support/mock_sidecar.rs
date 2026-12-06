@@ -43,6 +43,46 @@ fn main() {
             "start" => {
                 dump_start(&line);
                 respond(&mut stdout, request_id, true, None, None);
+                // 协议版本：`<MELODY_CONFIG_DIR>/mock-protocol` 可覆盖（重启回归测试
+                // 用它模拟同一个插件从 v2 降级到 v1、再升级回 v2）；`.legacy` 后缀
+                // 固定模拟只实现 v1 的旧插件（不发 ready）。
+                let protocol = if plugin_id.ends_with(".legacy") {
+                    1
+                } else {
+                    protocol_override().unwrap_or(2)
+                };
+                if protocol >= 2 {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"ready\",\"protocol\":{protocol},\"plugin_version\":\"0.1.0\"}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                }
+                // `.tree` 后缀：拉起一个孙进程，验证宿主按进程组回收。
+                if plugin_id.ends_with(".tree") {
+                    if let Ok(mut child) = std::process::Command::new("sleep")
+                        .arg("60")
+                        .spawn()
+                    {
+                        if let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") {
+                            let path =
+                                std::path::PathBuf::from(config_dir).join("mock-child.pid");
+                            std::fs::write(path, child.id().to_string()).ok();
+                        }
+                        // 不 wait：孙进程活到进程组被宿主杀掉为止。
+                        std::mem::forget(child);
+                    }
+                }
+                // `.clip` 后缀：启动后请求写剪贴板。
+                if plugin_id.ends_with(".clip") {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"clipboard_write\",\"text\":\"来自旁路\"}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                }
                 // `.push` 后缀：各推一帧整树 + 一帧补丁，内容带自身插件 id，
                 // 供「两个 sidecar 同时推流、队列按插件隔离」的测试断言归属。
                 if plugin_id.ends_with(".push") {
@@ -60,6 +100,22 @@ fn main() {
                 }
             }
             "render" => {
+                // `.stale` + 一次性标记：第一次 render 故意不回应答，只推一帧
+                // 旧视图与终端字节，模拟「重启时仍有在途请求」的进程。
+                if plugin_id.ends_with(".stale") && take_stale_marker() {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"view_patched\",\"ops\":[{{\"op\":\"append_text\",\"id\":\"log-view\",\"delta\":\"stale\"}}]}}"
+                    )
+                    .ok();
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"terminal_output\",\"pane_id\":\"pane\",\"bytes\":[115,116,97,108,101]}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                    continue;
+                }
                 if plugin_id.ends_with(".crash") {
                     std::process::exit(1);
                 }
@@ -73,6 +129,14 @@ fn main() {
                     Some("{\"type\":\"empty\",\"title\":\"sidecar ok\"}"),
                     None,
                 );
+                if plugin_id.ends_with(".pick") {
+                    writeln!(
+                        stdout,
+                        "{{\"type\":\"pick_path\",\"request_id\":900,\"mode\":\"directory\",\"title\":\"选择目录\"}}"
+                    )
+                    .ok();
+                    stdout.flush().ok();
+                }
                 // 主动推流：一个补丁 + 一条通知。
                 writeln!(
                     stdout,
@@ -131,6 +195,22 @@ fn main() {
                 .ok();
                 stdout.flush().ok();
             }
+            "invoke" => {
+                let method = field(&line, "method").unwrap_or_default();
+                record_frame(&line);
+                writeln!(
+                    stdout,
+                    "{{\"type\":\"response\",\"request_id\":{request_id},\"ok\":true,\"result\":{{\"echo\":\"{method}\"}}}}"
+                )
+                .ok();
+                stdout.flush().ok();
+            }
+            "authorized_dirs_changed" => {
+                record_frame(&line);
+            }
+            "host_action_result" => {
+                record_frame(&line);
+            }
             "stop" => {
                 if let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") {
                     let path = std::path::PathBuf::from(config_dir).join("mock-stopped.marker");
@@ -142,6 +222,39 @@ fn main() {
             _ => {}
         }
     }
+}
+
+/// 消费一次性标记 `<MELODY_CONFIG_DIR>/mock-stale-once`（存在即删除并返回 true）。
+fn take_stale_marker() -> bool {
+    let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") else {
+        return false;
+    };
+    let path = std::path::PathBuf::from(config_dir).join("mock-stale-once");
+    if !path.is_file() {
+        return false;
+    }
+    std::fs::remove_file(&path).ok();
+    true
+}
+
+/// 读取 `<MELODY_CONFIG_DIR>/mock-protocol` 里的协议版本覆盖值。
+fn protocol_override() -> Option<u32> {
+    let config_dir = std::env::var_os("MELODY_CONFIG_DIR")?;
+    let text = std::fs::read_to_string(std::path::PathBuf::from(config_dir).join("mock-protocol"))
+        .ok()?;
+    text.trim().parse().ok()
+}
+
+/// 把收到的帧追加到 `<MELODY_CONFIG_DIR>/mock-frames.log`（供测试断言）。
+fn record_frame(line: &str) {
+    let Some(config_dir) = std::env::var_os("MELODY_CONFIG_DIR") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(config_dir).join("mock-frames.log");
+    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+    existing.push_str(line.trim());
+    existing.push('\n');
+    std::fs::write(path, existing).ok();
 }
 
 /// 把注入的环境变量与 `start` 原始帧落盘（测试据此断言握手内容）。
