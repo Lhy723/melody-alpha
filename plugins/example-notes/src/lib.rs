@@ -1202,7 +1202,7 @@ mod tests {
                 collect_control_ids(first, ids);
                 collect_control_ids(second, ids);
             }
-            ViewNode::Scroll { child } | ViewNode::Card { child, .. } => {
+            ViewNode::Scroll { child, .. } | ViewNode::Card { child, .. } => {
                 collect_control_ids(child, ids)
             }
             ViewNode::Page {
@@ -1247,7 +1247,9 @@ mod tests {
                 collect_texts(first, out);
                 collect_texts(second, out);
             }
-            ViewNode::Scroll { child } | ViewNode::Card { child, .. } => collect_texts(child, out),
+            ViewNode::Scroll { child, .. } | ViewNode::Card { child, .. } => {
+                collect_texts(child, out)
+            }
             ViewNode::Page {
                 sidebar, content, ..
             } => {

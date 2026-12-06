@@ -2785,6 +2785,7 @@ mod generation_tests {
             gap: melody_plugin_api::Spacing::Sm,
             align: melody_plugin_api::StackAlign::Start,
             justify: melody_plugin_api::StackJustify::Start,
+            fill: false,
             children: vec![dup_button("A"), dup_button("B")],
         };
         let line = serde_json::json!({ "type": "view_replaced", "view": invalid }).to_string();

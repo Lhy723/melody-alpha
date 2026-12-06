@@ -31,6 +31,14 @@ pub const MIN_SPLIT_RATIO: f32 = 0.05;
 pub const MAX_SPLIT_RATIO: f32 = 0.95;
 /// 分隔条的命中带宽度（逻辑像素）。
 pub const SPLIT_HANDLE_THICKNESS: f32 = 6.0;
+/// 分栏间距（与 `Spacing::Md` 一致）。
+const SPLIT_GAP: f32 = 12.0;
+/// 分隔条 + 两侧间距占用的主轴长度。
+pub const SPLIT_GUTTER: f32 = SPLIT_HANDLE_THICKNESS + 2.0 * SPLIT_GAP;
+/// 第二栏的最小主轴长度（水平 96px / 垂直 72px）。
+pub const MIN_SECOND_PANE: f32 = 96.0;
+/// 垂直分栏的第二栏最小高度。
+pub const MIN_SECOND_PANE_VERTICAL: f32 = 72.0;
 /// 比例比较容差。
 const RATIO_EPSILON: f32 = 1e-4;
 
@@ -50,6 +58,23 @@ pub fn clamp_split_ratio(ratio: f32) -> f32 {
 /// `start_ratio` 是按下时的比例，`delta` 是沿主轴（水平分栏用 x、垂直分栏用 y）
 /// 的位移，`extent` 是分栏容器在主轴上已经布局出来的长度。容器尚未布局
 /// （`extent <= 0`）时保持原比例，绝不拿 0 当除数。
+/// 按容器主轴长度钳制比例，保证第二栏不会被挤成 0px。
+///
+/// `extent <= 0`（尚未布局）时只做协议范围钳制。
+pub fn clamp_ratio_for_extent(ratio: f32, extent: f32, horizontal: bool) -> f32 {
+    let ratio = clamp_split_ratio(ratio);
+    if !extent.is_finite() || extent <= 0.0 {
+        return ratio;
+    }
+    let min_second = if horizontal {
+        MIN_SECOND_PANE
+    } else {
+        MIN_SECOND_PANE_VERTICAL
+    };
+    let max_ratio = 1.0 - (SPLIT_GUTTER + min_second) / extent;
+    ratio.min(max_ratio.max(MIN_SPLIT_RATIO))
+}
+
 pub fn drag_ratio(start_ratio: f32, delta: f32, extent: f32) -> f32 {
     if !extent.is_finite() || extent <= 0.0 {
         return clamp_split_ratio(start_ratio);
@@ -68,15 +93,23 @@ pub struct SplitDrag {
     pub start_position: f32,
     /// 当前指针沿主轴的窗口坐标。
     pub current_position: f32,
+    /// 是否水平分栏（决定主轴与第二栏最小尺寸）。
+    pub horizontal: bool,
 }
 
 impl SplitDrag {
-    /// 当前指针位置换算出的比例。
+    /// 当前指针位置换算出的比例，并按容器主轴长度钳制。
+    ///
+    /// 渲染、缓存写入与 `SplitResized` 回传都必须走这里，三者严格一致。
     pub fn current_ratio(&self, extent: f32) -> f32 {
-        drag_ratio(
-            self.start_ratio,
-            self.current_position - self.start_position,
+        clamp_ratio_for_extent(
+            drag_ratio(
+                self.start_ratio,
+                self.current_position - self.start_position,
+                extent,
+            ),
             extent,
+            self.horizontal,
         )
     }
 }
@@ -144,6 +177,7 @@ pub(crate) fn render_split(
     first: &ViewNode,
     second: &ViewNode,
     ratio: f32,
+    fill: bool,
     path: &str,
     ctx: &ViewRenderContext<'_>,
     host: &mut dyn PluginViewHost,
@@ -171,7 +205,7 @@ pub(crate) fn render_split(
         .and_then(|slot| slot.borrow().clone())
         .filter(|drag| Some(drag.key.as_str()) == key.as_deref());
     let effective = match &drag {
-        Some(drag) => drag.current_ratio(extent_cell.get().max(1.)),
+        Some(drag) => drag.current_ratio(extent_cell.get()),
         None => ratio_cell.get(),
     };
 
@@ -183,9 +217,13 @@ pub(crate) fn render_split(
         // 竖排时高度来自父容器：`min_h_0` 让下栏在可滚动页面里正常收敛，
         // 不会因为内容高度撑开而溢出截断。
         .min_h_0()
+        .min_w_0()
         .items_stretch()
         .relative()
-        .gap(px(melody_plugin_api::Spacing::Md.value()));
+        .gap(px(SPLIT_GAP));
+    if fill {
+        container = container.flex_1().min_h_0().min_w_0();
+    }
 
     // 主轴长度测量：绝对定位的透明 canvas 覆盖整块分栏，paint 时把已布局
     // 的宽度 / 高度回填给缓存。它没有命中区，不会拦鼠标事件。
@@ -212,6 +250,8 @@ pub(crate) fn render_split(
         }
     };
 
+    // 渲染与缓存/事件共用同一个按 extent 的钳制；extent 未布局时只做协议范围钳制。
+    let effective = clamp_ratio_for_extent(effective, extent_cell.get(), horizontal);
     let drag_enabled = resizable && id.is_some();
     let handle = if drag_enabled {
         let event_id = id.unwrap_or_default().to_string();
@@ -303,6 +343,7 @@ pub(crate) fn render_split(
                         start_ratio: begin_ratio.get(),
                         start_position: position,
                         current_position: position,
+                        horizontal,
                     });
                     window.refresh();
                 }
@@ -333,8 +374,23 @@ pub(crate) fn render_split(
         window,
         cx,
     );
-    let mut first_box = div().min_w_0().child(first_element);
-    let second_box = div().flex_1().min_w_0().min_h_0().child(second_element);
+    // 子容器必须是 flex 列：`block` 包装会截断内部的 flex 高度链，
+    // 让 `fill` 的孙节点只能撑到内容高度。
+    let mut first_box = div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .min_h_0()
+        .flex_shrink_0()
+        .child(first_element);
+    let second_box = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .child(second_element);
     if horizontal {
         first_box = first_box.w(relative(effective)).min_h_0();
     } else {
@@ -369,7 +425,9 @@ fn finish_split_drag(
     if Some(drag.key.as_str()) != key {
         return;
     }
-    let final_ratio = drag.current_ratio(extent.get().max(1.));
+    // `current_ratio` 已经按真实 extent 钳制：缓存写回与事件回传不会出现
+    // 「画面停在 0.84、插件收到 0.95」的不一致。
+    let final_ratio = drag.current_ratio(extent.get());
     ratio.set(final_ratio);
     on_event(
         UiEvent::SplitResized {
@@ -387,7 +445,8 @@ mod tests {
     // 显式导入被测项：父模块的 `use gpui_kit::*` 会把 gpui 的 `test` 过程宏
     // 带进来，`use super::*` 再导出会让 `#[test]` 解析到那个宏上。
     use super::{
-        clamp_split_ratio, drag_ratio, SplitDrag, SplitRatioEntry, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
+        clamp_ratio_for_extent, clamp_split_ratio, drag_ratio, SplitDrag, SplitRatioEntry,
+        MAX_SPLIT_RATIO, MIN_SECOND_PANE, MIN_SPLIT_RATIO, SPLIT_GUTTER,
     };
 
     #[test]
@@ -411,6 +470,16 @@ mod tests {
     }
 
     #[test]
+    fn extreme_ratios_leave_the_second_pane_usable() {
+        let extent = 800.0;
+        let clamped = clamp_ratio_for_extent(0.95, extent, true);
+        let second = extent * (1.0 - clamped) - SPLIT_GUTTER;
+        assert!(second >= MIN_SECOND_PANE - 0.01, "second pane {second}");
+        // 尚未布局时保持协议范围。
+        assert!((clamp_ratio_for_extent(0.9, 0.0, true) - 0.9).abs() < 1e-5);
+    }
+
+    #[test]
     fn drag_ratio_never_divides_by_zero() {
         assert!((drag_ratio(0.5, 120.0, 0.0) - 0.5).abs() < 1e-5);
         assert!((drag_ratio(0.7, 120.0, f32::NAN) - 0.7).abs() < 1e-5);
@@ -423,8 +492,36 @@ mod tests {
             start_ratio: 0.4,
             start_position: 200.0,
             current_position: 260.0,
+            horizontal: true,
         };
         assert!((drag.current_ratio(600.0) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn drag_ratio_matches_render_extent_clamp_for_cache_and_event() {
+        // 800px 宽、水平分栏：第二栏 96 + gutter 30 封顶，0.95 必须收敛到
+        // 同一个可布局比例；渲染、缓存和事件都复用 `current_ratio`。
+        let horizontal = SplitDrag {
+            key: "melody.notes:split:main".to_string(),
+            start_ratio: 0.5,
+            start_position: 0.0,
+            current_position: 10_000.0,
+            horizontal: true,
+        };
+        let expected = clamp_ratio_for_extent(MAX_SPLIT_RATIO, 800.0, true);
+        assert!((horizontal.current_ratio(800.0) - expected).abs() < 1e-6);
+        assert!(horizontal.current_ratio(800.0) < MAX_SPLIT_RATIO);
+
+        // 垂直分栏同理，使用 72px 的第二栏下限。
+        let vertical = SplitDrag {
+            horizontal: false,
+            ..horizontal
+        };
+        assert!(
+            (vertical.current_ratio(800.0) - clamp_ratio_for_extent(MAX_SPLIT_RATIO, 800.0, false))
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]

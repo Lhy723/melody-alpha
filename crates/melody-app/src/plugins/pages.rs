@@ -1653,6 +1653,34 @@ pub fn split_page(view: &ViewNode) -> (Option<&ViewNode>, &ViewNode) {
 /// 拆分之后 `ViewNode::Page` 的渲染分支不再执行，`drop_target` 只能由调用方
 /// 显式挂载。用一个三元组而不是让调用方回头再读一次根视图，是为了让「拆分」
 /// 与「落点」在类型上绑在一起：漏处理会是一个显眼的 `_`，而不是一处静默失效。
+/// 页面是否要求主内容区撑满视口（`Page.fill_viewport`）。
+pub fn page_fill_viewport(view: &ViewNode) -> bool {
+    match view {
+        ViewNode::Page { fill_viewport, .. } => *fill_viewport,
+        _ => false,
+    }
+}
+
+/// `fill_viewport` 主区外边距；非填充页面返回 0（由旧渲染路径自己加 24px）。
+pub fn page_padding(view: &ViewNode) -> f32 {
+    match view {
+        ViewNode::Page {
+            fill_viewport: true,
+            padding,
+            ..
+        } => padding.unwrap_or(0.0).max(0.0),
+        _ => 0.0,
+    }
+}
+
+/// 插件声明的侧栏宽度（`Page.sidebar_width`）。
+pub fn page_sidebar_width(view: &ViewNode) -> Option<f32> {
+    match view {
+        ViewNode::Page { sidebar_width, .. } => *sidebar_width,
+        _ => None,
+    }
+}
+
 pub fn split_page_with_drop_target(
     view: &ViewNode,
 ) -> (Option<&ViewNode>, &ViewNode, Option<&str>) {
@@ -2935,11 +2963,20 @@ impl Render for PluginPageView {
         // 终端：键盘输入 / 尺寸变化在渲染结束后回传，光标闪烁只在有焦点时挂任务。
         self.flush_terminal_outbox(window, cx);
         self.ensure_terminal_blink(window, cx);
-        let body = animated_enter_flow(
-            transition_id("plugin-page", &self.plugin_id, revision),
-            motion_enabled,
-            body,
-        );
+        let fill_viewport = view.as_ref().is_some_and(page_fill_viewport);
+        let body = if fill_viewport {
+            crate::motion::animated_enter_flow_fill(
+                transition_id("plugin-page", &self.plugin_id, revision),
+                motion_enabled,
+                body,
+            )
+        } else {
+            animated_enter_flow(
+                transition_id("plugin-page", &self.plugin_id, revision),
+                motion_enabled,
+                body,
+            )
+        };
 
         let center = self.center.clone();
         let plugin_id = self.plugin_id.clone();
@@ -3037,25 +3074,47 @@ impl Render for PluginPageView {
                     ),
             );
         }
-        let content = div()
-            .id("plugin-page-content")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(PLUGIN_PAGE_PADDING)
-            .pt(if has_sidebar { px(20.) } else { px(0.) })
-            .pb(px(28.))
-            .child(body);
+        // `fill_viewport` 页面自己管理滚动（固定顶栏 + 滚动区 + 贴底状态条），
+        // 宿主只给一块撑满的 flex 容器；旧页面保持原来的滚动 + 24px 内边距。
+        let padding = view.as_ref().map(page_padding).unwrap_or(0.0);
+        let content = if fill_viewport {
+            div()
+                .id("plugin-page-content")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .p(px(padding))
+                .child(body)
+                .into_any_element()
+        } else {
+            div()
+                .id("plugin-page-content")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(PLUGIN_PAGE_PADDING)
+                .pt(if has_sidebar { px(20.) } else { px(0.) })
+                .pb(px(28.))
+                .child(body)
+                .into_any_element()
+        };
         // 落点挂在**内容容器**而不是内容本身：容器含有内边距，拖到 padding 上
         // 同样应当算作「拖进页面」。包装层复制同样的 flex 尺寸约束，布局不变。
         let content = match page_drop_target {
             Some(target) => crate::plugins::renderer::drop_target_shell(
-                div().flex_1().min_h_0().w_full(),
-                content.into_any_element(),
+                if fill_viewport {
+                    div().flex().flex_col().flex_1().min_h_0().w_full()
+                } else {
+                    div().flex_1().min_h_0().w_full()
+                },
+                content,
                 &target,
                 &ctx,
             ),
-            None => content.into_any_element(),
+            None => content,
         };
         page.child(content)
     }
@@ -3263,6 +3322,7 @@ impl Render for PluginSidebarView {
         }
         // 侧栏也可能挂终端槽：推流与回传走同一套运行时（光标闪烁只在主卡片）。
         self.pump_terminal_output(cx);
+        let fill_viewport = view.as_ref().is_some_and(page_fill_viewport);
         let body = match sidebar_view {
             Some(sidebar) => render_view(&sidebar, &ctx, self, window, cx),
             None => div()
@@ -3273,26 +3333,56 @@ impl Render for PluginSidebarView {
                 .into_any_element(),
         };
         self.flush_terminal_outbox(window, cx);
-        let body = animated_enter_flow(
-            transition_id("plugin-sidebar", &self.plugin_id, revision),
-            motion_enabled,
-            body,
-        );
+        let body = if fill_viewport {
+            crate::motion::animated_enter_flow_fill(
+                transition_id("plugin-sidebar", &self.plugin_id, revision),
+                motion_enabled,
+                body,
+            )
+        } else {
+            animated_enter_flow(
+                transition_id("plugin-sidebar", &self.plugin_id, revision),
+                motion_enabled,
+                body,
+            )
+        };
         // 页面级拖放要求「整页（侧栏 + 主内容区）都是落点」：侧栏是独立视图，
         // 必须自己再挂一次同一个 `drop_target`，否则拖到侧栏上什么也不发生。
         let body = match page_drop_target {
-            Some(target) => crate::plugins::renderer::attach_drop_target(body, &target, &ctx),
+            Some(target) => crate::plugins::renderer::drop_target_shell(
+                if fill_viewport {
+                    div().flex().flex_col().flex_1().min_h_0().w_full()
+                } else {
+                    div().w_full()
+                },
+                body,
+                &target,
+                &ctx,
+            ),
             None => body,
         };
 
-        div()
-            .id("plugin-sidebar-body")
-            .size_full()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(12.))
-            .pb(px(12.))
-            .child(body)
+        if fill_viewport {
+            // 插件内部用 `Scroll { fill: true }` 自己管滚动：固定顶栏 +
+            // 滚动会话树 + 贴底状态条，宿主不能再套一层滚动。
+            div()
+                .id("plugin-sidebar-body")
+                .flex()
+                .flex_col()
+                .size_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(body)
+        } else {
+            div()
+                .id("plugin-sidebar-body")
+                .size_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(12.))
+                .pb(px(12.))
+                .child(body)
+        }
     }
 }
 
@@ -3877,14 +3967,15 @@ impl Render for PluginSettingsPage {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_renderable, pane_belongs_to, path_picker_label, path_prompt_options,
-        permission_badges, permission_badges_with_risk, setting_control, setting_display_value,
-        take_picked_dir, text_control_width, PathPickGuard, PermissionKind, SettingControl,
-        PICK_PATH_IN_FLIGHT_REASON,
+        check_renderable, page_fill_viewport, page_padding, page_sidebar_width, pane_belongs_to,
+        path_picker_label, path_prompt_options, permission_badges, permission_badges_with_risk,
+        setting_control, setting_display_value, take_picked_dir, text_control_width, PathPickGuard,
+        PermissionKind, SettingControl, PICK_PATH_IN_FLIGHT_REASON,
     };
     use gpui_kit::px;
     use melody_plugin_api::{
         PermissionSpec, SelectOption, SettingField, SettingValue, SettingsSchema, SettingsValues,
+        ViewNode,
     };
     use std::collections::BTreeMap;
 
@@ -4373,6 +4464,9 @@ mod tests {
             sidebar: Some(Box::new(ViewNode::text("侧栏"))),
             shortcuts: Vec::new(),
             drop_target: Some("page-drop".to_string()),
+            fill_viewport: false,
+            padding: None,
+            sidebar_width: None,
             content: Box::new(ViewNode::text("正文")),
         };
         let (sidebar, content, drop_target) = split_page_with_drop_target(&page);
@@ -4387,6 +4481,9 @@ mod tests {
             sidebar: Some(Box::new(ViewNode::text("侧栏"))),
             shortcuts: Vec::new(),
             drop_target: None,
+            fill_viewport: false,
+            padding: None,
+            sidebar_width: None,
             content: Box::new(ViewNode::text("正文")),
         };
         assert_eq!(split_page_with_drop_target(&plain).2, None);
@@ -4410,6 +4507,39 @@ mod tests {
             split_page_with_drop_target(&page).2,
             "拆分路径与通用路径必须给出同一个页面级落点"
         );
+    }
+
+    #[test]
+    fn page_fill_accessors_keep_old_pages_unchanged() {
+        let page = ViewNode::Page {
+            shortcuts: Vec::new(),
+            sidebar: None,
+            drop_target: None,
+            fill_viewport: true,
+            padding: Some(16.0),
+            sidebar_width: Some(300.0),
+            content: Box::new(ViewNode::text("正文")),
+        };
+        assert!(page_fill_viewport(&page));
+        assert_eq!(page_padding(&page), 16.0);
+        assert_eq!(page_sidebar_width(&page), Some(300.0));
+
+        let legacy = ViewNode::Page {
+            shortcuts: Vec::new(),
+            sidebar: None,
+            drop_target: None,
+            fill_viewport: false,
+            padding: None,
+            sidebar_width: None,
+            content: Box::new(ViewNode::text("旧页面")),
+        };
+        assert!(!page_fill_viewport(&legacy));
+        assert_eq!(page_padding(&legacy), 0.0);
+        assert_eq!(page_sidebar_width(&legacy), None);
+        // 非 Page 根节点一律按旧全宽路径处理。
+        let text = ViewNode::text("x");
+        assert!(!page_fill_viewport(&text));
+        assert_eq!(page_sidebar_width(&text), None);
     }
 
     #[test]

@@ -67,7 +67,8 @@ pub use melody_plugin_api::{
     apply_patches, AccordionItem, BreadcrumbItem, ButtonStyle, ColorToken, ControlSize, DrawCmd,
     ListItem, Point, RadiusToken, RuntimeTier, SettingValue, SettingsValues, Spacing,
     SplitDirection, StackAlign, StackJustify, TabSpec, TextAlign, TextSize, TextStyle, TextWeight,
-    TransitionKind, TreeNode, UiEvent, ViewError, ViewNode, ViewPatchOp, ViewSelectOption,
+    TransitionKind, TreeAction, TreeNode, UiEvent, ViewError, ViewNode, ViewPatchOp,
+    ViewSelectOption,
 };
 
 /// 把 [`Plugin`] 实现导出成宿主 ABI 要求的 8 个 WASM 符号。
