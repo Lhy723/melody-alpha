@@ -2,7 +2,7 @@
 
 > **定位**：把「插件中心 → 插件市场」从「浏览器打开下载链接」升级为完整的一键安装、更新与卸载闭环，并把官方插件仓库 `Lhy723/melody-alpha-plugins` 的索引 / 打包契约、宿主的下载与解压安全约束固定下来。
 >
-> **状态**：已落地。索引格式与界面交互的母文档仍是 [`15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md`](15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md)，插件运行时协议见 [`12-PLUGIN-SYSTEM-SPEC.md`](12-PLUGIN-SYSTEM-SPEC.md)。
+> **状态**：已落地（后续已随 PL-19 / PL-20 与 `Lhy723/melody-alpha-plugins` PR #3 同步 Sidecar 运行档位、`sidecar_entries`、`readme_url`、11 项权限与分级信任展示）。索引格式与界面交互的母文档仍是 [`15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md`](15-PLUGIN-HUB-AND-MARKETPLACE-SPEC.md)，插件运行时协议见 [`12-PLUGIN-SYSTEM-SPEC.md`](12-PLUGIN-SYSTEM-SPEC.md)，Sidecar 规范见 [`19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md`](19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md)。
 
 ## 1. 官方市场源
 
@@ -34,8 +34,23 @@
       "icon_url": "https://raw.githubusercontent.com/Lhy723/melody-alpha-plugins/main/icons/melody.notes.svg",
       "category": "knowledge",
       "tags": ["markdown", "笔记"],
-      "permissions": { "fs_read": true, "fs_write": true, "kv": true },
+      "runtime_tier": "wasm",
+      "sidecar_entries": {},
+      "permissions": {
+        "fs_read": true,
+        "fs_write": true,
+        "http_domains": [],
+        "kv": true,
+        "notifications": false,
+        "process_exec": false,
+        "pty": false,
+        "background_daemon": false,
+        "local_server": false,
+        "os_automation": false,
+        "bus_invoke": []
+      },
       "homepage": "https://github.com/Lhy723/melody-alpha-plugins",
+      "readme_url": "",
       "download_url": "https://raw.githubusercontent.com/Lhy723/melody-alpha-plugins/main/packages/melody.notes-1.2.0.zip",
       "sha256": "<64 位十六进制>",
       "min_host_version": "0.1.0"
@@ -49,18 +64,23 @@
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `schema_version` | 否 | 缺省为 1；高于宿主 `MARKETPLACE_SCHEMA_VERSION` 的索引被整体拒绝 |
-| `updated_at` | 否 | ISO-8601 字符串，纯展示 |
+| `updated_at` | 否 | ISO-8601 字符串，纯展示（官方市场仓库要求 UTC 结尾 `Z` 或 `+00:00`） |
 | `plugins` | 是 | 条目数组；`id` 非法或重复的条目在 `MarketplaceIndex::normalize` 里丢弃（保留首个） |
-| `id` | 是 | 必须与包内 `plugin.toml` 的 `id` 完全一致，且符合插件 id 规则（小写字母 / 数字 / `.` / `-` / `_`） |
-| `name` / `description` / `author` / `tags` / `category` | 否 | 展示与检索用；分类中英文都认 |
+| `id` | 是 | 必须与包内 `plugin.toml` 的 `id` 完全一致，且符合插件 id 规则（宿主允许小写字母 / 数字 / `.` / `-` / `_`；官方市场更严格，3–64 位且不允许下划线） |
+| `name` / `description` / `author` / `tags` / `category` | 否 | 展示与检索用；分类中英文都认（官方市场要求四选一：`knowledge` / `productivity` / `assistant` / `developer`） |
 | `version` | 是 | 语义化版本；宿主按「点分数字 + `-` 预发布后缀」与本地比较 |
 | `icon` | 否 | 与 `navigation.icon` 同一套语义图标名；也是 `icon_url` 不可用时的回退 |
-| `icon_url` | 否 | 可选远程图标地址：只允许 `https://` / 本机回环 `http://` / `file://`；`MarketplaceIndex::normalize` 会清空不合法地址（不丢弃条目）；下载上限 128 KiB、超时 8 秒，失败/加载中回退 `icon` |
-| `permissions` | 否 | 与 `PermissionSpec` 同构，界面复用权限徽章 |
-| `homepage` | 否 | 项目主页，仅作为可点击入口 |
+| `icon_url` | 否 | 可选远程图标地址：只允许 `https://`、本机回环 `http://127.0.0.1` / `http://localhost` 或 `file://` 绝对路径；`MarketplaceIndex::normalize` 会清空不合法地址（不丢弃条目）；下载上限 128 KiB、超时 8 秒，失败/加载中回退 `icon` |
+| `runtime_tier` | 否 | 运行档位：`wasm`（缺省，WASM 沙箱）或 `sidecar`（原生可信伴生进程）；市场详情页与卡片据此展示分级信任提示 |
+| `sidecar_entries` | Sidecar 必填（市场） | 逻辑名（`[a-z0-9_-]`，1–64 位）→ 包内安全相对路径，最多 16 项；官方市场要求 `runtime_tier = "sidecar"` 时非空且与包内 `plugin.toml` 一致，`entry` 回退入口须在其中；`wasm` 档为空或省略 |
+| `permissions` | 否 | 与 `PermissionSpec` 同构（V3 共 11 项，含 `pty` / `background_daemon` / `local_server` / `os_automation`），界面复用权限徽章；Sidecar 档改称「能力声明（原生进程）」 |
+| `homepage` | 否 | 项目主页，仅作为可点击入口（GitHub 仓库地址同时用于 README 候选推导） |
+| `readme_url` | 否 | 仓库 README 原始文件地址；URL 白名单同 `icon_url`；为空时宿主从 GitHub `homepage` 自动推导 `main` / `master` 的 `README.md` |
 | `download_url` | 安装必填 | `.zip` 安装包地址；协议白名单同市场源；为空时界面只展示「索引暂未提供安装包」 |
 | `sha256` | 强烈建议 | 安装包摘要（64 位十六进制）；非空时**必须**匹配，否则拒绝安装 |
 | `min_host_version` | 否 | 宿主最低版本要求（纯数据，当前不强制阻断） |
+
+> **官方市场提权审批规则**：在 `Lhy723/melody-alpha-plugins` 仓库中，除权限扩大（任意布尔权限 `false → true` 或新增 `http_domains` / `bus_invoke`）外，**首次声明 `runtime_tier = "sidecar"` 或从 `wasm` 升级为 `sidecar`** 即使权限字段未变也强制走人工审批 PR，禁止自动同步机器人直推 `main`。
 
 ## 3. `.zip` 打包契约
 
@@ -88,6 +108,25 @@ melody.notes-1.2.0.zip
 - 顶层只能有一个 `<id>/` 目录，宿主会自动剥离；
 - 目录名必须与 `entry.id` 完全一致，否则按「缺少 plugin.toml」拒绝；
 - 不允许在根级同时出现 `plugin.toml` 与同名的 `<id>/` 混排结构。
+
+### 3.3 Sidecar 伴生进程包（PL-19 / PL-20）
+
+`runtime_tier = "sidecar"` 的插件包不强制包含 `plugin.wasm`，允许在包内通过 `bin/` 等子目录放置各平台原生二进制，并在 `plugin.toml` 的 `[sidecar_entries]` 中声明映射：
+
+```
+melody.agent-1.0.0.zip
+├── plugin.toml          # runtime_tier = "sidecar"，声明 [sidecar_entries] 与回退 entry
+├── bin/
+│   ├── worker           # 例如回退入口（须列入 [sidecar_entries]）
+│   ├── worker-macos-aarch64
+│   └── worker-windows-x86_64.exe
+└── assets/…
+```
+
+- 同样兼容扁平包与单层 `<id>/` 包结构；
+- 宿主按当前平台 `<os>-<arch>` 优先命中 `sidecar_entries`，未命中时回退 `manifest.entry`；
+- 上架官方市场 `Lhy723/melody-alpha-plugins` 时，CI 与打包脚本强制要求 `[sidecar_entries]` 非空、回退 `entry` 必须同时出现在 `[sidecar_entries]` 某个值中，且映射里的每个原生二进制均存在、非空、≤ 64 MiB 且位于包内；
+- 解压安全策略故意**不还原 zip 的 Unix 权限位**，宿主 `melody-plugin-host::sidecar_backend` 会在 Unix 上 spawn 旁路二进制前通过 `ensure_executable` 自动补 `0o755`。
 
 打包建议：
 
@@ -131,12 +170,13 @@ melody.notes-1.2.0.zip
 - 拒绝符号链接与设备文件（`unix_mode` 文件类型位只允许普通文件 / 目录 / 未设置）；
 - 拒绝重复路径条目；
 - 兼容扁平包与单层同名目录包；剥离后根级必须有 `plugin.toml`；
-- 写入前再次确认目标路径落在暂存目录内；全部条目以普通文件写出，不还原任何权限位。
+- 写入前再次确认目标路径落在暂存目录内；全部条目以普通文件写出，不还原任何权限位（Sidecar 二进制在 Unix 上由 `melody-plugin-host` 于 spawn 前显式补 `0o755`）。
 
 ### 4.5 清单预检与用户设置保留
 
 - 解析包内 `plugin.toml`，要求 `manifest.id == entry.id`；
-- 入口路径必须通过 `is_safe_relative_path`，入口文件必须存在、非空、≤ 64 MiB（`MAX_PLUGIN_ENTRY_BYTES`），且 canonicalize 后仍位于暂存目录内；
+- 按 `manifest.runtime_tier` 选出待校验入口（`select_entry_relative`）：WASM 档只校验 `manifest.entry`；Sidecar 档优先命中 `manifest.sidecar_entries` 中当前平台的 `<os>-<arch>` 键，未命中时回退 `manifest.entry`（这样只带 `bin/` 原生二进制的 Sidecar 包不会被误判为缺少 `plugin.wasm`）；
+- 选中的入口路径必须通过 `is_safe_relative_path`，入口文件必须存在、非符号链接、普通文件、非空、≤ 64 MiB（`MAX_PLUGIN_ENTRY_BYTES`），且 canonicalize 后仍位于暂存目录内（WASM 档沿用 `UnsafeEntry` / `MissingEntry` / `EntryTooLarge`，Sidecar 档统一报 `MarketplaceInstallError::SidecarEntry`）；
 - 更新时若 `<config_root>/plugins/<id>/settings.json` 存在（普通文件、≤ 512 KiB），先复制到暂存目录，再替换目录，确保用户设置不被新包覆盖。
 
 ### 4.6 原子落位与回滚
@@ -152,13 +192,14 @@ melody.notes-1.2.0.zip
 - `uninstall_plugin` 只接受合法插件 id；
 - 目标必须是 `<config_root>/plugins/` 的**直接子目录**，符号链接与越界真实路径一律拒绝；
 - 宿主调用顺序（`PluginCenter::uninstall_plugin`）：
-  1. `host.set_enabled(id, false)`：停用并 `unload` 运行中的 WASM 实例，释放文件句柄（Windows 必需）；
+  1. `host.set_enabled(id, false)`：停用并 `unload` 运行中的插件实例（WASM 卸载实例、Sidecar 走停机阶梯整组回收进程组），关闭该插件名下全部子窗口，释放文件句柄（Windows 必需）；
   2. 从 `PluginsSettings` 清除该插件的 `enabled` / `disabled` / `authorized_dirs` 记录并落盘；
   3. `melody_core::uninstall_plugin(config_root, id)` 删除目录；
   4. `rescan` 刷新列表与 Icon Rail。
 
 ## 5. 界面闭环（`crates/melody-app/src/plugins/hub.rs`）
 
+- **信任提示先行（分级信任模型）**：市场列表卡、市场详情页与已安装卡片共用 `render_runtime_tier_chip` / `render_runtime_tier_notice`（`WASM_SANDBOX_TEXT` / `SIDECAR_TRUST_TEXT`）；Sidecar 条目在详情页将权限区标注为「能力声明（原生进程）」并提示「以下声明由原生进程自行执行，宿主不提供沙箱拦截。」；
 - **未安装** 且有 `download_url` → 「安装」；
 - **可更新** 且有 `download_url` → 「更新」；
 - 执行期间按钮禁用并显示「安装中… / 更新中…」；安装任务按插件 id 独立轮询，互不阻塞；

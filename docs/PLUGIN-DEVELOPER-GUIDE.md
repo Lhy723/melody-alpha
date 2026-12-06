@@ -4,7 +4,7 @@
 >
 > **对应实现**：宿主 ABI `ABI_VERSION = 1`，协议与 SDK 版本 `0.1.0`（仓库 `main` 分支）。
 >
-> **一句话模型**：你写一个纯 Rust 的 `.wasm`，返回一棵声明式视图树；宿主负责渲染、主题、权限与所有系统 I/O。
+> **一句话模型**：默认写一个纯 Rust 的 `.wasm` 沙箱插件，返回一棵声明式视图树，由宿主负责渲染、主题、权限拦截与系统 I/O；需要终端（PTY）、常驻索引、本地端口或系统自动化时，也可声明为 Sidecar 原生可信伴生进程（见第 8 章）。
 
 ---
 
@@ -329,7 +329,9 @@ cp target/wasm32-unknown-unknown/release/melody_plugin_hello.wasm \
 | `name` | 是 | — | 展示名，1–128 字符 |
 | `version` | 否 | `0.1.0` | `MAJOR.MINOR[.PATCH]`，见 3.2 |
 | `description` | 否 | 空 | 一句话描述，≤ 4096 字符 |
-| `entry` | 否 | `plugin.wasm` | 包内安全相对路径，≤ 512 字节 |
+| `entry` | 否 | `plugin.wasm` | 包内安全相对路径，≤ 512 字节；Sidecar 档中作为当前平台未命中 `[sidecar_entries]` 时的回退入口 |
+| `runtime_tier` | 否 | `wasm` | 运行时档位：`wasm`（进程内沙箱）或 `sidecar`（包内原生可信伴生进程，见 8.1） |
+| `sidecar_entries` | Sidecar 必填（市场） | `{}` | 旁路进程入口表：逻辑名（`[a-z0-9_-]+`，≤ 64 字节，首尾非 `-`/`_`）→ 包内安全相对路径，见 8.1 |
 | `navigation` | 是* | — | Icon Rail 挂载信息；省略时 `label` 为空，校验不通过 |
 | `permissions` | 否 | 全部关闭 | 权限声明，见 3.4 |
 | `exports` | 否 | `[]` | 导出能力（`[[exports]]`），见 3.6 |
@@ -385,19 +387,27 @@ order = 100
 
 > 注意：路径写法非法（如 `../icon.svg`、`/etc/icon.svg`）会让整份清单校验失败；只有「写法合法但文件有问题」才会静默回退。
 
-### 3.4 `[permissions]`：七项能力边界
+### 3.4 `[permissions]`：十一项能力声明
 
-所有权限**默认关闭**，插件必须显式声明，用户在启用插件时会在插件中心看到权限徽章。
+`[permissions]` 对应协议层的 `PermissionSpec`（`crates/melody-plugin-api/src/permission.rs`），共 **11 项**。所有权限**默认关闭**（最小权限原则），插件必须显式声明，用户在启用或安装插件时会在插件中心与市场详情页看到权限徽章。
 
-| 键 | 类型 | 默认 | 含义 | 对应宿主模块 | 当前状态 |
+> **WASM 沙箱拦截 vs Sidecar 能力声明（关键语义区别）**：
+> - **WASM 档（`runtime_tier = "wasm"`，默认）**：插件运行在 Wasmtime 沙箱内，宿主在能力入口**逐项拦截**（界面展示 `WASM_SANDBOX_TEXT`：「WASM 沙箱内运行：文件、网络与命令权限由宿主逐项拦截。」）。未声明的权限在调用对应 `host:*` 模块时直接返回 `permission_denied`；目前宿主尚无执行入口的 5 项系统级权限（`process_exec` / `pty` / `background_daemon` / `local_server` / `os_automation`）在 WASM 档请保持 `false`。
+> - **Sidecar 档（`runtime_tier = "sidecar"`）**：插件以**原生可信进程**运行在本机用户权限下，**不受 WASM 权限沙箱限制**（界面展示 `SIDECAR_TRUST_TEXT`：「原生可信进程，运行于本机用户权限，不受 WASM 权限沙箱限制。下方能力声明是运行提示，不是宿主沙箱的拦截项。」）。插件中心与市场详情页将权限区改称 **「能力声明（原生进程）」**：这里的 11 项配置用于如实告知用户能力需求，并作为官方市场人工提权审批的依据，而非宿主沙箱拦截项。
+
+| 键 | 类型 | 默认 | 含义 | WASM 档状态 | Sidecar 档语义 |
 | --- | --- | --- | --- | --- | --- |
-| `fs_read` | bool | `false` | 读取用户授权目录内的文件 | `host:fs` | ✅ 已实现 |
-| `fs_write` | bool | `false` | 写入用户授权目录内的文件 | `host:fs` | ✅ 已实现 |
-| `http_domains` | string[] | `[]` | HTTP 域名白名单 | `host:http` | ✅ 宿主已实现；SDK 暂无便捷封装（见 6.7） |
-| `kv` | bool | `false` | 按插件隔离的键值存储 | `host:kv` | ✅ 已实现 |
-| `notifications` | bool | `false` | 发送系统通知 | `host:notifications` | ✅ 已实现 |
-| `process_exec` | bool | `false` | 受控子进程（预留） | — | ⚠️ 仅声明与徽章展示，宿主尚未提供执行入口 |
-| `bus_invoke` | string[] | `[]` | 允许调用的其他插件能力 | `host:bus` | ✅ 已实现 |
+| `fs_read` | bool | `false` | 读取用户授权目录内的文件 | ✅ 宿主 `host:fs` 逐项拦截 | 能力声明（原生进程自行访问） |
+| `fs_write` | bool | `false` | 写入用户授权目录内的文件 | ✅ 宿主 `host:fs` 逐项拦截 | 能力声明（高危提示） |
+| `http_domains` | string[] | `[]` | HTTP 域名白名单 | ✅ 宿主 `host:http` 逐项拦截；SDK 暂无便捷封装（见 6.7） | 能力声明（高危提示） |
+| `kv` | bool | `false` | 按插件隔离的键值存储 | ✅ 宿主 `host:kv` 逐项拦截 | 能力声明 |
+| `notifications` | bool | `false` | 发送系统通知 | ✅ 宿主 `host:notifications` 逐项拦截 | 能力声明（通过 `notification` 帧投递） |
+| `process_exec` | bool | `false` | 执行受控子进程 | ⚠️ 仅声明与徽章展示，宿主无 `host:process` 入口 | 能力声明（高危提示） |
+| `pty` | bool | `false` | 申请伪终端（交互式 shell / REPL） | ⚠️ 仅声明与徽章展示，WASM 沙箱不提供执行入口 | 能力声明（高危提示；配合 `terminal` 原生槽） |
+| `background_daemon` | bool | `false` | 注册开机自启的后台守护进程 | ⚠️ 仅声明与徽章展示，WASM 沙箱不提供执行入口 | 能力声明（高危提示） |
+| `local_server` | bool | `false` | 监听本地端口（HTTP / WebSocket 服务） | ⚠️ 仅声明与徽章展示，WASM 沙箱不提供执行入口 | 能力声明（高危提示） |
+| `os_automation` | bool | `false` | 通过宿主驱动系统自动化（AppleScript / 无障碍接口等） | ⚠️ 仅声明与徽章展示，WASM 沙箱不提供执行入口 | 能力声明（高危提示） |
+| `bus_invoke` | string[] | `[]` | 允许通过能力总线调用的其他插件能力 | ✅ 宿主 `host:bus` 逐项拦截 | 能力声明（总线调用白名单） |
 
 `http_domains` 只接受裸域名（可带端口）与 `*.` 前缀通配：
 
@@ -614,6 +624,18 @@ ui::page(None, content)            // 宿主隐藏中间侧栏，主内容区铺
 | `ui::ghost_button(id, label)` | `Button` | 幽灵按钮 |
 | `ui::input(id, value, label, placeholder)` | `Input` | 单行输入框 |
 | `ui::page(sidebar, content)` | `Page` | 页面布局（仅根节点） |
+| `ui::page_with_shortcuts(sidebar, shortcuts, content)` | `Page` | 页面布局 + 页面级快捷键（≤ 24 条） |
+| `ui::page_with_drops(drop_target, sidebar, content)` | `Page` | 整页接收本地文件拖放（回传 `FilesDropped`） |
+| `ui::split(direction, ratio, first, second)` | `Split` | 固定分栏（`ratio` 在 `0.05..=0.95`） |
+| `ui::split_resizable(id, direction, ratio, first, second)` | `Split` | 可拖拽分栏（拖完回传 `SplitResized`） |
+| `ui::context_menu_box(id, menu, padding, radius, child)` | `Box` | 带右键菜单的容器（≤ 16 项，点击回传 `ContextMenuAction`） |
+| `ui::drop_box(id, padding, radius, child)` | `Box` | 接收本地文件拖放的容器（`accept_drops = true`，回传 `FilesDropped`） |
+| `ui::code_editor(id, value, language, read_only)` | `CodeEditor` | 可编辑代码视图（默认 `rows = 12`、`line_numbers = true`，上限 256 KiB 字符） |
+| `ui::image(src, alt)` | `Image` | 本地图片（`src` 仅接受 `plugin:` / `file:` 前缀） |
+| `ui::mention_input(id, value, placeholder, attachments, suggestions, submit_on_enter, busy)` | `MentionInput` | `@` 提及输入框（默认 `accept_drops = true`） |
+| `ui::virtual_list(id, stick_to_bottom, children)` | `VirtualList` | 虚拟列表（≤ 2000 个子节点） |
+| `ui::tab(id, label, badge)` / `ui::closable_tab(id, label, badge, closable, dirty)` | `TabSpec` | 标签项（支持关闭按钮与未保存圆点） |
+| `ui::tabs(id, tabs, selected)` | `Tabs` | 标签页容器 |
 | `ui::tree(id, nodes, selected)` | `Tree` | 树；`selected: Option<String>` |
 | `ui::tree_node(id, label, icon, expanded, children)` | `TreeNode` | 树节点 |
 | `ui::list(id, items)` | `List` | 列表 |
@@ -625,11 +647,16 @@ ui::page(None, content)            // 宿主隐藏中间侧栏，主内容区铺
 | `ui::code_block(id, code, language)` | `Widget` | 宿主原生代码块 |
 | `ui::canvas(id, width, height, commands)` | `Canvas` | GPU 矢量画布 |
 
-没有便捷构造器的节点直接构造 `ViewNode`：
+> 另见 §5.12 的 V2 构造器一览（`spacer` / `grid` / `container` / `clickable_box` / `icon_button` / `checkbox` / `select` / `slider` / `breadcrumb` / `alert` / `avatar` / `skeleton` / `table` / `accordion` / `pagination` / `modal` / `transition` / `presence`），以及 `ViewNode::text_with_id(id, content)`（带可选 `id` 的纯文本节点，可被 `ViewPatchOp` 增量补丁直接定位）。
+
+没有便捷构造器或需要自定义扩展字段（如 `Text.id`、`Page.shortcuts` + `Page.drop_target` 组合、`Box.background` / `border` / `max_width` / `context_menu` / `accept_drops`、`CodeEditor.rows` / `line_numbers`、`Image.width` / `height` / `fit` / `radius`）时，直接构造 `ViewNode`：
 
 ```rust
-// 左右分栏（首侧占比 0.05..=0.95）
+// 可拖拽左右分栏（首侧占比 0.05..=0.95）；不需要自定义时可用 ui::split / ui::split_resizable
 ViewNode::Split {
+    id: Some("notes.split".into()),
+    direction: SplitDirection::Horizontal,
+    resizable: true,
     first: Box::new(ui::text("左")),
     second: Box::new(ui::text("右")),
     ratio: 0.32,
@@ -660,24 +687,37 @@ ViewNode::Icon {
 }
 ```
 
-> `ViewNode::Tabs` 需要 `TabSpec`，而 SDK 目前没有从根部再导出 `TabSpec`、也没有 `ui::tabs` 便捷构造。要用标签页时，给插件额外加一条 `melody-plugin-api = { git = "https://github.com/Lhy723/melody-alpha.git", branch = "main" }` 依赖，再 `use melody_plugin_api::TabSpec;`。
+> `TabSpec`、`SplitDirection`、`ViewSelectOption` 等常用类型已从 `melody_plugin_sdk` 根部直接再导出；如需直接构造 `ShortcutSpec`、`ContextMenuItem` 或 `ImageFit`，额外添加 `melody-plugin-api` 依赖并从 `melody_plugin_api` 导入即可。
 
 ### 5.3 事件
 
-宿主只回传「节点 id + 语义值」，不暴露任何 GPUI 类型：
+宿主只回传「节点 id + 语义值」，不暴露任何 GPUI 类型。下表列出基础与 UI V3 / PL-20 事件（V2 表单/导航事件另见 §5.11）：
 
-| 事件 | 触发节点 | 字段 |
+| 事件 | 触发节点 / 来源 | 字段 |
 | --- | --- | --- |
 | `ButtonClick` | `Button` | `id` |
-| `InputChanged` | `Input` | `id`、`value` |
-| `TextareaChanged` | `Textarea` | `id`、`value` |
+| `InputChanged` | `Input` | `id`、`value`（≤ 1 MiB） |
+| `TextareaChanged` | `Textarea` | `id`、`value`（≤ 1 MiB） |
 | `SwitchToggled` | `Switch` | `id`、`value` |
 | `TabSelected` | `Tabs` | `id`、`tab_id` |
+| `TabClosed` | `Tabs`（`closable = true`） | `id`、`tab_id` |
 | `ListItemSelected` | `List` | `id`、`item_id` |
 | `TreeNodeToggled` | `Tree` | `id`、`node_id`、`expanded` |
 | `TreeNodeSelected` | `Tree`（叶子） | `id`、`node_id` |
+| `SplitResized` | `Split`（`resizable = true`） | `id`、`ratio: f32`（`0.0..=1.0`） |
+| `MentionQuery` | `MentionInput` | `id`、`trigger`（≤ 32 字符）、`query`（≤ 1024 字符） |
+| `MentionSelected` | `MentionInput` | `id`、`value`（≤ 1024 字符） |
+| `ComposerSubmitted` | `MentionInput` | `id`、`value`（≤ 1 MiB） |
+| `ComposerCancelled` | `MentionInput` | `id` |
+| `CodeEditorChanged` | `CodeEditor`（去抖 / 失焦） | `id`、`value`（≤ 256 KiB 字符） |
+| `CodeEditorSave` | `CodeEditor`（回车 / 保存动作） | `id`、`value`（≤ 256 KiB 字符） |
+| `Shortcut` | `Page.shortcuts` | `id`、`key`（如 `cmd+k`） |
+| `ContextMenuAction` | `Box.context_menu` | `id`、`item_id` |
+| `NotificationClicked` | 系统通知点击（带 `action_id`） | `id`（即通知的 `action_id`） |
+| `FilesDropped` | 开启拖放的 `Box` / `Page` / `MentionInput` | `target_id`、`paths`（1–64 条，单条 ≤ 4096 字符） |
+| `WindowClosed` | 插件子窗口被用户关闭 | `window_id`（同节点 id 规则，≤ 128 字节） |
 | `CanvasClick` | `Canvas` | `id`、`hit_id: Option<String>` |
-| `WidgetEvent` | `Widget` | `id`、`kind`、`event`、`payload` |
+| `WidgetEvent` | `Widget` | `id`、`kind`（≤ 64 字节）、`event`（≤ 128 字节）、`payload`（≤ 64 KiB） |
 
 **节点 id 规则**（违反会让整个视图校验失败）：
 
@@ -723,7 +763,7 @@ ui::markdown_preview("notes.preview", &self.preview)
 ui::code_block("notes.snippet", "fn main() {}", "rust")
 ```
 
-`props` 必须是 JSON 对象，序列化后 ≤ 64 KiB；未知 `kind` 会降级成提示，不会 panic。
+`props` 必须是 JSON 对象，序列化后 ≤ 64 KiB；未知 `kind` 会降级成提示，不会 panic。除上述两项外，`WidgetRegistry` 还内置了三个 UI V3 原生槽（`code-view`、`diff-view`、`terminal`），详见 §8.3。注意：`CodeEditor` 与 `Image` 是独立的 `ViewNode` 变体，不属于 `Widget` 原生槽。
 
 ### 5.5 Canvas：GPU 矢量画布
 
@@ -793,6 +833,7 @@ ui::canvas(
 
 ```rust
 ViewNode::Text {
+    id: None, // 可选 id；提供后可被 ViewPatchOp 增量补丁直接定位
     content: "自定义样式".into(),
     style: TextStyle {
         color: ColorToken::Accent,
@@ -808,8 +849,17 @@ ViewNode::Text {
 
 | 项 | 上限 |
 | --- | --- |
-| 视图树嵌套深度 | 32 |
-| 单个 `Text` 内容 | 16 K 字符 |
+| 视图树嵌套深度（`MAX_VIEW_DEPTH`） | 32 |
+| 单个 `Text` / `Textarea` / `Input` 内容（`MAX_TEXT_LEN`） | 16 KiB 字符 |
+| `CodeEditor` 文本长度（`MAX_CODE_EDITOR_LEN`） | 256 KiB 字符 |
+| `CodeEditor` 行数（`MAX_CODE_EDITOR_ROWS`） | `1..=200` |
+| `Image` `src` / `alt` / 宽高 / 单文件 | `src` ≤ 1024 字符（仅 `plugin:` / `file:`）、`alt` ≤ 256 字符、宽高 `(0, 4096]`、文件 ≤ 32 MiB |
+| `Page.shortcuts`（`MAX_PAGE_SHORTCUTS`） | 24 条（`key` ≤ 64 字节、`label` ≤ 64 字符） |
+| `Box.context_menu`（`MAX_CONTEXT_MENU_ITEMS`） | 16 项（单项 `label` ≤ 128 字符） |
+| `VirtualList` 子节点数（`MAX_VIRTUAL_LIST_CHILDREN`） | 2000 |
+| `MentionInput` 附件 / 候选项 | 附件 ≤ 16 条（单条 ≤ 512 字符）、候选项 ≤ 64 个 |
+| `FilesDropped` 拖放路径（`MAX_DROPPED_PATHS` / `MAX_DROPPED_PATH_LEN`） | 单次 ≤ 64 条、单条 ≤ 4096 字符 |
+| 子窗口数量 / 标题 / 尺寸 | 每插件 ≤ 8 个、标题 ≤ 128 字符、尺寸 `240–3840 × 160–2160`（默认 `720 × 480`） |
 | `Card` 标题 | 128 字符 |
 | `Button` 文案 | 256 字符 |
 | `Badge` 文案 | 128 字符 |
@@ -817,10 +867,10 @@ ViewNode::Text {
 | `Textarea` 行数 | 1–64 |
 | `Progress` 值 | `0.0..=1.0` |
 | `Icon` 尺寸 | `(0, 512]` |
-| `Tree` 节点 id 长度 | 128 字节 |
-| `Widget` props 序列化后 | 64 KiB |
+| 节点 id / 树节点 id / 窗口 id（`MAX_NODE_ID_LEN`） | 128 字节（纯 ASCII `[A-Za-z0-9._:-]`） |
+| `Widget` props / `WidgetEvent` payload 序列化后 | 64 KiB |
 
-V2 新增节点（`Grid` / `Box` / `Table` / `Slider` / `Avatar` / `Modal` 等）的完整上限见 [`18-PLUGIN-UI-V2-SPEC.md`](./18-PLUGIN-UI-V2-SPEC.md) §6。
+V2 新增节点（`Grid` / `Box` / `Table` / `Slider` / `Avatar` / `Modal` 等）的完整上限见 [`18-PLUGIN-UI-V2-SPEC.md`](./18-PLUGIN-UI-V2-SPEC.md) §6；Sidecar 帧与推流上限见 [`19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md`](./19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md) §7。
 
 ### 5.8 V2 布局增强：justify / wrap / Spacer / Grid / Box
 
@@ -861,7 +911,7 @@ ui::clickable_box("notes.card.a", Spacing::Md, RadiusToken::Lg, ui::text("A.md")
 | `RadiusToken` | `None` / `Sm` / `Md` / `Lg` / `Full` | 圆角刻度（0 / 6 / 10 / 16 / 胶囊，默认 `Md`） |
 | `ControlSize` | `Sm` / `Md` / `Lg` | 控件高度（24 / 32 / 32px，默认 `Md`；`Lg` 只放大水平内边距，与宿主渲染层一致） |
 
-`Box` 的字段：`id: Option<String>`、`padding`、`radius`、`background`、`border`、`max_width`、`clickable`、`child`。`border` 有值时固定 1px；`max_width` 用来限制表单 / 阅读宽度（≤4096）。`clickable = false` 时 `id` 可以省略；一旦提供就参与全局唯一性校验。
+`Box` 的字段：`id: Option<String>`、`padding`、`radius`、`background`、`border`、`max_width`、`clickable`、`context_menu`、`accept_drops`、`child`。`border` 有值时固定 1px；`max_width` 用来限制表单 / 阅读宽度（≤ 4096）。`clickable = false` 且 `accept_drops = false` 时 `id` 可以省略；一旦开启 `clickable` 或 `accept_drops`，或显式提供 `id`，均参与全局唯一性校验。
 
 ### 5.9 V2 业务组件
 
@@ -1183,7 +1233,30 @@ pub fn get() -> Result<SettingsValues, HostError>;
 pub fn send(title: &str, body: &str, silent: bool) -> Result<(), HostError>;
 ```
 
-限制：标题 ≤ 128 字符；正文 ≤ 1024 字符。宿主负责系统权限与展示（macOS `UNUserNotificationCenter` / Windows WinRT Toast），未打包成 `.app` 时会降级成应用内 Toast。
+限制：标题 ≤ 128 字符；可选副标题 `subtitle` ≤ 128 字符；正文 ≤ 1024 字符；可选动作 id `action_id` ≤ 128 字符（`MAX_NOTIFICATION_ACTION_ID_LEN`）。宿主负责系统权限与展示（macOS `UNUserNotificationCenter` / Windows WinRT Toast），未打包成 `.app` 时会降级成应用内 Toast。
+
+**通知点击动作（`action_id` → `UiEvent::NotificationClicked`）**：
+
+- `host:notifications` 底层协议（以及 Sidecar 的 `notification` 帧）支持附加可选的 `action_id`（非空且 ≤ 128 字符，超出上限或为空串时宿主自动过滤忽略）；
+- 带上 `action_id` 后，用户点击系统通知时，宿主会激活主窗口、自动切到该插件页，并派发 `UiEvent::NotificationClicked { id }`（`id` 即 `action_id`）；
+- WASM 插件如需携带 `action_id` 或 `subtitle`，可直接通过底层入口 `host::call(Module::Notifications, …)` 发送：
+
+```rust
+use melody_plugin_sdk::{host::call, Module};
+use serde_json::json;
+
+let _ = call(
+    Module::Notifications,
+    &json!({
+        "op": "send",
+        "title": "索引完成",
+        "subtitle": "本地文档库",
+        "body": "共扫描 128 篇文档，点击查看结果",
+        "silent": false,
+        "action_id": "notes.open_summary"
+    }),
+);
+```
 
 ### 6.7 能力 ↔ 权限 ↔ 实现状态
 
@@ -1209,33 +1282,47 @@ let job = call(Module::Http, &json!({
 }))?;
 ```
 
-`process_exec` 目前只用于权限徽章展示，宿主没有 `host:process` 模块；请保持 `false`。
+`process_exec` / `pty` / `background_daemon` / `local_server` / `os_automation` 五项系统级权限在 WASM 沙箱内均无执行入口，WASM 插件请保持 `false`；Sidecar 插件按实际需要声明，作为用户信任提示与市场提权审批依据（见 3.4 与 8.1）。
 
 ---
 
 ## 7. 打包、发版与上架官方市场
 
-### 7.1 产物只有两类文件
+### 7.1 产物结构（WASM 档 vs Sidecar 档）
+
+**WASM 档（默认，扁平结构）**：
 
 ```text
 my-plugin/
-├── plugin.toml      # 必须
-├── plugin.wasm      # 入口（名字由 entry 决定）
+├── plugin.toml      # 必须（runtime_tier 缺省为 "wasm"）
+├── plugin.wasm      # 入口（名字由 entry 决定，前 4 字节必须为 \0asm）
 └── assets/…         # 可选：自定义图标、模板
 ```
 
-**不要打包**：源码、`target/`、`Cargo.lock`、`settings.json`（用户设置由宿主保留，包内同名文件只作为首次安装的默认文件）。
+**Sidecar 档（允许 `bin/` 等子目录）**：
+
+```text
+my-sidecar-plugin/
+├── plugin.toml      # 必须：runtime_tier = "sidecar"，声明非空 [sidecar_entries]
+├── bin/
+│   ├── worker       # 回退入口（须同时出现在 [sidecar_entries] 中）
+│   ├── worker-macos-aarch64
+│   └── worker-windows-x86_64.exe
+└── assets/…         # 可选：自定义图标、模板
+```
+
+**不要打包**：源码、`target/`、`Cargo.lock`、`settings.json`（用户设置由宿主保留，官方市场 CI 会直接拒绝夹带 `settings.json` 的包）。
 
 ### 7.2 `.zip` 打包契约
 
-宿主支持两种结构：
+宿主与官方市场均支持扁平包与单层同名目录包两种顶层结构：
 
 **扁平包（推荐）**
 
 ```text
 melody.notes-1.2.0.zip
 ├── plugin.toml
-├── plugin.wasm
+├── plugin.wasm          # Sidecar 档替换为 bin/... 原生二进制
 └── assets/icon.svg
 ```
 
@@ -1245,7 +1332,7 @@ melody.notes-1.2.0.zip
 melody.notes-1.2.0.zip
 └── melody.notes/
     ├── plugin.toml
-    ├── plugin.wasm
+    ├── plugin.wasm      # Sidecar 档替换为 bin/... 原生二进制
     └── assets/icon.svg
 ```
 
@@ -1256,16 +1343,17 @@ melody.notes-1.2.0.zip
 | 压缩包体积 | ≤ 32 MiB |
 | 解压后总体积 | ≤ 64 MiB |
 | 条目数 | ≤ 64 |
-| 顶层结构 | 扁平，或**唯一**一个 `<id>/` 目录（目录名必须等于 `plugin.toml` 的 `id`） |
+| 顶层结构 | 扁平，或**唯一**一个 `<id>/` 目录（目录名必须等于 `plugin.toml` 的 `id`）；WASM 档要求根目录直接含 `plugin.toml` + 入口 `.wasm`，Sidecar 档允许 `bin/` 等子目录 |
 | 路径 | 拒绝绝对路径、`..`、`.`、空段、反斜杠、NUL、`:`、盘符、超过 255 字节的段 |
 | 文件类型 | 只允许普通文件与目录；拒绝符号链接与设备文件 |
 | 压缩方式 | deflate 或 store，不加密 |
-| 入口 | 必须存在、非空、≤ 64 MiB，且 canonicalize 后仍在包内 |
+| 入口（WASM 档） | `entry` 必须存在、非空、≤ 64 MiB，前 4 字节为 `\0asm`，且 canonicalize 后仍在包内 |
+| 入口（Sidecar 档） | 必须声明非空 `[sidecar_entries]`；**回退入口 `entry` 必须同时出现在 `[sidecar_entries]` 某个值里且真实存在于包内**（否则宿主会在未经索引声明与审批的路径上执行原生代码）；映射里的每个原生二进制均须存在、非空、≤ 64 MiB 且位于包内；解压不还原权限位，宿主在 Unix 上 spawn 前自动补 `0o755` |
 | 清单 | 必须存在，`manifest.id` 必须等于索引条目的 `id` |
 
 ### 7.3 用官方脚本打包
 
-官方市场仓库 `Lhy723/melody-alpha-plugins` 提供了零依赖打包脚本：
+官方市场仓库 `Lhy723/melody-alpha-plugins` 提供了零依赖打包脚本（同时支持 WASM 扁平目录与 Sidecar 含 `bin/` 子目录的打包）：
 
 ```bash
 git clone https://github.com/Lhy723/melody-alpha-plugins.git
@@ -1275,14 +1363,16 @@ python3 scripts/pack_plugin.py path/to/my-plugin \
   --author your-github-name \
   --category productivity \
   --homepage https://github.com/you/my-plugin \
+  --icon-url https://raw.githubusercontent.com/you/my-plugin/main/assets/icon.svg \
+  --readme-url https://raw.githubusercontent.com/you/my-plugin/main/README.md \
   --download-url https://github.com/you/my-plugin/releases/download/v0.1.0/melody.notes-0.1.0.zip
 ```
 
-输出：
+输出与行为：
 
-- `dist/<id>-<version>.zip`（确定性打包：文件按路径排序、固定时间戳）；
-- 64 位小写 SHA-256；
-- 可直接贴进 `index.json` 的完整条目 JSON。
+- 生成 `dist/<id>-<version>.zip`（确定性打包：文件按路径排序、固定时间戳）；
+- 打印 64 位小写 SHA-256 与可直接贴进 `index.json` 的完整条目 JSON（含 `runtime_tier`、`sidecar_entries`、11 项 `permissions`、`icon_url`、`readme_url`）；
+- WASM 档强制校验扁平结构与 `.wasm` 魔数；Sidecar 档支持 `bin/` 等子目录，若 `[sidecar_entries]` 为空、存在缺失文件或 `entry` 未列入 `[sidecar_entries]`，打包脚本会直接拒绝。
 
 ### 7.4 发 GitHub Release
 
@@ -1308,8 +1398,11 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
   "author": "your-github-name",
   "description": "纯本地 Markdown 文档库",
   "icon": "book-open",
+  "icon_url": "",
   "category": "knowledge",
   "tags": ["markdown", "笔记"],
+  "runtime_tier": "wasm",
+  "sidecar_entries": {},
   "permissions": {
     "fs_read": true,
     "fs_write": true,
@@ -1317,14 +1410,21 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
     "kv": true,
     "notifications": false,
     "process_exec": false,
+    "pty": false,
+    "background_daemon": false,
+    "local_server": false,
+    "os_automation": false,
     "bus_invoke": []
   },
   "homepage": "https://github.com/you/my-plugin",
+  "readme_url": "",
   "download_url": "https://github.com/you/my-plugin/releases/download/v0.1.0/melody.notes-1.2.0.zip",
   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "min_host_version": "0.1.0"
 }
 ```
+
+Sidecar 插件条目示例差异：`"runtime_tier": "sidecar"`，`"sidecar_entries": { "worker": "bin/worker", "macos-aarch64": "bin/worker-macos-aarch64", "windows-x86_64": "bin/worker-windows-x86_64.exe" }`（且包内 `plugin.toml` 的 `entry` 必须是其中一个值）。
 
 字段要点：
 
@@ -1335,18 +1435,22 @@ https://github.com/<owner>/<repo>/releases/download/v0.1.0/melody.notes-0.1.0.zi
 | `version` | 是 | 语义化版本，1–64 字符 |
 | `author` | 是 | 1–64 字符 |
 | `description` | 是 | 1–200 字符，不能含换行 |
-| `icon` | 是 | 语义图标名；市场索引不接受 `icon_url`，自定义图标请用包内 `.svg` / `.png`（写进 `plugin.toml` 的 `navigation.icon`） |
+| `icon` | 是 | 语义图标名（同时作为 `icon_url` 不可用时的回退） |
+| `icon_url` | 否 | 可选远程图标地址：空串、`https://`、本机回环 `http://127.0.0.1` / `http://localhost` 或 `file://` 绝对路径；宿主加载上限 128 KiB / 8 秒，失败时回退 `icon`；包内自定义图标也可继续写在 `plugin.toml` 的 `navigation.icon` |
 | `category` | 是 | 四选一：`knowledge` / `productivity` / `assistant` / `developer` |
-| `tags` | 否 | ≤ 32 个，每个 1–32 字符 |
-| `permissions` | 否 | 与 `PermissionSpec` 同构；缺省等价于 `false` / `[]` |
-| `homepage` | 否 | 空串或 `https://…` |
+| `tags` | 否 | ≤ 32 个，每个 1–32 字符，不能重复 |
+| `runtime_tier` | 否 | `wasm`（默认，进程内沙箱）或 `sidecar`（原生可信伴生进程，首次上架或升级须人工审批） |
+| `sidecar_entries` | `sidecar` 时必填 | 逻辑名（`[a-z0-9_-]`，1–64 位）→ 包内安全相对路径，最多 16 项；`runtime_tier = "sidecar"` 时必须非空，且 `plugin.toml` 的回退 `entry` 必须是其中某个值；`wasm` 档必须为空对象 `{}` 或省略 |
+| `permissions` | 否 | 与宿主 `PermissionSpec` 同构，共 **11 项**（含 `pty`、`background_daemon`、`local_server`、`os_automation`）；缺省字段等价于 `false` / `[]` |
+| `homepage` | 否 | 空串或 `https://…`（GitHub 仓库地址同时用于 `readme_url` 缺省时的 README 自动推导） |
+| `readme_url` | 否 | 可选 README 原始文件地址，校验规则与 `icon_url` 一致（`https://`、本机回环 `http://` 或 `file://` 绝对路径）；为空时宿主自动从 GitHub `homepage` 推导 `main` / `master` 分支的 `README.md` |
 | `download_url` | 安装必填 | `https://` 且以 `.zip` 结尾 |
 | `sha256` | 强烈建议 | 64 位小写十六进制；非空时宿主**必须**校验通过才安装 |
 | `min_host_version` | 否 | 最低宿主版本（纯数据，当前不强制阻断） |
 
 官方仓库的校验脚本按字段白名单工作，多写未知字段会直接报错。
 
-### 7.6 提 PR 与 CI 校验
+### 7.6 提 PR、CI 校验与人工提权审批
 
 1. 把条目追加到 `index.json` 的 `plugins` 数组；
 2. 更新 `updated_at`（ISO-8601 UTC，如 `2026-12-03T00:00:00Z`）；
@@ -1359,13 +1463,19 @@ python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review
 
 4. 提 PR。GitHub Actions 会：
 
-- 校验 `index.json` 结构与字段白名单；
-- 下载本次新增 / 修改的安装包；
-- 核对 SHA-256（字段本身要求 64 位小写十六进制；比较时大小写不敏感）；
-- 复核 ZIP 安全闸门（体积、条目数、路径、符号链接）；
-- **逐项比对索引里声明的权限与包内 `plugin.toml`**，防止「索引隐藏真实权限」；
-- 校验入口前 4 字节是 WASM 魔数 `\0asm`；
-- 把报告写进 Actions Summary 并评论到 PR。
+- 校验 `index.json` 结构、字段白名单、`icon_url` / `readme_url` 地址规则与 11 项 `permissions` 类型；
+- 下载本次新增 / 修改的安装包并核对 SHA-256（字段本身要求 64 位小写十六进制；比较时大小写不敏感）；
+- 复核 ZIP 安全闸门（体积、条目数、路径、符号链接、禁止夹带 `settings.json`）；
+- **逐项比对索引里声明的 11 项权限、`runtime_tier`、`sidecar_entries` 与包内 `plugin.toml`**，防止「索引隐藏真实权限或档位」；
+- 按运行档位校验入口：WASM 档校验入口前 4 字节是 WASM 魔数 `\0asm`；Sidecar 档不强制 `plugin.wasm`，改为校验 `entry` 存在于 `[sidecar_entries]` 且映射中每个原生二进制均存在、非空、≤ 64 MiB 且无路径穿越；
+- 把报告写进 Actions Summary 并评论到 PR，高亮高危权限与 Sidecar 档位。
+
+**后续发版自动同步与人工提权审批（`scripts/sync_releases.py`）**：
+
+- 首次上架需提 PR；后续插件仓库发布新 Release 时，官方市场的自动同步工作流会巡检并分流：
+  - **安全更新**（11 项权限未扩大且运行档位未升级）：配置 `SYNC_BOT_TOKEN` 时可自动同步，否则创建安全更新 PR；
+  - **权限扩大**（任意布尔权限 `false → true`，含 `pty` / `background_daemon` / `local_server` / `os_automation`，或 `http_domains` / `bus_invoke` 新增条目）：**禁止直推 `main`**，强制开启独立提权 PR 等待仓库 Owner 人工 Approve；
+  - **Sidecar 提权**（首次声明为 `sidecar`，或从 `wasm` 升级为 `sidecar`）：**即使 11 项权限完全未变，也强制进入人工审批 PR**，标题与正文醒目标注「原生可信进程（Sidecar），不受 WASM 权限沙箱限制，需人工审批」，绝不由机器人自动直推。
 
 校验不通过不会合并。
 
@@ -1376,12 +1486,12 @@ python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review
 1. 校验 `id`、`download_url` 协议、`sha256` 格式；
 2. 下载（30 s 超时，32 MiB 上限，边读边计数）；
 3. 校验 SHA-256；
-4. 解压到 `<config_root>/plugins/.staging-<id>-<nonce>/`（点开头目录会被扫描器跳过）；
-5. 清单预检：`manifest.id == entry.id`、入口存在且非空；
+4. 解压到 `<config_root>/plugins/.staging-<id>-<nonce>/`（点开头目录会被扫描器跳过；解压不还原权限位，Sidecar 二进制在 Unix 上由宿主 spawn 前补 `0o755`）；
+5. 清单预检：`manifest.id == entry.id`，按 `runtime_tier` 校验入口（WASM 档校验 `entry`；Sidecar 档优先命中当前平台 `<os>-<arch>` 键、未命中回退 `entry`，确认存在、非空、非软链、≤ 64 MiB 且位于包内）；
 6. 更新时保留原 `settings.json`；
 7. 原子落位：旧目录改名为 `.backup-<id>` → 新目录 rename 就位 → 删除备份；失败自动回滚。
 
-卸载时会先停用插件、释放文件句柄，再删除目录，并清理 `enabled` / `authorized_dirs` 记录。
+卸载时会先停用插件（WASM 卸载实例、Sidecar 整组回收进程组）、关闭该插件名下全部子窗口、释放文件句柄，再删除目录并清理 `enabled` / `disabled` / `authorized_dirs` 记录。
 
 ---
 
@@ -1389,7 +1499,7 @@ python3 scripts/verify_pr_packages.py --base origin/main --report-file pr-review
 
 > 本章对应 PL-19，完整契约见 [`19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md`](./19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md)。
 >
-> **状态**：运行时与渲染层**均已落地**（PL-20）。sidecar 进程托管、NDJSON v2、异步 IPC、能力总线桥接、动态授权目录、原生选择器、补丁宿主应用与 `code-view` / `code-editor` / `diff-view` / `terminal` 原生槽都可以直接使用。旧插件不受影响：WASM ABI 1 与既有 `ViewNode` 标签不变。
+> **状态**：运行时与渲染层**均已落地**（PL-19 / PL-20）。sidecar 进程托管、NDJSON v2、异步 IPC、能力总线桥接、动态授权目录、原生选择器、增量补丁、UI V3 独立节点（`Split` / `Tabs` / `VirtualList` / `MentionInput` / `CodeEditor` / `Image` / `Page.shortcuts` / `Box.context_menu` / 拖放与子窗口）以及 `WidgetRegistry` 原生槽（`code-view` / `diff-view` / `terminal`）都可以直接使用。旧插件不受影响：WASM ABI 1 与既有 `ViewNode` 标签不变。
 
 ### 8.1 Sidecar 插件
 
@@ -1403,10 +1513,11 @@ WASM 够用就别迁：只有**必须碰本机资源**的插件才需要 sidecar
 id = "melody.notes"
 name = "本地文档库"
 version = "1.3.0"
-entry = "plugin.wasm"        # 回退入口：本平台缺 sidecar 键时用它
+entry = "bin/worker"         # 回退入口：本平台缺 <os>-<arch> 键时启动它；上架官方市场时须同时列入 [sidecar_entries]
 runtime_tier = "sidecar"     # 缺省 = "wasm"（写错字段名会被忽略，插件仍按 wasm 加载）
 
 [sidecar_entries]            # 逻辑名 → 包内相对路径；约定用 <os>-<arch> 命名
+worker = "bin/worker"
 macos-aarch64 = "bin/notes-macos-aarch64"
 windows-x86_64 = "bin/notes-windows-x86_64.exe"
 ```
@@ -1414,8 +1525,8 @@ windows-x86_64 = "bin/notes-windows-x86_64.exe"
 ```text
 melody.notes-1.3.0.zip
 ├── plugin.toml
-├── plugin.wasm                  # 可选：降级入口
 ├── bin/
+│   ├── worker                   # 回退入口（须在 [sidecar_entries] 中声明）
 │   ├── notes-macos-aarch64
 │   └── notes-windows-x86_64.exe
 └── assets/icon.svg
@@ -1552,7 +1663,7 @@ title = "检索笔记"
 
 ### 8.3 UI V3 组件
 
-四项新能力，全部**向后兼容**（旧 JSON 缺字段落到 V2 行为）：
+UI V3 与 PL-20 补齐了一组**独立 `ViewNode` 节点 / 交互原语**以及三个 **`WidgetRegistry` 原生槽**，全部**向后兼容**（旧 JSON 缺字段落到既有行为）：
 
 **`Split`：可拖拽分栏**
 
@@ -1577,6 +1688,7 @@ ui::split_resizable(
 **`Tabs`：可关闭 + 未保存标记**（按标签控制，不是整个 `Tabs`）
 
 ```rust
+// 也可使用便捷构造器：ui::tabs("notes.tabs", vec![ui::closable_tab("a", "A.md", None, true, true)], Some("a"))
 ViewNode::Tabs {
     id: "notes.tabs".into(),
     tabs: self.open_docs.iter().map(|doc| TabSpec {
@@ -1630,57 +1742,111 @@ ui::mention_input(
 | `ComposerSubmitted { id, value }` | Enter（`submit_on_enter`）或点发送；`busy` 时不触发 | 发消息，然后回写 `value: ""` |
 | `ComposerCancelled { id }` | 候选未开时按 Esc，或 `busy` 时点「停止」 | 中断请求 / 决定是否清空草稿 |
 
-Esc 是两级的：候选打开时只关候选（不发事件），否则才算取消——用户不会因为想关候选而丢草稿。事件里不带附件列表，提交时以节点当前的 `attachments` 为准。
+Esc 是两级的：候选打开时只关候选（不发事件），否则才算取消——用户不会因为想关候选而丢草稿。事件里不带附件列表，提交时以节点当前的 `attachments` 为准。此外 `MentionInput` 默认 `accept_drops = true`（拖入文件回传 `UiEvent::FilesDropped`，见 §8.4；不需要时直接构造 `ViewNode::MentionInput` 并设 `accept_drops: false`）。
 
-**三个新原生槽**（`Widget`；注册表机制与 `markdown-preview` / `code-block` 完全一致，SDK 暂无通用构造器，直接构造 `ViewNode::Widget`）
+**`CodeEditor`：可编辑代码视图**（独立 `ViewNode::CodeEditor` 节点，非 `Widget` 槽）
+
+```rust
+// 便捷构造器（默认 rows = 12、line_numbers = true）；需要自定义 rows / line_numbers 时直接构造 ViewNode::CodeEditor
+ui::code_editor("notes.code", &self.source, Some("rust"), false);
+```
+
+- 文本上限 **`MAX_CODE_EDITOR_LEN = 256 KiB` 字符**（`Textarea` 仍是 16 KiB），可视行数 `rows ∈ 1..=200`（`MAX_CODE_EDITOR_ROWS`），`line_numbers` 默认 `true`；
+- `read_only = true` 时复用 `code-view` 渲染（行号 + 轻量高亮）；可编辑时使用等宽多行输入 + 行号槽 + 保存操作；
+- 事件：`UiEvent::CodeEditorChanged { id, value }`（去抖 / 失焦回传）与 `UiEvent::CodeEditorSave { id, value }`（回车 / 保存触发）。
+
+**`Image`：本地图片**（独立 `ViewNode::Image` 节点，非 `Widget` 槽）
+
+```rust
+// 便捷构造器（fit = Contain、width/height = None）；自定义宽高或缩放方式时直接构造 ViewNode::Image
+ui::image("plugin:assets/preview.png", Some("预览图"));
+```
+
+- `src`（≤ 1024 字符）仅接受 `plugin:<包内相对路径>` 与 `file:<绝对路径>` 两种前缀；
+- `plugin:` 限定在插件包内，`file:` 必须落在插件包、配置目录或该插件授权目录内（`canonicalize` 校验，越界软链拒绝），单文件上限 32 MiB；解析失败显示中文占位卡，绝不读取未授权文件；
+- `fit` 支持 `ImageFit::{Contain, Cover, Fill}`，`width` / `height` 上限 4096 逻辑像素，支持可选 `id`（便于 `ViewPatchOp` 定位）。
+
+**`Text.id`、`Page.shortcuts` 与 `Box.context_menu`**
+
+```rust
+// 带 id 的纯文本（可被 ViewPatchOp::AppendText / ReplaceNode 直接定位）
+ViewNode::text_with_id("log.tail", "等待输出…");
+
+// 页面级快捷键（≤ 24 条，页面获得焦点时生效，触发 UiEvent::Shortcut { id, key }）
+// ShortcutSpec / ContextMenuItem 来自 melody_plugin_api
+ui::page_with_shortcuts(
+    Some(sidebar),
+    vec![melody_plugin_api::ShortcutSpec {
+        id: "cmd.clear".into(),
+        key: "cmd+k".into(),
+        label: Some("清屏".into()),
+    }],
+    content,
+);
+
+// 右键菜单容器（≤ 16 项，单项 label ≤ 128 字符，点击回传 UiEvent::ContextMenuAction { id, item_id }）
+ui::context_menu_box(
+    "log.box",
+    vec![melody_plugin_api::ContextMenuItem {
+        id: "copy".into(),
+        label: "复制".into(),
+        disabled: false,
+    }],
+    Spacing::Md,
+    RadiusToken::Md,
+    ui::text("右键打开菜单"),
+);
+```
+
+**三个新原生槽**（`WidgetRegistry`；与 `markdown-preview` / `code-block` 同一套注册表，直接构造 `ViewNode::Widget`）
 
 ```rust
 use melody_plugin_sdk::ViewNode;
 
-// 代码视图：行号 + 语法高亮 + 选中行「加入对话」
+// 代码视图（crates/melody-app/src/plugins/widgets/code_view.rs）：行号 + 轻量高亮 + 行选择「加入对话」
 ViewNode::Widget {
     kind: "code-view".into(),
     id: "chat.code".into(),
     props: serde_json::json!({
-        "code": snippet,              // 受 props 64 KiB 上限约束
-        "language": "rust",
-        "filename": "src/main.rs",
-        "start_line": 120,
-        "highlight_lines": [122, 123],
+        "code": snippet,              // 必填，上限 16 KiB（MAX_TEXT_LEN）
+        "language": "rust",           // 可选
+        "path": "src/main.rs",        // 可选，展示并随事件回传
+        "start_line": 120,            // 可选，默认 1
+        "selected": [122, 123],       // 可选，[from, to] 文件行号闭区间
     }),
 };
 
-// 差异视图：Unified / Side-by-Side，冲突块三选一
+// 差异视图（crates/melody-app/src/plugins/widgets/diff_view.rs）：Unified / Side-by-Side，冲突块逐块裁决
 ViewNode::Widget {
     kind: "diff-view".into(),
     id: "notes.diff".into(),
     props: serde_json::json!({
-        "old": old_text, "new": new_text,
-        "layout": "side_by_side",
-        "conflicts": [{ "id": "h1", "ours": "…", "theirs": "…" }],
+        "diff": unified_diff,         // 必填，unified diff 文本（注意 Widget.props 协议上限 64 KiB）
+        "path": "src/main.rs",        // 可选，展示用
+        "mode": "side_by_side",       // 可选："unified" | "side_by_side"（兼容 "split"）
     }),
 };
 
-// 终端：宿主直连 PTY，字节流不经过视图树
+// 终端（crates/melody-app/src/plugins/widgets/terminal.rs）：alacritty_terminal VT 解析，对接 Sidecar terminal_output 流
 ViewNode::Widget {
     kind: "terminal".into(),
     id: "notes.term".into(),
     props: serde_json::json!({
-        "session_id": session_id,     // 由 host:pty 创建；需要 pty 权限
-        "cols": 120, "rows": 32,
+        "pane_id": "melody.demo:main", // 必填，与 Sidecar terminal_output 的 `<plugin_id>:<local>` 一致
+        "title": "构建输出",           // 可选，头部标题
+        "cols": 80,                    // 可选，20..=400（实测可视区后自动 resize）
+        "rows": 24,                    // 可选，4..=200
     }),
 };
 ```
 
-| 槽 | 事件（`WidgetEvent.event`） | payload |
+| 槽 | 交互与回传机制 | 负载 / 帧说明 |
 | --- | --- | --- |
-| `code-view` | `add_to_chat` | `{ start_line, end_line, text, truncated }` |
-| `code-view` | `copy` | `{ start_line, end_line }` |
-| `diff-view` | `resolve_hunk` | `{ hunk_id, choice: "ours" / "theirs" / "both" }` |
-| `terminal` | `input` | `{ data: "<base64>" }`（每帧最多一条，≤ 8 KiB） |
-| `terminal` | `resize` | `{ cols, rows }` |
+| `code-view` | `UiEvent::WidgetEvent { event: "add_to_chat", .. }` | `{ path, from, to, language, text }` |
+| `diff-view` | `UiEvent::WidgetEvent { event: "resolve_hunk", .. }` | `{ hunk_index, choice }`（`choice` 为 `"ours"` / `"theirs"` / `"both"`，`hunk_index` 从 0 起） |
+| `terminal` | Sidecar NDJSON 双向帧（不走 `WidgetEvent`） | 插件推 `terminal_output`（单块 ≤ 64 KiB，宿主转录缓冲 1 MiB）；宿主回发 `terminal_input { pane_id, bytes }` 与 `terminal_resize { pane_id, cols, rows }` |
 
-未注册的 `kind` 仍按现状降级成提示卡；`payload` ≤ 64 KiB；白名单外的事件会被宿主丢弃并记错误。
+未注册的 `kind` 仍按现状降级成提示卡；`Widget.props` 与 `WidgetEvent.payload` 序列化上限均为 64 KiB。
 
 ### 8.4 接收本地文件拖放
 
@@ -1707,7 +1873,7 @@ UiEvent::FilesDropped { target_id, paths } => {
 ```
 
 - `paths` 上限 64 条、单条 4096 **字符**（路径可含中文，按字符而非字节计）；全部无效时宿主不派发事件。
-- 拖拽悬停时宿主自动给落点加主题色描边。
+- 拖拽悬停时宿主自动给落点加一层主题色底纹（`.bg(hover_color)`，避免 `border_1` 引起 1px 布局抖动）。
 - 旧插件不受影响：`Box.accept_drops` 缺省 `false`、`Page.drop_target` 缺省 `None`。
 
 ### 8.5 子窗口与独立浮窗

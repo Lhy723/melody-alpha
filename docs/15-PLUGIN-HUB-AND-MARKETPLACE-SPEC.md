@@ -2,7 +2,7 @@
 
 > **定位**：把插件管理从「设置」里解耦出来，成为 Icon Rail 底部系统区的独立一级页面；同时把「插件市场」定义成一份**面向未来官方 GitHub 仓库的纯数据静态索引**，宿主只负责拉取、解析、对比安装态。
 >
-> **状态**：已落地（对应看板卡 PL-7）。本文件是插件中心与市场协议的单一事实来源；插件协议本身仍见 `docs/12-PLUGIN-SYSTEM-SPEC.md`，渲染器排版见 `docs/14-PLUGIN-UI-POLISH-SPEC.md`。
+> **状态**：已落地（对应看板卡 PL-7，后续已随 PL-19 / PL-20 扩展分级信任模型、`runtime_tier`、`sidecar_entries`、`readme_url` 与 11 项权限声明）。本文件是插件中心与市场协议的单一事实来源；插件协议本身仍见 `docs/12-PLUGIN-SYSTEM-SPEC.md`，渲染器排版见 `docs/14-PLUGIN-UI-POLISH-SPEC.md`，Sidecar 信任与 UI V3 见 `docs/19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md`。
 
 ## 1. Icon Rail 上下分区
 
@@ -52,8 +52,23 @@
       "icon_url": "https://example.com/icons/melody.notes.svg",
       "category": "knowledge",
       "tags": ["markdown", "笔记"],
-      "permissions": { "fs_read": true, "fs_write": true, "kv": true },
+      "runtime_tier": "wasm",
+      "sidecar_entries": {},
+      "permissions": {
+        "fs_read": true,
+        "fs_write": true,
+        "http_domains": [],
+        "kv": true,
+        "notifications": false,
+        "process_exec": false,
+        "pty": false,
+        "background_daemon": false,
+        "local_server": false,
+        "os_automation": false,
+        "bus_invoke": []
+      },
       "homepage": "https://github.com/Lhy723/melody-alpha-plugins",
+      "readme_url": "",
       "download_url": "https://github.com/Lhy723/melody-alpha-plugins/releases/notes-1.2.0.zip",
       "sha256": "<64 hex>",
       "min_host_version": "0.1.0"
@@ -66,8 +81,13 @@
 
 - **纯数据**：索引里没有任何可执行内容；`download_url` 指向安装包，宿主按 [`16-MARKETPLACE-INSTALL-SPEC.md`](16-MARKETPLACE-INSTALL-SPEC.md) 的约束做一键安装（SHA-256 校验、安全解压、原子落位），`homepage` 只是可点击入口；
 - **不可信输入**：`schema_version` 高于 `MARKETPLACE_SCHEMA_VERSION` 的索引直接拒绝；缺省 `schema_version` 视为当前版本；`id` 非法或重复的条目在 `MarketplaceIndex::normalize` 里丢弃（保留首个）；
-- **图标**：`icon` 是语义名；可选的 `icon_url` 由宿主在后台下载并缓存（≤ 128 KiB、8 秒超时），加载中或失败时自动回退 `icon`，渲染线程永不等待网络；
-- **权限同构**：`permissions` 直接复用 `melody_plugin_api::PermissionSpec`，市场卡片与已安装卡片共用同一套权限徽章；
+- **运行档位与伴生入口（PL-19 / PL-20 增量）**：
+  - `runtime_tier` 取值 `"wasm"`（缺省，旧索引零破坏兼容）或 `"sidecar"`，对应 `melody_plugin_api::RuntimeTier`；
+  - 市场仓库 `Lhy723/melody-alpha-plugins` 索引同时支持 `sidecar_entries`（逻辑名 → 包内相对路径，`runtime_tier = "sidecar"` 时必填且非空，`plugin.toml` 的回退入口 `entry` 须在其中并真实存在于包内；`wasm` 档保持空对象或省略）；宿主侧 `MarketplaceEntry` 反序列化按 `#[serde(default)]` 兼容该字段，实际入口选择与校验在安装解包阶段读取包内 `plugin.toml` 完成；
+- **图标与 README**：
+  - `icon` 是语义名；可选的 `icon_url` 只允许 `https://`、本机回环 `http://127.0.0.1` / `http://localhost` 或 `file://` 绝对路径（非法地址在 `MarketplaceIndex::normalize` 中清空，不牵连条目），由宿主在后台下载并缓存（≤ 128 KiB、8 秒超时），加载中或失败时自动回退 `icon`，渲染线程永不等待网络；
+  - `readme_url`（可选，URL 校验规则同 `icon_url`）指向仓库原始 README；为空时宿主由 `derive_readme_candidates` 从 `https://github.com/<owner>/<repo>` 形式的 `homepage` 推导 `main` / `master` 两个 `raw.githubusercontent.com` 候选；详情页点开时在后台线程懒加载（超时 8 秒，上限 `MAX_README_BYTES = 512 KiB`）；
+- **权限同构**：`permissions` 直接复用 `melody_plugin_api::PermissionSpec`（V3 共 **11 项**：在原有 7 项基础上补齐 `pty`、`background_daemon`、`local_server`、`os_automation`），市场卡片与已安装卡片共用同一套权限徽章；
 - **分类**：`category` 是自由字符串，界面固定展示 `全部 / 知识管理 / 效率工具 / AI 助手 / 开发者` 五个胶囊，中英文（`knowledge` / `知识管理`）都认；
 - **安装态对比**：`install_state_for(entry, installed_version)` 产出 `未安装` / `已安装` / `可更新`；版本号按「点分数字 + `-` 预发布后缀」比较，本地不低于市场版本时一律显示 `已安装`（不误报可更新）。
 
@@ -91,8 +111,14 @@
 `crates/melody-app/src/plugins/hub.rs` 的 `PluginHubView` 是**全宽主卡片**：
 
 - 顶部左侧：标题「插件中心」+ 状态概览 `已安装 X 个 · 运行中 Y 个`；右侧：胶囊 Tabs（`已安装` | `插件市场`）+「重新扫描」「打开插件目录」；
-- **已安装**：搜索过滤 + 插件卡片（图标、名称、版本、运行态徽章、简介、权限徽章、导出能力数、「打开」「设置」「重新加载」+ 启停开关 + 二次确认的「卸载」）+ 故障原因与「未通过校验的目录」提示；
-- **插件市场**：搜索 + 分类胶囊 + 「刷新」+ 可展开的「市场源配置」（查看/修改 `marketplace_url`、保存并刷新、恢复默认源）；每条结果自动标注安装态（`已安装` 给「打开」、`可更新` 展示 `旧 → 新` 并给「更新」、`未安装` 展示权限摘要与「安装」）；安装 / 更新执行期间按钮禁用并显示「安装中… / 更新中…」，结束后展示中文回执；
+- **已安装**：搜索过滤 + 插件卡片（图标、名称、运行档位胶囊、版本、运行态徽章、简介、运行档位信任提示卡、权限徽章、导出能力数、「打开」「设置」「重新加载」+ 启停开关 + 二次确认的「卸载」）+ 故障原因与「未通过校验的目录」提示；
+- **插件市场**：搜索 + 分类胶囊 + 「刷新」+ 可展开的「市场源配置」（查看/修改 `marketplace_url`、保存并刷新、恢复默认源）；每条结果展示运行档位胶囊并自动标注安装态（`已安装` 给「打开」、`可更新` 展示 `旧 → 新` 并给「更新」、`未安装` 展示权限摘要与「安装」）；点击卡片可进入插件详情页（`crates/melody-app/src/plugins/market_detail.rs`，含 README 懒加载与完整信任/权限说明）；安装 / 更新执行期间按钮禁用并显示「安装中… / 更新中…」，结束后展示中文回执；
+- **分级信任模型展示（PL-19 / PL-20 已落地）**：已安装卡片、市场列表卡片与市场详情页三处共用 `crates/melody-app/src/plugins/renderer.rs` 中的统一文案与组件，避免把原生进程的能力声明误读为宿主沙箱拦截项：
+  - 运行档位胶囊 `render_runtime_tier_chip`：`WASM 沙箱`（中性色） / `原生可信进程`（警示色）；
+  - 运行档位信任提示卡 `render_runtime_tier_notice`：
+    - `WASM_SANDBOX_TEXT`（标题「WASM 沙箱运行档」）：`WASM 沙箱内运行：文件、网络与命令权限由宿主逐项拦截。`
+    - `SIDECAR_TRUST_TEXT`（标题「原生可信运行档」）：`原生可信进程，运行于本机用户权限，不受 WASM 权限沙箱限制。下方能力声明是运行提示，不是宿主沙箱的拦截项。`
+  - 市场详情页权限区在 Sidecar 档位下标题改为 **「能力声明（原生进程）」**，并附警示说明「以下声明由原生进程自行执行，宿主不提供沙箱拦截。」（WASM 档位保持「权限」）。
 - **降级**：索引 404、网络不可达或 JSON 非法时只展示引导卡（当前索引 URL、中文原因、「重试」、「配置自定义源」），不伪造任何可下载数据；
 - **零硬编码色值**：所有颜色来自 `TokenPalette` / `cx.theme()`，`renderer_has_no_hard_coded_colors` 守卫已覆盖 `hub.rs`。
 
