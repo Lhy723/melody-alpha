@@ -1,6 +1,6 @@
 # PL-19/PL-20 · 插件伴生进程（Sidecar）与 UI V3 规范
 
-> **定位**：保留 **WASM 微内核**不动，给插件系统补三类能力：① 运行形态分级——插件可以选择以**原生可信伴生进程**（sidecar）运行；② **高价值协议原语**——异步非阻塞 IPC、能力总线桥接、动态授权目录、原生选择器与一组 UI/交互节点；③ **UI V3**——增量补丁、`Split` / `Tabs` / `VirtualList` / `MentionInput`，以及 `code-view` / `code-editor` / `diff-view` / `terminal` / `image` 等宿主原生槽。
+> **定位**：保留 **WASM 微内核**不动，给插件系统补三类能力：① 运行形态分级——插件可以选择以**原生可信伴生进程**（sidecar）运行；② **高价值协议原语**——异步非阻塞 IPC、能力总线桥接、动态授权目录、原生选择器、本地文件拖放与子窗口/独立浮窗；③ **UI V3**——增量补丁、独立 `ViewNode` 节点（`Split` / `Tabs` / `VirtualList` / `MentionInput` / `CodeEditor` / `Image`，以及 `Text.id` / `Page.shortcuts` / `Page.drop_target` / `Box.context_menu` / `Box.accept_drops`），以及 `WidgetRegistry` 宿主原生槽（`markdown-preview` / `code-block` / `code-view` / `diff-view` / `terminal`）。
 >
 > **状态**：**全部已落地**（`PL-20`）。本文以代码为准：每一节都标注真实类型 / 文件 / 帧名；文档与实现不一致时改文档。插件系统母文档见 [`12-PLUGIN-SYSTEM-SPEC.md`](12-PLUGIN-SYSTEM-SPEC.md)，UI V2 见 [`18-PLUGIN-UI-V2-SPEC.md`](18-PLUGIN-UI-V2-SPEC.md)。
 
@@ -23,9 +23,11 @@
 | 剪贴板 | `clipboard_write` → `HostActionRequest::ClipboardWrite` | 宿主写系统剪贴板 |
 | 通知点击 | `notification.action_id` + `UiEvent::NotificationClicked` | 激活窗口、切插件页、派发事件 |
 | 增量补丁 | `ViewPatchOp` + `apply_patches` | 宿主在渲染线程应用并整树校验 |
-| UI V3 节点 | `ViewNode::{Split, Tabs, VirtualList, MentionInput}` | 渲染层已接（分栏 / 标签 / 虚拟列表 / 提及） |
-| 新 UI 原语 | `CodeEditor` / `Image` / `Text.id` / `Page.shortcuts` / `Box.context_menu` | 见 §6 |
-| 原生槽 | `markdown-preview` / `code-block` / `code-view` / `diff-view` / `terminal` | `WidgetRegistry` |
+| UI V3 独立 `ViewNode`（布局/列表/输入） | `ViewNode::{Split, Tabs, VirtualList, MentionInput}` | 渲染层已接；完整字段、SDK 构造器与事件契约见 [`PLUGIN-DEVELOPER-GUIDE.md`](./PLUGIN-DEVELOPER-GUIDE.md#83-ui-v3-组件) |
+| UI V3 独立 `ViewNode`（PL-20 交互/媒体） | `ViewNode::{CodeEditor, Image}`、`Text.id`、`Page.{shortcuts, drop_target}`、`Box.{context_menu, accept_drops}`、`MentionInput.accept_drops` | 独立协议节点（**非** `WidgetRegistry` 原生槽），见 §6.2–§6.6 |
+| `WidgetRegistry` 宿主原生槽 | `markdown-preview` / `code-block` / `code-view` / `diff-view` / `terminal` | `crates/melody-app/src/plugins/widgets/`；props 与事件契约见 §6.8 与 [`PLUGIN-DEVELOPER-GUIDE.md`](./PLUGIN-DEVELOPER-GUIDE.md#83-ui-v3-组件) |
+| 本地文件拖放 | `Box.accept_drops` / `Page.drop_target` / `MentionInput.accept_drops` + `UiEvent::FilesDropped` | 见 §6.6 |
+| 子窗口与独立浮窗 | `open_window` / `update_window` / `close_window` + `UiEvent::WindowClosed` | `melody-plugin-api/src/window.rs` + `plugins/window_manager.rs`，见 §6.7 |
 
 > 所有新增清单字段一律 `#[serde(default)]` / `skip_serializing_if`：旧插件 JSON 缺字段时落到旧语义；新宿主必须能加载旧插件。**上限只增不降**：`MAX_TEXT_LEN` 仍为 16 KiB（旧语义不变），代码视图另给 `MAX_CODE_EDITOR_LEN = 256 KiB`。
 
@@ -36,7 +38,7 @@
 ```rust
 // melody-plugin-api/src/manifest.rs
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum RuntimeTier {
     #[default]
     Wasm,
@@ -320,7 +322,7 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 - `target_id` = 接收节点的 `id`（`Page` 用 `drop_target`）。
 - `paths` 由宿主规范化：`canonicalize` 后的绝对路径、去重、校验存在性、丢弃过长项；上限 `MAX_DROPPED_PATHS = 64` 条、每条 `MAX_DROPPED_PATH_LEN = 4096` 字符（路径可以含中文，因此按**字符**计，不是字节）。全部无效时**不派发**事件。
 - 协议层校验：`Box` 的 `accept_drops = true` 而没有 `id` → 拒绝；`Page.drop_target` 与树内节点重名 → 拒绝（事件来源无法区分）。
-- 拖拽悬停时宿主给落点加一层主题色描边（语义色，无硬编码色值）。
+- 拖拽悬停时宿主给落点加一层主题色底纹（`.bg(hover_color)`，避免 `border_1` 引起 1px 布局抖动；使用语义色，无硬编码色值）。
 - **不做额外授权**：sidecar 是原生进程，本来就能读任意路径；宿主只如实转达「用户明确拖进来的东西」。WASM 插件读文件仍受 `host:fs` 与授权目录约束。
 
 ### 6.7 子窗口与独立浮窗（`open_window` / `update_window` / `close_window`）
@@ -358,6 +360,22 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 - 插件停用、热重载、卸载、连续故障自动停用、`rescan`、应用退出（`stop_all`）都会**自动关闭该插件名下全部子窗口**，不留悬空句柄。
 - 窗口登记先摘除再关窗：即使 `remove_window` 因窗口已销毁而失败，也不会留下「有登记没窗口」的幽灵条目。
 - 每个子窗口有独立的控件缓存与动效状态（缓存键含 `window_id`），同一插件的两个窗口不会互相顶掉输入框焦点。
+
+### 6.8 UI V3 既有节点与原生槽契约索引
+
+为避免重复维护两份详细字段表，UI V3 其余**独立 `ViewNode` 节点**与 **`WidgetRegistry` 原生槽**的完整示例与事件说明统一收口在 [`PLUGIN-DEVELOPER-GUIDE.md` §8.3](./PLUGIN-DEVELOPER-GUIDE.md#83-ui-v3-组件)，此处列出类型与源码真源对照：
+
+| 类别 | 名称 | 关键字段 / props | 回传事件 / 通信渠道 | 源码位置 |
+| --- | --- | --- | --- | --- |
+| `ViewNode` 节点 | `Split` | `id?`、`direction`（`horizontal`/`vertical`）、`resizable`、`ratio`（`0.05..=0.95`）、`first`、`second` | `UiEvent::SplitResized { id, ratio }` | `melody-plugin-api/src/view.rs`、`plugins/split_view.rs` |
+| `ViewNode` 节点 | `Tabs` | `id`、`tabs: Vec<TabSpec>`（含 `closable`、`dirty`）、`selected?` | `UiEvent::TabSelected`、`UiEvent::TabClosed { id, tab_id }` | `melody-plugin-api/src/view.rs`、`plugins/tabs_bar.rs` |
+| `ViewNode` 节点 | `VirtualList` | `id`、`stick_to_bottom`、`children`（≤2000） | 无独立滚动事件（子节点事件照常派发） | `melody-plugin-api/src/view.rs`、`plugins/virtual_list.rs` |
+| `ViewNode` 节点 | `MentionInput` | `id`、`value`、`placeholder?`、`attachments`（≤16，单条 ≤512 字符）、`suggestions`（≤64）、`submit_on_enter`、`busy`、`accept_drops`（默认 `true`） | `MentionQuery` / `MentionSelected` / `ComposerSubmitted` / `ComposerCancelled` / `FilesDropped` | `melody-plugin-api/src/view.rs`、`plugins/mention_input.rs` |
+| `WidgetRegistry` 槽 | `code-view` | `code`（必填，≤16 KiB）、`language?`、`path?`、`start_line?`（默认 1）、`selected?: [from, to]` | `UiEvent::WidgetEvent { event: "add_to_chat", payload: { path, from, to, language, text } }` | `plugins/widgets/code_view.rs` |
+| `WidgetRegistry` 槽 | `diff-view` | `diff`（必填，unified diff 文本；协议 `Widget.props` 上限 64 KiB）、`path?`、`mode?: "unified" \| "side_by_side"` | `UiEvent::WidgetEvent { event: "resolve_hunk", payload: { hunk_index, choice } }` | `plugins/widgets/diff_view.rs` |
+| `WidgetRegistry` 槽 | `terminal` | `pane_id`（必填，`<plugin_id>:<local>`）、`title?`、`cols?`（20..=400）、`rows?`（4..=200） | 经 Sidecar NDJSON `terminal_output` / `terminal_input` / `terminal_resize` 双向直连（不走 `WidgetEvent`） | `plugins/widgets/terminal.rs` |
+
+> **边界提示**：`CodeEditor` 与 `Image` 是独立 `ViewNode` 变体（§6.2 / §6.3），不是 `WidgetRegistry` 原生槽；只有 `markdown-preview`、`code-block`、`code-view`、`diff-view`、`terminal` 五者注册在 `WidgetRegistry` 中。
 
 ## 7. 上限总表
 

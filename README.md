@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg)](#快速开始)
 
-基于 **Rust + GPUI Kit (`0.11`)** 构建的本地优先跨平台桌面应用壳层（macOS / Windows），也是面向下一阶段 **WASM 微内核插件系统** 的原生桌面基座。
+基于 **Rust + GPUI Kit (`0.11`)** 构建的本地优先跨平台桌面应用壳层（macOS / Windows），内置 **WASM 沙箱微内核 + Sidecar 原生可信伴生进程** 双运行形态插件平台。
 
 > 仓库：<https://github.com/Lhy723/melody-alpha>　·　CI：[日常双平台工作流](https://github.com/Lhy723/melody-alpha/actions/workflows/ci.yml)（`macos-latest` + `windows-latest`：fmt / clippy / test + 脚本语法守卫）　·　发版：[Release 工作流](https://github.com/Lhy723/melody-alpha/actions/workflows/release.yml)（推 `v*` tag 自动双端打包并发布 GitHub Release）
 
@@ -23,11 +23,14 @@
 - **系统集成与极致轻量化**：
   - 系统托盘常驻（`gpui-tray`）、原生系统通知（macOS `UNUserNotificationCenter` / Windows WinRT Toast，未打包时优雅降级为应用内 Toast）、自动更新（`mock-updater` 离线演示 + 可选 `updater-velopack` 生产后端）；
   - Release Profile 深度瘦身（`opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`）：macOS `.app` 实测约 **14.9 MB**（含 Wasmtime 微内核），空闲 CPU **0.0%**，冷启动约 **313 ms**。
-- **WASM 微内核插件平台（PL-1 ~ PL-10 与后续市场增强，已闭环）**：`plugin.toml` 清单 + 分层声明式 UI（`ViewNode`）+ 跨插件能力总线；插件运行在 `melody-plugin-host` 的 Wasmtime 沙箱内，支持运行期热加载 / 热重载 / 卸载，单插件 trap、panic 或死循环（fuel 耗尽）只让它自己进入 `Faulted`，宿主照常运行；`host:kv` / `host:fs` / `host:http` / `host:notifications` / `host:bus` / `host:settings` 全部按 `PermissionSpec` 校验。
-  - **插件中心**（Icon Rail 底部一级页面）：已安装插件的运行态、权限徽章、导出能力与启停 / 重新加载 / 卸载，加「插件市场」分页浏览与插件详情页（README 懒加载）；
-  - **官方插件市场**：静态索引 `Lhy723/melody-alpha-plugins`，一键安装 / 更新 / 卸载闭环（SHA-256 校验、Zip-Slip / Zip-Bomb 防线、原子落位、更新保留用户设置），安装进度按插件独立轮询；
+- **双运行形态插件平台（PL-1 ~ PL-20，已闭环）**：`plugin.toml` 清单 + 分层声明式 UI（`ViewNode`）+ 跨插件能力总线，支持 **WASM 沙箱微内核** 与 **Sidecar 原生可信伴生进程** 两种运行档位（`RuntimeTier::{Wasm, Sidecar}`）：
+  - **WASM 沙箱微内核**：插件运行在 `melody-plugin-host` 的 Wasmtime 沙箱内，支持运行期热加载 / 热重载 / 卸载，单插件 trap、panic 或死循环（fuel 耗尽）只让它自己进入 `Faulted`，宿主照常运行；`host:kv` / `host:fs` / `host:http` / `host:notifications` / `host:bus` / `host:settings` 按 11 项 `PermissionSpec` 声明逐项拦截；
+  - **Sidecar 原生可信伴生进程**：托管包内原生二进制，经 stdin/stdout NDJSON v2（兼容 v1）通信，每插件独立 worker + 异步非阻塞 IPC（UI 渲染线程永不阻塞），支持 `[[exports]]` 能力总线桥接（`invoke`）、动态授权目录实时推送（`authorized_dirs_changed`）、原生路径选择器 / 剪贴板 / 通知点击动作（`NotificationClicked`）、进程组整组回收与连续 3 次故障自动停用；
+  - **UI V2 / V3 与多窗口拖放**：增量补丁（`ViewPatchOp`）、可编辑代码视图（`CodeEditor`，256 KiB 上限、行号）、本地图片（`Image`，`plugin:` / `file:`）、可拖拽分栏（`Split`）、可关闭标签页（`Tabs`）、虚拟列表（`VirtualList`）、提及输入框（`MentionInput`）、页面快捷键（`Page.shortcuts`）、右键菜单（`Box.context_menu`）、本地文件拖放（`accept_drops` / `drop_target`）、子窗口与独立浮窗（`open_window` / `update_window` / `close_window`），以及 `markdown-preview` / `code-block` / `code-view` / `diff-view` / `terminal` 原生高阶槽；
+  - **插件中心**（Icon Rail 底部一级页面）：已安装插件的运行档位胶囊与信任提示（`WASM 沙箱` vs `原生可信进程`）、运行态、权限徽章、导出能力与启停 / 重新加载 / 卸载，加「插件市场」分页浏览与插件详情页（README 懒加载）；
+  - **官方插件市场**：静态索引 `Lhy723/melody-alpha-plugins`（含 `runtime_tier`、`sidecar_entries`、`icon_url`、`readme_url` 与 11 项权限校验及提权审批），一键安装 / 更新 / 卸载闭环（SHA-256 校验、Zip-Slip / Zip-Bomb 防线、原子落位、更新保留用户设置），安装进度按插件独立轮询；
   - **自定义图标**：插件可在包内放 `.svg` / `.png`（≤ 128 KiB），Icon Rail、插件中心与市场卡片统一渲染，异常时回退内置语义图标；
-  - 插件侧用 `melody-plugin-sdk` 写纯 Rust（`cargo build --target wasm32-unknown-unknown` 一份产物跨 macOS / Windows），完整教程见 [`docs/PLUGIN-DEVELOPER-GUIDE.md`](./docs/PLUGIN-DEVELOPER-GUIDE.md)；
+  - 插件侧可用 `melody-plugin-sdk` 写纯 Rust WASM（`cargo build --target wasm32-unknown-unknown` 一份产物跨 macOS / Windows），或按 NDJSON v2 编写原生 Sidecar 伴生进程，完整教程见 [`docs/PLUGIN-DEVELOPER-GUIDE.md`](./docs/PLUGIN-DEVELOPER-GUIDE.md)；
   - `plugins/` 内含两份示范插件：**本地文档库**（`fs` 读写 + `markdown-preview` 预览 + `ViewNode::Canvas` 关联图，导出 `notes.list/search/create/read`）与**联动助手**（独立 Icon Rail + 设置项，通过 `host:bus` 动态发现并调用文档库的能力），`./scripts/build-example-plugins.sh` 一键构建并安装到 `<config_root>/plugins/`。
 - **严格工程纪律**：工作区强制 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`，配置写入采用 `.tmp + fsync + rename` 原子落盘，损坏配置自动备份为 `config.json.bak`。
 
@@ -39,7 +42,7 @@ melody-alpha/
 │   ├── melody-plugin-api/  # 插件纯数据协议：清单/设置 Schema/能力契约/声明式 UI（零 GPUI、零 Wasmtime）
 │   ├── melody-plugin-sdk/  # 插件侧薄 SDK：Plugin trait、host:* 能力封装、UI 语法糖、WASM 导出宏
 │   ├── melody-core/        # 纯 Rust 配置模型、原子持久化、插件发现与能力总线、通知与更新服务
-│   ├── melody-plugin-host/ # WASM 微内核运行时：Wasmtime 沙箱、热插拔、Host API 权限桥接
+│   ├── melody-plugin-host/ # 双运行形态插件宿主：Wasmtime 沙箱、Sidecar 旁路进程托管（NDJSON v2 / 异步 IPC）、热插拔、Host API 权限桥接
 │   └── melody-app/         # GPUI 桌面壳层、主题桥接、动效系统、命令面板、菜单与全部视图
 ├── plugins/                # 示范插件（独立工作区，只编译到 wasm32-unknown-unknown）
 │   ├── example-notes/      # 本地 Markdown 文档库：fs 读写 + 搜索 + 新建 + 原生预览 + 关联画布
@@ -149,7 +152,7 @@ iscc packaging\windows\melody-alpha.iss
 - [09-NATIVE-EXPERIENCE-SPEC.md](./docs/09-NATIVE-EXPERIENCE-SPEC.md) — 原生桌面体验规范（N1 / N2）
 - [10-PLACEHOLDER-CLEANUP-SPEC.md](./docs/10-PLACEHOLDER-CLEANUP-SPEC.md) — 占位页清零规范（P1）
 - [11-WINDOWS-ADAPTATION-SPEC.md](./docs/11-WINDOWS-ADAPTATION-SPEC.md) — Windows 适配与双平台 CI 规范（W1 / W2）
-- [PLUGIN-DEVELOPER-GUIDE.md](./docs/PLUGIN-DEVELOPER-GUIDE.md) — **插件开发手册**：从零写一个可上架的 Rust WASM 插件（快速上手 / 清单 / UI / 宿主能力 / 发版）
+- [PLUGIN-DEVELOPER-GUIDE.md](./docs/PLUGIN-DEVELOPER-GUIDE.md) — **插件开发手册**：WASM 沙箱与 Sidecar 伴生进程插件开发全指南（快速上手 / 清单与 11 项权限 / UI V1–V3 / 宿主能力 / 拖放与子窗口 / 发版上架）
 - [12-PLUGIN-SYSTEM-SPEC.md](./docs/12-PLUGIN-SYSTEM-SPEC.md) — WASM 微内核插件系统架构规范：协议底座、SDK 与运行时（PL-1 ~ PL-4）
 - [13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md](./docs/13-PLUGIN-LAYOUT-AND-NOTES-SPEC.md) — 插件独占主区域布局与本地文档库实用化
 - [14-PLUGIN-UI-POLISH-SPEC.md](./docs/14-PLUGIN-UI-POLISH-SPEC.md) — 插件渲染器视觉规范与控件精修（PL-6）
@@ -157,7 +160,7 @@ iscc packaging\windows\melody-alpha.iss
 - [16-MARKETPLACE-INSTALL-SPEC.md](./docs/16-MARKETPLACE-INSTALL-SPEC.md) — 一键安装 / 更新 / 卸载与解压安全（PL-9）
 - [17-ICON-RAIL-PIN-AND-REORDER-SPEC.md](./docs/17-ICON-RAIL-PIN-AND-REORDER-SPEC.md) — Icon Rail 插件固定 / `...` 溢出菜单 / 拖拽排序（PL-17）
 - [18-PLUGIN-UI-V2-SPEC.md](./docs/18-PLUGIN-UI-V2-SPEC.md) — 插件 UI 与动效协议 V2：布局原语 / gpui-kit 业务组件 / 声明式动效（PL-18）
-- [19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md](./docs/19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md) — 插件伴生进程（Sidecar）与 UI V3：运行形态分级 / 四项高危权限 / 增量补丁 / 原生槽（PL-19）
+- [19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md](./docs/19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md) — 插件伴生进程（Sidecar）与 UI V3 规范：运行形态分级 / 信任模型 / 异步非阻塞 IPC / 能力总线桥接 / 动态授权 / 增量补丁 / UI V3 原语与原生槽 / 文件拖放 / 子窗口与独立浮窗（PL-19 / PL-20）
 
 ## 开源协议
 
