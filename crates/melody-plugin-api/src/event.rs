@@ -10,6 +10,19 @@ use crate::view::MAX_NODE_ID_LEN;
 /// Widget 高阶组件的自定义事件负载上限。
 pub const MAX_WIDGET_PAYLOAD_BYTES: usize = 64 * 1024;
 
+/// 单次文件拖放允许的路径条数上限。
+///
+/// 一次拖入几百个文件在 Finder 里只需框选一次，宿主若照单全收，一次事件就能
+/// 让插件（以及宿主的路径规范化）处理上万条路径。64 条覆盖「拖几个文件进来」
+/// 的真实用法，超出的部分由宿主在渲染层直接丢弃并记日志。
+pub const MAX_DROPPED_PATHS: usize = 64;
+
+/// 单条拖放路径的长度上限（字符数）。
+///
+/// 与 [`crate::view::MAX_IMAGE_SRC_LEN`] 同一量级：正常绝对路径远小于此值，
+/// 上限只用来挡住「一条事件塞进 1 MiB 路径」的滥用。
+pub const MAX_DROPPED_PATH_LEN: usize = 4096;
+
 /// 插件界面产生的交互事件。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -219,6 +232,26 @@ pub enum UiEvent {
         #[serde(default)]
         payload: serde_json::Value,
     },
+    /// 用户把本地文件 / 目录拖进了开启了 `accept_drops` 的控件。
+    ///
+    /// `target_id` 是接收拖放的节点 id（`Box` / `Page` / `MentionInput` 的
+    /// `id`）；`paths` 是宿主规范化后的绝对路径，已去重、已校验存在性。
+    /// 只有显式开启 `accept_drops` 的节点才会收到该事件。
+    FilesDropped {
+        /// 接收拖放的节点 id。
+        target_id: String,
+        /// 规范化后的绝对路径（已去重，最多 [`MAX_DROPPED_PATHS`] 条）。
+        paths: Vec<String>,
+    },
+    /// 用户关闭了插件的某个子窗口。
+    ///
+    /// 插件通过 `open_window` 帧打开的窗口被用户点关闭按钮关闭后，宿主回传
+    /// 该事件；插件应把它当成「这个 `window_id` 已经不存在」，后续对它的
+    /// `update_window` / `close_window` 都会被宿主拒绝。
+    WindowClosed {
+        /// 被关闭的子窗口 id（与 `open_window` 帧里的 `window_id` 一致）。
+        window_id: String,
+    },
 }
 
 impl UiEvent {
@@ -254,6 +287,10 @@ impl UiEvent {
             | Self::NotificationClicked { id }
             | Self::CanvasClick { id, .. }
             | Self::WidgetEvent { id, .. } => id,
+            // 子窗口事件没有节点 id：窗口 id 就是它的稳定身份，宿主与插件
+            // 都用它定位「哪一个窗口」。
+            Self::FilesDropped { target_id, .. } => target_id,
+            Self::WindowClosed { window_id } => window_id,
         }
     }
 
@@ -289,6 +326,8 @@ impl UiEvent {
             Self::ContextMenuAction { .. } => "context_menu_action",
             Self::NotificationClicked { .. } => "notification_clicked",
             Self::WidgetEvent { .. } => "widget_event",
+            Self::FilesDropped { .. } => "files_dropped",
+            Self::WindowClosed { .. } => "window_closed",
         }
     }
 
@@ -380,6 +419,26 @@ impl UiEvent {
                     if encoded.len() > MAX_WIDGET_PAYLOAD_BYTES {
                         return Err(UiEventError::PayloadTooLarge);
                     }
+                }
+            }
+            Self::FilesDropped { paths, .. } => {
+                if paths.is_empty() {
+                    return Err(UiEventError::InvalidField("paths"));
+                }
+                if paths.len() > MAX_DROPPED_PATHS {
+                    return Err(UiEventError::PayloadTooLarge);
+                }
+                for path in paths {
+                    if path.is_empty() || path.chars().count() > MAX_DROPPED_PATH_LEN {
+                        return Err(UiEventError::InvalidField("paths"));
+                    }
+                }
+            }
+            Self::WindowClosed { window_id } => {
+                // 窗口 id 与节点 id 同一套规则：`[A-Za-z0-9._:-]`，≤ 128 字节
+                // （字符集为纯 ASCII，字节数 == 字符数）。
+                if !crate::view::is_valid_node_id(window_id) {
+                    return Err(UiEventError::InvalidField("window_id"));
                 }
             }
         }
@@ -514,6 +573,13 @@ mod tests {
                 kind: "code-block".to_string(),
                 event: "copy".to_string(),
                 payload: serde_json::json!({ "language": "rust" }),
+            },
+            UiEvent::FilesDropped {
+                target_id: "composer".to_string(),
+                paths: vec!["/tmp/a.md".to_string(), "/tmp/b".to_string()],
+            },
+            UiEvent::WindowClosed {
+                window_id: "preview".to_string(),
             },
         ]
     }
@@ -819,5 +885,76 @@ mod tests {
                 "box_click",
             ]
         );
+    }
+
+    #[test]
+    fn files_dropped_roundtrips_and_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
+        let event = UiEvent::FilesDropped {
+            target_id: "composer".to_string(),
+            paths: vec!["/tmp/a.md".to_string()],
+        };
+        event.validate()?;
+        let json = serde_json::to_string(&event)?;
+        assert!(json.contains("\"type\":\"files_dropped\""));
+        assert_eq!(serde_json::from_str::<UiEvent>(&json)?, event);
+
+        assert!(UiEvent::FilesDropped {
+            target_id: "composer".to_string(),
+            paths: Vec::new(),
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::FilesDropped {
+            target_id: "composer".to_string(),
+            paths: vec![String::new()],
+        }
+        .validate()
+        .is_err());
+        assert!(UiEvent::FilesDropped {
+            target_id: "composer".to_string(),
+            paths: vec!["x".repeat(MAX_DROPPED_PATH_LEN + 1)],
+        }
+        .validate()
+        .is_err());
+        let too_many: Vec<String> = (0..=MAX_DROPPED_PATHS)
+            .map(|i| format!("/tmp/{i}"))
+            .collect();
+        assert!(UiEvent::FilesDropped {
+            target_id: "composer".to_string(),
+            paths: too_many,
+        }
+        .validate()
+        .is_err());
+        let exactly: Vec<String> = (0..MAX_DROPPED_PATHS)
+            .map(|i| format!("/tmp/{i}"))
+            .collect();
+        UiEvent::FilesDropped {
+            target_id: "composer".to_string(),
+            paths: exactly,
+        }
+        .validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn window_closed_requires_a_valid_window_id() -> Result<(), Box<dyn std::error::Error>> {
+        let event = UiEvent::WindowClosed {
+            window_id: "preview".to_string(),
+        };
+        event.validate()?;
+        assert_eq!(event.kind(), "window_closed");
+        assert_eq!(event.node_id(), "preview");
+        let json = serde_json::to_string(&event)?;
+        assert!(json.contains("\"type\":\"window_closed\""));
+        assert_eq!(serde_json::from_str::<UiEvent>(&json)?, event);
+
+        for bad in ["", "has space", "路径"] {
+            assert!(UiEvent::WindowClosed {
+                window_id: bad.to_string(),
+            }
+            .validate()
+            .is_err());
+        }
+        Ok(())
     }
 }

@@ -23,6 +23,7 @@ use std::{
     time::Instant,
 };
 
+use crate::plugins::drop_target::drop_target_of;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     accordion::Accordion,
@@ -1737,8 +1738,8 @@ pub(crate) fn render_view_at(
             max_width,
             clickable,
             context_menu,
+            accept_drops,
             child,
-            ..
         } => {
             let mut container = v_flex()
                 .w_full()
@@ -1781,6 +1782,18 @@ pub(crate) fn render_view_at(
                 }
                 _ => container.child(inner).into_any_element(),
             };
+            // 拖放接收：容器本身是落点，拖入即回传 `FilesDropped`。
+            // 拖放监听必须挂在**具体元素**上（`ContextMenu` 包装层不再接受
+            // 监听），因此先挂拖放、再挂右键菜单。
+            let element = match (accept_drops, id) {
+                (true, Some(id)) => attach_drop_target(element, id, ctx),
+                _ => element,
+            };
+            debug_assert_eq!(
+                drop_target_of(node).is_some(),
+                *accept_drops && id.is_some(),
+                "渲染器与 `drop_target_of` 对 Box 落点的判定必须一致"
+            );
             if context_menu.is_empty() {
                 element
             } else {
@@ -2130,19 +2143,27 @@ pub(crate) fn render_view_at(
             suggestions,
             submit_on_enter,
             busy,
-        } => crate::plugins::mention_input::render_mention_input(
-            id,
-            value,
-            placeholder.as_deref(),
-            attachments,
-            suggestions,
-            *submit_on_enter,
-            *busy,
-            ctx,
-            host,
-            window,
-            cx,
-        ),
+            ..
+        } => {
+            let composer = crate::plugins::mention_input::render_mention_input(
+                id,
+                value,
+                placeholder.as_deref(),
+                attachments,
+                suggestions,
+                *submit_on_enter,
+                *busy,
+                ctx,
+                host,
+                window,
+                cx,
+            );
+            // 聊天框拖文件进来 = 添加附件：默认开启，整块输入区都是落点。
+            match drop_target_of(node) {
+                Some(target) => attach_drop_target(composer, target, ctx),
+                None => composer,
+            }
+        }
         ViewNode::List {
             id,
             items,
@@ -2348,6 +2369,7 @@ pub(crate) fn render_view_at(
             sidebar,
             shortcuts,
             content,
+            ..
         } => {
             let rendered = match sidebar {
                 Some(sidebar) => h_flex()
@@ -2367,6 +2389,11 @@ pub(crate) fn render_view_at(
                     )))
                     .into_any_element(),
                 None => render_view_at(content, &child_path(path, 0), ctx, host, window, cx),
+            };
+            // 页面级拖放：整页（侧栏 + 主内容区）都是落点。
+            let rendered = match drop_target_of(node) {
+                Some(target) => attach_drop_target(rendered, target, ctx),
+                None => rendered,
             };
             attach_page_shortcuts(rendered, shortcuts, ctx, window, cx)
         }
@@ -3103,6 +3130,55 @@ fn attach_context_menu(
             }
             menu
         })
+        .into_any_element()
+}
+
+/// 给一个元素挂上文件拖放接收。
+///
+/// GPUI 把平台拖入的路径包成 [`ExternalPaths`] 放进内部拖拽，元素用
+/// `.on_drop::<ExternalPaths>()` 就能拿到它。这里把原始路径交给
+/// [`crate::plugins::drop_target`] 规范化（canonicalize / 去重 / 校验存在性 /
+/// 上限），再派发 [`UiEvent::FilesDropped`]。
+///
+/// 拖拽悬停时给一层主题色底纹，让用户看得出「这里能放」。刻意不用描边：
+/// `border_1` 会挤掉 1px 内容宽度，拖拽掠过时整块内容会抖一下。样式只引用
+/// `TokenPalette` 的语义色，渲染器里没有硬编码色值。
+pub(crate) fn attach_drop_target(
+    element: AnyElement,
+    target_id: &str,
+    ctx: &ViewRenderContext<'_>,
+) -> AnyElement {
+    drop_target_shell(div().w_full(), element, target_id, ctx)
+}
+
+/// 页面级拖放的包装层：调用方指定外层容器的尺寸约束。
+///
+/// 主卡片的内容区是 `flex_1().min_h_0()` 的滚动容器——外面再套一个
+/// `w_full()` 的普通 div 会把它挤成自适应高度，页面就不再撑满窗口。因此这
+/// 里把外层 div 交给调用方构造，落点逻辑只负责挂监听。
+pub(crate) fn drop_target_shell(
+    shell: Div,
+    child: AnyElement,
+    target_id: &str,
+    ctx: &ViewRenderContext<'_>,
+) -> AnyElement {
+    let on_event = ctx.on_event.clone();
+    let drop_id = target_id.to_string();
+    let hover_color = ctx.palette.primary.alpha(0.12);
+    shell
+        .id(SharedString::from(format!("plugin-drop-{target_id}")))
+        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover_color))
+        .on_drop::<ExternalPaths>(move |paths, window, cx| {
+            let Some(event) = crate::plugins::drop_target::files_dropped_event(
+                &drop_id,
+                paths.paths().iter().cloned(),
+            ) else {
+                tracing::debug!(target = %drop_id, "拖入的路径全部无效，不派发事件");
+                return;
+            };
+            on_event(event, window, cx);
+        })
+        .child(child)
         .into_any_element()
 }
 

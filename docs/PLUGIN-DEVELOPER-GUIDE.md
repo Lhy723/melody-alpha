@@ -1682,6 +1682,52 @@ ViewNode::Widget {
 
 未注册的 `kind` 仍按现状降级成提示卡；`payload` ≤ 64 KiB；白名单外的事件会被宿主丢弃并记错误。
 
+### 8.4 接收本地文件拖放
+
+三个节点可以接收系统拖入的文件 / 目录，拖入后宿主回传 `UiEvent::FilesDropped`。
+
+```rust
+// 聊天 / 评论输入框：默认就接收（拖文件 = 加附件）
+ui::mention_input("composer", value, Some("拖文件进来即可添加附件"), attachments, suggestions, true, false)
+
+// 通用容器：显式开启，id 同时是事件里的 target_id
+ui::drop_box("inbox", Spacing::Md, RadiusToken::Lg, ui::text("把文件拖到这里"))
+
+// 整页接收（侧栏 + 主内容区）
+ui::page_with_drops("page-drop", Some(sidebar), content)
+```
+
+事件处理：
+
+```rust
+UiEvent::FilesDropped { target_id, paths } => {
+    // paths 已是 canonicalize 后的绝对路径，已去重、已校验存在性
+    for path in paths { self.attach(std::path::Path::new(&path)); }
+}
+```
+
+- `paths` 上限 64 条、单条 4096 **字符**（路径可含中文，按字符而非字节计）；全部无效时宿主不派发事件。
+- 拖拽悬停时宿主自动给落点加主题色描边。
+- 旧插件不受影响：`Box.accept_drops` 缺省 `false`、`Page.drop_target` 缺省 `None`。
+
+### 8.5 子窗口与独立浮窗
+
+sidecar 插件可以让宿主开真正的独立窗口（同一棵 `ViewNode` 树，独立 GPUI 窗口）。
+
+```json
+{"type":"open_window","request_id":1,"window_id":"preview","title":"预览","width":720,"height":480,"floating":true,"view":{…}}
+{"type":"update_window","request_id":2,"window_id":"preview","view":{…}}
+{"type":"close_window","request_id":3,"window_id":"preview"}
+```
+
+- `window_id` 用节点 id 规则（`[A-Za-z0-9._:-]`，≤128 字节；纯 ASCII，故字节数 == 字符数），插件内唯一；单插件最多 8 个窗口。
+- 重复 `open_window` 同一个 `window_id` 是「聚焦 + 更新」，不会弹第二个窗口。
+- 尺寸裁剪到 `240–3840 × 160–2160`；缺省 `720 × 480`；`floating: true` 置顶。
+- 宿主把判定结果经 `host_action_result` 回填（`ok` / `error`），`request_id` 可省略。
+- 窗口内的交互事件派发时带 `window_id`；主窗口不带该键。
+- 用户点关闭按钮 → 你收到 `UiEvent::WindowClosed { window_id }`；该 id 之后不再有效。
+- 插件停用 / 重载 / 卸载 / 崩溃 / 应用退出时，宿主自动关闭该插件名下所有窗口。
+
 ---
 
 ## 9. 进阶参考与常见坑

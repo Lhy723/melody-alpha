@@ -90,7 +90,7 @@ windows-x86_64 = "bin/notes-windows-x86_64.exe"
 | --- | --- | --- | --- |
 | 宿主 → 插件 | `start` | `request_id`、`protocol`、`min_protocol`、`plugin_id`、`plugin_dir`、`config_dir`、`authorized_dirs`、`settings` | 第一帧，等应答 |
 | 宿主 → 插件 | `render` | `request_id`、`settings` | 等应答（可带 `view`） |
-| 宿主 → 插件 | `dispatch` | `request_id`、`event`、`settings` | 等应答（可带 `view`） |
+| 宿主 → 插件 | `dispatch` | `request_id`、`event`、`settings`、`window_id?` | 等应答（可带 `view`）；`window_id` 标识事件来源子窗口，主窗口省略 |
 | 宿主 → 插件 | `settings_changed` | `request_id`、`settings` | 等应答（可带 `view`） |
 | 宿主 → 插件 | `stop` | — | 等应答（尽力而为） |
 | 宿主 → 插件 | `shutdown` | — | 关 stdin 前的优雅退出信号 |
@@ -98,7 +98,7 @@ windows-x86_64 = "bin/notes-windows-x86_64.exe"
 | 宿主 → 插件 | `terminal_resize` | `pane_id`、`cols`、`rows` | 单向 |
 | 宿主 → 插件 | `authorized_dirs_changed` | `authorized_dirs` | **仅 v2**；目录未变化时不发送 |
 | 宿主 → 插件 | `invoke` | `request_id`、`method`、`caller`、`depth`、`params` | **仅 v2**；能力总线桥 |
-| 宿主 → 插件 | `host_action_result` | `request_id`、`ok`、`path?`、`error?` | 选择器 / 授权结果回填 |
+| 宿主 → 插件 | `host_action_result` | `request_id`、`ok`、`path?`、`error?` | 选择器 / 授权 / 窗口结果回填 |
 | 插件 → 宿主 | `ready` | `protocol`、`plugin_version?` | 握手；可省略（旧插件） |
 | 插件 → 宿主 | `response` | `request_id`、`ok`、`error?`、`view?`、`result?` | 回显请求 |
 | 插件 → 宿主 | `view_replaced` | `view` | 主动推整树 |
@@ -108,6 +108,9 @@ windows-x86_64 = "bin/notes-windows-x86_64.exe"
 | 插件 → 宿主 | `clipboard_write` | `text` | 宿主动作 |
 | 插件 → 宿主 | `pick_path` | `request_id`、`mode`（`file` / `directory`）、`title?` | 原生选择器 |
 | 插件 → 宿主 | `authorize_dir` | `request_id`、`path` | 动态授权请求 |
+| 插件 → 宿主 | `open_window` | `request_id?`、`window_id`、`title?`、`width?`、`height?`、`floating?`、`view` | 打开（或聚焦并更新）子窗口 |
+| 插件 → 宿主 | `update_window` | `request_id?`、`window_id`、`view?` 或 `patches?` | 更新子窗口内容（整树或补丁，二选一） |
+| 插件 → 宿主 | `close_window` | `request_id?`、`window_id` | 插件主动关闭子窗口 |
 | 插件 → 宿主 | `fault` | `message` | 插件自认故障（不立刻杀进程） |
 | 插件 → 宿主 | `log` | `level`、`message` | 结构化日志（stderr 的补充） |
 
@@ -294,6 +297,68 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 - `Text.id` 可选；提供后可被 `AppendText` / `ReplaceNode` 直接定位，流式日志不必整树克隆重发。
 - 终端转录缓冲：宿主侧 1 MiB 环形上限；单块 ≤64 KiB。
 
+### 6.6 本地文件拖放（`accept_drops` / `drop_target`）
+
+插件可以让控件接收系统拖入的文件 / 目录。**默认全部关闭**，旧插件 JSON 缺字段时行为与之前完全一致。
+
+| 节点 | 字段 | 默认 | 语义 |
+| --- | --- | --- | --- |
+| `Box` | `accept_drops: bool` | `false` | 容器是落点；`accept_drops = true` 时 `id` 必填 |
+| `Page` | `drop_target: Option<String>` | `None` | 整页（侧栏 + 主内容区）是落点；`id` 与节点共享 id 空间 |
+| `MentionInput` | `accept_drops: bool` | **`true`** | 聊天框拖文件 = 添加附件 |
+
+```json
+{"type":"box","id":"inbox","accept_drops":true,"padding":"md","child":{"type":"text","content":"把文件拖到这里"}}
+```
+
+事件：
+
+```json
+{"type":"files_dropped","target_id":"inbox","paths":["/Users/me/notes/a.md","/Users/me/assets"]}
+```
+
+- `target_id` = 接收节点的 `id`（`Page` 用 `drop_target`）。
+- `paths` 由宿主规范化：`canonicalize` 后的绝对路径、去重、校验存在性、丢弃过长项；上限 `MAX_DROPPED_PATHS = 64` 条、每条 `MAX_DROPPED_PATH_LEN = 4096` 字符（路径可以含中文，因此按**字符**计，不是字节）。全部无效时**不派发**事件。
+- 协议层校验：`Box` 的 `accept_drops = true` 而没有 `id` → 拒绝；`Page.drop_target` 与树内节点重名 → 拒绝（事件来源无法区分）。
+- 拖拽悬停时宿主给落点加一层主题色描边（语义色，无硬编码色值）。
+- **不做额外授权**：sidecar 是原生进程，本来就能读任意路径；宿主只如实转达「用户明确拖进来的东西」。WASM 插件读文件仍受 `host:fs` 与授权目录约束。
+
+### 6.7 子窗口与独立浮窗（`open_window` / `update_window` / `close_window`）
+
+插件可以要求宿主开**真正独立的原生窗口**，内容仍是同一棵 `ViewNode` 树。
+
+```json
+{"type":"open_window","request_id":11,"window_id":"preview","title":"预览","width":720,"height":480,"floating":true,"view":{…}}
+{"type":"update_window","request_id":12,"window_id":"preview","patches":[{"op":"append_text","id":"log","delta":"…"}]}
+{"type":"close_window","request_id":13,"window_id":"preview"}
+```
+
+规则：
+
+- `window_id` 与节点 id 同一套规则（`[A-Za-z0-9._:-]`，≤128 字节；字符集为纯 ASCII，故字节数 == 字符数），**插件内唯一**。
+- 单插件同时最多 **`MAX_PLUGIN_WINDOWS = 8`** 个子窗口；第 9 个 `open_window` 被拒绝。
+- 尺寸裁剪到 `[240, 3840] × [160, 2160]`；非有限数（NaN / ∞）直接拒绝；缺省 `720 × 480`。
+- `floating: true` → `WindowKind::Floating`（在父窗口之上），否则 `WindowKind::Normal`。
+- **重复 `open_window` 同一个 `window_id` 不会弹第二个窗口**：宿主聚焦已有窗口并把它更新成新视图。
+- `update_window` 必须给 `view` 或 `patches` 之一（同时给时以 `view` 为准）；补丁在克隆上应用并整树校验，失败时该窗口内容一个字节都不变。
+- `title` 缺省 / 全空白时落到「插件窗口」，上限 128 字符。
+
+应答与回填：
+
+- 三个帧都接受可选 `request_id`。宿主把**渲染线程上的判定结果**（数量上限、窗口是否存在、视图是否合法）经 `host_action_result` 回填：`{"type":"host_action_result","request_id":11,"ok":true}` 或 `{"ok":false,"error":"…"}`。没有 `request_id` 时宿主只记日志。
+- 判定必须发生在渲染线程：传输层只排队，窗口句柄只能在持有 GPUI `Window` 的地方操作。
+
+事件上下文：
+
+- 子窗口内的交互事件派发时带 `window_id`：`{"type":"dispatch","request_id":…,"event":{…},"settings":{…},"window_id":"preview"}`。主窗口**不出现该键**（旧插件按原样解析）。
+- 用户点关闭按钮 → 宿主派发 `UiEvent::WindowClosed { window_id }`（`{"type":"window_closed","window_id":"preview"}`）。插件应把它当成「该 `window_id` 已不存在」。
+
+生命周期：
+
+- 插件停用、热重载、卸载、连续故障自动停用、`rescan`、应用退出（`stop_all`）都会**自动关闭该插件名下全部子窗口**，不留悬空句柄。
+- 窗口登记先摘除再关窗：即使 `remove_window` 因窗口已销毁而失败，也不会留下「有登记没窗口」的幽灵条目。
+- 每个子窗口有独立的控件缓存与动效状态（缓存键含 `window_id`），同一插件的两个窗口不会互相顶掉输入框焦点。
+
 ## 7. 上限总表
 
 | 项目 | 上限 | 变化 |
@@ -309,12 +374,17 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 | 通知 title / subtitle / body / action_id | 128 / 128 / 1024 / 128 字符 | 沿用 + action_id |
 | 剪贴板文本 | 64 KiB 字符 | 新增 |
 | 页面快捷键 / 右键菜单 | 24 / 16 项 | 新增 |
+| 拖放路径条数 / 单条长度 | **64 条 / 4096 字符** | 新增 |
+| 子窗口数（每插件） | **8** | 新增 |
+| 子窗口标题 | 128 字符 | 新增 |
+| 子窗口尺寸 | 240–3840 × 160–2160 | 新增 |
 
 ## 8. 兼容性
 
 - **WASM ABI 1 不变**：`melody-plugin-notes` 等旧插件的 `ViewNode` serde 标签、`Path` 设置隐式授权根、`PermissionSpec` 既有字段全部保持。
 - **sidecar 协议**：宿主最高 v2、最低 v1；未发 `ready` 的旧插件按 v1 运行，收不到任何 v2-only 帧。
 - **新节点 / 新字段**全部可选：`Text.id`、`Page.shortcuts`、`Box.context_menu`、`Image`、`CodeEditor` 之外的旧树逐字节可往返。
+- **拖放与子窗口**：`Box.accept_drops` / `Page.drop_target` 缺省关闭，`MentionInput.accept_drops` 缺省开启（聊天框的既有语义就是「加附件」）；三个窗口帧只在插件主动发送时才有行为，`dispatch` 的 `window_id` 主窗口省略。旧插件与旧宿主互相加载都不需要改动。
 - **上限只增不降**：任何旧输入在新版本里的可接受范围不小于旧版本。
 - 市场索引 `runtime_tier` 缺省 `wasm`：旧索引无需改动；详情页在缺省时按 WASM 沙箱展示。
 

@@ -1159,6 +1159,52 @@ fn protocol_negotiation_is_reset_on_every_restart() -> TestResult {
     Ok(())
 }
 
+/// 子窗口事件派发时必须带上窗口上下文（`window_id`），主窗口不带该键。
+#[test]
+fn dispatch_carries_the_window_context() -> TestResult {
+    const PLUGIN: &str = "melody.mock.basic";
+
+    let config_root = TempDir::new()?;
+    let program = mock_program()?;
+    let bus = Arc::new(CapabilityBus::new());
+    let settings = SettingsValues::new();
+    let mut backend = sidecar_backend(config_root.path());
+    let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
+    let plugin = discover(&package)?;
+    backend.load(&plugin, &settings)?;
+    backend.start(&plugin, &settings, &bus)?;
+
+    let event = UiEvent::ButtonClick {
+        id: "run".to_string(),
+    };
+    // 主窗口：`window_id` 必须整个键都不出现（向后兼容旧插件）。
+    backend.dispatch(PLUGIN, &event, &settings)?;
+    // 子窗口：带上窗口 id。
+    backend.dispatch_in_window(PLUGIN, Some("preview"), &event, &settings)?;
+
+    let log = config_root.path().join("mock-frames.log");
+    wait_for_log(&log, "\"window_id\":\"preview\"", Duration::from_secs(3))?;
+    let text = std::fs::read_to_string(&log)?;
+    let dispatch_frames: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("{\"type\":\"dispatch\""))
+        .collect();
+    assert_eq!(dispatch_frames.len(), 2, "两条 dispatch 帧：{text}");
+    assert!(
+        !dispatch_frames[0].contains("window_id"),
+        "主窗口帧不得出现 window_id：{}",
+        dispatch_frames[0]
+    );
+    assert!(
+        dispatch_frames[1].contains("\"window_id\":\"preview\""),
+        "子窗口帧必须带 window_id：{}",
+        dispatch_frames[1]
+    );
+
+    backend.stop(PLUGIN, &bus)?;
+    Ok(())
+}
+
 /// 等日志里出现某个帧类型（mock 把收到的帧追加到 `mock-frames.log`）。
 fn wait_for_log(
     path: &Path,

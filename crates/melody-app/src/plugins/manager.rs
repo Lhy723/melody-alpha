@@ -372,6 +372,36 @@ impl PluginHost {
         }
     }
 
+    /// 把来自插件子窗口的 UI 事件转交插件（带窗口上下文）。
+    ///
+    /// 主窗口事件走 [`Self::dispatch`]（`window_id = None`）；这里只多传一个
+    /// 上下文，校验与故障隔离完全一致。
+    pub fn dispatch_in_window(
+        &mut self,
+        plugin_id: &str,
+        window_id: Option<&str>,
+        event: UiEvent,
+    ) -> Result<(), PluginHostError> {
+        event.validate()?;
+        let settings = self.running_settings(plugin_id)?;
+        if self.backend.supports_async_requests() {
+            return self
+                .backend
+                .dispatch_in_window_async(plugin_id, window_id, &event, &settings);
+        }
+        match self
+            .backend
+            .dispatch_in_window(plugin_id, window_id, &event, &settings)
+        {
+            Ok(None) => Ok(()),
+            Ok(Some(view)) => self.store_view(plugin_id, view),
+            Err(error) => {
+                self.fault(plugin_id, &error);
+                Err(error)
+            }
+        }
+    }
+
     /// 接入推流通知接收器（PL-19）。
     ///
     /// 与 WASM 的 `host:notifications` 共用同一条队列：旁路进程推来的
@@ -444,6 +474,15 @@ impl PluginHost {
                 }
                 PluginPush::TerminalOutput { .. } => delivered.push(push),
                 PluginPush::HostAction(_) => delivered.push(push),
+                // 子窗口请求是渲染线程独占的资源（真实原生窗口），管理器
+                // 只做归属过滤后原样交给插件中心。
+                PluginPush::Window(_) => {
+                    if self.is_active(plugin_id) {
+                        delivered.push(push);
+                    } else {
+                        tracing::debug!(plugin = %plugin_id, "插件未运行，丢弃窗口请求");
+                    }
+                }
                 PluginPush::Notification(notification) => match &self.push_notifications {
                     Some(sink) => sink.enqueue(notification),
                     None => {
@@ -1598,6 +1637,52 @@ step = 0.5
             defaults.get("title").and_then(SettingValue::as_text),
             Some("未命名")
         );
+        Ok(())
+    }
+
+    /// 子窗口事件走同一条派发链路，只是多一个窗口上下文；非法事件照样被拦。
+    #[test]
+    fn dispatch_in_window_forwards_the_context_and_validates() -> TestResult {
+        let (_dir, mut host) = demo_host()?;
+        host.apply_enabled(&enabled_settings());
+        let before = host.view("melody.demo").cloned().ok_or("缺少视图")?;
+
+        host.dispatch_in_window(
+            "melody.demo",
+            Some("preview"),
+            UiEvent::ButtonClick {
+                id: DEMO_CLICK_BUTTON.to_string(),
+            },
+        )?;
+        let after = host.view("melody.demo").cloned().ok_or("缺少视图")?;
+        assert_ne!(before, after, "子窗口里的点击同样要刷新视图");
+
+        // 主窗口上下文（None）行为不变。
+        host.dispatch_in_window(
+            "melody.demo",
+            None,
+            UiEvent::ButtonClick {
+                id: DEMO_CLICK_BUTTON.to_string(),
+            },
+        )?;
+
+        // 非法事件在进入插件前就被拦下。
+        assert!(host
+            .dispatch_in_window(
+                "melody.demo",
+                Some("preview"),
+                UiEvent::ButtonClick { id: String::new() },
+            )
+            .is_err());
+
+        // 窗口关闭事件同样可派发。
+        host.dispatch_in_window(
+            "melody.demo",
+            Some("preview"),
+            UiEvent::WindowClosed {
+                window_id: "preview".to_string(),
+            },
+        )?;
         Ok(())
     }
 

@@ -69,7 +69,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     backend::{
         BackendRequestKind, HostActionRequest, PathPickMode, PluginBackend, PluginPush,
-        PluginRequestOutcome, WakeCallback,
+        PluginRequestOutcome, WakeCallback, WindowAction, WindowRequest,
     },
     error::PluginHostError,
     notifications::{
@@ -213,6 +213,9 @@ struct OutgoingFrame {
     path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// 事件来源子窗口（主窗口为 `None`，不序列化）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_id: Option<String>,
 }
 
 impl OutgoingFrame {
@@ -239,6 +242,7 @@ impl OutgoingFrame {
             ok: None,
             path: None,
             error: None,
+            window_id: None,
         }
     }
 }
@@ -303,6 +307,27 @@ enum IncomingFrame {
         #[serde(default)]
         path: String,
     },
+    /// 插件请求打开（或聚焦并更新）一个子窗口。
+    OpenWindow {
+        #[serde(default)]
+        request_id: Option<u64>,
+        #[serde(flatten)]
+        spec: melody_plugin_api::WindowSpec,
+    },
+    /// 插件请求更新一个已存在的子窗口（整树或补丁）。
+    UpdateWindow {
+        #[serde(default)]
+        request_id: Option<u64>,
+        #[serde(flatten)]
+        update: melody_plugin_api::WindowUpdate,
+    },
+    /// 插件请求关闭自己的一个子窗口。
+    CloseWindow {
+        #[serde(default)]
+        request_id: Option<u64>,
+        #[serde(flatten)]
+        close: melody_plugin_api::WindowClose,
+    },
     Fault {
         #[serde(default)]
         message: String,
@@ -316,7 +341,7 @@ enum IncomingFrame {
 }
 
 /// 已知的帧类型：未知 `type` 只记日志后丢弃（向前兼容），不当作协议错误。
-const KNOWN_FRAME_KINDS: [&str; 11] = [
+const KNOWN_FRAME_KINDS: [&str; 14] = [
     "ready",
     "response",
     "view_replaced",
@@ -326,6 +351,9 @@ const KNOWN_FRAME_KINDS: [&str; 11] = [
     "clipboard_write",
     "pick_path",
     "authorize_dir",
+    "open_window",
+    "update_window",
+    "close_window",
     "fault",
     "log",
 ];
@@ -1216,10 +1244,21 @@ impl PluginBackend for SidecarPluginBackend {
         event: &UiEvent,
         settings: &SettingsValues,
     ) -> Result<Option<ViewNode>, PluginHostError> {
+        self.dispatch_in_window(plugin_id, None, event, settings)
+    }
+
+    fn dispatch_in_window(
+        &mut self,
+        plugin_id: &str,
+        window_id: Option<&str>,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<Option<ViewNode>, PluginHostError> {
         let (tx, rx) = mpsc::sync_channel(1);
         let frame = OutgoingFrame {
             event: Some(event.clone()),
             settings: Some(settings.clone()),
+            window_id: window_id.map(str::to_string),
             ..OutgoingFrame::new("dispatch")
         };
         self.submit(plugin_id, BackendRequestKind::Dispatch, frame, Some(tx))?;
@@ -1356,9 +1395,20 @@ impl PluginBackend for SidecarPluginBackend {
         event: &UiEvent,
         settings: &SettingsValues,
     ) -> Result<(), PluginHostError> {
+        self.dispatch_in_window_async(plugin_id, None, event, settings)
+    }
+
+    fn dispatch_in_window_async(
+        &mut self,
+        plugin_id: &str,
+        window_id: Option<&str>,
+        event: &UiEvent,
+        settings: &SettingsValues,
+    ) -> Result<(), PluginHostError> {
         let frame = OutgoingFrame {
             event: Some(event.clone()),
             settings: Some(settings.clone()),
+            window_id: window_id.map(str::to_string),
             ..OutgoingFrame::new("dispatch")
         };
         self.submit(plugin_id, BackendRequestKind::Dispatch, frame, None)
@@ -2194,6 +2244,37 @@ fn dispatch_line(
                 }),
             );
         }
+        // 窗口请求只在读线程上**入队**，不做语义判定：窗口数量上限、id 是否
+        // 已存在、渲染树是否合法，都要在持有窗口句柄的渲染线程上判断（那是
+        // 唯一能真正开窗 / 改树的地方）。判定结果由渲染线程经
+        // `respond_host_action` 回填，插件拿到 `ok=false` 与原因。
+        IncomingFrame::OpenWindow { request_id, spec } => {
+            shared.channel.deliver_push_for(
+                generation,
+                PluginPush::Window(WindowRequest {
+                    request_id,
+                    action: WindowAction::Open(spec),
+                }),
+            );
+        }
+        IncomingFrame::UpdateWindow { request_id, update } => {
+            shared.channel.deliver_push_for(
+                generation,
+                PluginPush::Window(WindowRequest {
+                    request_id,
+                    action: WindowAction::Update(update),
+                }),
+            );
+        }
+        IncomingFrame::CloseWindow { request_id, close } => {
+            shared.channel.deliver_push_for(
+                generation,
+                PluginPush::Window(WindowRequest {
+                    request_id,
+                    action: WindowAction::Close(close),
+                }),
+            );
+        }
         IncomingFrame::Fault { message } => {
             let reason = format!(
                 "旁路进程 `{}` 报告故障：{}",
@@ -2738,6 +2819,96 @@ mod generation_tests {
         assert!(
             lock(&shared.channel.state).closed.is_some(),
             "当前代际的 fault 必须关闭通道"
+        );
+    }
+
+    /// 三个窗口帧都要进推流队列，且带上插件给的 `request_id`。
+    #[test]
+    fn window_frames_queue_with_their_request_ids() {
+        let shared = Arc::new(shared());
+        let generation = shared.generation();
+
+        let frames = [
+            r#"{"type":"open_window","request_id":1,"window_id":"preview","title":"预览","width":600,"height":400,"floating":true,"view":{"type":"text","content":"内容"}}"#,
+            r#"{"type":"update_window","request_id":2,"window_id":"preview","view":{"type":"text","content":"新"}}"#,
+            r#"{"type":"close_window","request_id":3,"window_id":"preview"}"#,
+        ];
+        for line in frames {
+            assert!(
+                dispatch_line(line, &shared, "测试插件", generation),
+                "合法窗口帧不能被判成协议错误：{line}"
+            );
+        }
+
+        let pushes = shared.channel.drain_pushes();
+        assert_eq!(pushes.len(), 3, "三个窗口帧都必须入队：{pushes:?}");
+        match &pushes[0] {
+            PluginPush::Window(WindowRequest {
+                request_id: Some(1),
+                action: WindowAction::Open(spec),
+            }) => {
+                assert_eq!(spec.window_id, "preview");
+                assert_eq!(spec.title, "预览");
+                assert!(spec.floating);
+                assert_eq!(spec.width, Some(600.0));
+            }
+            other => panic!("期望 open_window，得到 {other:?}"),
+        }
+        match &pushes[1] {
+            PluginPush::Window(WindowRequest {
+                request_id: Some(2),
+                action: WindowAction::Update(update),
+            }) => {
+                assert_eq!(update.window_id, "preview");
+                assert!(update.view.is_some());
+            }
+            other => panic!("期望 update_window，得到 {other:?}"),
+        }
+        match &pushes[2] {
+            PluginPush::Window(WindowRequest {
+                request_id: Some(3),
+                action: WindowAction::Close(close),
+            }) => assert_eq!(close.window_id, "preview"),
+            other => panic!("期望 close_window，得到 {other:?}"),
+        }
+    }
+
+    /// `request_id` 可以省略：插件明确表示「不需要应答」。
+    #[test]
+    fn window_frames_without_request_id_still_queue() {
+        let shared = Arc::new(shared());
+        let generation = shared.generation();
+        assert!(dispatch_line(
+            r#"{"type":"close_window","window_id":"preview"}"#,
+            &shared,
+            "测试插件",
+            generation
+        ));
+        let pushes = shared.channel.drain_pushes();
+        assert!(matches!(
+            &pushes[0],
+            PluginPush::Window(WindowRequest {
+                request_id: None,
+                ..
+            })
+        ));
+    }
+
+    /// 旧代际的窗口帧不能进入新代际队列。
+    #[test]
+    fn stale_generation_window_frames_are_dropped() {
+        let shared = Arc::new(shared());
+        let stale = shared.generation();
+        shared.begin_new_process();
+        assert!(dispatch_line(
+            r#"{"type":"open_window","request_id":9,"window_id":"ghost","view":{"type":"text","content":"x"}}"#,
+            &shared,
+            "测试插件",
+            stale
+        ));
+        assert!(
+            shared.channel.drain_pushes().is_empty(),
+            "旧代际的 open_window 不能落到新代际"
         );
     }
 
