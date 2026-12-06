@@ -40,7 +40,7 @@ use crate::shortcuts::{
     NavigateBack, NavigateForward, OpenCommandPalette, ToggleSidebar, ToggleThemeMode,
 };
 use crate::theme_bridge::ShellPalette;
-use melody_plugin_api::ViewNode;
+use melody_plugin_api::{UiEvent, ViewNode};
 
 use icon_rail::IconRail;
 use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView};
@@ -671,26 +671,56 @@ impl ShellView {
         self.close_rail_menu(cx);
     }
 
-    /// `Esc` 关闭 `...` 菜单：在壳层根元素的**捕获阶段**处理原始按键。
+    /// 壳层级 `Esc` 兜底：先关 `...` 菜单，再关当前插件页最顶层的 Modal。
     ///
-    /// 不能用 gpui 的 `Escape` 动作：它只绑定在 `Input` 键上下文里，而菜单
-    /// 打开时不抢焦点——焦点停在壳层根或插件页（非输入框）时，该动作根本
+    /// 不能用 gpui 的 `Escape` 动作：它只绑定在 `Input` 键上下文里，而菜单 /
+    /// 弹窗打开时不抢焦点——焦点停在壳层根或插件页（非输入框）时，该动作根本
     /// 不会产生，回调永远不触发。这里改为原始 key down：
     ///
     /// - 捕获阶段先于焦点元素，焦点在任意位置（含输入框）都能收到；
-    /// - 只在菜单展开时动作，其余场景原样放行；
-    /// - 不 `stop_propagation`：输入框仍能收到自己的 `Esc`，语义不被抢走；
-    /// - 不改焦点：菜单从未抢走焦点，关闭后焦点原地不动。
+    /// - 菜单展开时只关菜单（第一次 Esc，插件弹窗保持）；
+    /// - 没有菜单时，若当前页有打开的 Modal，派发 `ModalClosed` 并吞掉事件
+    ///   （弹窗是模态的，底下的输入框不该同时收到 Esc）；
+    /// - 其余场景原样放行，不改焦点。
     fn on_rail_menu_key_down(
         &mut self,
         event: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.rail_menu_open || event.keystroke.key != "escape" {
+        if event.keystroke.key != "escape" {
             return;
         }
-        self.close_rail_menu(cx);
+        if self.rail_menu_open {
+            self.close_rail_menu(cx);
+            return;
+        }
+        self.close_topmost_plugin_modal(cx);
+    }
+
+    /// 当前插件页存在打开的 Modal 时，向插件派发 `ModalClosed`。
+    fn close_topmost_plugin_modal(&mut self, cx: &mut Context<Self>) {
+        // 命令面板是更上层的覆盖层：它自己处理 Esc，别顺手把插件弹窗也关了。
+        if self.command_palette.read(cx).is_visible() {
+            return;
+        }
+        let ShellRoute::Plugin(plugin_id) = self.route.clone() else {
+            return;
+        };
+        let modal_id = {
+            let center = self.plugin_center.read(cx);
+            center
+                .host()
+                .view(&plugin_id)
+                .and_then(crate::plugins::renderer::topmost_open_modal)
+        };
+        let Some(id) = modal_id else {
+            return;
+        };
+        cx.stop_propagation();
+        self.plugin_center.update(cx, |center, cx| {
+            center.dispatch(&plugin_id, UiEvent::ModalClosed { id }, cx);
+        });
     }
 
     /// 菜单行悬停：未固定插件的图钉只在悬停行出现。

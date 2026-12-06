@@ -72,6 +72,11 @@ struct PluginRuntime {
     settings: SettingsValues,
     /// 当前视图缓存（停用时为状态占位视图）。
     view: ViewNode,
+    /// 最近一次被拒绝的推流原因（校验 / 补丁失败）；成功替换视图后清空。
+    ///
+    /// 只做「提示」：插件仍是 `Running`，旧树继续显示——一次坏推流不该把
+    /// 整个页面换成故障占位。
+    view_warning: Option<String>,
 }
 
 /// 宿主插件注册表。
@@ -166,6 +171,15 @@ impl PluginHost {
     /// 当前视图（未知插件返回 `None`）。
     pub fn view(&self, plugin_id: &str) -> Option<&ViewNode> {
         self.runtime.get(plugin_id).map(|runtime| &runtime.view)
+    }
+
+    /// 最近一次被拒绝的视图推流原因（给页面顶部提示用）。
+    ///
+    /// 有值时说明插件正在推非法视图、界面停在旧树：宿主保留旧树但不静默。
+    pub fn view_warning(&self, plugin_id: &str) -> Option<&str> {
+        self.runtime
+            .get(plugin_id)
+            .and_then(|runtime| runtime.view_warning.as_deref())
     }
 
     /// 当前设置快照。
@@ -453,6 +467,7 @@ impl PluginHost {
                             %error,
                             "推来的整树视图未通过校验，保留旧视图"
                         );
+                        self.record_view_warning(plugin_id, error.to_string());
                     }
                 }
                 PluginPush::ViewPatched(ops) => {
@@ -470,6 +485,17 @@ impl PluginHost {
                             ops = ops.len(),
                             "增量补丁应用失败，保留旧视图"
                         );
+                        runtime.view_warning = Some(error.to_string());
+                    } else {
+                        runtime.view_warning = None;
+                    }
+                }
+                PluginPush::ViewRejected { reason } => {
+                    // 旁路进程在校验阶段就拦下的整树视图：旧树照旧显示，
+                    // 但页面顶部要能看到原因（不再静默冻结）。
+                    tracing::warn!(plugin = %plugin_id, %reason, "推来的视图未通过校验，保留旧视图");
+                    if self.is_active(plugin_id) {
+                        self.record_view_warning(plugin_id, reason);
                     }
                 }
                 PluginPush::TerminalOutput { .. } => delivered.push(push),
@@ -673,6 +699,7 @@ impl PluginHost {
                 status: PluginStatus::Disabled,
                 settings,
                 view: disabled_view(),
+                view_warning: None,
             },
         );
     }
@@ -706,8 +733,17 @@ impl PluginHost {
         view.validate()?;
         if let Some(runtime) = self.runtime.get_mut(plugin_id) {
             runtime.view = view;
+            // 新的有效视图到了：上一次的校验失败提示随之消失。
+            runtime.view_warning = None;
         }
         Ok(())
+    }
+
+    /// 记下最近一次视图校验失败的原因（供页面顶部提示）。
+    fn record_view_warning(&mut self, plugin_id: &str, reason: String) {
+        if let Some(runtime) = self.runtime.get_mut(plugin_id) {
+            runtime.view_warning = Some(reason);
+        }
     }
 
     /// 把插件标成 `Faulted`：记录原因、注销能力、换成错误占位视图。
@@ -2351,6 +2387,52 @@ default = "未命名"
         )?;
         host.drain_push_events("melody.demo");
         assert_eq!(view_json(&host)?, before, "非法整树不能覆盖旧视图");
+        assert!(
+            host.view_warning("melody.demo").is_some(),
+            "非法整树要留下可见提示"
+        );
+
+        // 下一次有效推流清掉提示：提示只跟着「最近一次被拒绝的推流」。
+        enqueue(
+            &queue,
+            "melody.demo",
+            PluginPush::ViewReplaced(ViewNode::text("恢复后的整树视图")),
+        )?;
+        host.drain_push_events("melody.demo");
+        assert!(
+            host.view_warning("melody.demo").is_none(),
+            "有效推流到达后提示必须消失"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_view_push_keeps_the_old_tree_and_surfaces_the_reason() -> TestResult {
+        let (_dir, mut host, queue) = push_host()?;
+        let before = view_json(&host)?;
+
+        // sidecar 在校验阶段拦下的整树视图：不进入视图树，但原因必须可见。
+        enqueue(
+            &queue,
+            "melody.demo",
+            PluginPush::ViewRejected {
+                reason: "节点 id `dup` 重复".to_string(),
+            },
+        )?;
+        assert!(
+            host.drain_push_events("melody.demo").is_empty(),
+            "拒绝帧不该交给渲染层"
+        );
+        assert_eq!(view_json(&host)?, before, "被拒绝的推流不能改动视图树");
+        assert_eq!(
+            host.view_warning("melody.demo"),
+            Some("节点 id `dup` 重复"),
+            "页面顶部要能读到拒绝原因"
+        );
+        assert!(
+            matches!(host.status("melody.demo"), Some(PluginStatus::Running)),
+            "一次坏推流不能把插件标成故障"
+        );
         Ok(())
     }
 

@@ -180,6 +180,9 @@ pub(crate) fn render_split(
     // 分栏间距与 V2 保持一致：旧插件不传 `resizable` 时视觉完全不变。
     container = container
         .w_full()
+        // 竖排时高度来自父容器：`min_h_0` 让下栏在可滚动页面里正常收敛，
+        // 不会因为内容高度撑开而溢出截断。
+        .min_h_0()
         .items_stretch()
         .relative()
         .gap(px(melody_plugin_api::Spacing::Md.value()));

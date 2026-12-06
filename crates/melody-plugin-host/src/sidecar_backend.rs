@@ -2156,8 +2156,15 @@ fn dispatch_line(
                 .channel
                 .deliver_push_for(generation, PluginPush::ViewReplaced(view)),
             Err(error) => {
-                // 视图错误只丢这一帧（不重排、不自动重推），不判进程死刑。
+                // 视图错误只丢这一帧（不重排、不自动重推），不判进程死刑；
+                // 但要把原因推给宿主 UI，否则界面会静默停在旧树上。
                 tracing::error!(plugin = %shared.plugin_id, %error, "旁路进程推送的视图非法，已丢弃");
+                shared.channel.deliver_push_for(
+                    generation,
+                    PluginPush::ViewRejected {
+                        reason: error.to_string(),
+                    },
+                );
             }
         },
         IncomingFrame::ViewPatched { ops } => {
@@ -2755,6 +2762,57 @@ mod generation_tests {
         assert_eq!(first, vec![1, 2, 3]);
         assert_eq!(second, vec![4, 5, 6], "重启后不得从 1 重新编号");
         assert_eq!(third, 7);
+    }
+
+    /// 非法整树视图：不投递 `ViewReplaced`，但必须投递一条 `ViewRejected`，
+    /// 让宿主 UI 能把「插件在推坏视图、界面停在旧树」显示出来。
+    #[test]
+    fn dispatch_line_forwards_invalid_view_as_rejected_push() {
+        let shared = Arc::new(shared());
+        let generation = shared.generation();
+
+        let dup_button = |label: &str| ViewNode::Button {
+            id: "dup".to_string(),
+            label: label.to_string(),
+            style: melody_plugin_api::ButtonStyle::Primary,
+            disabled: false,
+            icon: None,
+            tooltip: None,
+            loading: false,
+            size: Default::default(),
+        };
+        let invalid = ViewNode::VStack {
+            gap: melody_plugin_api::Spacing::Sm,
+            align: melody_plugin_api::StackAlign::Start,
+            justify: melody_plugin_api::StackJustify::Start,
+            children: vec![dup_button("A"), dup_button("B")],
+        };
+        let line = serde_json::json!({ "type": "view_replaced", "view": invalid }).to_string();
+        assert!(
+            dispatch_line(&line, &shared, "测试插件", generation),
+            "非法视图是应用层错误，不该判成协议错误"
+        );
+
+        let pushes = shared.channel.drain_pushes();
+        match pushes.as_slice() {
+            [PluginPush::ViewRejected { reason }] => {
+                assert!(
+                    reason.contains("dup"),
+                    "拒绝原因要带上校验错误，实际是：{reason}"
+                );
+            }
+            other => panic!("应只投递一条 ViewRejected，实际是 {other:?}"),
+        }
+
+        // 合法视图照旧投递 `ViewReplaced`，不产生拒绝提示。
+        let valid =
+            serde_json::json!({ "type": "view_replaced", "view": ViewNode::text("合法视图") })
+                .to_string();
+        assert!(dispatch_line(&valid, &shared, "测试插件", generation));
+        assert!(matches!(
+            shared.channel.drain_pushes().as_slice(),
+            [PluginPush::ViewReplaced(_)]
+        ));
     }
 
     /// 走真实 `dispatch_line`：旧代际读线程送来的宿主动作与故障帧一条都不能

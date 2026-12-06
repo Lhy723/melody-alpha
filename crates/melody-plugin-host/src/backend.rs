@@ -33,6 +33,14 @@ pub enum PluginPush {
     /// 增量补丁（宿主按节点 id 应用；失败只丢弃这一帧并保留旧视图，
     /// 不重排、不自动要求整树重发）。
     ViewPatched(Vec<ViewPatchOp>),
+    /// 整树视图在传输层就没通过校验（`ViewNode::validate`），被拦下。
+    ///
+    /// 不是故障：插件仍在运行，宿主保留旧视图，把原因交给 UI 展示，
+    /// 避免界面静默锁死在旧树上。
+    ViewRejected {
+        /// 面向用户的中文原因（含校验错误）。
+        reason: String,
+    },
     /// 终端字节流（`pane_id` 是宿主可见的全局面板 id）。
     TerminalOutput {
         /// 面板 id（插件 id 前缀已由后端补上）。
