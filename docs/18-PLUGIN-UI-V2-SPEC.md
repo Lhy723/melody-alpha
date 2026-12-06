@@ -494,7 +494,7 @@ ViewNode::Modal {
 
 同帧单弹窗不变量与 `Esc` 优先序：
 
-- **同帧单弹窗渲染**：整棵视图树（跨 `Page.sidebar` 与 `Page.content` 通过 `pin_topmost_modal` / `topmost_open_modal` 统一选定）每帧最多挂载一个 `Modal`，即深度优先（DFS）最后一个可见且 `open: true` 的 `Modal`，其余同帧打开的 `Modal` 压制不挂载（避免多层遮罩互压导致页面点不动）；
+- **同帧单弹窗渲染**：整棵视图树（跨 `Page.sidebar` 与 `Page.content` 通过 `pin_topmost_modal` / `topmost_open_modal` 统一选定）每帧最多挂载一个 `Modal`，即深度优先（DFS）最后一个可见且 `open: true` 的 `Modal`，其余同帧打开的 `Modal` 压制不挂载（避免多层遮罩互压导致页面点不动）。由于 DFS 遍历先走 `Page.sidebar` 再走 `Page.content`，同一帧内 `Page.content` 中打开的 `Modal` 会优先于并压制 `Page.sidebar` 中的 `Modal`，插件应避免在两区同时挂载弹窗；
 - **可见子树与嵌套边界**：嵌套的 `open: true` `Modal` 停在最外层（不继续下钻，避免父弹窗被压制后内层无处挂载）；关闭的父 `Modal`（`open: false`）、不可见 `Presence`（`visible: false`）及收起的 `Accordion` 条目（`expanded: false`）内的弹窗不参与选择；
 - **壳层 `Esc` 优先序**：壳层在捕获阶段处理原始 `escape` 按键——优先关闭 Icon Rail `...` 菜单（菜单展开时不关闭弹窗），命令面板可见时不介入，否则向当前插件页最顶层 `Modal`（与渲染层共用 `topmost_open_modal`）派发 `UiEvent::ModalClosed { id }` 并调用 `cx.stop_propagation()`，避免底层输入框同时收到 `Esc`。
 

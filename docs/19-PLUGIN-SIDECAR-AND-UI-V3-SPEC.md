@@ -239,7 +239,8 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 
 - `mode = "file" | "directory"`；`title` 可选。
 - 原生选择器受进程级互斥锁保护（`PATH_PICK_IN_FLIGHT` / `PathPickGuard`，插件 `PickPath` 与设置页路径选择器共用），唤起前执行 `cx.activate(true)` 置前应用窗口，避免系统面板落到主窗口后面表现为无响应。
-- 若已有系统选择器在途，并发打开的插件 `pick_path` 不会叠弹第二个系统面板，而是立即回填 `host_action_result`（`ok: false`，`error` 为 `"已有系统文件选择面板打开，请先完成或取消它"`）；设置页并发触发则记 warning 并忽略。
+- 在途拒绝与用户取消均返回 `host_action_result`（`ok: false`）：已有系统选择器在途时不会叠弹第二个系统面板，立即回填 `error: "已有系统文件选择面板打开，请先完成或取消它"`；用户取消面板时回填 `error: "已取消选择"`。插件侧需按 `error` 字段区分两种情况，避免将可重试的并发拒绝误判为用户取消。
+- 设置页并发触发路径选择时，宿主当前采取「记录 `tracing::warn!` 并忽略本次触发」的静默防重保护（无额外弹窗或 Toast）。
 - 目录选择成功后**同一次操作完成授权**（用户点选即授权），随后回填路径。
 - `authorize_dir` 只接受「本次会话里用户刚选过的目录」，防止插件凭空扩大授权面。
 - 插件侧读取结果：同一条 NDJSON 流里的 `host_action_result`（按 `request_id` 匹配）。
