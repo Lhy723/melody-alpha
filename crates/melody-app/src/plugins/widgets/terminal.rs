@@ -63,6 +63,22 @@ pub const MIN_ROWS: u16 = 4;
 /// 行数上限。
 pub const MAX_ROWS: u16 = 200;
 
+/// 由可视区外框（含 [`TERMINAL_PADDING`]）推出终端行列数。
+///
+/// 量到的是**含内边距**的外框：左右 / 上下各 4px 都不属于文字区域，不扣掉
+/// 就会多算一列 / 一行，最右侧字符与最末一行被 `overflow_hidden` 截掉。
+fn terminal_grid(outer_width: f32, outer_height: f32) -> (u16, u16) {
+    let text_width = (outer_width - TERMINAL_PADDING * 2.).max(0.);
+    let text_height = (outer_height - TERMINAL_PADDING * 2.).max(0.);
+    let columns = (text_width / MONO_CHAR_WIDTH)
+        .floor()
+        .clamp(f32::from(MIN_COLUMNS), f32::from(MAX_COLUMNS)) as u16;
+    let rows = (text_height / WIDGET_LINE_HEIGHT)
+        .floor()
+        .clamp(f32::from(MIN_ROWS), f32::from(MAX_ROWS)) as u16;
+    (columns, rows)
+}
+
 /// 终端的语义色：把 `alacritty` 的 `Color` 归一化成可比较的形式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermColor {
@@ -826,15 +842,7 @@ pub fn render(
     let height = f32::from(measured.size.height);
     if width > 0. && height > 0. {
         *bounds_cell.borrow_mut() = Some(measured);
-        let cols = (width / MONO_CHAR_WIDTH)
-            .floor()
-            .clamp(f32::from(MIN_COLUMNS), f32::from(MAX_COLUMNS)) as u16;
-        // 量到的是**含内边距**的外框：上下各 4px 不属于文字区域，不扣掉的话
-        // 会多算一行，最末一行被 `overflow_hidden` 拦腰截断。
-        let text_height = (height - TERMINAL_PADDING * 2.).max(0.);
-        let rows = (text_height / WIDGET_LINE_HEIGHT)
-            .floor()
-            .clamp(f32::from(MIN_ROWS), f32::from(MAX_ROWS)) as u16;
+        let (cols, rows) = terminal_grid(width, height);
         let current = {
             let pane = pane.borrow();
             (pane.columns(), pane.screen_rows())
@@ -1093,8 +1101,9 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_key, hit_test, indexed_components, resolve_color, selection_columns, TermColor,
-        TerminalKey, TerminalPane,
+        encode_key, hit_test, indexed_components, resolve_color, selection_columns, terminal_grid,
+        TermColor, TerminalKey, TerminalPane, MONO_CHAR_WIDTH, TERMINAL_PADDING,
+        WIDGET_LINE_HEIGHT,
     };
     use crate::plugins::renderer::TokenPalette;
 
@@ -1111,6 +1120,23 @@ mod tests {
             surface: gpui_kit::hsla(0.8, 0.5, 0.5, 1.0),
             background: gpui_kit::hsla(0.9, 0.5, 0.5, 1.0),
         }
+    }
+
+    #[test]
+    fn terminal_grid_subtracts_padding_on_both_axes() {
+        // 外框含四边 4px 内边距；列数与行数都必须按文字区算，否则最右侧字符
+        // 与最末一行会被 `overflow_hidden` 截掉。
+        let (columns, rows) = terminal_grid(
+            MONO_CHAR_WIDTH * 80. + TERMINAL_PADDING * 2.,
+            WIDGET_LINE_HEIGHT * 24. + TERMINAL_PADDING * 2.,
+        );
+        assert_eq!(columns, 80);
+        assert_eq!(rows, 24);
+        // 同样的外框如果忘了扣内边距，会各自多出一列 / 一行。
+        assert_ne!(
+            terminal_grid(MONO_CHAR_WIDTH * 80., WIDGET_LINE_HEIGHT * 24.).0,
+            80
+        );
     }
 
     #[test]

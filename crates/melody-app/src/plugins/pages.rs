@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
 
@@ -377,12 +377,6 @@ pub struct PluginCenter {
     terminal_output: BTreeMap<String, Vec<u8>>,
     /// 用户在本次会话里通过原生选择器选过的目录（动态授权只接受这些路径）。
     picked_dirs: BTreeMap<String, BTreeSet<PathBuf>>,
-    /// 原生选择器在途标记（按插件）：系统面板是 App 级模态，同一插件同时只能
-    /// 开一个，重复请求必须立刻回填失败而不是叠出第二个面板。
-    ///
-    /// 用 `Rc<RefCell<..>>` 而不是普通字段，是为了让 [`PickPathGuard`] 在没有
-    /// `App` 上下文的 `Drop` 里也能清掉标记。
-    pick_path_in_flight: Rc<RefCell<BTreeSet<String>>>,
     /// 通知点击请求的插件页跳转（壳层在下一帧渲染时消费）。
     pending_open_plugin: Option<String>,
     /// 插件子窗口记账（句柄 + 内容树 + 用户关闭队列）。
@@ -463,7 +457,6 @@ impl PluginCenter {
             _push_task: Some(push_task),
             terminal_output: BTreeMap::new(),
             picked_dirs: BTreeMap::new(),
-            pick_path_in_flight: Rc::new(RefCell::new(BTreeSet::new())),
             pending_open_plugin: None,
             windows: crate::plugins::window_manager::PluginWindowManager::new(),
             window_closed_subs: BTreeMap::new(),
@@ -1197,17 +1190,12 @@ impl PluginCenter {
                 mode,
                 title,
             } => {
-                // 原生面板是 App 级模态：同一插件已经有面板在途时绝不能再弹一个，
-                // 否则两个 `NSOpenPanel` 互相挡在前面，整个 App 看起来像假死。
-                let in_flight = self.pick_path_in_flight.clone();
-                if !in_flight.borrow_mut().insert(plugin_id.clone()) {
+                // 原生面板是 App 级模态：任何入口（插件 `PickPath` / 设置页
+                // 选择器）都走同一把进程级锁，已有面板在途时绝不再弹第二个，
+                // 否则互相挡在前面，整个 App 看起来像假死。
+                let Some(guard) = PathPickGuard::acquire("host-action") else {
                     self.reject_pick_path(&plugin_id, request_id, PICK_PATH_IN_FLIGHT_REASON, cx);
                     return;
-                }
-                // 任务被丢弃（插件停用 / 中心销毁）时也要清标记：`Drop` 里清。
-                let guard = PickPathGuard {
-                    in_flight,
-                    plugin_id: plugin_id.clone(),
                 };
                 let options = PathPromptOptions {
                     files: mode == PathPickMode::File,
@@ -1750,19 +1738,49 @@ fn same_slider_spec(left: &SliderSeed, right: &SliderSeed) -> bool {
 /// 上一次原生选择器仍打开时的回填原因（插件据此提示用户）。
 const PICK_PATH_IN_FLIGHT_REASON: &str = "已有系统文件选择面板打开，请先完成或取消它";
 
-/// `PickPath` 在途标记的 RAII 守卫。
+/// 进程级「原生路径选择」锁：同一时刻只允许一个系统面板存在。
 ///
-/// 面板返回、任务被丢弃、插件停用等任何出口都会 `Drop`，标记一定被清掉；
-/// 否则一次异常路径就会让该插件的原生选择器永久停留在「已在途」。
-struct PickPathGuard {
-    in_flight: Rc<RefCell<BTreeSet<String>>>,
-    plugin_id: String,
+/// `NSOpenPanel` 是 App modal；连着开第二个会把主窗口压在面板后面，用户只看到
+/// 「点了没反应」。插件 `HostAction::PickPath` 与设置页的目录 / 文件选择共用
+/// 这一把锁，所以两个入口并发时只有一个真正开面板，另一个立刻得到明确结果。
+static PATH_PICK_IN_FLIGHT: LazyLock<Mutex<Option<&'static str>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// 原生面板在途标记的 RAII 守卫（面板返回、任务被丢弃、插件停用都会 `Drop`）。
+///
+/// 不清理就会让入口永久停留在「已在途」，之后再也打不开选择器。
+struct PathPickGuard {
+    owner: &'static str,
 }
 
-impl Drop for PickPathGuard {
-    fn drop(&mut self) {
-        self.in_flight.borrow_mut().remove(&self.plugin_id);
+impl PathPickGuard {
+    /// 抢占原生面板；已有面板在途时返回 `None`，调用方必须立刻回传错误或
+    /// 忽略本次请求，绝不能叠第二个 `NSOpenPanel`。
+    fn acquire(owner: &'static str) -> Option<Self> {
+        let mut in_flight = lock_in_flight();
+        if in_flight.is_some() {
+            return None;
+        }
+        *in_flight = Some(owner);
+        Some(Self { owner })
     }
+}
+
+impl Drop for PathPickGuard {
+    fn drop(&mut self) {
+        let mut in_flight = lock_in_flight();
+        // 只清自己那把，避免旧守卫误伤后来者（理论上不该发生，防一手）。
+        if *in_flight == Some(self.owner) {
+            *in_flight = None;
+        }
+    }
+}
+
+fn lock_in_flight() -> std::sync::MutexGuard<'static, Option<&'static str>> {
+    // 锁里只有一个 `Option<&'static str>`，没有可能半更新的状态：中毒后继续用。
+    PATH_PICK_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
 }
 
 /// 消费一个「用户刚选过」的目录：命中则移除并返回 `true`。
@@ -2627,6 +2645,9 @@ impl Render for PluginWindowView {
             motion_enabled,
             self.emitter(),
         );
+        // 原生选择器 / 设置页都按整份视图选唯一顶层弹窗；这个窗口只渲染其中
+        // 一份子树时也要沿用同一选择结果，保持「渲染 = Esc」。
+        crate::plugins::renderer::pin_topmost_modal(&ctx, &view);
         v_flex()
             .size_full()
             .p(px(16.))
@@ -2889,6 +2910,12 @@ impl Render for PluginPageView {
             motion_enabled,
             self.emitter(),
         );
+        // 侧栏与主内容分别渲染、共用同一份 `ViewNode`：顶层弹窗必须按整棵
+        // 视图选一次（与 Esc 的 `topmost_open_modal` 对齐），否则两半各自选出
+        // 一个弹窗，会出现「两个遮罩」或「按 Esc 关掉的不是屏幕上那个」。
+        if let Some(view) = view.as_ref() {
+            crate::plugins::renderer::pin_topmost_modal(&ctx, view);
+        }
         // 插件声明了侧栏时，插件名与重载 / 设置按钮已经由原生侧栏顶栏承载，
         // 主卡片不再重复画一遍标题（否则就是「双重标题」）。
         let has_sidebar = view
@@ -3217,6 +3244,9 @@ impl Render for PluginSidebarView {
             motion_enabled,
             self.emitter(),
         );
+        if let Some(view) = view.as_ref() {
+            crate::plugins::renderer::pin_topmost_modal(&ctx, view);
+        }
         let (sidebar_view, page_drop_target) = match view.as_ref() {
             Some(view) => {
                 let (sidebar, _, drop_target) = split_page_with_drop_target(view);
@@ -3521,6 +3551,16 @@ impl PluginSettingsPage {
                             let Some(options) = options.clone() else {
                                 return;
                             };
+                            // 与插件 `HostAction::PickPath` 共用同一把进程级锁：
+                            // 两个入口并发时只能有一个真正开出 `NSOpenPanel`。
+                            let Some(guard) = PathPickGuard::acquire("settings") else {
+                                tracing::warn!(
+                                    plugin = %plugin_id,
+                                    "已有原生路径选择面板在途，忽略本次设置页选择"
+                                );
+                                return;
+                            };
+                            cx.activate(true);
                             let receiver = cx.prompt_for_paths(options);
                             let center = center.clone();
                             let plugin_id = plugin_id.clone();
@@ -3529,6 +3569,8 @@ impl PluginSettingsPage {
                             let field_key = field_key.clone();
                             window
                                 .spawn(cx, async move |cx| {
+                                    // 守卫随任务存活到面板返回；任务被丢弃也会释放锁。
+                                    let _guard = guard;
                                     let Ok(Ok(Some(paths))) = receiver.await else {
                                         return;
                                     };
@@ -3837,32 +3879,29 @@ mod tests {
     use super::{
         check_renderable, pane_belongs_to, path_picker_label, path_prompt_options,
         permission_badges, permission_badges_with_risk, setting_control, setting_display_value,
-        take_picked_dir, text_control_width, PermissionKind, PickPathGuard, SettingControl,
+        take_picked_dir, text_control_width, PathPickGuard, PermissionKind, SettingControl,
         PICK_PATH_IN_FLIGHT_REASON,
     };
     use gpui_kit::px;
     use melody_plugin_api::{
         PermissionSpec, SelectOption, SettingField, SettingValue, SettingsSchema, SettingsValues,
     };
-    use std::{
-        cell::RefCell,
-        collections::{BTreeMap, BTreeSet},
-        rc::Rc,
-    };
+    use std::collections::BTreeMap;
 
     #[test]
-    fn pick_path_guard_clears_the_in_flight_marker_on_drop() {
-        let in_flight = Rc::new(RefCell::new(BTreeSet::from(["melody.demo".to_string()])));
-        {
-            // 只有拿到守卫的调用才能继续；离开作用域（面板返回 / 任务被丢弃）
-            // 必须把插件从「在途」集合里摘掉，否则该插件再也打不开选择器。
-            let _guard = PickPathGuard {
-                in_flight: Rc::clone(&in_flight),
-                plugin_id: "melody.demo".to_string(),
-            };
-            assert!(in_flight.borrow().contains("melody.demo"));
-        }
-        assert!(in_flight.borrow().is_empty(), "守卫 Drop 必须清掉在途标记");
+    fn path_pick_lock_is_process_wide_and_released_on_drop() {
+        // 插件 HostAction 与设置页共用同一把锁：第二个入口必须被拒绝，
+        // 否则会同时开出两个 `NSOpenPanel`，App 表现为假死。
+        let first = PathPickGuard::acquire("host-action");
+        assert!(first.is_some(), "首个请求应当拿到原生面板锁");
+        assert!(
+            PathPickGuard::acquire("settings").is_none(),
+            "面板在途时第二个入口必须被拒绝"
+        );
+        drop(first);
+        let after = PathPickGuard::acquire("settings");
+        assert!(after.is_some(), "守卫 Drop 后必须释放锁");
+        drop(after);
         assert!(!PICK_PATH_IN_FLIGHT_REASON.is_empty());
     }
 

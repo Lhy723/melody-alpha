@@ -17,7 +17,7 @@
 //! 页面与设置页复用。
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
     sync::{LazyLock, Mutex},
@@ -364,6 +364,23 @@ const LEGACY_ICON_NAMES: &[(&str, IconName)] = &[
     // 同版本图标集里只有 `trash` 没有 `trash-2`：语义相同（删除），
     // 别名保证插件写 Lucide 原始名也能命中。
     ("trash-2", IconName::Trash),
+    // 数字段与全大写字母段会被 `kebab_case` 拆开（`Grid2x2` → `grid-2x-2`，
+    // `ArrowDown01` → `arrow-down-01`，`ArrowDownAZ` → `arrow-down-az`），
+    // 反推拼不回 Lucide 原名，逐条登记。
+    ("grid-2x2", IconName::Grid2x2),
+    ("grid-2x2-check", IconName::Grid2x2Check),
+    ("grid-2x2-plus", IconName::Grid2x2Plus),
+    ("grid-2x2-x", IconName::Grid2x2X),
+    ("grid-3x2", IconName::Grid3x2),
+    ("grid-3x3", IconName::Grid3x3),
+    ("arrow-down-0-1", IconName::ArrowDown01),
+    ("arrow-down-1-0", IconName::ArrowDown10),
+    ("arrow-up-0-1", IconName::ArrowUp01),
+    ("arrow-up-1-0", IconName::ArrowUp10),
+    ("arrow-down-a-z", IconName::ArrowDownAZ),
+    ("arrow-down-z-a", IconName::ArrowDownZA),
+    ("arrow-up-a-z", IconName::ArrowUpAZ),
+    ("arrow-up-z-a", IconName::ArrowUpZA),
 ];
 
 /// 图标名 → `gpui-kit` 图标。
@@ -1729,10 +1746,22 @@ pub struct ViewRenderContext<'a> {
 #[derive(Default)]
 struct ModalLayer {
     topmost: RefCell<Option<String>>,
+    /// 是否已由调用方按**整棵树**固定（见 [`pin_topmost_modal`]）。
+    pinned: Cell<bool>,
 }
 
 impl ModalLayer {
+    /// 固定本帧的 topmost：侧栏与主内容区各自 `render_view` 时，两边必须看到
+    /// 同一个整树选择结果，既不能各自选出不同的 Modal，也不能被分片覆盖。
+    fn pin(&self, topmost: Option<String>) {
+        *self.topmost.borrow_mut() = topmost;
+        self.pinned.set(true);
+    }
+
     fn select(&self, root: &ViewNode) {
+        if self.pinned.get() {
+            return;
+        }
         *self.topmost.borrow_mut() = topmost_open_modal(root);
     }
 
@@ -1746,15 +1775,30 @@ impl ModalLayer {
     }
 }
 
-/// 深度优先找出树里最后一个 `open: true` 的 Modal id。
+/// 深度优先找出树里最后一个可见、且带 `open: true` 的 Modal id。
 ///
 /// Modal id 由协议层保证全局唯一（[`ViewNode::validate`] 的 id 集合），因此
 /// 用 id 而不是渲染路径做身份，不受容器包裹层数影响。
 /// 宿主层面（Esc 兜底）也用它判断「当前页有没有打开的弹窗」。
+///
+/// 两条语义与渲染、`Esc` 严格对齐：
+/// - **只下钻可见子树**：关闭的 `Modal`、不可见的 `Presence`、收起的
+///   `Accordion` 条目里的弹窗根本不会画出来，不能被选成生效 Modal；
+/// - **嵌套 open Modal 停在最外层**：内层弹窗画在父弹窗卡片内部，若把内层
+///   选成 topmost，父弹窗被压制后子弹窗也就无处可画（整片空白）。这里停在
+///   最外层，遮罩、`Esc` 与用户看到的弹窗始终是同一个。
 pub fn topmost_open_modal(view: &ViewNode) -> Option<String> {
     let mut topmost = None;
     collect_topmost_modal(view, &mut topmost);
     topmost
+}
+
+/// 按整棵树（含 `Page.sidebar`）选出唯一 topmost Modal 并固定到 `ctx`。
+///
+/// 侧栏与主内容区是两个实体、两次 `render_view`：不固定的话两边各自从自己的
+/// 切片里选，就会各挂一层遮罩；固定后两边的渲染结果与 `Esc` 的关闭目标一致。
+pub fn pin_topmost_modal(ctx: &ViewRenderContext<'_>, view: &ViewNode) {
+    ctx.modal_layer.pin(topmost_open_modal(view));
 }
 
 fn collect_topmost_modal(node: &ViewNode, topmost: &mut Option<String>) {
@@ -1770,16 +1814,20 @@ fn collect_topmost_modal(node: &ViewNode, topmost: &mut Option<String>) {
         ViewNode::Box { child, .. }
         | ViewNode::Scroll { child }
         | ViewNode::Card { child, .. }
-        | ViewNode::Transition { child, .. }
-        | ViewNode::Presence { child, .. } => collect_topmost_modal(child, topmost),
-        ViewNode::Modal {
-            id, open, child, ..
-        } => {
+        | ViewNode::Transition { child, .. } => collect_topmost_modal(child, topmost),
+        // 隐去的 `Presence` 只可能处在渐出残留帧，里面的弹窗不可交互。
+        ViewNode::Presence { visible, child, .. } => {
+            if *visible {
+                collect_topmost_modal(child, topmost);
+            }
+        }
+        ViewNode::Modal { id, open, .. } => {
             if *open {
+                // 停在最外层：内层弹窗渲染在父弹窗卡片内部，父弹窗一旦被
+                // 压制就无处可画，选内层只会让整页空白。
                 *topmost = Some(id.clone());
             }
-            // 弹层里再开弹层时，内层更靠上。
-            collect_topmost_modal(child, topmost);
+            // 关闭的弹窗不挂载，子树同样不可见，不再下钻。
         }
         ViewNode::Split { first, second, .. } => {
             collect_topmost_modal(first, topmost);
@@ -1794,7 +1842,7 @@ fn collect_topmost_modal(node: &ViewNode, topmost: &mut Option<String>) {
             collect_topmost_modal(content, topmost);
         }
         ViewNode::Accordion { items, .. } => {
-            for item in items {
+            for item in items.iter().filter(|item| item.expanded) {
                 collect_topmost_modal(&item.content, topmost);
             }
         }
@@ -4280,15 +4328,16 @@ pub fn palette_from_app(cx: &App) -> TokenPalette {
 mod tests {
     use super::{
         alert_variant, button_size_for, grid_slots, hit_test, icon_for_name, kebab_case,
-        motion_direction, parse_inline, parse_markdown, parse_widget_props, token_color, Align,
-        InlineSpan, MarkdownBlock, ModalLayer, PluginViewState, SplitDrag, TokenPalette,
-        WidgetError, WidgetKind, WidgetProps, WidgetRegistry,
+        motion_direction, parse_inline, parse_markdown, parse_widget_props, token_color,
+        topmost_open_modal, Align, InlineSpan, MarkdownBlock, ModalLayer, PluginViewState,
+        SplitDrag, TokenPalette, WidgetError, WidgetKind, WidgetProps, WidgetRegistry,
     };
     use gpui_kit::assets::IconName;
     use gpui_kit::component::alert::AlertVariant;
     use gpui_kit::component::Size as KitSize;
     use melody_plugin_api::{
-        ColorToken, ControlSize, DrawCmd, Point, SplitDirection, TransitionKind, ViewNode,
+        AccordionItem, ColorToken, ControlSize, DrawCmd, Point, SplitDirection, TransitionKind,
+        ViewNode,
     };
     use std::time::{Duration, Instant};
 
@@ -5038,6 +5087,170 @@ mod tests {
         let layer = ModalLayer::default();
         layer.select(&empty);
         assert!(layer.is_topmost("anything"), "无弹窗时保持宽松");
+    }
+
+    #[test]
+    fn nested_open_modal_keeps_the_outermost_dialog_visible() {
+        let modal = |id: &str, open: bool, child: ViewNode| ViewNode::Modal {
+            id: id.to_string(),
+            open,
+            title: id.to_string(),
+            child: Box::new(child),
+        };
+        // 内层弹窗渲染在父弹窗卡片内部：若把内层选成 topmost，父弹窗会被
+        // 压制，整棵子树无处可画（整页空白）。选择必须停在最外层。
+        let tree = ViewNode::vstack(vec![modal(
+            "outer",
+            true,
+            modal("inner", true, ViewNode::text("内层正文")),
+        )]);
+
+        assert_eq!(topmost_open_modal(&tree).as_deref(), Some("outer"));
+        let layer = ModalLayer::default();
+        layer.select(&tree);
+        assert!(layer.is_topmost("outer"), "父弹窗必须仍然渲染");
+        assert!(!layer.is_topmost("inner"), "内层弹窗不能顶掉承载它的父弹窗");
+    }
+
+    #[test]
+    fn closed_parent_modal_hides_its_child_modal() {
+        let modal = |id: &str, open: bool, child: ViewNode| ViewNode::Modal {
+            id: id.to_string(),
+            open,
+            title: id.to_string(),
+            child: Box::new(child),
+        };
+        // 关闭的父弹窗整棵子树都不挂载：里面的 open 子弹窗不该被选中，
+        // 更不能顶掉页面上真正可见的弹窗。
+        let tree = ViewNode::vstack(vec![
+            ViewNode::Card {
+                title: None,
+                child: Box::new(modal(
+                    "parent",
+                    false,
+                    modal("child", true, ViewNode::text("内层正文")),
+                )),
+            },
+            modal("visible", true, ViewNode::text("页面正文")),
+        ]);
+        assert_eq!(topmost_open_modal(&tree).as_deref(), Some("visible"));
+        let layer = ModalLayer::default();
+        layer.select(&tree);
+        assert!(
+            !layer.is_topmost("child"),
+            "关闭父弹窗里的子弹窗不可见，不能成为顶层弹窗"
+        );
+        assert!(layer.is_topmost("visible"));
+    }
+
+    #[test]
+    fn unmounted_subtrees_do_not_supply_the_topmost_modal() {
+        let modal = |id: &str| ViewNode::Modal {
+            id: id.to_string(),
+            open: true,
+            title: id.to_string(),
+            child: Box::new(ViewNode::text("正文")),
+        };
+        let tree = ViewNode::vstack(vec![
+            // 渐出 / 已卸载的 Presence：内容不在树上。
+            ViewNode::Presence {
+                id: "hidden".to_string(),
+                visible: false,
+                child: Box::new(modal("presence-hidden")),
+            },
+            ViewNode::Accordion {
+                id: "accordion".to_string(),
+                items: vec![
+                    AccordionItem {
+                        id: "collapsed".to_string(),
+                        title: "折叠".to_string(),
+                        expanded: false,
+                        content: Box::new(modal("accordion-collapsed")),
+                    },
+                    AccordionItem {
+                        id: "expanded".to_string(),
+                        title: "展开".to_string(),
+                        expanded: true,
+                        content: Box::new(modal("accordion-expanded")),
+                    },
+                ],
+            },
+        ]);
+
+        assert_eq!(
+            topmost_open_modal(&tree).as_deref(),
+            Some("accordion-expanded"),
+            "只有真正可见的子树参与最顶层选择"
+        );
+        let layer = ModalLayer::default();
+        layer.select(&tree);
+        assert!(!layer.is_topmost("presence-hidden"));
+        assert!(!layer.is_topmost("accordion-collapsed"));
+        assert!(layer.is_topmost("accordion-expanded"));
+    }
+
+    #[test]
+    fn sidebar_and_content_share_one_pinned_topmost_modal() {
+        let modal = |id: &str| ViewNode::Modal {
+            id: id.to_string(),
+            open: true,
+            title: id.to_string(),
+            child: Box::new(ViewNode::text("正文")),
+        };
+        // `Page` 被拆成侧栏与主内容两次渲染；整份视图里 content 的弹窗更靠后。
+        let page = ViewNode::Page {
+            sidebar: Some(Box::new(ViewNode::vstack(vec![modal("sidebar")]))),
+            shortcuts: Vec::new(),
+            drop_target: None,
+            content: Box::new(ViewNode::vstack(vec![modal("content")])),
+        };
+        let layer = ModalLayer::default();
+        layer.pin(topmost_open_modal(&page));
+
+        // 主卡片那一次 `render_view` 只看到 content 子树，不能再自己重选。
+        layer.select(&ViewNode::vstack(vec![modal("content")]));
+        assert!(layer.is_topmost("content"), "页面级选择结果必须胜出");
+        // 侧栏那一次 `render_view` 只看到 sidebar 子树。
+        layer.select(&ViewNode::vstack(vec![modal("sidebar")]));
+        assert!(
+            !layer.is_topmost("sidebar"),
+            "侧栏不能自己另开一个弹窗（否则出现两个遮罩）"
+        );
+    }
+
+    #[test]
+    fn digit_heavy_lucide_names_resolve_through_aliases() {
+        // `kebab_case` 会把 `Grid2x2` 拆成 `grid-2x-2`、`ArrowDown01` 拆成
+        // `arrow-down-01`，这些 Lucide 原名只能靠别名表补回。
+        let pairs = [
+            ("grid-2x2", "Grid2x2"),
+            ("grid-2x2-check", "Grid2x2Check"),
+            ("grid-2x2-plus", "Grid2x2Plus"),
+            ("grid-2x2-x", "Grid2x2X"),
+            ("grid-3x2", "Grid3x2"),
+            ("grid-3x3", "Grid3x3"),
+            ("arrow-down-0-1", "ArrowDown01"),
+            ("arrow-down-1-0", "ArrowDown10"),
+            ("arrow-up-0-1", "ArrowUp01"),
+            ("arrow-up-1-0", "ArrowUp10"),
+            ("arrow-down-a-z", "ArrowDownAZ"),
+            ("arrow-down-z-a", "ArrowDownZA"),
+            ("arrow-up-a-z", "ArrowUpAZ"),
+            ("arrow-up-z-a", "ArrowUpZA"),
+        ];
+        for (name, variant) in pairs {
+            let icon = IconName::ALL
+                .iter()
+                .find(|icon| format!("{icon:?}") == variant)
+                .copied()
+                .unwrap_or_else(|| panic!("图标目录里没有 {variant}"));
+            assert_ne!(
+                kebab_case(&format!("{icon:?}")),
+                name,
+                "{name} 本来拼不回来，必须靠别名表"
+            );
+            assert_eq!(icon_for_name(name), icon, "{name} 必须命中 {variant}");
+        }
     }
 
     #[test]
