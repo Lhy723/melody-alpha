@@ -16,6 +16,7 @@
    - 在 `HStack` 渲染子节点时：
      - `ViewNode::Input` 自动包裹 `div().flex_1().min_w_0()`，让「输入框 + 按钮」并排时输入框优雅占满剩余宽度、按钮贴右；
      - `ViewNode::Text` 自动包裹 `div().flex_1().min_w_0()`（避免长路径/标题把右侧按钮挤出可视区）；
+     - `ViewNode::Select { label: None, .. }`（无标签的工具栏下拉框）自动包裹 `div().flex_shrink_0().min_w(px(108.)).max_w(px(220.))`（`SELECT_COMPACT_MIN_WIDTH` / `SELECT_COMPACT_MAX_WIDTH`），支持多个筛选器并排紧凑排布；带 `label` 的表单下拉框仍维持 `w_full()` 全宽；
      - 其余紧致控件（`Button` / `Badge` / `Icon` / `Switch`）保持自然宽度不拉伸。
    - `ui::hstack`（`crates/melody-plugin-sdk/src/ui.rs`）默认对齐改为 `StackAlign::Center`（而非 `Stretch`），保证同一行的文字、徽章、输入框和按钮天然垂直居中对齐。
 

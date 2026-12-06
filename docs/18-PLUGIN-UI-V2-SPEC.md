@@ -292,6 +292,8 @@ pub struct SelectOption {
 | `selected` | `Option<String>` | `None` | 当前选中项 **value**；若为 `Some` 必须命中某个 `option.value` |
 | `disabled` | `bool` | `false` | 整项禁用 |
 
+布局：默认保持 `w_full()`（带 `label` 的表单或在 `VStack` 内铺满可用宽度）；当作为 `HStack` 直接子节点且省略 `label`（`label: None`）时，宿主采用紧凑工具栏宽度（`108px..=220px`、`flex_shrink_0`，见 `SELECT_COMPACT_MIN_WIDTH` / `SELECT_COMPACT_MAX_WIDTH`），支持多个筛选器同行并排而不各占整行。
+
 交互：点击展开宿主原生下拉浮层（`popover` 底、圆角、阴影与 Icon Rail `...` 菜单同一套视觉）；点外部 / `Esc` 关闭；选择后回传事件并关闭。
 
 **事件**：`UiEvent::SelectChanged { id, value: String }`，`value` 为选中项的 `SelectOption.value`。
@@ -489,6 +491,12 @@ ViewNode::Modal {
 | `child` | `Box<ViewNode>` | — | 弹窗内容；内部按钮照常发自己的事件 |
 
 视觉：全窗遮罩 + 居中卡片（`popover` 底、`Lg` 圆角、1px `border`、柔和阴影），标题 + 关闭按钮；遮罩使用 `occlude` 阻断底层交互。动效按宿主统一过渡处理，`reduce_motion` 时瞬切。
+
+同帧单弹窗不变量与 `Esc` 优先序：
+
+- **同帧单弹窗渲染**：整棵视图树（跨 `Page.sidebar` 与 `Page.content` 通过 `pin_topmost_modal` / `topmost_open_modal` 统一选定）每帧最多挂载一个 `Modal`，即深度优先（DFS）最后一个可见且 `open: true` 的 `Modal`，其余同帧打开的 `Modal` 压制不挂载（避免多层遮罩互压导致页面点不动）；
+- **可见子树与嵌套边界**：嵌套的 `open: true` `Modal` 停在最外层（不继续下钻，避免父弹窗被压制后内层无处挂载）；关闭的父 `Modal`（`open: false`）、不可见 `Presence`（`visible: false`）及收起的 `Accordion` 条目（`expanded: false`）内的弹窗不参与选择；
+- **壳层 `Esc` 优先序**：壳层在捕获阶段处理原始 `escape` 按键——优先关闭 Icon Rail `...` 菜单（菜单展开时不关闭弹窗），命令面板可见时不介入，否则向当前插件页最顶层 `Modal`（与渲染层共用 `topmost_open_modal`）派发 `UiEvent::ModalClosed { id }` 并调用 `cx.stop_propagation()`，避免底层输入框同时收到 `Esc`。
 
 **事件**：`UiEvent::ModalClosed { id }`，用户点遮罩 / 关闭按钮 / 按 `Esc` 时触发；`open` 由插件自己维护（收到事件后把 `open` 置 `false` 并重新渲染）。
 
