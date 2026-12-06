@@ -1162,6 +1162,8 @@ impl PluginCenter {
     fn close_windows_for(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
         self.window_closed_subs
             .retain(|(owner, _), _| owner != plugin_id);
+        // `take_all_for` 会先把该插件推进到下一代并丢弃旧代次的关闭通知，
+        // 因此即使用户关窗后、通知还没派发就赶上回收，旧记录也不会射向新实例。
         let windows = self.windows.take_all_for(plugin_id);
         for (window, handle) in windows {
             if let Some(handle) = handle {
@@ -1611,11 +1613,26 @@ fn summary_of(plugin: &DiscoveredPlugin, settings: &PluginsSettings) -> PluginSu
 /// 「没有侧栏，整块交给主卡片」。壳层据此决定是否渲染中间侧栏（见
 /// [`crate::shell::route_has_sidebar`]）。
 pub fn split_page(view: &ViewNode) -> (Option<&ViewNode>, &ViewNode) {
+    let (sidebar, content, _) = split_page_with_drop_target(view);
+    (sidebar, content)
+}
+
+/// 同 [`split_page`]，额外返回页面级拖放落点 id。
+///
+/// 拆分之后 `ViewNode::Page` 的渲染分支不再执行，`drop_target` 只能由调用方
+/// 显式挂载。用一个三元组而不是让调用方回头再读一次根视图，是为了让「拆分」
+/// 与「落点」在类型上绑在一起：漏处理会是一个显眼的 `_`，而不是一处静默失效。
+pub fn split_page_with_drop_target(
+    view: &ViewNode,
+) -> (Option<&ViewNode>, &ViewNode, Option<&str>) {
     match view {
         ViewNode::Page {
-            sidebar, content, ..
-        } => (sidebar.as_deref(), content.as_ref()),
-        other => (None, other),
+            sidebar,
+            content,
+            drop_target,
+            ..
+        } => (sidebar.as_deref(), content.as_ref(), drop_target.as_deref()),
+        other => (None, other, None),
     }
 }
 
@@ -2810,10 +2827,15 @@ impl Render for PluginPageView {
             .as_ref()
             .map(|view| split_page(view).0.is_some())
             .unwrap_or(false);
-        let content_view = view
-            .as_ref()
-            .map(|view| split_page(view).1.clone())
-            .unwrap_or_else(|| ViewNode::text("插件尚未产生视图"));
+        // `Page` 在三处入口被拆开渲染（主卡片 / 侧栏 / 子窗口），拆分后通用的
+        // `ViewNode::Page` 分支不可达；页面级 `drop_target` 由拆分函数一并带回。
+        let (content_view, page_drop_target) = match view.as_ref() {
+            Some(view) => {
+                let (_, content, drop_target) = split_page_with_drop_target(view);
+                (content.clone(), drop_target.map(str::to_string))
+            }
+            None => (ViewNode::text("插件尚未产生视图"), None),
+        };
         let body = render_view(&content_view, &ctx, self, window, cx);
         // 终端：键盘输入 / 尺寸变化在渲染结束后回传，光标闪烁只在有焦点时挂任务。
         self.flush_terminal_outbox(window, cx);
@@ -2902,17 +2924,27 @@ impl Render for PluginPageView {
                     .child(header),
             );
         }
-        page.child(
-            div()
-                .id("plugin-page-content")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(PLUGIN_PAGE_PADDING)
-                .pt(if has_sidebar { px(20.) } else { px(0.) })
-                .pb(px(28.))
-                .child(body),
-        )
+        let content = div()
+            .id("plugin-page-content")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(PLUGIN_PAGE_PADDING)
+            .pt(if has_sidebar { px(20.) } else { px(0.) })
+            .pb(px(28.))
+            .child(body);
+        // 落点挂在**内容容器**而不是内容本身：容器含有内边距，拖到 padding 上
+        // 同样应当算作「拖进页面」。包装层复制同样的 flex 尺寸约束，布局不变。
+        let content = match page_drop_target {
+            Some(target) => crate::plugins::renderer::drop_target_shell(
+                div().flex_1().min_h_0().w_full(),
+                content.into_any_element(),
+                &target,
+                &ctx,
+            ),
+            None => content.into_any_element(),
+        };
+        page.child(content)
     }
 }
 
@@ -3099,7 +3131,13 @@ impl Render for PluginSidebarView {
             motion_enabled,
             self.emitter(),
         );
-        let sidebar_view = view.as_ref().and_then(|view| split_page(view).0.cloned());
+        let (sidebar_view, page_drop_target) = match view.as_ref() {
+            Some(view) => {
+                let (sidebar, _, drop_target) = split_page_with_drop_target(view);
+                (sidebar.cloned(), drop_target.map(str::to_string))
+            }
+            None => (None, None),
+        };
         self.sync_revision(revision);
         if sidebar_view.is_none() {
             // 插件没有侧栏（或视图整体消失）时不会走 `render_view`，显隐缓存
@@ -3124,6 +3162,12 @@ impl Render for PluginSidebarView {
             motion_enabled,
             body,
         );
+        // 页面级拖放要求「整页（侧栏 + 主内容区）都是落点」：侧栏是独立视图，
+        // 必须自己再挂一次同一个 `drop_target`，否则拖到侧栏上什么也不发生。
+        let body = match page_drop_target {
+            Some(target) => crate::plugins::renderer::attach_drop_target(body, &target, &ctx),
+            None => body,
+        };
 
         div()
             .id("plugin-sidebar-body")
@@ -4165,6 +4209,60 @@ mod tests {
         assert!(
             !take_picked_dir(&mut picked, "other.plugin", &path),
             "选择记录按插件隔离"
+        );
+    }
+
+    /// Terra 阻塞项 2 的回归：`Page` 被拆成侧栏 + 内容区之后，页面级
+    /// `drop_target` 必须仍然可以从根视图读到——主卡片、侧栏、子窗口三处
+    /// 渲染点都靠它挂拖放监听。
+    /// Terra 阻塞项 2 的回归：`Page` 被拆成侧栏 + 内容区后，页面级
+    /// `drop_target` 必须随拆分一起交出来——主卡片与侧栏两处渲染点都靠它挂
+    /// 拖放监听，否则页面级拖放只在子窗口里生效。
+    #[test]
+    fn split_page_surfaces_the_page_drop_target() {
+        use super::split_page_with_drop_target;
+        use melody_plugin_api::ViewNode;
+
+        let page = ViewNode::Page {
+            sidebar: Some(Box::new(ViewNode::text("侧栏"))),
+            shortcuts: Vec::new(),
+            drop_target: Some("page-drop".to_string()),
+            content: Box::new(ViewNode::text("正文")),
+        };
+        let (sidebar, content, drop_target) = split_page_with_drop_target(&page);
+        assert!(sidebar.is_some(), "侧栏必须被拆出来");
+        assert!(matches!(content, ViewNode::Text { .. }));
+        assert_eq!(drop_target, Some("page-drop"), "拆分必须同时交回页面级落点");
+        page.validate()
+            .unwrap_or_else(|error| panic!("带 drop_target 的 Page 必须合法：{error}"));
+
+        // 没有 drop_target 的页面拆出来仍然没有落点。
+        let plain = ViewNode::Page {
+            sidebar: Some(Box::new(ViewNode::text("侧栏"))),
+            shortcuts: Vec::new(),
+            drop_target: None,
+            content: Box::new(ViewNode::text("正文")),
+        };
+        assert_eq!(split_page_with_drop_target(&plain).2, None);
+
+        // 非 Page 根节点：没有侧栏、整块就是内容、没有页面级落点。
+        let plain_node = ViewNode::text("x");
+        let (sidebar, content, drop_target) = split_page_with_drop_target(&plain_node);
+        assert!(sidebar.is_none());
+        assert!(matches!(content, ViewNode::Text { .. }));
+        assert_eq!(drop_target, None);
+
+        // `split_page` 只取前两项，行为不变（壳层判断「有没有侧栏」仍用它）。
+        let (sidebar, _) = super::split_page(&page);
+        assert!(sidebar.is_some());
+
+        // 三处渲染点必须读到**同一个**落点：主卡片与侧栏走 `split_page_with_drop_target`，
+        // 子窗口把整棵 Page 交给通用渲染分支（`drop_target_of`）。两者都从
+        // `Page.drop_target` 取值，不能有一处掉队。
+        assert_eq!(
+            crate::plugins::drop_target::drop_target_of(&page),
+            split_page_with_drop_target(&page).2,
+            "拆分路径与通用路径必须给出同一个页面级落点"
         );
     }
 

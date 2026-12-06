@@ -2014,6 +2014,11 @@ impl ViewNode {
 }
 
 /// 节点 id 是否合法：非空、长度受限、只含 ASCII 字母数字与 `- _ . :`。
+///
+/// 长度按**字节**计（[`MAX_NODE_ID_LEN`]）。字符集限定为 ASCII，因此字节数
+/// 与字符数恒等——这条不变量是「同一份 id 规则可以被窗口 id、拖放
+/// `target_id` 共用」的前提。非 ASCII 字符（如中文路径）不属于 id，只出现在
+/// 拖放 `paths` 这类自由文本字段里，那些字段按字符计。
 pub fn is_valid_node_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_NODE_ID_LEN

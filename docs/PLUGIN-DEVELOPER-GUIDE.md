@@ -1706,7 +1706,7 @@ UiEvent::FilesDropped { target_id, paths } => {
 }
 ```
 
-- `paths` 上限 64 条、单条 4096 字符；全部无效时宿主不派发事件。
+- `paths` 上限 64 条、单条 4096 **字符**（路径可含中文，按字符而非字节计）；全部无效时宿主不派发事件。
 - 拖拽悬停时宿主自动给落点加主题色描边。
 - 旧插件不受影响：`Box.accept_drops` 缺省 `false`、`Page.drop_target` 缺省 `None`。
 
@@ -1720,7 +1720,7 @@ sidecar 插件可以让宿主开真正的独立窗口（同一棵 `ViewNode` 树
 {"type":"close_window","request_id":3,"window_id":"preview"}
 ```
 
-- `window_id` 用节点 id 规则（`[A-Za-z0-9._:-]`，≤128 字节），插件内唯一；单插件最多 8 个窗口。
+- `window_id` 用节点 id 规则（`[A-Za-z0-9._:-]`，≤128 字节；纯 ASCII，故字节数 == 字符数），插件内唯一；单插件最多 8 个窗口。
 - 重复 `open_window` 同一个 `window_id` 是「聚焦 + 更新」，不会弹第二个窗口。
 - 尺寸裁剪到 `240–3840 × 160–2160`；缺省 `720 × 480`；`floating: true` 置顶。
 - 宿主把判定结果经 `host_action_result` 回填（`ok` / `error`），`request_id` 可省略。

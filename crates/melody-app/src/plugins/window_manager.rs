@@ -65,6 +65,18 @@ impl WindowOutcome {
     }
 }
 
+/// 一条「用户关闭了窗口」的待通知记录。
+///
+/// `generation` 是记录时的插件引擎代次。插件重载 / 停用 / 重扫后新实例拿到
+/// 更大的代次，因此旧实例留下的记录可以被精确识别并丢弃，而不是误投给
+/// 同 `window_id` 的新窗口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClosedNotice {
+    plugin_id: String,
+    window_id: String,
+    generation: u64,
+}
+
 /// 按插件分组的子窗口表 + 句柄表。
 #[derive(Default)]
 pub struct PluginWindowManager {
@@ -73,7 +85,10 @@ pub struct PluginWindowManager {
     /// `(plugin_id, window_id)` → GPUI 句柄。
     handles: BTreeMap<(String, String), AnyWindowHandle>,
     /// 已被用户关闭、尚未通知插件的窗口（渲染线程下一帧消费）。
-    closed_queue: Vec<(String, String)>,
+    closed_queue: Vec<ClosedNotice>,
+    /// `plugin_id` → 引擎代次。每次「该插件的实例被回收」自增，用于把旧的
+    /// 关闭通知与新实例隔离。
+    generations: BTreeMap<String, u64>,
 }
 
 impl std::fmt::Debug for PluginWindowManager {
@@ -83,6 +98,7 @@ impl std::fmt::Debug for PluginWindowManager {
             .field("plugins", &self.windows.len())
             .field("windows", &self.window_count())
             .field("closed_queue", &self.closed_queue.len())
+            .field("generations", &self.generations.len())
             .finish()
     }
 }
@@ -205,11 +221,16 @@ impl PluginWindowManager {
     }
 
     /// 移除单个窗口的登记，返回它的记录与句柄。
+    ///
+    /// 顺带丢掉这个窗口的待通知关闭记录。
     pub fn take(
         &mut self,
         plugin_id: &str,
         window_id: &str,
     ) -> Option<(OpenWindow, Option<AnyWindowHandle>)> {
+        // 窗口都摘掉了，再给插件发一条「它被用户关了」是重复消息。
+        self.closed_queue
+            .retain(|notice| !(notice.plugin_id == plugin_id && notice.window_id == window_id));
         let windows = self.windows.get_mut(plugin_id)?;
         let removed = windows.remove(window_id)?;
         if windows.is_empty() {
@@ -223,6 +244,8 @@ impl PluginWindowManager {
 
     /// 移除某插件的全部窗口并返回它们（停用 / 故障 / 退出时调用）。
     pub fn take_all_for(&mut self, plugin_id: &str) -> Vec<(OpenWindow, Option<AnyWindowHandle>)> {
+        // 回收即进入下一代：旧实例留下的关闭通知一并作废。
+        self.advance_generation(plugin_id);
         let Some(windows) = self.windows.remove(plugin_id) else {
             return Vec::new();
         };
@@ -243,15 +266,64 @@ impl PluginWindowManager {
             .remove(&(plugin_id.to_string(), window_id.to_string()));
     }
 
+    /// 当前引擎代次（未经 `advance_generation` 时恒为 0）。
+    pub fn generation(&self, plugin_id: &str) -> u64 {
+        self.generations.get(plugin_id).copied().unwrap_or(0)
+    }
+
     /// 记录一个被用户关掉的窗口，等待通知插件。
+    ///
+    /// 记录带上当前代次；配合 [`Self::advance_generation`]，保证「用户关窗 →
+    /// 通知派发前插件被回收」时这条记录不会再射向新实例的同名窗口。
     pub fn note_user_closed(&mut self, plugin_id: &str, window_id: &str) {
-        self.closed_queue
-            .push((plugin_id.to_string(), window_id.to_string()));
+        let generation = self.generation(plugin_id);
+        self.closed_queue.push(ClosedNotice {
+            plugin_id: plugin_id.to_string(),
+            window_id: window_id.to_string(),
+            generation,
+        });
     }
 
     /// 取走待通知的「用户关闭」事件。
+    ///
+    /// 只交出属于当前代次的记录。`advance_generation` 已经会在回收时清空旧
+    /// 记录，这里再按代次过滤一次：即便将来有人新加了一条回收路径却忘了推进
+    /// 代次，也不会把旧实例的关闭事件投给新实例。
     pub fn drain_user_closed(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.closed_queue)
+        let mut current = Vec::with_capacity(self.closed_queue.len());
+        for notice in std::mem::take(&mut self.closed_queue) {
+            if self.generation(&notice.plugin_id) == notice.generation {
+                current.push((notice.plugin_id, notice.window_id));
+            } else {
+                tracing::debug!(
+                    plugin = %notice.plugin_id,
+                    window = %notice.window_id,
+                    generation = notice.generation,
+                    "丢弃上一代插件实例留下的窗口关闭通知"
+                );
+            }
+        }
+        current
+    }
+
+    /// 进入该插件的下一代实例：丢弃所有属于旧代次的关闭通知，并让代次自增。
+    ///
+    /// 停用 / 重载 / 卸载 / 重扫 / 故障 / 退出等**一切回收路径**都必须走这里：
+    /// 否则「用户关窗 → 还没来得及派发 → 插件重启 → 新实例开了同名窗口」这条
+    /// 时序里，旧记录会把新窗口当成已关闭而摘掉，还会给新实例发一条假的
+    /// `WindowClosed`。
+    pub fn advance_generation(&mut self, plugin_id: &str) -> u64 {
+        let next = self.generation(plugin_id).wrapping_add(1);
+        self.generations.insert(plugin_id.to_string(), next);
+        self.closed_queue
+            .retain(|notice| notice.plugin_id != plugin_id);
+        next
+    }
+
+    /// 待通知的关闭记录数（诊断 / 测试）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn pending_user_closed(&self) -> usize {
+        self.closed_queue.len()
     }
 
     /// 当前登记了窗口的全部插件 id（停用 / 重扫时批量回收）。
@@ -421,6 +493,87 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0], ("p".to_string(), "w1".to_string()));
         assert!(manager.drain_user_closed().is_empty(), "队列必须取空");
+    }
+
+    /// Terra 阻塞项 1 的回归：用户关窗后、通知派发前插件被回收，随后新实例
+    /// 用同一个 `window_id` 开了新窗口 —— 旧记录不能摘掉新窗口，也不能给新
+    /// 实例发假的 `WindowClosed`。
+    #[test]
+    fn stale_notice_does_not_hit_the_next_generation() {
+        let mut manager = PluginWindowManager::new();
+        manager.register("p", &spec("preview"));
+        manager.note_user_closed("p", "preview");
+        assert_eq!(manager.pending_user_closed(), 1);
+
+        // 回收（停用 / 重载 / 重扫 …）：推进代次并清空旧记录。
+        let removed = manager.take_all_for("p");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(
+            manager.pending_user_closed(),
+            0,
+            "回收必须清掉该插件的残留关闭通知"
+        );
+
+        // 新实例用同一个 window_id 开窗。
+        assert_eq!(
+            manager.register("p", &spec("preview")),
+            WindowOutcome::Opened
+        );
+        assert!(
+            manager.drain_user_closed().is_empty(),
+            "旧实例的关闭通知不能投给新实例"
+        );
+        assert!(
+            manager.contains("p", "preview"),
+            "同名新窗口不能被旧记录摘掉"
+        );
+    }
+
+    /// 即便有人漏了推进代次，drain 也会按代次过滤掉旧记录（第二道保险）。
+    #[test]
+    fn drain_filters_by_generation_even_without_explicit_purge() {
+        let mut manager = PluginWindowManager::new();
+        manager.note_user_closed("p", "preview");
+        // 只推进代次、不清队列（模拟「新增回收路径但忘了调 take_all_for」）。
+        manager.advance_generation("p");
+        assert!(
+            manager.drain_user_closed().is_empty(),
+            "上一代的记录不得被派发"
+        );
+        assert_eq!(manager.pending_user_closed(), 0, "旧记录应当被丢弃");
+
+        // 当前代次的记录照常派发。
+        manager.note_user_closed("p", "preview");
+        assert_eq!(
+            manager.drain_user_closed(),
+            vec![("p".to_string(), "preview".to_string())]
+        );
+    }
+
+    /// 关闭单个窗口会丢掉它的待通知记录：避免「插件主动 close + 其余路径」
+    /// 之后还给插件发一条重复的关闭事件。
+    #[test]
+    fn taking_a_window_drops_its_pending_notice() {
+        let mut manager = PluginWindowManager::new();
+        manager.register("p", &spec("preview"));
+        manager.note_user_closed("p", "preview");
+        assert!(manager.take("p", "preview").is_some());
+        assert_eq!(manager.pending_user_closed(), 0);
+        assert!(manager.drain_user_closed().is_empty());
+    }
+
+    /// 代次只影响本插件：别的插件的待通知记录不受牵连。
+    #[test]
+    fn generation_is_scoped_per_plugin() {
+        let mut manager = PluginWindowManager::new();
+        manager.note_user_closed("p", "a");
+        manager.note_user_closed("other", "b");
+        manager.advance_generation("p");
+        assert_eq!(
+            manager.drain_user_closed(),
+            vec![("other".to_string(), "b".to_string())],
+            "只有被回收的那个插件的记录作废"
+        );
     }
 
     #[test]

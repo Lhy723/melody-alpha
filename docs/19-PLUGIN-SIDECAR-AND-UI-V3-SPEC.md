@@ -318,7 +318,7 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 ```
 
 - `target_id` = 接收节点的 `id`（`Page` 用 `drop_target`）。
-- `paths` 由宿主规范化：`canonicalize` 后的绝对路径、去重、校验存在性、丢弃过长项；上限 `MAX_DROPPED_PATHS = 64` 条、每条 `MAX_DROPPED_PATH_LEN = 4096` 字符。全部无效时**不派发**事件。
+- `paths` 由宿主规范化：`canonicalize` 后的绝对路径、去重、校验存在性、丢弃过长项；上限 `MAX_DROPPED_PATHS = 64` 条、每条 `MAX_DROPPED_PATH_LEN = 4096` 字符（路径可以含中文，因此按**字符**计，不是字节）。全部无效时**不派发**事件。
 - 协议层校验：`Box` 的 `accept_drops = true` 而没有 `id` → 拒绝；`Page.drop_target` 与树内节点重名 → 拒绝（事件来源无法区分）。
 - 拖拽悬停时宿主给落点加一层主题色描边（语义色，无硬编码色值）。
 - **不做额外授权**：sidecar 是原生进程，本来就能读任意路径；宿主只如实转达「用户明确拖进来的东西」。WASM 插件读文件仍受 `host:fs` 与授权目录约束。
@@ -335,7 +335,7 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 
 规则：
 
-- `window_id` 与节点 id 同一套规则（`[A-Za-z0-9._:-]`，≤128 字节），**插件内唯一**。
+- `window_id` 与节点 id 同一套规则（`[A-Za-z0-9._:-]`，≤128 字节；字符集为纯 ASCII，故字节数 == 字符数），**插件内唯一**。
 - 单插件同时最多 **`MAX_PLUGIN_WINDOWS = 8`** 个子窗口；第 9 个 `open_window` 被拒绝。
 - 尺寸裁剪到 `[240, 3840] × [160, 2160]`；非有限数（NaN / ∞）直接拒绝；缺省 `720 × 480`。
 - `floating: true` → `WindowKind::Floating`（在父窗口之上），否则 `WindowKind::Normal`。

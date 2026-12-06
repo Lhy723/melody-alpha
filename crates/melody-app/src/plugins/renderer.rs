@@ -3143,16 +3143,29 @@ fn attach_context_menu(
 /// 拖拽悬停时给一层主题色底纹，让用户看得出「这里能放」。刻意不用描边：
 /// `border_1` 会挤掉 1px 内容宽度，拖拽掠过时整块内容会抖一下。样式只引用
 /// `TokenPalette` 的语义色，渲染器里没有硬编码色值。
-fn attach_drop_target(
+pub(crate) fn attach_drop_target(
     element: AnyElement,
+    target_id: &str,
+    ctx: &ViewRenderContext<'_>,
+) -> AnyElement {
+    drop_target_shell(div().w_full(), element, target_id, ctx)
+}
+
+/// 页面级拖放的包装层：调用方指定外层容器的尺寸约束。
+///
+/// 主卡片的内容区是 `flex_1().min_h_0()` 的滚动容器——外面再套一个
+/// `w_full()` 的普通 div 会把它挤成自适应高度，页面就不再撑满窗口。因此这
+/// 里把外层 div 交给调用方构造，落点逻辑只负责挂监听。
+pub(crate) fn drop_target_shell(
+    shell: Div,
+    child: AnyElement,
     target_id: &str,
     ctx: &ViewRenderContext<'_>,
 ) -> AnyElement {
     let on_event = ctx.on_event.clone();
     let drop_id = target_id.to_string();
     let hover_color = ctx.palette.primary.alpha(0.12);
-    div()
-        .w_full()
+    shell
         .id(SharedString::from(format!("plugin-drop-{target_id}")))
         .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover_color))
         .on_drop::<ExternalPaths>(move |paths, window, cx| {
@@ -3165,7 +3178,7 @@ fn attach_drop_target(
             };
             on_event(event, window, cx);
         })
-        .child(element)
+        .child(child)
         .into_any_element()
 }
 

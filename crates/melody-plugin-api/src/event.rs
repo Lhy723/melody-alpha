@@ -435,7 +435,8 @@ impl UiEvent {
                 }
             }
             Self::WindowClosed { window_id } => {
-                // 窗口 id 与节点 id 同一套规则：`[A-Za-z0-9._:-]`，≤ 128 字节。
+                // 窗口 id 与节点 id 同一套规则：`[A-Za-z0-9._:-]`，≤ 128 字节
+                // （字符集为纯 ASCII，字节数 == 字符数）。
                 if !crate::view::is_valid_node_id(window_id) {
                     return Err(UiEventError::InvalidField("window_id"));
                 }
