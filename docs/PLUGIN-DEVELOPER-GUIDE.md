@@ -373,7 +373,7 @@ order = 100
 | `label` | 是 | 空 | 1–64 字符；显示在 Icon Rail 与插件中心 |
 | `order` | 否 | `100` | `0..=10_000`，越小越靠上 |
 
-**内置语义图标**：映射到 `gpui-kit` 图标集，只允许小写字母、数字与 `-`，最长 64 字符。常用值：`puzzle`、`book-open`、`sparkles`、`code`、`terminal`、`file-text`、`folder`。
+**内置语义图标**：映射到 `gpui-kit` 图标集，只允许小写字母、数字与 `-`，最长 64 字符。宿主 `icon_for_name` 已基于 `IconName::ALL` 自动按 `kebab_case` 映射宿主内置的 Lucide 图标集（随 `gpui-kit` 版本固定，当前 1830 项，例如 `refresh-cw`、`package-plus`、`archive-restore`），并在其上叠加 43 条内置别名（27 条既有历史兼容别名，含 `terminal` → `SquareTerminal`、`notebook` → `NotebookPen` 等；`history` → `RotateCcwClock`、`trash-2` → `Trash`；以及 14 条数字/大写分段补全，如 `grid-2x2`、`grid-3x3`、`arrow-down-0-1`、`arrow-down-a-z` 等）。常用值：`puzzle`、`book-open`、`sparkles`、`code`、`terminal`、`file-text`、`folder`；较新版 Lucide 独有名称或未命中的图标名仍会回退 `puzzle`（`IconName::Puzzle`）并记录去重 warning（进程内去重总量封顶 64，避免刷屏）。
 
 **包内自定义图标**：写以 `.svg` / `.png` 结尾的相对路径，例如 `assets/icon.svg`：
 
@@ -979,6 +979,11 @@ ui::modal("notes.confirm", self.confirm_open, "删除文档", ui::vstack(vec![
 ```
 
 `ViewSelectOption` / `BreadcrumbItem` / `AccordionItem` 由 SDK 再导出（`use melody_plugin_sdk::ViewSelectOption;`）。`Select.label`、`Box.background` / `border` / `max_width` 没有专用构造器时，直接构造对应 `ViewNode` 即可。
+
+**`Select` 与 `Modal` 用法提示**：
+
+- **`Select` 紧凑布局**：`melody_plugin_sdk::ui::select` 恒生成 `label: None`，因此经 SDK 构造的 `Select` 放进 `HStack` 必然按紧凑工具栏宽度（`108px..=220px`、`flex_shrink_0`）渲染，适合筛选器并排；如需全宽表单下拉，请放进 `VStack` 或显式手写 `ViewNode::Select { label: Some(..), .. }`。
+- **`Modal` 同帧单弹窗与 `Esc` 优先序**：整棵视图树（跨 `Page.sidebar` 与 `Page.content` 统一选定）每帧最多挂载一个 `Modal`——即 DFS 最后一个可见且 `open: true` 的 `Modal`（嵌套的 `open: true` `Modal` 停在最外层；关闭的父 `Modal`、不可见 `Presence` 与收起的 `Accordion` 条目内弹窗不参与选择）。壳层 `Esc` 优先关闭 Icon Rail `...` 菜单（菜单展开时不关闭弹窗），命令面板可见时不介入，否则向当前插件页最顶层 `Modal` 派发 `UiEvent::ModalClosed { id }` 并 `stop_propagation`（避免底层输入框同时收到 `Esc`）。详细不变量见 [`18-PLUGIN-UI-V2-SPEC.md`](./18-PLUGIN-UI-V2-SPEC.md#412-modal)。
 
 ### 5.10 声明式动效：Transition 与 Presence
 
@@ -1643,7 +1648,7 @@ title = "检索笔记"
 - **按 id 定位，不认路径**；纯文本想流式追加，给 `Text` 加可选 `id`（旧插件不写时行为不变），或用 `VirtualList` 的 `insert_child`；
 - **原子性**：在副本上依次应用，全部成功后对整棵树跑 `validate()`；任一环节失败 → 原树一个字节都不变（`PatchNodeNotFound` / `PatchTypeMismatch` / `PatchIndexOutOfBounds` / `PatchCannotRemoveRoot` / `PatchTextTooLong`）；
 - **两条文本上限**：`Text` / `Textarea` 等旧节点仍是 16 KiB 字符；`CodeEditor` 是 256 KiB 字符，超了整批失败而不是静默截断；
-- 整树重发用 `{"type":"view_replaced","view":{…}}`；宿主不需要 `resync` 握手——补丁应用失败只丢这一帧并保留旧视图，下一条整树自然恢复。
+- 整树重发用 `{"type":"view_replaced","view":{…}}`；宿主不需要 `resync` 握手。当 `view_replaced` 整树校验失败（传输层未通过 `ViewNode::validate()` 时后端投递宿主内部 `PluginPush::ViewRejected`，或在管理器落库时校验失败）或 `view_patched` 应用失败时，宿主保持插件 `Running`（不置 `Faulted`）并保留上一次有效视图，同时在插件页面顶部展示非破坏性 `Alert::warning`（`插件推来的视图未通过校验，正在显示上一次有效视图：{warning}`），并在下一次有效推流或补丁成功后自动清除。注意：提示中的「正在显示上一次有效视图」仅在插件保持 `Running` 且确有上一次有效视图时语义成立（目前宿主在 `fault` / 停用路径不会主动清理 `view_warning`）。
 - 宿主侧是「推流队列 + 唤醒 + 合批」：读线程只把帧塞进有界队列并唤醒渲染线程，渲染线程每帧排空一次、合并连续补丁、只重绘一次；空闲时 0% CPU。
 
 什么时候别用补丁：切页面、换 tab 内容、结构大改——整树一次发完更省心。
@@ -1656,7 +1661,7 @@ title = "检索笔记"
 {"type":"authorize_dir","request_id":8,"path":"/Users/me/Docs"}
 ```
 
-- `pick_path`：宿主打开原生选择器；目录选择成功即完成授权，回 `{"type":"host_action_result","request_id":7,"ok":true,"path":"/Users/me/Docs"}`（取消也回 `ok:false`）；
+- `pick_path`：宿主打开原生选择器，目录选择成功即完成授权，回 `{"type":"host_action_result","request_id":7,"ok":true,"path":"/Users/me/Docs"}`。原生选择器受进程级互斥锁保护（插件 `PickPath` 与设置页路径选择器共用），打开前会调用 `cx.activate(true)` 置前应用窗口；在途拒绝（`error` 为 `"已有系统文件选择面板打开，请先完成或取消它"`）与用户取消（`error` 为 `"已取消选择"`）均返回 `ok: false`，插件侧应按 `error` 字段区分，避免将并发拒绝误判为用户取消；
 - 授权目录变化会实时推给运行中的 v2 进程：`{"type":"authorized_dirs_changed","authorized_dirs":[…]}`，**不需要重启插件**；
 - `clipboard_write` 由宿主写系统剪贴板，文本上限 64 KiB 字符；
 - `notification` 可带 `action_id`：用户点击通知后宿主激活窗口、切到插件页并派发 `UiEvent::NotificationClicked { id }`。

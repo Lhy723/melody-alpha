@@ -151,6 +151,7 @@ GPUI 渲染线程 ── 投递命令 ──▶ worker 线程（每插件一个�
 - `PluginBackend::{start_async, render_async, dispatch_async, settings_changed_async}` 只把请求投进 `mpsc` 队列，投递即返回；结局是 `PluginPush::RequestSettled { request, request_id, ok, error, view }`。
 - 宿主在**渲染线程**上 `drain_push_events(plugin_id)`：
   - `Start` 成功 → 立刻投递 `render_async`；`Render` 成功且带视图 → `Running`；失败 → `Faulted`。
+  - `view_replaced` 在传输层未通过 `ViewNode::validate()` 时，后端不判进程死刑，而是投递宿主内部 `PluginPush::ViewRejected { reason }`；管理器对 `ViewRejected`、`ViewReplaced` 校验失败与 `ViewPatched` 应用失败统一保持插件 `Running`、保留上一次有效视图，并在插件页面顶部展示非破坏性 `Alert::warning`，下一次有效推流或补丁成功后自动消除（详见 §6.1）。
   - `Fault` → `Faulted`（不自动重启，用户可「重新加载」）。
 - 同步接口（`start` / `render` / `dispatch` / `settings_changed`）保留给测试与内部工具：同一请求以「等应答」模式提交，经 one-shot 通道回填，不与异步路径抢队列。
 - worker 事件循环用 `recv_timeout(next_deadline)`：空闲时阻塞在命令队列上，无推流、无定时器轮询；只有存在在途请求时才按最近超时醒来。
@@ -237,6 +238,9 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 ```
 
 - `mode = "file" | "directory"`；`title` 可选。
+- 原生选择器受进程级互斥锁保护（`PATH_PICK_IN_FLIGHT` / `PathPickGuard`，插件 `PickPath` 与设置页路径选择器共用），唤起前执行 `cx.activate(true)` 置前应用窗口，避免系统面板落到主窗口后面表现为无响应。
+- 在途拒绝与用户取消均返回 `host_action_result`（`ok: false`）：已有系统选择器在途时不会叠弹第二个系统面板，立即回填 `error: "已有系统文件选择面板打开，请先完成或取消它"`；用户取消面板时回填 `error: "已取消选择"`。插件侧需按 `error` 字段区分两种情况，避免将可重试的并发拒绝误判为用户取消。
+- 设置页并发触发路径选择时，宿主当前采取「记录 `tracing::warn!` 并忽略本次触发」的静默防重保护（无额外弹窗或 Toast）。
 - 目录选择成功后**同一次操作完成授权**（用户点选即授权），随后回填路径。
 - `authorize_dir` 只接受「本次会话里用户刚选过的目录」，防止插件凭空扩大授权面。
 - 插件侧读取结果：同一条 NDJSON 流里的 `host_action_result`（按 `request_id` 匹配）。
@@ -256,6 +260,7 @@ A 插件 / 宿主  bus.invoke(caller, "notes.search", params)
 `ViewPatchOp`：`replace_node` / `append_text` / `set_widget_props` / `insert_child` / `remove_node`。
 
 - `apply_patches` 在**克隆**上应用，末尾整树 `validate`；任何一步失败原树不变。
+- **推流校验失败可见化**：sidecar 推来的 `view_replaced` 未通过 `ViewNode::validate()` 时，后端在传输层投递宿主内部 `PluginPush::ViewRejected { reason }`（非故障）；与 `view_patched` 应用失败一致，宿主保持插件 `Running`、保留上一次有效视图，并在插件页面顶部展示非破坏性 `Alert::warning`（`插件推来的视图未通过校验，正在显示上一次有效视图：{warning}`），下一次有效推流或补丁成功后自动消除。
 - 可定位节点新增：**带 `id` 的 `Text`**、`CodeEditor`、`Image`。`Text` 不写 `id` 时行为与旧版完全一致。
 - `AppendText` 的主文本字段新增 `CodeEditor.value`。
 
