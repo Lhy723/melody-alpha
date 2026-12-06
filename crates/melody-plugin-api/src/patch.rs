@@ -190,7 +190,7 @@ fn find_node_inner<'a>(node: &'a mut ViewNode, id: &str) -> Option<&'a mut ViewN
             }
             find_node_inner(second, id)
         }
-        ViewNode::Scroll { child }
+        ViewNode::Scroll { child, .. }
         | ViewNode::Card { child, .. }
         | ViewNode::Box { child, .. }
         | ViewNode::Modal { child, .. }
@@ -240,7 +240,7 @@ fn remove_child(node: &mut ViewNode, id: &str) -> bool {
         ViewNode::Split { first, second, .. } => {
             remove_child(first, id) || remove_child(second, id)
         }
-        ViewNode::Scroll { child }
+        ViewNode::Scroll { child, .. }
         | ViewNode::Card { child, .. }
         | ViewNode::Box { child, .. }
         | ViewNode::Modal { child, .. }
@@ -359,6 +359,7 @@ mod tests {
                     gap: Spacing::Sm,
                     align: StackAlign::Stretch,
                     justify: StackJustify::Start,
+                    fill: false,
                     children: vec![ViewNode::Checkbox {
                         id: "opt".to_string(),
                         label: "启用".to_string(),
@@ -400,6 +401,8 @@ mod tests {
         let mut tree = ViewNode::VirtualList {
             id: "messages".to_string(),
             stick_to_bottom: false,
+            max_height: None,
+            fill: false,
             children: vec![ViewNode::text("一")],
         };
         apply_patches(
@@ -555,6 +558,8 @@ mod tests {
         let mut list = ViewNode::VirtualList {
             id: "messages".to_string(),
             stick_to_bottom: true,
+            max_height: None,
+            fill: false,
             children: vec![ViewNode::text("a")],
         };
         let error = failure(apply_patches(
@@ -594,6 +599,9 @@ mod tests {
             background: None,
             border: None,
             max_width: None,
+            width: None,
+            max_height: None,
+            fill: false,
             clickable: false,
             accept_drops: false,
             child: Box::new(ViewNode::text("内容")),
@@ -633,6 +641,7 @@ mod tests {
             gap: Spacing::Sm,
             align: StackAlign::Stretch,
             justify: StackJustify::Start,
+            fill: false,
             children: vec![ViewNode::text("a")],
         };
         let before = tree.clone();
@@ -672,6 +681,8 @@ mod tests {
         let mut list = ViewNode::VirtualList {
             id: "messages".to_string(),
             stick_to_bottom: false,
+            max_height: None,
+            fill: false,
             children: vec![ViewNode::button("a", "A")],
         };
         let error = failure(apply_patches(
@@ -722,6 +733,8 @@ mod tests {
         let mut list = ViewNode::VirtualList {
             id: "messages".to_string(),
             stick_to_bottom: false,
+            max_height: None,
+            fill: false,
             children: vec![ViewNode::button("dup", "A")],
         };
         let before = list.clone();
@@ -799,6 +812,7 @@ mod tests {
             gap: Spacing::Sm,
             align: StackAlign::Stretch,
             justify: StackJustify::Start,
+            fill: false,
             children: vec![
                 ViewNode::Tabs {
                     id: "tabs".to_string(),
@@ -822,6 +836,7 @@ mod tests {
                     }],
                     submit_on_enter: true,
                     busy: false,
+                    fused: false,
                     accept_drops: true,
                 },
             ],

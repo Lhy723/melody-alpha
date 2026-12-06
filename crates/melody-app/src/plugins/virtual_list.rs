@@ -104,6 +104,8 @@ pub fn is_at_bottom(offset_y: f32, max_offset_y: f32) -> bool {
 pub(crate) fn render_virtual_list(
     id: &str,
     stick_to_bottom: bool,
+    max_height: Option<f32>,
+    fill: bool,
     children: &[ViewNode],
     path: &str,
     ctx: &ViewRenderContext<'_>,
@@ -149,11 +151,19 @@ pub(crate) fn render_virtual_list(
         content = content.child(div().w_full().h(px(bottom_spacer)));
     }
 
-    div()
+    let mut list = div()
         .id(SharedString::from(format!("plugin-virtual-{id}")))
-        .w_full()
-        .max_h(VIRTUAL_MAX_HEIGHT)
-        .overflow_y_scroll()
+        .w_full();
+    if fill {
+        // 填满父容器：去掉 480px 硬上限，交给 flex 链决定视口高度。
+        list = list.flex_1().min_h_0().min_w_0();
+    } else {
+        let max_height = max_height
+            .map(|height| px(height.clamp(0.0, f32::from(VIRTUAL_MAX_HEIGHT))))
+            .unwrap_or(VIRTUAL_MAX_HEIGHT);
+        list = list.max_h(max_height);
+    }
+    list.overflow_y_scroll()
         .track_scroll(&handle)
         .child(content)
         .into_any_element()

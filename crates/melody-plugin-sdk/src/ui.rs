@@ -73,6 +73,7 @@ pub fn vstack(children: Vec<ViewNode>) -> ViewNode {
         gap: Spacing::Md,
         align: StackAlign::Stretch,
         justify: StackJustify::Start,
+        fill: false,
         children,
     }
 }
@@ -83,6 +84,7 @@ pub fn vstack_tight(children: Vec<ViewNode>) -> ViewNode {
         gap: Spacing::Sm,
         align: StackAlign::Stretch,
         justify: StackJustify::Start,
+        fill: false,
         children,
     }
 }
@@ -94,6 +96,7 @@ pub fn hstack(children: Vec<ViewNode>) -> ViewNode {
         align: StackAlign::Center,
         justify: StackJustify::Start,
         wrap: false,
+        fill: false,
         children,
     }
 }
@@ -101,6 +104,7 @@ pub fn hstack(children: Vec<ViewNode>) -> ViewNode {
 /// 可滚动容器。
 pub fn scroll(child: ViewNode) -> ViewNode {
     ViewNode::Scroll {
+        fill: false,
         child: Box::new(child),
     }
 }
@@ -114,6 +118,7 @@ pub fn split(direction: SplitDirection, ratio: f32, first: ViewNode, second: Vie
         first: Box::new(first),
         second: Box::new(second),
         ratio,
+        fill: false,
     }
 }
 
@@ -134,6 +139,7 @@ pub fn split_resizable(
         first: Box::new(first),
         second: Box::new(second),
         ratio,
+        fill: false,
     }
 }
 
@@ -161,6 +167,85 @@ pub fn divider() -> ViewNode {
 /// 次要按钮。
 pub fn button(id: impl Into<String>, label: impl Into<String>) -> ViewNode {
     ViewNode::button(id, label)
+}
+
+/// 撑满视口的页面（固定顶栏 + 插件内部滚动 + 贴底状态条）。
+///
+/// `padding` 是主内容区外边距（0 表示贴边）；`sidebar_width` 建议 180..=480。
+pub fn page_fill(
+    sidebar: Option<ViewNode>,
+    content: ViewNode,
+    padding: f32,
+    sidebar_width: Option<f32>,
+) -> ViewNode {
+    ViewNode::Page {
+        shortcuts: Vec::new(),
+        sidebar: sidebar.map(Box::new),
+        drop_target: None,
+        fill_viewport: true,
+        padding: Some(padding),
+        sidebar_width,
+        content: Box::new(content),
+    }
+}
+
+/// 给可填充节点打上 `fill = true`（VStack / HStack / Box / Scroll / Split / VirtualList）。
+pub fn fill(mut node: ViewNode) -> ViewNode {
+    match &mut node {
+        ViewNode::VStack { fill, .. }
+        | ViewNode::HStack { fill, .. }
+        | ViewNode::Box { fill, .. }
+        | ViewNode::Scroll { fill, .. }
+        | ViewNode::Split { fill, .. }
+        | ViewNode::VirtualList { fill, .. } => *fill = true,
+        _ => {}
+    }
+    node
+}
+
+/// 撑满剩余高度的纵向堆叠。
+pub fn vstack_fill(children: Vec<ViewNode>) -> ViewNode {
+    fill(vstack(children))
+}
+
+/// 撑满剩余宽高的横向堆叠。
+pub fn hstack_fill(children: Vec<ViewNode>) -> ViewNode {
+    fill(hstack(children))
+}
+
+/// 撑满剩余高度的滚动容器（插件自己管滚动）。
+pub fn scroll_fill(child: ViewNode) -> ViewNode {
+    fill(scroll(child))
+}
+
+/// 撑满剩余空间的分栏。
+pub fn split_fill(
+    direction: SplitDirection,
+    ratio: f32,
+    first: ViewNode,
+    second: ViewNode,
+) -> ViewNode {
+    fill(split(direction, ratio, first, second))
+}
+
+/// 紧凑工具条下拉：单行内联前缀 + 固定宽度，可直接放进 `hstack`。
+pub fn select_compact(
+    id: impl Into<String>,
+    prefix: Option<&str>,
+    placeholder: Option<&str>,
+    options: Vec<ViewSelectOption>,
+    selected: Option<&str>,
+) -> ViewNode {
+    ViewNode::Select {
+        id: id.into(),
+        label: None,
+        placeholder: placeholder.map(str::to_string),
+        options,
+        selected: selected.map(str::to_string),
+        disabled: false,
+        compact: true,
+        prefix: prefix.map(str::to_string),
+    }
 }
 
 /// 主按钮。
@@ -245,6 +330,7 @@ pub fn mention_input(
         suggestions,
         submit_on_enter,
         busy,
+        fused: false,
         accept_drops: true,
     }
 }
@@ -258,6 +344,9 @@ pub fn page(sidebar: Option<ViewNode>, content: ViewNode) -> ViewNode {
         shortcuts: Vec::new(),
         sidebar: sidebar.map(Box::new),
         drop_target: None,
+        fill_viewport: false,
+        padding: None,
+        sidebar_width: None,
         content: Box::new(content),
     }
 }
@@ -272,6 +361,9 @@ pub fn page_with_shortcuts(
         shortcuts,
         sidebar: sidebar.map(Box::new),
         drop_target: None,
+        fill_viewport: false,
+        padding: None,
+        sidebar_width: None,
         content: Box::new(content),
     }
 }
@@ -292,6 +384,9 @@ pub fn context_menu_box(
         background: None,
         border: None,
         max_width: None,
+        width: None,
+        max_height: None,
+        fill: false,
         clickable: false,
         accept_drops: false,
         child: Box::new(child),
@@ -352,6 +447,9 @@ pub fn tree_node(
         id: id.into(),
         label: label.into(),
         icon: icon.map(str::to_string),
+        badge: None,
+        actions: Vec::new(),
+        context_menu: Vec::new(),
         expanded,
         children,
     }
@@ -377,6 +475,8 @@ pub fn virtual_list(
     ViewNode::VirtualList {
         id: id.into(),
         stick_to_bottom,
+        max_height: None,
+        fill: false,
         children,
     }
 }
@@ -478,6 +578,9 @@ pub fn container(padding: Spacing, radius: RadiusToken, child: ViewNode) -> View
         background: None,
         border: None,
         max_width: None,
+        width: None,
+        max_height: None,
+        fill: false,
         clickable: false,
         accept_drops: false,
         child: Box::new(child),
@@ -499,6 +602,9 @@ pub fn clickable_box(
         background: None,
         border: None,
         max_width: None,
+        width: None,
+        max_height: None,
+        fill: false,
         clickable: true,
         accept_drops: false,
         child: Box::new(child),
@@ -522,6 +628,9 @@ pub fn drop_box(
         background: None,
         border: None,
         max_width: None,
+        width: None,
+        max_height: None,
+        fill: false,
         clickable: false,
         accept_drops: true,
         child: Box::new(child),
@@ -538,6 +647,9 @@ pub fn page_with_drops(
         shortcuts: Vec::new(),
         sidebar: sidebar.map(Box::new),
         drop_target: Some(drop_target.into()),
+        fill_viewport: false,
+        padding: None,
+        sidebar_width: None,
         content: Box::new(content),
     }
 }
@@ -574,6 +686,8 @@ pub fn select(
         options,
         selected: selected.map(str::to_string),
         disabled: false,
+        compact: false,
+        prefix: None,
     }
 }
 
@@ -849,7 +963,9 @@ mod tests {
                 collect_ids(first, ids);
                 collect_ids(second, ids);
             }
-            ViewNode::Scroll { child } | ViewNode::Card { child, .. } => collect_ids(child, ids),
+            ViewNode::Scroll { child, .. } | ViewNode::Card { child, .. } => {
+                collect_ids(child, ids)
+            }
             ViewNode::Box { id, child, .. } => {
                 if let Some(id) = id {
                     ids.push(id.clone());
@@ -1277,6 +1393,7 @@ mod tests {
                 id,
                 stick_to_bottom,
                 children,
+                ..
             } => {
                 assert_eq!(id, "chat");
                 assert!(stick_to_bottom);
@@ -1302,6 +1419,7 @@ mod tests {
                 suggestions,
                 submit_on_enter,
                 busy,
+                fused: _,
                 accept_drops,
             } => {
                 assert!(accept_drops, "MentionInput 默认接收文件拖放");
@@ -1315,5 +1433,65 @@ mod tests {
             }
             other => panic!("期望 mention_input，得到 {}", other.kind()),
         }
+    }
+    #[test]
+    fn ide_layout_sugar_sets_the_new_fields() {
+        match page_fill(None, text("正文"), 12.0, Some(280.0)) {
+            ViewNode::Page {
+                fill_viewport,
+                padding,
+                sidebar_width,
+                ..
+            } => {
+                assert!(fill_viewport);
+                assert_eq!(padding, Some(12.0));
+                assert_eq!(sidebar_width, Some(280.0));
+            }
+            other => panic!("期望 page，得到 {}", other.kind()),
+        }
+
+        for node in [
+            vstack_fill(vec![text("a")]),
+            hstack_fill(vec![text("a")]),
+            scroll_fill(text("a")),
+            split_fill(SplitDirection::Horizontal, 0.5, text("a"), text("b")),
+        ] {
+            let filled = match &node {
+                ViewNode::VStack { fill, .. }
+                | ViewNode::HStack { fill, .. }
+                | ViewNode::Scroll { fill, .. }
+                | ViewNode::Split { fill, .. } => *fill,
+                other => panic!("不可填充节点：{}", other.kind()),
+            };
+            assert!(filled, "{} 必须带 fill", node.kind());
+            node.validate()
+                .unwrap_or_else(|error| panic!("填充节点必须合法：{error}"));
+        }
+
+        match select_compact(
+            "sort",
+            Some("排序"),
+            None,
+            vec![select_option("asc", "升序")],
+            None,
+        ) {
+            ViewNode::Select {
+                compact, prefix, ..
+            } => {
+                assert!(compact);
+                assert_eq!(prefix.as_deref(), Some("排序"));
+            }
+            other => panic!("期望 select，得到 {}", other.kind()),
+        }
+
+        let icon_only = icon_button("refresh", "refresh-cw");
+        icon_only
+            .validate()
+            .unwrap_or_else(|error| panic!("纯图标按钮必须合法：{error}"));
+
+        let node = tree_node("dir", "目录", None, false, Vec::new());
+        assert!(node.badge.is_none());
+        assert!(node.actions.is_empty());
+        assert!(node.context_menu.is_empty());
     }
 }

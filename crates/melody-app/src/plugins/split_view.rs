@@ -31,6 +31,14 @@ pub const MIN_SPLIT_RATIO: f32 = 0.05;
 pub const MAX_SPLIT_RATIO: f32 = 0.95;
 /// 分隔条的命中带宽度（逻辑像素）。
 pub const SPLIT_HANDLE_THICKNESS: f32 = 6.0;
+/// 分栏间距（与 `Spacing::Md` 一致）。
+const SPLIT_GAP: f32 = 12.0;
+/// 分隔条 + 两侧间距占用的主轴长度。
+pub const SPLIT_GUTTER: f32 = SPLIT_HANDLE_THICKNESS + 2.0 * SPLIT_GAP;
+/// 第二栏的最小主轴长度（水平 96px / 垂直 72px）。
+pub const MIN_SECOND_PANE: f32 = 96.0;
+/// 垂直分栏的第二栏最小高度。
+pub const MIN_SECOND_PANE_VERTICAL: f32 = 72.0;
 /// 比例比较容差。
 const RATIO_EPSILON: f32 = 1e-4;
 
@@ -50,6 +58,23 @@ pub fn clamp_split_ratio(ratio: f32) -> f32 {
 /// `start_ratio` 是按下时的比例，`delta` 是沿主轴（水平分栏用 x、垂直分栏用 y）
 /// 的位移，`extent` 是分栏容器在主轴上已经布局出来的长度。容器尚未布局
 /// （`extent <= 0`）时保持原比例，绝不拿 0 当除数。
+/// 按容器主轴长度钳制比例，保证第二栏不会被挤成 0px。
+///
+/// `extent <= 0`（尚未布局）时只做协议范围钳制。
+pub fn clamp_ratio_for_extent(ratio: f32, extent: f32, horizontal: bool) -> f32 {
+    let ratio = clamp_split_ratio(ratio);
+    if !extent.is_finite() || extent <= 0.0 {
+        return ratio;
+    }
+    let min_second = if horizontal {
+        MIN_SECOND_PANE
+    } else {
+        MIN_SECOND_PANE_VERTICAL
+    };
+    let max_ratio = 1.0 - (SPLIT_GUTTER + min_second) / extent;
+    ratio.min(max_ratio.max(MIN_SPLIT_RATIO))
+}
+
 pub fn drag_ratio(start_ratio: f32, delta: f32, extent: f32) -> f32 {
     if !extent.is_finite() || extent <= 0.0 {
         return clamp_split_ratio(start_ratio);
@@ -144,6 +169,7 @@ pub(crate) fn render_split(
     first: &ViewNode,
     second: &ViewNode,
     ratio: f32,
+    fill: bool,
     path: &str,
     ctx: &ViewRenderContext<'_>,
     host: &mut dyn PluginViewHost,
@@ -183,9 +209,13 @@ pub(crate) fn render_split(
         // 竖排时高度来自父容器：`min_h_0` 让下栏在可滚动页面里正常收敛，
         // 不会因为内容高度撑开而溢出截断。
         .min_h_0()
+        .min_w_0()
         .items_stretch()
         .relative()
-        .gap(px(melody_plugin_api::Spacing::Md.value()));
+        .gap(px(SPLIT_GAP));
+    if fill {
+        container = container.flex_1().min_h_0().min_w_0();
+    }
 
     // 主轴长度测量：绝对定位的透明 canvas 覆盖整块分栏，paint 时把已布局
     // 的宽度 / 高度回填给缓存。它没有命中区，不会拦鼠标事件。
@@ -212,6 +242,11 @@ pub(crate) fn render_split(
         }
     };
 
+    let effective = if extent_cell.get() > 0.0 {
+        clamp_ratio_for_extent(effective, extent_cell.get(), horizontal)
+    } else {
+        effective
+    };
     let drag_enabled = resizable && id.is_some();
     let handle = if drag_enabled {
         let event_id = id.unwrap_or_default().to_string();
@@ -333,8 +368,23 @@ pub(crate) fn render_split(
         window,
         cx,
     );
-    let mut first_box = div().min_w_0().child(first_element);
-    let second_box = div().flex_1().min_w_0().min_h_0().child(second_element);
+    // 子容器必须是 flex 列：`block` 包装会截断内部的 flex 高度链，
+    // 让 `fill` 的孙节点只能撑到内容高度。
+    let mut first_box = div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .min_h_0()
+        .flex_shrink_0()
+        .child(first_element);
+    let second_box = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .child(second_element);
     if horizontal {
         first_box = first_box.w(relative(effective)).min_h_0();
     } else {
@@ -387,7 +437,8 @@ mod tests {
     // 显式导入被测项：父模块的 `use gpui_kit::*` 会把 gpui 的 `test` 过程宏
     // 带进来，`use super::*` 再导出会让 `#[test]` 解析到那个宏上。
     use super::{
-        clamp_split_ratio, drag_ratio, SplitDrag, SplitRatioEntry, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
+        clamp_ratio_for_extent, clamp_split_ratio, drag_ratio, SplitDrag, SplitRatioEntry,
+        MAX_SPLIT_RATIO, MIN_SECOND_PANE, MIN_SPLIT_RATIO, SPLIT_GUTTER,
     };
 
     #[test]
@@ -408,6 +459,16 @@ mod tests {
         // 拖过头夹到边界。
         assert!((drag_ratio(0.9, 400.0, 400.0) - MAX_SPLIT_RATIO).abs() < 1e-5);
         assert!((drag_ratio(0.1, -400.0, 400.0) - MIN_SPLIT_RATIO).abs() < 1e-5);
+    }
+
+    #[test]
+    fn extreme_ratios_leave_the_second_pane_usable() {
+        let extent = 800.0;
+        let clamped = clamp_ratio_for_extent(0.95, extent, true);
+        let second = extent * (1.0 - clamped) - SPLIT_GUTTER;
+        assert!(second >= MIN_SECOND_PANE - 0.01, "second pane {second}");
+        // 尚未布局时保持协议范围。
+        assert!((clamp_ratio_for_extent(0.9, 0.0, true) - 0.9).abs() < 1e-5);
     }
 
     #[test]

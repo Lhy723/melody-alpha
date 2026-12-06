@@ -33,7 +33,9 @@ use crate::motion::{
     PresenceTransition, DURATION_SPATIAL, DURATION_STANDARD,
 };
 use crate::plugins::hub::PluginHubView;
-use crate::plugins::pages::{PluginCenter, PluginPageView, PluginSidebarView, PluginSummary};
+use crate::plugins::pages::{
+    page_sidebar_width, PluginCenter, PluginPageView, PluginSidebarView, PluginSummary,
+};
 use crate::settings::settings_view::SettingsView;
 use crate::settings::{SettingsEntry, SidebarWidthHandler};
 use crate::shortcuts::{
@@ -1249,6 +1251,18 @@ impl Render for ShellView {
             }
             _ => route_has_sidebar(&self.route, None),
         };
+        // 插件可以通过 `Page.sidebar_width` 定制填充式布局的侧栏宽度；
+        // 未声明时沿用用户设置。只影响本次渲染，不写回 `AppState`。
+        let configured_width = match &self.route {
+            ShellRoute::Plugin(plugin_id) => self
+                .plugin_center
+                .read(cx)
+                .host()
+                .view(plugin_id)
+                .and_then(page_sidebar_width)
+                .unwrap_or(configured_width),
+            _ => configured_width,
+        };
         // 有效折叠态：只影响本次渲染，**不写回** `AppState`（用户偏好原样保留）。
         let collapsed = effective_collapsed(stored_collapsed, has_sidebar);
 
@@ -1806,12 +1820,18 @@ mod tests {
             shortcuts: Vec::new(),
             sidebar: Some(Box::new(ViewNode::text("插件侧栏"))),
             drop_target: None,
+            fill_viewport: false,
+            padding: None,
+            sidebar_width: None,
             content: Box::new(ViewNode::text("正文")),
         };
         let full_width = ViewNode::Page {
             shortcuts: Vec::new(),
             sidebar: None,
             drop_target: None,
+            fill_viewport: false,
+            padding: None,
+            sidebar_width: None,
             content: Box::new(ViewNode::text("正文")),
         };
         let plain = ViewNode::vstack(vec![ViewNode::text("助手")]);
