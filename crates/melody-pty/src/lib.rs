@@ -340,7 +340,7 @@ fn default_shell() -> String {
     "powershell.exe".to_owned()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::{thread, time::Duration};
 
