@@ -48,6 +48,7 @@ use melody_plugin_api::{UiEvent, ViewNode};
 
 use icon_rail::IconRail;
 use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView};
+use workbench::WorkbenchView;
 use workspace_shell::WorkspaceShell;
 
 /// 通用点击回调。
