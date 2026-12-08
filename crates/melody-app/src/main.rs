@@ -34,6 +34,7 @@ mod services;
 mod settings;
 mod shell;
 mod shortcuts;
+mod terminal_surface;
 mod theme_bridge;
 mod tray;
 mod ui;

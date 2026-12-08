@@ -99,6 +99,83 @@ impl Default for TraySettings {
     }
 }
 
+/// 原生工作台的窗口形态设置（M1a）。
+///
+/// 工作区 / 会话实体本身只存 SQLite（`<config_root>/workbench/workbench.db`），
+/// 这里只保存「下次启动时恢复到哪一屏、抽屉开着没有、多高」这类纯界面状态，
+/// 避免同一份数据出现两个真源。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkbenchSettings {
+    /// 上次选中的工作区 id（SQLite 主键）。
+    pub active_workspace_id: Option<String>,
+    /// 上次选中的会话 id（SQLite 主键）。
+    pub active_session_id: Option<String>,
+    /// 贴底终端抽屉是否展开。
+    pub terminal_open: bool,
+    /// 抽屉展开高度（逻辑像素），约束在
+    /// [`WORKBENCH_TERMINAL_HEIGHT_MIN`]..=[`WORKBENCH_TERMINAL_HEIGHT_MAX`]。
+    pub terminal_height: f32,
+    /// 右侧上下文面板是否展开（M1b 起接线）。
+    pub context_panel_open: bool,
+    /// 上下文面板宽度，约束在
+    /// [`WORKBENCH_CONTEXT_WIDTH_MIN`]..=[`WORKBENCH_CONTEXT_WIDTH_MAX`]。
+    pub context_panel_width: f32,
+}
+
+/// 终端抽屉高度下限。
+pub const WORKBENCH_TERMINAL_HEIGHT_MIN: f32 = 120.0;
+/// 终端抽屉高度上限。
+pub const WORKBENCH_TERMINAL_HEIGHT_MAX: f32 = 640.0;
+/// 终端抽屉默认高度。
+pub const WORKBENCH_TERMINAL_HEIGHT_DEFAULT: f32 = 260.0;
+/// 上下文面板宽度下限。
+pub const WORKBENCH_CONTEXT_WIDTH_MIN: f32 = 240.0;
+/// 上下文面板宽度上限。
+pub const WORKBENCH_CONTEXT_WIDTH_MAX: f32 = 560.0;
+/// 上下文面板默认宽度。
+pub const WORKBENCH_CONTEXT_WIDTH_DEFAULT: f32 = 320.0;
+
+impl Default for WorkbenchSettings {
+    fn default() -> Self {
+        Self {
+            active_workspace_id: None,
+            active_session_id: None,
+            terminal_open: false,
+            terminal_height: WORKBENCH_TERMINAL_HEIGHT_DEFAULT,
+            context_panel_open: false,
+            context_panel_width: WORKBENCH_CONTEXT_WIDTH_DEFAULT,
+        }
+    }
+}
+
+impl WorkbenchSettings {
+    /// 修正越界 / 非法的尺寸字段（NaN 也回退到默认值）。
+    pub fn sanitize(&mut self) {
+        self.terminal_height = clamp_size(
+            self.terminal_height,
+            WORKBENCH_TERMINAL_HEIGHT_MIN,
+            WORKBENCH_TERMINAL_HEIGHT_MAX,
+            WORKBENCH_TERMINAL_HEIGHT_DEFAULT,
+        );
+        self.context_panel_width = clamp_size(
+            self.context_panel_width,
+            WORKBENCH_CONTEXT_WIDTH_MIN,
+            WORKBENCH_CONTEXT_WIDTH_MAX,
+            WORKBENCH_CONTEXT_WIDTH_DEFAULT,
+        );
+    }
+}
+
+/// 把尺寸字段钳制到给定区间；非有限值回退到默认值。
+fn clamp_size(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
 /// 应用全部配置的聚合根。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -120,6 +197,9 @@ pub struct AppConfig {
     /// `#[serde(default)]` 保证旧版 `config.json` 没有该字段时也能正常载入。
     #[serde(default)]
     pub plugins: PluginsSettings,
+    /// 原生工作台的界面形态（选中项 / 终端抽屉 / 上下文面板）。
+    #[serde(default)]
+    pub workbench: WorkbenchSettings,
 }
 
 impl Default for AppConfig {
@@ -132,6 +212,7 @@ impl Default for AppConfig {
             updater: UpdaterSettings::default(),
             tray: TraySettings::default(),
             plugins: PluginsSettings::default(),
+            workbench: WorkbenchSettings::default(),
         }
     }
 }
@@ -145,6 +226,7 @@ impl AppConfig {
         self.appearance.sanitize();
         self.layout.sanitize();
         self.plugins.normalize();
+        self.workbench.sanitize();
         // 未知通道一律回退到稳定版，避免更新服务读到脏数据。
         if UpdateChannel::from_id(&self.updater.channel).is_none() {
             self.updater.channel = UpdateChannel::Stable.id().to_string();

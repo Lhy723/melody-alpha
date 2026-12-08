@@ -106,6 +106,12 @@ pub enum CommandId {
     OpenSettingsConfigIo,
     /// 打开「设置 → 重置与清理」。
     OpenSettingsReset,
+    /// 打开原生工作台。
+    OpenWorkbench,
+    /// 在当前工作区新建一个工作台会话。
+    NewWorkbenchSession,
+    /// 展开 / 收起工作台贴底终端。
+    ToggleWorkbenchTerminal,
     /// 打开独立的一级「插件中心」（已安装插件管理 + 插件市场）。
     OpenPluginHub,
     /// 打开某个插件的 Icon Rail 页面。
@@ -171,7 +177,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 18] = [
+pub static COMMANDS: [CommandItem; 21] = [
     CommandItem {
         id: CommandId::OpenSettingsGeneral,
         title: Cow::Borrowed("设置：常规"),
@@ -260,6 +266,14 @@ pub static COMMANDS: [CommandItem; 18] = [
             "权限",
         ],
         shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::ToggleWorkbenchTerminal,
+        title: Cow::Borrowed("工作台终端"),
+        subtitle: Cow::Borrowed("展开 / 收起贴底终端"),
+        category: CommandCategory::AppearanceAndView,
+        keywords: &["workbench", "terminal", "工作台", "终端", "shell", "pty"],
+        shortcut: Some("toggle-workbench-terminal"),
     },
     CommandItem {
         id: CommandId::ToggleSidebar,
@@ -963,6 +977,9 @@ mod tests {
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
             CommandId::OpenPluginHub,
+            CommandId::OpenWorkbench,
+            CommandId::NewWorkbenchSession,
+            CommandId::ToggleWorkbenchTerminal,
             CommandId::ToggleSidebar,
             CommandId::ThemeLight,
             CommandId::ThemeDark,
@@ -975,7 +992,7 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 18);
+        assert_eq!(COMMANDS.len(), 21);
     }
 
     #[test]
@@ -1224,13 +1241,15 @@ mod tests {
         let matched: Vec<CommandItem> = COMMANDS.to_vec();
         // 目录从「导航」开始：第一行前有一条分类标题。
         assert_eq!(rendered_row_index(&matched, 0), 1);
-        // 导航有 9 条命令（8 个设置页 + 插件中心）：第 10 条（外观与视图
-        // 的第一条）前又插一条标题。
-        assert_eq!(rendered_row_index(&matched, 8), 9);
-        assert_eq!(rendered_row_index(&matched, 9), 11);
-        // 工具与系统从第 16 条开始：前 9 条 + 6 条 + 三条标题。
-        assert_eq!(rendered_row_index(&matched, 14), 16);
-        assert_eq!(rendered_row_index(&matched, 15), 18);
+        // 导航段现在有 11 条（8 个设置页 + 插件中心 + 工作台 + 新建会话）：
+        // 外观与视图的第一条前再插一条标题。
+        let appearance = index_of(CommandId::ToggleWorkbenchTerminal);
+        assert_eq!(rendered_row_index(&matched, appearance), appearance + 2);
+        assert_eq!(rendered_row_index(&matched, appearance + 1), appearance + 3);
+        // 工具与系统段：前两段 + 三条标题的偏移。
+        let tools = index_of(CommandId::CheckForUpdates);
+        assert_eq!(rendered_row_index(&matched, tools), tools + 3);
+        assert_eq!(rendered_row_index(&matched, tools + 1), tools + 4);
         // 过滤到只剩一个分类时只有一条标题。
         let subset = vec![COMMANDS[index_of(CommandId::Quit)].clone()];
         assert_eq!(rendered_row_index(&subset, 0), 1);

@@ -78,6 +78,10 @@ pub fn build_app_menus() -> Vec<Menu> {
         ]),
         Menu::new(FILE_MENU).items([item("关闭窗口", A::HideOrCloseWindow)]),
         Menu::new(VIEW_MENU).items([
+            item("工作台", A::OpenWorkbench),
+            item("新建工作台会话", A::NewWorkbenchSession),
+            item("工作台终端", A::ToggleWorkbenchTerminal),
+            MenuItem::separator(),
             item("切换侧边栏", A::ToggleSidebar),
             item("命令面板…", A::OpenCommandPalette),
             MenuItem::separator(),

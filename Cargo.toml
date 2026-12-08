@@ -6,6 +6,11 @@ members = [
     "crates/melody-core",
     "crates/melody-plugin-host",
     "crates/melody-app",
+    "crates/melody-pty",
+    # M1a：从 melody-plugin-agents 迁入的叶子引擎 crate（均零交叉依赖）。
+    "crates/agents-db",
+    "crates/agents-acp",
+    "crates/agents-git",
 ]
 # 示范插件是**独立工作区**（`plugins/`）：它们只编译到 `wasm32-unknown-unknown`，
 # 宿主的 fmt / clippy / test 不应该把它们编进本机目标。
@@ -16,6 +21,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT"
+# 迁入 crate 的 `repository.workspace = true` 依赖此字段。
+repository = "https://github.com/Lhy723/melody-alpha"
 publish = false
 
 [workspace.dependencies]

@@ -1777,14 +1777,14 @@ static PATH_PICK_IN_FLIGHT: LazyLock<Mutex<Option<&'static str>>> =
 /// 原生面板在途标记的 RAII 守卫（面板返回、任务被丢弃、插件停用都会 `Drop`）。
 ///
 /// 不清理就会让入口永久停留在「已在途」，之后再也打不开选择器。
-struct PathPickGuard {
+pub(crate) struct PathPickGuard {
     owner: &'static str,
 }
 
 impl PathPickGuard {
     /// 抢占原生面板；已有面板在途时返回 `None`，调用方必须立刻回传错误或
     /// 忽略本次请求，绝不能叠第二个 `NSOpenPanel`。
-    fn acquire(owner: &'static str) -> Option<Self> {
+    pub(crate) fn acquire(owner: &'static str) -> Option<Self> {
         let mut in_flight = lock_in_flight();
         if in_flight.is_some() {
             return None;

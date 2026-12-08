@@ -20,7 +20,10 @@ pub use appearance::{
 };
 pub use config::{
     apply_sidebar_width, AppConfig, ConfigError, ConfigStore, NotificationSettings, TraySettings,
-    UpdaterSettings, CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME, CONFIG_VERSION,
+    UpdaterSettings, WorkbenchSettings, CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME, CONFIG_VERSION,
+    WORKBENCH_CONTEXT_WIDTH_DEFAULT, WORKBENCH_CONTEXT_WIDTH_MAX, WORKBENCH_CONTEXT_WIDTH_MIN,
+    WORKBENCH_TERMINAL_HEIGHT_DEFAULT, WORKBENCH_TERMINAL_HEIGHT_MAX,
+    WORKBENCH_TERMINAL_HEIGHT_MIN,
 };
 pub use layout::{
     clamp_sidebar_width, sanitize_window_bounds, ContentViewMode, DisplayWorkArea, LayoutSettings,

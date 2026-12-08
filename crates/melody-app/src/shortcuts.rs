@@ -28,6 +28,9 @@ gpui_kit::actions!(
         NavigateBack,
         NavigateForward,
         ToggleSidebar,
+        OpenWorkbench,
+        NewWorkbenchSession,
+        ToggleWorkbenchTerminal,
         ToggleThemeMode,
         HideOrCloseWindow,
         OpenAbout,
@@ -107,6 +110,12 @@ pub enum ShortcutAction {
     NavigateForward,
     /// 折叠 / 展开侧边栏。
     ToggleSidebar,
+    /// 打开原生工作台。
+    OpenWorkbench,
+    /// 在当前工作区新建会话。
+    NewWorkbenchSession,
+    /// 切换贴底终端抽屉。
+    ToggleWorkbenchTerminal,
     /// 在浅色 / 深色模式间快速切换。
     ToggleThemeMode,
     /// 关闭窗口（按托盘配置隐藏到托盘或退出）。
@@ -128,6 +137,9 @@ impl ShortcutAction {
             Self::NavigateBack => Box::new(NavigateBack),
             Self::NavigateForward => Box::new(NavigateForward),
             Self::ToggleSidebar => Box::new(ToggleSidebar),
+            Self::OpenWorkbench => Box::new(OpenWorkbench),
+            Self::NewWorkbenchSession => Box::new(NewWorkbenchSession),
+            Self::ToggleWorkbenchTerminal => Box::new(ToggleWorkbenchTerminal),
             Self::ToggleThemeMode => Box::new(ToggleThemeMode),
             Self::HideOrCloseWindow => Box::new(HideOrCloseWindow),
             Self::OpenAbout => Box::new(OpenAbout),
@@ -144,6 +156,11 @@ impl ShortcutAction {
             Self::NavigateBack => KeyBinding::new(keystroke, NavigateBack, None),
             Self::NavigateForward => KeyBinding::new(keystroke, NavigateForward, None),
             Self::ToggleSidebar => KeyBinding::new(keystroke, ToggleSidebar, None),
+            Self::OpenWorkbench => KeyBinding::new(keystroke, OpenWorkbench, None),
+            Self::NewWorkbenchSession => KeyBinding::new(keystroke, NewWorkbenchSession, None),
+            Self::ToggleWorkbenchTerminal => {
+                KeyBinding::new(keystroke, ToggleWorkbenchTerminal, None)
+            }
             Self::ToggleThemeMode => KeyBinding::new(keystroke, ToggleThemeMode, None),
             Self::HideOrCloseWindow => KeyBinding::new(keystroke, HideOrCloseWindow, None),
             Self::OpenAbout => KeyBinding::new(keystroke, OpenAbout, None),
@@ -244,7 +261,7 @@ impl ShortcutSpec {
 /// 全局快捷键静态表——**唯一真源**。
 ///
 /// 顺序 = 设置页顺序：先分组（[`ShortcutGroup::ALL`]），组内保持本表顺序。
-pub static SHORTCUT_SPECS: [ShortcutSpec; 10] = [
+pub static SHORTCUT_SPECS: [ShortcutSpec; 13] = [
     ShortcutSpec {
         id: "open-command-palette",
         group: ShortcutGroup::Efficiency,
@@ -253,6 +270,24 @@ pub static SHORTCUT_SPECS: [ShortcutSpec; 10] = [
         mac_keystroke: Some("cmd-k"),
         other_keystroke: Some("ctrl-k"),
         action: ShortcutAction::OpenCommandPalette,
+    },
+    ShortcutSpec {
+        id: "open-workbench",
+        group: ShortcutGroup::Navigation,
+        title: "工作台",
+        description: "回到原生工作台",
+        mac_keystroke: Some("cmd-shift-w"),
+        other_keystroke: Some("ctrl-shift-w"),
+        action: ShortcutAction::OpenWorkbench,
+    },
+    ShortcutSpec {
+        id: "new-workbench-session",
+        group: ShortcutGroup::Navigation,
+        title: "新建工作台会话",
+        description: "在当前工作区下新建一个会话",
+        mac_keystroke: Some("cmd-shift-n"),
+        other_keystroke: Some("ctrl-shift-n"),
+        action: ShortcutAction::NewWorkbenchSession,
     },
     ShortcutSpec {
         id: "open-settings",
@@ -289,6 +324,15 @@ pub static SHORTCUT_SPECS: [ShortcutSpec; 10] = [
         mac_keystroke: Some("cmd-b"),
         other_keystroke: Some("ctrl-b"),
         action: ShortcutAction::ToggleSidebar,
+    },
+    ShortcutSpec {
+        id: "toggle-workbench-terminal",
+        group: ShortcutGroup::ViewAppearance,
+        title: "工作台终端",
+        description: "展开 / 收起贴底终端抽屉",
+        mac_keystroke: Some("cmd-j"),
+        other_keystroke: Some("ctrl-j"),
+        action: ShortcutAction::ToggleWorkbenchTerminal,
     },
     ShortcutSpec {
         id: "toggle-theme-mode",
@@ -638,7 +682,7 @@ mod tests {
         assert_eq!(mac.len(), other.len(), "两个平台的绑定数量必须一致");
         // 10 条里只有「关于」「检查更新」是纯菜单项。
         let with_shortcut = SHORTCUT_SPECS.iter().filter(|s| !s.is_menu_only()).count();
-        assert_eq!(with_shortcut, 8);
+        assert_eq!(with_shortcut, 11);
         assert_eq!(mac.len(), with_shortcut);
     }
 
@@ -726,11 +770,18 @@ mod tests {
             .iter()
             .map(|spec| spec.id)
             .collect();
-        assert_eq!(shift_theme, BTreeSet::from(["toggle-theme-mode"]));
+        assert_eq!(
+            shift_theme,
+            BTreeSet::from([
+                "new-workbench-session",
+                "open-workbench",
+                "toggle-theme-mode"
+            ])
+        );
         // `cmd` 命中所有带键位的条目。
-        assert_eq!(filter_shortcuts("cmd").len(), 8);
+        assert_eq!(filter_shortcuts("cmd").len(), 11);
         // 键帽符号也能搜。
-        assert_eq!(filter_shortcuts("⌘").len(), 8);
+        assert_eq!(filter_shortcuts("⌘").len(), 11);
         assert!(filter_shortcuts("⇧")
             .iter()
             .any(|spec| spec.id == "toggle-theme-mode"));
