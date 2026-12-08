@@ -1,0 +1,929 @@
+//! 会话槽（slot）与事件循环。
+//!
+//! 每个 melody 会话一个槽：懒启动一个 ACP 子进程、一条事件泵、一个当前回合。
+//! 所有 ACP 交互都在这里串行化（一个槽同一时刻只有一个回合在跑），槽与槽之间
+//! 完全并行 —— 会话 1 跑 Claude Code 时，会话 2 的 Codex 不受影响。
+
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use agents_acp::{
+    AcpClient, AgentPreset, AgentRegistry, PlanStatus, PromptOutcome, PromptPart, RpcId,
+    SessionConfig, SessionEvent, SessionHandle, ToolCallUpdate,
+};
+use agents_db::{Db, Message, MessageRole, SessionStatus};
+use tokio::{
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    task::JoinHandle,
+};
+
+use crate::{
+    store,
+    types::{
+        apply_tool_update, permission_view, tool_view, AgentSummary, CommandView, EngineCmd,
+        EngineEvent, PlanEntryView, SessionKey, StoredMessage, ToolCallView, TurnUsage,
+    },
+};
+
+/// 一次读回多少条历史消息。
+const HISTORY_LIMIT: i64 = 500;
+/// ACP 握手（含 `session/load`）超时。
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// 退出时给 ACP 子进程的优雅关闭时间，超时直接杀进程组。
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
+/// 槽内部事件（子任务 → 事件循环）。
+pub(crate) enum SlotEvent {
+    Ready {
+        session_id: String,
+        client: AcpClient,
+        acp_session_id: String,
+        resumed: bool,
+        stream: JoinHandle<()>,
+    },
+    StartFailed {
+        session_id: String,
+        message: String,
+    },
+    Stream {
+        session_id: String,
+        /// 事件本身比别的变体大一个数量级，装箱避免整个枚举被撑大。
+        event: Box<SessionEvent>,
+    },
+    StreamClosed {
+        session_id: String,
+    },
+    PromptDone {
+        session_id: String,
+        outcome: PromptOutcome,
+    },
+    PromptFailed {
+        session_id: String,
+        message: String,
+    },
+    History {
+        session_id: String,
+        messages: Vec<StoredMessage>,
+    },
+    StoreFailed {
+        session_id: String,
+        message: String,
+    },
+}
+
+pub(crate) struct Engine {
+    db: Db,
+    config_dir: PathBuf,
+    registry: AgentRegistry,
+    /// 调用方注册的预设（优先于内置；同 id 覆写）。
+    extra_agents: Vec<AgentPreset>,
+    events: UnboundedSender<EngineEvent>,
+    slot_tx: UnboundedSender<SlotEvent>,
+    slots: HashMap<String, Slot>,
+}
+
+impl Engine {
+    pub(crate) fn new(
+        db: Db,
+        config_dir: PathBuf,
+        extra_agents: Vec<AgentPreset>,
+        events: UnboundedSender<EngineEvent>,
+    ) -> (Self, UnboundedReceiver<SlotEvent>) {
+        let (slot_tx, slot_rx) = mpsc::unbounded_channel();
+        let engine = Self {
+            db,
+            config_dir,
+            registry: AgentRegistry::builtin(),
+            extra_agents,
+            events,
+            slot_tx,
+            slots: HashMap::new(),
+        };
+        (engine, slot_rx)
+    }
+
+    pub(crate) async fn run(
+        mut self,
+        mut commands: UnboundedReceiver<EngineCmd>,
+        mut slot_events: UnboundedReceiver<SlotEvent>,
+    ) {
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    None | Some(EngineCmd::Shutdown) => break,
+                    Some(command) => self.handle_command(command),
+                },
+                Some(event) = slot_events.recv() => self.handle_slot_event(event),
+            }
+        }
+        self.shutdown_all().await;
+    }
+
+    // ── 命令 ──────────────────────────────────────────────────────────────
+
+    fn handle_command(&mut self, command: EngineCmd) {
+        match command {
+            EngineCmd::ListAgents => self.list_agents(),
+            EngineCmd::SendPrompt { session, text } => self.send_prompt(session, text),
+            EngineCmd::CancelTurn { session_id } => self.cancel_turn(&session_id),
+            EngineCmd::RespondPermission {
+                session_id,
+                request_id,
+                option_id,
+            } => self.respond_permission(&session_id, request_id, option_id),
+            EngineCmd::LoadHistory { session_id } => self.load_history(session_id),
+            EngineCmd::Shutdown => {}
+        }
+    }
+
+    fn list_agents(&self) {
+        let mut presets = self.extra_agents.clone();
+        presets.extend(self.registry.list().iter().cloned());
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let agents = tokio::task::spawn_blocking(move || {
+                presets.iter().map(summary_of).collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = events.send(EngineEvent::Agents { agents });
+        });
+    }
+
+    fn send_prompt(&mut self, key: SessionKey, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let session_id = key.session_id.clone();
+        let slot = self
+            .slots
+            .entry(session_id.clone())
+            .or_insert_with(|| Slot::new(key));
+        if slot.turn.is_some() {
+            let _ = self.events.send(EngineEvent::Notice {
+                session_id,
+                message: "当前回合仍在运行，请先停止或等待结束。".to_string(),
+            });
+            return;
+        }
+        slot.pending_prompts.push_back(text);
+        self.ensure_started(&session_id);
+        self.pump(&session_id);
+    }
+
+    fn cancel_turn(&mut self, session_id: &str) {
+        let Some(client) = self
+            .slots
+            .get(session_id)
+            .and_then(|slot| slot.client.clone())
+        else {
+            return;
+        };
+        tokio::spawn(async move {
+            let _ = client.cancel().await;
+        });
+    }
+
+    fn respond_permission(&mut self, session_id: &str, request_id: RpcId, option_id: String) {
+        let mut out = Vec::new();
+        let mut client = None;
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            let Some(position) = slot
+                .permissions
+                .iter()
+                .position(|permission| permission.request_id == request_id)
+            else {
+                return;
+            };
+            slot.permissions.remove(position);
+            let running = slot.turn.is_some();
+            slot.status = if running {
+                SessionStatus::Running
+            } else {
+                SessionStatus::Idle
+            };
+            client = slot.client.clone();
+            out.push(EngineEvent::PermissionResolved {
+                session_id: session_id.to_string(),
+                request_id: request_id.clone(),
+            });
+            out.push(EngineEvent::Status {
+                session_id: session_id.to_string(),
+                status: slot.status,
+                error: None,
+            });
+        }
+        self.emit_all(out);
+        if let Some(client) = client {
+            let tx = self.slot_tx.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                if let Err(error) = client.respond_permission(request_id, option_id).await {
+                    let _ = tx.send(SlotEvent::StoreFailed {
+                        session_id: sid,
+                        message: format!("审批回写失败：{error}"),
+                    });
+                }
+            });
+        }
+    }
+
+    fn load_history(&self, session_id: String) {
+        let db = self.db.clone();
+        let tx = self.slot_tx.clone();
+        tokio::spawn(async move {
+            match store::history(db, &session_id, HISTORY_LIMIT).await {
+                Ok(messages) => {
+                    let _ = tx.send(SlotEvent::History {
+                        session_id,
+                        messages,
+                    });
+                }
+                Err(message) => {
+                    let _ = tx.send(SlotEvent::StoreFailed {
+                        session_id,
+                        message,
+                    });
+                }
+            }
+        });
+    }
+
+    // ── 懒启动 ────────────────────────────────────────────────────────────
+
+    fn ensure_started(&mut self, session_id: &str) {
+        let Some(slot) = self.slots.get(session_id) else {
+            return;
+        };
+        if slot.client.is_some() || slot.starting {
+            return;
+        }
+        let key = slot.key.clone();
+        let Some(preset) = self.preset(&key.agent_id) else {
+            self.fail(
+                session_id,
+                format!("找不到 Agent「{}」，请检查预设或安装状态。", key.agent_id),
+            );
+            return;
+        };
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            slot.starting = true;
+            slot.status = SessionStatus::Running;
+        }
+        let mut config = SessionConfig::new(preset, key.workspace.clone())
+            .with_config_dir(self.config_dir.clone());
+        if let Some(acp_session_id) = key.acp_session_id.clone() {
+            config = config.with_load_session(acp_session_id);
+        }
+        if let Some(model) = key.model.clone() {
+            config = config.with_model(model);
+        }
+        if let Some(mode) = key.mode.clone() {
+            config = config.with_mode(mode);
+        }
+        let tx = self.slot_tx.clone();
+        let sid = session_id.to_string();
+        let _ = self.events.send(EngineEvent::Status {
+            session_id: sid.clone(),
+            status: SessionStatus::Running,
+            error: None,
+        });
+        tokio::spawn(async move {
+            match tokio::time::timeout(START_TIMEOUT, AcpClient::spawn(config)).await {
+                Ok(Ok((client, handle))) => {
+                    let resumed = client.resumed();
+                    let acp_session_id = client.session_id();
+                    let stream = spawn_stream(sid.clone(), handle, tx.clone());
+                    let _ = tx.send(SlotEvent::Ready {
+                        session_id: sid,
+                        client,
+                        acp_session_id,
+                        resumed,
+                        stream,
+                    });
+                }
+                Ok(Err(error)) => {
+                    let _ = tx.send(SlotEvent::StartFailed {
+                        session_id: sid,
+                        message: format!("Agent 启动失败：{error}"),
+                    });
+                }
+                Err(_) => {
+                    let _ = tx.send(SlotEvent::StartFailed {
+                        session_id: sid,
+                        message: "Agent 启动超时（60s）".to_string(),
+                    });
+                }
+            }
+        });
+    }
+
+    fn preset(&self, agent_id: &str) -> Option<AgentPreset> {
+        if let Some(preset) = self
+            .extra_agents
+            .iter()
+            .find(|preset| preset.id.eq_ignore_ascii_case(agent_id))
+        {
+            return Some(preset.clone());
+        }
+        self.registry.resolve(agent_id).cloned()
+    }
+
+    // ── 回合 ──────────────────────────────────────────────────────────────
+
+    fn pump(&mut self, session_id: &str) {
+        let mut out = Vec::new();
+        let mut user_text = None;
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            if slot.turn.is_some() {
+                return;
+            }
+            let Some(client) = slot.client.clone() else {
+                return;
+            };
+            let Some(text) = slot.pending_prompts.pop_front() else {
+                return;
+            };
+            slot.turn = Some(Turn::new());
+            slot.status = SessionStatus::Running;
+            out.push(EngineEvent::Status {
+                session_id: session_id.to_string(),
+                status: SessionStatus::Running,
+                error: None,
+            });
+            user_text = Some(text.clone());
+            let tx = self.slot_tx.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                match client.prompt(vec![PromptPart::text(text)]).await {
+                    Ok(outcome) => {
+                        let _ = tx.send(SlotEvent::PromptDone {
+                            session_id: sid,
+                            outcome,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(SlotEvent::PromptFailed {
+                            session_id: sid,
+                            message: format!("回合失败：{error}"),
+                        });
+                    }
+                }
+            });
+        }
+        if let Some(text) = user_text {
+            let db = self.db.clone();
+            let tx = self.slot_tx.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                if let Err(message) = store::insert_user(db, &sid, &text).await {
+                    let _ = tx.send(SlotEvent::StoreFailed {
+                        session_id: sid,
+                        message: format!("用户消息落库失败：{message}"),
+                    });
+                }
+            });
+        }
+        self.emit_all(out);
+    }
+
+    fn on_ready(
+        &mut self,
+        session_id: String,
+        client: AcpClient,
+        acp_session_id: String,
+        resumed: bool,
+        stream: JoinHandle<()>,
+    ) {
+        let mut out = Vec::new();
+        let requested_resume;
+        if let Some(slot) = self.slots.get_mut(&session_id) {
+            slot.starting = false;
+            slot.stream_task = Some(stream);
+            slot.acp_session_id = Some(acp_session_id.clone());
+            slot.client = Some(client);
+            requested_resume = slot.key.acp_session_id.is_some();
+            out.push(EngineEvent::Ready {
+                session_id: session_id.clone(),
+                acp_session_id: acp_session_id.clone(),
+                resumed,
+            });
+            out.push(EngineEvent::Status {
+                session_id: session_id.clone(),
+                status: slot.status,
+                error: None,
+            });
+        } else {
+            return;
+        }
+        if requested_resume && !resumed {
+            // 透明降级：ACP 侧上下文重建，但本地历史一条不丢。
+            out.push(EngineEvent::Notice {
+                session_id: session_id.clone(),
+                message: "Agent 会话上下文已重建，本地历史消息仍完整保留。".to_string(),
+            });
+        }
+        let db = self.db.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            let _ = store::set_acp_session(db, &sid, &acp_session_id).await;
+        });
+        self.emit_all(out);
+        self.pump(&session_id);
+    }
+
+    fn on_stream(&mut self, session_id: &str, event: SessionEvent) {
+        let mut out = Vec::new();
+        let now = Instant::now();
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            match event {
+                SessionEvent::ContentDelta { text, .. } => {
+                    if let Some(turn) = slot.turn.as_mut() {
+                        turn.text.push_str(&text);
+                    }
+                    out.push(EngineEvent::Delta {
+                        session_id: session_id.to_string(),
+                        thought: false,
+                        text,
+                    });
+                }
+                SessionEvent::ThoughtDelta { text, .. } => {
+                    if let Some(turn) = slot.turn.as_mut() {
+                        turn.thought.push_str(&text);
+                    }
+                    out.push(EngineEvent::Delta {
+                        session_id: session_id.to_string(),
+                        thought: true,
+                        text,
+                    });
+                }
+                SessionEvent::ToolCall { tool_call } => {
+                    if let Some(turn) = slot.turn.as_mut() {
+                        let view = tool_view(&tool_call);
+                        let view = turn.upsert_tool(view, now);
+                        out.push(EngineEvent::Tool {
+                            session_id: session_id.to_string(),
+                            tool: view,
+                        });
+                    }
+                }
+                SessionEvent::ToolCallUpdate { update } => {
+                    if let Some(turn) = slot.turn.as_mut() {
+                        if let Some(view) = turn.apply_update(&update, now) {
+                            out.push(EngineEvent::Tool {
+                                session_id: session_id.to_string(),
+                                tool: view,
+                            });
+                        }
+                    }
+                }
+                SessionEvent::Plan { entries } => {
+                    if let Some(turn) = slot.turn.as_mut() {
+                        turn.plan = entries.iter().map(plan_entry).collect();
+                        out.push(EngineEvent::Plan {
+                            session_id: session_id.to_string(),
+                            entries: turn.plan.clone(),
+                        });
+                    }
+                }
+                SessionEvent::PermissionRequest {
+                    request_id,
+                    request,
+                } => {
+                    let queue = slot.permissions.len() + 1;
+                    let permission = permission_view(request_id, &request, queue);
+                    slot.permissions.push_back(permission.clone());
+                    slot.status = SessionStatus::WaitingApproval;
+                    out.push(EngineEvent::Permission {
+                        session_id: session_id.to_string(),
+                        permission,
+                    });
+                    out.push(EngineEvent::Status {
+                        session_id: session_id.to_string(),
+                        status: SessionStatus::WaitingApproval,
+                        error: None,
+                    });
+                }
+                SessionEvent::ModeChanged { mode_id } => {
+                    if let Some(turn) = slot.turn.as_mut() {
+                        turn.mode = Some(mode_id.clone());
+                    }
+                    out.push(EngineEvent::Mode {
+                        session_id: session_id.to_string(),
+                        mode_id,
+                    });
+                }
+                SessionEvent::CommandsUpdated { commands } => {
+                    out.push(EngineEvent::Commands {
+                        session_id: session_id.to_string(),
+                        commands: commands
+                            .iter()
+                            .map(|command| CommandView {
+                                name: command.name.clone(),
+                                description: command.description.clone(),
+                            })
+                            .collect(),
+                    });
+                }
+                SessionEvent::TurnFinished { stop_reason, usage } => {
+                    if let Some(turn) = slot.turn.as_mut() {
+                        turn.stop_reason = stop_reason.as_str().to_string();
+                        if let Some(usage) = usage {
+                            turn.usage = TurnUsage::from(usage);
+                        }
+                    }
+                }
+                SessionEvent::Usage { usage } => {
+                    if let Some(turn) = slot.turn.as_mut() {
+                        turn.usage = TurnUsage::from(usage);
+                    }
+                }
+                SessionEvent::Error { message, fatal } => {
+                    if fatal {
+                        slot.status = SessionStatus::Error;
+                    }
+                    out.push(EngineEvent::Error {
+                        session_id: session_id.to_string(),
+                        message,
+                    });
+                    if fatal {
+                        out.push(EngineEvent::Status {
+                            session_id: session_id.to_string(),
+                            status: SessionStatus::Error,
+                            error: None,
+                        });
+                    }
+                }
+            }
+        }
+        self.emit_all(out);
+    }
+
+    fn on_prompt_done(&mut self, session_id: &str, outcome: PromptOutcome) {
+        let mut out = Vec::new();
+        let mut stored = None;
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            let Some(mut turn) = slot.turn.take() else {
+                return;
+            };
+            turn.finish(&outcome);
+            let usage = turn.usage.clone();
+            let stop_reason = turn.stop_reason.clone();
+            let duration_ms = turn.duration_ms;
+            stored = Some(turn.into_message(session_id));
+            slot.permissions.clear();
+            slot.status = SessionStatus::Idle;
+            out.push(EngineEvent::TurnFinished {
+                session_id: session_id.to_string(),
+                usage,
+                stop_reason,
+                duration_ms,
+            });
+            out.push(EngineEvent::Status {
+                session_id: session_id.to_string(),
+                status: SessionStatus::Idle,
+                error: None,
+            });
+        }
+        if let Some(message) = stored {
+            self.persist_assistant(session_id, message);
+        }
+        self.emit_all(out);
+        self.pump(session_id);
+    }
+
+    fn on_stream_closed(&mut self, session_id: &str) {
+        let mut out = Vec::new();
+        let mut stored = None;
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            slot.client = None;
+            slot.starting = false;
+            slot.permissions.clear();
+            if slot.status != SessionStatus::Error {
+                slot.status = SessionStatus::Idle;
+            }
+            if let Some(mut turn) = slot.turn.take() {
+                turn.stop_reason = "error".to_string();
+                stored = Some(turn.into_message(session_id));
+                out.push(EngineEvent::Error {
+                    session_id: session_id.to_string(),
+                    message: "Agent 进程已退出，本回合中断。".to_string(),
+                });
+            }
+            out.push(EngineEvent::Status {
+                session_id: session_id.to_string(),
+                status: slot.status,
+                error: None,
+            });
+        }
+        if let Some(message) = stored {
+            self.persist_assistant(session_id, message);
+        }
+        self.emit_all(out);
+    }
+
+    fn on_prompt_failed(&mut self, session_id: &str, message: String) {
+        let mut out = Vec::new();
+        let mut stored = None;
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            slot.permissions.clear();
+            slot.status = SessionStatus::Error;
+            if let Some(mut turn) = slot.turn.take() {
+                turn.stop_reason = "error".to_string();
+                stored = Some(turn.into_message(session_id));
+            }
+            out.push(EngineEvent::Error {
+                session_id: session_id.to_string(),
+                message: message.clone(),
+            });
+            out.push(EngineEvent::Status {
+                session_id: session_id.to_string(),
+                status: SessionStatus::Error,
+                error: Some(message),
+            });
+        }
+        if let Some(message) = stored {
+            self.persist_assistant(session_id, message);
+        }
+        self.emit_all(out);
+        self.pump(session_id);
+    }
+
+    fn fail(&mut self, session_id: &str, message: String) {
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            slot.starting = false;
+            slot.status = SessionStatus::Error;
+            slot.pending_prompts.clear();
+        }
+        let _ = self.events.send(EngineEvent::Error {
+            session_id: session_id.to_string(),
+            message: message.clone(),
+        });
+        let _ = self.events.send(EngineEvent::Status {
+            session_id: session_id.to_string(),
+            status: SessionStatus::Error,
+            error: Some(message),
+        });
+    }
+
+    fn persist_assistant(&self, session_id: &str, message: Message) {
+        let db = self.db.clone();
+        let tx = self.slot_tx.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            if let Err(message) = store::insert_assistant(db, message).await {
+                let _ = tx.send(SlotEvent::StoreFailed {
+                    session_id: sid,
+                    message: format!("助手消息落库失败：{message}"),
+                });
+            }
+        });
+    }
+
+    // ── 事件派发 ──────────────────────────────────────────────────────────
+
+    fn handle_slot_event(&mut self, event: SlotEvent) {
+        match event {
+            SlotEvent::Ready {
+                session_id,
+                client,
+                acp_session_id,
+                resumed,
+                stream,
+            } => self.on_ready(session_id, client, acp_session_id, resumed, stream),
+            SlotEvent::StartFailed {
+                session_id,
+                message,
+            } => self.fail(&session_id, message),
+            SlotEvent::Stream { session_id, event } => self.on_stream(&session_id, *event),
+            SlotEvent::StreamClosed { session_id } => self.on_stream_closed(&session_id),
+            SlotEvent::PromptDone {
+                session_id,
+                outcome,
+            } => self.on_prompt_done(&session_id, outcome),
+            SlotEvent::PromptFailed {
+                session_id,
+                message,
+            } => self.on_prompt_failed(&session_id, message),
+            SlotEvent::History {
+                session_id,
+                messages,
+            } => {
+                let _ = self.events.send(EngineEvent::History {
+                    session_id,
+                    messages,
+                });
+            }
+            SlotEvent::StoreFailed {
+                session_id,
+                message,
+            } => {
+                let _ = self.events.send(EngineEvent::Notice {
+                    session_id,
+                    message,
+                });
+            }
+        }
+    }
+
+    fn emit_all(&self, events: Vec<EngineEvent>) {
+        for event in events {
+            let _ = self.events.send(event);
+        }
+    }
+
+    // ── 退出 ──────────────────────────────────────────────────────────────
+
+    async fn shutdown_all(&mut self) {
+        let slots = std::mem::take(&mut self.slots);
+        for (session_id, mut slot) in slots {
+            if let Some(stream) = slot.stream_task.take() {
+                stream.abort();
+            }
+            if let Some(client) = slot.client.take() {
+                // `shutdown` 先发 cancel，再关闭 stdin；无论如何，最后一个句柄
+                // drop 时 `AcpClient` 会同步杀掉整个进程组 —— 零孤儿。
+                let _ = tokio::time::timeout(SHUTDOWN_GRACE, client.shutdown()).await;
+            }
+            let _ = self.events.send(EngineEvent::Status {
+                session_id,
+                status: SessionStatus::Idle,
+                error: None,
+            });
+        }
+    }
+}
+
+fn spawn_stream(
+    session_id: String,
+    mut handle: SessionHandle,
+    tx: UnboundedSender<SlotEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = handle.events.recv().await {
+            if tx
+                .send(SlotEvent::Stream {
+                    session_id: session_id.clone(),
+                    event: Box::new(event),
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = tx.send(SlotEvent::StreamClosed { session_id });
+    })
+}
+
+fn summary_of(preset: &AgentPreset) -> AgentSummary {
+    let installed = preset.is_installed();
+    AgentSummary {
+        id: preset.id.clone(),
+        name: preset.name.clone(),
+        description: preset.description.clone(),
+        installed,
+        version: if installed {
+            preset.detect_version(Duration::from_secs(3))
+        } else {
+            None
+        },
+    }
+}
+
+fn plan_entry(entry: &agents_acp::PlanEntry) -> PlanEntryView {
+    PlanEntryView {
+        content: entry.content.clone(),
+        status: match &entry.status {
+            PlanStatus::Completed => "completed",
+            PlanStatus::InProgress => "in_progress",
+            PlanStatus::Pending | PlanStatus::Unknown(_) => "pending",
+        }
+        .to_string(),
+    }
+}
+
+// ── 会话槽 ─────────────────────────────────────────────────────────────────
+
+struct Slot {
+    key: SessionKey,
+    client: Option<AcpClient>,
+    starting: bool,
+    status: SessionStatus,
+    acp_session_id: Option<String>,
+    turn: Option<Turn>,
+    permissions: VecDeque<crate::types::PermissionView>,
+    /// 握手完成前积压的用户输入（通常只有一条）。
+    pending_prompts: VecDeque<String>,
+    stream_task: Option<JoinHandle<()>>,
+}
+
+impl Slot {
+    fn new(key: SessionKey) -> Self {
+        Self {
+            key,
+            client: None,
+            starting: false,
+            status: SessionStatus::Idle,
+            acp_session_id: None,
+            turn: None,
+            permissions: VecDeque::new(),
+            pending_prompts: VecDeque::new(),
+            stream_task: None,
+        }
+    }
+}
+
+struct ToolEntry {
+    view: ToolCallView,
+    started: Instant,
+}
+
+/// 当前回合的累积状态（流式正文、思考、工具、计划、用量）。
+struct Turn {
+    text: String,
+    thought: String,
+    tools: Vec<ToolEntry>,
+    plan: Vec<PlanEntryView>,
+    mode: Option<String>,
+    usage: TurnUsage,
+    stop_reason: String,
+    started: Instant,
+    duration_ms: u64,
+}
+
+impl Turn {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            thought: String::new(),
+            tools: Vec::new(),
+            plan: Vec::new(),
+            mode: None,
+            usage: TurnUsage::default(),
+            stop_reason: String::new(),
+            started: Instant::now(),
+            duration_ms: 0,
+        }
+    }
+
+    fn upsert_tool(&mut self, view: ToolCallView, now: Instant) -> ToolCallView {
+        if let Some(entry) = self.tools.iter_mut().find(|entry| entry.view.id == view.id) {
+            entry.view = view;
+            return entry.view.clone();
+        }
+        self.tools.push(ToolEntry { view, started: now });
+        self.tools
+            .last()
+            .map(|entry| entry.view.clone())
+            .unwrap_or_default()
+    }
+
+    fn apply_update(&mut self, update: &ToolCallUpdate, now: Instant) -> Option<ToolCallView> {
+        let entry = self
+            .tools
+            .iter_mut()
+            .find(|entry| entry.view.id == update.tool_call_id)?;
+        if !apply_tool_update(&mut entry.view, update) {
+            return None;
+        }
+        if entry.view.is_terminal() && entry.view.duration_ms.is_none() {
+            entry.view.duration_ms =
+                Some(now.saturating_duration_since(entry.started).as_millis() as u64);
+        }
+        Some(entry.view.clone())
+    }
+
+    fn finish(&mut self, outcome: &PromptOutcome) {
+        self.stop_reason = outcome.stop_reason.as_str().to_string();
+        if let Some(usage) = outcome.usage {
+            self.usage = TurnUsage::from(usage);
+        }
+        // 引擎自计时兜底：agent 没报时长时用回合起点算。
+        self.duration_ms = if outcome.duration_ms > 0 {
+            outcome.duration_ms
+        } else {
+            self.started.elapsed().as_millis() as u64
+        };
+    }
+
+    fn into_message(self, session_id: &str) -> Message {
+        let mut message = Message::new(session_id, MessageRole::Assistant, self.text);
+        if !self.thought.trim().is_empty() {
+            message.thinking_md = Some(self.thought);
+        }
+        let tools: Vec<ToolCallView> = self.tools.into_iter().map(|entry| entry.view).collect();
+        if !tools.is_empty() {
+            if let Ok(json) = serde_json::to_string(&tools) {
+                message.tool_calls_json = Some(json);
+            }
+        }
+        message.input_tokens = self.usage.input_tokens as i64;
+        message.output_tokens = self.usage.output_tokens as i64;
+        message.cache_read_tokens = self.usage.cache_read_tokens as i64;
+        message
+    }
+}

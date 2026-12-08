@@ -1,0 +1,27 @@
+//! 本地多 Agent 会话引擎。
+//!
+//! 这一层只做三件事：把 ACP 子进程会话收敛成一条命令/事件流、把消息与回合写进
+//! `agents-db`、把退出清理做干净。它不依赖 GPUI：`EngineRuntime` 在独立后台线程里
+//! 跑一个 multi-thread tokio runtime，UI 侧只持有 [`EngineHandle`]（命令发送端 +
+//! 事件接收端），因此任何 GPUI 类型都不会跨线程。
+//!
+//! ```ignore
+//! let engine = EngineRuntime::start(EngineConfig::new(db_path, config_dir)).into_handle();
+//! engine.send(EngineCmd::ListAgents);
+//! // GPUI 侧每个节流周期调用一次：
+//! while let Some(event) = engine.poll() { /* 合并进视图状态 */ }
+//! ```
+
+mod engine;
+mod runtime;
+mod store;
+
+pub mod types;
+
+pub use agents_acp::{AgentPreset, RpcId, StopReason};
+pub use agents_db::SessionStatus;
+pub use runtime::{EngineConfig, EngineHandle, EngineRuntime};
+pub use types::{
+    AgentSummary, CommandView, EngineCmd, EngineEvent, PermissionOptionView, PermissionView,
+    PlanEntryView, SessionKey, StoredMessage, ToolCallView, ToolDiff, TurnUsage,
+};

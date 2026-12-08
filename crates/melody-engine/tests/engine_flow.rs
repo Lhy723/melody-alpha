@@ -1,0 +1,420 @@
+//! 引擎端到端测试：假 ACP 子进程跑完整链路。
+//!
+//! 覆盖：懒启动 → 流式正文/思考 → 工具卡（含 diff）→ 内联审批放行 → 落库 →
+//! 重启后从数据库恢复 → 停止回合 → 退出零孤儿进程。
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use agents_db::{Db, MessageRepo, SessionRepo, WorkspaceRepo};
+use agents_db::{Session, Workspace};
+use melody_engine::{
+    AgentPreset, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime, SessionKey,
+    SessionStatus, ToolCallView,
+};
+
+const DEADLINE: Duration = Duration::from_secs(20);
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    db_path: PathBuf,
+    config_dir: PathBuf,
+    session_id: String,
+    workspace: PathBuf,
+    pid_file: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("agents.db");
+    let config_dir = dir.path().join("config");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let db = Db::open(&db_path).unwrap();
+    db.migrate().unwrap();
+    let workspace_row = Workspace::new("melody", workspace.to_string_lossy());
+    WorkspaceRepo::new(db.clone())
+        .insert(&workspace_row)
+        .unwrap();
+    let session = Session::new(workspace_row.id.clone(), "fake", "M1b 测试会话");
+    SessionRepo::new(db.clone()).insert(&session).unwrap();
+    Fixture {
+        pid_file: dir.path().join("fake-agent.pid"),
+        _dir: dir,
+        db_path,
+        config_dir,
+        session_id: session.id,
+        workspace,
+    }
+}
+
+fn preset(fixture: &Fixture) -> AgentPreset {
+    AgentPreset {
+        id: "fake".to_string(),
+        name: "Fake Agent".to_string(),
+        description: "测试用假 ACP Agent".to_string(),
+        command: env!("CARGO_BIN_EXE_fake_agent").to_string(),
+        args: vec![
+            "--pid-file".to_string(),
+            fixture.pid_file.to_string_lossy().to_string(),
+        ],
+        env: Default::default(),
+        distribution: agents_acp::Distribution::binary(env!("CARGO_BIN_EXE_fake_agent")),
+        website: String::new(),
+        docs_url: String::new(),
+    }
+}
+
+fn start(fixture: &Fixture) -> EngineHandle {
+    EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset(fixture)]),
+    )
+    .into_handle()
+}
+
+fn key(fixture: &Fixture) -> SessionKey {
+    SessionKey {
+        session_id: fixture.session_id.clone(),
+        workspace: fixture.workspace.clone(),
+        agent_id: "fake".to_string(),
+        acp_session_id: None,
+        model: None,
+        mode: None,
+    }
+}
+
+/// 一直拉事件直到 `done` 返回 true（或超时 panic），返回全部事件。
+fn drive(
+    engine: &mut EngineHandle,
+    deadline: Duration,
+    mut on_event: impl FnMut(&EngineEvent, &EngineHandle),
+    mut done: impl FnMut(&[EngineEvent]) -> bool,
+) -> Vec<EngineEvent> {
+    let mut events = Vec::new();
+    let limit = Instant::now() + deadline;
+    while Instant::now() < limit {
+        while let Some(event) = engine.poll() {
+            on_event(&event, engine);
+            events.push(event);
+        }
+        if done(&events) {
+            return events;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("等待引擎事件超时；已收到 {events:#?}");
+}
+
+fn saw_turn_finished(events: &[EngineEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::TurnFinished { .. }))
+}
+
+fn stop_reason(events: &[EngineEvent]) -> String {
+    events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::TurnFinished { stop_reason, .. } => Some(stop_reason.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn assistant_tools(db_path: &Path, session_id: &str) -> Vec<ToolCallView> {
+    let db = Db::open(db_path).unwrap();
+    let messages = MessageRepo::new(db).list_recent(session_id, 50).unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message.role == agents_db::MessageRole::Assistant)
+        .unwrap();
+    assistant
+        .tool_calls_json
+        .as_deref()
+        .map(|json| serde_json::from_str::<Vec<ToolCallView>>(json).unwrap())
+        .unwrap_or_default()
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+            .unwrap_or(false)
+    }
+}
+
+fn wait_for_pid(path: &Path) -> u32 {
+    let limit = Instant::now() + DEADLINE;
+    while Instant::now() < limit {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("假 Agent 没有写出 pid 文件");
+}
+
+fn wait_dead(pid: u32) -> bool {
+    let limit = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < limit {
+        if !process_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn streams_tools_permission_persists_and_recovers() {
+    let fixture = fixture();
+    let mut engine = start(&fixture);
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "帮我改一下入口".to_string(),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                let allow = permission
+                    .options
+                    .iter()
+                    .find(|option| option.option_id == "allow-once")
+                    .unwrap();
+                assert_eq!(allow.scope, "本次");
+                assert!(allow.allow);
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: allow.option_id.clone(),
+                });
+            }
+        },
+        saw_turn_finished,
+    );
+
+    // 流式正文与思考都在。
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::Delta { thought: true, text, .. } if text.contains("先读")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::Delta { thought: false, text, .. } if text.contains("你好")
+    )));
+    // 审批卡片：标题、路径、diff、队列位置、作用域标签。
+    let permission = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Permission { permission, .. } => Some(permission),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(permission.title, "写入 src/main.rs");
+    assert_eq!(permission.paths, vec!["src/main.rs".to_string()]);
+    assert_eq!(permission.diffs.len(), 1);
+    assert!(permission.diffs[0].new.contains("println"));
+    assert_eq!(permission.queue, 1);
+    assert_eq!(permission.options.len(), 3);
+    // 工具卡进入终态并带上输出。
+    let completed = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::Tool { tool, .. } => Some(tool),
+            _ => None,
+        })
+        .find(|tool| tool.status == "completed")
+        .unwrap();
+    assert_eq!(completed.kind, "edit");
+    assert!(completed
+        .output
+        .as_deref()
+        .unwrap_or_default()
+        .contains("42"));
+    // 终态用量来自 prompt 响应。
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::TurnFinished { usage, .. } => Some(usage),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(usage.input_tokens, 12);
+    assert_eq!(usage.output_tokens, 34);
+    assert_eq!(stop_reason(&events), "end_turn");
+
+    // 落库：用户消息 + 助手消息（思考 / 工具 / 用量）。
+    let db = Db::open(&fixture.db_path).unwrap();
+    let messages = {
+        let limit = Instant::now() + DEADLINE;
+        loop {
+            let messages = MessageRepo::new(db.clone())
+                .list_recent(&fixture.session_id, 50)
+                .unwrap();
+            if messages.len() >= 2 || Instant::now() >= limit {
+                break messages;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, agents_db::MessageRole::User);
+    assert_eq!(messages[0].content_md, "帮我改一下入口");
+    let assistant = &messages[1];
+    assert_eq!(assistant.role, agents_db::MessageRole::Assistant);
+    assert!(assistant.content_md.contains("已写入"));
+    assert!(assistant
+        .thinking_md
+        .as_deref()
+        .unwrap_or_default()
+        .contains("先读"));
+    assert_eq!(assistant.output_tokens, 34);
+    let tools = assistant_tools(&fixture.db_path, &fixture.session_id);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].status, "completed");
+    // ACP 会话 id 已回写，重启可续接。
+    let stored = SessionRepo::new(db.clone())
+        .get(&fixture.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.acp_session_id.as_deref(), Some("fake-session"));
+
+    let pid = wait_for_pid(&fixture.pid_file);
+    engine.shutdown_all();
+    drop(engine);
+    assert!(wait_dead(pid), "退出后假 Agent 仍存活：{pid}");
+
+    // 重启：只读历史，不拉子进程。
+    let mut revived = start(&fixture);
+    revived.send(EngineCmd::LoadHistory {
+        session_id: fixture.session_id.clone(),
+    });
+    let history = drive(
+        &mut revived,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::History { .. }))
+        },
+    );
+    let messages = history
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::History { messages, .. } => Some(messages),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].is_user());
+    assert_eq!(messages[1].tools.len(), 1);
+    assert_eq!(messages[1].output_tokens, 34);
+    revived.shutdown_all();
+}
+
+#[test]
+fn cancel_turn_and_shutdown_leave_no_orphan() {
+    let fixture = fixture();
+    // 让假 Agent 进入「挂起等取消」脚本。
+    let mut preset = preset(&fixture);
+    preset
+        .env
+        .insert("FAKE_AGENT_SCRIPT".to_string(), "hold".to_string());
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset]),
+    )
+    .into_handle();
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "开始".to_string(),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Delta { .. }))
+        },
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::Status {
+            status: SessionStatus::Running,
+            ..
+        }
+    )));
+    let pid = wait_for_pid(&fixture.pid_file);
+
+    engine.send(EngineCmd::CancelTurn {
+        session_id: fixture.session_id.clone(),
+    });
+    let events = drive(&mut engine, DEADLINE, |_, _| {}, saw_turn_finished);
+    assert_eq!(stop_reason(&events), "cancelled");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::Status {
+            status: SessionStatus::Idle,
+            ..
+        }
+    )));
+
+    // 再发一轮后立刻退出：即使回合正在跑，也必须零孤儿。
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "再来一次".to_string(),
+    });
+    drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Delta { .. }))
+        },
+    );
+    engine.shutdown_all();
+    drop(engine);
+    assert!(wait_dead(pid), "退出后假 Agent 仍存活：{pid}");
+    // 历史里两轮都有记录（第二轮是取消前的部分内容）。
+    let db = Db::open(&fixture.db_path).unwrap();
+    let limit = Instant::now() + DEADLINE;
+    let mut count = 0;
+    while Instant::now() < limit {
+        count = MessageRepo::new(db.clone())
+            .count(&fixture.session_id)
+            .unwrap();
+        if count >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(count >= 2, "取消的回合没有落库：{count}");
+}
