@@ -84,6 +84,82 @@ pub(super) struct OpenDoc {
     pub truncated: bool,
 }
 
+/// 某个标签未保存的编辑缓冲。
+#[derive(Clone, Debug)]
+pub(super) struct DirtyBuffer {
+    /// 未保存正文。
+    pub content: String,
+    /// 是否可编辑。
+    pub editable: bool,
+    /// 是否被截断（只读）。
+    pub truncated: bool,
+}
+
+/// 按 `(工作区根, 文件绝对路径)` 保存未保存编辑。
+///
+/// 键带上工作区根：切换工作区时缓冲不被清空，切回后重新打开同一文件
+/// 直接恢复未保存内容，而不是被磁盘内容覆盖。
+#[derive(Default)]
+pub(super) struct DirtyBufferStore {
+    entries: HashMap<(PathBuf, PathBuf), DirtyBuffer>,
+}
+
+impl DirtyBufferStore {
+    fn put(&mut self, root: &Path, path: &Path, buffer: DirtyBuffer) {
+        self.entries
+            .insert((root.to_path_buf(), path.to_path_buf()), buffer);
+    }
+
+    fn get(&self, root: &Path, path: &Path) -> Option<&DirtyBuffer> {
+        self.entries.get(&(root.to_path_buf(), path.to_path_buf()))
+    }
+
+    fn contains(&self, root: &Path, path: &Path) -> bool {
+        self.get(root, path).is_some()
+    }
+
+    fn remove(&mut self, root: &Path, path: &Path) -> Option<DirtyBuffer> {
+        self.entries
+            .remove(&(root.to_path_buf(), path.to_path_buf()))
+    }
+
+    /// 删除任意工作区下指向同一文件的缓冲（保存完成时用，避免切工作区竞态）。
+    fn remove_matching_path(&mut self, path: &Path) {
+        self.entries.retain(|(_, buffered), _| buffered != path);
+    }
+}
+
+/// 合并磁盘读回结果与未保存缓冲：有缓冲时缓冲优先（`true` 表示恢复的是脏内容）。
+fn reconcile_opened_file(
+    buffers: &DirtyBufferStore,
+    root: &Path,
+    path: &Path,
+    content: String,
+    editable: bool,
+    truncated: bool,
+) -> (OpenDoc, bool) {
+    match buffers.get(root, path) {
+        Some(buffer) => (
+            OpenDoc {
+                path: path.to_path_buf(),
+                content: buffer.content.clone(),
+                editable: buffer.editable,
+                truncated: buffer.truncated,
+            },
+            true,
+        ),
+        None => (
+            OpenDoc {
+                path: path.to_path_buf(),
+                content,
+                editable,
+                truncated,
+            },
+            false,
+        ),
+    }
+}
+
 /// 单文件 diff 预览。
 #[derive(Clone, Debug)]
 pub(super) struct DiffPreview {
@@ -104,6 +180,8 @@ pub(super) enum ConfirmAction {
     Discard(String),
     /// 删除 Worktree。
     RemoveWorktree(String),
+    /// 关闭有未保存修改的标签。
+    CloseTab(PathBuf),
 }
 
 /// 右栏面板状态。
@@ -134,6 +212,8 @@ pub(super) struct ContextPanel {
     pub editor: Entity<TextareaState>,
     /// 编辑内容是否偏离磁盘内容。
     pub dirty: bool,
+    /// 各标签未保存的编辑缓冲（跨标签、跨工作区保留）。
+    pub dirty_buffers: DirtyBufferStore,
     /// Git 状态快照。
     pub git: Option<GitStatusView>,
     /// Git 仓库根（面板根）。
@@ -261,6 +341,7 @@ impl ContextPanel {
             editing: false,
             editor,
             dirty: false,
+            dirty_buffers: DirtyBufferStore::default(),
             git: None,
             git_root: None,
             branches: Vec::new(),
@@ -285,7 +366,8 @@ impl ContextPanel {
         }
     }
 
-    /// 换工作区时清空全部缓存（文件树、git、文档都只属于一个仓库）。
+    /// 换工作区时清空当前文档/树/Git 缓存；未保存编辑留在 `dirty_buffers`，
+    /// 切回该工作区重新打开同一文件时恢复。
     pub(super) fn reset(&mut self, root: &Path) {
         self.nodes.clear();
         self.expanded.clear();
@@ -396,6 +478,7 @@ impl WorkbenchView {
             return;
         };
         if self.context_panel.root.as_deref() != Some(root.as_path()) {
+            self.stash_active_buffer(cx);
             self.context_panel.reset(&root);
         }
         if self.context_panel.initialized {
@@ -455,6 +538,7 @@ impl WorkbenchView {
                 ..
             } => {
                 let path = PathBuf::from(path);
+                self.stash_active_buffer(cx);
                 let relative = self
                     .context_panel
                     .root
@@ -473,14 +557,18 @@ impl WorkbenchView {
                     .iter()
                     .position(|tab| tab.path == path)
                     .unwrap_or(0);
-                self.context_panel.doc = Some(OpenDoc {
-                    path: path.clone(),
+                let root = self.context_panel.root.clone().unwrap_or_default();
+                let (doc, restored) = reconcile_opened_file(
+                    &self.context_panel.dirty_buffers,
+                    &root,
+                    &path,
                     content,
                     editable,
                     truncated,
-                });
-                self.context_panel.editing = false;
-                self.context_panel.dirty = false;
+                );
+                self.context_panel.doc = Some(doc);
+                self.context_panel.editing = restored;
+                self.context_panel.dirty = restored;
                 self.context_panel.editor_target = Some(path);
             }
             FsOutcome::FileSaved { path } => {
@@ -488,9 +576,9 @@ impl WorkbenchView {
                     if doc.path.as_path() == Path::new(&path) {
                         doc.content = self.context_panel.editor.read(cx).value().to_string();
                     }
+                    self.context_panel.dirty = false;
+                    self.context_panel.editing = false;
                 }
-                self.context_panel.dirty = false;
-                self.context_panel.editing = false;
             }
             FsOutcome::Created { .. } | FsOutcome::Renamed { .. } | FsOutcome::Deleted { .. } => {
                 self.context_panel.name_mode = None;
@@ -627,6 +715,112 @@ impl WorkbenchView {
         cx.notify();
     }
 
+    /// 把当前标签的未保存文本存进按 `(工作区根, 路径)` 索引的缓冲。
+    fn stash_active_buffer(&mut self, cx: &Context<Self>) {
+        if !self.context_panel.dirty {
+            return;
+        }
+        let (Some(doc), Some(root)) = (
+            self.context_panel.doc.as_ref(),
+            self.context_panel.root.clone(),
+        ) else {
+            return;
+        };
+        let content = self.context_panel.editor.read(cx).value().to_string();
+        self.context_panel.dirty_buffers.put(
+            &root,
+            &doc.path,
+            DirtyBuffer {
+                content,
+                editable: doc.editable,
+                truncated: doc.truncated,
+            },
+        );
+    }
+
+    /// 切到某个标签：先留存当前未保存文本，再优先恢复目标标签的脏缓冲。
+    fn select_context_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.context_panel.tabs.len() || index == self.context_panel.active_tab {
+            return;
+        }
+        self.stash_active_buffer(cx);
+        let path = self.context_panel.tabs[index].path.clone();
+        self.context_panel.active_tab = index;
+        self.activate_tab_path(path, cx);
+    }
+
+    /// 打开一个标签的正文：有脏缓冲直接恢复，否则向引擎请求磁盘内容。
+    fn activate_tab_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(root) = self.context_panel.root.clone() else {
+            return;
+        };
+        if let Some(buffer) = self.context_panel.dirty_buffers.get(&root, &path).cloned() {
+            self.context_panel.doc = Some(OpenDoc {
+                path: path.clone(),
+                content: buffer.content,
+                editable: buffer.editable,
+                truncated: buffer.truncated,
+            });
+            self.context_panel.editing = true;
+            self.context_panel.dirty = true;
+            self.context_panel.editor_target = Some(path);
+            cx.notify();
+            return;
+        }
+        self.context_panel.doc = None;
+        self.context_panel.editing = false;
+        self.context_panel.dirty = false;
+        self.send_panel_cmd(EngineCmd::Workspace(WorkspaceCmd::ReadFile {
+            root,
+            path: path.to_string_lossy().into_owned(),
+        }));
+        cx.notify();
+    }
+
+    /// 关闭标签：有未保存修改时先走行内二次确认。
+    fn request_close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.context_panel.tabs.get(index).cloned() else {
+            return;
+        };
+        self.stash_active_buffer(cx);
+        let Some(root) = self.context_panel.root.clone() else {
+            return;
+        };
+        let dirty = (index == self.context_panel.active_tab && self.context_panel.dirty)
+            || self.context_panel.dirty_buffers.contains(&root, &tab.path);
+        if dirty {
+            self.context_panel.confirm = Some(ConfirmAction::CloseTab(tab.path));
+            cx.notify();
+            return;
+        }
+        self.close_context_tab(index, cx);
+    }
+
+    /// 真正关闭标签并清掉它的脏缓冲。
+    fn close_context_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.context_panel.tabs.get(index).cloned() else {
+            return;
+        };
+        if let Some(root) = self.context_panel.root.clone() {
+            self.context_panel.dirty_buffers.remove(&root, &tab.path);
+        }
+        self.context_panel.tabs.remove(index);
+        self.context_panel.confirm = None;
+        self.context_panel.doc = None;
+        self.context_panel.editing = false;
+        self.context_panel.dirty = false;
+        self.context_panel.editor_target = None;
+        if self.context_panel.tabs.is_empty() {
+            self.context_panel.active_tab = 0;
+        } else {
+            let next = index.min(self.context_panel.tabs.len() - 1);
+            self.context_panel.active_tab = next;
+            let path = self.context_panel.tabs[next].path.clone();
+            self.activate_tab_path(path, cx);
+        }
+        cx.notify();
+    }
+
     /// 右栏整体：32px 分页条 + 内容区。
     pub(super) fn render_context_panel(
         &mut self,
@@ -639,6 +833,7 @@ impl WorkbenchView {
             return div().into_any_element();
         };
         if self.context_panel.root.as_deref() != Some(root.as_path()) {
+            self.stash_active_buffer(cx);
             self.context_panel.reset(&root);
             self.context_panel.initialized = false;
             self.ensure_context_panel_loaded(cx);
@@ -657,7 +852,7 @@ impl WorkbenchView {
         let width = self.context_panel_width(cx);
         let body = match self.context_panel.tab {
             ContextTab::Files => self.render_files_tab(weak, &root, &palette, cx),
-            ContextTab::Code => self.render_code_tab(weak, window, &palette, cx),
+            ContextTab::Code => self.render_code_tab(weak, window, &root, &palette),
             ContextTab::Git => self.render_git_tab(weak, &root, window, &palette, cx),
         };
         let tabs = ContextTab::ALL.into_iter().map(|tab| {
@@ -862,7 +1057,7 @@ impl WorkbenchView {
             );
         }
 
-        let inline = self.render_name_input(weak, root, palette, cx);
+        let inline = self.render_name_input(weak, root, palette);
         let confirm = self.render_confirm_bar(weak, root, palette);
         let error = self.context_panel.error.clone().map(|text| {
             div()
@@ -906,7 +1101,6 @@ impl WorkbenchView {
         weak: &WeakEntity<Self>,
         root: &Path,
         palette: &TokenPalette,
-        _cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let mode = self.context_panel.name_mode.clone()?;
         let root = root.to_path_buf();
@@ -1054,7 +1248,7 @@ impl WorkbenchView {
                             let confirm = confirm.clone();
                             let root = root.clone();
                             let _ = weak_ok.update(cx, |view, cx| {
-                                view.commit_confirm(&confirm, &root);
+                                view.commit_confirm(&confirm, &root, cx);
                                 cx.notify();
                             });
                         }),
@@ -1076,7 +1270,7 @@ impl WorkbenchView {
     }
 
     /// 执行确认后的破坏性操作。
-    fn commit_confirm(&mut self, confirm: &ConfirmAction, root: &Path) {
+    fn commit_confirm(&mut self, confirm: &ConfirmAction, root: &Path, cx: &mut Context<Self>) {
         self.context_panel.confirm = None;
         match confirm {
             ConfirmAction::Delete(path) => {
@@ -1097,6 +1291,16 @@ impl WorkbenchView {
                     path: PathBuf::from(path),
                 }));
             }
+            ConfirmAction::CloseTab(path) => {
+                let index = self
+                    .context_panel
+                    .tabs
+                    .iter()
+                    .position(|tab| &tab.path == path);
+                if let Some(index) = index {
+                    self.close_context_tab(index, cx);
+                }
+            }
         }
     }
 
@@ -1105,8 +1309,8 @@ impl WorkbenchView {
         &mut self,
         weak: &WeakEntity<Self>,
         window: &mut Window,
+        root: &Path,
         palette: &TokenPalette,
-        _cx: &mut Context<Self>,
     ) -> AnyElement {
         let tabs = self
             .context_panel
@@ -1115,8 +1319,14 @@ impl WorkbenchView {
             .enumerate()
             .map(|(index, tab)| {
                 let active = index == self.context_panel.active_tab;
+                let dirty = self.context_panel.dirty_buffers.contains(root, &tab.path)
+                    || (active && self.context_panel.dirty);
+                let label = if dirty {
+                    format!("{} *", tab.relative)
+                } else {
+                    tab.relative.clone()
+                };
                 let weak = weak.clone();
-                let path = tab.path.clone();
                 h_flex()
                     .id(SharedString::from(format!("wb-code-tab-{index}")))
                     .h(px(26.))
@@ -1130,22 +1340,10 @@ impl WorkbenchView {
                     .when(active, |el| el.bg(palette.primary.alpha(0.12)))
                     .when(!active, |el| el.text_color(palette.muted))
                     .hover(|style| style.text_color(palette.foreground))
-                    .child(tab.relative.clone())
+                    .child(label)
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let path = path.clone();
                         let _ = weak.update(cx, |view, cx| {
-                            view.context_panel.active_tab = index;
-                            view.context_panel.editing = false;
-                            view.context_panel.dirty = false;
-                            view.context_panel.doc = None;
-                            let Some(root) = panel_root(view) else {
-                                return;
-                            };
-                            view.send_panel_cmd(EngineCmd::Workspace(WorkspaceCmd::ReadFile {
-                                root,
-                                path: path.to_string_lossy().into_owned(),
-                            }));
-                            cx.notify();
+                            view.select_context_tab(index, cx);
                         });
                     })
                     .into_any_element()
@@ -1161,22 +1359,13 @@ impl WorkbenchView {
                     MouseButton::Left,
                     move |_, _, cx| {
                         let _ = weak.update(cx, |view, cx| {
-                            if index < view.context_panel.tabs.len() {
-                                view.context_panel.tabs.remove(index);
-                            }
-                            view.context_panel.doc = None;
-                            view.context_panel.editing = false;
-                            view.context_panel.dirty = false;
-                            let next = view.context_panel.tabs.len().saturating_sub(1);
-                            view.context_panel.active_tab = index
-                                .min(next)
-                                .min(view.context_panel.tabs.len().saturating_sub(1));
-                            cx.notify();
+                            view.request_close_tab(index, cx);
                         });
                     },
                 ),
             )
         };
+        let confirm = self.render_confirm_bar(weak, root, palette);
         let strip = h_flex()
             .id("wb-code-tab-strip")
             .w_full()
@@ -1194,6 +1383,7 @@ impl WorkbenchView {
                 .h_full()
                 .min_w_0()
                 .child(strip)
+                .children(confirm)
                 .child(
                     div()
                         .flex_1()
@@ -1283,6 +1473,7 @@ impl WorkbenchView {
             .h_full()
             .min_w_0()
             .child(strip)
+            .children(confirm)
             .child(toolbar)
             .children(note)
             .child(div().flex_1().min_h_0().min_w_0().w_full().child(body))
@@ -2274,4 +2465,73 @@ fn centered_hint(text: &str, palette: &TokenPalette) -> AnyElement {
         .text_color(palette.muted.alpha(0.7))
         .child(text.to_string())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reconcile_opened_file, DirtyBuffer, DirtyBufferStore};
+    use std::path::PathBuf;
+
+    #[test]
+    fn unsaved_buffer_survives_tab_switch_and_file_reload() {
+        let root = PathBuf::from("/tmp/workspace");
+        let path = root.join("src/main.rs");
+        let mut buffers = DirtyBufferStore::default();
+
+        // 切走当前标签：未保存文本进缓冲。
+        buffers.put(
+            &root,
+            &path,
+            DirtyBuffer {
+                content: "fn edited() {}".to_string(),
+                editable: true,
+                truncated: false,
+            },
+        );
+
+        // FileOpened 带着旧磁盘内容回来，不得覆盖脏缓冲。
+        let (doc, restored) = reconcile_opened_file(
+            &buffers,
+            &root,
+            &path,
+            "fn disk() {}".to_string(),
+            true,
+            false,
+        );
+        assert!(restored);
+        assert_eq!(doc.content, "fn edited() {}");
+
+        // 确认放弃（关闭脏标签）后清缓冲，再读磁盘恢复真实内容。
+        buffers.remove(&root, &path);
+        let (doc, restored) = reconcile_opened_file(
+            &buffers,
+            &root,
+            &path,
+            "fn disk() {}".to_string(),
+            true,
+            false,
+        );
+        assert!(!restored);
+        assert_eq!(doc.content, "fn disk() {}");
+    }
+
+    #[test]
+    fn buffers_are_scoped_to_workspace_root() {
+        let first = PathBuf::from("/tmp/first");
+        let second = PathBuf::from("/tmp/second");
+        let relative = PathBuf::from("README.md");
+        let mut buffers = DirtyBufferStore::default();
+        buffers.put(
+            &first,
+            &first.join(&relative),
+            DirtyBuffer {
+                content: "first".to_string(),
+                editable: true,
+                truncated: false,
+            },
+        );
+
+        assert!(buffers.contains(&first, &first.join(&relative)));
+        assert!(!buffers.contains(&second, &second.join(&relative)));
+    }
 }

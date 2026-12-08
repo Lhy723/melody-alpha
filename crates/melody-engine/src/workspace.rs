@@ -174,10 +174,15 @@ fn write_file(root: &Path, path: &str, contents: &str) -> Result<FsOutcome> {
             .unwrap_or_default()
     );
     let temp = parent.join(format!(".{name}.melody-{unique}.tmp"));
+    // 目标已存在时继承原权限：`scripts/*.sh` 保存后仍保留 +x。
+    let permissions = fs::metadata(&file_path).ok().map(|meta| meta.permissions());
     let write = || -> std::io::Result<()> {
         let mut file = File::create(&temp)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
+        if let Some(permissions) = permissions.clone() {
+            fs::set_permissions(&temp, permissions)?;
+        }
         fs::rename(&temp, &file_path)
     };
     if let Err(error) = write() {
@@ -298,7 +303,8 @@ fn reveal_in_file_manager(root: &Path, path: &str) -> Result<FsOutcome> {
 }
 
 /// 校验并归一化一条工作区路径，返回 `(归一化根, 归一化目标)`。
-fn guard(root: &Path, path: &str, action: &str) -> Result<(PathBuf, PathBuf)> {
+/// 对其他模块（如 Diff 预览读取未跟踪文件）同样可作为越界 guard 复用。
+pub(crate) fn guard(root: &Path, path: &str, action: &str) -> Result<(PathBuf, PathBuf)> {
     let root = normalize_absolute(root, action)?;
     let raw = Path::new(path.trim());
     let joined = if raw.as_os_str().is_empty() {
@@ -451,6 +457,25 @@ mod tests {
         assert!(root.join("notes/b.md").exists());
         delete_entry(&root, "notes/b.md")?;
         assert!(!root.join("notes/b.md").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_preserves_executable_mode() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root)?;
+        let script = root.join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho old\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        write_file(&root, "run.sh", "#!/bin/sh\necho new\n")?;
+        let mode = fs::metadata(&script)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(fs::read_to_string(&script)?, "#!/bin/sh\necho new\n");
         Ok(())
     }
 }
