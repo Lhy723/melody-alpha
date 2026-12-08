@@ -18,6 +18,7 @@ set -euo pipefail
 APP_NAME="Melody Alpha"
 BUNDLE_ID="dev.melody.alpha"
 EXECUTABLE_NAME="melody-app"
+BRIDGE_EXECUTABLE_NAME="melody-mcp-bridge"
 BUNDLE_VERSION="1"
 MIN_MACOS_VERSION="13.0"
 # 更新服务占位键：真实发布时替换为线上 Appcast 地址与 EdDSA 公钥。
@@ -69,17 +70,22 @@ if [[ -z "${SHORT_VERSION}" ]]; then
 fi
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-    echo "==> 构建 melody-app（${PROFILE}）"
+    echo "==> 构建 melody-app 与 melody-mcp-bridge（${PROFILE}）"
     if [[ "${PROFILE}" == "release" ]]; then
-        cargo build --release -p melody-app
+        cargo build --release -p melody-app -p melody-mcp-bridge
     else
-        cargo build -p melody-app
+        cargo build -p melody-app -p melody-mcp-bridge
     fi
 fi
 
 BIN_PATH="${TARGET_DIR}/${PROFILE}/${EXECUTABLE_NAME}"
+BRIDGE_BIN_PATH="${TARGET_DIR}/${PROFILE}/${BRIDGE_EXECUTABLE_NAME}"
 if [[ ! -x "${BIN_PATH}" ]]; then
     echo "错误：找不到可执行文件 ${BIN_PATH}（先去掉 --skip-build 重新构建）" >&2
+    exit 1
+fi
+if [[ ! -x "${BRIDGE_BIN_PATH}" ]]; then
+    echo "错误：找不到 MCP 桥可执行文件 ${BRIDGE_BIN_PATH}（先去掉 --skip-build 重新构建）" >&2
     exit 1
 fi
 
@@ -87,7 +93,8 @@ echo "==> 组装 ${APP_NAME}.app"
 rm -rf "${APP_DIR}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${EXECUTABLE_NAME}"
-chmod +x "${MACOS_DIR}/${EXECUTABLE_NAME}"
+cp "${BRIDGE_BIN_PATH}" "${MACOS_DIR}/${BRIDGE_EXECUTABLE_NAME}"
+chmod +x "${MACOS_DIR}/${EXECUTABLE_NAME}" "${MACOS_DIR}/${BRIDGE_EXECUTABLE_NAME}"
 
 # Mock 更新 Feed：packaged .app 里也能通过「关于 → 检查更新」演示完整状态机。
 if [[ -f "${ROOT_DIR}/assets/mock-appcast.json" ]]; then
@@ -161,8 +168,10 @@ if [[ -f "${ICON_SOURCE}" ]]; then
     rm -rf "$(dirname "${ICONSET_DIR}")"
 fi
 
-echo "==> ad-hoc 签名（UNUserNotificationCenter 的签名门槛）"
+echo "==> ad-hoc 签名（先签 MCP 桥，再签整个 .app）"
+codesign --force --sign - "${MACOS_DIR}/${BRIDGE_EXECUTABLE_NAME}"
 codesign --force --deep --sign - "${APP_DIR}"
+codesign --verify --strict --verbose=2 "${MACOS_DIR}/${BRIDGE_EXECUTABLE_NAME}"
 codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 
 echo "==> 校验 Info.plist 关键键值"
@@ -175,9 +184,11 @@ done
 APP_SIZE="$(du -sh "${APP_DIR}" | cut -f1)"
 APP_SIZE_KB="$(du -sk "${APP_DIR}" | cut -f1)"
 APP_BIN_BYTES="$(stat -f%z "${MACOS_DIR}/${EXECUTABLE_NAME}")"
+BRIDGE_BIN_BYTES="$(stat -f%z "${MACOS_DIR}/${BRIDGE_EXECUTABLE_NAME}")"
 echo
 echo "✅ 打包完成：${APP_DIR}（${APP_SIZE} / ${APP_SIZE_KB} KB，${PROFILE} 构建）"
 echo "   可执行文件：${APP_BIN_BYTES} bytes"
+echo "   MCP 桥：${BRIDGE_BIN_BYTES} bytes"
 echo "   体积与空闲内存基线：./scripts/measure-macos-app.sh"
 echo "   启动命令：open \"${APP_DIR}\""
 echo "   注意：首次启动请在「系统设置 → 隐私与安全性」允许本机 ad-hoc 签名的应用。"

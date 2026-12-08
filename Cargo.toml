@@ -13,6 +13,8 @@ members = [
     "crates/agents-git",
     # M1b：多本地 Agent 会话引擎（依赖 agents-acp / agents-db，不引入 runtime/git）。
     "crates/melody-engine",
+    # M1c：Plugin Bus ↔ MCP 自动桥接（宿主 Server + stdio 透明转发）。
+    "crates/melody-mcp-bridge",
 ]
 # 示范插件是**独立工作区**（`plugins/`）：它们只编译到 `wasm32-unknown-unknown`，
 # 宿主的 fmt / clippy / test 不应该把它们编进本机目标。

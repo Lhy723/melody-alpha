@@ -850,6 +850,7 @@ impl PluginHubView {
         let badges = permission_badges_with_risk(&plugin.manifest.permissions);
         let control = self.center.clone();
         let tier = plugin.manifest.runtime_tier;
+        let mcp_exposed = self.center.read(cx).is_mcp_exposed(plugin.id(), cx);
 
         let mut card = v_flex()
             .w_full()
@@ -970,6 +971,31 @@ impl PluginHubView {
                                         });
                                     }
                                 }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("hub-mcp-{}", plugin.id())))
+                                    .ghost()
+                                    .small()
+                                    .label(if mcp_exposed {
+                                        "MCP 已暴露"
+                                    } else {
+                                        "MCP 未暴露"
+                                    })
+                                    .tooltip("允许 Agent 通过 MCP 调用此插件的能力")
+                                    .when(!enabled, |this| this.disabled(true))
+                                    .on_click({
+                                        let control = control.clone();
+                                        let plugin_id = plugin_id.clone();
+                                        move |_, _, cx| {
+                                            control.update(cx, |center, cx| {
+                                                center.set_plugin_mcp_exposed(
+                                                    &plugin_id,
+                                                    !mcp_exposed,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }),
                             )
                             .child(
                                 Switch::new(SharedString::from(format!(

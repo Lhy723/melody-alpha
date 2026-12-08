@@ -26,6 +26,10 @@ pub struct EngineConfig {
     pub config_dir: PathBuf,
     /// 额外注册的 Agent 预设（自定义 Agent / 测试用的假 Agent）。
     pub extra_agents: Vec<agents_acp::AgentPreset>,
+    /// 已启动的 MCP 桥；`None` 时 ACP 会话不注入 `mcpServers`。
+    pub mcp_bridge: Option<Arc<melody_mcp_bridge::McpBridge>>,
+    /// 显式指定桥二进制路径（测试用）；`None` 时探测当前可执行文件同目录。
+    pub mcp_bridge_command: Option<PathBuf>,
 }
 
 impl EngineConfig {
@@ -35,12 +39,26 @@ impl EngineConfig {
             db_path: db_path.into(),
             config_dir: config_dir.into(),
             extra_agents: Vec::new(),
+            mcp_bridge: None,
+            mcp_bridge_command: None,
         }
     }
 
     /// 追加自定义预设。
     pub fn with_agents(mut self, agents: Vec<agents_acp::AgentPreset>) -> Self {
         self.extra_agents = agents;
+        self
+    }
+
+    /// 接入全局 MCP 桥（ACP 会话自动注入 stdio bridge）。
+    pub fn with_mcp_bridge(mut self, bridge: Arc<melody_mcp_bridge::McpBridge>) -> Self {
+        self.mcp_bridge = Some(bridge);
+        self
+    }
+
+    /// 指定桥二进制路径（打包 / 测试）；不调用时自动探测可执行文件同目录。
+    pub fn with_mcp_bridge_command(mut self, command: impl Into<PathBuf>) -> Self {
+        self.mcp_bridge_command = Some(command.into());
         self
     }
 }
@@ -140,8 +158,14 @@ fn run_engine(
     runtime.block_on(async move {
         match open_db(&config.db_path).await {
             Ok(db) => {
-                let (engine, slot_rx) =
-                    Engine::new(db, config.config_dir, config.extra_agents, events);
+                let (engine, slot_rx) = Engine::new(
+                    db,
+                    config.config_dir,
+                    config.extra_agents,
+                    events,
+                    config.mcp_bridge,
+                    config.mcp_bridge_command,
+                );
                 engine.run(commands, slot_rx).await;
             }
             Err(message) => {

@@ -209,6 +209,9 @@ pub struct AppConfig {
     /// 原生工作台的界面形态（选中项 / 终端抽屉 / 上下文面板）。
     #[serde(default)]
     pub workbench: WorkbenchSettings,
+    /// 不通过 MCP 暴露给 Agent 的插件 id；空表示已启用插件全部自动暴露。
+    #[serde(default)]
+    pub mcp_disabled_plugins: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -222,6 +225,7 @@ impl Default for AppConfig {
             tray: TraySettings::default(),
             plugins: PluginsSettings::default(),
             workbench: WorkbenchSettings::default(),
+            mcp_disabled_plugins: Vec::new(),
         }
     }
 }
@@ -236,6 +240,10 @@ impl AppConfig {
         self.layout.sanitize();
         self.plugins.normalize();
         self.workbench.sanitize();
+        self.mcp_disabled_plugins
+            .retain(|plugin_id| !plugin_id.trim().is_empty());
+        self.mcp_disabled_plugins.sort();
+        self.mcp_disabled_plugins.dedup();
         // 未知通道一律回退到稳定版，避免更新服务读到脏数据。
         if UpdateChannel::from_id(&self.updater.channel).is_none() {
             self.updater.channel = UpdateChannel::Stable.id().to_string();

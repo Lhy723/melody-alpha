@@ -14,7 +14,7 @@ pub mod window_controls;
 pub mod workbench;
 mod workspace_shell;
 
-use std::{borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, time::Instant};
+use std::{borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 
 use gpui_kit::component::{
     input::{InputEvent, InputState},
@@ -23,6 +23,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode};
+use melody_mcp_bridge::McpBridge;
 
 use crate::app_state::AppState;
 use crate::command_palette::{
@@ -354,6 +355,8 @@ pub struct ShellView {
     plugin_hub_view: Entity<PluginHubView>,
     /// 原生第一方工作台（工作区 / 会话 / 贴底终端）。
     workbench_view: Entity<WorkbenchView>,
+    /// 进程级 MCP 桥；退出时关闭监听。
+    mcp_bridge: Option<Arc<McpBridge>>,
     /// 工作台侧栏：渲染进壳层毛玻璃槽位，与主卡片共享同一份工作台状态。
     workbench_sidebar: Entity<WorkbenchSidebar>,
     /// 侧栏宽度的可打断插值（`0 ↔ sidebar_width`）。
@@ -427,6 +430,23 @@ impl ShellView {
             let app_state = app_state.clone();
             cx.new(|cx| PluginCenter::new(app_state, cx))
         };
+        // MCP 桥先于工作台与引擎启动：Composer 胶囊、工具卡反查都共享这一份。
+        let mcp_bridge = {
+            let bus = plugin_center.read(cx).host().bus().clone();
+            match McpBridge::start(bus) {
+                Ok(bridge) => {
+                    tracing::info!(endpoint = %bridge.endpoint(), "MCP 桥已启动");
+                    Some(Arc::new(bridge))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "MCP 桥启动失败，Agent 将不会自动获得插件工具");
+                    None
+                }
+            }
+        };
+        plugin_center.update(cx, |center, cx| {
+            center.set_mcp_bridge(mcp_bridge.clone(), cx);
+        });
 
         // 启动默认页：排序第一的已启用插件；一个插件都没启用时落到插件中心。
         let start_route = {
@@ -529,7 +549,8 @@ impl ShellView {
 
         let workbench_view = {
             let app_state = app_state.clone();
-            cx.new(|cx| WorkbenchView::new(app_state, window, cx))
+            let bridge = mcp_bridge.clone();
+            cx.new(|cx| WorkbenchView::new(app_state, bridge, window, cx))
         };
         let workbench_sidebar = {
             let workbench = workbench_view.clone();
@@ -582,6 +603,7 @@ impl ShellView {
             workbench_view,
             workbench_sidebar,
             plugin_center,
+            mcp_bridge,
             plugin_pages: HashMap::new(),
             plugin_sidebars: HashMap::new(),
             last_sidebar_plugin: None,
@@ -644,6 +666,9 @@ impl ShellView {
     pub fn shutdown_plugins(&self, cx: &mut App) {
         self.plugin_center
             .update(cx, |center, cx| center.stop_all(cx));
+        if let Some(bridge) = &self.mcp_bridge {
+            bridge.shutdown();
+        }
     }
 
     /// 退出前回收工作台的全部 PTY：工作台实体不一定在主窗口销毁前析构，

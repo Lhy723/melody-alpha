@@ -1154,6 +1154,15 @@ impl McpServerConfig {
         })
     }
 
+    /// 追加一个环境变量（stdio 条目用）。
+    pub fn with_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push(EnvVar {
+            name: name.into(),
+            value: value.into(),
+        });
+        self
+    }
+
     /// 追加一个请求头（远程条目用）。
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push(EnvVar {

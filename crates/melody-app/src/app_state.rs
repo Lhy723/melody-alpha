@@ -343,6 +343,44 @@ impl AppState {
         Ok(())
     }
 
+    /// 不暴露给 Agent 的插件 id。
+    pub fn mcp_disabled_plugins(&self) -> &[String] {
+        &self.config.mcp_disabled_plugins
+    }
+
+    /// 某个插件是否允许通过 MCP 暴露给 Agent。
+    pub fn is_plugin_mcp_exposed(&self, plugin_id: &str) -> bool {
+        !self
+            .config
+            .mcp_disabled_plugins
+            .iter()
+            .any(|disabled| disabled == plugin_id)
+    }
+
+    /// 切换插件的 MCP 暴露状态并安排防抖写盘；返回是否发生变化。
+    pub fn set_plugin_mcp_exposed(
+        &mut self,
+        plugin_id: &str,
+        exposed: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let disabled = &mut self.config.mcp_disabled_plugins;
+        let was_disabled = disabled.iter().any(|id| id == plugin_id);
+        if exposed == !was_disabled {
+            return false;
+        }
+        if exposed {
+            disabled.retain(|id| id != plugin_id);
+        } else if !was_disabled {
+            disabled.push(plugin_id.to_string());
+        }
+        disabled.sort();
+        disabled.dedup();
+        self.schedule_save(cx);
+        cx.notify();
+        true
+    }
+
     /// 切换插件在 Icon Rail 上的固定状态并安排防抖写盘。
     pub fn set_rail_plugin_pinned(
         &mut self,

@@ -6,12 +6,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use agents_db::{Db, MessageRepo, SessionRepo, WorkspaceRepo};
 use agents_db::{Session, Workspace};
+use melody_core::CapabilityBus;
 use melody_engine::{
     AgentPreset, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime, SessionKey,
     SessionStatus, ToolCallView,
@@ -26,6 +30,7 @@ struct Fixture {
     session_id: String,
     workspace: PathBuf,
     pid_file: PathBuf,
+    mcp_dump: PathBuf,
 }
 
 fn fixture() -> Fixture {
@@ -44,6 +49,7 @@ fn fixture() -> Fixture {
     SessionRepo::new(db.clone()).insert(&session).unwrap();
     Fixture {
         pid_file: dir.path().join("fake-agent.pid"),
+        mcp_dump: dir.path().join("session-params.json"),
         _dir: dir,
         db_path,
         config_dir,
@@ -62,7 +68,12 @@ fn preset(fixture: &Fixture) -> AgentPreset {
             "--pid-file".to_string(),
             fixture.pid_file.to_string_lossy().to_string(),
         ],
-        env: Default::default(),
+        env: [(
+            "FAKE_AGENT_MCP_DUMP".to_string(),
+            fixture.mcp_dump.to_string_lossy().to_string(),
+        )]
+        .into_iter()
+        .collect(),
         distribution: agents_acp::Distribution::binary(env!("CARGO_BIN_EXE_fake_agent")),
         website: String::new(),
         docs_url: String::new(),
@@ -543,5 +554,114 @@ fn restarts_resume_acp_session() {
         .expect("第二轮握手应发出 Ready");
     assert_eq!(session_id, acp_session_id);
     assert!(resumed, "重启后应走 session/load 续接，而不是新建会话");
+    engine.shutdown_all();
+}
+
+/// 真实回环 TCP 上做一次 auth 首帧握手；返回是否收到 `melody/auth/ok`。
+fn auth_probe(endpoint: &str, session: &str, token: &str) -> bool {
+    let Ok(addr) = endpoint.parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(stream) = TcpStream::connect(addr) else {
+        return false;
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_millis(800)))
+        .unwrap();
+    let Ok(mut writer) = stream.try_clone() else {
+        return false;
+    };
+    let auth = serde_json::json!({"type":"auth","session":session,"token":token});
+    if writeln!(writer, "{auth}").is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    if BufReader::new(stream).read_line(&mut line).is_err() {
+        return false;
+    }
+    line.contains("melody/auth/ok")
+}
+
+#[test]
+fn injects_mcp_server_and_revokes_token_on_close() {
+    let fixture = fixture();
+    let bridge =
+        Arc::new(melody_mcp_bridge::McpBridge::start(Arc::new(CapabilityBus::new())).unwrap());
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset(&fixture)])
+            .with_mcp_bridge(Arc::clone(&bridge))
+            .with_mcp_bridge_command(std::env::current_exe().unwrap()),
+    )
+    .into_handle();
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "读一下入口".to_string(),
+    });
+    drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Options { .. }))
+        },
+    );
+    let dump = loop {
+        if let Ok(text) = std::fs::read_to_string(&fixture.mcp_dump) {
+            break serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let server = dump
+        .get("mcpServers")
+        .and_then(|servers| servers.as_array())
+        .and_then(|servers| servers.first())
+        .expect("session/new 应携带 mcpServers");
+    assert_eq!(
+        server.get("name").and_then(|name| name.as_str()),
+        Some("melody")
+    );
+    assert_eq!(
+        server.get("command").and_then(|command| command.as_str()),
+        Some(std::env::current_exe().unwrap().to_string_lossy().as_ref())
+    );
+    let env: std::collections::HashMap<&str, &str> = server
+        .get("env")
+        .and_then(|env| env.as_array())
+        .expect("env 应为数组")
+        .iter()
+        .filter_map(|entry| Some((entry.get("name")?.as_str()?, entry.get("value")?.as_str()?)))
+        .collect();
+    let endpoint = env.get("MELODY_MCP_ENDPOINT").copied().unwrap();
+    let token = env.get("MELODY_MCP_TOKEN").copied().unwrap();
+    assert_eq!(endpoint, bridge.endpoint());
+    assert_eq!(token.len(), 64);
+    assert_eq!(
+        env.get("MELODY_MCP_SESSION").copied(),
+        Some(fixture.session_id.as_str())
+    );
+    assert!(auth_probe(endpoint, &fixture.session_id, token));
+
+    engine.send(EngineCmd::CloseSession {
+        session_id: fixture.session_id.clone(),
+    });
+    let deadline = Instant::now() + DEADLINE;
+    while Instant::now() < deadline && auth_probe(endpoint, &fixture.session_id, token) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !auth_probe(endpoint, &fixture.session_id, token),
+        "CloseSession 后会话 token 应被撤销"
+    );
     engine.shutdown_all();
 }

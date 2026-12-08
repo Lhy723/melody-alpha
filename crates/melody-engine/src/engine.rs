@@ -7,14 +7,16 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use agents_acp::{
-    AcpClient, AgentPreset, AgentRegistry, PlanStatus, PromptOutcome, PromptPart, RpcId,
-    SessionConfig, SessionEvent, SessionHandle, ToolCallUpdate,
+    AcpClient, AgentPreset, AgentRegistry, McpServerConfig, PlanStatus, PromptOutcome, PromptPart,
+    RpcId, SessionConfig, SessionEvent, SessionHandle, ToolCallUpdate,
 };
 use agents_db::{Db, Message, MessageRole, SessionStatus};
+use melody_mcp_bridge::McpBridge;
 use tokio::{
     sync::{
         mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -27,8 +29,8 @@ use crate::{
     store,
     types::{
         apply_tool_update, permission_view, tool_view, AgentSummary, CommandView, EngineCmd,
-        EngineEvent, PlanEntryView, SessionChoice, SessionKey, StoredMessage, ToolCallView,
-        TurnUsage,
+        EngineEvent, PlanEntryView, PromptResource, SessionChoice, SessionKey, StoredMessage,
+        ToolCallView, TurnUsage,
     },
 };
 
@@ -96,6 +98,9 @@ pub(crate) struct Engine {
     events: UnboundedSender<EngineEvent>,
     slot_tx: UnboundedSender<SlotEvent>,
     slots: HashMap<String, Slot>,
+    mcp_bridge: Option<Arc<McpBridge>>,
+    /// 测试 / 打包时显式指定的桥二进制；`None` 时探测当前可执行文件同目录。
+    mcp_bridge_command: Option<PathBuf>,
 }
 
 impl Engine {
@@ -104,6 +109,8 @@ impl Engine {
         config_dir: PathBuf,
         extra_agents: Vec<AgentPreset>,
         events: UnboundedSender<EngineEvent>,
+        mcp_bridge: Option<Arc<McpBridge>>,
+        mcp_bridge_command: Option<PathBuf>,
     ) -> (Self, UnboundedReceiver<SlotEvent>) {
         let (slot_tx, slot_rx) = mpsc::unbounded_channel();
         let engine = Self {
@@ -114,6 +121,8 @@ impl Engine {
             events,
             slot_tx,
             slots: HashMap::new(),
+            mcp_bridge,
+            mcp_bridge_command,
         };
         (engine, slot_rx)
     }
@@ -141,6 +150,11 @@ impl Engine {
         match command {
             EngineCmd::ListAgents => self.list_agents(),
             EngineCmd::SendPrompt { session, text } => self.send_prompt(session, text),
+            EngineCmd::SendPromptWithResources {
+                session,
+                text,
+                resources,
+            } => self.send_prompt_with_resources(session, text, resources),
             EngineCmd::CancelTurn { session_id } => self.cancel_turn(&session_id),
             EngineCmd::CloseSession { session_id } => self.close_session(&session_id),
             EngineCmd::RespondPermission {
@@ -184,7 +198,38 @@ impl Engine {
             });
             return;
         }
-        slot.pending_prompts.push_back(text);
+        slot.pending_prompts.push_back(PendingPrompt {
+            text,
+            resources: Vec::new(),
+        });
+        self.ensure_started(&session_id);
+        self.pump(&session_id);
+    }
+
+    fn send_prompt_with_resources(
+        &mut self,
+        key: SessionKey,
+        text: String,
+        resources: Vec<PromptResource>,
+    ) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let session_id = key.session_id.clone();
+        let slot = self
+            .slots
+            .entry(session_id.clone())
+            .or_insert_with(|| Slot::new(key));
+        if slot.turn.is_some() {
+            let _ = self.events.send(EngineEvent::Notice {
+                session_id,
+                message: "当前回合仍在运行，请先停止或等待结束。".to_string(),
+            });
+            return;
+        }
+        slot.pending_prompts
+            .push_back(PendingPrompt { text, resources });
         self.ensure_started(&session_id);
         self.pump(&session_id);
     }
@@ -208,6 +253,9 @@ impl Engine {
     /// 往数据库写；子进程先 `cancel` 再 `shutdown`（内含进程组强杀），保证
     /// 不会留下继续跑的 Agent。
     fn close_session(&mut self, session_id: &str) {
+        if let Some(bridge) = &self.mcp_bridge {
+            bridge.revoke_session_token(session_id);
+        }
         let Some(slot) = self.slots.remove(session_id) else {
             return;
         };
@@ -333,6 +381,30 @@ impl Engine {
             error: None,
         });
         let requested_resume = resume.is_some();
+        // 桥就绪且同目录有转发二进制时，为本次 ACP 会话签发专用 token，并把
+        // stdio MCP server 注入 session/new / session/load。
+        let bridge_target = self.mcp_bridge.clone().zip(
+            self.mcp_bridge_command
+                .clone()
+                .or_else(default_bridge_command),
+        );
+        let session_token = bridge_target.as_ref().map(|(bridge, _)| {
+            let token = bridge.issue_session_token(&key.session_id);
+            (Arc::clone(bridge), token)
+        });
+        if let Some((_, command)) = bridge_target.as_ref().filter(|_| session_token.is_some()) {
+            if let Some((_, token)) = session_token.as_ref() {
+                config = config.with_mcp_servers(vec![McpServerConfig::new(
+                    "melody",
+                    command.to_string_lossy().to_string(),
+                    Vec::new(),
+                )
+                .with_env("MELODY_MCP_ENDPOINT", bridge_endpoint(&self.mcp_bridge))
+                .with_env("MELODY_MCP_TOKEN", token.clone())
+                .with_env("MELODY_MCP_SESSION", key.session_id.clone())]);
+            }
+        }
+        let issued_token = session_token;
         tokio::spawn(async move {
             match tokio::time::timeout(START_TIMEOUT, AcpClient::spawn(config)).await {
                 Ok(Ok((client, handle))) => {
@@ -362,12 +434,18 @@ impl Engine {
                     })));
                 }
                 Ok(Err(error)) => {
+                    if let Some((bridge, _)) = &issued_token {
+                        bridge.revoke_session_token(&sid);
+                    }
                     let _ = tx.send(SlotEvent::StartFailed {
                         session_id: sid,
                         message: format!("Agent 启动失败：{error}"),
                     });
                 }
                 Err(_) => {
+                    if let Some((bridge, _)) = &issued_token {
+                        bridge.revoke_session_token(&sid);
+                    }
                     let _ = tx.send(SlotEvent::StartFailed {
                         session_id: sid,
                         message: "Agent 启动超时（60s）".to_string(),
@@ -400,9 +478,21 @@ impl Engine {
             let Some(client) = slot.client.clone() else {
                 return;
             };
-            let Some(text) = slot.pending_prompts.pop_front() else {
+            let Some(pending) = slot.pending_prompts.pop_front() else {
                 return;
             };
+            let text = pending.text;
+            let mut parts = vec![PromptPart::text(&text)];
+            parts.extend(
+                pending
+                    .resources
+                    .into_iter()
+                    .map(|resource| PromptPart::ResourceLink {
+                        uri: resource.uri,
+                        name: Some(resource.name),
+                        mime_type: resource.mime_type,
+                    }),
+            );
             slot.turn = Some(Turn::new());
             slot.status = SessionStatus::Running;
             out.push(EngineEvent::Status {
@@ -415,7 +505,7 @@ impl Engine {
             let sid = session_id.to_string();
             let flush = slot.flush.clone();
             tokio::spawn(async move {
-                let result = client.prompt(vec![PromptPart::text(text)]).await;
+                let result = client.prompt(parts).await;
                 flush_stream(flush).await;
                 match result {
                     Ok(outcome) => {
@@ -509,6 +599,7 @@ impl Engine {
     fn on_stream(&mut self, session_id: &str, event: SessionEvent) {
         let mut out = Vec::new();
         let now = Instant::now();
+        let bridge = self.mcp_bridge.clone();
         if let Some(slot) = self.slots.get_mut(session_id) {
             match event {
                 SessionEvent::ContentDelta { text, .. } => {
@@ -533,7 +624,8 @@ impl Engine {
                 }
                 SessionEvent::ToolCall { tool_call } => {
                     if let Some(turn) = slot.turn.as_mut() {
-                        let view = tool_view(&tool_call);
+                        let mut view = tool_view(&tool_call);
+                        annotate_plugin(&bridge, &mut view);
                         let view = turn.upsert_tool(view, now);
                         out.push(EngineEvent::Tool {
                             session_id: session_id.to_string(),
@@ -543,7 +635,8 @@ impl Engine {
                 }
                 SessionEvent::ToolCallUpdate { update } => {
                     if let Some(turn) = slot.turn.as_mut() {
-                        if let Some(view) = turn.apply_update(&update, now) {
+                        if let Some(mut view) = turn.apply_update(&update, now) {
+                            annotate_plugin(&bridge, &mut view);
                             out.push(EngineEvent::Tool {
                                 session_id: session_id.to_string(),
                                 tool: view,
@@ -733,6 +826,9 @@ impl Engine {
     }
 
     fn fail(&mut self, session_id: &str, message: String) {
+        if let Some(bridge) = &self.mcp_bridge {
+            bridge.revoke_session_token(session_id);
+        }
         if let Some(slot) = self.slots.get_mut(session_id) {
             slot.starting = false;
             slot.status = SessionStatus::Error;
@@ -814,6 +910,9 @@ impl Engine {
     async fn shutdown_all(&mut self) {
         let slots = std::mem::take(&mut self.slots);
         for (session_id, mut slot) in slots {
+            if let Some(bridge) = &self.mcp_bridge {
+                bridge.revoke_session_token(&session_id);
+            }
             if let Some(stream) = slot.stream_task.take() {
                 stream.abort();
             }
@@ -829,6 +928,40 @@ impl Engine {
             });
         }
     }
+}
+
+/// 用桥的反查表给 MCP 工具卡补上「via 插件」标记。
+fn annotate_plugin(bridge: &Option<Arc<McpBridge>>, view: &mut ToolCallView) {
+    let Some(bridge) = bridge else {
+        return;
+    };
+    let candidate = view.tool_name.as_deref().unwrap_or(view.title.as_str());
+    if let Some(lookup) = bridge.lookup_tool(candidate) {
+        view.plugin_name = Some(lookup.plugin_name);
+    }
+}
+
+/// 桥二进制默认与当前可执行文件同目录（dev 的 `target/debug`、bundle 的
+/// `Contents/MacOS` 都成立）。
+fn default_bridge_command() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join(bridge_binary_name());
+    candidate.is_file().then_some(candidate)
+}
+
+fn bridge_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "melody-mcp-bridge.exe"
+    } else {
+        "melody-mcp-bridge"
+    }
+}
+
+fn bridge_endpoint(bridge: &Option<Arc<McpBridge>>) -> String {
+    bridge
+        .as_ref()
+        .map(|bridge| bridge.endpoint().to_string())
+        .unwrap_or_default()
 }
 
 /// 转发 ACP 事件；同时接受「冲刷」请求。
@@ -944,6 +1077,11 @@ fn drain_permissions(slot: &mut Slot, session_id: &str, out: &mut Vec<EngineEven
     }
 }
 
+struct PendingPrompt {
+    text: String,
+    resources: Vec<PromptResource>,
+}
+
 struct Slot {
     key: SessionKey,
     client: Option<AcpClient>,
@@ -953,7 +1091,7 @@ struct Slot {
     turn: Option<Turn>,
     permissions: VecDeque<crate::types::PermissionView>,
     /// 握手完成前积压的用户输入（通常只有一条）。
-    pending_prompts: VecDeque<String>,
+    pending_prompts: VecDeque<PendingPrompt>,
     stream_task: Option<JoinHandle<()>>,
     /// 事件泵的冲刷请求：回合结束时先让它把已到达的通知转发完，再发 `TurnFinished`。
     flush: Option<UnboundedSender<oneshot::Sender<()>>>,

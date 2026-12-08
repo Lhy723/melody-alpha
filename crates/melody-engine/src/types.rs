@@ -105,6 +105,10 @@ pub struct ToolDiff {
 pub struct ToolCallView {
     /// ACP 工具调用 id。
     pub id: String,
+    /// Agent / ACP 原始工具名（MCP 的 `melody_notes__notes_search` 等）。
+    pub tool_name: Option<String>,
+    /// 命中 MCP 桥时反查到的插件展示名。
+    pub plugin_name: Option<String>,
     /// 标题（Agent 生成）。
     pub title: String,
     /// 类别（[`agents_acp::ToolKind::as_str`] 的稳定值）。
@@ -136,6 +140,8 @@ impl ToolCallView {
 pub(crate) fn tool_view(call: &ToolCall) -> ToolCallView {
     let mut view = ToolCallView {
         id: call.tool_call_id.clone(),
+        tool_name: raw_tool_name(&call.raw),
+        plugin_name: None,
         title: call.title.clone(),
         kind: call.kind.as_str().to_string(),
         status: call.status.as_str().to_string(),
@@ -153,6 +159,22 @@ pub(crate) fn tool_view(call: &ToolCall) -> ToolCallView {
     };
     apply_content(&mut view, &call.content);
     view
+}
+
+/// 从 ACP 原始 `tool_call` 里尽量取到工具名。
+///
+/// ACP 没有强制的 `name` 字段；不同 Agent 会把它放在 `toolName`、`name`
+/// 或 `_meta.toolName`，拿不到时返回 `None`，UI 再退回标题匹配。
+fn raw_tool_name(raw: &serde_json::Value) -> Option<String> {
+    for pointer in ["/toolName", "/name", "/_meta/toolName", "/_meta/name"] {
+        if let Some(name) = raw.pointer(pointer).and_then(serde_json::Value::as_str) {
+            let name = name.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 把 `tool_call_update` 合并进已有卡片；返回是否发生了变化。
@@ -394,6 +416,17 @@ pub struct SessionKey {
     pub mode: Option<String>,
 }
 
+/// Composer 里选中的文件 / 资源，随用户消息一起发给 Agent。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptResource {
+    /// 资源 URI（本地文件为 `file://…`）。
+    pub uri: String,
+    /// 展示名（通常是工作区相对路径）。
+    pub name: String,
+    /// MIME 类型。
+    pub mime_type: Option<String>,
+}
+
 /// GPUI 侧发给引擎的命令。
 #[derive(Clone, Debug)]
 pub enum EngineCmd {
@@ -405,6 +438,15 @@ pub enum EngineCmd {
         session: SessionKey,
         /// 用户输入。
         text: String,
+    },
+    /// 发送一条带资源引用的用户消息（`@` 上下文文件）。
+    SendPromptWithResources {
+        /// 会话上下文。
+        session: SessionKey,
+        /// 用户输入正文（已含 `@相对路径`）。
+        text: String,
+        /// 额外注入的资源链接。
+        resources: Vec<PromptResource>,
     },
     /// 停止当前回合。
     CancelTurn {

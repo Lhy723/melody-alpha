@@ -29,6 +29,15 @@ fn main() {
         let _ = std::fs::write(path, std::process::id().to_string());
     }
     let hold = std::env::var("FAKE_AGENT_SCRIPT").as_deref() == Ok("hold");
+    // 测试可要求把 `session/new` / `session/load` 的 params 落盘，用来断言
+    // 宿主确实注入了 MCP server 配置。
+    let mcp_dump = std::env::var_os("FAKE_AGENT_MCP_DUMP").map(std::path::PathBuf::from);
+    let dump_mcp = |frame: &Value| {
+        if let Some(path) = mcp_dump.as_ref() {
+            let params = frame.get("params").cloned().unwrap_or(Value::Null);
+            let _ = std::fs::write(path, params.to_string());
+        }
+    };
     // `FAKE_AGENT_EXIT_AFTER=<n>`：服务满 n 个 prompt 后直接退出（模拟 Agent
     // 崩溃），用来验证引擎重启时确实走 `session/load` 续接上下文。
     let exit_after: Option<u32> = std::env::var("FAKE_AGENT_EXIT_AFTER")
@@ -98,12 +107,11 @@ fn main() {
                 }),
             ),
             "session/new" => {
-                if let Some(sid) = frame.pointer("/params/cwd").and_then(Value::as_str) {
-                    let _ = sid;
-                }
+                dump_mcp(&frame);
                 reply(&mut stdout, id, session_payload(&session_id));
             }
             "session/load" => {
+                dump_mcp(&frame);
                 if let Some(sid) = frame.pointer("/params/sessionId").and_then(Value::as_str) {
                     session_id = sid.to_string();
                 }
