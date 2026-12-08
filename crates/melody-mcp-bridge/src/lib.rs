@@ -245,6 +245,13 @@ impl McpBridge {
             .unwrap_or_default()
     }
 
+    /// 全部可桥接的插件工具，**不过滤**被用户关掉的插件。
+    ///
+    /// 插件工具面板靠它列出「可开关项」：关掉之后工具仍在列表里，开关还能拨回来。
+    pub fn all_tools(&self) -> Vec<ExposedTool> {
+        self.inner.catalog().0
+    }
+
     /// 工具集合的版本号。只有 `tools_changed` 真正改变了工具集合时才递增，
     /// UI 用它判断能否复用上一帧的 [`Self::exposed_tools`] 结果。
     pub fn tools_generation(&self) -> u64 {
@@ -534,15 +541,29 @@ impl Shared {
             .lock()
             .map(|disabled| disabled.clone())
             .unwrap_or_default();
+        let (catalog, catalog_routes) = self.catalog();
+        let tools: Vec<ExposedTool> = catalog
+            .into_iter()
+            .filter(|tool| !disabled.contains(&tool.plugin_id))
+            .collect();
+        let routes: HashMap<String, ToolLookup> = catalog_routes
+            .into_iter()
+            .filter(|(_, lookup)| !disabled.contains(&lookup.plugin_id))
+            .collect();
+        self.publish_tools(tools, routes);
+    }
+
+    /// 按能力总线拼出完整工具目录（不做禁用过滤）。
+    ///
+    /// 工具名的重名后缀只取决于总目录，与禁用集合无关：勾掉一个插件不会让
+    /// 其他插件的工具名跟着改名。
+    fn catalog(&self) -> (Vec<ExposedTool>, HashMap<String, ToolLookup>) {
         let capabilities = self.bus.list_capabilities();
         let mut tools: Vec<ExposedTool> = Vec::new();
         let mut routes: HashMap<String, ToolLookup> = HashMap::new();
         let mut used: BTreeSet<String> = BTreeSet::new();
         for capability in capabilities {
             if capability.method.starts_with("internal.") {
-                continue;
-            }
-            if disabled.contains(&capability.plugin_id) {
                 continue;
             }
             let base = normalize_tool_name(&capability.plugin_id, &capability.method);
@@ -573,6 +594,10 @@ impl Shared {
             });
         }
         tools.sort_by(|left, right| left.name.cmp(&right.name));
+        (tools, routes)
+    }
+
+    fn publish_tools(&self, tools: Vec<ExposedTool>, routes: HashMap<String, ToolLookup>) {
         let mut changed = true;
         if let Ok(mut slot) = self.tools.lock() {
             changed = *slot != tools;

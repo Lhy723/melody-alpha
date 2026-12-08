@@ -52,6 +52,36 @@ pub struct AgentSummary {
     pub installed: bool,
     /// 探测到的版本。
     pub version: Option<String>,
+    /// ACP 就绪状态（只来自真实握手探测，不靠猜）。
+    pub acp: AgentAcpState,
+    /// 不可用时的第一手原因（stderr 摘要 / 缺适配器说明），给下拉做 tooltip。
+    pub acp_note: Option<String>,
+    /// 安装或补适配器的命令提示。
+    pub install_hint: Option<String>,
+}
+
+/// Agent 的 ACP 就绪状态。
+///
+/// 「已安装」不等于「能聊」：交互式 CLI、缺适配器、没登录都会让握手失败。
+/// 下拉里靠这个状态让用户一眼看出该选谁。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentAcpState {
+    /// 还没探测过（第一次选中时后台探测）。
+    #[default]
+    Unknown,
+    /// 握手与建会话都成功，可以直接对话。
+    Ready,
+    /// 装是装了，但拉不起 ACP 会话（缺适配器 / 未登录 / 早退）。
+    Unavailable,
+}
+
+/// 一次模型 / 模式切换请求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionChange {
+    /// 切到该 id（回写给 `session/set_model` / `session/set_mode`）。
+    Set(String),
+    /// 清掉覆盖，交回 Agent 的默认值。
+    Clear,
 }
 
 // ── 用量 ───────────────────────────────────────────────────────────────────
@@ -755,6 +785,28 @@ pub enum GitOutcome {
 pub enum EngineCmd {
     /// 探测内置 Agent 列表与可用状态。
     ListAgents,
+    /// 探测某个 Agent 的 ACP 就绪状态与可选模型/模式。
+    ///
+    /// 后台执行，结果按 `agent_id` 缓存：Composer 在用户发第一条消息前就能列出
+    /// 模型与模式，而不是等懒启动握手完才有列表。
+    ProbeAgent {
+        /// Agent 预设 id。
+        agent_id: String,
+        /// 探测用的工作目录（ACP 的 `cwd`）。
+        workspace: PathBuf,
+    },
+    /// 实时切换会话的模型 / 模式。
+    ///
+    /// 会话还没起 ACP 连接时只记进槽里，首轮握手后按新值应用；已在运行时
+    /// 立即下发 `session/set_model` / `session/set_mode`。
+    SetSessionOption {
+        /// 会话 id。
+        session_id: String,
+        /// 模型变更（`None` = 不动）。
+        model: Option<OptionChange>,
+        /// 模式变更（`None` = 不动）。
+        mode: Option<OptionChange>,
+    },
     /// 发送一条用户消息（首次会懒启动子进程）。
     SendPrompt {
         /// 会话上下文。
@@ -834,6 +886,26 @@ pub enum EngineEvent {
     Agents {
         /// 全部预设及可用状态。
         agents: Vec<AgentSummary>,
+    },
+    /// 某个 Agent 的 ACP 探测结果（模型/模式可选项一并回传）。
+    AgentProbe {
+        /// Agent 预设 id。
+        agent_id: String,
+        /// 握手与建会话是否成功。
+        ready: bool,
+        /// 自报的可选模型（失败时为空）。
+        models: Vec<SessionChoice>,
+        /// 自报的可选模式（失败时为空）。
+        modes: Vec<SessionChoice>,
+        /// 失败原因（带命令、stderr 摘要与建议）。
+        error: Option<String>,
+    },
+    /// 运行中会话的模型 / 模式切换结果。
+    OptionApplied {
+        /// 会话 id。
+        session_id: String,
+        /// 失败原因（`None` = 已生效，或会在首轮握手时生效）。
+        error: Option<String>,
     },
     /// ACP 会话就绪（懒启动完成）。
     Ready {

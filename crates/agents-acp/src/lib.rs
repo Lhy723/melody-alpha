@@ -66,7 +66,7 @@ pub use client::{
     SessionConfig, SessionEvent, SessionHandle, SteerOutcome, DEFAULT_CANCEL_GRACE,
     DEFAULT_EVENT_BUFFER, DEFAULT_HANDSHAKE_TIMEOUT,
 };
-pub use error::{AcpError, AcpResult};
+pub use error::{AcpError, AcpResult, StartupFailure};
 pub use handoff::{handoff, HandoffAttachment, HandoffBundle, HandoffMode, HandoffOptions};
 pub use history::{
     available_import_agents, scan_transcripts, scan_transcripts_incremental, transcript_alive,

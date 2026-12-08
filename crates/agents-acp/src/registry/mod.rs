@@ -682,22 +682,22 @@ fn builtin_presets() -> Vec<AgentPreset> {
     presets.push(preset(
         "claude-code",
         "Claude Code",
-        "Anthropic 官方编码 Agent，经 Zed 的 ACP 适配器接入",
+        "Anthropic 官方编码 Agent，经 `claude-agent-acp` 适配器接入 ACP",
         "npx",
-        &["-y", "@zed-industries/claude-code-acp"],
-        Distribution::npx("@zed-industries/claude-code-acp"),
+        &["-y", "@agentclientprotocol/claude-agent-acp"],
+        Distribution::npx("@agentclientprotocol/claude-agent-acp"),
         "https://claude.com/product/claude-code",
-        "https://github.com/zed-industries/claude-code-acp",
+        "https://github.com/agentclientprotocol/claude-agent-acp",
     ));
     presets.push(preset(
         "codex",
         "Codex CLI",
-        "OpenAI Codex 命令行 Agent，经 ACP 适配器接入",
+        "OpenAI Codex 命令行 Agent，经 `codex-acp` 适配器接入 ACP",
         "npx",
-        &["-y", "@zed-industries/codex-acp"],
-        Distribution::npx("@zed-industries/codex-acp"),
+        &["-y", "@agentclientprotocol/codex-acp"],
+        Distribution::npx("@agentclientprotocol/codex-acp"),
         "https://openai.com/codex",
-        "https://github.com/zed-industries/codex-acp",
+        "https://github.com/agentclientprotocol/codex-acp",
     ));
     presets.push(preset(
         "gemini",
@@ -839,15 +839,18 @@ fn builtin_presets() -> Vec<AgentPreset> {
         "https://www.minimaxi.com",
         "https://platform.minimaxi.com",
     ));
+    // `pi` 自身只有交互式 TUI 与 `--mode rpc`，没有 ACP 入口；`pi acp` 会把
+    // `acp` 当成一条用户消息把 TUI 拉起来，然后等 60 秒什么也不回。ACP 由独立
+    // 适配器 `pi-acp` 提供，所以这里直接起适配器（它再拉起本机的 `pi`）。
     presets.push(preset(
         "pi",
         "Pi",
-        "Pi 编码 Agent，`pi acp`",
-        "pi",
-        &["acp"],
-        Distribution::binary("pi"),
+        "Pi 编码 Agent，经 `pi-acp` 适配器接入 ACP",
+        "npx",
+        &["-y", "pi-acp"],
+        Distribution::npx("pi-acp"),
         "https://pi.dev",
-        "https://pi.dev/docs",
+        "https://www.npmjs.com/package/pi-acp",
     ));
     presets.push(preset(
         "grok",

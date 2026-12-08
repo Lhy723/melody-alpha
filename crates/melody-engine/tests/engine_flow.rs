@@ -17,8 +17,8 @@ use agents_db::{Db, MessageRepo, SessionRepo, WorkspaceRepo};
 use agents_db::{Session, Workspace};
 use melody_core::CapabilityBus;
 use melody_engine::{
-    AgentPreset, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime, SessionKey,
-    SessionStatus, ToolCallView,
+    AgentPreset, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime, OptionChange,
+    SessionKey, SessionStatus, ToolCallView,
 };
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -31,6 +31,7 @@ struct Fixture {
     workspace: PathBuf,
     pid_file: PathBuf,
     mcp_dump: PathBuf,
+    option_dump: PathBuf,
 }
 
 fn fixture() -> Fixture {
@@ -50,6 +51,7 @@ fn fixture() -> Fixture {
     Fixture {
         pid_file: dir.path().join("fake-agent.pid"),
         mcp_dump: dir.path().join("session-params.json"),
+        option_dump: dir.path().join("option-params.jsonl"),
         _dir: dir,
         db_path,
         config_dir,
@@ -68,10 +70,16 @@ fn preset(fixture: &Fixture) -> AgentPreset {
             "--pid-file".to_string(),
             fixture.pid_file.to_string_lossy().to_string(),
         ],
-        env: [(
-            "FAKE_AGENT_MCP_DUMP".to_string(),
-            fixture.mcp_dump.to_string_lossy().to_string(),
-        )]
+        env: [
+            (
+                "FAKE_AGENT_MCP_DUMP".to_string(),
+                fixture.mcp_dump.to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_AGENT_OPTION_DUMP".to_string(),
+                fixture.option_dump.to_string_lossy().to_string(),
+            ),
+        ]
         .into_iter()
         .collect(),
         distribution: agents_acp::Distribution::binary(env!("CARGO_BIN_EXE_fake_agent")),
@@ -664,4 +672,260 @@ fn injects_mcp_server_and_revokes_token_on_close() {
         "CloseSession 后会话 token 应被撤销"
     );
     engine.shutdown_all();
+}
+
+#[test]
+fn probe_reports_models_before_any_prompt() {
+    // 回归：发第一条消息之前 Composer 就要有模型/模式可选项。
+    // 旧实现只在 `EngineEvent::Options`（握手之后）里给列表，探测前下拉恒空。
+    let fixture = fixture();
+    let mut engine = start(&fixture);
+    engine.send(EngineCmd::ProbeAgent {
+        agent_id: "fake".to_string(),
+        workspace: fixture.workspace.clone(),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::AgentProbe { .. }))
+        },
+    );
+    let (ready, models, modes, error) = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::AgentProbe {
+                ready,
+                models,
+                modes,
+                error,
+                ..
+            } => Some((*ready, models.clone(), modes.clone(), error.clone())),
+            _ => None,
+        })
+        .expect("应收到探测结果");
+    assert!(ready, "假 Agent 是标准 ACP：{error:?}");
+    assert_eq!(models[0].id, "fake-model");
+    assert_eq!(models[0].name, "Fake 模型");
+    assert_eq!(modes[0].id, "default");
+    assert!(error.is_none());
+    // 探测本身不该建用户会话：没有任何 prompt 事件。
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::Delta { .. })));
+}
+
+#[test]
+fn set_option_reaches_the_agent_after_handshake() {
+    // 回归：用户在 Composer 选完模型/模式后，协议层要真的收到
+    // `session/set_model` / `session/set_mode`，而不是只落进设置里。
+    let fixture = fixture();
+    let mut engine = start(&fixture);
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "先握个手".to_string(),
+    });
+    drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            // 假 Agent 每轮都会请求权限，放行以免卡住后续请求。
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Options { .. }))
+        },
+    );
+
+    engine.send(EngineCmd::SetSessionOption {
+        session_id: fixture.session_id.clone(),
+        model: Some(OptionChange::Set("fake-model".to_string())),
+        mode: Some(OptionChange::Set("default".to_string())),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::OptionApplied { .. }))
+        },
+    );
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::OptionApplied { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("应收到切换结果");
+    assert!(error.is_none(), "切换失败：{error:?}");
+
+    // 现场证据：假的 Agent 把收到的两帧原样记了下来。
+    let dump = std::fs::read_to_string(&fixture.option_dump).unwrap_or_default();
+    assert!(
+        dump.contains("\"modelId\":\"fake-model\""),
+        "没有下发 session/set_model：{dump}"
+    );
+    assert!(
+        dump.contains("\"modeId\":\"default\""),
+        "没有下发 session/set_mode：{dump}"
+    );
+}
+
+/// 握手窗口里切模型/模式不能静默丢失。
+///
+/// 建会话时配置带的是启动快照，`starting` 期间改的值只写进了槽；就绪后必须
+/// 补发 `session/set_model` / `session/set_mode`，且补发要排在 prompt 之前。
+#[test]
+fn option_set_during_handshake_is_replayed_before_the_prompt() {
+    let fixture = fixture();
+    let mut preset = preset(&fixture);
+    preset.env.insert(
+        "FAKE_AGENT_HANDSHAKE_DELAY_MS".to_string(),
+        "1500".to_string(),
+    );
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset]),
+    )
+    .into_handle();
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "你好".to_string(),
+    });
+    let mut early = Vec::new();
+    while let Some(event) = engine.poll() {
+        early.push(event);
+    }
+    assert!(
+        !early
+            .iter()
+            .any(|event| matches!(event, EngineEvent::Ready { .. })),
+        "握手已经完成，测不到「握手中切换」的窗口：{early:#?}"
+    );
+
+    engine.send(EngineCmd::SetSessionOption {
+        session_id: fixture.session_id.clone(),
+        model: Some(OptionChange::Set("late-model".to_string())),
+        mode: Some(OptionChange::Set("late-mode".to_string())),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        saw_turn_finished,
+    );
+
+    let dump = std::fs::read_to_string(&fixture.option_dump).unwrap_or_default();
+    let set_at = dump
+        .find("\"modelId\":\"late-model\"")
+        .unwrap_or_else(|| panic!("就绪后没有补发 session/set_model：{dump}"));
+    assert!(
+        dump.contains("\"modeId\":\"late-mode\""),
+        "就绪后没有补发 session/set_mode：{dump}"
+    );
+    let prompt_at = dump
+        .find("\"session/prompt\"")
+        .unwrap_or_else(|| panic!("prompt 没有留痕：{dump}"));
+    assert!(
+        set_at < prompt_at,
+        "补发必须排在 prompt 之前，否则第一轮还是旧配置：{dump}"
+    );
+
+    let applied: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::OptionApplied { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!applied.is_empty(), "应收到切换结果");
+    assert!(
+        applied.iter().all(Option::is_none),
+        "补发不该报错：{applied:?}"
+    );
+}
+
+/// 补发失败要透错，不能回一句「已应用」。
+#[test]
+fn failed_replay_after_handshake_surfaces_the_error() {
+    let fixture = fixture();
+    let mut preset = preset(&fixture);
+    preset.env.insert(
+        "FAKE_AGENT_HANDSHAKE_DELAY_MS".to_string(),
+        "1200".to_string(),
+    );
+    preset
+        .env
+        .insert("FAKE_AGENT_REJECT_OPTIONS".to_string(), "1".to_string());
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset]),
+    )
+    .into_handle();
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "你好".to_string(),
+    });
+    engine.send(EngineCmd::SetSessionOption {
+        session_id: fixture.session_id.clone(),
+        model: Some(OptionChange::Set("late-model".to_string())),
+        mode: None,
+    });
+
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::OptionApplied { error: Some(_), .. }))
+        },
+    );
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::OptionApplied {
+                error: Some(error), ..
+            } => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("没有暴露模型切换接口")),
+        "补发失败必须带可读原因：{errors:?}"
+    );
 }

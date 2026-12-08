@@ -51,7 +51,7 @@ use melody_plugin_api::{UiEvent, ViewNode};
 use icon_rail::IconRail;
 use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView};
 use titlebar::SidebarTitleBar;
-use workbench::{WorkbenchSidebar, WorkbenchView};
+use workbench::{WorkbenchEvent, WorkbenchSidebar, WorkbenchView};
 use workspace_shell::WorkspaceShell;
 
 /// 通用点击回调。
@@ -402,6 +402,7 @@ pub struct ShellView {
     _settings_search_observation: Subscription,
     _appearance_observation: Subscription,
     _plugin_observation: Subscription,
+    _workbench_event_observation: Subscription,
 }
 
 impl ShellView {
@@ -553,6 +554,13 @@ impl ShellView {
             let bridge = mcp_bridge.clone();
             cx.new(|cx| WorkbenchView::new(app_state, bridge, window, cx))
         };
+        // 工作台不持有路由：它要跳插件中心时发事件，壳层负责真正的导航。
+        let workbench_event_observation = cx.subscribe(
+            &workbench_view,
+            |shell, _, event: &WorkbenchEvent, cx| match event {
+                WorkbenchEvent::OpenPluginHub => shell.navigate_to(ShellRoute::PluginHub, cx),
+            },
+        );
         let workbench_sidebar = {
             let workbench = workbench_view.clone();
             cx.new(|cx| WorkbenchSidebar::new(workbench, cx))
@@ -623,6 +631,7 @@ impl ShellView {
             _settings_search_observation: settings_search_observation,
             _appearance_observation: appearance_observation,
             _plugin_observation: plugin_observation,
+            _workbench_event_observation: workbench_event_observation,
         };
         shell.sync_plugin_pages(cx);
         shell

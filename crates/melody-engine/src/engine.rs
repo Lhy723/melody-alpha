@@ -5,7 +5,7 @@
 //! 完全并行 —— 会话 1 跑 Claude Code 时，会话 2 的 Codex 不受影响。
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -28,9 +28,9 @@ use tokio::{
 use crate::{
     git, store,
     types::{
-        apply_tool_update, permission_view, tool_view, AgentSummary, CommandView, EngineCmd,
-        EngineEvent, PlanEntryView, PromptResource, SessionChoice, SessionKey, StoredMessage,
-        ToolCallView, TurnUsage, WorkspaceCmd,
+        apply_tool_update, permission_view, tool_view, AgentAcpState, AgentSummary, CommandView,
+        EngineCmd, EngineEvent, OptionChange, PlanEntryView, PromptResource, SessionChoice,
+        SessionKey, StoredMessage, ToolCallView, TurnUsage, WorkspaceCmd,
     },
     workspace,
 };
@@ -39,6 +39,11 @@ use crate::{
 const HISTORY_LIMIT: i64 = 500;
 /// ACP 握手（含 `session/load`）超时。
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// 握手内部用的超时：比 [`START_TIMEOUT`] 短，好让 ACP 层带着 stderr 与退出码
+/// 先失败，而不是由引擎甩出一句没有证据的「启动超时」。
+const START_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+/// 探测一个 Agent 的模型/模式列表的超时（用户正等着下拉出选项，不能太久）。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 /// 退出时给 ACP 子进程的优雅关闭时间，超时直接杀进程组。
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -52,6 +57,12 @@ pub(crate) struct ReadyPayload {
     pub requested_resume: bool,
     pub models: Vec<SessionChoice>,
     pub modes: Vec<SessionChoice>,
+    /// 建会话时真正写进 `SessionConfig` 的模型/模式。
+    ///
+    /// 握手窗口里用户可能又改了一次；`on_ready` 拿它和槽里的当前值比对，
+    /// 不一致就补发 `session/set_*`，否则 UI 显示新值、Agent 还在跑旧值。
+    pub started_model: Option<String>,
+    pub started_mode: Option<String>,
     pub stream: JoinHandle<()>,
     pub flush: UnboundedSender<oneshot::Sender<()>>,
 }
@@ -88,6 +99,28 @@ pub(crate) enum SlotEvent {
         session_id: String,
         message: String,
     },
+    /// Agent 探测结束（就绪状态 + 自报的模型/模式）。
+    Probe {
+        agent_id: String,
+        ready: bool,
+        models: Vec<SessionChoice>,
+        modes: Vec<SessionChoice>,
+        error: Option<String>,
+    },
+    /// 运行中会话的模型/模式切换结果。
+    OptionApplied {
+        session_id: String,
+        error: Option<String>,
+    },
+}
+
+/// 一次 Agent 探测的结果（按 `agent_id` 缓存，下拉状态与模型列表复用）。
+#[derive(Clone, Default)]
+pub(crate) struct ProbeSnapshot {
+    /// 握手与建会话是否成功。
+    pub ready: bool,
+    /// 失败原因（带命令、stderr 摘要与建议）。
+    pub error: Option<String>,
 }
 
 pub(crate) struct Engine {
@@ -101,6 +134,10 @@ pub(crate) struct Engine {
     /// 工作区（文件 / Git）阻塞任务的结果回填通道。
     job_tx: UnboundedSender<EngineEvent>,
     slots: HashMap<String, Slot>,
+    /// 按 `agent_id` 缓存的 ACP 探测结果。
+    probes: HashMap<String, ProbeSnapshot>,
+    /// 正在探测的 `agent_id`（避免每次重绘都重开一个子进程）。
+    probing: HashSet<String>,
     mcp_bridge: Option<Arc<McpBridge>>,
     /// 测试 / 打包时显式指定的桥二进制；`None` 时探测当前可执行文件同目录。
     mcp_bridge_command: Option<PathBuf>,
@@ -130,6 +167,8 @@ impl Engine {
             slot_tx,
             job_tx,
             slots: HashMap::new(),
+            probes: HashMap::new(),
+            probing: HashSet::new(),
             mcp_bridge,
             mcp_bridge_command,
         };
@@ -162,6 +201,15 @@ impl Engine {
     fn handle_command(&mut self, command: EngineCmd) {
         match command {
             EngineCmd::ListAgents => self.list_agents(),
+            EngineCmd::ProbeAgent {
+                agent_id,
+                workspace,
+            } => self.probe_agent(agent_id, workspace),
+            EngineCmd::SetSessionOption {
+                session_id,
+                model,
+                mode,
+            } => self.set_session_option(&session_id, model, mode),
             EngineCmd::SendPrompt { session, text } => self.send_prompt(session, text),
             EngineCmd::SendPromptWithResources {
                 session,
@@ -190,14 +238,142 @@ impl Engine {
     fn list_agents(&self) {
         let mut presets = self.extra_agents.clone();
         presets.extend(self.registry.list().iter().cloned());
+        let probes = self.probes.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
             let agents = tokio::task::spawn_blocking(move || {
-                presets.iter().map(summary_of).collect::<Vec<_>>()
+                presets
+                    .iter()
+                    .map(|preset| summary_of(preset, probes.get(&preset.id)))
+                    .collect::<Vec<_>>()
             })
             .await
             .unwrap_or_default();
             let _ = events.send(EngineEvent::Agents { agents });
+        });
+    }
+
+    /// 后台探测一个 Agent 的 ACP 就绪状态与可选模型/模式。
+    ///
+    /// 结果按 `agent_id` 缓存：Composer 在用户发第一条消息前就能列出模型与模式，
+    /// 同一 Agent 不会因为重绘而反复拉起子进程。
+    fn probe_agent(&mut self, agent_id: String, workspace: PathBuf) {
+        if !self.probing.insert(agent_id.clone()) {
+            return;
+        }
+        let Some(preset) = self.preset(&agent_id) else {
+            self.probing.remove(&agent_id);
+            let _ = self.events.send(EngineEvent::AgentProbe {
+                agent_id,
+                ready: false,
+                models: Vec::new(),
+                modes: Vec::new(),
+                error: Some("找不到该 Agent 预设".to_string()),
+            });
+            return;
+        };
+        let tx = self.slot_tx.clone();
+        let config_dir = self.config_dir.clone();
+        tokio::spawn(async move {
+            let config = SessionConfig::new(preset, workspace)
+                .with_config_dir(config_dir)
+                .with_handshake_timeout(PROBE_TIMEOUT);
+            let outcome = tokio::time::timeout(
+                PROBE_TIMEOUT + Duration::from_secs(10),
+                AcpClient::spawn(config),
+            )
+            .await;
+            let (ready, models, modes, error) = match outcome {
+                Ok(Ok((client, _handle))) => {
+                    let models = client
+                        .session_models()
+                        .map(|models| {
+                            choices(models.available.into_iter().map(|m| (m.model_id, m.name)))
+                        })
+                        .unwrap_or_default();
+                    let modes = client
+                        .session_modes()
+                        .map(|modes| choices(modes.available.into_iter().map(|m| (m.id, m.name))))
+                        .unwrap_or_default();
+                    let _ = client.shutdown().await;
+                    (true, models, modes, None)
+                }
+                Ok(Err(error)) => (false, Vec::new(), Vec::new(), Some(error.to_string())),
+                Err(_) => (
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(format!(
+                        "探测超时（{}s）：该 Agent 没有在期限内完成 ACP 握手。",
+                        PROBE_TIMEOUT.as_secs()
+                    )),
+                ),
+            };
+            let _ = tx.send(SlotEvent::Probe {
+                agent_id,
+                ready,
+                models,
+                modes,
+                error,
+            });
+        });
+    }
+
+    /// 切换会话的模型 / 模式：已连上的会话立即下发，未连上的记进槽里等握手应用。
+    fn set_session_option(
+        &mut self,
+        session_id: &str,
+        model: Option<OptionChange>,
+        mode: Option<OptionChange>,
+    ) {
+        let Some(slot) = self.slots.get_mut(session_id) else {
+            let _ = self.events.send(EngineEvent::OptionApplied {
+                session_id: session_id.to_string(),
+                error: None,
+            });
+            return;
+        };
+        let mut set_model = None;
+        match model {
+            Some(OptionChange::Set(id)) => {
+                slot.key.model = Some(id.clone());
+                set_model = Some(id);
+            }
+            Some(OptionChange::Clear) => slot.key.model = None,
+            None => {}
+        }
+        let mut set_mode = None;
+        match mode {
+            Some(OptionChange::Set(id)) => {
+                slot.key.mode = Some(id.clone());
+                set_mode = Some(id);
+            }
+            Some(OptionChange::Clear) => slot.key.mode = None,
+            None => {}
+        }
+        let applied_session = session_id.to_string();
+        // 还没建立 ACP 连接：值已经记进槽里，首轮握手会按它应用。
+        let Some(client) = slot.client.clone() else {
+            let _ = self.events.send(EngineEvent::OptionApplied {
+                session_id: applied_session,
+                error: None,
+            });
+            return;
+        };
+        if set_model.is_none() && set_mode.is_none() {
+            let _ = self.events.send(EngineEvent::OptionApplied {
+                session_id: applied_session,
+                error: None,
+            });
+            return;
+        }
+        let tx = self.slot_tx.clone();
+        tokio::spawn(async move {
+            let error = apply_session_options(&client, set_model, set_mode).await;
+            let _ = tx.send(SlotEvent::OptionApplied {
+                session_id: applied_session,
+                error,
+            });
         });
     }
 
@@ -420,7 +596,8 @@ impl Engine {
             slot.status = SessionStatus::Running;
         }
         let mut config = SessionConfig::new(preset, key.workspace.clone())
-            .with_config_dir(self.config_dir.clone());
+            .with_config_dir(self.config_dir.clone())
+            .with_handshake_timeout(START_HANDSHAKE_TIMEOUT);
         if let Some(acp_session_id) = resume.clone() {
             config = config.with_load_session(acp_session_id);
         }
@@ -438,6 +615,8 @@ impl Engine {
             error: None,
         });
         let requested_resume = resume.is_some();
+        let started_model = key.model.clone();
+        let started_mode = key.mode.clone();
         // 桥就绪且同目录有转发二进制时，为本次 ACP 会话签发专用 token，并把
         // stdio MCP server 注入 session/new / session/load。
         let bridge_target = self.mcp_bridge.clone().zip(
@@ -486,6 +665,8 @@ impl Engine {
                         requested_resume,
                         models,
                         modes,
+                        started_model,
+                        started_mode,
                         stream,
                         flush,
                     })));
@@ -529,7 +710,7 @@ impl Engine {
         let mut out = Vec::new();
         let mut user_text = None;
         if let Some(slot) = self.slots.get_mut(session_id) {
-            if slot.turn.is_some() {
+            if slot.turn.is_some() || slot.options_pending {
                 return;
             }
             let Some(client) = slot.client.clone() else {
@@ -606,6 +787,8 @@ impl Engine {
             requested_resume,
             models,
             modes,
+            started_model,
+            started_mode,
             stream,
             flush,
         } = ready;
@@ -617,6 +800,26 @@ impl Engine {
             slot.acp_session_id = Some(acp_session_id.clone());
             // 回写进 key：本运行内新建的会话此后重启也走 `session/load`。
             slot.key.acp_session_id = Some(acp_session_id.clone());
+            // 握手期间改过模型/模式：配置里带的是启动快照，需要补发一次。
+            let late_model = (slot.key.model != started_model)
+                .then(|| slot.key.model.clone())
+                .flatten();
+            let late_mode = (slot.key.mode != started_mode)
+                .then(|| slot.key.mode.clone())
+                .flatten();
+            if late_model.is_some() || late_mode.is_some() {
+                slot.options_pending = true;
+                let client = client.clone();
+                let tx = self.slot_tx.clone();
+                let applied_session = session_id.clone();
+                tokio::spawn(async move {
+                    let error = apply_session_options(&client, late_model, late_mode).await;
+                    let _ = tx.send(SlotEvent::OptionApplied {
+                        session_id: applied_session,
+                        error,
+                    });
+                });
+            }
             slot.client = Some(client);
             out.push(EngineEvent::Ready {
                 session_id: session_id.clone(),
@@ -954,6 +1157,40 @@ impl Engine {
                     message,
                 });
             }
+            SlotEvent::Probe {
+                agent_id,
+                ready,
+                models,
+                modes,
+                error,
+            } => {
+                self.probing.remove(&agent_id);
+                self.probes.insert(
+                    agent_id.clone(),
+                    ProbeSnapshot {
+                        ready,
+                        error: error.clone(),
+                    },
+                );
+                let _ = self.events.send(EngineEvent::AgentProbe {
+                    agent_id,
+                    ready,
+                    models,
+                    modes,
+                    error,
+                });
+            }
+            SlotEvent::OptionApplied { session_id, error } => {
+                if let Some(slot) = self.slots.get_mut(&session_id) {
+                    slot.options_pending = false;
+                }
+                let _ = self.events.send(EngineEvent::OptionApplied {
+                    session_id: session_id.clone(),
+                    error,
+                });
+                // 补发期间积压的 prompt 在这里才真正下发。
+                self.pump(&session_id);
+            }
         }
     }
 
@@ -1096,8 +1333,13 @@ fn choices(items: impl Iterator<Item = (String, String)>) -> Vec<SessionChoice> 
         .collect()
 }
 
-fn summary_of(preset: &AgentPreset) -> AgentSummary {
+fn summary_of(preset: &AgentPreset, probe: Option<&ProbeSnapshot>) -> AgentSummary {
     let installed = preset.is_installed();
+    let acp = match probe {
+        Some(probe) if probe.ready => AgentAcpState::Ready,
+        Some(_) => AgentAcpState::Unavailable,
+        None => AgentAcpState::Unknown,
+    };
     AgentSummary {
         id: preset.id.clone(),
         name: preset.name.clone(),
@@ -1108,6 +1350,38 @@ fn summary_of(preset: &AgentPreset) -> AgentSummary {
         } else {
             None
         },
+        acp,
+        acp_note: probe.and_then(|probe| probe.error.clone()),
+        install_hint: Some(preset.install_hint()),
+    }
+}
+
+/// 把切换失败翻译成用户能照着做的提示。
+/// 把模型/模式下发到已就绪的 ACP 会话，多个失败合并成一句给 UI。
+async fn apply_session_options(
+    client: &AcpClient,
+    model: Option<String>,
+    mode: Option<String>,
+) -> Option<String> {
+    let mut errors = Vec::new();
+    if let Some(model) = model {
+        if let Err(error) = client.set_model(&model).await {
+            errors.push(option_error("模型", &error));
+        }
+    }
+    if let Some(mode) = mode {
+        if let Err(error) = client.set_mode(&mode).await {
+            errors.push(option_error("模式", &error));
+        }
+    }
+    (!errors.is_empty()).then(|| errors.join("；"))
+}
+
+fn option_error(label: &str, error: &agents_acp::AcpError) -> String {
+    if error.is_method_not_found() {
+        format!("该 Agent 没有暴露{label}切换接口，选择已保存；它仍按自己的默认{label}运行。")
+    } else {
+        format!("切换{label}失败：{error}")
     }
 }
 
@@ -1154,6 +1428,11 @@ struct Slot {
     stream_task: Option<JoinHandle<()>>,
     /// 事件泵的冲刷请求：回合结束时先让它把已到达的通知转发完，再发 `TurnFinished`。
     flush: Option<UnboundedSender<oneshot::Sender<()>>>,
+    /// 握手期间改过模型/模式，正在向刚就绪的 Agent 补发。
+    ///
+    /// 补发完成前不允许出队 prompt：ACP 的连接是串行请求，先发的 prompt 会让
+    /// 补发排在它后面，用户看到的就是「设了但第一轮没生效」。
+    options_pending: bool,
 }
 
 impl Slot {
@@ -1169,6 +1448,7 @@ impl Slot {
             pending_prompts: VecDeque::new(),
             stream_task: None,
             flush: None,
+            options_pending: false,
         }
     }
 }

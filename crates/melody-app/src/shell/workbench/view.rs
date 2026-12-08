@@ -19,6 +19,8 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState, Position, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
+    switch::Switch,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
 
@@ -29,8 +31,8 @@ use melody_core::{
     WORKBENCH_TERMINAL_HEIGHT_MAX, WORKBENCH_TERMINAL_HEIGHT_MIN,
 };
 use melody_engine::{
-    AgentSummary, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime,
-    PermissionView, PromptResource, RpcId, SessionChoice, SessionKey,
+    AgentAcpState, AgentSummary, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime,
+    OptionChange, PermissionView, PromptResource, RpcId, SessionChoice, SessionKey,
 };
 use melody_mcp_bridge::{ExposedTool, McpBridge};
 use melody_pty::PtySession;
@@ -60,6 +62,13 @@ const PUMP_INTERVAL: Duration = Duration::from_millis(33);
 const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// 工具卡片里入参 / 输出的可见行数（超出折叠，避免一张卡吃掉整屏）。
 const TOOL_PREVIEW_LINES: usize = 14;
+
+/// 工作台要壳层替它做的事（工作台不持有路由）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkbenchEvent {
+    /// 打开插件中心（插件工具面板空态里的入口）。
+    OpenPluginHub,
+}
 
 /// 终端抽屉改高 / 右栏改宽的拖拽载荷。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +138,21 @@ pub(crate) struct WorkbenchView {
     history_requested: HashSet<String>,
     /// 各会话 Agent 自报的模型 / 模式候选（Composer 的胶囊菜单用）。
     options: HashMap<String, SessionOptions>,
+    /// 按 `agent_id` 缓存的 ACP 探测结果：发第一条消息前就有模型/模式可选项。
+    agent_options: HashMap<String, SessionOptions>,
+    /// 正在探测的 Agent（下拉里显示「正在加载…」）。
+    probing_agents: HashSet<String>,
+    /// 已经探测过的 Agent（成功或失败都算）。
+    ///
+    /// 渲染每帧都会问一次「要不要探测」，没有这个记录，一个起不来的 Agent 会
+    /// 被每帧重新拉起一个子进程。用户显式点选时才重试。
+    probe_attempts: HashSet<String>,
+    /// 后台探测出来的「真正能说话」的 Agent：用户没显式选过时用它。
+    ///
+    /// 只活在内存里：这次启动哪个 Agent 打通了，下次不一定，别把结论落盘。
+    auto_agent_id: Option<String>,
+    /// 探测失败原因（下拉里显示原因与安装提示）。
+    agent_probe_errors: HashMap<String, String>,
     /// 沉底 Composer 的多行输入。
     composer: Entity<TextareaState>,
     /// Composer 是否聚焦（聚焦时描边提亮）。
@@ -281,6 +305,11 @@ impl WorkbenchView {
             engine_error: None,
             history_requested: HashSet::new(),
             options: HashMap::new(),
+            agent_options: HashMap::new(),
+            probing_agents: HashSet::new(),
+            probe_attempts: HashSet::new(),
+            auto_agent_id: None,
+            agent_probe_errors: HashMap::new(),
             composer,
             composer_focused: false,
             pending_send: false,
@@ -645,21 +674,64 @@ impl WorkbenchView {
             match event {
                 EngineEvent::Agents { agents } => {
                     self.agents = agents;
-                    // 探测出本机已装 Agent 且用户还没选过时，默认选中第一个可用的。
-                    let chosen = self
-                        .app_state
-                        .read(cx)
-                        .workbench()
-                        .composer_agent_id
-                        .clone()
-                        .filter(|id| !id.is_empty());
-                    if chosen.is_none() {
-                        if let Some(agent) = self.agents.iter().find(|agent| agent.installed) {
-                            let id = agent.id.clone();
-                            self.set_composer_pref(cx, |settings| {
-                                settings.composer_agent_id = Some(id);
-                            });
+                    // 引擎重启＝上一轮的探测结论作废：「装了但起不来」多半是登录
+                    // 状态变了，值得重新给一次机会。
+                    self.agent_probe_errors.clear();
+                    self.agent_options.clear();
+                    self.probing_agents.clear();
+                    self.probe_attempts.clear();
+                    self.auto_agent_id = None;
+                    // 「就绪」不能只看 `command -v`：把每个已安装的都真起一次，
+                    // 谁先握手成功就默认选谁，用户不必对着一个起不来的 Agent 干等。
+                    self.probe_all_agents(cx);
+                }
+                EngineEvent::AgentProbe {
+                    agent_id,
+                    ready,
+                    models,
+                    modes,
+                    error,
+                } => {
+                    self.probing_agents.remove(&agent_id);
+                    if ready {
+                        self.agent_probe_errors.remove(&agent_id);
+                        self.agent_options.insert(
+                            agent_id.clone(),
+                            SessionOptions {
+                                models: models.clone(),
+                                modes: modes.clone(),
+                            },
+                        );
+                        // 用户没显式选过、当前自动选中的又还没打通：换这个能说话的。
+                        let explicit = self
+                            .app_state
+                            .read(cx)
+                            .workbench()
+                            .composer_agent_id
+                            .clone()
+                            .filter(|id| !id.is_empty());
+                        let auto_stuck = self
+                            .auto_agent_id
+                            .as_ref()
+                            .is_none_or(|id| self.agent_probe_errors.contains_key(id));
+                        if explicit.is_none() && auto_stuck {
+                            self.auto_agent_id = Some(agent_id.clone());
+                            cx.notify();
                         }
+                    } else {
+                        self.agent_probe_errors
+                            .insert(agent_id.clone(), error.unwrap_or_default());
+                        if self.auto_agent_id.as_deref() == Some(agent_id.as_str()) {
+                            self.auto_agent_id = None;
+                        }
+                    }
+                    // 探测结果改变的是「能不能选」，下拉本身要立刻反映。
+                    cx.notify();
+                }
+                EngineEvent::OptionApplied { session_id, error } => {
+                    if let Some(message) = error {
+                        self.chats.entry(session_id).or_default().notice(message);
+                        reload = true;
                     }
                 }
                 EngineEvent::Options {
@@ -790,8 +862,23 @@ impl WorkbenchView {
             .workbench()
             .composer_agent_id
             .clone();
+        let installed = |id: &str| {
+            self.agents
+                .iter()
+                .any(|agent| agent.id == id && agent.installed)
+        };
         selected
-            .filter(|id| self.agents.iter().any(|agent| &agent.id == id))
+            .filter(|id| installed(id))
+            .or_else(|| self.auto_agent_id.clone().filter(|id| installed(id)))
+            // 探测还没回来的空窗：至少别选一个「装了但上次起不来」的。
+            .or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|agent| {
+                        agent.installed && !self.agent_probe_errors.contains_key(&agent.id)
+                    })
+                    .map(|agent| agent.id.clone())
+            })
             .or_else(|| {
                 self.agents
                     .iter()
@@ -950,6 +1037,79 @@ impl WorkbenchView {
         update(&mut settings);
         self.app_state
             .update(cx, |state, cx| state.set_workbench(settings, cx));
+        cx.notify();
+    }
+
+    /// 后台探测当前选中 Agent 的模型/模式：每个 Agent 只探一次。
+    ///
+    /// 探测在引擎里跑（`ProbeAgent`），结果按 `agent_id` 缓存；用户在发第一条
+    /// 消息前就能点开下拉，而不是等懒启动握手完才有列表。
+    fn ensure_agent_probe(&mut self, cx: &mut Context<Self>) {
+        let agent_id = self.composer_agent_id(cx);
+        self.probe_agent(agent_id, cx);
+    }
+
+    /// 给「每个已安装的 Agent」各发一次后台探测。
+    ///
+    /// 目的只有一个：默认选中必须落在真正能说话的那个上。探测本身很轻（起一个
+    /// 子进程握个手就关掉），失败也不会拖住 UI——引擎那边有独立超时。
+    fn probe_all_agents(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|agent| agent.installed)
+            .map(|agent| agent.id.clone())
+            .collect();
+        for id in ids {
+            self.probe_agent(id, cx);
+        }
+    }
+
+    fn probe_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        if agent_id.is_empty()
+            || self.agent_options.contains_key(&agent_id)
+            || self.probing_agents.contains(&agent_id)
+            || self.probe_attempts.contains(&agent_id)
+        {
+            return;
+        }
+        let Some(workspace) = self.workspace_cwd() else {
+            return;
+        };
+        // 先确认引擎还活着再标「探测中」：否则引擎尚未就绪时下拉会永远显示
+        // 「正在加载」，用户等到也没结果。
+        let engine = self.engine.borrow();
+        let Some(handle) = engine.as_ref() else {
+            return;
+        };
+        self.probing_agents.insert(agent_id.clone());
+        self.probe_attempts.insert(agent_id.clone());
+        handle.send(EngineCmd::ProbeAgent {
+            agent_id,
+            workspace,
+        });
+        drop(engine);
+        cx.notify();
+    }
+
+    /// 把用户的模型 / 模式选择下发给引擎：已连上的会话立刻切，未连上的等握手。
+    fn apply_session_option(
+        &mut self,
+        cx: &mut Context<Self>,
+        session_id: Option<String>,
+        is_model: bool,
+        change: OptionChange,
+    ) {
+        let Some(session_id) = session_id else {
+            return;
+        };
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::SetSessionOption {
+                session_id,
+                model: is_model.then(|| change.clone()),
+                mode: (!is_model).then_some(change),
+            });
+        }
         cx.notify();
     }
 
@@ -2144,7 +2304,6 @@ impl WorkbenchView {
             .chats
             .get(session_id)
             .is_some_and(|chat| chat.is_running());
-        let options = self.options.get(session_id).cloned().unwrap_or_default();
         let agents = self.agents.clone();
         let selected = self.composer_agent_id(cx);
         let settings = self.app_state.read(cx).workbench().clone();
@@ -2153,14 +2312,30 @@ impl WorkbenchView {
             .find(|agent| agent.id == selected)
             .map(|agent| agent.name.clone())
             .unwrap_or_else(|| "选择 Agent".to_string());
-        let model_label = settings
-            .composer_model
-            .clone()
-            .unwrap_or_else(|| "默认模型".to_string());
-        let mode_label = settings
-            .composer_mode
-            .clone()
-            .unwrap_or_else(|| "默认模式".to_string());
+        // 会话自报的列表优先（已经在用的是真实生效的那份）；还没有会话时用
+        // 选中 Agent 的探测结果，用户发第一条消息前就能选。
+        let probed = self.agent_options.get(&selected).cloned();
+        let probing = self.probing_agents.contains(&selected);
+        let probe_note = self.agent_probe_errors.get(&selected).cloned();
+        let session_choices = self.options.get(session_id).cloned().unwrap_or_default();
+        let models = if session_choices.models.is_empty() {
+            probed
+                .as_ref()
+                .map(|options| options.models.clone())
+                .unwrap_or_default()
+        } else {
+            session_choices.models.clone()
+        };
+        let modes = if session_choices.modes.is_empty() {
+            probed
+                .as_ref()
+                .map(|options| options.modes.clone())
+                .unwrap_or_default()
+        } else {
+            session_choices.modes.clone()
+        };
+        let model_label = choice_label(&models, settings.composer_model.as_deref(), "默认模型");
+        let mode_label = choice_label(&modes, settings.composer_mode.as_deref(), "默认模式");
 
         if self.pending_mention_accept {
             self.pending_mention_accept = false;
@@ -2204,8 +2379,13 @@ impl WorkbenchView {
         let panel_bg = cx.theme().background;
         let accent = cx.theme().accent;
 
+        self.ensure_agent_probe(cx);
+
         let weak_agent = weak.clone();
         let selected_id = selected.clone();
+        // 探测过的启动失败原因（缺登录 / 缺配置）比「已安装」更接近真相：
+        // 混进 Agent 列表，用户一眼看到该选谁、为什么不能用。
+        let probe_errors = self.agent_probe_errors.clone();
         let agent_button = Button::new("wb-composer-agent")
             .ghost()
             .small()
@@ -2213,26 +2393,46 @@ impl WorkbenchView {
             .icon(Icon::new(gpui_kit::assets::IconName::Sparkles).size_3())
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
-                agents.iter().fold(menu, |menu, agent| {
+                let menu = agents.iter().fold(menu, |menu, agent| {
                     let weak = weak_agent.clone();
                     let id = agent.id.clone();
                     let checked = agent.id == selected_id;
-                    let label = if agent.installed {
-                        agent.name.clone()
-                    } else {
-                        format!("{}（未安装）", agent.name)
-                    };
-                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                        move |_, _, cx| {
-                            let id = id.clone();
-                            let _ = weak.update(cx, |view, cx| {
-                                view.set_composer_pref(cx, |settings| {
-                                    settings.composer_agent_id = Some(id);
+                    let label =
+                        agent_menu_label(agent, probe_errors.get(&agent.id).map(String::as_str));
+                    menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(checked)
+                            .disabled(!agent.installed)
+                            .on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.set_composer_pref(cx, |settings| {
+                                        settings.composer_agent_id = Some(id.clone());
+                                    });
+                                    // 用户亲手点了这个 Agent：之前的失败结论作废，
+                                    // 重新握一次手（登录状态可能刚变过）。
+                                    view.probe_attempts.remove(&id);
+                                    view.agent_probe_errors.remove(&id);
+                                    view.ensure_agent_probe(cx);
                                 });
-                            });
-                        },
-                    ))
-                })
+                            }),
+                    )
+                });
+                // 选中项不可用时，把第一手原因摆在列表下面：用户不用猜。
+                // 真跑过一次的失败原因（登录 / 配置）优先于静态的安装提示。
+                let note = probe_errors
+                    .get(&selected_id)
+                    .map(String::as_str)
+                    .or_else(|| {
+                        agents
+                            .iter()
+                            .find(|agent| agent.id == selected_id)
+                            .and_then(|agent| agent.acp_note.as_deref())
+                    });
+                match note {
+                    Some(note) => menu.separator().item(PopupMenuItem::label(menu_note(note))),
+                    None => menu,
+                }
             });
 
         let action = if running {
@@ -2260,85 +2460,41 @@ impl WorkbenchView {
         };
 
         let weak_capsule = weak.clone();
-        let capsule = {
-            let label = if tool_count == 0 {
-                "插件工具".to_string()
-            } else {
-                format!("{tool_count} 插件工具")
-            };
-            let button = Button::new("wb-composer-mcp")
-                .ghost()
-                .small()
-                .label(label)
-                .icon(Icon::new(gpui_kit::assets::IconName::Puzzle).size_3())
-                .disabled(tool_count == 0)
-                .on_click(move |_, _, cx| {
-                    let _ = weak_capsule.update(cx, |view, cx| {
-                        view.plugin_tools_open = !view.plugin_tools_open;
-                        cx.notify();
-                    });
-                });
-            if tool_count == 0 {
-                button
-                    .tooltip("启用插件后会自动通过 MCP 暴露给 Agent")
-                    .into_any_element()
-            } else {
-                button
-                    .tooltip("查看已自动暴露给 Agent 的插件能力")
-                    .into_any_element()
-            }
+        let capsule_label = if tool_count == 0 {
+            "插件工具".to_string()
+        } else {
+            format!("{tool_count} 插件工具")
         };
-
         let plugin_panel = if self.plugin_tools_open {
-            let mut by_plugin: std::collections::BTreeMap<&str, Vec<&ExposedTool>> =
-                std::collections::BTreeMap::new();
-            for tool in exposed_tools.iter() {
-                by_plugin
-                    .entry(tool.plugin_name.as_str())
-                    .or_default()
-                    .push(tool);
-            }
-            let rows = by_plugin.into_iter().map(|(plugin, tools)| {
-                let methods = tools
-                    .iter()
-                    .map(|tool| tool.method.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child(plugin.to_string()),
-                            )
-                            .child(div().text_xs().text_color(subtitle).child(methods)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(subtitle)
-                            .child(format!("{} 项能力已通过 MCP 自动暴露", tools.len())),
-                    )
-            });
-            Some(
-                v_flex()
-                    .id("wb-composer-mcp-panel")
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border.alpha(0.6))
-                    .bg(panel_bg)
-                    .p_2()
-                    .gap_2()
-                    .children(rows)
-                    .into_any_element(),
-            )
+            Some(self.render_plugin_tools_panel(weak, cx))
         } else {
             None
+        };
+        let capsule = {
+            let weak_open = weak_capsule.clone();
+            let trigger = Button::new("wb-composer-mcp-trigger")
+                .ghost()
+                .small()
+                .label(capsule_label)
+                .icon(Icon::new(gpui_kit::assets::IconName::Puzzle).size_3());
+            // 独立浮层：锚在按钮上方，点外部 / Esc 由 Popover 自己关；输入框里
+            // 再也不塞工具清单。
+            let mut popover = Popover::new("wb-composer-mcp")
+                .anchor(Anchor::BottomLeft)
+                .offset(px(6.))
+                .open(self.plugin_tools_open)
+                .on_open_change(move |open, _, cx| {
+                    let open = *open;
+                    let _ = weak_open.update(cx, |view, cx| {
+                        view.plugin_tools_open = open;
+                        cx.notify();
+                    });
+                })
+                .trigger(trigger);
+            if let Some(panel) = plugin_panel {
+                popover = popover.child(panel);
+            }
+            popover.into_any_element()
         };
 
         let attachment_chips = if self.attached_files.is_empty() && self.attached_images.is_empty()
@@ -2593,7 +2749,6 @@ impl WorkbenchView {
                     .gap_1()
                     .when_some(attachment_chips, |this, chips| this.child(chips))
                     .child(input)
-                    .when_some(plugin_panel, |this, panel| this.child(panel))
                     .child(
                         h_flex()
                             .w_full()
@@ -2603,17 +2758,29 @@ impl WorkbenchView {
                             .child(agent_button)
                             .child(choice_menu(
                                 "wb-composer-model",
-                                model_label,
-                                options.models.clone(),
-                                settings.composer_model.clone(),
+                                ChoiceMenuSpec {
+                                    label: model_label,
+                                    choices: models,
+                                    current: settings.composer_model.clone(),
+                                    session_id: Some(session_id.to_string()),
+                                    is_model: true,
+                                    loading: probing,
+                                    note: probe_note.clone(),
+                                },
                                 weak.clone(),
                                 |settings, value| settings.composer_model = value,
                             ))
                             .child(choice_menu(
                                 "wb-composer-mode",
-                                mode_label,
-                                options.modes.clone(),
-                                settings.composer_mode.clone(),
+                                ChoiceMenuSpec {
+                                    label: mode_label,
+                                    choices: modes,
+                                    current: settings.composer_mode.clone(),
+                                    session_id: Some(session_id.to_string()),
+                                    is_model: false,
+                                    loading: probing,
+                                    note: probe_note,
+                                },
                                 weak.clone(),
                                 |settings, value| settings.composer_mode = value,
                             ))
@@ -2622,6 +2789,202 @@ impl WorkbenchView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 插件工具面板（Popover 内容）：按插件分组，带「允许 Agent 使用」开关。
+    ///
+    /// 数据来自 MCP 桥的完整目录（含被关掉的插件），所以拨回去的开关一直
+    /// 在列表里；开关即时落盘并立刻广播 `notifications/tools/list_changed`。
+    fn render_plugin_tools_panel(
+        &self,
+        weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let hover = cx.theme().muted.alpha(0.45);
+        let disabled: HashSet<String> = self
+            .app_state
+            .read(cx)
+            .mcp_disabled_plugins()
+            .iter()
+            .cloned()
+            .collect();
+        let all = self
+            .mcp_bridge
+            .as_ref()
+            .map(|bridge| bridge.all_tools())
+            .unwrap_or_default();
+        let enabled_count = all
+            .iter()
+            .filter(|tool| !disabled.contains(&tool.plugin_id))
+            .count();
+        let mut by_plugin: Vec<(&str, &str, Vec<&ExposedTool>)> = Vec::new();
+        for tool in &all {
+            match by_plugin
+                .iter_mut()
+                .find(|(id, _, _)| *id == tool.plugin_id.as_str())
+            {
+                Some((_, _, tools)) => tools.push(tool),
+                None => by_plugin.push((
+                    tool.plugin_id.as_str(),
+                    tool.plugin_name.as_str(),
+                    vec![tool],
+                )),
+            }
+        }
+
+        let mut panel = v_flex()
+            .id("wb-plugin-tools")
+            .w(px(420.))
+            .max_h(px(380.))
+            .overflow_y_scroll()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().font_semibold().child("插件工具（MCP）"))
+                    .child(
+                        div().rounded_full().bg(hover).px(px(6.)).py(px(1.)).child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("已启用 {enabled_count} / 共 {}", all.len())),
+                        ),
+                    ),
+            )
+            .child(div().text_xs().text_color(muted).child(
+                "已启用的插件能力会自动暴露给本地 Agent；关掉后 Agent 的工具列表会立即更新。",
+            ));
+
+        if by_plugin.is_empty() {
+            let weak = weak.clone();
+            panel = panel.child(
+                v_flex()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border.alpha(0.5))
+                    .p_3()
+                    .child(div().text_sm().child("还没有任何插件把能力暴露给 Agent"))
+                    .child(div().text_xs().text_color(muted).child(
+                        "启用一个带 Agent 能力的插件（例如多智能体工作台），工具会出现在这里。",
+                    ))
+                    .child(
+                        Button::new("wb-plugin-tools-hub")
+                            .small()
+                            .label("前往插件中心")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.plugin_tools_open = false;
+                                    cx.emit(WorkbenchEvent::OpenPluginHub);
+                                });
+                            }),
+                    ),
+            );
+            return panel.into_any_element();
+        }
+
+        for (plugin_id, plugin_name, tools) in by_plugin {
+            let enabled = !disabled.contains(plugin_id);
+            let exposed = if enabled { tools.len() } else { 0 };
+            let weak_toggle = weak.clone();
+            let plugin_for_toggle = plugin_id.to_string();
+            let rows = tools.iter().map(|tool| {
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .bg(hover)
+                            .px(px(5.))
+                            .py(px(1.))
+                            .child(div().text_xs().text_color(muted).child(tool.method.clone())),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_xs().child(if tool.title.is_empty() {
+                                tool.method.clone()
+                            } else {
+                                tool.title.clone()
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(tool.description.clone()),
+                            ),
+                    )
+                    .into_any_element()
+            });
+            panel = panel.child(
+                v_flex()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border.alpha(0.5))
+                    .p_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(crate::plugins::renderer::icon_for_name(plugin_name))
+                                    .with_size(px(14.))
+                                    .text_color(muted),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(plugin_name.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("{exposed}/{} 已启用", tools.len())),
+                            )
+                            .child(
+                                Switch::new(format!("wb-mcp-toggle-{plugin_id}"))
+                                    .small()
+                                    .checked(enabled)
+                                    .on_click(move |checked, _, cx| {
+                                        let exposed = *checked;
+                                        let plugin_id = plugin_for_toggle.clone();
+                                        let _ = weak_toggle.update(cx, |view, cx| {
+                                            view.app_state.update(cx, |state, cx| {
+                                                state.set_plugin_mcp_exposed(
+                                                    &plugin_id, exposed, cx,
+                                                );
+                                            });
+                                            if let Some(bridge) = &view.mcp_bridge {
+                                                bridge.set_disabled_plugins(
+                                                    view.app_state
+                                                        .read(cx)
+                                                        .mcp_disabled_plugins()
+                                                        .to_vec(),
+                                                );
+                                            }
+                                            view.tools_cache = None;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                    .children(rows),
+            );
+        }
+        panel.into_any_element()
     }
 
     fn render_terminal_drawer(
@@ -3467,54 +3830,150 @@ struct SessionOptions {
     modes: Vec<SessionChoice>,
 }
 
-/// Composer 控制条上的选择器胶囊：点开列出 Agent 自报的候选，选中即落设置。
+/// 选择器胶囊的数据源与状态。
+struct ChoiceMenuSpec {
+    /// 按钮上显示的文字（当前选中项的可读名，未选时是「默认模型 / 默认模式」）。
+    label: String,
+    /// Agent 自报的候选。
+    choices: Vec<SessionChoice>,
+    /// 当前设置里的选择（id）。
+    current: Option<String>,
+    /// 需要同步切换的会话（没有会话时只落设置）。
+    session_id: Option<String>,
+    /// 这是模型选择器还是模式选择器。
+    is_model: bool,
+    /// 该 Agent 正在探测：下拉里如实说「正在加载」。
+    loading: bool,
+    /// 探测失败原因：下拉里说清为什么没有可选项。
+    note: Option<String>,
+}
+
+/// 当前选中的可读名：选中的 id 不在候选里（Agent 换过模型表）时退回 id。
+fn choice_label(choices: &[SessionChoice], current: Option<&str>, fallback: &str) -> String {
+    match current {
+        None => fallback.to_string(),
+        Some(id) => choices
+            .iter()
+            .find(|choice| choice.id == id)
+            .map(|choice| choice.name.clone())
+            .unwrap_or_else(|| id.to_string()),
+    }
+}
+
+/// Agent 下拉里的状态后缀：一眼看出能不能直接聊。
+fn agent_menu_label(agent: &AgentSummary, probe_error: Option<&str>) -> String {
+    if !agent.installed {
+        return format!("{}（未安装）", agent.name);
+    }
+    // 装好了但真起不来（缺登录、缺配置）：别再标「就绪」骗用户去等。
+    if let Some(error) = probe_error {
+        let reason = menu_note(error);
+        return format!("{} · 启动失败：{reason}", agent.name);
+    }
+    match agent.acp {
+        AgentAcpState::Ready => format!("{} · 就绪", agent.name),
+        AgentAcpState::Unavailable => format!("{} · ACP 不可用", agent.name),
+        AgentAcpState::Unknown => format!("{} · 待探测", agent.name),
+    }
+}
+
+/// 菜单里的一行说明：只留第一行、限长，避免撑爆下拉宽度。
+fn menu_note(note: &str) -> String {
+    let line = note.lines().next().unwrap_or(note).trim();
+    let mut text: String = line.chars().take(140).collect();
+    if text.chars().count() < line.chars().count() {
+        text.push('…');
+    }
+    text
+}
+
+/// Composer 控制条上的选择器胶囊：点开列出 Agent 自报的候选。
 ///
-/// 候选取自 `session/new` / `session/load` 的响应，引擎不猜；空列表时只剩
-/// 「默认」一项，等价于让 Agent 自己决定。
+/// 选中即落设置，并立刻把 `session/set_model` / `session/set_mode` 下发给
+/// 当前会话（会话还没握手时引擎会把它记在槽里，首轮握手后应用）。
+/// 空列表不是自说自话的空白下拉：正在探测就说「正在加载」，协议不暴露切换项
+/// 就说清「使用默认配置」，点开永远有反馈。
 fn choice_menu(
     id: &'static str,
-    label: String,
-    choices: Vec<SessionChoice>,
-    current: Option<String>,
+    spec: ChoiceMenuSpec,
     weak: WeakEntity<WorkbenchView>,
     apply: fn(&mut WorkbenchSettings, Option<String>),
 ) -> AnyElement {
+    let session = spec.session_id.clone();
+    let is_model = spec.is_model;
+    let loading_label = if is_model {
+        "正在加载模型列表…"
+    } else {
+        "正在加载模式列表…"
+    };
     Button::new(id)
         .ghost()
         .small()
-        .label(label)
+        .label(spec.label)
         .dropdown_caret(true)
         .dropdown_menu(move |menu, _, _| {
             let menu = menu.item(
                 PopupMenuItem::new("默认")
-                    .checked(current.is_none())
+                    .checked(spec.current.is_none())
                     .on_click({
                         let weak = weak.clone();
+                        let session = session.clone();
                         move |_, _, cx| {
+                            let session = session.clone();
                             let _ = weak.update(cx, |view, cx| {
                                 view.set_composer_pref(cx, |settings| apply(settings, None));
+                                view.apply_session_option(
+                                    cx,
+                                    session.clone(),
+                                    is_model,
+                                    OptionChange::Clear,
+                                );
                             });
                         }
                     }),
             );
-            choices.iter().fold(menu, |menu, choice| {
-                let weak = weak.clone();
-                let value = choice.id.clone();
-                let checked = current.as_deref() == Some(choice.id.as_str());
-                menu.item(
-                    PopupMenuItem::new(choice.name.clone())
-                        .checked(checked)
-                        .on_click(move |_, _, cx| {
-                            let value = value.clone();
-                            let _ = weak.update(cx, |view, cx| {
-                                view.set_composer_pref(cx, |settings| apply(settings, Some(value)));
-                            });
-                        }),
-                )
-            })
+            let menu = if spec.loading {
+                menu.item(PopupMenuItem::label(loading_label))
+            } else if spec.choices.is_empty() {
+                let note = spec
+                    .note
+                    .as_deref()
+                    .map(menu_note)
+                    .unwrap_or_else(|| "该 Agent 使用默认配置，未暴露切换项".to_string());
+                menu.item(PopupMenuItem::label(note))
+            } else {
+                spec.choices.iter().fold(menu, |menu, choice| {
+                    let weak = weak.clone();
+                    let session = session.clone();
+                    let value = choice.id.clone();
+                    let checked = spec.current.as_deref() == Some(choice.id.as_str());
+                    menu.item(
+                        PopupMenuItem::new(choice.name.clone())
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                let value = value.clone();
+                                let session = session.clone();
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.set_composer_pref(cx, |settings| {
+                                        apply(settings, Some(value.clone()))
+                                    });
+                                    view.apply_session_option(
+                                        cx,
+                                        session.clone(),
+                                        is_model,
+                                        OptionChange::Set(value.clone()),
+                                    );
+                                });
+                            }),
+                    )
+                })
+            };
+            menu
         })
         .into_any_element()
 }
+
+impl EventEmitter<WorkbenchEvent> for WorkbenchView {}
 
 impl Drop for WorkbenchView {
     fn drop(&mut self) {

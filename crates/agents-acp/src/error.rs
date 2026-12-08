@@ -61,6 +61,14 @@ pub enum AcpError {
         source: std::io::Error,
     },
 
+    /// Agent 子进程没完成握手就失败了（超时、早退，或输出根本不是 JSON-RPC）。
+    ///
+    /// 与 [`Self::Timeout`] / [`Self::ProcessExited`] 的区别是：这里带着**现场证据**
+    /// —— 实际执行的命令、退出码、stderr 末尾与早期非 JSON-RPC 输出。UI 直接展示
+    /// 这段文字，用户不用再猜「为什么 60 秒后只说了一句超时」。
+    #[error("{0}")]
+    Startup(StartupFailure),
+
     /// Agent 返回了 JSON-RPC 错误响应。
     #[error("Agent 返回错误（{method}）：[{code}] {message}")]
     Rpc {
@@ -188,13 +196,33 @@ impl AcpError {
         }
     }
 
+    /// 构造一个 `Startup` 错误（握手失败的现场证据）。
+    pub fn startup(
+        command: impl Into<String>,
+        reason: impl Into<String>,
+        exit: Option<String>,
+        stderr: Vec<String>,
+        stdout_noise: Vec<String>,
+    ) -> Self {
+        Self::Startup(StartupFailure {
+            command: command.into(),
+            reason: reason.into(),
+            exit,
+            stderr,
+            stdout_noise,
+        })
+    }
+
     /// 这个错误是否意味着「会话已经不能再用」。
     ///
     /// 调用方（daemon / UI）据此决定是重试、提示重开会话，还是静默降级。
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            Self::TransportClosed | Self::ProcessExited { .. } | Self::SessionClosed
+            Self::TransportClosed
+                | Self::ProcessExited { .. }
+                | Self::SessionClosed
+                | Self::Startup { .. }
         )
     }
 
@@ -202,4 +230,95 @@ impl AcpError {
     pub fn is_method_not_found(&self) -> bool {
         matches!(self, Self::MethodNotFound { .. })
     }
+}
+
+// ── 启动失败的现场证据 ──────────────────────────────────────────────────────
+
+/// 握手阶段失败时带着的证据：命令、退出码、stderr 与非 ACP 输出。
+///
+/// 交给 UI 展示时只用 [`Display`](std::fmt::Display)：它把证据排成「原因 /
+/// 命令 / 进程 / stderr / 非 ACP 输出 / 建议」几行，用户照着就能动手。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupFailure {
+    /// 实际执行的命令行（环境变量只留键名，值不入日志）。
+    pub command: String,
+    /// 一句话原因。
+    pub reason: String,
+    /// 退出状态文案（子进程已退出时）。
+    pub exit: Option<String>,
+    /// stderr 末尾若干行。
+    pub stderr: Vec<String>,
+    /// 早期非 JSON-RPC 输出（把交互式 CLI 当 ACP 起时最常见）。
+    pub stdout_noise: Vec<String>,
+}
+
+/// 启动失败时最多展示几行 stderr。
+const STARTUP_STDERR_LINES: usize = 8;
+/// 启动失败时最多展示几行非 ACP 输出。
+const STARTUP_NOISE_LINES: usize = 5;
+
+impl StartupFailure {
+    /// 按证据给出可操作的建议。
+    pub fn hint(&self) -> &'static str {
+        let haystack = self
+            .stderr
+            .iter()
+            .chain(self.stdout_noise.iter())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        if haystack.contains("no api key")
+            || haystack.contains("not logged in")
+            || haystack.contains("unauthorized")
+            || haystack.contains("please log in")
+        {
+            "该 Agent 还没完成登录/授权：先用它自己的登录命令（或设置页里的 API Key）登录后重试。"
+        } else if haystack.contains("command not found")
+            || haystack.contains("no such file")
+            || haystack.contains("not recognized")
+        {
+            "找不到可执行文件：确认已安装，或改用 npx/uvx 分发方式后重试。"
+        } else if haystack.contains("permission denied") || haystack.contains("eacces") {
+            "命令没有执行权限：检查安装路径的权限后重试。"
+        } else if self.stdout_noise.is_empty() {
+            "确认该 Agent 支持 ACP（多数 CLI 需要专用 ACP 适配器或 `acp` 子命令）；也可以在下拉里改选一个标记为「就绪」的 Agent。"
+        } else {
+            "该命令的输出不是 ACP（JSON-RPC）帧：它很可能是交互式 TUI 而非 ACP 服务端，请换成该 Agent 的 ACP 适配器命令。"
+        }
+    }
+}
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Agent 启动失败：{}\n命令：{}", self.reason, self.command)?;
+        if let Some(exit) = &self.exit {
+            write!(f, "\n进程：{exit}")?;
+        }
+        if !self.stderr.is_empty() {
+            write!(
+                f,
+                "\nstderr 末尾：\n{}",
+                tail_lines(&self.stderr, STARTUP_STDERR_LINES)
+            )?;
+        }
+        if !self.stdout_noise.is_empty() {
+            write!(
+                f,
+                "\n非 ACP 输出（解析不出 JSON-RPC 帧）：\n{}",
+                tail_lines(&self.stdout_noise, STARTUP_NOISE_LINES)
+            )?;
+        }
+        write!(f, "\n建议：{}", self.hint())
+    }
+}
+
+/// 取末 `limit` 行拼成一段（行内多余空白压成单空格）。
+fn tail_lines(lines: &[String], limit: usize) -> String {
+    let start = lines.len().saturating_sub(limit);
+    lines[start..]
+        .iter()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
