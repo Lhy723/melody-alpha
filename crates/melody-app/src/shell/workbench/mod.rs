@@ -3,4 +3,4 @@
 mod store;
 mod view;
 
-pub(crate) use view::WorkbenchView;
+pub(crate) use view::{WorkbenchSidebar, WorkbenchView};

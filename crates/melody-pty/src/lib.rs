@@ -28,12 +28,20 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
 /// 回放缓冲上限：UI 晚接入时可以补到最近 256 KiB 输出。
 pub const REPLAY_LIMIT: usize = 256 * 1024;
+
+/// 关闭时等待读线程的最长时间。
+///
+/// 读线程持有 `try_clone_reader` 复制出的 fd，仅关主端不保证它立刻醒来；
+/// 300ms 足够常规 shell 在 `SIGHUP` 后退出，超时就直接 detach，绝不让 UI
+/// 线程在 `join` 上无限阻塞。
+const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// PTY 启停失败。
 #[derive(Debug)]
@@ -110,7 +118,9 @@ struct Shared {
 
 /// 一个本地 PTY 会话。
 pub struct PtySession {
-    master: Box<dyn MasterPty + Send>,
+    /// 关闭时先 `take()`：主端 fd 一关，阻塞在读线程里的 `read` 立即返回，
+    /// 不会再因为从端还开着而无限等 EOF。
+    master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     shared: Arc<Shared>,
@@ -172,7 +182,7 @@ impl PtySession {
             .map_err(|error| PtyError::Spawn(error.to_string()))?;
 
         Ok(Self {
-            master: pair.master,
+            master: Some(pair.master),
             child,
             writer,
             shared,
@@ -197,7 +207,10 @@ impl PtySession {
 
     /// 调整 PTY 尺寸（UI prepaint 实测后调用）。
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), PtyError> {
-        self.master
+        let Some(master) = self.master.as_ref() else {
+            return Err(PtyError::Io(std::io::Error::other("终端已关闭")));
+        };
+        master
             .resize(size(cols, rows))
             .map_err(|error| PtyError::Spawn(error.to_string()))
     }
@@ -255,33 +268,55 @@ impl PtySession {
 
     /// 终止整个进程组并回收子进程；可重复调用。
     ///
-    /// unix 下先 `SIGHUP` 整个会话（shell 与其前台作业），再 `kill` 兜底；
-    /// 最后 `wait` 收尸并 join 读线程，保证返回后不留下孤儿或僵尸。
+    /// unix 下先 `SIGHUP` 前台作业组（`tcgetpgrp` 读到的组可能已不是 shell
+    /// 自己）与 shell 会话组，再 `kill` 兜底。随后立刻丢掉主端：读线程阻塞
+    /// 在 `read` 上时，主端 fd 一关就会返回，不必等从端 EOF。读线程回收
+    /// 只等 [`READER_JOIN_TIMEOUT`]：UI 线程调用本方法时绝不能被 `join`
+    /// 无限拖住，超时就把句柄 detach，线程会在 fd 出错后自行退出。
     pub fn kill_and_wait(&mut self) {
         if self.exited {
-            self.reap();
+            self.reap(READER_JOIN_TIMEOUT);
             return;
         }
         #[cfg(unix)]
-        if let Some(pid) = self.child.process_id() {
+        {
             use nix::{
                 sys::signal::{killpg, Signal},
                 unistd::Pid,
             };
-            // shell 是 `setsid` 出来的会话首进程，pgid == pid。
-            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGHUP);
+            // 交互式 shell 会把前台作业放进自己的进程组；关主端前读一次。
+            let foreground = self
+                .master
+                .as_ref()
+                .and_then(|master| master.process_group_leader());
+            if let Some(pid) = foreground {
+                let _ = killpg(Pid::from_raw(pid), Signal::SIGHUP);
+            }
+            if let Some(pid) = self.child.process_id() {
+                // shell 是 `setsid` 出来的会话首进程，pgid == pid。
+                let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGHUP);
+            }
         }
         let _ = self.child.kill();
-        self.reap();
+        // 先 release 主端：阻塞读立即返回，不会为了等 EOF 无限挂着。
+        self.master.take();
+        self.reap(READER_JOIN_TIMEOUT);
     }
 
-    fn reap(&mut self) {
+    fn reap(&mut self, timeout: Duration) {
         if let Ok(status) = self.child.wait() {
             self.exit_code
                 .get_or_insert_with(|| i32::try_from(status.exit_code()).unwrap_or_default());
         }
         self.exited = true;
-        if let Some(handle) = self.reader.take() {
+        let Some(handle) = self.reader.take() else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if handle.is_finished() {
             let _ = handle.join();
         }
     }
@@ -419,5 +454,23 @@ mod tests {
             }
         }
         panic!("shell 进程仍在：{pid:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_is_bounded_with_a_foreground_job() {
+        let mut pty = ok(PtySession::spawn("/", Some("/bin/sh"), 80, 24));
+        ok(pty.write_input(b"sleep 30\r"));
+        thread::sleep(Duration::from_millis(150));
+        // 前台作业让读端一直有打开中的从端；关闭仍必须在一个很短的上限内返回。
+        let started = Instant::now();
+        pty.kill_and_wait();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "关闭耗时过长：{:?}",
+            started.elapsed()
+        );
+        // 重复关闭保持幂等。
+        pty.kill_and_wait();
     }
 }

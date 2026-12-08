@@ -14,7 +14,6 @@ use gpui_kit::component::{
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
 
-use crate::theme_bridge::ShellPalette;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::{WORKBENCH_TERMINAL_HEIGHT_MAX, WORKBENCH_TERMINAL_HEIGHT_MIN};
@@ -28,12 +27,6 @@ use crate::terminal_surface::{
     TerminalSurface,
 };
 
-/// 左栏默认宽度。
-const SIDEBAR_WIDTH: f32 = 240.0;
-/// 左栏宽度下限。
-const SIDEBAR_MIN: f32 = 200.0;
-/// 左栏宽度上限。
-const SIDEBAR_MAX: f32 = 360.0;
 /// 顶部紧凑栏高度。
 const HEADER_HEIGHT: f32 = 36.0;
 /// 折叠态终端条高度。
@@ -43,11 +36,9 @@ const TERMINAL_HANDLE_HEIGHT: f32 = 4.0;
 /// 终端输出轮询间隔：33ms 约 30fps，肉眼连续且不会空转（无输出时不重绘）。
 const PUMP_INTERVAL: Duration = Duration::from_millis(33);
 
-/// 分区拖拽载荷：左栏改宽、终端抽屉改高。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// 终端抽屉改高的拖拽载荷。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkbenchDrag {
-    #[default]
-    Sidebar,
     Terminal,
 }
 
@@ -87,8 +78,6 @@ pub(crate) struct WorkbenchView {
     collapsed: BTreeSet<String>,
     active_workspace: Option<String>,
     active_session: Option<String>,
-    sidebar_width: f32,
-    sidebar_drag_origin: Option<(f32, f32)>,
     terminal_drag_origin: Option<(f32, f32)>,
     terminals: Vec<TerminalTab>,
     active_terminal: usize,
@@ -129,8 +118,6 @@ impl WorkbenchView {
             collapsed: BTreeSet::new(),
             active_workspace: settings.active_workspace_id.clone(),
             active_session: settings.active_session_id.clone(),
-            sidebar_width: SIDEBAR_WIDTH,
-            sidebar_drag_origin: None,
             terminal_drag_origin: None,
             terminals: Vec::new(),
             active_terminal: 0,
@@ -243,8 +230,12 @@ impl WorkbenchView {
             .update(cx, |state, cx| state.set_workbench(settings, cx));
     }
 
+    /// 抽屉是否展开。
+    ///
+    /// 没有活跃终端时一律按折叠处理：上次退出时留下的 `terminal_open`
+    /// 只是偏好，不应该在启动时撑出一块 260px 的空白。
     fn terminal_open(&self, cx: &App) -> bool {
-        self.app_state.read(cx).workbench().terminal_open
+        self.app_state.read(cx).workbench().terminal_open && !self.terminals.is_empty()
     }
 
     fn terminal_height(&self, cx: &App) -> f32 {
@@ -458,7 +449,7 @@ impl WorkbenchView {
     }
 
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.app_state.read(cx).workbench().terminal_open;
+        let open = self.terminal_open(cx);
         if open {
             let mut settings = self.app_state.read(cx).workbench().clone();
             settings.terminal_open = false;
@@ -503,6 +494,16 @@ impl WorkbenchView {
             window.focus(&self.focus_handle, cx);
         }
         cx.notify();
+    }
+
+    /// 显式回收全部终端：退出应用时先于配置落盘调用，`Drop` 也走这里。
+    pub(crate) fn shutdown_terminals(&mut self) {
+        for tab in self.terminals.drain(..) {
+            if let Some(mut pty) = tab.pty.borrow_mut().take() {
+                pty.kill_and_wait();
+            }
+        }
+        self.active_terminal = 0;
     }
 
     fn clear_terminal(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -577,15 +578,6 @@ impl WorkbenchView {
         any_running
     }
 
-    fn begin_sidebar_drag(
-        &mut self,
-        event: &MouseDownEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        self.sidebar_drag_origin = Some((event.position.x.as_f32(), self.sidebar_width));
-    }
-
     fn begin_terminal_drag(
         &mut self,
         event: &MouseDownEvent,
@@ -593,19 +585,6 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.terminal_drag_origin = Some((event.position.y.as_f32(), self.terminal_height(cx)));
-    }
-
-    fn apply_sidebar_drag(&mut self, event: &DragMoveEvent<WorkbenchDrag>, cx: &mut Context<Self>) {
-        let Some((start_x, start_width)) = self.sidebar_drag_origin else {
-            return;
-        };
-        let width = (start_width + (event.event.position.x.as_f32() - start_x))
-            .clamp(SIDEBAR_MIN, SIDEBAR_MAX);
-        if (self.sidebar_width - width).abs() < 0.5 {
-            return;
-        }
-        self.sidebar_width = width;
-        cx.notify();
     }
 
     fn apply_terminal_drag(
@@ -640,10 +619,8 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event.drag(cx) {
-            WorkbenchDrag::Sidebar => self.apply_sidebar_drag(event, cx),
-            WorkbenchDrag::Terminal => self.apply_terminal_drag(event, window, cx),
-        }
+        let WorkbenchDrag::Terminal = event.drag(cx);
+        self.apply_terminal_drag(event, window, cx);
     }
 
     fn render_sidebar_header(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
@@ -678,7 +655,7 @@ impl WorkbenchView {
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
-            .px_3()
+            .px(px(14.))
             .gap_2()
             .items_center()
             .child(
@@ -904,9 +881,14 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    fn render_sidebar(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
-        let appearance = self.app_state.read(cx).appearance().clone();
-        let palette = ShellPalette::new(cx, &appearance);
+    /// 侧栏主体：36px 紧凑栏 + 工作区 / 会话折叠树。
+    ///
+    /// 外层毛玻璃槽位与宽度由壳层统一提供，这里只铺满它。
+    pub(super) fn render_sidebar_body(
+        &self,
+        weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
 
         let header = self.render_sidebar_header(weak, cx);
@@ -974,13 +956,10 @@ impl WorkbenchView {
         };
 
         v_flex()
-            .w(px(self.sidebar_width))
-            .h_full()
-            .flex_shrink_0()
+            .id("wb-sidebar")
+            .size_full()
             .min_h_0()
-            .bg(palette.sidebar_bg)
-            .border_r_1()
-            .border_color(cx.theme().border.alpha(0.45))
+            .text_color(cx.theme().foreground)
             .child(header)
             .child(tree)
             .into_any_element()
@@ -1020,7 +999,7 @@ impl WorkbenchView {
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
-            .px_3()
+            .px(px(14.))
             .gap_2()
             .items_center()
             .child(
@@ -1378,8 +1357,13 @@ impl WorkbenchView {
             let view = view.clone();
             Rc::new(
                 move |row: usize, column: usize, _window: &mut Window, cx: &mut App| {
-                    // 单击 = 清空旧选区并锚定新起点；拖拽再由 selection_extend 拉开。
-                    *selection.borrow_mut() = Some(((row, column), (row, column)));
+                    // 只移动终点，锚点保持 selection_start 写下的位置；否则每
+                    // 次 MouseMove 都把锚点重置到当前格，拖选永远只有一格。
+                    let anchor = selection
+                        .borrow()
+                        .map(|(anchor, _)| anchor)
+                        .unwrap_or((row, column));
+                    *selection.borrow_mut() = Some((anchor, (row, column)));
                     let _ = view.update(cx, |_view, cx| cx.notify());
                 },
             )
@@ -1421,43 +1405,23 @@ impl WorkbenchView {
     }
 }
 
+impl Drop for WorkbenchView {
+    fn drop(&mut self) {
+        self.shutdown_terminals();
+    }
+}
+
 impl Render for WorkbenchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        let divider_color = cx.theme().border.alpha(0.45);
-        let hover_color = cx.theme().accent.alpha(0.5);
 
         if !cx.has_active_drag() {
-            self.sidebar_drag_origin = None;
             self.terminal_drag_origin = None;
         }
 
-        let sidebar = self.render_sidebar(&weak, cx);
         let header = self.render_main_header(cx);
         let body = self.render_main_body(&weak, cx);
         let drawer = self.render_terminal_drawer(&weak, cx);
-
-        // 1px 视觉线 + 7px 命中带：只改宽会把留白撑开，因此命中区绝对定位居中。
-        let sidebar_divider = div()
-            .id("wb-sidebar-divider")
-            .group("wb-sidebar-divider")
-            .relative()
-            .w(px(7.))
-            .h_full()
-            .flex_shrink_0()
-            .cursor_col_resize()
-            .child(
-                div()
-                    .absolute()
-                    .left(px(3.))
-                    .top_0()
-                    .w(px(1.))
-                    .h_full()
-                    .bg(divider_color)
-                    .group_hover("wb-sidebar-divider", move |style| style.bg(hover_color)),
-            )
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_sidebar_drag))
-            .on_drag(WorkbenchDrag::Sidebar, |drag, _, _, cx| cx.new(|_| *drag));
 
         v_flex()
             .id("wb-root")
@@ -1465,25 +1429,9 @@ impl Render for WorkbenchView {
             .min_h_0()
             .track_focus(&self.focus_handle)
             .on_drag_move(cx.listener(Self::on_drag_move))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(sidebar)
-                    .child(sidebar_divider)
-                    .child(
-                        v_flex()
-                            .id("wb-main")
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .h_full()
-                            .child(header)
-                            .child(div().flex_1().min_h_0().w_full().child(body))
-                            .child(drawer),
-                    ),
-            )
+            .child(header)
+            .child(div().flex_1().min_h_0().w_full().child(body))
+            .child(drawer)
     }
 }
 
@@ -1579,6 +1527,38 @@ fn selection_text(
         selected.push(text.trim_end().to_string());
     }
     selected.join("\n")
+}
+
+/// 壳层毛玻璃侧栏槽位里的工作台侧栏。
+///
+/// 工作区树归 [`WorkbenchView`] 所有（数据库连接与选中态都在那边）；这里
+/// 只是一个转发渲染的薄壳，让壳层能把同一份状态放进自己的侧栏槽位，而不是
+/// 在主卡片里再画一条侧栏。
+pub(crate) struct WorkbenchSidebar {
+    workbench: Entity<WorkbenchView>,
+    _observation: Subscription,
+}
+
+impl WorkbenchSidebar {
+    /// 观察工作台实体：工作区 / 会话变化时侧栏跟着重绘。
+    pub fn new(workbench: Entity<WorkbenchView>, cx: &mut Context<Self>) -> Self {
+        let observation = cx.observe(&workbench, |_, _, cx| cx.notify());
+        Self {
+            workbench,
+            _observation: observation,
+        }
+    }
+}
+
+impl Render for WorkbenchSidebar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = self.workbench.downgrade();
+        let mut body = None;
+        self.workbench.update(cx, |view, cx| {
+            body = Some(view.render_sidebar_body(&weak, cx));
+        });
+        body.unwrap_or_else(|| div().into_any_element())
+    }
 }
 
 #[cfg(test)]

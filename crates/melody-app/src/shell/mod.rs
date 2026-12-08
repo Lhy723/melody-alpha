@@ -48,7 +48,8 @@ use melody_plugin_api::{UiEvent, ViewNode};
 
 use icon_rail::IconRail;
 use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView};
-use workbench::WorkbenchView;
+use titlebar::SidebarTitleBar;
+use workbench::{WorkbenchSidebar, WorkbenchView};
 use workspace_shell::WorkspaceShell;
 
 /// 通用点击回调。
@@ -185,8 +186,9 @@ impl ShellRoute {
 /// `ViewNode::Page { sidebar: Some(..), .. }` 时才算「有侧栏」，否则同样自动全宽。
 pub fn route_has_sidebar(route: &ShellRoute, view: Option<&ViewNode>) -> bool {
     match route {
-        ShellRoute::PluginHub | ShellRoute::Workbench => false,
-        ShellRoute::Settings => true,
+        ShellRoute::PluginHub => false,
+        // 工作台的「工作区 / 会话」树常驻壳层毛玻璃侧栏，主卡片只留主工作区。
+        ShellRoute::Settings | ShellRoute::Workbench => true,
         ShellRoute::Plugin(_) => view
             .map(|view| crate::plugins::pages::split_page(view).0.is_some())
             .unwrap_or(false),
@@ -352,6 +354,8 @@ pub struct ShellView {
     plugin_hub_view: Entity<PluginHubView>,
     /// 原生第一方工作台（工作区 / 会话 / 贴底终端）。
     workbench_view: Entity<WorkbenchView>,
+    /// 工作台侧栏：渲染进壳层毛玻璃槽位，与主卡片共享同一份工作台状态。
+    workbench_sidebar: Entity<WorkbenchSidebar>,
     /// 侧栏宽度的可打断插值（`0 ↔ sidebar_width`）。
     ///
     /// 这里存的只是动画中的瞬时值，**不会**回写到 `AppState`：动画期间
@@ -527,6 +531,10 @@ impl ShellView {
             let app_state = app_state.clone();
             cx.new(|cx| WorkbenchView::new(app_state, window, cx))
         };
+        let workbench_sidebar = {
+            let workbench = workbench_view.clone();
+            cx.new(|cx| WorkbenchSidebar::new(workbench, cx))
+        };
 
         // 命令面板只负责「显示 / 搜索 / 高亮」，执行与收尾都交回壳层：
         // 面板因此不依赖路由、托盘与服务层，单测也不需要启动窗口。
@@ -572,6 +580,7 @@ impl ShellView {
             settings_view,
             plugin_hub_view,
             workbench_view,
+            workbench_sidebar,
             plugin_center,
             plugin_pages: HashMap::new(),
             plugin_sidebars: HashMap::new(),
@@ -635,6 +644,13 @@ impl ShellView {
     pub fn shutdown_plugins(&self, cx: &mut App) {
         self.plugin_center
             .update(cx, |center, cx| center.stop_all(cx));
+    }
+
+    /// 退出前回收工作台的全部 PTY：工作台实体不一定在主窗口销毁前析构，
+    /// 显式收一次才能保证不留下孤儿 shell / 前台作业。
+    pub fn shutdown_workbench_terminals(&self, cx: &mut App) {
+        self.workbench_view
+            .update(cx, |view, _| view.shutdown_terminals());
     }
 
     /// 已启用插件的快照（Icon Rail / 侧栏 / 命令面板共用一份顺序）。
@@ -1559,37 +1575,68 @@ impl Render for ShellView {
                 })
             }
         });
-        let sidebar_content = animated_enter(
-            transition_id(
-                "sidebar-mode",
-                &sidebar_anim_key,
-                self.generations.sidebar_mode,
-            ),
-            motion_enabled,
-            SidebarView {
-                mode,
-                collapsed,
-                // 插件管理页自己也会切到插件设置子页，侧栏高亮必须读设置视图
-                // 的当前入口，而不是壳层里那份可能过期的副本。
-                active_settings: self.settings_view.read(cx).entry().clone(),
-                // 设置侧栏要列出全部声明了设置项的插件（禁用状态也可以先改配置）；
-                // Icon Rail 与 ⌘K 只列已启用的，见 `plugin_summaries`。
-                plugins: self.plugin_center.read(cx).summaries(cx),
-                settings_search: if mode == SidebarMode::Settings {
-                    Some(self.settings_search.clone())
-                } else {
-                    None
-                },
-                plugin: plugin_sidebar,
+        let sidebar_content = if matches!(self.route, ShellRoute::Workbench) {
+            animated_enter(
+                transition_id(
+                    "sidebar-mode",
+                    &sidebar_anim_key,
+                    self.generations.sidebar_mode,
+                ),
                 motion_enabled,
-                palette: palette.clone(),
-                on_action: on_sidebar_action,
-                on_back,
-                on_forward,
-                drag_state: self.drag_state.clone(),
-            }
-            .into_any_element(),
-        );
+                v_flex()
+                    .id("melody-sidebar-column")
+                    .size_full()
+                    .text_color(palette.text)
+                    .child(SidebarTitleBar {
+                        collapsed,
+                        text: palette.text,
+                        on_toggle: on_toggle_sidebar.clone(),
+                        on_back,
+                        on_forward,
+                        drag_state: self.drag_state.clone(),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.workbench_sidebar.clone().into_any_element()),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            animated_enter(
+                transition_id(
+                    "sidebar-mode",
+                    &sidebar_anim_key,
+                    self.generations.sidebar_mode,
+                ),
+                motion_enabled,
+                SidebarView {
+                    mode,
+                    collapsed,
+                    // 插件管理页自己也会切到插件设置子页，侧栏高亮必须读设置视图
+                    // 的当前入口，而不是壳层里那份可能过期的副本。
+                    active_settings: self.settings_view.read(cx).entry().clone(),
+                    // 设置侧栏要列出全部声明了设置项的插件（禁用状态也可以先改配置）；
+                    // Icon Rail 与 ⌘K 只列已启用的，见 `plugin_summaries`。
+                    plugins: self.plugin_center.read(cx).summaries(cx),
+                    settings_search: if mode == SidebarMode::Settings {
+                        Some(self.settings_search.clone())
+                    } else {
+                        None
+                    },
+                    plugin: plugin_sidebar,
+                    motion_enabled,
+                    palette: palette.clone(),
+                    on_action: on_sidebar_action,
+                    on_back,
+                    on_forward,
+                    drag_state: self.drag_state.clone(),
+                }
+                .into_any_element(),
+            )
+        };
         // 内容始终按保存的完整宽度排版，只让外层容器变窄并被裁切：这样
         // 侧栏内部不会每帧重排，观感上也更像“抽屉”而不是“压扁”。
         let sidebar = div()
@@ -1939,7 +1986,7 @@ mod tests {
             !route_has_sidebar(&plugin, None),
             "插件还没产出视图时不能假设有侧栏"
         );
-        // 内置路由里只有「设置」有侧栏，插件中心是一级全宽页面。
+        // 内置路由里设置与工作台都有侧栏；插件中心是一级全宽页面。
         for route in ShellRoute::BUILTIN
             .iter()
             .cloned()
@@ -1947,8 +1994,8 @@ mod tests {
         {
             assert_eq!(
                 route_has_sidebar(&route, None),
-                route == ShellRoute::Settings,
-                "只有设置页有侧栏：{}",
+                route != ShellRoute::PluginHub,
+                "只有设置页与工作台有侧栏：{}",
                 route.key()
             );
         }
