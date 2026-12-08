@@ -142,6 +142,11 @@ pub(crate) struct WorkbenchView {
     agent_options: HashMap<String, SessionOptions>,
     /// 正在探测的 Agent（下拉里显示「正在加载…」）。
     probing_agents: HashSet<String>,
+    /// 已经探测过的 Agent（成功或失败都算）。
+    ///
+    /// 渲染每帧都会问一次「要不要探测」，没有这个记录，一个起不来的 Agent 会
+    /// 被每帧重新拉起一个子进程。用户显式点选时才重试。
+    probe_attempts: HashSet<String>,
     /// 后台探测出来的「真正能说话」的 Agent：用户没显式选过时用它。
     ///
     /// 只活在内存里：这次启动哪个 Agent 打通了，下次不一定，别把结论落盘。
@@ -302,6 +307,7 @@ impl WorkbenchView {
             options: HashMap::new(),
             agent_options: HashMap::new(),
             probing_agents: HashSet::new(),
+            probe_attempts: HashSet::new(),
             auto_agent_id: None,
             agent_probe_errors: HashMap::new(),
             composer,
@@ -673,6 +679,7 @@ impl WorkbenchView {
                     self.agent_probe_errors.clear();
                     self.agent_options.clear();
                     self.probing_agents.clear();
+                    self.probe_attempts.clear();
                     self.auto_agent_id = None;
                     // 「就绪」不能只看 `command -v`：把每个已安装的都真起一次，
                     // 谁先握手成功就默认选谁，用户不必对着一个起不来的 Agent 干等。
@@ -1062,6 +1069,7 @@ impl WorkbenchView {
         if agent_id.is_empty()
             || self.agent_options.contains_key(&agent_id)
             || self.probing_agents.contains(&agent_id)
+            || self.probe_attempts.contains(&agent_id)
         {
             return;
         }
@@ -1075,6 +1083,7 @@ impl WorkbenchView {
             return;
         };
         self.probing_agents.insert(agent_id.clone());
+        self.probe_attempts.insert(agent_id.clone());
         handle.send(EngineCmd::ProbeAgent {
             agent_id,
             workspace,
@@ -2398,8 +2407,12 @@ impl WorkbenchView {
                                 let id = id.clone();
                                 let _ = weak.update(cx, |view, cx| {
                                     view.set_composer_pref(cx, |settings| {
-                                        settings.composer_agent_id = Some(id);
+                                        settings.composer_agent_id = Some(id.clone());
                                     });
+                                    // 用户亲手点了这个 Agent：之前的失败结论作废，
+                                    // 重新握一次手（登录状态可能刚变过）。
+                                    view.probe_attempts.remove(&id);
+                                    view.agent_probe_errors.remove(&id);
                                     view.ensure_agent_probe(cx);
                                 });
                             }),
