@@ -1552,10 +1552,13 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = palette_from_app(cx);
-        let Some(chat) = self.chats.get_mut(session_id) else {
-            return div().flex_1().min_h_0().into_any_element();
-        };
-        if chat.blocks.is_empty() {
+        // 历史还没到（`chats` 里没有这条会话）与历史为空走同一个空态：
+        // 否则 `History` 到达前的那几帧会闪成一片纯白。
+        if !self
+            .chats
+            .get(session_id)
+            .is_some_and(|chat| !chat.blocks.is_empty())
+        {
             let muted = cx.theme().muted_foreground;
             return v_flex()
                 .id("wb-chat-empty")
@@ -1584,6 +1587,9 @@ impl WorkbenchView {
                 .into_any_element();
         }
 
+        let Some(chat) = self.chats.get_mut(session_id) else {
+            return div().flex_1().min_h_0().into_any_element();
+        };
         // 贴底策略：内容变高不算用户上滚，偏移真的往上走了才暂停。
         let offset = f32::from(chat.scroll.offset().y);
         let max = f32::from(chat.scroll.max_offset().y);

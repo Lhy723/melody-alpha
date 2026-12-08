@@ -96,6 +96,9 @@ impl AgentProcess {
         if let Some(directory) = cwd {
             standard.current_dir(directory);
         }
+        // GUI 启动的 `.app` 拿不到用户的 `PATH`：显式透传增强后的值，Agent
+        // 及其拉起的 `npx` / `node` 才能找到。
+        standard.env("PATH", crate::registry::search_path());
         for (key, value) in &command.env {
             standard.env(key, value);
         }
