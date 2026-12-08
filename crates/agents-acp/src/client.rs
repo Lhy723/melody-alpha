@@ -791,21 +791,13 @@ impl AcpClient {
         *write(&self.inner.session_id) = session.session_id.clone();
         *write(&self.inner.session_models) = session.models.clone();
         *write(&self.inner.session_modes) = session.modes.clone();
-        let session_id = session.session_id.clone();
         if let Some(model) = &self.inner.config.model {
-            let params = json!({ "sessionId": session_id, "modelId": model });
-            // 不支持的 Agent 会回 method_not_found；这不是错误，只是没有这个能力。
-            let _ = self
-                .inner
-                .request_value("session/set_model", params, Some(Duration::from_secs(15)))
-                .await;
+            // 不支持的 Agent 会回 method_not_found，`set_model` 会在有
+            // `configOptions` 时降级；仍失败也不算错误，只是没有这个能力。
+            let _ = self.set_model(model).await;
         }
         if let Some(mode) = &self.inner.config.mode {
-            let params = json!({ "sessionId": session_id, "modeId": mode });
-            let _ = self
-                .inner
-                .request_value("session/set_mode", params, Some(Duration::from_secs(15)))
-                .await;
+            let _ = self.set_mode(mode).await;
         }
     }
 
@@ -842,17 +834,30 @@ impl AcpClient {
     /// 实时切换当前会话的模型（ACP `session/set_model`）。
     ///
     /// 成功后就地更新自报的 `current_model_id`：UI 的选中态与 Agent 的真实状态
-    /// 不会再各说各话。不支持该方法的 Agent 返回 [`AcpError::MethodNotFound`]，
-    /// 调用方据此提示「该 Agent 不暴露模型切换」。
+    /// 不会再各说各话。不支持该方法的 Agent 若在 `configOptions` 里暴露了模型
+    /// 配置项（如 `pi-acp`），自动降级为 `session/set_config_option`。
     pub async fn set_model(&self, model_id: &str) -> AcpResult<()> {
         let session_id = self.session_id();
         if session_id.is_empty() {
             return Err(AcpError::SessionClosed);
         }
         let params = json!({ "sessionId": session_id, "modelId": model_id });
-        self.inner
+        if let Err(error) = self
+            .inner
             .request_value("session/set_model", params, Some(SET_OPTION_TIMEOUT))
-            .await?;
+            .await
+        {
+            if !error.is_method_not_found() {
+                return Err(error);
+            }
+            let config_id = read(&self.inner.session_models)
+                .as_ref()
+                .and_then(|models| models.config_option_id.clone());
+            let Some(config_id) = config_id else {
+                return Err(error);
+            };
+            self.set_config_option_value(&config_id, model_id).await?;
+        }
         if let Some(models) = write(&self.inner.session_models).as_mut() {
             models.current_model_id = model_id.to_string();
         }
@@ -861,20 +866,54 @@ impl AcpClient {
 
     /// 实时切换当前会话的模式（ACP `session/set_mode`）。
     ///
-    /// 语义同 [`Self::set_model`]。
+    /// 语义同 [`Self::set_model`]：-32601 时降级到 `session/set_config_option`。
     pub async fn set_mode(&self, mode_id: &str) -> AcpResult<()> {
         let session_id = self.session_id();
         if session_id.is_empty() {
             return Err(AcpError::SessionClosed);
         }
         let params = json!({ "sessionId": session_id, "modeId": mode_id });
-        self.inner
+        if let Err(error) = self
+            .inner
             .request_value("session/set_mode", params, Some(SET_OPTION_TIMEOUT))
-            .await?;
+            .await
+        {
+            if !error.is_method_not_found() {
+                return Err(error);
+            }
+            let config_id = read(&self.inner.session_modes)
+                .as_ref()
+                .and_then(|modes| modes.config_option_id.clone());
+            let Some(config_id) = config_id else {
+                return Err(error);
+            };
+            self.set_config_option_value(&config_id, mode_id).await?;
+        }
         if let Some(modes) = write(&self.inner.session_modes).as_mut() {
             modes.current_mode_id = mode_id.to_string();
         }
         Ok(())
+    }
+
+    /// 调用 `session/set_config_option`（ACP v1 的通用配置切换）。
+    async fn set_config_option_value(&self, config_id: &str, value: &str) -> AcpResult<()> {
+        let session_id = self.session_id();
+        if session_id.is_empty() {
+            return Err(AcpError::SessionClosed);
+        }
+        let params = json!({
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+        });
+        self.inner
+            .request_value(
+                "session/set_config_option",
+                params,
+                Some(SET_OPTION_TIMEOUT),
+            )
+            .await
+            .map(|_| ())
     }
 
     /// 完整握手结果。

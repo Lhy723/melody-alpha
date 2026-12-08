@@ -1313,6 +1313,11 @@ pub struct SessionModels {
     pub current_model_id: String,
     /// 可选模型。
     pub available: Vec<ModelInfo>,
+    /// `configOptions` 里承载模型的 `configId`（如 `pi-acp` 的 `model`）。
+    ///
+    /// 有它时，`session/set_model` 返回 -32601 可降级为
+    /// `session/set_config_option { configId, value }`。
+    pub config_option_id: Option<String>,
 }
 
 /// 单个模型信息。
@@ -1333,6 +1338,8 @@ pub struct SessionModes {
     pub current_mode_id: String,
     /// 可选模式。
     pub available: Vec<ModeInfo>,
+    /// `configOptions` 里承载模式的 `configId`（如 `pi-acp` 的 `mode`）。
+    pub config_option_id: Option<String>,
 }
 
 /// 单个模式信息。
@@ -1369,7 +1376,7 @@ impl SessionInfo {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| AcpError::protocol("会话响应缺少 `sessionId`"))?;
 
-        let models = get_object(object, "models", "models").map(|models| SessionModels {
+        let mut models = get_object(object, "models", "models").map(|models| SessionModels {
             current_model_id: get_str(models, "currentModelId", "current_model_id")
                 .unwrap_or_default(),
             available: get_array(models, "availableModels", "available_models")
@@ -1381,8 +1388,9 @@ impl SessionInfo {
                     description: get_str(model, "description", "description"),
                 })
                 .collect(),
+            config_option_id: None,
         });
-        let modes = get_object(object, "modes", "modes").map(|modes| SessionModes {
+        let mut modes = get_object(object, "modes", "modes").map(|modes| SessionModes {
             current_mode_id: get_str(modes, "currentModeId", "current_mode_id").unwrap_or_default(),
             available: get_array(modes, "availableModes", "available_modes")
                 .iter()
@@ -1393,7 +1401,67 @@ impl SessionInfo {
                     description: get_str(mode, "description", "description"),
                 })
                 .collect(),
+            config_option_id: None,
         });
+        // 新式 `configOptions`：pi-acp / opencode / claude 只在这里暴露模型与模式，
+        // 且没有 `session/set_model`；记下 `configId` 供切换时降级到
+        // `session/set_config_option`。
+        for option in get_array(object, "configOptions", "config_options") {
+            let Some(option) = option.as_object() else {
+                continue;
+            };
+            let id = get_str(option, "id", "id").unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let category = get_str(option, "category", "category").unwrap_or_default();
+            let current = get_str(option, "currentValue", "current_value").unwrap_or_default();
+            let choices: Vec<(String, String, Option<String>)> =
+                get_array(option, "options", "options")
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .map(|choice| {
+                        (
+                            get_str(choice, "value", "value").unwrap_or_default(),
+                            get_str(choice, "name", "name").unwrap_or_default(),
+                            get_str(choice, "description", "description"),
+                        )
+                    })
+                    .collect();
+            if category == "model" || id == "model" {
+                let slot = models.get_or_insert_with(SessionModels::default);
+                slot.config_option_id = Some(id.clone());
+                if slot.current_model_id.is_empty() {
+                    slot.current_model_id = current;
+                }
+                if slot.available.is_empty() {
+                    slot.available = choices
+                        .iter()
+                        .map(|(value, name, description)| ModelInfo {
+                            model_id: value.clone(),
+                            name: name.clone(),
+                            description: description.clone(),
+                        })
+                        .collect();
+                }
+            } else if category == "mode" || id == "mode" {
+                let slot = modes.get_or_insert_with(SessionModes::default);
+                slot.config_option_id = Some(id.clone());
+                if slot.current_mode_id.is_empty() {
+                    slot.current_mode_id = current;
+                }
+                if slot.available.is_empty() {
+                    slot.available = choices
+                        .iter()
+                        .map(|(value, name, description)| ModeInfo {
+                            id: value.clone(),
+                            name: name.clone(),
+                            description: description.clone(),
+                        })
+                        .collect();
+                }
+            }
+        }
 
         Ok(Self {
             session_id,
@@ -1675,6 +1743,52 @@ mod tests {
         let load_value = serde_json::to_value(&load_params)?;
         assert_eq!(load_value["mcpServers"], expected);
         assert_eq!(load_value["sessionId"], "s-1");
+        Ok(())
+    }
+
+    /// `configOptions` 是 pi-acp / opencode / claude 唯一暴露模型与模式的地方：
+    /// 必须把 `configId` 与当前值/选项都读出来，供 -32601 时降级切换。
+    #[test]
+    fn config_options_expose_model_and_mode_config_ids() -> Result<(), Box<dyn std::error::Error>> {
+        let value = serde_json::json!({
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "magpie/mimo-pro",
+                    "options": [
+                        { "value": "magpie/mimo-pro", "name": "MiMo Pro", "description": null },
+                        { "value": "magpie/deepseek-flash", "name": "DeepSeek Flash" },
+                    ],
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [{ "value": "high", "name": "High" }],
+                },
+                {
+                    "id": "mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [{ "value": "default", "name": "默认" }],
+                },
+            ],
+        });
+        let info = SessionInfo::from_value(&value)?;
+        let models = info.models.as_ref().ok_or("缺少模型配置")?;
+        assert_eq!(models.config_option_id.as_deref(), Some("model"));
+        assert_eq!(models.current_model_id, "magpie/mimo-pro");
+        assert_eq!(models.available.len(), 2);
+        assert_eq!(models.available[1].model_id, "magpie/deepseek-flash");
+        let modes = info.modes.as_ref().ok_or("缺少模式配置")?;
+        assert_eq!(modes.config_option_id.as_deref(), Some("mode"));
+        assert_eq!(modes.current_mode_id, "default");
+        assert_eq!(modes.available[0].id, "default");
         Ok(())
     }
 
