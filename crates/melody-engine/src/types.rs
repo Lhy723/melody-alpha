@@ -429,6 +429,17 @@ pub enum EngineCmd {
     Shutdown,
 }
 
+/// Agent 自报的一个可选项（模型 / 模式）。
+///
+/// 只透传 id 与展示名：支持哪些值是 Agent 的能力，引擎不猜。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionChoice {
+    /// 选项 id（回写给 `session/set_model` / `session/set_mode`）。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+}
+
 // ── 事件 ───────────────────────────────────────────────────────────────────
 
 /// 引擎发给 GPUI 侧的事件。
@@ -447,6 +458,15 @@ pub enum EngineEvent {
         acp_session_id: String,
         /// 是否走 `session/load` 续接了历史。
         resumed: bool,
+    },
+    /// 会话自报的可选模型与模式（握手后一次性给出）。
+    Options {
+        /// 会话 id。
+        session_id: String,
+        /// 可选模型。
+        models: Vec<SessionChoice>,
+        /// 可选模式。
+        modes: Vec<SessionChoice>,
     },
     /// 运行状态变化。
     Status {

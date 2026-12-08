@@ -24,7 +24,8 @@ use crate::{
     store,
     types::{
         apply_tool_update, permission_view, tool_view, AgentSummary, CommandView, EngineCmd,
-        EngineEvent, PlanEntryView, SessionKey, StoredMessage, ToolCallView, TurnUsage,
+        EngineEvent, PlanEntryView, SessionChoice, SessionKey, StoredMessage, ToolCallView,
+        TurnUsage,
     },
 };
 
@@ -35,15 +36,21 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// 退出时给 ACP 子进程的优雅关闭时间，超时直接杀进程组。
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
+/// 握手成功后的槽载荷（`SlotEvent::Ready` 的内容）。
+pub(crate) struct ReadyPayload {
+    pub session_id: String,
+    pub client: AcpClient,
+    pub acp_session_id: String,
+    pub resumed: bool,
+    pub models: Vec<SessionChoice>,
+    pub modes: Vec<SessionChoice>,
+    pub stream: JoinHandle<()>,
+}
+
 /// 槽内部事件（子任务 → 事件循环）。
 pub(crate) enum SlotEvent {
-    Ready {
-        session_id: String,
-        client: AcpClient,
-        acp_session_id: String,
-        resumed: bool,
-        stream: JoinHandle<()>,
-    },
+    /// 装箱：这个载荷比其它变体大一个数量级。
+    Ready(Box<ReadyPayload>),
     StartFailed {
         session_id: String,
         message: String,
@@ -297,14 +304,26 @@ impl Engine {
                 Ok(Ok((client, handle))) => {
                     let resumed = client.resumed();
                     let acp_session_id = client.session_id();
+                    let models = client
+                        .session_models()
+                        .map(|models| {
+                            choices(models.available.into_iter().map(|m| (m.model_id, m.name)))
+                        })
+                        .unwrap_or_default();
+                    let modes = client
+                        .session_modes()
+                        .map(|modes| choices(modes.available.into_iter().map(|m| (m.id, m.name))))
+                        .unwrap_or_default();
                     let stream = spawn_stream(sid.clone(), handle, tx.clone());
-                    let _ = tx.send(SlotEvent::Ready {
+                    let _ = tx.send(SlotEvent::Ready(Box::new(ReadyPayload {
                         session_id: sid,
                         client,
                         acp_session_id,
                         resumed,
+                        models,
+                        modes,
                         stream,
-                    });
+                    })));
                 }
                 Ok(Err(error)) => {
                     let _ = tx.send(SlotEvent::StartFailed {
@@ -391,14 +410,16 @@ impl Engine {
         self.emit_all(out);
     }
 
-    fn on_ready(
-        &mut self,
-        session_id: String,
-        client: AcpClient,
-        acp_session_id: String,
-        resumed: bool,
-        stream: JoinHandle<()>,
-    ) {
+    fn on_ready(&mut self, ready: ReadyPayload) {
+        let ReadyPayload {
+            session_id,
+            client,
+            acp_session_id,
+            resumed,
+            models,
+            modes,
+            stream,
+        } = ready;
         let mut out = Vec::new();
         let requested_resume;
         if let Some(slot) = self.slots.get_mut(&session_id) {
@@ -412,6 +433,13 @@ impl Engine {
                 acp_session_id: acp_session_id.clone(),
                 resumed,
             });
+            if !models.is_empty() || !modes.is_empty() {
+                out.push(EngineEvent::Options {
+                    session_id: session_id.clone(),
+                    models,
+                    modes,
+                });
+            }
             out.push(EngineEvent::Status {
                 session_id: session_id.clone(),
                 status: slot.status,
@@ -688,13 +716,7 @@ impl Engine {
 
     fn handle_slot_event(&mut self, event: SlotEvent) {
         match event {
-            SlotEvent::Ready {
-                session_id,
-                client,
-                acp_session_id,
-                resumed,
-                stream,
-            } => self.on_ready(session_id, client, acp_session_id, resumed, stream),
+            SlotEvent::Ready(ready) => self.on_ready(*ready),
             SlotEvent::StartFailed {
                 session_id,
                 message,
@@ -777,6 +799,17 @@ fn spawn_stream(
         }
         let _ = tx.send(SlotEvent::StreamClosed { session_id });
     })
+}
+
+/// `(id, name)` → 展示用的可选项，丢掉空 id。
+fn choices(items: impl Iterator<Item = (String, String)>) -> Vec<SessionChoice> {
+    items
+        .filter(|(id, _)| !id.is_empty())
+        .map(|(id, name)| SessionChoice {
+            name: if name.is_empty() { id.clone() } else { name },
+            id,
+        })
+        .collect()
 }
 
 fn summary_of(preset: &AgentPreset) -> AgentSummary {

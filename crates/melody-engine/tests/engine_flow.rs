@@ -224,6 +224,17 @@ fn streams_tools_permission_persists_and_recovers() {
         event,
         EngineEvent::Delta { thought: false, text, .. } if text.contains("你好")
     )));
+    // Agent 自报的模型 / 模式原样透传（Composer 的选择器就靠它）。
+    let (models, modes) = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Options { models, modes, .. } => Some((models.clone(), modes.clone())),
+            _ => None,
+        })
+        .expect("握手后应给出可选模型与模式");
+    assert_eq!(models[0].id, "fake-model");
+    assert_eq!(models[0].name, "Fake 模型");
+    assert_eq!(modes[0].id, "default");
     // 审批卡片：标题、路径、diff、队列位置、作用域标签。
     let permission = events
         .iter()

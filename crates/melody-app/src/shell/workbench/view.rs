@@ -28,7 +28,7 @@ use melody_core::{
 };
 use melody_engine::{
     AgentSummary, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime,
-    PermissionView, RpcId, SessionKey,
+    PermissionView, RpcId, SessionChoice, SessionKey,
 };
 use melody_pty::PtySession;
 
@@ -120,6 +120,8 @@ pub(crate) struct WorkbenchView {
     engine_error: Option<String>,
     /// 已经发过历史请求的会话（渲染每帧都会问，去重靠它）。
     history_requested: HashSet<String>,
+    /// 各会话 Agent 自报的模型 / 模式候选（Composer 的胶囊菜单用）。
+    options: HashMap<String, SessionOptions>,
     /// 沉底 Composer 的多行输入。
     composer: Entity<TextareaState>,
     /// Composer 是否聚焦（聚焦时描边提亮）。
@@ -205,6 +207,7 @@ impl WorkbenchView {
             chats: HashMap::new(),
             engine_error: None,
             history_requested: HashSet::new(),
+            options: HashMap::new(),
             composer,
             composer_focused: false,
             pending_send: false,
@@ -535,6 +538,14 @@ impl WorkbenchView {
         for event in events {
             match event {
                 EngineEvent::Agents { agents } => self.agents = agents,
+                EngineEvent::Options {
+                    session_id,
+                    models,
+                    modes,
+                } => {
+                    self.options
+                        .insert(session_id, SessionOptions { models, modes });
+                }
                 EngineEvent::Status {
                     session_id,
                     status,
@@ -1707,14 +1718,9 @@ impl WorkbenchView {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (muted, primary, border, surface) = {
+        let (primary, border, surface) = {
             let theme = cx.theme();
-            (
-                theme.muted_foreground,
-                theme.primary,
-                theme.border,
-                theme.muted,
-            )
+            (theme.primary, theme.border, theme.muted)
         };
         let border_color = if self.composer_focused {
             primary.alpha(0.55)
@@ -1725,6 +1731,7 @@ impl WorkbenchView {
             .chats
             .get(session_id)
             .is_some_and(|chat| chat.is_running());
+        let options = self.options.get(session_id).cloned().unwrap_or_default();
         let agents = self.agents.clone();
         let selected = self.composer_agent_id(cx);
         let settings = self.app_state.read(cx).workbench().clone();
@@ -1827,17 +1834,21 @@ impl WorkbenchView {
                             .gap_1()
                             .items_center()
                             .child(agent_button)
-                            .child(pill(
+                            .child(choice_menu(
                                 "wb-composer-model",
                                 model_label,
-                                muted,
-                                surface.alpha(0.5),
+                                options.models.clone(),
+                                settings.composer_model.clone(),
+                                weak.clone(),
+                                |settings, value| settings.composer_model = value,
                             ))
-                            .child(pill(
+                            .child(choice_menu(
                                 "wb-composer-mode",
                                 mode_label,
-                                muted,
-                                surface.alpha(0.5),
+                                options.modes.clone(),
+                                settings.composer_mode.clone(),
+                                weak.clone(),
+                                |settings, value| settings.composer_mode = value,
                             ))
                             .child(div().flex_1())
                             .child(action),
@@ -2523,17 +2534,59 @@ fn diff_line(text: String, color: Hsla, mono: &SharedString) -> AnyElement {
         .into_any_element()
 }
 
-/// 控制条上的只读胶囊。
-fn pill(id: &'static str, label: String, color: Hsla, bg: Hsla) -> AnyElement {
-    div()
-        .id(id)
-        .rounded(px(5.))
-        .bg(bg)
-        .px_2()
-        .py(px(2.))
-        .text_size(px(10.))
-        .text_color(color)
-        .child(label)
+/// 一个会话的模型 / 模式候选。
+#[derive(Clone, Default)]
+struct SessionOptions {
+    models: Vec<SessionChoice>,
+    modes: Vec<SessionChoice>,
+}
+
+/// Composer 控制条上的选择器胶囊：点开列出 Agent 自报的候选，选中即落设置。
+///
+/// 候选取自 `session/new` / `session/load` 的响应，引擎不猜；空列表时只剩
+/// 「默认」一项，等价于让 Agent 自己决定。
+fn choice_menu(
+    id: &'static str,
+    label: String,
+    choices: Vec<SessionChoice>,
+    current: Option<String>,
+    weak: WeakEntity<WorkbenchView>,
+    apply: fn(&mut WorkbenchSettings, Option<String>),
+) -> AnyElement {
+    Button::new(id)
+        .ghost()
+        .small()
+        .label(label)
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            let menu = menu.item(
+                PopupMenuItem::new("默认")
+                    .checked(current.is_none())
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.set_composer_pref(cx, |settings| apply(settings, None));
+                            });
+                        }
+                    }),
+            );
+            choices.iter().fold(menu, |menu, choice| {
+                let weak = weak.clone();
+                let value = choice.id.clone();
+                let checked = current.as_deref() == Some(choice.id.as_str());
+                menu.item(
+                    PopupMenuItem::new(choice.name.clone())
+                        .checked(checked)
+                        .on_click(move |_, _, cx| {
+                            let value = value.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.set_composer_pref(cx, |settings| apply(settings, Some(value)));
+                            });
+                        }),
+                )
+            })
+        })
         .into_any_element()
 }
 
