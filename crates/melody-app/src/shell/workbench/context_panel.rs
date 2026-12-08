@@ -572,9 +572,19 @@ impl WorkbenchView {
                 self.context_panel.editor_target = Some(path);
             }
             FsOutcome::FileSaved { path } => {
-                if let Some(doc) = self.context_panel.doc.as_mut() {
-                    if doc.path.as_path() == Path::new(&path) {
-                        doc.content = self.context_panel.editor.read(cx).value().to_string();
+                let saved = PathBuf::from(&path);
+                self.context_panel
+                    .dirty_buffers
+                    .remove_matching_path(&saved);
+                let active = self
+                    .context_panel
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.path == saved);
+                if active {
+                    let content = self.context_panel.editor.read(cx).value().to_string();
+                    if let Some(doc) = self.context_panel.doc.as_mut() {
+                        doc.content = content;
                     }
                     self.context_panel.dirty = false;
                     self.context_panel.editing = false;
@@ -1219,6 +1229,9 @@ impl WorkbenchView {
             ConfirmAction::Delete(path) => format!("删除 {}？", relative_label(root, path)),
             ConfirmAction::Discard(path) => format!("丢弃 {path} 的未暂存改动？"),
             ConfirmAction::RemoveWorktree(path) => format!("删除 Worktree {path}？"),
+            ConfirmAction::CloseTab(path) => {
+                format!("放弃 {} 的未保存修改并关闭？", relative_label(root, path))
+            }
         };
         let root = root.to_path_buf();
         let weak_ok = weak.clone();
