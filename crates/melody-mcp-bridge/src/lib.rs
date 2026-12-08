@@ -95,6 +95,7 @@ struct Shared {
     routes: Mutex<HashMap<String, ToolLookup>>,
     connections: Mutex<HashMap<u64, ConnectionHandle>>,
     next_connection: AtomicU64,
+    tools_generation: AtomicU64,
     tool_tx: Mutex<Option<Sender<ToolJob>>>,
     closed: AtomicBool,
 }
@@ -140,6 +141,7 @@ impl McpBridge {
             routes: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(1),
+            tools_generation: AtomicU64::new(0),
             tool_tx: Mutex::new(Some(tool_tx)),
             closed: AtomicBool::new(false),
         });
@@ -241,6 +243,12 @@ impl McpBridge {
             .lock()
             .map(|tools| tools.clone())
             .unwrap_or_default()
+    }
+
+    /// 工具集合的版本号。只有 `tools_changed` 真正改变了工具集合时才递增，
+    /// UI 用它判断能否复用上一帧的 [`Self::exposed_tools`] 结果。
+    pub fn tools_generation(&self) -> u64 {
+        self.inner.tools_generation.load(Ordering::SeqCst)
     }
 
     /// 工具名反查：同时接受规范化名与 `mcp__melody__<tool>`。
@@ -565,11 +573,16 @@ impl Shared {
             });
         }
         tools.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut changed = true;
         if let Ok(mut slot) = self.tools.lock() {
+            changed = *slot != tools;
             *slot = tools;
         }
         if let Ok(mut slot) = self.routes.lock() {
             *slot = routes;
+        }
+        if changed {
+            self.tools_generation.fetch_add(1, Ordering::SeqCst);
         }
     }
 

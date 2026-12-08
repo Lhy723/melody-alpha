@@ -81,6 +81,8 @@ pub fn build_app_menus() -> Vec<Menu> {
             item("工作台", A::OpenWorkbench),
             item("新建工作台会话", A::NewWorkbenchSession),
             item("工作台终端", A::ToggleWorkbenchTerminal),
+            item("上下文面板", A::ToggleWorkbenchContextPanel),
+            item("保存工作台文件", A::SaveWorkbenchFile),
             MenuItem::separator(),
             item("切换侧边栏", A::ToggleSidebar),
             item("命令面板…", A::OpenCommandPalette),

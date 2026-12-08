@@ -42,7 +42,8 @@ use crate::settings::settings_view::SettingsView;
 use crate::settings::{SettingsEntry, SidebarWidthHandler};
 use crate::shortcuts::{
     NavigateBack, NavigateForward, NewWorkbenchSession, OpenCommandPalette, OpenWorkbench,
-    ToggleSidebar, ToggleThemeMode, ToggleWorkbenchTerminal,
+    SaveWorkbenchFile, ToggleSidebar, ToggleThemeMode, ToggleWorkbenchContextPanel,
+    ToggleWorkbenchTerminal,
 };
 use crate::theme_bridge::ShellPalette;
 use melody_plugin_api::{UiEvent, ViewNode};
@@ -1175,6 +1176,32 @@ impl ShellView {
             .update(cx, |view, cx| view.toggle_terminal(window, cx));
     }
 
+    /// `⌘⌥B`：开关工作台右侧上下文面板。
+    fn on_toggle_workbench_context_panel_action(
+        &mut self,
+        _: &ToggleWorkbenchContextPanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Workbench, cx);
+        self.workbench_view
+            .update(cx, |view, cx| view.toggle_context_panel(cx));
+    }
+
+    /// `⌘S`：保存右侧「代码」页当前文件（不在工作台时忽略）。
+    fn on_save_workbench_file_action(
+        &mut self,
+        _: &SaveWorkbenchFile,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route != ShellRoute::Workbench {
+            return;
+        }
+        self.workbench_view
+            .update(cx, |view, cx| view.save_active_panel_file(cx));
+    }
+
     /// `⌘K` / 菜单栏「视图 → 命令面板…」：呼出或收起命令面板。
     fn on_open_command_palette_action(
         &mut self,
@@ -1240,6 +1267,11 @@ impl ShellView {
                 self.navigate_to(ShellRoute::Workbench, cx);
                 self.workbench_view
                     .update(cx, |view, cx| view.toggle_terminal(window, cx));
+            }
+            CommandId::ToggleWorkbenchContextPanel => {
+                self.navigate_to(ShellRoute::Workbench, cx);
+                self.workbench_view
+                    .update(cx, |view, cx| view.toggle_context_panel(cx));
             }
             CommandId::OpenPluginHub => self.navigate_to(ShellRoute::PluginHub, cx),
             // 插件页面的入口由插件中心动态产出：停用后命令随 Rail 一起消失。
@@ -1771,6 +1803,8 @@ impl Render for ShellView {
             .on_action(cx.listener(Self::on_open_workbench_action))
             .on_action(cx.listener(Self::on_new_workbench_session_action))
             .on_action(cx.listener(Self::on_toggle_workbench_terminal_action))
+            .on_action(cx.listener(Self::on_toggle_workbench_context_panel_action))
+            .on_action(cx.listener(Self::on_save_workbench_file_action))
             .on_drag_move(cx.listener(Self::drag_sidebar))
             // 插件图标拖拽排序：根容器先清空上一帧的插入位置，槽位监听再按
             // 命中重设（捕获阶段从根到叶，顺序有保证）。

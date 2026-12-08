@@ -13,16 +13,20 @@
 //! ```
 
 mod engine;
+mod git;
 mod runtime;
 mod store;
+mod workspace;
 
 pub mod types;
 
-pub use agents_acp::{AgentPreset, RpcId, StopReason};
+pub use agents_acp::{AgentPreset, PromptPart, RpcId, StopReason};
 pub use agents_db::SessionStatus;
 pub use runtime::{EngineConfig, EngineHandle, EngineRuntime};
 pub use types::{
-    AgentSummary, CommandView, EngineCmd, EngineEvent, PermissionOptionView, PermissionView,
-    PlanEntryView, PromptResource, SessionChoice, SessionKey, StoredMessage, ToolCallView,
-    ToolDiff, TurnUsage,
+    AgentSummary, CommandView, DirEntryView, EngineCmd, EngineEvent, FsOutcome, GitBranchView,
+    GitCmd, GitFileView, GitOutcome, GitStatusView, GitWorktreeView, PermissionOptionView,
+    PermissionView, PlanEntryView, PromptResource, SessionChoice, SessionKey, StoredMessage,
+    ToolCallView, ToolDiff, TurnUsage, WorkspaceCmd,
 };
+pub use workspace::EDITABLE_LIMIT;
