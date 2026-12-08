@@ -16,7 +16,10 @@ use agents_acp::{
 };
 use agents_db::{Db, Message, MessageRole, SessionStatus};
 use tokio::{
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+        oneshot,
+    },
     task::JoinHandle,
 };
 
@@ -45,6 +48,7 @@ pub(crate) struct ReadyPayload {
     pub models: Vec<SessionChoice>,
     pub modes: Vec<SessionChoice>,
     pub stream: JoinHandle<()>,
+    pub flush: UnboundedSender<oneshot::Sender<()>>,
 }
 
 /// 槽内部事件（子任务 → 事件循环）。
@@ -314,7 +318,7 @@ impl Engine {
                         .session_modes()
                         .map(|modes| choices(modes.available.into_iter().map(|m| (m.id, m.name))))
                         .unwrap_or_default();
-                    let stream = spawn_stream(sid.clone(), handle, tx.clone());
+                    let (stream, flush) = spawn_stream(sid.clone(), handle, tx.clone());
                     let _ = tx.send(SlotEvent::Ready(Box::new(ReadyPayload {
                         session_id: sid,
                         client,
@@ -323,6 +327,7 @@ impl Engine {
                         models,
                         modes,
                         stream,
+                        flush,
                     })));
                 }
                 Ok(Err(error)) => {
@@ -377,8 +382,11 @@ impl Engine {
             user_text = Some(text.clone());
             let tx = self.slot_tx.clone();
             let sid = session_id.to_string();
+            let flush = slot.flush.clone();
             tokio::spawn(async move {
-                match client.prompt(vec![PromptPart::text(text)]).await {
+                let result = client.prompt(vec![PromptPart::text(text)]).await;
+                flush_stream(flush).await;
+                match result {
                     Ok(outcome) => {
                         let _ = tx.send(SlotEvent::PromptDone {
                             session_id: sid,
@@ -419,12 +427,14 @@ impl Engine {
             models,
             modes,
             stream,
+            flush,
         } = ready;
         let mut out = Vec::new();
         let requested_resume;
         if let Some(slot) = self.slots.get_mut(&session_id) {
             slot.starting = false;
             slot.stream_task = Some(stream);
+            slot.flush = Some(flush);
             slot.acp_session_id = Some(acp_session_id.clone());
             slot.client = Some(client);
             requested_resume = slot.key.acp_session_id.is_some();
@@ -630,6 +640,7 @@ impl Engine {
         if let Some(slot) = self.slots.get_mut(session_id) {
             slot.client = None;
             slot.starting = false;
+            slot.flush = None;
             slot.permissions.clear();
             if slot.status != SessionStatus::Error {
                 slot.status = SessionStatus::Idle;
@@ -780,25 +791,67 @@ impl Engine {
     }
 }
 
+/// 转发 ACP 事件；同时接受「冲刷」请求。
+///
+/// 回合结束的响应和通知走的是两条路：通知先进事件通道，响应直接唤醒
+/// `prompt()`。响应回来时通道里可能还压着最后几条通知，所以发 `TurnFinished`
+/// 之前先让这里把通道排空并回执，界面上就不会出现「回合已结束但工具卡还在转」。
 fn spawn_stream(
     session_id: String,
     mut handle: SessionHandle,
     tx: UnboundedSender<SlotEvent>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(event) = handle.events.recv().await {
-            if tx
-                .send(SlotEvent::Stream {
-                    session_id: session_id.clone(),
-                    event: Box::new(event),
-                })
-                .is_err()
-            {
-                return;
+) -> (JoinHandle<()>, UnboundedSender<oneshot::Sender<()>>) {
+    let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+    let task = tokio::spawn(async move {
+        let forward = |event: SessionEvent| {
+            tx.send(SlotEvent::Stream {
+                session_id: session_id.clone(),
+                event: Box::new(event),
+            })
+            .is_ok()
+        };
+        loop {
+            tokio::select! {
+                biased;
+                request = flush_rx.recv() => {
+                    if let Some(ack) = request {
+                        while let Ok(event) = handle.events.try_recv() {
+                            if !forward(event) {
+                                let _ = ack.send(());
+                                return;
+                            }
+                        }
+                        let _ = ack.send(());
+                    }
+                }
+                event = handle.events.recv() => {
+                    match event {
+                        Some(event) => {
+                            if !forward(event) {
+                                return;
+                            }
+                        }
+                        None => break,
+                    }
+                }
             }
         }
         let _ = tx.send(SlotEvent::StreamClosed { session_id });
-    })
+    });
+    (task, flush_tx)
+}
+
+/// 让事件泵把已到达的通知转发完再继续（回合终态必须排在最后）。
+async fn flush_stream(flush: Option<UnboundedSender<oneshot::Sender<()>>>) {
+    let Some(flush) = flush else {
+        return;
+    };
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if flush.send(ack_tx).is_err() {
+        return;
+    }
+    // 泵已经没了就没什么可等的；正常情况回执是立刻的。
+    let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
 }
 
 /// `(id, name)` → 展示用的可选项，丢掉空 id。
@@ -852,6 +905,8 @@ struct Slot {
     /// 握手完成前积压的用户输入（通常只有一条）。
     pending_prompts: VecDeque<String>,
     stream_task: Option<JoinHandle<()>>,
+    /// 事件泵的冲刷请求：回合结束时先让它把已到达的通知转发完，再发 `TurnFinished`。
+    flush: Option<UnboundedSender<oneshot::Sender<()>>>,
 }
 
 impl Slot {
@@ -866,6 +921,7 @@ impl Slot {
             permissions: VecDeque::new(),
             pending_prompts: VecDeque::new(),
             stream_task: None,
+            flush: None,
         }
     }
 }
