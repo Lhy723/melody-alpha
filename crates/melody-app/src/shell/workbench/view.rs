@@ -20,6 +20,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Position, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
+    scroll::ScrollableElement as _,
     switch::Switch,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
@@ -62,6 +63,14 @@ const PUMP_INTERVAL: Duration = Duration::from_millis(33);
 const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// 工具卡片里入参 / 输出的可见行数（超出折叠，避免一张卡吃掉整屏）。
 const TOOL_PREVIEW_LINES: usize = 14;
+/// Composer 下拉浮层的高度上限（再高就顶到窗口边缘了）。
+const MENU_HEIGHT_MAX: f32 = 340.0;
+/// 浮层上限的下限：窗口再矮也留出能看几行的空间。
+const MENU_HEIGHT_MIN: f32 = 160.0;
+/// 模型多到这个数就在浮层顶部给过滤框（几十个模型靠滚太慢）。
+const MODEL_FILTER_THRESHOLD: usize = 8;
+/// 模型浮层里过滤框占的高度（含与列表的间距），算列表上限时扣掉。
+const MODEL_FILTER_HEIGHT: f32 = 34.0;
 
 /// 工作台要壳层替它做的事（工作台不持有路由）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +172,16 @@ pub(crate) struct WorkbenchView {
     mcp_bridge: Option<Arc<McpBridge>>,
     /// Composer 插件工具面板是否展开。
     plugin_tools_open: bool,
+    /// 插件工具面板的滚动状态：工具多时要有滚动条，也要能回到顶部。
+    plugin_tools_scroll: ScrollHandle,
+    /// Composer 模型浮层是否展开（自定义浮层：几十个模型要过滤 + 滚动）。
+    model_menu_open: bool,
+    /// 模型浮层的过滤输入。
+    model_filter: Entity<InputState>,
+    /// 模型列表的滚动状态（换过滤词后回到顶部）。
+    model_menu_scroll: ScrollHandle,
+    /// 过滤输入订阅：输入变化要重绘候选列表。
+    _model_filter_subscription: Subscription,
     /// `@` 上下文浮层：当前高亮项。
     mention_highlight: usize,
     /// `@` 浮层是否可见。
@@ -280,6 +299,16 @@ impl WorkbenchView {
         }
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let model_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按名称或 ID 过滤模型"));
+        let model_filter_subscription =
+            cx.subscribe(&model_filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    // 过滤条件变了：回到列表顶部，别让用户停在旧位置。
+                    this.model_menu_scroll.set_offset(point(px(0.), px(0.)));
+                    cx.notify();
+                }
+            });
         let context_panel = ContextPanel::new(window, cx);
         let mut view = Self {
             app_state,
@@ -315,6 +344,11 @@ impl WorkbenchView {
             pending_send: false,
             mcp_bridge,
             plugin_tools_open: false,
+            plugin_tools_scroll: ScrollHandle::new(),
+            model_menu_open: false,
+            model_filter,
+            model_menu_scroll: ScrollHandle::new(),
+            _model_filter_subscription: model_filter_subscription,
             mention_highlight: 0,
             mention_open: false,
             mention_suppressed: None,
@@ -2392,7 +2426,7 @@ impl WorkbenchView {
             .label(agent_label)
             .icon(Icon::new(gpui_kit::assets::IconName::Sparkles).size_3())
             .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, window, _| {
                 let menu = agents.iter().fold(menu, |menu, agent| {
                     let weak = weak_agent.clone();
                     let id = agent.id.clone();
@@ -2429,10 +2463,12 @@ impl WorkbenchView {
                             .find(|agent| agent.id == selected_id)
                             .and_then(|agent| agent.acp_note.as_deref())
                     });
-                match note {
+                let menu = match note {
                     Some(note) => menu.separator().item(PopupMenuItem::label(menu_note(note))),
                     None => menu,
-                }
+                };
+                // 菜单自己限高并开启滚动：Agent 一多不能把窗口撑到底再被裁掉。
+                menu.scrollable(true).max_h(menu_max_height(window))
             });
 
         let action = if running {
@@ -2466,7 +2502,7 @@ impl WorkbenchView {
             format!("{tool_count} 插件工具")
         };
         let plugin_panel = if self.plugin_tools_open {
-            Some(self.render_plugin_tools_panel(weak, cx))
+            Some(self.render_plugin_tools_panel(weak, window, cx))
         } else {
             None
         };
@@ -2756,8 +2792,7 @@ impl WorkbenchView {
                             .items_center()
                             .child(capsule)
                             .child(agent_button)
-                            .child(choice_menu(
-                                "wb-composer-model",
+                            .child(self.render_model_menu(
                                 ChoiceMenuSpec {
                                     label: model_label,
                                     choices: models,
@@ -2767,8 +2802,9 @@ impl WorkbenchView {
                                     loading: probing,
                                     note: probe_note.clone(),
                                 },
-                                weak.clone(),
-                                |settings, value| settings.composer_model = value,
+                                weak,
+                                window,
+                                cx,
                             ))
                             .child(choice_menu(
                                 "wb-composer-mode",
@@ -2791,6 +2827,197 @@ impl WorkbenchView {
             .into_any_element()
     }
 
+    /// 清空模型过滤框并回到列表顶部：重新打开或选完一项都从干净的列表开始。
+    fn clear_model_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_filter
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.model_menu_scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// Composer 的模型选择器：限高浮层 + 滚轮 + 长列表过滤。
+    ///
+    /// 通用 `PopupMenu` 能滚动但不能按名字过滤，Pi 一次报 30+ 个模型时过滤框
+    /// 比翻页直接得多。滚动照搬 `PopupMenu` 的做法：外层 `relative()` 挂滚动条，
+    /// 内层才是滚动容器——稳定 `id`、`max_h`、`overflow_y_scroll` 与
+    /// `track_scroll`，缺一个滚轮就只滚外面。
+    fn render_model_menu(
+        &mut self,
+        spec: ChoiceMenuSpec,
+        weak: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ChoiceMenuSpec {
+            label,
+            choices: models,
+            current,
+            session_id,
+            loading,
+            note,
+            ..
+        } = spec;
+        let session_id = session_id.unwrap_or_default();
+        let query = self.model_filter.read(cx).value().to_string();
+        let show_filter = models.len() > MODEL_FILTER_THRESHOLD;
+        let cap = menu_max_height(window);
+        let list_cap = if show_filter {
+            (cap - px(MODEL_FILTER_HEIGHT)).max(px(120.))
+        } else {
+            cap
+        };
+        let (muted, accent, hover) = {
+            let theme = cx.theme();
+            (
+                theme.muted_foreground,
+                theme.accent,
+                theme.muted.alpha(0.45),
+            )
+        };
+
+        let panel = if self.model_menu_open {
+            let filtered = filter_choices(&models, &query);
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len() + 2);
+            if query.trim().is_empty() {
+                let weak = weak.clone();
+                let session = session_id.clone();
+                rows.push(
+                    model_row(
+                        "wb-model-default",
+                        "默认",
+                        None,
+                        current.is_none(),
+                        hover,
+                        accent,
+                        muted,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let session = session.clone();
+                        let _ = weak.update(cx, |view, cx| {
+                            view.clear_model_filter(window, cx);
+                            view.set_composer_pref(cx, |settings| settings.composer_model = None);
+                            view.apply_session_option(
+                                cx,
+                                Some(session.clone()),
+                                true,
+                                OptionChange::Clear,
+                            );
+                            view.model_menu_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element(),
+                );
+            }
+            if loading {
+                rows.push(menu_note_row("正在加载模型列表…", muted));
+            } else if models.is_empty() {
+                let text = note
+                    .as_deref()
+                    .map(menu_note)
+                    .unwrap_or_else(|| "该 Agent 使用默认配置，未暴露切换项".to_string());
+                rows.push(menu_note_row(&text, muted));
+            } else if filtered.is_empty() {
+                rows.push(menu_note_row("没有匹配的模型", muted));
+            }
+            for (index, choice) in filtered.iter().enumerate() {
+                let weak = weak.clone();
+                let session = session_id.clone();
+                let value = choice.id.clone();
+                let checked = current.as_deref() == Some(choice.id.as_str());
+                let meta = (choice.name != choice.id).then_some(choice.id.as_str());
+                rows.push(
+                    model_row(
+                        format!("wb-model-{index}"),
+                        &choice.name,
+                        meta,
+                        checked,
+                        hover,
+                        accent,
+                        muted,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let value = value.clone();
+                        let session = session.clone();
+                        let _ = weak.update(cx, |view, cx| {
+                            view.clear_model_filter(window, cx);
+                            view.set_composer_pref(cx, |settings| {
+                                settings.composer_model = Some(value.clone())
+                            });
+                            view.apply_session_option(
+                                cx,
+                                Some(session.clone()),
+                                true,
+                                OptionChange::Set(value.clone()),
+                            );
+                            view.model_menu_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element(),
+                );
+            }
+
+            // 滚轮要真的滚列表：外层 `relative()` 只挂滚动条，内层才是滚动容器
+            // （`max_h` + `overflow_y_scroll` + `track_scroll` 一个都不能少）。
+            let list = v_flex()
+                .id("wb-model-list-shell")
+                .relative()
+                .w_full()
+                .vertical_scrollbar(&self.model_menu_scroll)
+                .child(
+                    v_flex()
+                        .id("wb-model-list")
+                        .w_full()
+                        .max_h(list_cap)
+                        .overflow_y_scroll()
+                        .track_scroll(&self.model_menu_scroll)
+                        .gap_0p5()
+                        .children(rows),
+                );
+
+            let mut panel = v_flex().w(px(280.)).gap_1p5();
+            if show_filter {
+                panel = panel.child(Input::new(&self.model_filter).small().w_full());
+            }
+            Some(panel.child(list))
+        } else {
+            None
+        };
+
+        let has_filter = show_filter;
+        let weak_open = weak.clone();
+        let trigger = Button::new("wb-composer-model-trigger")
+            .ghost()
+            .small()
+            .label(label)
+            .dropdown_caret(true);
+        // 和其他浮层一样锚在按钮上方：Composer 贴底，上方才有空间放列表。
+        let mut popover = Popover::new("wb-composer-model")
+            .anchor(Anchor::BottomLeft)
+            .offset(px(6.))
+            .open(self.model_menu_open)
+            .on_open_change(move |open, window, cx| {
+                let open = *open;
+                let _ = weak_open.update(cx, |view, cx| {
+                    view.model_menu_open = open;
+                    if open {
+                        view.clear_model_filter(window, cx);
+                        if has_filter {
+                            // 长列表打开即可输入，不用先摸到输入框。
+                            let handle = view.model_filter.read(cx).focus_handle(cx);
+                            handle.focus(window, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .trigger(trigger);
+        if let Some(panel) = panel {
+            popover = popover.child(panel);
+        }
+        popover.into_any_element()
+    }
+
     /// 插件工具面板（Popover 内容）：按插件分组，带「允许 Agent 使用」开关。
     ///
     /// 数据来自 MCP 桥的完整目录（含被关掉的插件），所以拨回去的开关一直
@@ -2798,6 +3025,7 @@ impl WorkbenchView {
     fn render_plugin_tools_panel(
         &self,
         weak: &WeakEntity<Self>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
@@ -2834,11 +3062,9 @@ impl WorkbenchView {
             }
         }
 
+        // 内容先拼好，最后套限高可滚动的外壳：滚动条挂在不动的那层上，
+        // 否则它会跟着内容一起滚走。
         let mut panel = v_flex()
-            .id("wb-plugin-tools")
-            .w(px(420.))
-            .max_h(px(380.))
-            .overflow_y_scroll()
             .gap_3()
             .child(
                 h_flex()
@@ -2857,6 +3083,11 @@ impl WorkbenchView {
             .child(div().text_xs().text_color(muted).child(
                 "已启用的插件能力会自动暴露给本地 Agent；关掉后 Agent 的工具列表会立即更新。",
             ));
+
+        // 至少半屏可用：工具再多也只能在面板里滚，不越过窗口边缘。
+        let max_h = (window.viewport_size().height * 0.6)
+            .min(px(380.))
+            .max(px(200.));
 
         if by_plugin.is_empty() {
             let weak = weak.clone();
@@ -2883,7 +3114,7 @@ impl WorkbenchView {
                             }),
                     ),
             );
-            return panel.into_any_element();
+            return self.plugin_tools_shell(panel.into_any_element(), max_h);
         }
 
         for (plugin_id, plugin_name, tools) in by_plugin {
@@ -2984,7 +3215,26 @@ impl WorkbenchView {
                     .children(rows),
             );
         }
-        panel.into_any_element()
+        self.plugin_tools_shell(panel.into_any_element(), max_h)
+    }
+
+    /// 插件工具面板的限高滚动外壳：内容自己拼，滚动与滚动条都在这里统一处理。
+    fn plugin_tools_shell(&self, content: AnyElement, max_h: Pixels) -> AnyElement {
+        v_flex()
+            .id("wb-plugin-tools")
+            .relative()
+            .w(px(420.))
+            .vertical_scrollbar(&self.plugin_tools_scroll)
+            .child(
+                v_flex()
+                    .id("wb-plugin-tools-list")
+                    .w_full()
+                    .max_h(max_h)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.plugin_tools_scroll)
+                    .child(content),
+            )
+            .into_any_element()
     }
 
     fn render_terminal_drawer(
@@ -3911,7 +4161,7 @@ fn choice_menu(
         .small()
         .label(spec.label)
         .dropdown_caret(true)
-        .dropdown_menu(move |menu, _, _| {
+        .dropdown_menu(move |menu, window, _| {
             let menu = menu.item(
                 PopupMenuItem::new("默认")
                     .checked(spec.current.is_none())
@@ -3968,8 +4218,86 @@ fn choice_menu(
                     )
                 })
             };
-            menu
+            // 限高 + 菜单自身滚动：模式列表再长也不会撑出窗口。
+            menu.scrollable(true).max_h(menu_max_height(window))
         })
+        .into_any_element()
+}
+
+/// 下拉浮层的高度上限：不超过视口一半，也不超过 [`MENU_HEIGHT_MAX`]。
+///
+/// 浮层都锚在 Composer 按钮上方，而 Composer 贴着窗口底边，所以半屏是能给
+/// 出的空间；窗口很矮时继续缩，至少留 [`MENU_HEIGHT_MIN`] 能看几行。
+fn menu_max_height(window: &Window) -> Pixels {
+    (window.viewport_size().height * 0.5)
+        .min(px(MENU_HEIGHT_MAX))
+        .max(px(MENU_HEIGHT_MIN))
+}
+
+/// 按名称 / ID 大小写不敏感子串过滤候选；空查询原样返回全部。
+fn filter_choices<'a>(choices: &'a [SessionChoice], query: &str) -> Vec<&'a SessionChoice> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return choices.iter().collect();
+    }
+    choices
+        .iter()
+        .filter(|choice| {
+            choice.name.to_lowercase().contains(&needle)
+                || choice.id.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+/// 模型浮层里的一行：左勾选、名称、灰色 ID。
+fn model_row(
+    id: impl Into<ElementId>,
+    label: &str,
+    meta: Option<&str>,
+    checked: bool,
+    hover: Hsla,
+    accent: Hsla,
+    muted: Hsla,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .gap_2()
+        .items_center()
+        .rounded(px(5.))
+        .px(px(8.))
+        .py(px(5.))
+        .cursor_pointer()
+        .hover(move |this| this.bg(hover))
+        .when(checked, |this| this.bg(accent.alpha(0.10)))
+        .child(div().w(px(14.)).flex_shrink_0().when(checked, |this| {
+            this.child(
+                Icon::new(gpui_kit::assets::IconName::Check)
+                    .size_3()
+                    .text_color(accent),
+            )
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .truncate()
+                .child(label.to_string()),
+        )
+        .when_some(meta, |this, meta| {
+            this.child(div().text_xs().text_color(muted).child(meta.to_string()))
+        })
+}
+
+/// 浮层里只有一行说明时的占位行。
+fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
+    div()
+        .px(px(8.))
+        .py(px(6.))
+        .text_xs()
+        .text_color(muted)
+        .child(text.to_string())
         .into_any_element()
 }
 
@@ -4136,7 +4464,31 @@ impl Render for WorkbenchSidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::selection_text;
+    use super::{filter_choices, selection_text};
+
+    fn choice(id: &str, name: &str) -> melody_engine::SessionChoice {
+        melody_engine::SessionChoice {
+            id: id.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn filter_choices_matches_name_or_id_case_insensitively() {
+        let choices = vec![
+            choice("claude-sonnet-4", "Claude Sonnet 4"),
+            choice("gpt-5.1", "GPT-5.1"),
+            choice("qwen3-coder", "Qwen3 Coder"),
+        ];
+        assert_eq!(filter_choices(&choices, "").len(), 3);
+        assert_eq!(filter_choices(&choices, "   ").len(), 3);
+        assert_eq!(filter_choices(&choices, "SONNET").len(), 1);
+        assert_eq!(filter_choices(&choices, "gpt").len(), 1);
+        // ID 里有、展示名里没有的片段也能命中。
+        assert_eq!(filter_choices(&choices, "coder").len(), 1);
+        assert_eq!(filter_choices(&choices, "5.1").len(), 1);
+        assert!(filter_choices(&choices, "no-such-model").is_empty());
+    }
 
     #[test]
     fn selection_text_spans_rows_and_trims_trailing_space() {
