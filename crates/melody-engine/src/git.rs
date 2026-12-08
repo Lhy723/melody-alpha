@@ -265,7 +265,12 @@ fn untracked_diff(repo: &GitRepo, path: &str) -> Option<String> {
     if !status.find(path).is_some_and(|file| file.untracked) {
         return None;
     }
-    let bytes = fs::read(repo.root().join(path)).ok()?;
+    let bytes = fs::read(
+        crate::workspace::guard(repo.root(), path, "读取 Diff")
+            .ok()?
+            .1,
+    )
+    .ok()?;
     let content = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = content.lines().take(UNTRACKED_PREVIEW_LINES).collect();
     let mut out = format!("--- /dev/null\n+++ b/{path}\n");
