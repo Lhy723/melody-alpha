@@ -584,6 +584,61 @@ mod tests {
     }
 
     #[test]
+    fn workbench_settings_clamp_and_roundtrip() -> TestResult {
+        // 默认值就是设计稿里的 260px / 320px，抽屉默认收起。
+        let defaults = WorkbenchSettings::default();
+        assert_eq!(defaults.terminal_height, 260.0);
+        assert_eq!(defaults.context_panel_width, 320.0);
+        assert!(!defaults.terminal_open);
+        assert!(!defaults.context_panel_open);
+
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let mut config = AppConfig::default();
+        config.workbench.active_workspace_id = Some("ws-1".to_string());
+        config.workbench.active_session_id = Some("sess-1".to_string());
+        config.workbench.terminal_open = true;
+        config.workbench.terminal_height = 9_999.0;
+        config.workbench.context_panel_width = 1.0;
+        store.save(&config)?;
+
+        let loaded = store.read()?;
+        assert_eq!(
+            loaded.workbench.terminal_height,
+            WORKBENCH_TERMINAL_HEIGHT_MAX
+        );
+        assert_eq!(
+            loaded.workbench.context_panel_width,
+            WORKBENCH_CONTEXT_WIDTH_MIN
+        );
+        assert_eq!(
+            loaded.workbench.active_workspace_id.as_deref(),
+            Some("ws-1")
+        );
+        assert_eq!(
+            loaded.workbench.active_session_id.as_deref(),
+            Some("sess-1")
+        );
+        assert!(loaded.workbench.terminal_open);
+
+        // NaN 不能把 `clamp` 变成 NaN，必须回退到默认值。
+        let mut broken = WorkbenchSettings {
+            terminal_height: f32::NAN,
+            context_panel_width: f32::INFINITY,
+            ..WorkbenchSettings::default()
+        };
+        broken.sanitize();
+        assert_eq!(broken.terminal_height, WORKBENCH_TERMINAL_HEIGHT_DEFAULT);
+        assert_eq!(broken.context_panel_width, WORKBENCH_CONTEXT_WIDTH_DEFAULT);
+
+        // 旧配置没有 workbench 字段时整套回退默认值。
+        fs::write(store.config_path(), br#"{"layout":{"sidebar_width":240}}"#)?;
+        let legacy = store.read()?;
+        assert_eq!(legacy.workbench, WorkbenchSettings::default());
+        Ok(())
+    }
+
+    #[test]
     fn unknown_update_channel_is_normalized_to_stable() -> TestResult {
         let dir = TempDir::new()?;
         let store = ConfigStore::new(dir.path());

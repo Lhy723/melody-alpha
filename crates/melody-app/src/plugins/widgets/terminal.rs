@@ -27,8 +27,23 @@ use std::rc::Rc;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::{runtime_unavailable, tint, TerminalOutbound, MONO_CHAR_WIDTH, WIDGET_LINE_HEIGHT};
-use crate::plugins::renderer::{TokenPalette, ViewRenderContext, WidgetError, WidgetRuntimeHandle};
+use super::{runtime_unavailable, TerminalOutbound};
+use crate::plugins::renderer::{ViewRenderContext, WidgetError, WidgetRuntimeHandle};
+pub(crate) use crate::terminal_surface::{
+    TerminalHooks, TerminalPane, TerminalSurface, TERMINAL_MAX_HEIGHT,
+};
+use crate::terminal_surface::{
+    TerminalInputHook, TerminalResizeHook, TerminalSelectionEndHook, TerminalSelectionHook,
+};
+
+#[cfg(test)]
+use super::{MONO_CHAR_WIDTH, WIDGET_LINE_HEIGHT};
+
+#[cfg(test)]
+pub(crate) use crate::terminal_surface::{
+    encode_key, hit_test, indexed_components, resolve_color, selection_columns, terminal_grid,
+    TermColor, TerminalKey, TERMINAL_PADDING,
+};
 use melody_plugin_api::Spacing;
 
 /// `terminal` 的解析结果。
@@ -170,91 +185,58 @@ pub fn render(
     }
     let cursor_visible = runtime.borrow().cursor_visible(focused, ctx.motion_enabled);
 
-    // 3) 量尺寸 → resize（首帧量不到时请求下一帧再量一次）。
-    let measured = measure.bounds();
-    let width = f32::from(measured.size.width);
-    let height = f32::from(measured.size.height);
-    if width > 0. && height > 0. {
-        *bounds_cell.borrow_mut() = Some(measured);
-        let (cols, rows) = terminal_grid(width, height);
-        let current = {
-            let pane = pane.borrow();
-            (pane.columns(), pane.screen_rows())
-        };
-        if (cols, rows) != current {
-            if let Ok(mut pane) = pane.try_borrow_mut() {
-                pane.resize(cols, rows);
-            }
+    // 表面把输入 / 尺寸 / 选区交回宿主：这里只入队，不直接碰插件中心。
+    let input: TerminalInputHook = {
+        let runtime = runtime.clone();
+        let pane_id = props.pane_id.clone();
+        Rc::new(move |bytes, _, _| {
+            runtime.borrow_mut().push_outbound(TerminalOutbound::Input {
+                pane_id: pane_id.clone(),
+                bytes,
+            });
+        })
+    };
+    let resize: TerminalResizeHook = {
+        let runtime = runtime.clone();
+        let pane_id = props.pane_id.clone();
+        Rc::new(move |cols, rows| {
             runtime
                 .borrow_mut()
                 .push_outbound(TerminalOutbound::Resize {
-                    pane_id: props.pane_id.clone(),
+                    pane_id: pane_id.clone(),
                     cols,
                     rows,
                 });
-        }
-    } else if !runtime.borrow().measure_requested(&key) {
-        // 首帧还没量到尺寸：只请求一次补帧，避免零尺寸容器把重绘打成死循环。
-        runtime.borrow_mut().mark_measure_requested(&key);
-        window.request_animation_frame();
-    }
-
-    // 4) 读网格。
-    let (rows, cols, cursor, snapshot) = {
-        let pane = pane.borrow();
-        (
-            pane.screen_rows(),
-            pane.columns(),
-            pane.cursor(),
-            pane.snapshot(),
-        )
+        })
     };
-    let cursor_visible = runtime.borrow().cursor_visible(focused, ctx.motion_enabled);
-
-    // 5) 铺行：每行是若干同色 run（元素数量 = 行数 × 换色次数）。
-    let mut grid = v_flex()
-        .w_full()
-        .min_h_0()
-        .font_family("monospace")
-        .text_size(px(12.));
-    for (index, row) in snapshot.iter().enumerate() {
-        let columns_selected = selection_columns(selection, index, usize::from(cols));
-        let cursor_column = if focused {
-            cursor
-                .filter(|(row, _)| *row == index)
-                .map(|(_, column)| column)
-        } else {
-            None
-        };
-        let runs = build_runs(row, columns_selected, cursor_column, cursor_visible);
-        let mut line = h_flex().w_full().h(px(WIDGET_LINE_HEIGHT)).items_center();
-        for run in runs {
-            // 光标块用主色；选区用「选中色」（主色铺一层低透明度）；
-            // 其余格子按 VT 颜色解析。
-            let (fg, bg) = if run.cursor {
-                (palette.background, palette.primary)
-            } else if run.selected {
-                (
-                    resolve_run_color(run.fg, &pane, &palette),
-                    selection_tint(&palette),
-                )
-            } else {
-                (
-                    resolve_run_color(run.fg, &pane, &palette),
-                    resolve_run_color(run.bg, &pane, &palette),
-                )
-            };
-            let mut cell = div()
-                .h_full()
-                .flex()
-                .items_center()
-                .text_color(fg)
-                .when(run.bold, |element| element.font_weight(FontWeight::BOLD))
-                .when(run.italic, |element| element.italic())
-                .when(run.underline, |element| element.underline())
-                .child(run.text);
-            if run.selected || run.cursor || run.bg != TermColor::Background {
-                cell = cell.bg(bg);
+    let selection_start: TerminalSelectionHook = {
+        let runtime = runtime.clone();
+        let key = key.clone();
+        Rc::new(move |row, column, _, _| {
+            runtime.borrow_mut().begin_selection(&key, row, column);
+        })
+    };
+    let selection_extend: TerminalSelectionHook = {
+        let runtime = runtime.clone();
+        let key = key.clone();
+        Rc::new(move |row, column, _, _| {
+            runtime.borrow_mut().extend_selection(&key, row, column);
+        })
+    };
+    let selection_end: TerminalSelectionEndHook = {
+        let runtime = runtime.clone();
+        let key = key.clone();
+        Rc::new(move |_, _| {
+            runtime.borrow_mut().end_selection(&key);
+        })
+    };
+    // 首帧还没量到尺寸：只请求一次补帧，避免零尺寸容器把重绘打成死循环。
+    let measure_fallback: Rc<dyn Fn(&mut Window)> = {
+        let runtime = runtime.clone();
+        let key = key.clone();
+        Rc::new(move |window| {
+            if runtime.borrow().measure_requested(&key) {
+                return;
             }
             runtime.borrow_mut().mark_measure_requested(&key);
             window.request_animation_frame();

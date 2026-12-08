@@ -179,6 +179,29 @@ impl CommandItem {
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
 pub static COMMANDS: [CommandItem; 21] = [
     CommandItem {
+        id: CommandId::OpenWorkbench,
+        title: Cow::Borrowed("工作台"),
+        subtitle: Cow::Borrowed("工作区、会话与贴底终端"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "workbench",
+            "工作台",
+            "工作区",
+            "会话",
+            "workspace",
+            "terminal",
+        ],
+        shortcut: Some("open-workbench"),
+    },
+    CommandItem {
+        id: CommandId::NewWorkbenchSession,
+        title: Cow::Borrowed("新建工作台会话"),
+        subtitle: Cow::Borrowed("在当前工作区下新建一个会话"),
+        category: CommandCategory::Navigation,
+        keywords: &["workbench", "session", "工作台", "会话", "新建"],
+        shortcut: Some("new-workbench-session"),
+    },
+    CommandItem {
         id: CommandId::OpenSettingsGeneral,
         title: Cow::Borrowed("设置：常规"),
         subtitle: Cow::Borrowed("启动行为、托盘与更新通道"),
