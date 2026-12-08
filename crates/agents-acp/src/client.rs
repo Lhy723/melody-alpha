@@ -457,8 +457,56 @@ struct Inner {
     session_dir: PathBuf,
     cwd: PathBuf,
     stderr_tail: StdMutex<VecDeque<String>>,
+    /// 早期非 JSON-RPC 输出（把交互式 CLI 当 ACP 起时的第一手证据）。
+    stdout_noise: StdMutex<VecDeque<String>>,
+    /// 子进程退出状态：握手失败时用来回答「它是死了还是只是不说话」。
+    exit: StdMutex<Option<ExitRecord>>,
     started_at: Instant,
 }
+
+/// 子进程退出现场。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExitRecord {
+    /// 正常退出时的退出码。
+    code: Option<i32>,
+    /// 被信号杀死时的信号号（Unix）。
+    signal: Option<i32>,
+}
+
+impl ExitRecord {
+    /// 从 `ExitStatus` 读出现场（Windows 没有信号）。
+    fn from_status(status: &std::process::ExitStatus) -> Self {
+        #[cfg(unix)]
+        let signal = std::os::unix::process::ExitStatusExt::signal(status);
+        #[cfg(not(unix))]
+        let signal = None;
+        Self {
+            code: status.code(),
+            signal,
+        }
+    }
+
+    /// 给用户看的一句话。
+    fn describe(&self) -> String {
+        match (self.code, self.signal) {
+            (Some(code), _) => format!("退出码 {code}"),
+            (None, Some(signal)) => format!("被信号 {signal} 终止"),
+            (None, None) => "退出状态未知".to_string(),
+        }
+    }
+}
+
+/// 非 ACP 输出最多留多少行。
+const STDOUT_NOISE_TAIL: usize = 24;
+/// 单行非 ACP 输出最多留多少字符。
+const STDOUT_NOISE_LINE_CHARS: usize = 500;
+/// 切换模型 / 模式的请求超时。
+pub const SET_OPTION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// stdout 收到 EOF 后，等子进程真正退出的宽限。
+///
+/// 管道先关、进程后死是常态；不等这一下，就拿不到「退出码 3」这样的证据。
+const EOF_SETTLE_GRACE: Duration = Duration::from_millis(400);
 
 fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     // 唯一会让 std 锁中毒的情形是持锁线程 panic；本 crate 没有 panic 路径，
@@ -592,6 +640,8 @@ impl AcpClient {
             session_dir,
             cwd,
             stderr_tail: StdMutex::new(VecDeque::with_capacity(stderr_tail.max(1))),
+            stdout_noise: StdMutex::new(VecDeque::new()),
+            exit: StdMutex::new(None),
             started_at: Instant::now(),
         });
 
@@ -609,9 +659,20 @@ impl AcpClient {
             reader_loop(reader_task_inner, LineReader::new(reader)).await;
         });
 
+        // 监视子进程退出：stdout 的 EOF 可能被孙进程拖住，但进程死了就是死了。
+        // 这里只记现场并立刻结束等待，真正的清理交给 `on_eof`（幂等）。
+        let monitor = Arc::downgrade(&inner);
+        tokio::spawn(async move {
+            monitor_exit(monitor).await;
+        });
+
         let client = Self::from_inner(&inner);
 
         if let Err(error) = client.handshake().await {
+            // 先把现场证据取出来：`close` 之后进程会被回收，退出码与 stderr 就没了。
+            // stdout 的 EOF 常常比子进程真正退出早一两拍，等它一小会儿再收尸。
+            client.inner.settle_exit(EOF_SETTLE_GRACE).await;
+            let error = client.inner.startup_error(error);
             client.inner.close("握手失败").await;
             return Err(error);
         }
@@ -776,6 +837,44 @@ impl AcpClient {
     /// Agent 自报的可选模式（会话建立前为 `None`）。
     pub fn session_modes(&self) -> Option<SessionModes> {
         read(&self.inner.session_modes).clone()
+    }
+
+    /// 实时切换当前会话的模型（ACP `session/set_model`）。
+    ///
+    /// 成功后就地更新自报的 `current_model_id`：UI 的选中态与 Agent 的真实状态
+    /// 不会再各说各话。不支持该方法的 Agent 返回 [`AcpError::MethodNotFound`]，
+    /// 调用方据此提示「该 Agent 不暴露模型切换」。
+    pub async fn set_model(&self, model_id: &str) -> AcpResult<()> {
+        let session_id = self.session_id();
+        if session_id.is_empty() {
+            return Err(AcpError::SessionClosed);
+        }
+        let params = json!({ "sessionId": session_id, "modelId": model_id });
+        self.inner
+            .request_value("session/set_model", params, Some(SET_OPTION_TIMEOUT))
+            .await?;
+        if let Some(models) = write(&self.inner.session_models).as_mut() {
+            models.current_model_id = model_id.to_string();
+        }
+        Ok(())
+    }
+
+    /// 实时切换当前会话的模式（ACP `session/set_mode`）。
+    ///
+    /// 语义同 [`Self::set_model`]。
+    pub async fn set_mode(&self, mode_id: &str) -> AcpResult<()> {
+        let session_id = self.session_id();
+        if session_id.is_empty() {
+            return Err(AcpError::SessionClosed);
+        }
+        let params = json!({ "sessionId": session_id, "modeId": mode_id });
+        self.inner
+            .request_value("session/set_mode", params, Some(SET_OPTION_TIMEOUT))
+            .await?;
+        if let Some(modes) = write(&self.inner.session_modes).as_mut() {
+            modes.current_mode_id = mode_id.to_string();
+        }
+        Ok(())
     }
 
     /// 完整握手结果。
@@ -1089,6 +1188,98 @@ impl Drop for AcpClient {
 // ── Inner 的实现 ───────────────────────────────────────────────────────────
 
 impl Inner {
+    /// 把「不知道为什么失败」的握手错误包装成带现场证据的 [`AcpError::Startup`]。
+    ///
+    /// 只包装超时 / 连接关闭 / 进程早退（以及已经退出的任意错误）：协议错误与
+    /// `method_not_found` 本身说明了问题，保持原样，调用方的能力降级判断不受影响。
+    /// 等子进程真正退出（最多 `grace`），把退出状态记进现场证据。
+    ///
+    /// 只用于握手失败的收尾：这里多等几百毫秒能换来「退出码 3 + stderr」而不是
+    /// 一句「连接已关闭」。进程还活着（例如真的超时）时到点就返回。
+    async fn settle_exit(&self, grace: Duration) {
+        if lock(&self.exit).is_some() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            let status = {
+                let mut process = lock(&self.process);
+                match process.as_mut() {
+                    Some(process) => process.try_wait().ok().flatten(),
+                    None => return,
+                }
+            };
+            if let Some(status) = status {
+                *lock(&self.exit) = Some(ExitRecord::from_status(&status));
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn startup_error(&self, error: AcpError) -> AcpError {
+        // 握手阶段的所有失败都算「启动失败」：调用方要的是一段能直接展示的
+        // 现场证据，而不是 `TransportClosed` 这种不解释原因的结论。
+        if matches!(
+            error,
+            AcpError::Startup(_) | AcpError::Spawn { .. } | AcpError::Config { .. }
+        ) {
+            return error;
+        }
+        let mut exit = *lock(&self.exit);
+        if exit.is_none() {
+            // 进程可能刚死、监视任务还没轮到 50ms 那一拍：就地收一次尸，
+            // 否则用户看到的是「连接关闭」而不是「退出码 3」。
+            if let Ok(mut process) = self.process.lock() {
+                if let Some(process) = process.as_mut() {
+                    if let Ok(Some(status)) = process.try_wait() {
+                        let record = ExitRecord::from_status(&status);
+                        exit = Some(record);
+                        *lock(&self.exit) = Some(record);
+                    }
+                }
+            }
+        }
+        // `fail_pending` 贴进来的消息已经含 stderr，只用第一行，避免下面重复一遍。
+        let reason = match &error {
+            AcpError::Rpc { message, .. } if exit.is_some() => {
+                message.lines().next().unwrap_or(message).trim().to_string()
+            }
+            other => other.to_string(),
+        };
+        AcpError::startup(
+            self.config.preset.launch_command().display(),
+            reason,
+            exit.map(|record| record.describe()),
+            self.stderr_lines(),
+            self.noise_lines(),
+        )
+    }
+
+    /// stderr 尾部（原样，空行也留着：很多 CLI 用空行分隔错误块）。
+    fn stderr_lines(&self) -> Vec<String> {
+        lock(&self.stderr_tail).iter().cloned().collect()
+    }
+
+    /// 早期非 JSON-RPC 输出。
+    fn noise_lines(&self) -> Vec<String> {
+        lock(&self.stdout_noise).iter().cloned().collect()
+    }
+
+    /// 记一行「不是 JSON-RPC 帧」的输出，供握手失败时展示。
+    fn record_noise(&self, line: &str) -> String {
+        let trimmed = line.trim();
+        let clipped: String = trimmed.chars().take(STDOUT_NOISE_LINE_CHARS).collect();
+        let mut noise = lock(&self.stdout_noise);
+        if noise.len() >= STDOUT_NOISE_TAIL {
+            noise.pop_front();
+        }
+        noise.push_back(clipped.clone());
+        clipped
+    }
     fn next_request_id(&self) -> RpcId {
         RpcId::Number(self.next_id.fetch_add(1, Ordering::SeqCst))
     }
@@ -1528,7 +1719,8 @@ impl Inner {
             turn.running = false;
             running
         };
-        // 4. 终端与进程组。
+        // 4. 终端与进程组。先等它自己退：能拿到真实退出码，别一上来就按信号杀。
+        self.settle_exit(EOF_SETTLE_GRACE).await;
         self.terminals.shutdown().await;
         self.terminate_process();
         // 5. 事件。
@@ -1589,12 +1781,50 @@ impl Inner {
 
     fn terminate_process(&self) {
         if let Some(mut process) = lock(&self.process).take() {
+            // 自然退出：趁还没被收走，把退出状态记进现场证据。
+            if lock(&self.exit).is_none() {
+                if let Ok(Some(status)) = process.try_wait() {
+                    *lock(&self.exit) = Some(ExitRecord::from_status(&status));
+                }
+            }
             process.terminate_group();
         }
     }
 }
 
 // ── 读循环与 stderr ────────────────────────────────────────────────────────
+
+/// 每 50ms 看一眼子进程还在不在；退出就记现场并立刻结束等待。
+///
+/// 只持 `Weak`：客户端全没了任务自己结束，绝不延长 `Inner` 的生命。
+async fn monitor_exit(inner: Weak<Inner>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let status = {
+            let mut process = lock(&inner.process);
+            let Some(process) = process.as_mut() else {
+                // 进程已被 `close` / `shutdown` 收走：这不是异常退出。
+                return;
+            };
+            match process.try_wait() {
+                Ok(status) => status,
+                Err(_) => return,
+            }
+        };
+        let Some(status) = status else {
+            continue;
+        };
+        let record = ExitRecord::from_status(&status);
+        *lock(&inner.exit) = Some(record);
+        inner
+            .on_eof(&format!("Agent 进程已退出（{}）", record.describe()))
+            .await;
+        return;
+    }
+}
 
 async fn reader_loop(inner: Weak<Inner>, mut reader: LineReader) {
     loop {
@@ -1606,9 +1836,10 @@ async fn reader_loop(inner: Weak<Inner>, mut reader: LineReader) {
                 match RpcMessage::parse_line(&line) {
                     Ok(frame) => inner.dispatch(frame).await,
                     Err(error) => {
+                        let noise = inner.record_noise(&line);
                         inner
                             .emit(SessionEvent::Error {
-                                message: format!("收到非法 JSON-RPC 帧：{error}"),
+                                message: format!("收到非法 JSON-RPC 帧：{error}（原文：{noise}）"),
                                 fatal: false,
                             })
                             .await;

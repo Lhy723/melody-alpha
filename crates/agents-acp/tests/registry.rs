@@ -170,6 +170,6 @@ fn install_hint_mentions_the_package() -> TestResult {
     let preset = registry.require("claude-code")?;
     let hint = preset.install_hint();
     assert!(hint.contains("npx"));
-    assert!(hint.contains("claude-code-acp"));
+    assert!(hint.contains("claude-agent-acp"));
     Ok(())
 }
