@@ -112,6 +112,8 @@ pub enum CommandId {
     NewWorkbenchSession,
     /// 展开 / 收起工作台贴底终端。
     ToggleWorkbenchTerminal,
+    /// 开关工作台右侧上下文面板。
+    ToggleWorkbenchContextPanel,
     /// 打开独立的一级「插件中心」（已安装插件管理 + 插件市场）。
     OpenPluginHub,
     /// 打开某个插件的 Icon Rail 页面。
@@ -177,7 +179,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 21] = [
+pub static COMMANDS: [CommandItem; 22] = [
     CommandItem {
         id: CommandId::OpenWorkbench,
         title: Cow::Borrowed("工作台"),
@@ -297,6 +299,23 @@ pub static COMMANDS: [CommandItem; 21] = [
         category: CommandCategory::AppearanceAndView,
         keywords: &["workbench", "terminal", "工作台", "终端", "shell", "pty"],
         shortcut: Some("toggle-workbench-terminal"),
+    },
+    CommandItem {
+        id: CommandId::ToggleWorkbenchContextPanel,
+        title: Cow::Borrowed("上下文面板"),
+        subtitle: Cow::Borrowed("展开 / 收起文件、代码与 Git 面板"),
+        category: CommandCategory::AppearanceAndView,
+        keywords: &[
+            "workbench",
+            "context",
+            "panel",
+            "files",
+            "git",
+            "工作台",
+            "上下文",
+            "面板",
+        ],
+        shortcut: Some("toggle-workbench-context-panel"),
     },
     CommandItem {
         id: CommandId::ToggleSidebar,
@@ -1015,7 +1034,7 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 21);
+        assert_eq!(COMMANDS.len(), 22);
     }
 
     #[test]

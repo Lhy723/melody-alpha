@@ -48,6 +48,7 @@ toml = "0.8"
 melody-plugin-api = { path = "crates/melody-plugin-api" }
 agents-acp = { path = "crates/agents-acp" }
 agents-db = { path = "crates/agents-db" }
+agents-git = { path = "crates/agents-git" }
 # 引擎线程用的 multi-thread runtime。只开实际用到的 feature：
 # `timeout`/`sync`/`spawn_blocking`（SQLite 写）与 `process`（ACP 子进程）。
 tokio = { version = "1", features = [

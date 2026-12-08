@@ -31,6 +31,8 @@ gpui_kit::actions!(
         OpenWorkbench,
         NewWorkbenchSession,
         ToggleWorkbenchTerminal,
+        ToggleWorkbenchContextPanel,
+        SaveWorkbenchFile,
         ToggleThemeMode,
         HideOrCloseWindow,
         OpenAbout,
@@ -116,6 +118,10 @@ pub enum ShortcutAction {
     NewWorkbenchSession,
     /// 切换贴底终端抽屉。
     ToggleWorkbenchTerminal,
+    /// 开关工作台右侧上下文面板。
+    ToggleWorkbenchContextPanel,
+    /// 保存右侧「代码」页当前文件。
+    SaveWorkbenchFile,
     /// 在浅色 / 深色模式间快速切换。
     ToggleThemeMode,
     /// 关闭窗口（按托盘配置隐藏到托盘或退出）。
@@ -140,6 +146,8 @@ impl ShortcutAction {
             Self::OpenWorkbench => Box::new(OpenWorkbench),
             Self::NewWorkbenchSession => Box::new(NewWorkbenchSession),
             Self::ToggleWorkbenchTerminal => Box::new(ToggleWorkbenchTerminal),
+            Self::ToggleWorkbenchContextPanel => Box::new(ToggleWorkbenchContextPanel),
+            Self::SaveWorkbenchFile => Box::new(SaveWorkbenchFile),
             Self::ToggleThemeMode => Box::new(ToggleThemeMode),
             Self::HideOrCloseWindow => Box::new(HideOrCloseWindow),
             Self::OpenAbout => Box::new(OpenAbout),
@@ -161,6 +169,10 @@ impl ShortcutAction {
             Self::ToggleWorkbenchTerminal => {
                 KeyBinding::new(keystroke, ToggleWorkbenchTerminal, None)
             }
+            Self::ToggleWorkbenchContextPanel => {
+                KeyBinding::new(keystroke, ToggleWorkbenchContextPanel, None)
+            }
+            Self::SaveWorkbenchFile => KeyBinding::new(keystroke, SaveWorkbenchFile, None),
             Self::ToggleThemeMode => KeyBinding::new(keystroke, ToggleThemeMode, None),
             Self::HideOrCloseWindow => KeyBinding::new(keystroke, HideOrCloseWindow, None),
             Self::OpenAbout => KeyBinding::new(keystroke, OpenAbout, None),
@@ -261,7 +273,7 @@ impl ShortcutSpec {
 /// 全局快捷键静态表——**唯一真源**。
 ///
 /// 顺序 = 设置页顺序：先分组（[`ShortcutGroup::ALL`]），组内保持本表顺序。
-pub static SHORTCUT_SPECS: [ShortcutSpec; 13] = [
+pub static SHORTCUT_SPECS: [ShortcutSpec; 15] = [
     ShortcutSpec {
         id: "open-command-palette",
         group: ShortcutGroup::Efficiency,
@@ -333,6 +345,24 @@ pub static SHORTCUT_SPECS: [ShortcutSpec; 13] = [
         mac_keystroke: Some("cmd-j"),
         other_keystroke: Some("ctrl-j"),
         action: ShortcutAction::ToggleWorkbenchTerminal,
+    },
+    ShortcutSpec {
+        id: "toggle-workbench-context-panel",
+        group: ShortcutGroup::ViewAppearance,
+        title: "上下文面板",
+        description: "展开 / 收起工作台右侧文件、代码与 Git 面板",
+        mac_keystroke: Some("cmd-alt-b"),
+        other_keystroke: Some("ctrl-alt-b"),
+        action: ShortcutAction::ToggleWorkbenchContextPanel,
+    },
+    ShortcutSpec {
+        id: "save-workbench-file",
+        group: ShortcutGroup::ViewAppearance,
+        title: "保存工作台文件",
+        description: "保存右侧「代码」页正在编辑的文件",
+        mac_keystroke: Some("cmd-s"),
+        other_keystroke: Some("ctrl-s"),
+        action: ShortcutAction::SaveWorkbenchFile,
     },
     ShortcutSpec {
         id: "toggle-theme-mode",
@@ -680,9 +710,9 @@ mod tests {
         }
 
         assert_eq!(mac.len(), other.len(), "两个平台的绑定数量必须一致");
-        // 10 条里只有「关于」「检查更新」是纯菜单项。
+        // 12 条带键位，只有「关于」「检查更新」是纯菜单项。
         let with_shortcut = SHORTCUT_SPECS.iter().filter(|s| !s.is_menu_only()).count();
-        assert_eq!(with_shortcut, 11);
+        assert_eq!(with_shortcut, 13);
         assert_eq!(mac.len(), with_shortcut);
     }
 
@@ -779,9 +809,9 @@ mod tests {
             ])
         );
         // `cmd` 命中所有带键位的条目。
-        assert_eq!(filter_shortcuts("cmd").len(), 11);
+        assert_eq!(filter_shortcuts("cmd").len(), 13);
         // 键帽符号也能搜。
-        assert_eq!(filter_shortcuts("⌘").len(), 11);
+        assert_eq!(filter_shortcuts("⌘").len(), 13);
         assert!(filter_shortcuts("⇧")
             .iter()
             .any(|spec| spec.id == "toggle-theme-mode"));

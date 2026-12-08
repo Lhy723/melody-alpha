@@ -26,12 +26,13 @@ use tokio::{
 };
 
 use crate::{
-    store,
+    git, store,
     types::{
         apply_tool_update, permission_view, tool_view, AgentSummary, CommandView, EngineCmd,
         EngineEvent, PlanEntryView, PromptResource, SessionChoice, SessionKey, StoredMessage,
-        ToolCallView, TurnUsage,
+        ToolCallView, TurnUsage, WorkspaceCmd,
     },
+    workspace,
 };
 
 /// 一次读回多少条历史消息。
@@ -97,6 +98,8 @@ pub(crate) struct Engine {
     extra_agents: Vec<AgentPreset>,
     events: UnboundedSender<EngineEvent>,
     slot_tx: UnboundedSender<SlotEvent>,
+    /// 工作区（文件 / Git）阻塞任务的结果回填通道。
+    job_tx: UnboundedSender<EngineEvent>,
     slots: HashMap<String, Slot>,
     mcp_bridge: Option<Arc<McpBridge>>,
     /// 测试 / 打包时显式指定的桥二进制；`None` 时探测当前可执行文件同目录。
@@ -111,8 +114,13 @@ impl Engine {
         events: UnboundedSender<EngineEvent>,
         mcp_bridge: Option<Arc<McpBridge>>,
         mcp_bridge_command: Option<PathBuf>,
-    ) -> (Self, UnboundedReceiver<SlotEvent>) {
+    ) -> (
+        Self,
+        UnboundedReceiver<SlotEvent>,
+        UnboundedReceiver<EngineEvent>,
+    ) {
         let (slot_tx, slot_rx) = mpsc::unbounded_channel();
+        let (job_tx, job_rx) = mpsc::unbounded_channel();
         let engine = Self {
             db,
             config_dir,
@@ -120,17 +128,19 @@ impl Engine {
             extra_agents,
             events,
             slot_tx,
+            job_tx,
             slots: HashMap::new(),
             mcp_bridge,
             mcp_bridge_command,
         };
-        (engine, slot_rx)
+        (engine, slot_rx, job_rx)
     }
 
     pub(crate) async fn run(
         mut self,
         mut commands: UnboundedReceiver<EngineCmd>,
         mut slot_events: UnboundedReceiver<SlotEvent>,
+        mut job_events: UnboundedReceiver<EngineEvent>,
     ) {
         loop {
             tokio::select! {
@@ -139,6 +149,9 @@ impl Engine {
                     Some(command) => self.handle_command(command),
                 },
                 Some(event) = slot_events.recv() => self.handle_slot_event(event),
+                Some(event) = job_events.recv() => {
+                    let _ = self.events.send(event);
+                }
             }
         }
         self.shutdown_all().await;
@@ -155,6 +168,13 @@ impl Engine {
                 text,
                 resources,
             } => self.send_prompt_with_resources(session, text, resources),
+            EngineCmd::SendPromptWithParts {
+                session,
+                text,
+                parts,
+            } => self.send_prompt_with_parts(session, text, parts),
+            EngineCmd::Workspace(command) => self.spawn_workspace(command),
+            EngineCmd::Git(command) => self.spawn_git(command),
             EngineCmd::CancelTurn { session_id } => self.cancel_turn(&session_id),
             EngineCmd::CloseSession { session_id } => self.close_session(&session_id),
             EngineCmd::RespondPermission {
@@ -182,6 +202,35 @@ impl Engine {
     }
 
     fn send_prompt(&mut self, key: SessionKey, text: String) {
+        self.queue_prompt(key, text, Vec::new(), Vec::new());
+    }
+
+    fn send_prompt_with_resources(
+        &mut self,
+        key: SessionKey,
+        text: String,
+        resources: Vec<PromptResource>,
+    ) {
+        self.queue_prompt(key, text, resources, Vec::new());
+    }
+
+    fn send_prompt_with_parts(
+        &mut self,
+        key: SessionKey,
+        text: String,
+        parts: Vec<agents_acp::PromptPart>,
+    ) {
+        self.queue_prompt(key, text, Vec::new(), parts);
+    }
+
+    /// 用户输入的公共入队路径：资源链接与自定义 `PromptPart` 可以同时存在。
+    fn queue_prompt(
+        &mut self,
+        key: SessionKey,
+        text: String,
+        resources: Vec<PromptResource>,
+        parts: Vec<agents_acp::PromptPart>,
+    ) {
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
@@ -200,38 +249,46 @@ impl Engine {
         }
         slot.pending_prompts.push_back(PendingPrompt {
             text,
-            resources: Vec::new(),
+            resources,
+            parts,
         });
         self.ensure_started(&session_id);
         self.pump(&session_id);
     }
 
-    fn send_prompt_with_resources(
-        &mut self,
-        key: SessionKey,
-        text: String,
-        resources: Vec<PromptResource>,
-    ) {
-        let text = text.trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        let session_id = key.session_id.clone();
-        let slot = self
-            .slots
-            .entry(session_id.clone())
-            .or_insert_with(|| Slot::new(key));
-        if slot.turn.is_some() {
-            let _ = self.events.send(EngineEvent::Notice {
-                session_id,
-                message: "当前回合仍在运行，请先停止或等待结束。".to_string(),
-            });
-            return;
-        }
-        slot.pending_prompts
-            .push_back(PendingPrompt { text, resources });
-        self.ensure_started(&session_id);
-        self.pump(&session_id);
+    /// 工作区文件命令：一律丢进 `spawn_blocking`，结果回到 `job_tx`。
+    fn spawn_workspace(&self, command: WorkspaceCmd) {
+        self.spawn_job("工作区操作", move || {
+            workspace::run(command)
+                .map(EngineEvent::Fs)
+                .map_err(|error| (error.action, error.message))
+        });
+    }
+
+    fn spawn_git(&self, command: crate::types::GitCmd) {
+        self.spawn_job("Git 操作", move || {
+            git::run(command)
+                .map(EngineEvent::Git)
+                .map_err(|error| (error.action, error.message))
+        });
+    }
+
+    fn spawn_job<F>(&self, label: &'static str, job: F)
+    where
+        F: FnOnce() -> Result<EngineEvent, (String, String)> + Send + 'static,
+    {
+        let tx = self.job_tx.clone();
+        tokio::spawn(async move {
+            let event = match tokio::task::spawn_blocking(job).await {
+                Ok(Ok(event)) => event,
+                Ok(Err((action, message))) => EngineEvent::WorkspaceError { action, message },
+                Err(error) => EngineEvent::WorkspaceError {
+                    action: label.to_string(),
+                    message: format!("后台任务失败：{error}"),
+                },
+            };
+            let _ = tx.send(event);
+        });
     }
 
     fn cancel_turn(&mut self, session_id: &str) {
@@ -493,6 +550,7 @@ impl Engine {
                         mime_type: resource.mime_type,
                     }),
             );
+            parts.extend(pending.parts);
             slot.turn = Some(Turn::new());
             slot.status = SessionStatus::Running;
             out.push(EngineEvent::Status {
@@ -1080,6 +1138,7 @@ fn drain_permissions(slot: &mut Slot, session_id: &str, out: &mut Vec<EngineEven
 struct PendingPrompt {
     text: String,
     resources: Vec<PromptResource>,
+    parts: Vec<PromptPart>,
 }
 
 struct Slot {

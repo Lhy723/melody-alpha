@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use agents_acp::{
-    PermissionOption, PermissionOptionKind, PermissionRequest, RpcId, ToolCall, ToolCallContent,
-    ToolCallUpdate, Usage,
+    PermissionOption, PermissionOptionKind, PermissionRequest, PromptPart, RpcId, ToolCall,
+    ToolCallContent, ToolCallUpdate, Usage,
 };
 use agents_db::SessionStatus;
 use serde::{Deserialize, Serialize};
@@ -427,6 +427,329 @@ pub struct PromptResource {
     pub mime_type: Option<String>,
 }
 
+// ── 工作区文件 ─────────────────────────────────────────────────────────────
+
+/// 目录项（`list_dir` 结果）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntryView {
+    /// 文件/目录名。
+    pub name: String,
+    /// 绝对路径。
+    pub path: String,
+    /// 是否目录。
+    pub is_dir: bool,
+}
+
+/// 工作区文件操作。
+///
+/// `root` 是工作区根：路径既可以是相对 `root` 的相对路径，也可以是 `root`
+/// 之内的绝对路径。越界（`..` 逃逸、根本身）在后端直接拒绝。
+#[derive(Clone, Debug)]
+pub enum WorkspaceCmd {
+    /// 列一层目录。
+    ListDir {
+        /// 工作区根。
+        root: PathBuf,
+        /// 目录路径。
+        path: String,
+    },
+    /// 读文件（≤256 KiB 可编辑；256 KiB..8 MiB 只读截断；>8 MiB 拒绝）。
+    ReadFile {
+        /// 工作区根。
+        root: PathBuf,
+        /// 文件路径。
+        path: String,
+    },
+    /// 原子写回文件。
+    WriteFile {
+        /// 工作区根。
+        root: PathBuf,
+        /// 文件路径。
+        path: String,
+        /// 完整内容。
+        contents: String,
+    },
+    /// 新建空文件（已存在则报错）。
+    CreateFile {
+        /// 工作区根。
+        root: PathBuf,
+        /// 文件路径。
+        path: String,
+    },
+    /// 新建目录（含缺失的父级）。
+    CreateDir {
+        /// 工作区根。
+        root: PathBuf,
+        /// 目录路径。
+        path: String,
+    },
+    /// 重命名/移动。
+    Rename {
+        /// 工作区根。
+        root: PathBuf,
+        /// 原路径。
+        from: String,
+        /// 新路径。
+        to: String,
+    },
+    /// 删除文件或目录（拒绝删除工作区根本身）。
+    Delete {
+        /// 工作区根。
+        root: PathBuf,
+        /// 待删除路径。
+        path: String,
+    },
+    /// 在访达 / 文件管理器中显示。
+    Reveal {
+        /// 工作区根。
+        root: PathBuf,
+        /// 待显示路径。
+        path: String,
+    },
+}
+
+/// 文件操作结果（对应 [`WorkspaceCmd`]）。
+#[derive(Clone, Debug)]
+pub enum FsOutcome {
+    /// 目录已列出。
+    DirListed {
+        /// 绝对路径。
+        path: String,
+        /// 子项。
+        entries: Vec<DirEntryView>,
+    },
+    /// 文件已读入内存。
+    FileOpened {
+        /// 绝对路径。
+        path: String,
+        /// 文本内容（超限时已截断）。
+        content: String,
+        /// 文件字节数。
+        size: u64,
+        /// 是否允许编辑保存。
+        editable: bool,
+        /// 是否被截断。
+        truncated: bool,
+    },
+    /// 文件已保存。
+    FileSaved {
+        /// 绝对路径。
+        path: String,
+    },
+    /// 文件或目录已创建。
+    Created {
+        /// 绝对路径。
+        path: String,
+        /// 是否目录。
+        is_dir: bool,
+    },
+    /// 已重命名。
+    Renamed {
+        /// 原绝对路径。
+        from: String,
+        /// 新绝对路径。
+        to: String,
+    },
+    /// 已删除。
+    Deleted {
+        /// 绝对路径。
+        path: String,
+    },
+    /// 已在文件管理器中显示。
+    Revealed {
+        /// 绝对路径。
+        path: String,
+    },
+}
+
+// ── Git & Worktree ─────────────────────────────────────────────────────────
+
+/// Git 命令。
+#[derive(Clone, Debug)]
+pub enum GitCmd {
+    /// 读工作区状态。
+    Status {
+        /// 仓库根。
+        root: PathBuf,
+    },
+    /// 读单文件 unified diff。
+    Diff {
+        /// 仓库根。
+        root: PathBuf,
+        /// 仓库相对路径。
+        path: String,
+        /// 是否看暂存区（`git diff --cached`）。
+        staged: bool,
+    },
+    /// 暂存单个文件。
+    Stage {
+        /// 仓库根。
+        root: PathBuf,
+        /// 仓库相对路径。
+        path: String,
+    },
+    /// 取消暂存单个文件。
+    Unstage {
+        /// 仓库根。
+        root: PathBuf,
+        /// 仓库相对路径。
+        path: String,
+    },
+    /// 丢弃工作区改动（冲突文件拒绝）。
+    Discard {
+        /// 仓库根。
+        root: PathBuf,
+        /// 仓库相对路径。
+        path: String,
+    },
+    /// 暂存全部改动。
+    StageAll {
+        /// 仓库根。
+        root: PathBuf,
+    },
+    /// 取消暂存全部。
+    UnstageAll {
+        /// 仓库根。
+        root: PathBuf,
+    },
+    /// 提交暂存区。
+    Commit {
+        /// 仓库根。
+        root: PathBuf,
+        /// 提交说明。
+        message: String,
+    },
+    /// 列本地分支。
+    ListBranches {
+        /// 仓库根。
+        root: PathBuf,
+    },
+    /// 切换分支。
+    CheckoutBranch {
+        /// 仓库根。
+        root: PathBuf,
+        /// 分支名。
+        name: String,
+    },
+    /// 新建分支（停留当前分支）。
+    CreateBranch {
+        /// 仓库根。
+        root: PathBuf,
+        /// 分支名。
+        name: String,
+    },
+    /// 列 Worktree。
+    ListWorktrees {
+        /// 仓库根。
+        root: PathBuf,
+    },
+    /// 新建 Worktree。
+    CreateWorktree {
+        /// 仓库根。
+        root: PathBuf,
+        /// 新分支或已有分支名。
+        branch: String,
+        /// 目标绝对路径。
+        path: PathBuf,
+    },
+    /// 删除 Worktree（脏工作区拒绝）。
+    RemoveWorktree {
+        /// 仓库根。
+        root: PathBuf,
+        /// 目标绝对路径。
+        path: PathBuf,
+    },
+}
+
+/// 单侧文件状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitFileView {
+    /// 仓库相对路径。
+    pub path: String,
+    /// 状态字母：`M` / `A` / `D` / `R` / `?` / `U`。
+    pub status: char,
+    /// 未跟踪。
+    pub untracked: bool,
+    /// 有合并冲突。
+    pub conflicted: bool,
+}
+
+/// 仓库状态快照。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitStatusView {
+    /// 当前分支名（detached 时为空）。
+    pub branch: Option<String>,
+    /// 是否 detached HEAD。
+    pub detached: bool,
+    /// 领先上游的提交数。
+    pub ahead: u32,
+    /// 落后上游的提交数。
+    pub behind: u32,
+    /// 已暂存（`MM` 同时出现在两侧）。
+    pub staged: Vec<GitFileView>,
+    /// 未暂存（含未跟踪与冲突）。
+    pub unstaged: Vec<GitFileView>,
+}
+
+/// 本地分支。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitBranchView {
+    /// 分支名。
+    pub name: String,
+    /// 是否当前分支。
+    pub current: bool,
+}
+
+/// Worktree 条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitWorktreeView {
+    /// 绝对路径。
+    pub path: String,
+    /// 检出的分支。
+    pub branch: Option<String>,
+    /// 是否有未提交改动。
+    pub dirty: bool,
+    /// 是否仓库主工作区。
+    pub main: bool,
+}
+
+/// Git 操作结果（对应 [`GitCmd`]）。
+#[derive(Clone, Debug)]
+pub enum GitOutcome {
+    /// 状态快照（所有写操作成功后也回这个，UI 一次刷新）。
+    Status {
+        /// 仓库根。
+        root: String,
+        /// 快照。
+        status: GitStatusView,
+    },
+    /// 单文件 diff。
+    Diff {
+        /// 仓库根。
+        root: String,
+        /// 仓库相对路径。
+        path: String,
+        /// 是否暂存区。
+        staged: bool,
+        /// unified diff 文本。
+        text: String,
+    },
+    /// 分支列表。
+    Branches {
+        /// 仓库根。
+        root: String,
+        /// 本地分支。
+        branches: Vec<GitBranchView>,
+    },
+    /// Worktree 列表。
+    Worktrees {
+        /// 仓库根。
+        root: String,
+        /// 条目。
+        entries: Vec<GitWorktreeView>,
+    },
+}
+
 /// GPUI 侧发给引擎的命令。
 #[derive(Clone, Debug)]
 pub enum EngineCmd {
@@ -469,6 +792,19 @@ pub enum EngineCmd {
         /// 选中的 option id。
         option_id: String,
     },
+    /// 发送一条自定义 `PromptPart` 的用户消息（拖拽的图片/文件）。
+    SendPromptWithParts {
+        /// 会话上下文。
+        session: SessionKey,
+        /// 用户输入正文。
+        text: String,
+        /// `Text` 之外的附件（图片 / 资源链接）。
+        parts: Vec<PromptPart>,
+    },
+    /// 工作区文件操作（`spawn_blocking` 执行）。
+    Workspace(WorkspaceCmd),
+    /// Git / Worktree 操作（`spawn_blocking` 执行）。
+    Git(GitCmd),
     /// 从数据库读取历史消息。
     LoadHistory {
         /// 会话 id。
@@ -607,6 +943,17 @@ pub enum EngineEvent {
         /// 会话 id（引擎启动失败时为空串）。
         session_id: String,
         /// 文案。
+        message: String,
+    },
+    /// 工作区文件操作结果。
+    Fs(FsOutcome),
+    /// Git / Worktree 操作结果。
+    Git(GitOutcome),
+    /// 工作区操作失败（文件与 Git 共用）。
+    WorkspaceError {
+        /// 失败的操作（中文，直接展示）。
+        action: String,
+        /// 原因。
         message: String,
     },
 }

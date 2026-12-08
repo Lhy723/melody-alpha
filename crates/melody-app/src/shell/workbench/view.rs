@@ -25,7 +25,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::{
-    WorkbenchSettings, WORKBENCH_TERMINAL_HEIGHT_MAX, WORKBENCH_TERMINAL_HEIGHT_MIN,
+    WorkbenchSettings, WORKBENCH_CONTEXT_WIDTH_MAX, WORKBENCH_CONTEXT_WIDTH_MIN,
+    WORKBENCH_TERMINAL_HEIGHT_MAX, WORKBENCH_TERMINAL_HEIGHT_MIN,
 };
 use melody_engine::{
     AgentSummary, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime,
@@ -34,7 +35,9 @@ use melody_engine::{
 use melody_mcp_bridge::{ExposedTool, McpBridge};
 use melody_pty::PtySession;
 
+use super::attachments::{self, AttachedImage};
 use super::chat::{Block, ChatState};
+use super::context_panel::ContextPanel;
 use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use crate::app_state::AppState;
 use crate::plugins::mention_input::detect_mention;
@@ -58,10 +61,11 @@ const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// 工具卡片里入参 / 输出的可见行数（超出折叠，避免一张卡吃掉整屏）。
 const TOOL_PREVIEW_LINES: usize = 14;
 
-/// 终端抽屉改高的拖拽载荷。
+/// 终端抽屉改高 / 右栏改宽的拖拽载荷。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkbenchDrag {
     Terminal,
+    Panel,
 }
 
 impl Render for WorkbenchDrag {
@@ -94,8 +98,8 @@ impl TerminalTab {
 
 /// 原生工作台根视图。
 pub(crate) struct WorkbenchView {
-    app_state: Entity<AppState>,
-    store: Option<WorkbenchStore>,
+    pub(super) app_state: Entity<AppState>,
+    pub(super) store: Option<WorkbenchStore>,
     nodes: Vec<WorkspaceNode>,
     collapsed: BTreeSet<String>,
     active_workspace: Option<String>,
@@ -110,7 +114,7 @@ pub(crate) struct WorkbenchView {
     focus_handle: FocusHandle,
     _rename_subscription: Subscription,
     /// 引擎句柄：`Option` 是为了退出时先 `take` 再同步关闭。
-    engine: Rc<RefCell<Option<EngineHandle>>>,
+    pub(super) engine: Rc<RefCell<Option<EngineHandle>>>,
     /// 事件消费循环（16ms 一轮，合并成一次重绘）。
     engine_pump: Option<Task<()>>,
     /// 内置 Agent 预设与可用状态。
@@ -145,9 +149,21 @@ pub(crate) struct WorkbenchView {
     mention_files: Option<(PathBuf, Vec<MentionFile>)>,
     /// 已附加到本条消息的文件芯片。
     attached_files: Vec<AttachedFile>,
+    /// 已附加到本条消息的图片（发送时转 `PromptPart::Image`）。
+    attached_images: Vec<AttachedImage>,
+    /// `@` 工作区文件扫描是否在后台进行（按根目录去重）。
+    mention_scan: Option<PathBuf>,
+    /// `exposed_tools` 的按代缓存：引擎每帧问一次太贵。
+    tools_cache: Option<(u64, Arc<Vec<ExposedTool>>)>,
     /// `@` 浮层里按下的 Enter：等下一次渲染拿到窗口再替换输入框内容。
     pending_mention_accept: bool,
     _composer_subscription: Subscription,
+    /// 右栏上下文面板状态。
+    pub(super) context_panel: ContextPanel,
+    /// 右栏是否展开（持久化在 `WorkbenchSettings`）。
+    pub(super) context_panel_open: bool,
+    /// 右栏宽度拖拽起点（指针横坐标，起始宽度）。
+    context_panel_drag_origin: Option<(f32, f32)>,
 }
 
 /// `@` 检索到的一个工作区文件。
@@ -160,10 +176,10 @@ struct MentionFile {
 
 /// 随消息发送的 `@` 文件。
 #[derive(Clone, Debug)]
-struct AttachedFile {
-    relative: String,
-    uri: String,
-    mime: Option<String>,
+pub(super) struct AttachedFile {
+    pub(super) relative: String,
+    pub(super) uri: String,
+    pub(super) mime: Option<String>,
 }
 
 #[derive(Clone)]
@@ -240,6 +256,7 @@ impl WorkbenchView {
         }
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let context_panel = ContextPanel::new(window, cx);
         let mut view = Self {
             app_state,
             store,
@@ -274,8 +291,14 @@ impl WorkbenchView {
             mention_suppressed: None,
             mention_files: None,
             attached_files: Vec::new(),
+            attached_images: Vec::new(),
+            mention_scan: None,
+            tools_cache: None,
             pending_mention_accept: false,
             _composer_subscription: composer_subscription,
+            context_panel,
+            context_panel_open: settings.context_panel_open,
+            context_panel_drag_origin: None,
         };
         view.adopt_startup_workspaces();
         view.reload(cx);
@@ -319,7 +342,7 @@ impl WorkbenchView {
     }
 
     /// 重读 SQLite 快照；选中项失效时回落到第一个工作区。
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.store.as_ref() else {
             self.nodes.clear();
             return;
@@ -406,7 +429,7 @@ impl WorkbenchView {
             .find(|session| &session.id == session_id)
     }
 
-    fn workspace_cwd(&self) -> Option<PathBuf> {
+    pub(super) fn workspace_cwd(&self) -> Option<PathBuf> {
         self.active_node()
             .map(|node| PathBuf::from(&node.workspace.root_path))
     }
@@ -507,7 +530,7 @@ impl WorkbenchView {
         }
     }
 
-    fn create_session(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn create_session(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
         let Some(store) = self.store.as_ref() else {
             return;
         };
@@ -744,6 +767,11 @@ impl WorkbenchView {
                         chat.notice(message);
                     }
                 }
+                EngineEvent::Fs(outcome) => self.apply_fs_outcome(outcome, cx),
+                EngineEvent::Git(outcome) => self.apply_git_outcome(outcome, cx),
+                EngineEvent::WorkspaceError { action, message } => {
+                    self.apply_workspace_error(&action, &message);
+                }
                 // 计划与斜杠命令暂不进对话流（Agent 侧已把它们体现在工具卡里）。
                 EngineEvent::Plan { .. } | EngineEvent::Commands { .. } => {}
             }
@@ -813,8 +841,16 @@ impl WorkbenchView {
                 mime_type: file.mime.clone(),
             })
             .collect();
+        let attachment_parts =
+            attachments::prompt_parts(&self.attached_files, &self.attached_images);
         if let Some(handle) = self.engine.borrow().as_ref() {
-            if resources.is_empty() {
+            if !attachment_parts.is_empty() {
+                handle.send(EngineCmd::SendPromptWithParts {
+                    session: key,
+                    text: text.clone(),
+                    parts: attachment_parts,
+                });
+            } else if resources.is_empty() {
                 handle.send(EngineCmd::SendPrompt {
                     session: key,
                     text: text.clone(),
@@ -828,6 +864,7 @@ impl WorkbenchView {
             }
         }
         self.attached_files.clear();
+        self.attached_images.clear();
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
         let chat = self.chats.entry(session.id.clone()).or_default();
@@ -1131,8 +1168,33 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let WorkbenchDrag::Terminal = event.drag(cx);
-        self.apply_terminal_drag(event, window, cx);
+        match event.drag(cx) {
+            WorkbenchDrag::Terminal => self.apply_terminal_drag(event, window, cx),
+            WorkbenchDrag::Panel => self.apply_panel_drag(event, cx),
+        }
+    }
+
+    /// 右栏宽度拖拽：向左拉变宽，范围 240..=560，松手即持久化。
+    fn begin_panel_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_panel_drag_origin =
+            Some((event.position.x.as_f32(), self.context_panel_width(cx)));
+    }
+
+    fn apply_panel_drag(&mut self, event: &DragMoveEvent<WorkbenchDrag>, cx: &mut Context<Self>) {
+        let Some((start_x, start_width)) = self.context_panel_drag_origin else {
+            return;
+        };
+        let width = (start_width - (event.event.position.x.as_f32() - start_x))
+            .clamp(WORKBENCH_CONTEXT_WIDTH_MIN, WORKBENCH_CONTEXT_WIDTH_MAX);
+        if (self.context_panel_width(cx) - width).abs() < 0.5 {
+            return;
+        }
+        self.set_composer_pref(cx, |settings| settings.context_panel_width = width);
     }
 
     fn render_sidebar_header(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
@@ -1505,6 +1567,32 @@ impl WorkbenchView {
             SessionStatus::Error => cx.theme().danger,
         };
         let weak = cx.entity().downgrade();
+        let branch = self
+            .context_panel
+            .git
+            .as_ref()
+            .filter(
+                |_| match (self.context_panel.git_root.as_deref(), self.workspace_cwd()) {
+                    (Some(root), Some(dir)) => std::path::Path::new(root) == dir,
+                    _ => false,
+                },
+            )
+            .and_then(|git| git.branch.clone())
+            .filter(|branch| !branch.is_empty());
+        let branch_badge = branch.map(|branch| {
+            h_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .rounded(px(999.))
+                .border_1()
+                .border_color(muted.alpha(0.35))
+                .px(px(6.))
+                .py(px(1.))
+                .child(Icon::new(gpui_kit::assets::IconName::GitBranch).size_3())
+                .child(div().text_size(px(10.)).text_color(muted).child(branch))
+                .into_any_element()
+        });
         let new_session = {
             let weak = weak.clone();
             Button::new("wb-header-new-session")
@@ -1528,6 +1616,17 @@ impl WorkbenchView {
                     let _ = weak.update(cx, |view, cx| view.toggle_terminal(window, cx));
                 })
         };
+        let context_toggle = {
+            let weak = weak.clone();
+            Button::new("wb-header-context-panel")
+                .ghost()
+                .small()
+                .tooltip("上下文面板 ⌘⌥B")
+                .icon(Icon::new(gpui_kit::assets::IconName::PanelRight).size_4())
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| view.toggle_context_panel(cx));
+                })
+        };
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
@@ -1549,9 +1648,11 @@ impl WorkbenchView {
                             .text_size(px(12.))
                             .text_color(muted)
                             .child(title),
-                    ),
+                    )
+                    .children(branch_badge),
             )
             .child(new_session)
+            .child(context_toggle)
             .child(terminal)
             .into_any_element()
     }
@@ -1612,16 +1713,47 @@ impl WorkbenchView {
         };
 
         self.load_active_history(cx);
+        // 顶栏分支徽标与面板共用同一份 Git 快照：切到工作区就先拉一次。
+        if self.context_panel.root.as_deref() != Some(Path::new(&workspace_path)) {
+            self.reset_context_panel(Path::new(&workspace_path), cx);
+            self.ensure_context_panel_loaded(cx);
+        }
         let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
         let approvals = self.render_approvals(weak, &session_id, cx);
         let composer = self.render_composer(weak, &session_id, window, cx);
-        v_flex()
+        let chat = v_flex()
             .id("wb-chat")
-            .size_full()
+            .flex_1()
+            .min_w_0()
             .min_h_0()
             .child(transcript)
             .child(approvals)
             .child(composer)
+            .into_any_element();
+        let mut row = h_flex().id("wb-main-row").size_full().min_h_0().child(chat);
+        if self.context_panel_open() {
+            row = row.child(self.render_context_panel_handle(weak, cx));
+            row = row.child(self.render_context_panel(weak, window, cx));
+        }
+        row.into_any_element()
+    }
+
+    /// 右栏左侧 4px 拖拽把手。
+    fn render_context_panel_handle(
+        &self,
+        _weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let accent = cx.theme().primary;
+        div()
+            .id("wb-context-handle")
+            .w(px(4.))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .hover(|style| style.bg(accent.alpha(0.45)))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_panel_drag))
+            .on_drag(WorkbenchDrag::Panel, |drag, _, _, cx| cx.new(|_| *drag))
             .into_any_element()
     }
 
@@ -1852,7 +1984,7 @@ impl WorkbenchView {
         detect_mention(before).map(|trigger| (trigger.query, trigger.start))
     }
 
-    fn refresh_mention_state(&mut self, cx: &App) {
+    fn refresh_mention_state(&mut self, cx: &mut Context<Self>) {
         match self.mention_query(cx) {
             Some((query, _)) => {
                 if self.mention_suppressed.as_deref() == Some(query.as_str()) {
@@ -1872,14 +2004,14 @@ impl WorkbenchView {
         }
     }
 
-    fn mention_candidates(&mut self, cx: &App) -> Vec<MentionCandidate> {
+    fn mention_candidates(&mut self, cx: &mut Context<Self>) -> Vec<MentionCandidate> {
         let Some((query, _)) = self.mention_query(cx) else {
             return Vec::new();
         };
         let query = query.to_ascii_lowercase();
         let mut candidates = Vec::new();
         if let Some(cwd) = self.workspace_cwd() {
-            self.ensure_mention_files(&cwd);
+            self.ensure_mention_files(&cwd, cx);
             if let Some((_, files)) = &self.mention_files {
                 for file in files {
                     if query.is_empty() || file.relative.to_ascii_lowercase().contains(&query) {
@@ -1909,7 +2041,7 @@ impl WorkbenchView {
         candidates
     }
 
-    fn ensure_mention_files(&mut self, cwd: &Path) {
+    fn ensure_mention_files(&mut self, cwd: &Path, cx: &mut Context<Self>) {
         if self
             .mention_files
             .as_ref()
@@ -1917,7 +2049,25 @@ impl WorkbenchView {
         {
             return;
         }
-        self.mention_files = Some((cwd.to_path_buf(), scan_workspace_files(cwd)));
+        if self.mention_scan.as_deref() == Some(cwd) {
+            return;
+        }
+        self.mention_scan = Some(cwd.to_path_buf());
+        let root = cwd.to_path_buf();
+        let scan_root = root.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { scan_workspace_files(&scan_root) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.mention_scan = None;
+                view.mention_files = Some((root, files));
+                view.refresh_mention_state(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn accept_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2028,10 +2178,25 @@ impl WorkbenchView {
         } else {
             Vec::new()
         };
-        let exposed_tools = self
+        let tools_generation = self
             .mcp_bridge
             .as_ref()
-            .map(|bridge| bridge.exposed_tools())
+            .map(|bridge| bridge.tools_generation())
+            .unwrap_or(0);
+        let cache_stale =
+            !matches!(&self.tools_cache, Some((generation, _)) if *generation == tools_generation);
+        if cache_stale {
+            let tools = self
+                .mcp_bridge
+                .as_ref()
+                .map(|bridge| bridge.exposed_tools())
+                .unwrap_or_default();
+            self.tools_cache = Some((tools_generation, Arc::new(tools)));
+        }
+        let exposed_tools = self
+            .tools_cache
+            .as_ref()
+            .map(|(_, tools)| Arc::clone(tools))
             .unwrap_or_default();
         let tool_count = exposed_tools.len();
         let subtitle = cx.theme().muted_foreground.alpha(0.72);
@@ -2097,14 +2262,15 @@ impl WorkbenchView {
         let weak_capsule = weak.clone();
         let capsule = {
             let label = if tool_count == 0 {
-                "🔌 暂无插件工具".to_string()
+                "插件工具".to_string()
             } else {
-                format!("🔌 {tool_count} 插件工具")
+                format!("{tool_count} 插件工具")
             };
             let button = Button::new("wb-composer-mcp")
                 .ghost()
                 .small()
                 .label(label)
+                .icon(Icon::new(gpui_kit::assets::IconName::Puzzle).size_3())
                 .disabled(tool_count == 0)
                 .on_click(move |_, _, cx| {
                     let _ = weak_capsule.update(cx, |view, cx| {
@@ -2126,7 +2292,7 @@ impl WorkbenchView {
         let plugin_panel = if self.plugin_tools_open {
             let mut by_plugin: std::collections::BTreeMap<&str, Vec<&ExposedTool>> =
                 std::collections::BTreeMap::new();
-            for tool in &exposed_tools {
+            for tool in exposed_tools.iter() {
                 by_plugin
                     .entry(tool.plugin_name.as_str())
                     .or_default()
@@ -2175,15 +2341,15 @@ impl WorkbenchView {
             None
         };
 
-        let attachment_chips = if self.attached_files.is_empty() {
+        let attachment_chips = if self.attached_files.is_empty() && self.attached_images.is_empty()
+        {
             None
         } else {
-            let chips = self
-                .attached_files
-                .iter()
-                .enumerate()
-                .map(|(index, file)| {
-                    let weak = weak.clone();
+            let mut chips =
+                Vec::with_capacity(self.attached_files.len() + self.attached_images.len());
+            for (index, file) in self.attached_files.iter().enumerate() {
+                let weak = weak.clone();
+                chips.push(
                     h_flex()
                         .gap_1()
                         .items_center()
@@ -2211,9 +2377,43 @@ impl WorkbenchView {
                                     });
                                 }),
                         )
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>();
+                        .into_any_element(),
+                );
+            }
+            for (index, image) in self.attached_images.iter().enumerate() {
+                let weak = weak.clone();
+                chips.push(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(border.alpha(0.55))
+                        .bg(hover)
+                        .px(px(6.))
+                        .py(px(2.))
+                        .child(Icon::new(gpui_kit::assets::IconName::Image).size_2())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(subtitle)
+                                .child(image.name.clone()),
+                        )
+                        .child(
+                            Button::new(format!("wb-attach-image-remove-{index}"))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(gpui_kit::assets::IconName::X).size_2())
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |view, cx| {
+                                        view.attached_images.remove(index);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .into_any_element(),
+                );
+            }
             Some(
                 h_flex()
                     .w_full()
@@ -2351,6 +2551,7 @@ impl WorkbenchView {
             )
             .when_some(mention_popover, |this, popover| this.child(popover));
 
+        let weak_drop = weak.clone();
         v_flex()
             .id("wb-composer")
             .flex_shrink_0()
@@ -2358,6 +2559,28 @@ impl WorkbenchView {
             .px(px(18.))
             .pt(px(4.))
             .pb(px(12.))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover.alpha(0.6)))
+            .on_drop::<ExternalPaths>(move |paths, _, cx| {
+                let raw = paths.paths().to_vec();
+                let _ = weak_drop.update(cx, |view, cx| {
+                    let root = view.workspace_cwd();
+                    let dropped = attachments::classify(
+                        root.as_deref(),
+                        crate::plugins::drop_target::normalize_dropped_paths(raw),
+                    );
+                    view.attached_files.extend(dropped.files);
+                    view.attached_images.extend(dropped.images);
+                    if let Some(reason) = dropped.rejected.first() {
+                        if let Some(session_id) = view.active_session.clone() {
+                            view.chats
+                                .entry(session_id)
+                                .or_default()
+                                .notice(reason.clone());
+                        }
+                    }
+                    cx.notify();
+                });
+            })
             .child(
                 v_flex()
                     .w_full()
@@ -2930,13 +3153,34 @@ fn render_block(
             if *expanded {
                 let mut details = v_flex().w_full().gap_1();
                 for path in &view.locations {
+                    let weak_path = weak.clone();
+                    let display = path.clone();
+                    let target = path.clone();
                     details = details.child(
                         div()
+                            .id(SharedString::from(format!(
+                                "wb-tool-path-{index}-{display}"
+                            )))
                             .w_full()
                             .truncate()
                             .text_size(px(11.))
                             .text_color(muted)
-                            .child(path.clone()),
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .child(display)
+                            .on_click(move |_, _, cx| {
+                                let target = target.clone();
+                                let _ = weak_path.update(cx, |view, cx| {
+                                    let path = if Path::new(&target).is_absolute() {
+                                        PathBuf::from(&target)
+                                    } else if let Some(root) = view.workspace_cwd() {
+                                        root.join(&target)
+                                    } else {
+                                        PathBuf::from(&target)
+                                    };
+                                    view.open_file_in_panel(path, cx);
+                                });
+                            }),
                     );
                 }
                 if let Some(input) = view.input.as_ref() {
@@ -3286,6 +3530,7 @@ impl Render for WorkbenchView {
 
         if !cx.has_active_drag() {
             self.terminal_drag_origin = None;
+            self.context_panel_drag_origin = None;
         }
 
         let header = self.render_main_header(cx);
@@ -3347,7 +3592,7 @@ fn centered_empty(
 }
 
 /// 一个紧凑的纯图标动作（20×20，常态半透明，悬停转全亮）。
-fn icon_action(
+pub(super) fn icon_action(
     id: impl Into<ElementId>,
     icon: gpui_kit::assets::IconName,
     color: Hsla,

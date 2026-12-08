@@ -158,7 +158,7 @@ fn run_engine(
     runtime.block_on(async move {
         match open_db(&config.db_path).await {
             Ok(db) => {
-                let (engine, slot_rx) = Engine::new(
+                let (engine, slot_rx, job_rx) = Engine::new(
                     db,
                     config.config_dir,
                     config.extra_agents,
@@ -166,7 +166,7 @@ fn run_engine(
                     config.mcp_bridge,
                     config.mcp_bridge_command,
                 );
-                engine.run(commands, slot_rx).await;
+                engine.run(commands, slot_rx, job_rx).await;
             }
             Err(message) => {
                 let _ = events.send(EngineEvent::Error {
