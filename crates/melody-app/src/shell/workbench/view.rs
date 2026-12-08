@@ -549,20 +549,13 @@ impl WorkbenchView {
                 EngineEvent::Ready {
                     session_id,
                     acp_session_id,
-                    resumed,
+                    // 续接降级时引擎自己会发 Notice，这里不再重复提示。
+                    resumed: _,
                 } => {
                     if let Some(store) = self.store.as_ref() {
                         if let Err(error) = store.set_acp_session(&session_id, &acp_session_id) {
                             tracing::warn!(%error, "记录 Agent 会话 id 失败");
                         }
-                    }
-                    if !resumed {
-                        // `session/load` 不可用时引擎已降级新建：本地历史照常展示，
-                        // 只是 Agent 侧没有上下文，这里给一条轻提示而不是错误。
-                        self.chats.entry(session_id).or_default().notice(
-                            "Agent 无法续接上次上下文，已开启新会话（历史消息仍保留在本地）。"
-                                .to_string(),
-                        );
                     }
                 }
                 EngineEvent::Delta {
