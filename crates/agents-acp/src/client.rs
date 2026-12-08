@@ -1550,6 +1550,14 @@ impl Inner {
         let update = params.get("update").cloned().unwrap_or(Value::Null);
         match crate::protocol::SessionUpdate::from_value(&update) {
             crate::protocol::SessionUpdate::AgentMessageChunk { content } => {
+                // 正式回答只可能落在回合内。pi-acp 0.0.35 在 `session/new`
+                // 之后、任何 `session/prompt` 之前会推一条约 5KB 的启动横幅
+                // （`pi v1.8.0` + `## Skills` / `## Extensions` 的绝对路径清单），
+                // 帧类型仍是 `agent_message_chunk`。它不是回答：这里直接丢弃，
+                // 否则会被当成助手正文铺满聊天屏并混进首轮回答。
+                if !self.turn_running() {
+                    return;
+                }
                 let text = content.text().unwrap_or_default().to_string();
                 if !text.is_empty() {
                     self.emit(SessionEvent::ContentDelta { text, raw: content })
@@ -1557,6 +1565,10 @@ impl Inner {
                 }
             }
             crate::protocol::SessionUpdate::AgentThoughtChunk { content } => {
+                // 同上：回合外的思考块只是启动期输出，不进聊天流。
+                if !self.turn_running() {
+                    return;
+                }
                 let text = content.text().unwrap_or_default().to_string();
                 if !text.is_empty() {
                     self.emit(SessionEvent::ThoughtDelta { text, raw: content })

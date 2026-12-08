@@ -83,6 +83,8 @@ pub(super) struct ChatState {
     pub last_offset: f32,
     /// 对话流滚动句柄。
     pub scroll: ScrollHandle,
+    /// 内联审批队列的滚动句柄：路径 / diff 再多也只在中区滚动，不推走 Composer。
+    pub approvals_scroll: ScrollHandle,
 }
 
 impl Default for ChatState {
@@ -104,6 +106,7 @@ impl ChatState {
             loaded: false,
             last_offset: 0.0,
             scroll: ScrollHandle::new(),
+            approvals_scroll: ScrollHandle::new(),
         }
     }
 

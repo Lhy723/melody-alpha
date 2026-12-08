@@ -1033,3 +1033,75 @@ fn failed_replay_after_handshake_surfaces_the_error() {
         "补发失败必须带可读原因：{errors:?}"
     );
 }
+
+/// 回归（P0）：pi-acp 0.0.35 在 `session/new` 之后、首轮 `prompt` 之前会推一条
+/// 约 5KB 的 `agent_message_chunk` 启动横幅（`pi v1.8.0` + `## Skills` 的
+/// `/Users/.../SKILL.md` 绝对路径清单）。
+///
+/// 它不是回答：既不能作为助手正文铺满聊天主屏，也不能写进会话历史；首轮真实
+/// 回答里也不能混进 `SKILL.md`。非回合内（idle/startup）的正文块一律丢弃。
+#[test]
+fn startup_banner_never_reaches_the_chat_or_history() {
+    let fixture = fixture();
+    let mut preset = preset(&fixture);
+    preset
+        .env
+        .insert("FAKE_AGENT_STARTUP_BANNER".to_string(), "1".to_string());
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset]),
+    )
+    .into_handle();
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "你好".to_string(),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        saw_turn_finished,
+    );
+
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::Delta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !deltas
+            .iter()
+            .any(|text| text.contains("SKILL.md") || text.contains("## Skills")),
+        "启动横幅混进了聊天流：{deltas:#?}"
+    );
+    assert!(
+        deltas.iter().any(|text| text.contains("你好，")),
+        "真实回答丢了：{deltas:#?}"
+    );
+
+    let db = Db::open(&fixture.db_path).unwrap();
+    let messages = MessageRepo::new(db)
+        .list_recent(&fixture.session_id, 50)
+        .unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message.role == agents_db::MessageRole::Assistant)
+        .expect("助手消息应落库");
+    let content = assistant.content_md.as_str();
+    assert!(
+        !content.contains("SKILL.md"),
+        "启动横幅写进了历史：{content}"
+    );
+    assert!(content.contains("你好，"), "历史里的回答不完整：{content}");
+}

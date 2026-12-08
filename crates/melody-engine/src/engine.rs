@@ -864,24 +864,29 @@ impl Engine {
         if let Some(slot) = self.slots.get_mut(session_id) {
             match event {
                 SessionEvent::ContentDelta { text, .. } => {
+                    // 没有活跃回合时到达的正文不是回答：pi-acp 在 `session/new`
+                    // 之后、用户发消息之前会推一条启动横幅
+                    // （`pi v1.8.0` + 已加载的 `## Skills` / `## Extensions`
+                    // 绝对路径清单，实测约 5KB）。把它当聊天消息铺屏或落库都会
+                    // 污染空会话，直接丢弃；真实回答一定落在 `pump` 建立的回合里。
                     if let Some(turn) = slot.turn.as_mut() {
                         turn.text.push_str(&text);
+                        out.push(EngineEvent::Delta {
+                            session_id: session_id.to_string(),
+                            thought: false,
+                            text,
+                        });
                     }
-                    out.push(EngineEvent::Delta {
-                        session_id: session_id.to_string(),
-                        thought: false,
-                        text,
-                    });
                 }
                 SessionEvent::ThoughtDelta { text, .. } => {
                     if let Some(turn) = slot.turn.as_mut() {
                         turn.thought.push_str(&text);
+                        out.push(EngineEvent::Delta {
+                            session_id: session_id.to_string(),
+                            thought: true,
+                            text,
+                        });
                     }
-                    out.push(EngineEvent::Delta {
-                        session_id: session_id.to_string(),
-                        thought: true,
-                        text,
-                    });
                 }
                 SessionEvent::ToolCall { tool_call } => {
                     if let Some(turn) = slot.turn.as_mut() {

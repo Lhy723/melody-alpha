@@ -55,6 +55,10 @@ fn main() {
     // `session/set_config_option`。
     let config_options = std::env::var("FAKE_AGENT_CONFIG_OPTIONS").as_deref() == Ok("1");
     let mut prompts_served = 0u32;
+    // `FAKE_AGENT_STARTUP_BANNER=1`：像 pi-acp 一样在建会话成功后、任何 prompt
+    // 之前推一条「启动环境清单」正文（`pi v1.8.0` + 已加载 SKILL.md 路径）。
+    // 引擎必须把它丢掉，不能铺到聊天屏或写进消息历史。
+    let send_banner = std::env::var("FAKE_AGENT_STARTUP_BANNER").as_deref() == Ok("1");
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -127,6 +131,9 @@ fn main() {
                     id,
                     session_payload(&session_id, config_options),
                 );
+                if send_banner {
+                    send_startup_banner(&mut stdout, &session_id);
+                }
             }
             "session/load" => {
                 dump_mcp(&frame);
@@ -276,6 +283,15 @@ fn text(out: &mut impl Write, session_id: &str, chunk: &str) {
             "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": chunk }
         }),
+    );
+}
+
+/// pi-acp 在建会话后、首轮 prompt 前推的启动横幅（真实报文约 5KB，这里取同形）。
+fn send_startup_banner(out: &mut impl Write, session_id: &str) {
+    text(
+        out,
+        session_id,
+        "pi v1.8.0\n---\n\n## Skills\n- /tmp/skills/lark-task/SKILL.md\n- /tmp/skills/lark-slides/SKILL.md\n\n## Extensions\n- /tmp/extensions/alma-live.ts\n",
     );
 }
 

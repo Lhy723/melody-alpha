@@ -55,6 +55,8 @@ use crate::terminal_surface::{
 const HEADER_HEIGHT: f32 = 36.0;
 /// 折叠态终端条高度。
 const TERMINAL_BAR_HEIGHT: f32 = 32.0;
+/// 内联审批队列的高度上限：再高就在中区内滚动，绝不推走 Composer。
+const APPROVALS_MAX_HEIGHT: f32 = 220.0;
 /// 抽屉顶部拖拽把手高度。
 const TERMINAL_HANDLE_HEIGHT: f32 = 4.0;
 /// 终端输出轮询间隔：33ms 约 30fps，肉眼连续且不会空转（无输出时不重绘）。
@@ -1920,6 +1922,7 @@ impl WorkbenchView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .child(transcript)
             .child(approvals)
             .child(composer)
@@ -2018,18 +2021,35 @@ impl WorkbenchView {
         for (index, block) in chat.blocks.iter().enumerate() {
             rows.push(render_block(weak, index, block, &palette, cx));
         }
+        // 双层结构：外层是硬边界（固定剩余高度、裁切一切溢出、挂滚动条），
+        // 内层才是滚动流。只给单层挂 `flex_1 + overflow_y_scroll` 时，
+        // 长对话会把内容高度顶出父容器：Composer 被挤出视口，正文还会画到
+        // 顶栏与终端条上。外层 `overflow_hidden` 与 `min_h_0` 是硬约束，
+        // 内层 `size_full + overflow_y_scroll` 保证 50 行和 5000 行都只在
+        // 中区滚动。
         let scroll = chat.scroll.clone();
         v_flex()
-            .id(SharedString::from(format!("wb-transcript-{session_id}")))
+            .id(SharedString::from(format!(
+                "wb-transcript-shell-{session_id}"
+            )))
             .flex_1()
             .min_h_0()
             .w_full()
-            .px(px(18.))
-            .py(px(14.))
-            .gap(px(10.))
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
-            .children(rows)
+            .relative()
+            .overflow_hidden()
+            .vertical_scrollbar(&scroll)
+            .child(
+                v_flex()
+                    .id(SharedString::from(format!("wb-transcript-{session_id}")))
+                    .size_full()
+                    .min_h_0()
+                    .px(px(18.))
+                    .py(px(14.))
+                    .gap(px(10.))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -2054,6 +2074,7 @@ impl WorkbenchView {
         let border = warning.alpha(0.45);
         let mono = cx.theme().mono_font_family.clone();
         let pending: Vec<PermissionView> = chat.permissions.iter().cloned().collect();
+        let scroll = chat.approvals_scroll.clone();
         let mut cards: Vec<AnyElement> = Vec::with_capacity(pending.len());
         for permission in pending {
             let mut body = v_flex().w_full().gap_2();
@@ -2158,14 +2179,27 @@ impl WorkbenchView {
                     .into_any_element(),
             );
         }
+        // 审批卡（尤其是一条请求带几十个 `paths` / diff）同样只能是中区里
+        // 可滚动的块，不能让 `flex_shrink_0` 的队列长到推走 Composer。
         v_flex()
-            .id("wb-approvals")
+            .id("wb-approvals-shell")
             .w_full()
+            .max_h(px(APPROVALS_MAX_HEIGHT))
             .flex_shrink_0()
-            .px(px(18.))
-            .pb(px(6.))
-            .gap_2()
-            .children(cards)
+            .relative()
+            .overflow_hidden()
+            .vertical_scrollbar(&scroll)
+            .child(
+                v_flex()
+                    .id("wb-approvals")
+                    .w_full()
+                    .px(px(18.))
+                    .pb(px(6.))
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(cards),
+            )
             .into_any_element()
     }
 
@@ -4328,10 +4362,18 @@ impl Render for WorkbenchView {
             .id("wb-root")
             .size_full()
             .min_h_0()
+            .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_drag_move(cx.listener(Self::on_drag_move))
             .child(header)
-            .child(div().flex_1().min_h_0().w_full().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
+            )
             .child(drawer)
     }
 }
