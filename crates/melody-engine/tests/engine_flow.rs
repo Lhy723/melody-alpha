@@ -429,3 +429,119 @@ fn cancel_turn_and_shutdown_leave_no_orphan() {
     }
     assert!(count >= 2, "取消的回合没有落库：{count}");
 }
+
+#[test]
+fn close_session_reaps_agent_process() {
+    let fixture = fixture();
+    let mut engine = start(&fixture);
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "开始".to_string(),
+    });
+    // 审批卡在排队 = 子进程常驻。
+    drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Permission { .. }))
+        },
+    );
+    let pid = wait_for_pid(&fixture.pid_file);
+
+    engine.send(EngineCmd::CloseSession {
+        session_id: fixture.session_id.clone(),
+    });
+    assert!(wait_dead(pid), "关闭会话后 Agent 仍在跑：{pid}");
+
+    // 引擎线程本身还活着：仍能响应命令。
+    engine.send(EngineCmd::ListAgents);
+    drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Agents { .. }))
+        },
+    );
+    engine.shutdown_all();
+}
+
+#[test]
+fn restarts_resume_acp_session() {
+    let fixture = fixture();
+    let mut preset = preset(&fixture);
+    // 第一个回合推完正文就退出，模拟 Agent 崩溃。
+    preset
+        .env
+        .insert("FAKE_AGENT_EXIT_AFTER".to_string(), "1".to_string());
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset]),
+    )
+    .into_handle();
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "第一轮".to_string(),
+    });
+    let first = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    EngineEvent::Status {
+                        status: SessionStatus::Error,
+                        ..
+                    }
+                )
+            })
+        },
+    );
+    let acp_session_id = first
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Ready { acp_session_id, .. } => Some(acp_session_id.clone()),
+            _ => None,
+        })
+        .expect("首轮握手应给出 ACP 会话 id");
+    let pid = wait_for_pid(&fixture.pid_file);
+    assert!(wait_dead(pid), "崩溃的假 Agent 没有被回收：{pid}");
+
+    // 第二轮用的还是 UI 侧那份没有 acp_session_id 的 key：引擎必须自己记住。
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "第二轮".to_string(),
+    });
+    let second = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Ready { .. }))
+        },
+    );
+    let (resumed, session_id) = second
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::Ready {
+                resumed,
+                acp_session_id,
+                ..
+            } => Some((*resumed, acp_session_id.clone())),
+            _ => None,
+        })
+        .expect("第二轮握手应发出 Ready");
+    assert_eq!(session_id, acp_session_id);
+    assert!(resumed, "重启后应走 session/load 续接，而不是新建会话");
+    engine.shutdown_all();
+}

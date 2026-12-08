@@ -411,6 +411,13 @@ pub enum EngineCmd {
         /// 会话 id。
         session_id: String,
     },
+    /// 彻底关闭一个会话：停回合、杀子进程、丢弃槽。
+    ///
+    /// 会话被删除后调用，避免被删会话的 Agent 继续在后台跑、继续往库里写。
+    CloseSession {
+        /// 会话 id。
+        session_id: String,
+    },
     /// 回写内联审批结果。
     RespondPermission {
         /// 会话 id。

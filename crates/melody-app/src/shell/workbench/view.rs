@@ -416,6 +416,19 @@ impl WorkbenchView {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        // 级联删除会话前先关掉它们各自的 Agent 子进程。
+        let session_ids: Vec<String> = store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| node.workspace.id == workspace_id)
+            .flat_map(|node| node.sessions.into_iter().map(|session| session.id))
+            .collect();
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            for session_id in session_ids {
+                handle.send(EngineCmd::CloseSession { session_id });
+            }
+        }
         match store.remove_workspace(workspace_id) {
             Ok(true) => {
                 if self.active_workspace.as_deref() == Some(workspace_id) {
@@ -488,6 +501,12 @@ impl WorkbenchView {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        // 先让引擎杀掉该会话的 Agent：删库后它再跑就会撞 FK 报错。
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::CloseSession {
+                session_id: session_id.to_string(),
+            });
+        }
         match store.delete_session(session_id) {
             Ok(_) => {
                 if self.active_session.as_deref() == Some(session_id) {
@@ -537,7 +556,25 @@ impl WorkbenchView {
         let mut reload = false;
         for event in events {
             match event {
-                EngineEvent::Agents { agents } => self.agents = agents,
+                EngineEvent::Agents { agents } => {
+                    self.agents = agents;
+                    // 探测出本机已装 Agent 且用户还没选过时，默认选中第一个可用的。
+                    let chosen = self
+                        .app_state
+                        .read(cx)
+                        .workbench()
+                        .composer_agent_id
+                        .clone()
+                        .filter(|id| !id.is_empty());
+                    if chosen.is_none() {
+                        if let Some(agent) = self.agents.iter().find(|agent| agent.installed) {
+                            let id = agent.id.clone();
+                            self.set_composer_pref(cx, |settings| {
+                                settings.composer_agent_id = Some(id);
+                            });
+                        }
+                    }
+                }
                 EngineEvent::Options {
                     session_id,
                     models,
@@ -682,6 +719,13 @@ impl WorkbenchView {
         let (Some(session), Some(workspace)) =
             (self.active_session().cloned(), self.workspace_cwd())
         else {
+            return;
+        };
+        // 运行中按 Enter 直接忽略：不吞输入、不产生幻影用户消息。
+        if matches!(
+            self.statuses.get(&session.id),
+            Some(SessionStatus::Running | SessionStatus::WaitingApproval)
+        ) {
             return;
         };
         let settings = self.app_state.read(cx).workbench().clone();

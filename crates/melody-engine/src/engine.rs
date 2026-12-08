@@ -45,6 +45,8 @@ pub(crate) struct ReadyPayload {
     pub client: AcpClient,
     pub acp_session_id: String,
     pub resumed: bool,
+    /// 本次握手是否请求了 `session/load`（与 `resumed` 区分「本就没想续」）。
+    pub requested_resume: bool,
     pub models: Vec<SessionChoice>,
     pub modes: Vec<SessionChoice>,
     pub stream: JoinHandle<()>,
@@ -140,6 +142,7 @@ impl Engine {
             EngineCmd::ListAgents => self.list_agents(),
             EngineCmd::SendPrompt { session, text } => self.send_prompt(session, text),
             EngineCmd::CancelTurn { session_id } => self.cancel_turn(&session_id),
+            EngineCmd::CloseSession { session_id } => self.close_session(&session_id),
             EngineCmd::RespondPermission {
                 session_id,
                 request_id,
@@ -197,6 +200,26 @@ impl Engine {
         tokio::spawn(async move {
             let _ = client.cancel().await;
         });
+    }
+
+    /// 关闭并丢弃一个会话槽。
+    ///
+    /// 先摘槽再收尾：之后到达的槽事件因为找不到槽会被丢弃，被删会话不会再
+    /// 往数据库写；子进程先 `cancel` 再 `shutdown`（内含进程组强杀），保证
+    /// 不会留下继续跑的 Agent。
+    fn close_session(&mut self, session_id: &str) {
+        let Some(slot) = self.slots.remove(session_id) else {
+            return;
+        };
+        if let Some(stream) = slot.stream_task {
+            stream.abort();
+        }
+        if let Some(client) = slot.client {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(SHUTDOWN_GRACE, client.cancel()).await;
+                let _ = tokio::time::timeout(SHUTDOWN_GRACE, client.shutdown()).await;
+            });
+        }
     }
 
     fn respond_permission(&mut self, session_id: &str, request_id: RpcId, option_id: String) {
@@ -274,6 +297,12 @@ impl Engine {
             return;
         }
         let key = slot.key.clone();
+        // 优先用槽里记住的 id：本运行内新建的会话握手后会回写这里，Agent 进程
+        // 退出重启时才能真正走 `session/load` 续接上下文。
+        let resume = slot
+            .acp_session_id
+            .clone()
+            .or_else(|| key.acp_session_id.clone());
         let Some(preset) = self.preset(&key.agent_id) else {
             self.fail(
                 session_id,
@@ -287,7 +316,7 @@ impl Engine {
         }
         let mut config = SessionConfig::new(preset, key.workspace.clone())
             .with_config_dir(self.config_dir.clone());
-        if let Some(acp_session_id) = key.acp_session_id.clone() {
+        if let Some(acp_session_id) = resume.clone() {
             config = config.with_load_session(acp_session_id);
         }
         if let Some(model) = key.model.clone() {
@@ -303,6 +332,7 @@ impl Engine {
             status: SessionStatus::Running,
             error: None,
         });
+        let requested_resume = resume.is_some();
         tokio::spawn(async move {
             match tokio::time::timeout(START_TIMEOUT, AcpClient::spawn(config)).await {
                 Ok(Ok((client, handle))) => {
@@ -324,6 +354,7 @@ impl Engine {
                         client,
                         acp_session_id,
                         resumed,
+                        requested_resume,
                         models,
                         modes,
                         stream,
@@ -424,20 +455,21 @@ impl Engine {
             client,
             acp_session_id,
             resumed,
+            requested_resume,
             models,
             modes,
             stream,
             flush,
         } = ready;
         let mut out = Vec::new();
-        let requested_resume;
         if let Some(slot) = self.slots.get_mut(&session_id) {
             slot.starting = false;
             slot.stream_task = Some(stream);
             slot.flush = Some(flush);
             slot.acp_session_id = Some(acp_session_id.clone());
+            // 回写进 key：本运行内新建的会话此后重启也走 `session/load`。
+            slot.key.acp_session_id = Some(acp_session_id.clone());
             slot.client = Some(client);
-            requested_resume = slot.key.acp_session_id.is_some();
             out.push(EngineEvent::Ready {
                 session_id: session_id.clone(),
                 acp_session_id: acp_session_id.clone(),
@@ -613,7 +645,7 @@ impl Engine {
             let stop_reason = turn.stop_reason.clone();
             let duration_ms = turn.duration_ms;
             stored = Some(turn.into_message(session_id));
-            slot.permissions.clear();
+            drain_permissions(slot, session_id, &mut out);
             slot.status = SessionStatus::Idle;
             out.push(EngineEvent::TurnFinished {
                 session_id: session_id.to_string(),
@@ -641,7 +673,7 @@ impl Engine {
             slot.client = None;
             slot.starting = false;
             slot.flush = None;
-            slot.permissions.clear();
+            drain_permissions(slot, session_id, &mut out);
             if slot.status != SessionStatus::Error {
                 slot.status = SessionStatus::Idle;
             }
@@ -669,8 +701,16 @@ impl Engine {
         let mut out = Vec::new();
         let mut stored = None;
         if let Some(slot) = self.slots.get_mut(session_id) {
-            slot.permissions.clear();
+            drain_permissions(slot, session_id, &mut out);
             slot.status = SessionStatus::Error;
+            // 回合失败多半意味着子进程已经没了：摘掉死掉的 client，下一条
+            // 消息重新握手（并走 `session/load` 续接），而不是继续往一个
+            // 关掉的会话里写。
+            if let Some(stream) = slot.stream_task.take() {
+                stream.abort();
+            }
+            slot.client = None;
+            slot.flush = None;
             if let Some(mut turn) = slot.turn.take() {
                 turn.stop_reason = "error".to_string();
                 stored = Some(turn.into_message(session_id));
@@ -893,6 +933,16 @@ fn plan_entry(entry: &agents_acp::PlanEntry) -> PlanEntryView {
 }
 
 // ── 会话槽 ─────────────────────────────────────────────────────────────────
+
+/// 清空待审批队列，并逐个通知界面移除残留审批卡。
+fn drain_permissions(slot: &mut Slot, session_id: &str, out: &mut Vec<EngineEvent>) {
+    for permission in slot.permissions.drain(..) {
+        out.push(EngineEvent::PermissionResolved {
+            session_id: session_id.to_string(),
+            request_id: permission.request_id,
+        });
+    }
+}
 
 struct Slot {
     key: SessionKey,

@@ -29,6 +29,12 @@ fn main() {
         let _ = std::fs::write(path, std::process::id().to_string());
     }
     let hold = std::env::var("FAKE_AGENT_SCRIPT").as_deref() == Ok("hold");
+    // `FAKE_AGENT_EXIT_AFTER=<n>`：服务满 n 个 prompt 后直接退出（模拟 Agent
+    // 崩溃），用来验证引擎重启时确实走 `session/load` 续接上下文。
+    let exit_after: Option<u32> = std::env::var("FAKE_AGENT_EXIT_AFTER")
+        .ok()
+        .and_then(|value| value.parse().ok());
+    let mut prompts_served = 0u32;
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -109,6 +115,11 @@ fn main() {
                 thought(&mut stdout, &session_id, "先读一下现有实现。");
                 text(&mut stdout, &session_id, "你好，");
                 text(&mut stdout, &session_id, "我来改这个文件。");
+                prompts_served += 1;
+                if exit_after.is_some_and(|limit| prompts_served >= limit) {
+                    let _ = stdout.flush();
+                    std::process::exit(0);
+                }
                 if hold {
                     awaiting_cancel = true;
                     continue;
