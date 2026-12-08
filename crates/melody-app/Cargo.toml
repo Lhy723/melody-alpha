@@ -24,6 +24,7 @@ thiserror = { workspace = true }
 agents-db = { path = "../agents-db" }
 melody-core = { path = "../melody-core" }
 melody-engine = { path = "../melody-engine" }
+melody-mcp-bridge = { path = "../melody-mcp-bridge" }
 melody-pty = { path = "../melody-pty" }
 melody-plugin-api = { workspace = true }
 melody-plugin-host = { path = "../melody-plugin-host" }

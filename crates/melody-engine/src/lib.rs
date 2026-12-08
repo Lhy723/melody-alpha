@@ -23,5 +23,6 @@ pub use agents_db::SessionStatus;
 pub use runtime::{EngineConfig, EngineHandle, EngineRuntime};
 pub use types::{
     AgentSummary, CommandView, EngineCmd, EngineEvent, PermissionOptionView, PermissionView,
-    PlanEntryView, SessionChoice, SessionKey, StoredMessage, ToolCallView, ToolDiff, TurnUsage,
+    PlanEntryView, PromptResource, SessionChoice, SessionKey, StoredMessage, ToolCallView,
+    ToolDiff, TurnUsage,
 };

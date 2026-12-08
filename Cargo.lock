@@ -4008,6 +4008,7 @@ dependencies = [
  "gpui-tray",
  "melody-core",
  "melody-engine",
+ "melody-mcp-bridge",
  "melody-plugin-api",
  "melody-plugin-host",
  "melody-pty",
@@ -4043,11 +4044,24 @@ version = "0.1.0"
 dependencies = [
  "agents-acp",
  "agents-db",
+ "melody-core",
+ "melody-mcp-bridge",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "melody-mcp-bridge"
+version = "0.1.0"
+dependencies = [
+ "melody-core",
+ "melody-plugin-api",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

@@ -69,7 +69,9 @@ $BundleName = "melody-alpha-windows-x86_64"
 $BundleDir = Join-Path $BundleRoot $BundleName
 $ZipPath = Join-Path $BundleRoot "$BundleName.zip"
 $BinaryName = "melody-app.exe"
+$BridgeName = "melody-mcp-bridge.exe"
 $ExePath = Join-Path (Join-Path $TargetDir $Profile) $BinaryName
+$BridgeExePath = Join-Path (Join-Path $TargetDir $Profile) $BridgeName
 $AssetsSource = Join-Path $RootDir "assets/mock-appcast.json"
 
 # 与 bundle-macos.sh 同源：从根 Cargo.toml 的 [workspace.package] version 取版本号。
@@ -98,8 +100,8 @@ Write-Step "构建配置：$Profile（版本 $Version，目标三元组 $HostTri
 if ($SkipBuild) {
     Write-Step "跳过构建（-SkipBuild），复用 $ExePath"
 } else {
-    Write-Step "构建 melody-app（$Profile）"
-    $CargoArgs = @("build", "-p", "melody-app")
+    Write-Step "构建 melody-app 与 melody-mcp-bridge（$Profile）"
+    $CargoArgs = @("build", "-p", "melody-app", "-p", "melody-mcp-bridge")
     if ($Profile -eq "release") {
         $CargoArgs += "--release"
     }
@@ -118,6 +120,9 @@ if ($SkipBuild) {
 
 if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     throw "找不到可执行文件 $ExePath（去掉 -SkipBuild 重新构建，或确认 -Profile 与构建产物一致）"
+}
+if (-not (Test-Path -LiteralPath $BridgeExePath -PathType Leaf)) {
+    throw "找不到 MCP 桥可执行文件 $BridgeExePath（去掉 -SkipBuild 重新构建）"
 }
 
 # PE 头（'MZ'）校验：防止把非 Windows 产物（例如本机 macOS 二进制）误装进 zip。
@@ -142,6 +147,7 @@ if (Test-Path -LiteralPath $BundleDir) {
 New-Item -ItemType Directory -Path $BundleDir -Force | Out-Null
 
 Copy-Item -LiteralPath $ExePath -Destination (Join-Path $BundleDir $BinaryName) -Force
+Copy-Item -LiteralPath $BridgeExePath -Destination (Join-Path $BundleDir $BridgeName) -Force
 
 # Mock 更新 Feed：与 macOS 侧一致随包附带，方便「关于 → 检查更新」离线走完整状态机。
 # 程序默认读取 exe 同目录与 exe/../Resources，也可以用 MELODY_MOCK_APPCAST 指向本文件。
@@ -171,6 +177,7 @@ Melody Alpha（Windows 便携版）
 目录内容
 --------
 - melody-app.exe            主程序
+- melody-mcp-bridge.exe     插件能力的 stdio MCP 转发桥（由主程序自动启动）
 - assets\mock-appcast.json   离线更新 Feed 样例（「关于 → 检查更新」可走完
                             Checking → Available → Downloading → ReadyToRestart）
 - README-WINDOWS.txt        本说明
@@ -227,7 +234,7 @@ try {
     $Archive.Dispose()
 }
 
-$RequiredEntries = @($BinaryName, "README-WINDOWS.txt", "assets/mock-appcast.json")
+$RequiredEntries = @($BinaryName, $BridgeName, "README-WINDOWS.txt", "assets/mock-appcast.json")
 $MissingEntries = @()
 foreach ($Relative in $RequiredEntries) {
     # Compress-Archive 会把顶层目录一起打包，且条目分隔符固定为正斜杠。
@@ -249,6 +256,7 @@ if ($ExeBytes -ne $BundledExeBytes) {
     throw "拷贝后可执行文件大小不一致（$ExeBytes vs $BundledExeBytes bytes）"
 }
 
+$BundledBridgeBytes = (Get-Item -LiteralPath (Join-Path $BundleDir $BridgeName)).Length
 $BundleBytes = (Get-ChildItem -LiteralPath $BundleDir -Recurse -File |
     Measure-Object -Property Length -Sum).Sum
 $ZipBytes = (Get-Item -LiteralPath $ZipPath).Length
@@ -263,6 +271,7 @@ Write-Host ""
 Write-Host "==> 产物体积"
 # 不用 -f 对齐：中文标签与 31 字符的 zip 文件名宽度不同，逐行打印更稳。
 Write-Host ("    melody-app.exe: {0:N0} bytes（{1}）" -f $ExeBytes, (Format-MiB -Bytes $ExeBytes))
+Write-Host ("    melody-mcp-bridge.exe: {0:N0} bytes（{1}）" -f $BundledBridgeBytes, (Format-MiB -Bytes $BundledBridgeBytes))
 Write-Host ("    bundle 目录: {0:N0} bytes（{1}）" -f [long]$BundleBytes, (Format-MiB -Bytes ([long]$BundleBytes)))
 Write-Host ("    zip 包: {0:N0} bytes（{1}）" -f $ZipBytes, (Format-MiB -Bytes $ZipBytes))
 Write-Host ("    压缩后节省: {0:N1}%" -f (100 * (1 - ($ZipBytes / [double]$BundleBytes))))

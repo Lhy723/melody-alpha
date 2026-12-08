@@ -76,7 +76,7 @@ pub use parsers::{all_parsers, parser_for, Flavor, LayoutParser, ParserConfig};
 pub use paths::{AuthorizedDirs, AUTHORIZED_DIRS_ENV};
 pub use process::{kill_process_group, AgentProcess, LaunchCommand};
 pub use protocol::{
-    AgentCapabilities, AgentInfo, AvailableCommand, ClientCapabilities, ContentBlock,
+    AgentCapabilities, AgentInfo, AvailableCommand, ClientCapabilities, ContentBlock, EnvVar,
     InitializeParams, InitializeResult, McpServerConfig, McpTransport, ModeInfo, ModelInfo,
     PermissionOption, PermissionOptionKind, PermissionOutcome, PermissionRequest, PlanEntry,
     PlanPriority, PlanStatus, PromptPart, PromptResponse, SessionInfo, SessionModels, SessionModes,

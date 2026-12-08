@@ -7,8 +7,9 @@
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -16,7 +17,7 @@ use agents_db::{Session, SessionStatus};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Position, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
@@ -28,13 +29,15 @@ use melody_core::{
 };
 use melody_engine::{
     AgentSummary, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime,
-    PermissionView, RpcId, SessionChoice, SessionKey,
+    PermissionView, PromptResource, RpcId, SessionChoice, SessionKey,
 };
+use melody_mcp_bridge::{ExposedTool, McpBridge};
 use melody_pty::PtySession;
 
 use super::chat::{Block, ChatState};
 use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use crate::app_state::AppState;
+use crate::plugins::mention_input::detect_mention;
 use crate::plugins::pages::PathPickGuard;
 use crate::plugins::renderer::{palette_from_app, render_markdown_readonly, TokenPalette};
 use crate::terminal_surface::{
@@ -128,12 +131,55 @@ pub(crate) struct WorkbenchView {
     composer_focused: bool,
     /// `Enter` 在事件回调里拿不到窗口，先排队到下一次渲染再发送。
     pending_send: bool,
+    /// MCP 桥：Composer 工具胶囊与工具卡反查共用。
+    mcp_bridge: Option<Arc<McpBridge>>,
+    /// Composer 插件工具面板是否展开。
+    plugin_tools_open: bool,
+    /// `@` 上下文浮层：当前高亮项。
+    mention_highlight: usize,
+    /// `@` 浮层是否可见。
+    mention_open: bool,
+    /// 用户按 Esc 关闭时的查询串；查询变了才重新弹出。
+    mention_suppressed: Option<String>,
+    /// 当前工作区文件索引缓存（按工作区根目录失效）。
+    mention_files: Option<(PathBuf, Vec<MentionFile>)>,
+    /// 已附加到本条消息的文件芯片。
+    attached_files: Vec<AttachedFile>,
+    /// `@` 浮层里按下的 Enter：等下一次渲染拿到窗口再替换输入框内容。
+    pending_mention_accept: bool,
     _composer_subscription: Subscription,
+}
+
+/// `@` 检索到的一个工作区文件。
+#[derive(Clone, Debug)]
+struct MentionFile {
+    relative: String,
+    absolute: PathBuf,
+    mime: Option<String>,
+}
+
+/// 随消息发送的 `@` 文件。
+#[derive(Clone, Debug)]
+struct AttachedFile {
+    relative: String,
+    uri: String,
+    mime: Option<String>,
+}
+
+#[derive(Clone)]
+enum MentionCandidate {
+    File(MentionFile),
+    Tool(ExposedTool),
 }
 
 impl WorkbenchView {
     /// 构造工作台：打开 SQLite、恢复上次选中项，并按需接入启动参数里的仓库。
-    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        app_state: Entity<AppState>,
+        mcp_bridge: Option<Arc<McpBridge>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (config_root, settings) = {
             let state = app_state.read(cx);
             (state.config_root(), state.workbench().clone())
@@ -159,7 +205,16 @@ impl WorkbenchView {
         let composer_subscription =
             cx.subscribe(&composer, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => {
-                    this.pending_send = true;
+                    // `@` 浮层打开时 Enter 先选中候选项，不发送。
+                    if this.mention_open {
+                        this.pending_mention_accept = true;
+                    } else {
+                        this.pending_send = true;
+                    }
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    this.refresh_mention_state(cx);
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -174,11 +229,12 @@ impl WorkbenchView {
             });
         let engine = Rc::new(RefCell::new(None));
         if store.is_some() {
-            let handle = EngineRuntime::start(EngineConfig::new(
-                workbench_db_path(&config_root),
-                config_root.clone(),
-            ))
-            .into_handle();
+            let mut engine_config =
+                EngineConfig::new(workbench_db_path(&config_root), config_root.clone());
+            if let Some(bridge) = &mcp_bridge {
+                engine_config = engine_config.with_mcp_bridge(Arc::clone(bridge));
+            }
+            let handle = EngineRuntime::start(engine_config).into_handle();
             handle.send(EngineCmd::ListAgents);
             *engine.borrow_mut() = Some(handle);
         }
@@ -211,6 +267,14 @@ impl WorkbenchView {
             composer,
             composer_focused: false,
             pending_send: false,
+            mcp_bridge,
+            plugin_tools_open: false,
+            mention_highlight: 0,
+            mention_open: false,
+            mention_suppressed: None,
+            mention_files: None,
+            attached_files: Vec::new(),
+            pending_mention_accept: false,
             _composer_subscription: composer_subscription,
         };
         view.adopt_startup_workspaces();
@@ -740,12 +804,30 @@ impl WorkbenchView {
         if self.engine.borrow().is_none() {
             return;
         }
+        let resources: Vec<PromptResource> = self
+            .attached_files
+            .iter()
+            .map(|file| PromptResource {
+                uri: file.uri.clone(),
+                name: file.relative.clone(),
+                mime_type: file.mime.clone(),
+            })
+            .collect();
         if let Some(handle) = self.engine.borrow().as_ref() {
-            handle.send(EngineCmd::SendPrompt {
-                session: key,
-                text: text.clone(),
-            });
+            if resources.is_empty() {
+                handle.send(EngineCmd::SendPrompt {
+                    session: key,
+                    text: text.clone(),
+                });
+            } else {
+                handle.send(EngineCmd::SendPromptWithResources {
+                    session: key,
+                    text: text.clone(),
+                    resources,
+                });
+            }
         }
+        self.attached_files.clear();
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
         let chat = self.chats.entry(session.id.clone()).or_default();
@@ -1532,7 +1614,7 @@ impl WorkbenchView {
         self.load_active_history(cx);
         let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
         let approvals = self.render_approvals(weak, &session_id, cx);
-        let composer = self.render_composer(weak, &session_id, cx);
+        let composer = self.render_composer(weak, &session_id, window, cx);
         v_flex()
             .id("wb-chat")
             .size_full()
@@ -1761,11 +1843,142 @@ impl WorkbenchView {
             .into_any_element()
     }
 
+    /// 当前光标前的 `@` 查询。
+    fn mention_query(&self, cx: &App) -> Option<(String, usize)> {
+        let state = self.composer.read(cx);
+        let text = state.value();
+        let cursor = state.cursor().min(text.len());
+        let before = &text[..cursor];
+        detect_mention(before).map(|trigger| (trigger.query, trigger.start))
+    }
+
+    fn refresh_mention_state(&mut self, cx: &App) {
+        match self.mention_query(cx) {
+            Some((query, _)) => {
+                if self.mention_suppressed.as_deref() == Some(query.as_str()) {
+                    self.mention_open = false;
+                    return;
+                }
+                let count = self.mention_candidates(cx).len();
+                self.mention_open = count > 0;
+                self.mention_suppressed = None;
+                self.mention_highlight = self.mention_highlight.min(count.saturating_sub(1));
+            }
+            None => {
+                self.mention_open = false;
+                self.mention_suppressed = None;
+                self.mention_highlight = 0;
+            }
+        }
+    }
+
+    fn mention_candidates(&mut self, cx: &App) -> Vec<MentionCandidate> {
+        let Some((query, _)) = self.mention_query(cx) else {
+            return Vec::new();
+        };
+        let query = query.to_ascii_lowercase();
+        let mut candidates = Vec::new();
+        if let Some(cwd) = self.workspace_cwd() {
+            self.ensure_mention_files(&cwd);
+            if let Some((_, files)) = &self.mention_files {
+                for file in files {
+                    if query.is_empty() || file.relative.to_ascii_lowercase().contains(&query) {
+                        candidates.push(MentionCandidate::File(file.clone()));
+                        if candidates.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bridge) = &self.mcp_bridge {
+            let mut tools = 0;
+            for tool in bridge.exposed_tools() {
+                let haystack = format!("{} {} {}", tool.plugin_name, tool.method, tool.title)
+                    .to_ascii_lowercase();
+                if !query.is_empty() && !haystack.contains(&query) {
+                    continue;
+                }
+                candidates.push(MentionCandidate::Tool(tool));
+                tools += 1;
+                if tools >= 5 {
+                    break;
+                }
+            }
+        }
+        candidates
+    }
+
+    fn ensure_mention_files(&mut self, cwd: &Path) {
+        if self
+            .mention_files
+            .as_ref()
+            .is_some_and(|(root, _)| root == cwd)
+        {
+            return;
+        }
+        self.mention_files = Some((cwd.to_path_buf(), scan_workspace_files(cwd)));
+    }
+
+    fn accept_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, trigger_start)) = self.mention_query(cx) else {
+            self.mention_open = false;
+            return;
+        };
+        let candidates = self.mention_candidates(cx);
+        let Some(candidate) = candidates.get(index).cloned() else {
+            return;
+        };
+        let insert = match candidate {
+            MentionCandidate::File(file) => {
+                if !self
+                    .attached_files
+                    .iter()
+                    .any(|attached| attached.relative == file.relative)
+                {
+                    self.attached_files.push(AttachedFile {
+                        uri: file_uri(&file.absolute),
+                        relative: file.relative.clone(),
+                        mime: file.mime.clone(),
+                    });
+                }
+                format!("@{} ", file.relative)
+            }
+            MentionCandidate::Tool(tool) => {
+                format!("@{}·{} ", tool.plugin_name, tool.method)
+            }
+        };
+        let state = self.composer.read(cx);
+        let text = state.value().to_string();
+        let cursor = state.cursor().min(text.len());
+        let mut next = String::with_capacity(text.len() + insert.len());
+        next.push_str(&text[..trigger_start]);
+        next.push_str(&insert);
+        next.push_str(&text[cursor..]);
+        let caret = trigger_start + insert.len();
+        let line = next[..caret].matches('\n').count() as u32;
+        let line_start = next[..caret]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let character = next[line_start..caret].chars().count() as u32;
+        self.composer.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+            state.set_cursor_position(Position::new(line, character), window, cx);
+        });
+        self.mention_open = false;
+        self.mention_suppressed = None;
+        self.mention_highlight = 0;
+        self.composer_focused = true;
+        cx.notify();
+    }
+
     /// 沉底一体化 Composer：多行输入 + 紧凑控制条。
     fn render_composer(
         &mut self,
         weak: &WeakEntity<Self>,
         session_id: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (primary, border, surface) = {
@@ -1798,6 +2011,33 @@ impl WorkbenchView {
             .composer_mode
             .clone()
             .unwrap_or_else(|| "默认模式".to_string());
+
+        if self.pending_mention_accept {
+            self.pending_mention_accept = false;
+            let index = self.mention_highlight;
+            self.accept_mention(index, window, cx);
+        }
+        if self.mention_open {
+            match self.mention_query(cx) {
+                Some(_) => {}
+                None => self.mention_open = false,
+            }
+        }
+        let mention_candidates = if self.mention_open {
+            self.mention_candidates(cx)
+        } else {
+            Vec::new()
+        };
+        let exposed_tools = self
+            .mcp_bridge
+            .as_ref()
+            .map(|bridge| bridge.exposed_tools())
+            .unwrap_or_default();
+        let tool_count = exposed_tools.len();
+        let subtitle = cx.theme().muted_foreground.alpha(0.72);
+        let hover = cx.theme().muted.alpha(0.45);
+        let panel_bg = cx.theme().background;
+        let accent = cx.theme().accent;
 
         let weak_agent = weak.clone();
         let selected_id = selected.clone();
@@ -1854,6 +2094,263 @@ impl WorkbenchView {
                 .into_any_element()
         };
 
+        let weak_capsule = weak.clone();
+        let capsule = {
+            let label = if tool_count == 0 {
+                "🔌 暂无插件工具".to_string()
+            } else {
+                format!("🔌 {tool_count} 插件工具")
+            };
+            let button = Button::new("wb-composer-mcp")
+                .ghost()
+                .small()
+                .label(label)
+                .disabled(tool_count == 0)
+                .on_click(move |_, _, cx| {
+                    let _ = weak_capsule.update(cx, |view, cx| {
+                        view.plugin_tools_open = !view.plugin_tools_open;
+                        cx.notify();
+                    });
+                });
+            if tool_count == 0 {
+                button
+                    .tooltip("启用插件后会自动通过 MCP 暴露给 Agent")
+                    .into_any_element()
+            } else {
+                button
+                    .tooltip("查看已自动暴露给 Agent 的插件能力")
+                    .into_any_element()
+            }
+        };
+
+        let plugin_panel = if self.plugin_tools_open {
+            let mut by_plugin: std::collections::BTreeMap<&str, Vec<&ExposedTool>> =
+                std::collections::BTreeMap::new();
+            for tool in &exposed_tools {
+                by_plugin
+                    .entry(tool.plugin_name.as_str())
+                    .or_default()
+                    .push(tool);
+            }
+            let rows = by_plugin.into_iter().map(|(plugin, tools)| {
+                let methods = tools
+                    .iter()
+                    .map(|tool| tool.method.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(plugin.to_string()),
+                            )
+                            .child(div().text_xs().text_color(subtitle).child(methods)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(subtitle)
+                            .child(format!("{} 项能力已通过 MCP 自动暴露", tools.len())),
+                    )
+            });
+            Some(
+                v_flex()
+                    .id("wb-composer-mcp-panel")
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border.alpha(0.6))
+                    .bg(panel_bg)
+                    .p_2()
+                    .gap_2()
+                    .children(rows)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let attachment_chips = if self.attached_files.is_empty() {
+            None
+        } else {
+            let chips = self
+                .attached_files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    let weak = weak.clone();
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(border.alpha(0.55))
+                        .bg(hover)
+                        .px(px(6.))
+                        .py(px(2.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(subtitle)
+                                .child(format!("@{}", file.relative)),
+                        )
+                        .child(
+                            Button::new(format!("wb-attach-remove-{index}"))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(gpui_kit::assets::IconName::X).size_2())
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |view, cx| {
+                                        view.attached_files.remove(index);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            Some(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(chips)
+                    .into_any_element(),
+            )
+        };
+
+        let mention_popover = if !mention_candidates.is_empty() {
+            let rows = mention_candidates
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    let (title, meta) = match candidate {
+                        MentionCandidate::File(file) => {
+                            (format!("@{}", file.relative), "工作区文件".to_string())
+                        }
+                        MentionCandidate::Tool(tool) => (
+                            format!("{} · {}", tool.plugin_name, tool.method),
+                            tool.title.clone(),
+                        ),
+                    };
+                    let active = index == self.mention_highlight;
+                    let weak = weak.clone();
+                    h_flex()
+                        .id(format!("wb-mention-{index}"))
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(5.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .when(active, |this| this.bg(accent.alpha(0.10)))
+                        .hover(move |this| this.bg(hover))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.accept_mention(index, window, cx);
+                            });
+                        })
+                        .child(div().flex_1().text_sm().truncate().child(title))
+                        .child(div().text_xs().text_color(subtitle).child(meta))
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            Some(
+                deferred(
+                    div()
+                        .id("wb-mention-popover")
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_full()
+                        .mb(px(6.))
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border.alpha(0.7))
+                        .bg(panel_bg)
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(rows),
+                )
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let weak_keys = weak.clone();
+        let input = div()
+            .relative()
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if !matches!(
+                    event.keystroke.key.as_str(),
+                    "escape" | "up" | "down" | "enter"
+                ) || event.keystroke.modifiers.number_of_modifiers() != 0
+                {
+                    return;
+                }
+                let handled = weak_keys
+                    .update(cx, |view, cx| match event.keystroke.key.as_str() {
+                        "escape" => {
+                            if view.mention_open {
+                                let query = view.mention_query(cx).map(|(query, _)| query);
+                                view.mention_suppressed = query;
+                                view.mention_open = false;
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        "up" => {
+                            if view.mention_open {
+                                view.mention_highlight = view.mention_highlight.saturating_sub(1);
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        "down" => {
+                            if view.mention_open {
+                                let count = view.mention_candidates(cx).len();
+                                if count > 0 {
+                                    view.mention_highlight =
+                                        (view.mention_highlight + 1).min(count - 1);
+                                }
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        "enter" => false,
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            })
+            .child(
+                Textarea::new(&self.composer)
+                    .h(px(52.))
+                    .bordered(false)
+                    .appearance(false)
+                    .accessibility_id("wb-composer-input"),
+            )
+            .when_some(mention_popover, |this, popover| this.child(popover));
+
         v_flex()
             .id("wb-composer")
             .flex_shrink_0()
@@ -1871,18 +2368,15 @@ impl WorkbenchView {
                     .px(px(10.))
                     .py(px(8.))
                     .gap_1()
-                    .child(
-                        Textarea::new(&self.composer)
-                            .h(px(52.))
-                            .bordered(false)
-                            .appearance(false)
-                            .accessibility_id("wb-composer-input"),
-                    )
+                    .when_some(attachment_chips, |this, chips| this.child(chips))
+                    .child(input)
+                    .when_some(plugin_panel, |this, panel| this.child(panel))
                     .child(
                         h_flex()
                             .w_full()
                             .gap_1()
                             .items_center()
+                            .child(capsule)
                             .child(agent_button)
                             .child(choice_menu(
                                 "wb-composer-model",
@@ -2390,6 +2884,38 @@ fn render_block(
                                 .text_size(px(12.))
                                 .child(view.title.clone()),
                         )
+                        .when_some(view.plugin_name.clone(), |element, plugin| {
+                            element.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(theme.primary.alpha(0.25))
+                                    .bg(theme.primary.alpha(0.08))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(theme.primary)
+                                            .child(format!("via {plugin}")),
+                                    ),
+                            )
+                        })
+                        .when_some(view.tool_name.clone(), |element, tool| {
+                            element.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(180.))
+                                    .truncate()
+                                    .text_size(px(10.))
+                                    .font_family(mono.clone())
+                                    .text_color(muted)
+                                    .child(tool),
+                            )
+                        })
                         .when_some(view.duration_ms, |element, ms| {
                             element.child(
                                 div()
@@ -2464,6 +2990,112 @@ fn render_block(
 }
 
 /// 工具类别 → 图标（`agents_acp::ToolKind::as_str` 的稳定值）。
+/// 有界地列出工作区文件：优先 `git ls-files`，非 git 目录做浅扫描。
+fn scan_workspace_files(root: &Path) -> Vec<MentionFile> {
+    let mut files = Vec::new();
+    if let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("ls-files")
+        .arg("-z")
+        .output()
+    {
+        if output.status.success() {
+            for raw in output.stdout.split(|byte| *byte == 0) {
+                if raw.is_empty() {
+                    continue;
+                }
+                let Ok(relative) = std::str::from_utf8(raw) else {
+                    continue;
+                };
+                let absolute = root.join(relative);
+                files.push(MentionFile {
+                    relative: relative.replace('\\', "/"),
+                    mime: mime_for(&absolute),
+                    absolute,
+                });
+                if files.len() >= 4000 {
+                    break;
+                }
+            }
+            files.sort_by(|left, right| left.relative.cmp(&right.relative));
+            return files;
+        }
+    }
+    fn walk(root: &Path, dir: &Path, depth: usize, files: &mut Vec<MentionFile>) {
+        if depth > 4 || files.len() >= 2000 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if files.len() >= 2000 {
+                return;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_ref(),
+                    "node_modules" | "target" | "dist" | "build" | ".venv"
+                )
+            {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, depth + 1, files);
+            } else if let Ok(relative) = path.strip_prefix(root) {
+                files.push(MentionFile {
+                    relative: relative.to_string_lossy().replace('\\', "/"),
+                    mime: mime_for(&path),
+                    absolute: path,
+                });
+            }
+        }
+    }
+    walk(root, root, 0, &mut files);
+    files.sort_by(|left, right| left.relative.cmp(&right.relative));
+    files
+}
+
+fn mime_for(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    let mime = match extension.as_str() {
+        "rs" => "text/x-rust",
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "toml" => "application/toml",
+        "yaml" | "yml" => "application/yaml",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "ts" | "tsx" => "text/typescript",
+        "jsx" => "text/jsx",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        _ => return None,
+    };
+    Some(mime.to_string())
+}
+
+fn file_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
 fn tool_icon(kind: &str) -> gpui_kit::assets::IconName {
     use gpui_kit::assets::IconName;
     match kind {

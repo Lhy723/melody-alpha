@@ -359,6 +359,8 @@ pub struct PluginSummary {
 pub struct PluginCenter {
     host: PluginHost,
     app_state: Entity<AppState>,
+    /// 已启动的 MCP 桥；插件启停 / 重载 / 装卸后广播 `tools/list_changed`。
+    mcp_bridge: Option<Arc<melody_mcp_bridge::McpBridge>>,
     registry: WidgetRegistry,
     /// 插件 `host:notifications` 的入队缓冲：每帧操作结束后交给
     /// [`crate::services::NotificationController`] 走宿主通知链路。
@@ -449,6 +451,7 @@ impl PluginCenter {
         let center = Self {
             host,
             app_state,
+            mcp_bridge: None,
             registry: WidgetRegistry::builtin(),
             plugin_notifications,
             revision: 0,
@@ -589,6 +592,54 @@ impl PluginCenter {
     }
 
     /// 启用 / 停用一个插件：先改运行时，再把配置写回 `AppState`（防抖原子落盘）。
+    /// 接入宿主的 MCP 桥，并把当前 MCP 禁用列表同步过去。
+    pub fn set_mcp_bridge(
+        &mut self,
+        bridge: Option<Arc<melody_mcp_bridge::McpBridge>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(bridge) = &bridge {
+            bridge.set_disabled_plugins(self.app_state.read(cx).mcp_disabled_plugins().to_vec());
+        }
+        self.mcp_bridge = bridge;
+        self.notify_mcp_tools();
+    }
+
+    /// 插件当前是否通过 MCP 暴露给 Agent（须同时满足「已启用」与「未被用户关闭」）。
+    pub fn is_mcp_exposed(&self, plugin_id: &str, cx: &App) -> bool {
+        self.app_state
+            .read(cx)
+            .plugins_settings()
+            .is_enabled(plugin_id)
+            && self.app_state.read(cx).is_plugin_mcp_exposed(plugin_id)
+    }
+
+    /// 插件中心里的 MCP 开关：写配置并立刻广播 `tools/list_changed`。
+    pub fn set_plugin_mcp_exposed(
+        &mut self,
+        plugin_id: &str,
+        exposed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.app_state.update(cx, |state, cx| {
+            state.set_plugin_mcp_exposed(plugin_id, exposed, cx)
+        });
+        if changed {
+            if let Some(bridge) = &self.mcp_bridge {
+                bridge
+                    .set_disabled_plugins(self.app_state.read(cx).mcp_disabled_plugins().to_vec());
+            }
+            self.notify_mcp_tools();
+        }
+        cx.notify();
+    }
+
+    fn notify_mcp_tools(&self) {
+        if let Some(bridge) = &self.mcp_bridge {
+            bridge.notify_tools_changed();
+        }
+    }
+
     pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool, cx: &mut Context<Self>) {
         self.host.set_enabled(plugin_id, enabled);
         if !enabled {
@@ -604,6 +655,7 @@ impl PluginCenter {
         }
         self.revision = self.revision.wrapping_add(1);
         self.apply_auto_disabled(cx);
+        self.notify_mcp_tools();
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -680,6 +732,7 @@ impl PluginCenter {
         }
         self.revision = self.revision.wrapping_add(1);
         self.apply_auto_disabled(cx);
+        self.notify_mcp_tools();
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -699,6 +752,7 @@ impl PluginCenter {
         self.host.apply_enabled(&settings);
         self.revision = self.revision.wrapping_add(1);
         self.apply_auto_disabled(cx);
+        self.notify_mcp_tools();
         self.drain_plugin_notifications(cx);
         cx.notify();
     }
@@ -716,6 +770,7 @@ impl PluginCenter {
             self.host.set_enabled(plugin_id, false);
         }
         self.revision = self.revision.wrapping_add(1);
+        self.notify_mcp_tools();
         cx.notify();
     }
 
@@ -1403,6 +1458,7 @@ impl PluginCenter {
     /// 应用退出：回收全部插件进程（sidecar 进程组不会成为孤儿）。
     pub fn stop_all(&mut self, cx: &mut Context<Self>) {
         self.host.stop_all();
+        self.notify_mcp_tools();
         let known: Vec<String> = self.windows.plugin_ids();
         for plugin_id in known {
             self.close_windows_for(&plugin_id, cx);
