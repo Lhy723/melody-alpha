@@ -129,6 +129,30 @@ impl DirtyBufferStore {
     }
 }
 
+/// 换工作区重置前，把当前脏编辑写入缓冲。
+///
+/// 独立成函数，保证 `reset` 的唯一入口无法绕过留存逻辑。
+fn stash_for_reset(
+    buffers: &mut DirtyBufferStore,
+    dirty: bool,
+    old_root: Option<&Path>,
+    doc: Option<&OpenDoc>,
+    active: Option<&str>,
+) {
+    let (true, Some(content), Some(old_root), Some(doc)) = (dirty, active, old_root, doc) else {
+        return;
+    };
+    buffers.put(
+        old_root,
+        &doc.path,
+        DirtyBuffer {
+            content: content.to_string(),
+            editable: doc.editable,
+            truncated: doc.truncated,
+        },
+    );
+}
+
 /// 合并磁盘读回结果与未保存缓冲：有缓冲时缓冲优先（`true` 表示恢复的是脏内容）。
 fn reconcile_opened_file(
     buffers: &DirtyBufferStore,
@@ -366,9 +390,16 @@ impl ContextPanel {
         }
     }
 
-    /// 换工作区时清空当前文档/树/Git 缓存；未保存编辑留在 `dirty_buffers`，
-    /// 切回该工作区重新打开同一文件时恢复。
-    pub(super) fn reset(&mut self, root: &Path) {
+    /// 换工作区时清空当前文档/树/Git 缓存；未保存编辑先经 `stash_for_reset`
+    /// 留在 `dirty_buffers`，切回该工作区重新打开同一文件时恢复。
+    fn reset(&mut self, root: &Path, active: Option<&str>) {
+        stash_for_reset(
+            &mut self.dirty_buffers,
+            self.dirty,
+            self.root.as_deref(),
+            self.doc.as_ref(),
+            active,
+        );
         self.nodes.clear();
         self.expanded.clear();
         self.doc = None;
@@ -478,8 +509,7 @@ impl WorkbenchView {
             return;
         };
         if self.context_panel.root.as_deref() != Some(root.as_path()) {
-            self.stash_active_buffer(cx);
-            self.context_panel.reset(&root);
+            self.reset_context_panel(&root, cx);
         }
         if self.context_panel.initialized {
             return;
@@ -727,25 +757,21 @@ impl WorkbenchView {
 
     /// 把当前标签的未保存文本存进按 `(工作区根, 路径)` 索引的缓冲。
     fn stash_active_buffer(&mut self, cx: &Context<Self>) {
-        if !self.context_panel.dirty {
-            return;
-        }
-        let (Some(doc), Some(root)) = (
-            self.context_panel.doc.as_ref(),
-            self.context_panel.root.clone(),
-        ) else {
-            return;
-        };
         let content = self.context_panel.editor.read(cx).value().to_string();
-        self.context_panel.dirty_buffers.put(
-            &root,
-            &doc.path,
-            DirtyBuffer {
-                content,
-                editable: doc.editable,
-                truncated: doc.truncated,
-            },
+        stash_for_reset(
+            &mut self.context_panel.dirty_buffers,
+            self.context_panel.dirty,
+            self.context_panel.root.as_deref(),
+            self.context_panel.doc.as_ref(),
+            Some(&content),
         );
+    }
+
+    /// 切换工作区：先留存编辑器里的脏文本，再重置面板；任何 reset 都必须走这里。
+    pub(super) fn reset_context_panel(&mut self, root: &Path, cx: &Context<Self>) {
+        let active = (self.context_panel.dirty && self.context_panel.doc.is_some())
+            .then(|| self.context_panel.editor.read(cx).value().to_string());
+        self.context_panel.reset(root, active.as_deref());
     }
 
     /// 切到某个标签：先留存当前未保存文本，再优先恢复目标标签的脏缓冲。
@@ -843,8 +869,7 @@ impl WorkbenchView {
             return div().into_any_element();
         };
         if self.context_panel.root.as_deref() != Some(root.as_path()) {
-            self.stash_active_buffer(cx);
-            self.context_panel.reset(&root);
+            self.reset_context_panel(&root, cx);
             self.context_panel.initialized = false;
             self.ensure_context_panel_loaded(cx);
         }
@@ -2482,7 +2507,7 @@ fn centered_hint(text: &str, palette: &TokenPalette) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{reconcile_opened_file, DirtyBuffer, DirtyBufferStore};
+    use super::{reconcile_opened_file, stash_for_reset, DirtyBuffer, DirtyBufferStore, OpenDoc};
     use std::path::PathBuf;
 
     #[test]
@@ -2546,5 +2571,43 @@ mod tests {
 
         assert!(buffers.contains(&first, &first.join(&relative)));
         assert!(!buffers.contains(&second, &second.join(&relative)));
+    }
+
+    #[test]
+    fn reset_path_stashes_dirty_edit_and_reopen_restores_buffer() {
+        let old_root = PathBuf::from("/tmp/old-workspace");
+        let new_root = PathBuf::from("/tmp/new-workspace");
+        let path = old_root.join("src/main.rs");
+        let mut buffers = DirtyBufferStore::default();
+        let doc = OpenDoc {
+            path: path.clone(),
+            content: "fn disk() {}".to_string(),
+            editable: true,
+            truncated: false,
+        };
+
+        // 模拟 reset 切工作区：脏编辑进缓冲，再清空文档态。
+        stash_for_reset(
+            &mut buffers,
+            true,
+            Some(&old_root),
+            Some(&doc),
+            Some("fn edited() {}"),
+        );
+        assert!(buffers.contains(&old_root, &path));
+        assert!(!buffers.contains(&new_root, &new_root.join("src/main.rs")));
+
+        // 切回旧工作区重新打开：磁盘内容不得覆盖未保存编辑，且可直接继续编辑。
+        let (restored_doc, restored) = reconcile_opened_file(
+            &buffers,
+            &old_root,
+            &path,
+            "fn disk() {}".to_string(),
+            true,
+            false,
+        );
+        assert!(restored);
+        assert_eq!(restored_doc.content, "fn edited() {}");
+        assert!(restored_doc.editable);
     }
 }

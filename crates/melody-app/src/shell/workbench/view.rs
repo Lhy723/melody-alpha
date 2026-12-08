@@ -1715,7 +1715,7 @@ impl WorkbenchView {
         self.load_active_history(cx);
         // 顶栏分支徽标与面板共用同一份 Git 快照：切到工作区就先拉一次。
         if self.context_panel.root.as_deref() != Some(Path::new(&workspace_path)) {
-            self.context_panel.reset(Path::new(&workspace_path));
+            self.reset_context_panel(Path::new(&workspace_path), cx);
             self.ensure_context_panel_loaded(cx);
         }
         let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
