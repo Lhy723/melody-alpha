@@ -196,6 +196,7 @@ pub(crate) fn render_mention_input(
     suggestions: &[ViewSelectOption],
     submit_on_enter: bool,
     busy: bool,
+    fused: bool,
     ctx: &ViewRenderContext<'_>,
     host: &mut dyn PluginViewHost,
     window: &mut Window,
@@ -393,7 +394,9 @@ pub(crate) fn render_mention_input(
                 .absolute()
                 .left_0()
                 .right_0()
-                .bottom(px(MENTION_COMPOSER_MIN_HEIGHT))
+                // 贴住输入区顶边：多行附件芯片把输入区撑高时，弹层也跟着上移，
+                // 不会压住输入框。`.bottom_full()` 以相对定位父容器为基准。
+                .bottom_full()
                 .max_h(px(MENTION_POPOVER_MAX_HEIGHT))
                 .overflow_y_scroll()
                 .rounded(CARD_RADIUS)
@@ -453,17 +456,22 @@ pub(crate) fn render_mention_input(
         .min_h(px(MENTION_COMPOSER_MIN_HEIGHT))
         .child(Textarea::new(&entry.entity));
 
-    let card = h_flex()
+    let mut card = h_flex()
         .w_full()
         .items_end()
         .gap(px(8.))
         .p(px(8.))
         .rounded(CARD_RADIUS)
-        .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
         .child(input)
         .child(action_button);
+    if !fused {
+        // `fused` 交给插件用 `Box` 把输入框与底部工具条合成一张 Composer 卡片：
+        // 这里再画背景 / 边框就会出现「框中框」。
+        card = card
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border);
+    }
 
     // ---- 键盘：Esc 两级语义、候选 ↑/↓ 选择 -------------------------------
     let keyboard = Rc::clone(&entry.shared);

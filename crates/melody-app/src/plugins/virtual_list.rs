@@ -104,6 +104,8 @@ pub fn is_at_bottom(offset_y: f32, max_offset_y: f32) -> bool {
 pub(crate) fn render_virtual_list(
     id: &str,
     stick_to_bottom: bool,
+    max_height: Option<f32>,
+    fill: bool,
     children: &[ViewNode],
     path: &str,
     ctx: &ViewRenderContext<'_>,
@@ -149,14 +151,25 @@ pub(crate) fn render_virtual_list(
         content = content.child(div().w_full().h(px(bottom_spacer)));
     }
 
-    div()
+    let mut list = div()
         .id(SharedString::from(format!("plugin-virtual-{id}")))
-        .w_full()
-        .max_h(VIRTUAL_MAX_HEIGHT)
-        .overflow_y_scroll()
+        .w_full();
+    if fill {
+        // 填满父容器：去掉 480px 硬上限，交给 flex 链决定视口高度。
+        list = list.flex_1().min_h_0().min_w_0();
+    } else {
+        list = list.max_h(virtual_list_max_height(max_height));
+    }
+    list.overflow_y_scroll()
         .track_scroll(&handle)
         .child(content)
         .into_any_element()
+}
+
+/// 非 `fill` 列表的最大高度：插件显式声明时原样采用（协议层已校验正数且
+/// 不超过 `MAX_LAYOUT_DIMENSION`），未声明时才回退到 480px。
+fn virtual_list_max_height(max_height: Option<f32>) -> Pixels {
+    max_height.map(px).unwrap_or(VIRTUAL_MAX_HEIGHT)
 }
 
 /// 虚拟列表滚动缓存表（挂在 [`crate::plugins::renderer::PluginViewState`] 上）。
@@ -204,7 +217,18 @@ impl VirtualScrollCache {
 mod tests {
     // 显式导入被测项：父模块的 `use gpui_kit::*` 会把 gpui 的 `test` 过程宏
     // 带进来，`use super::*` 再导出会让 `#[test]` 解析到那个宏上。
-    use super::{is_at_bottom, visible_range, VirtualScrollCache};
+    use super::{
+        is_at_bottom, virtual_list_max_height, visible_range, VirtualScrollCache,
+        VIRTUAL_MAX_HEIGHT,
+    };
+    use gpui_kit::px;
+
+    #[test]
+    fn declared_max_height_is_not_silently_clamped() {
+        assert_eq!(virtual_list_max_height(Some(900.0)), px(900.0));
+        assert_eq!(virtual_list_max_height(Some(240.0)), px(240.0));
+        assert_eq!(virtual_list_max_height(None), VIRTUAL_MAX_HEIGHT);
+    }
 
     #[test]
     fn first_frame_without_measurement_renders_a_bounded_window() {

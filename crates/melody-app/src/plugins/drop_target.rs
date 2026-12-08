@@ -167,6 +167,9 @@ mod tests {
             background: None,
             border: None,
             max_width: None,
+            width: None,
+            max_height: None,
+            fill: false,
             clickable: false,
             accept_drops: true,
             child: Box::new(ViewNode::text("拖到这里")),
@@ -182,6 +185,9 @@ mod tests {
             background: None,
             border: None,
             max_width: None,
+            width: None,
+            max_height: None,
+            fill: false,
             clickable: false,
             accept_drops: false,
             child: Box::new(ViewNode::text("x")),
@@ -197,6 +203,7 @@ mod tests {
             suggestions: Vec::new(),
             submit_on_enter: true,
             busy: false,
+            fused: false,
             accept_drops: true,
         };
         assert_eq!(drop_target_of(&composer), Some("composer"));
@@ -206,6 +213,9 @@ mod tests {
             sidebar: None,
             shortcuts: Vec::new(),
             drop_target: Some("page-drop".to_string()),
+            fill_viewport: false,
+            padding: None,
+            sidebar_width: None,
             content: Box::new(ViewNode::text("x")),
         };
         assert_eq!(drop_target_of(&page), Some("page-drop"));
@@ -213,6 +223,9 @@ mod tests {
             sidebar: None,
             shortcuts: Vec::new(),
             drop_target: None,
+            fill_viewport: false,
+            padding: None,
+            sidebar_width: None,
             content: Box::new(ViewNode::text("x")),
         };
         assert_eq!(drop_target_of(&plain_page), None);

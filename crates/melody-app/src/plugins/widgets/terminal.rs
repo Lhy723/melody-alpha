@@ -591,8 +591,10 @@ pub fn hit_test(
     if width <= 0. || height <= 0. || columns == 0 || rows == 0 {
         return None;
     }
-    let x = f32::from(position.x) - f32::from(bounds.origin.x);
-    let y = f32::from(position.y) - f32::from(bounds.origin.y);
+    // 文字区从内边距之后开始：窗口坐标必须同步扣掉 `TERMINAL_PADDING`，
+    // 否则点击整体偏移半格（行 / 列都会多算）。
+    let x = f32::from(position.x) - f32::from(bounds.origin.x) - TERMINAL_PADDING;
+    let y = f32::from(position.y) - f32::from(bounds.origin.y) - TERMINAL_PADDING;
     let column = (x / MONO_CHAR_WIDTH).floor();
     let row = (y / WIDGET_LINE_HEIGHT).floor();
     let column = column.clamp(0., f32::from(columns.saturating_sub(1))) as usize;
@@ -615,6 +617,10 @@ pub struct TerminalProps {
     pub cols: u16,
     /// 首帧行数。
     pub rows: u16,
+    /// 固定像素高度；`None` 时沿用 480px 上限。
+    pub height: Option<f32>,
+    /// 填满父容器（`.flex_1().min_h_0()`），用于贴底终端抽屉。
+    pub fill: bool,
 }
 
 /// 解析 props。
@@ -660,11 +666,35 @@ pub fn parse_props(
             }
         }
     };
+    let height = match map.get("height") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| WidgetError::InvalidProp {
+                    kind: kind.to_string(),
+                    prop: "height",
+                    expected: "正数（逻辑像素）",
+                })?;
+            Some((number as f32).clamp(1.0, 4096.0))
+        }
+    };
+    let fill = match map.get("fill") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| WidgetError::InvalidProp {
+            kind: kind.to_string(),
+            prop: "fill",
+            expected: "布尔值",
+        })?,
+    };
     Ok(TerminalProps {
         pane_id: pane_id.to_string(),
         title,
         cols: dimension("cols", 80)?,
         rows: dimension("rows", 24)?,
+        height,
+        fill,
     })
 }
 
@@ -1070,39 +1100,48 @@ pub fn render(
     } else {
         palette.border
     };
-    v_flex()
+    let mut panel = v_flex()
         .id(SharedString::from(format!("terminal-{node_id}")))
         .w_full()
         .min_w_0()
         .rounded(px(6.))
         .border_1()
         .border_color(border)
-        .bg(palette.background)
+        .bg(palette.background);
+    if props.fill {
+        panel = panel.flex_1().min_h_0();
+    } else if let Some(height) = props.height {
+        panel = panel.h(px(height));
+    }
+    let mut scroll = div()
+        .id(SharedString::from(format!("terminal-scroll-{node_id}")))
+        .w_full()
+        .overflow_hidden()
+        .track_scroll(&measure)
+        .track_focus(&focus)
+        .on_mouse_down(MouseButton::Left, on_down)
+        .on_mouse_move(on_move)
+        .on_mouse_up(MouseButton::Left, on_up)
+        .on_scroll(on_wheel)
+        .on_key_down(on_key)
+        .p(px(TERMINAL_PADDING));
+    if props.fill || props.height.is_some() {
+        // 固定高度 / 填满时滚动区吃掉标题之外的全部高度。
+        scroll = scroll.flex_1().min_h_0();
+    } else {
+        scroll = scroll.max_h(px(TERMINAL_MAX_HEIGHT));
+    }
+    panel
         .child(header)
-        .child(
-            div()
-                .id(SharedString::from(format!("terminal-scroll-{node_id}")))
-                .w_full()
-                .max_h(px(TERMINAL_MAX_HEIGHT))
-                .overflow_hidden()
-                .track_scroll(&measure)
-                .track_focus(&focus)
-                .on_mouse_down(MouseButton::Left, on_down)
-                .on_mouse_move(on_move)
-                .on_mouse_up(MouseButton::Left, on_up)
-                .on_scroll(on_wheel)
-                .on_key_down(on_key)
-                .p(px(TERMINAL_PADDING))
-                .child(grid),
-        )
+        .child(scroll.child(grid))
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_key, hit_test, indexed_components, resolve_color, selection_columns, terminal_grid,
-        TermColor, TerminalKey, TerminalPane, MONO_CHAR_WIDTH, TERMINAL_PADDING,
+        encode_key, hit_test, indexed_components, parse_props, resolve_color, selection_columns,
+        terminal_grid, TermColor, TerminalKey, TerminalPane, MONO_CHAR_WIDTH, TERMINAL_PADDING,
         WIDGET_LINE_HEIGHT,
     };
     use crate::plugins::renderer::TokenPalette;
@@ -1250,8 +1289,8 @@ mod tests {
             size: gpui_kit::size(gpui_kit::px(100.), gpui_kit::px(100.)),
         };
         let position = gpui_kit::point(
-            gpui_kit::px(10. + super::MONO_CHAR_WIDTH * 3. + 1.),
-            gpui_kit::px(20. + super::WIDGET_LINE_HEIGHT * 2. + 1.),
+            gpui_kit::px(10. + TERMINAL_PADDING + super::MONO_CHAR_WIDTH * 3. + 1.),
+            gpui_kit::px(20. + TERMINAL_PADDING + super::WIDGET_LINE_HEIGHT * 2. + 1.),
         );
         assert_eq!(hit_test(position, bounds, 12, 5), Some((2, 3)));
         // 越界坐标裁剪到网格内。
@@ -1309,5 +1348,33 @@ mod tests {
         assert_eq!(selection_columns(selection, 2, 10), Some(0..=9));
         assert_eq!(selection_columns(selection, 3, 10), Some(0..=2));
         assert_eq!(selection_columns(selection, 4, 10), None);
+    }
+    #[test]
+    fn parse_props_supports_height_and_fill() {
+        let map = serde_json::json!({
+            "pane_id": "melody.notes:log",
+            "cols": 100,
+            "rows": 30,
+            "height": 320.0,
+            "fill": true,
+        });
+        fn object(value: &serde_json::Value) -> &serde_json::Map<String, serde_json::Value> {
+            value
+                .as_object()
+                .unwrap_or_else(|| panic!("props 必须是对象"))
+        }
+        let props = parse_props("terminal", object(&map))
+            .unwrap_or_else(|error| panic!("height/fill 必须可解析：{error}"));
+        assert_eq!(props.height, Some(320.0));
+        assert!(props.fill);
+
+        let defaults = serde_json::json!({ "pane_id": "a:b" });
+        let props = parse_props("terminal", object(&defaults))
+            .unwrap_or_else(|error| panic!("旧 props 必须继续可解析：{error}"));
+        assert_eq!(props.height, None);
+        assert!(!props.fill);
+
+        let invalid = serde_json::json!({ "pane_id": "a:b", "fill": "yes" });
+        assert!(parse_props("terminal", object(&invalid)).is_err());
     }
 }

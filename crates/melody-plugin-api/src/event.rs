@@ -83,6 +83,24 @@ pub enum UiEvent {
         /// 被选中的树节点 id。
         node_id: String,
     },
+    /// 树节点行尾操作按钮被点击（不会同时触发 `TreeNodeSelected`）。
+    TreeNodeAction {
+        /// 树节点 id。
+        id: String,
+        /// 被操作的树节点 id。
+        node_id: String,
+        /// 行尾操作按钮 id。
+        action_id: String,
+    },
+    /// 树节点右键菜单项被点击。
+    TreeNodeContextMenu {
+        /// 树节点 id。
+        id: String,
+        /// 被右键的树节点 id。
+        node_id: String,
+        /// 菜单项 id。
+        action_id: String,
+    },
     /// 复选框切换。
     CheckboxChanged {
         /// 节点 id。
@@ -266,6 +284,8 @@ impl UiEvent {
             | Self::ListItemSelected { id, .. }
             | Self::TreeNodeToggled { id, .. }
             | Self::TreeNodeSelected { id, .. }
+            | Self::TreeNodeAction { id, .. }
+            | Self::TreeNodeContextMenu { id, .. }
             | Self::CheckboxChanged { id, .. }
             | Self::SelectChanged { id, .. }
             | Self::SliderChanged { id, .. }
@@ -305,6 +325,8 @@ impl UiEvent {
             Self::ListItemSelected { .. } => "list_item_selected",
             Self::TreeNodeToggled { .. } => "tree_node_toggled",
             Self::TreeNodeSelected { .. } => "tree_node_selected",
+            Self::TreeNodeAction { .. } => "tree_node_action",
+            Self::TreeNodeContextMenu { .. } => "tree_node_context_menu",
             Self::CheckboxChanged { .. } => "checkbox_changed",
             Self::SelectChanged { .. } => "select_changed",
             Self::SliderChanged { .. } => "slider_changed",
@@ -346,6 +368,15 @@ impl UiEvent {
             Self::ListItemSelected { item_id, .. } => validate_id(item_id)?,
             Self::TreeNodeToggled { node_id, .. } | Self::TreeNodeSelected { node_id, .. } => {
                 validate_id(node_id)?
+            }
+            Self::TreeNodeAction {
+                node_id, action_id, ..
+            }
+            | Self::TreeNodeContextMenu {
+                node_id, action_id, ..
+            } => {
+                validate_id(node_id)?;
+                validate_id(action_id)?;
             }
             Self::CheckboxChanged { .. } => {}
             Self::SelectChanged { value, .. } => {
@@ -508,6 +539,16 @@ mod tests {
             UiEvent::TreeNodeSelected {
                 id: "tree".to_string(),
                 node_id: "file".to_string(),
+            },
+            UiEvent::TreeNodeAction {
+                id: "tree".to_string(),
+                node_id: "file".to_string(),
+                action_id: "pin".to_string(),
+            },
+            UiEvent::TreeNodeContextMenu {
+                id: "tree".to_string(),
+                node_id: "file".to_string(),
+                action_id: "archive".to_string(),
             },
             UiEvent::CheckboxChanged {
                 id: "opt".to_string(),

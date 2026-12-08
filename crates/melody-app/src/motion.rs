@@ -312,6 +312,23 @@ pub fn animated_enter_flow(
     enter_wrapper(div().w_full(), id, enabled, content)
 }
 
+/// 与 [`animated_enter_flow`] 相同，但包装层自身参与 flex 布局并撑满剩余高度。
+///
+/// `fill_viewport` 插件页面的高度链必须一路是 flex；普通 block 包装层会把
+/// 子节点的 `flex_1` 截断，导致页面只按内容高度渲染。
+pub fn animated_enter_flow_fill(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    enter_wrapper(
+        div().w_full().flex().flex_col().flex_1().min_h_0(),
+        id,
+        enabled,
+        content,
+    )
+}
+
 /// 页面层级切换的方向（只影响入场起点，不影响布局）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionDirection {

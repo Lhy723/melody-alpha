@@ -912,6 +912,7 @@ fn starting_view(name: &str) -> ViewNode {
         gap: Spacing::Sm,
         align: StackAlign::Center,
         justify: StackJustify::Center,
+        fill: false,
         children: vec![
             ViewNode::Skeleton {
                 width: Some(220.0),
@@ -936,12 +937,14 @@ fn fault_view(reason: &str) -> ViewNode {
         gap: Spacing::Sm,
         align: StackAlign::Start,
         justify: StackJustify::Start,
+        fill: false,
         children: vec![
             ViewNode::HStack {
                 gap: Spacing::Xs,
                 align: StackAlign::Center,
                 justify: StackJustify::Start,
                 wrap: false,
+                fill: false,
                 children: vec![
                     ViewNode::Icon {
                         name: "triangle-alert".to_string(),
@@ -1152,6 +1155,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
             align: StackAlign::Center,
             justify: StackJustify::Start,
             wrap: true,
+            fill: false,
             children: vec![
                 ViewNode::Icon {
                     name: "puzzle".to_string(),
@@ -1200,6 +1204,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
                 gap: Spacing::Xs,
                 align: StackAlign::Start,
                 justify: StackJustify::Start,
+                fill: false,
                 children: manifest
                     .settings
                     .iter()
@@ -1227,12 +1232,14 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
             gap: Spacing::Sm,
             align: StackAlign::Start,
             justify: StackJustify::Start,
+            fill: false,
             children: vec![
                 ViewNode::HStack {
                     gap: Spacing::Sm,
                     align: StackAlign::Center,
                     justify: StackJustify::Start,
                     wrap: false,
+                    fill: false,
                     children: vec![
                         ViewNode::Button {
                             id: DEMO_CLICK_BUTTON.to_string(),
@@ -1282,6 +1289,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
             gap: Spacing::Sm,
             align: StackAlign::Stretch,
             justify: StackJustify::Start,
+            fill: false,
             children: vec![
                 ViewNode::Widget {
                     kind: "markdown-preview".to_string(),
@@ -1308,6 +1316,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
             gap: Spacing::Xs,
             align: StackAlign::Stretch,
             justify: StackJustify::Start,
+            fill: false,
             children: vec![
                 ViewNode::Canvas {
                     id: DEMO_CANVAS.to_string(),
@@ -1355,6 +1364,7 @@ fn demo_view(manifest: &PluginManifest, state: &DemoState, settings: &SettingsVa
         gap: Spacing::Lg,
         align: StackAlign::Stretch,
         justify: StackJustify::Start,
+        fill: false,
         children,
     }
 }
@@ -2361,6 +2371,7 @@ default = "未命名"
                 gap: melody_plugin_api::Spacing::Sm,
                 align: melody_plugin_api::StackAlign::Start,
                 justify: melody_plugin_api::StackJustify::Start,
+                fill: false,
                 children: vec![
                     ViewNode::Button {
                         id: "dup".to_string(),

@@ -105,8 +105,12 @@ const MODAL_SCRIM_ALPHA: f32 = 0.35;
 const MODAL_CARD_WIDTH: Pixels = px(520.);
 /// 工具栏里无标签 `Select` 的紧凑宽度下界。
 const SELECT_COMPACT_MIN_WIDTH: Pixels = px(108.);
+/// `HStack` 内输入框的最小宽度：窄侧栏里也不允许 placeholder 被挤成竖排。
+const INPUT_COMPACT_MIN_WIDTH: Pixels = px(120.);
 /// 工具栏里无标签 `Select` 的紧凑宽度上界。
 const SELECT_COMPACT_MAX_WIDTH: Pixels = px(220.);
+/// 紧凑工具条 `Select` 的宽度上界（`Select.compact`）。
+const SELECT_INLINE_MAX_WIDTH: Pixels = px(240.);
 /// 表格内部滚动的最大高度（超过后表头固定在顶部、行内滚动）。
 const TABLE_MAX_HEIGHT: Pixels = px(320.);
 
@@ -1812,7 +1816,7 @@ fn collect_topmost_modal(node: &ViewNode, topmost: &mut Option<String>) {
             }
         }
         ViewNode::Box { child, .. }
-        | ViewNode::Scroll { child }
+        | ViewNode::Scroll { child, .. }
         | ViewNode::Card { child, .. }
         | ViewNode::Transition { child, .. } => collect_topmost_modal(child, topmost),
         // 隐去的 `Presence` 只可能处在渐出残留帧，里面的弹窗不可交互。
@@ -1907,9 +1911,13 @@ pub(crate) fn render_view_at(
             gap,
             align,
             justify,
+            fill,
             children,
         } => {
             let mut stack = v_flex().w_full().gap(px(gap.value()));
+            if *fill {
+                stack = stack.flex_1().min_h_0().min_w_0();
+            }
             stack = apply_align(stack, *align);
             stack = apply_justify(stack, *justify);
             stack
@@ -1921,9 +1929,13 @@ pub(crate) fn render_view_at(
             align,
             justify,
             wrap,
+            fill,
             children,
         } => {
             let mut stack = h_flex().w_full().gap(px(gap.value()));
+            if *fill {
+                stack = stack.flex_1().min_h_0().min_w_0();
+            }
             stack = apply_align(stack, *align);
             stack = apply_justify(stack, *justify);
             if *wrap {
@@ -1936,12 +1948,22 @@ pub(crate) fn render_view_at(
                     // 「输入框 / 文本 + 紧致控件」并排时，前者占满剩余宽度、后者贴右；
                     // 其余控件（Button / Badge / Icon / Switch）保持自然宽度不被拉伸。
                     match child {
-                        ViewNode::Input { .. } | ViewNode::Text { .. } => {
+                        ViewNode::Input { .. } => div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_w(INPUT_COMPACT_MIN_WIDTH)
+                            .child(rendered)
+                            .into_any_element(),
+                        ViewNode::Text { .. } => {
                             div().flex_1().min_w_0().child(rendered).into_any_element()
                         }
                         // 工具栏里「无标签」的下拉框保持自然宽度：`w_full`
                         // 会让 HStack 里每个 Select 各占一整行，4 个筛选器叠成 4 行。
-                        ViewNode::Select { label: None, .. } => div()
+                        ViewNode::Select {
+                            label: None,
+                            compact: false,
+                            ..
+                        } => div()
                             .flex_shrink_0()
                             .min_w(SELECT_COMPACT_MIN_WIDTH)
                             .max_w(SELECT_COMPACT_MAX_WIDTH)
@@ -1966,6 +1988,9 @@ pub(crate) fn render_view_at(
             background,
             border,
             max_width,
+            width,
+            max_height,
+            fill,
             clickable,
             context_menu,
             accept_drops,
@@ -1975,6 +2000,15 @@ pub(crate) fn render_view_at(
                 .w_full()
                 .p(px(padding.value()))
                 .rounded(radius_value(*radius));
+            if *fill {
+                container = container.flex_1().min_h_0().min_w_0();
+            }
+            if let Some(width) = width {
+                container = container.w(px(width.clamp(0.0, MAX_LAYOUT_DIMENSION)));
+            }
+            if let Some(max_height) = max_height {
+                container = container.max_h(px(max_height.clamp(0.0, MAX_LAYOUT_DIMENSION)));
+            }
             if let Some(background) = background {
                 container = container.bg(token_color(*background, palette));
             }
@@ -2044,6 +2078,7 @@ pub(crate) fn render_view_at(
             first,
             second,
             ratio,
+            fill,
         } => crate::plugins::split_view::render_split(
             id.as_deref(),
             *direction,
@@ -2051,6 +2086,7 @@ pub(crate) fn render_view_at(
             first,
             second,
             *ratio,
+            *fill,
             path,
             ctx,
             host,
@@ -2060,19 +2096,25 @@ pub(crate) fn render_view_at(
         // `.id()` 让容器变成有状态的 `Stateful<Div>`，因为 GPUI 只把
         // overflow 滚动方法挂在 `StatefulInteractiveElement` 上。
         // id 必须按树内路径唯一：固定 id 会让同页多个滚动容器共用一份滚动状态。
-        ViewNode::Scroll { child } => div()
-            .id(SharedString::from(format!("plugin-scroll-{path}")))
-            .w_full()
-            .overflow_y_scroll()
-            .child(render_view_at(
-                child,
-                &child_path(path, 0),
-                ctx,
-                host,
-                window,
-                cx,
-            ))
-            .into_any_element(),
+        ViewNode::Scroll { child, fill } => {
+            let mut scroller = div()
+                .id(SharedString::from(format!("plugin-scroll-{path}")))
+                .w_full();
+            if *fill {
+                scroller = scroller.flex_1().min_h_0().min_w_0();
+            }
+            scroller
+                .overflow_y_scroll()
+                .child(render_view_at(
+                    child,
+                    &child_path(path, 0),
+                    ctx,
+                    host,
+                    window,
+                    cx,
+                ))
+                .into_any_element()
+        }
         ViewNode::Card { title, child } => {
             let mut container = v_flex()
                 .w_full()
@@ -2203,11 +2245,17 @@ pub(crate) fn render_view_at(
                 .loading(*loading);
             // 纯图标按钮（`label` 为空）只挂图标；两者都空时协议层已拒绝，
             // 这里兜底成空文案按钮而不是 panic。
+            let icon_only = label.is_empty() && icon.is_some();
             if !label.is_empty() {
                 button = button.label(label.clone());
             }
             if let Some(icon) = icon {
                 button = button.icon(icon_for_name(icon));
+            }
+            // 纯图标按钮收成紧凑方形胶囊，图标本身居中；tooltip 仍是唯一的
+            // 语义说明，悬停即可读出按钮含义。
+            if icon_only {
+                button = button.compact();
             }
             if let Some(tooltip) = tooltip {
                 button = button.tooltip(tooltip.clone());
@@ -2355,10 +2403,14 @@ pub(crate) fn render_view_at(
         ViewNode::VirtualList {
             id,
             stick_to_bottom,
+            max_height,
+            fill,
             children,
         } => crate::plugins::virtual_list::render_virtual_list(
             id,
             *stick_to_bottom,
+            *max_height,
+            *fill,
             children,
             path,
             ctx,
@@ -2374,6 +2426,7 @@ pub(crate) fn render_view_at(
             suggestions,
             submit_on_enter,
             busy,
+            fused,
             ..
         } => {
             let composer = crate::plugins::mention_input::render_mention_input(
@@ -2384,6 +2437,7 @@ pub(crate) fn render_view_at(
                 suggestions,
                 *submit_on_enter,
                 *busy,
+                *fused,
                 ctx,
                 host,
                 window,
@@ -2448,6 +2502,8 @@ pub(crate) fn render_view_at(
             options,
             selected,
             disabled,
+            compact,
+            prefix,
         } => {
             let state = host.select_entity(id, options, selected.as_deref(), window, cx);
             let mut select = Select::new(&state);
@@ -2457,8 +2513,32 @@ pub(crate) fn render_view_at(
             if *disabled {
                 select = select.disabled(true);
             }
-            let control = div().w_full().child(select);
-            field_shell(label.as_deref(), None, palette, control.into_any_element())
+            if *compact {
+                // 紧凑工具条：单行内联前缀 + 固定宽度控件，不套 `field_shell`，
+                // 也不 `w_full()`，否则 4 个筛选器会被挤成 4 行。
+                let prefix_text = prefix.as_deref().or(label.as_deref());
+                let mut row = h_flex().items_center().gap(px(Spacing::Xs.value()));
+                if let Some(prefix_text) = prefix_text {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(palette.muted)
+                            .child(prefix_text.to_string()),
+                    );
+                }
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w(SELECT_COMPACT_MIN_WIDTH)
+                        .max_w(SELECT_INLINE_MAX_WIDTH)
+                        .child(select),
+                )
+                .into_any_element()
+            } else {
+                let control = div().w_full().child(select);
+                field_shell(label.as_deref(), None, palette, control.into_any_element())
+            }
         }
         ViewNode::Slider {
             id,
@@ -2603,17 +2683,44 @@ pub(crate) fn render_view_at(
         ViewNode::Page {
             sidebar,
             shortcuts,
+            fill_viewport,
+            padding,
+            sidebar_width,
             content,
             ..
         } => {
             let rendered = match sidebar {
-                Some(sidebar) => h_flex()
-                    .w_full()
-                    .items_stretch()
-                    .gap(px(Spacing::Md.value()))
-                    .child(div().w(PAGE_SIDEBAR_WIDTH).flex_shrink_0().min_w_0().child(
-                        render_view_at(sidebar, &child_path(path, 0), ctx, host, window, cx),
-                    ))
+                Some(sidebar) => {
+                    let mut row = h_flex()
+                        .w_full()
+                        .items_stretch()
+                        .gap(px(Spacing::Md.value()));
+                    if *fill_viewport {
+                        row = row.flex_1().min_h_0().min_w_0();
+                    }
+                    let mut sidebar_box = div().w(px(sidebar_width.map_or(
+                        f32::from(PAGE_SIDEBAR_WIDTH),
+                        melody_core::clamp_sidebar_width,
+                    )));
+                    sidebar_box = if *fill_viewport {
+                        sidebar_box
+                            .flex()
+                            .flex_col()
+                            .flex_shrink_0()
+                            .size_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                    } else {
+                        sidebar_box.flex_shrink_0().min_w_0()
+                    };
+                    row.child(sidebar_box.child(render_view_at(
+                        sidebar,
+                        &child_path(path, 0),
+                        ctx,
+                        host,
+                        window,
+                        cx,
+                    )))
                     .child(div().flex_1().min_w_0().child(render_view_at(
                         content,
                         &child_path(path, 1),
@@ -2622,8 +2729,25 @@ pub(crate) fn render_view_at(
                         window,
                         cx,
                     )))
-                    .into_any_element(),
-                None => render_view_at(content, &child_path(path, 0), ctx, host, window, cx),
+                    .into_any_element()
+                }
+                None => {
+                    let content_element =
+                        render_view_at(content, &child_path(path, 0), ctx, host, window, cx);
+                    if *fill_viewport {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .p(px(padding.unwrap_or(0.0)))
+                            .child(content_element)
+                            .into_any_element()
+                    } else {
+                        content_element
+                    }
+                }
             };
             // 页面级拖放：整页（侧栏 + 主内容区）都是落点。
             let rendered = match drop_target_of(node) {
@@ -3318,7 +3442,88 @@ fn push_tree_rows(
             })
             .child(node.label.clone()),
     );
-    rows.push(row.into_any_element());
+    if let Some(badge) = &node.badge {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(999.))
+                .bg(palette.foreground.alpha(0.06))
+                .text_size(px(12.))
+                .text_color(palette.muted)
+                .child(badge.clone()),
+        );
+    }
+    for action in &node.actions {
+        let on_event = ctx.on_event.clone();
+        let event_tree = tree_id.to_string();
+        let event_node = node.id.clone();
+        let action_id = action.id.clone();
+        let mut button = div()
+            .id(SharedString::from(format!(
+                "plugin-tree-action-{tree_id}-{}-{}",
+                node.id, action.id
+            )))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(16.))
+            .h(px(16.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.foreground.alpha(0.10)))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                // 行尾按钮是行点击的兄弟动作：必须阻断冒泡，
+                // 绝不能再派发 `TreeNodeSelected`。
+                cx.stop_propagation();
+                on_event(
+                    UiEvent::TreeNodeAction {
+                        id: event_tree.clone(),
+                        node_id: event_node.clone(),
+                        action_id: action_id.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .child(
+                Icon::new(icon_for_name(&action.icon))
+                    .with_size(px(16.))
+                    .text_color(palette.muted),
+            );
+        if let Some(tooltip) = &action.tooltip {
+            let tooltip = tooltip.clone();
+            button = button.tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+            });
+        }
+        row = row.child(button);
+    }
+    let row = if node.context_menu.is_empty() {
+        row.into_any_element()
+    } else {
+        let on_event = ctx.on_event.clone();
+        let event_tree = tree_id.to_string();
+        let event_node = node.id.clone();
+        attach_context_menu_with(
+            div().w_full().child(row),
+            &node.context_menu,
+            Rc::new(move |action_id: String, window, cx| {
+                on_event(
+                    UiEvent::TreeNodeContextMenu {
+                        id: event_tree.clone(),
+                        node_id: event_node.clone(),
+                        action_id,
+                    },
+                    window,
+                    cx,
+                );
+            }),
+        )
+    };
+    rows.push(row);
 
     if node.expanded {
         for child in &node.children {
@@ -3338,15 +3543,39 @@ fn attach_context_menu(
     items: &[melody_plugin_api::ContextMenuItem],
     ctx: &ViewRenderContext<'_>,
 ) -> AnyElement {
+    let on_event = ctx.on_event.clone();
+    attach_context_menu_with(
+        container,
+        items,
+        Rc::new(move |item_id: String, window, cx| {
+            on_event(
+                UiEvent::ContextMenuAction {
+                    id: node_id.clone(),
+                    item_id,
+                },
+                window,
+                cx,
+            );
+        }),
+    )
+}
+
+/// 右键菜单项点击回调：`(item_id, window, cx)`。
+type ContextMenuItemHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// 右键菜单的通用挂载：`on_item` 决定菜单项点击后派发哪一种事件。
+fn attach_context_menu_with(
+    container: Div,
+    items: &[melody_plugin_api::ContextMenuItem],
+    on_item: ContextMenuItemHandler,
+) -> AnyElement {
     use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 
-    let on_event = ctx.on_event.clone();
     let items: Vec<melody_plugin_api::ContextMenuItem> = items.to_vec();
     container
         .context_menu(move |mut menu, _window, _cx| {
             for item in &items {
-                let on_event = on_event.clone();
-                let node_id = node_id.clone();
+                let on_item = on_item.clone();
                 let item_id = item.id.clone();
                 let label: SharedString = item.label.clone().into();
                 menu = menu.item(PopupMenuItem::Item {
@@ -3357,14 +3586,7 @@ fn attach_context_menu(
                     is_link: false,
                     action: None,
                     handler: Some(Rc::new(move |_event, window, cx| {
-                        on_event(
-                            UiEvent::ContextMenuAction {
-                                id: node_id.clone(),
-                                item_id: item_id.clone(),
-                            },
-                            window,
-                            cx,
-                        );
+                        on_item(item_id.clone(), window, cx);
                     })),
                 });
             }
@@ -4427,6 +4649,7 @@ mod tests {
             start_ratio: 0.5,
             start_position: 0.0,
             current_position: 12.0,
+            horizontal: true,
         });
         state.clear();
         assert!(state.split_drag_handle().borrow().is_none());
@@ -5067,6 +5290,7 @@ mod tests {
                     resizable: false,
                     first: Box::new(modal("second", true)),
                     second: Box::new(modal("nested-closing", false)),
+                    fill: false,
                     ratio: 0.5,
                 }),
             },
@@ -5202,6 +5426,9 @@ mod tests {
             sidebar: Some(Box::new(ViewNode::vstack(vec![modal("sidebar")]))),
             shortcuts: Vec::new(),
             drop_target: None,
+            fill_viewport: false,
+            padding: None,
+            sidebar_width: None,
             content: Box::new(ViewNode::vstack(vec![modal("content")])),
         };
         let layer = ModalLayer::default();
