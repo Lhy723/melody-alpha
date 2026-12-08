@@ -390,3 +390,32 @@ fn stdio_binary_rejects_a_bad_token() {
     }
     bridge.shutdown();
 }
+
+#[test]
+fn toggling_plugin_keeps_it_in_catalog_and_drops_exposed_tools() {
+    // 插件工具面板的开关语义：关掉插件的工具后，Agent 那边的清单立刻变短
+    //（generation 自增 → 已连 Agent 收到 notifications/tools/list_changed），
+    // 但面板本身还要能看到这个插件，否则开关就拨不回来。
+    let bus = bus_with_plugins();
+    let bridge = McpBridge::start(Arc::clone(&bus)).expect("启动桥接失败");
+    let exposed_before = bridge.exposed_tools();
+    assert!(exposed_before
+        .iter()
+        .any(|tool| tool.plugin_id == "melody.notes"));
+    let generation = bridge.tools_generation();
+
+    bridge.set_disabled_plugins(["melody.notes"]);
+    let exposed_after = bridge.exposed_tools();
+    assert!(exposed_after
+        .iter()
+        .all(|tool| tool.plugin_id != "melody.notes"));
+    assert!(exposed_after.len() < exposed_before.len());
+    assert!(bridge.tools_generation() > generation);
+    // 目录保留：面板里仍列出该插件（及其工具），开关可以拨回去。
+    let catalog = bridge.all_tools();
+    assert!(catalog.iter().any(|tool| tool.plugin_id == "melody.notes"));
+    assert!(catalog.iter().any(|tool| tool.plugin_id == "other.plugin"));
+
+    bridge.set_disabled_plugins(Vec::<String>::new());
+    assert_eq!(bridge.exposed_tools().len(), exposed_before.len());
+}
