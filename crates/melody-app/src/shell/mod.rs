@@ -11,7 +11,8 @@ pub mod rail_menu;
 pub mod sidebar;
 pub mod titlebar;
 pub mod window_controls;
-pub mod workspace_shell;
+pub mod workbench;
+mod workspace_shell;
 
 use std::{borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, time::Instant};
 
@@ -39,13 +40,16 @@ use crate::plugins::pages::{
 use crate::settings::settings_view::SettingsView;
 use crate::settings::{SettingsEntry, SidebarWidthHandler};
 use crate::shortcuts::{
-    NavigateBack, NavigateForward, OpenCommandPalette, ToggleSidebar, ToggleThemeMode,
+    NavigateBack, NavigateForward, NewWorkbenchSession, OpenCommandPalette, OpenWorkbench,
+    ToggleSidebar, ToggleThemeMode, ToggleWorkbenchTerminal,
 };
 use crate::theme_bridge::ShellPalette;
 use melody_plugin_api::{UiEvent, ViewNode};
 
 use icon_rail::IconRail;
 use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView};
+use titlebar::SidebarTitleBar;
+use workbench::{WorkbenchSidebar, WorkbenchView};
 use workspace_shell::WorkspaceShell;
 
 /// 通用点击回调。
@@ -121,8 +125,10 @@ pub const CONTENT_PADDING: Pixels = px(6.);
 /// 已经全部移除，Icon Rail 顶部只会出现已启用插件。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ShellRoute {
-    /// 插件中心（已安装插件管理 + 插件市场；无中间侧栏，自动全宽）。
+    /// 原生第一方工作台（启动默认页）。
     #[default]
+    Workbench,
+    /// 插件中心（已安装插件管理 + 插件市场；无中间侧栏，自动全宽）。
     PluginHub,
     /// 设置。
     Settings,
@@ -146,6 +152,7 @@ impl ShellRoute {
             Self::PluginHub => "插件中心".to_string(),
             Self::Settings => "设置".to_string(),
             Self::Plugin(id) => format!("插件：{id}"),
+            Self::Workbench => "工作台".to_string(),
         }
     }
 
@@ -155,6 +162,7 @@ impl ShellRoute {
             Self::PluginHub => "plugin-hub".to_string(),
             Self::Settings => "settings".to_string(),
             Self::Plugin(id) => format!("plugin-{id}"),
+            Self::Workbench => "workbench".to_string(),
         }
     }
 
@@ -166,7 +174,7 @@ impl ShellRoute {
         match self {
             Self::Settings => SidebarMode::Settings,
             // 插件路由的侧栏内容完全由插件自己提供；宿主只保留毛玻璃容器。
-            Self::PluginHub | Self::Plugin(_) => SidebarMode::Plugin,
+            Self::Workbench | Self::PluginHub | Self::Plugin(_) => SidebarMode::Plugin,
         }
     }
 }
@@ -179,7 +187,8 @@ impl ShellRoute {
 pub fn route_has_sidebar(route: &ShellRoute, view: Option<&ViewNode>) -> bool {
     match route {
         ShellRoute::PluginHub => false,
-        ShellRoute::Settings => true,
+        // 工作台的「工作区 / 会话」树常驻壳层毛玻璃侧栏，主卡片只留主工作区。
+        ShellRoute::Settings | ShellRoute::Workbench => true,
         ShellRoute::Plugin(_) => view
             .map(|view| crate::plugins::pages::split_page(view).0.is_some())
             .unwrap_or(false),
@@ -190,11 +199,8 @@ pub fn route_has_sidebar(route: &ShellRoute, view: Option<&ViewNode>) -> bool {
 ///
 /// `plugins` 必须已经是「已启用 + 按 `navigation.order` 排序」的快照
 /// （[`PluginCenter::enabled_summaries`] 的返回值）。
-pub fn start_route_for(plugins: &[PluginSummary]) -> ShellRoute {
-    plugins
-        .first()
-        .map(|plugin| ShellRoute::Plugin(plugin.id.clone()))
-        .unwrap_or(ShellRoute::PluginHub)
+pub fn start_route_for(_plugins: &[PluginSummary]) -> ShellRoute {
+    ShellRoute::Workbench
 }
 
 /// 当前插件页被停用 / 卸载后的回退路由。
@@ -346,6 +352,10 @@ pub struct ShellView {
     settings_view: Entity<SettingsView>,
     /// 独立的一级「插件中心」（已安装插件管理 + 插件市场）。
     plugin_hub_view: Entity<PluginHubView>,
+    /// 原生第一方工作台（工作区 / 会话 / 贴底终端）。
+    workbench_view: Entity<WorkbenchView>,
+    /// 工作台侧栏：渲染进壳层毛玻璃槽位，与主卡片共享同一份工作台状态。
+    workbench_sidebar: Entity<WorkbenchSidebar>,
     /// 侧栏宽度的可打断插值（`0 ↔ sidebar_width`）。
     ///
     /// 这里存的只是动画中的瞬时值，**不会**回写到 `AppState`：动画期间
@@ -517,6 +527,15 @@ impl ShellView {
             })
         };
 
+        let workbench_view = {
+            let app_state = app_state.clone();
+            cx.new(|cx| WorkbenchView::new(app_state, window, cx))
+        };
+        let workbench_sidebar = {
+            let workbench = workbench_view.clone();
+            cx.new(|cx| WorkbenchSidebar::new(workbench, cx))
+        };
+
         // 命令面板只负责「显示 / 搜索 / 高亮」，执行与收尾都交回壳层：
         // 面板因此不依赖路由、托盘与服务层，单测也不需要启动窗口。
         let palette_target = cx.weak_entity();
@@ -560,6 +579,8 @@ impl ShellView {
             settings_search,
             settings_view,
             plugin_hub_view,
+            workbench_view,
+            workbench_sidebar,
             plugin_center,
             plugin_pages: HashMap::new(),
             plugin_sidebars: HashMap::new(),
@@ -623,6 +644,13 @@ impl ShellView {
     pub fn shutdown_plugins(&self, cx: &mut App) {
         self.plugin_center
             .update(cx, |center, cx| center.stop_all(cx));
+    }
+
+    /// 退出前回收工作台的全部 PTY：工作台实体不一定在主窗口销毁前析构，
+    /// 显式收一次才能保证不留下孤儿 shell / 前台作业。
+    pub fn shutdown_workbench_terminals(&self, cx: &mut App) {
+        self.workbench_view
+            .update(cx, |view, _| view.shutdown_terminals());
     }
 
     /// 已启用插件的快照（Icon Rail / 侧栏 / 命令面板共用一份顺序）。
@@ -1085,6 +1113,40 @@ impl ShellView {
         self.toggle_sidebar(cx);
     }
 
+    /// `⌘⇧W`：打开原生工作台。
+    fn on_open_workbench_action(
+        &mut self,
+        _: &OpenWorkbench,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Workbench, cx);
+    }
+
+    /// 新建工作台会话（快捷键没有工作区选择，落到当前工作区）。
+    fn on_new_workbench_session_action(
+        &mut self,
+        _: &NewWorkbenchSession,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Workbench, cx);
+        self.workbench_view
+            .update(cx, |view, cx| view.new_session_in_active_workspace(cx));
+    }
+
+    /// `⌘J`：切换贴底终端抽屉。
+    fn on_toggle_workbench_terminal_action(
+        &mut self,
+        _: &ToggleWorkbenchTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Workbench, cx);
+        self.workbench_view
+            .update(cx, |view, cx| view.toggle_terminal(window, cx));
+    }
+
     /// `⌘K` / 菜单栏「视图 → 命令面板…」：呼出或收起命令面板。
     fn on_open_command_palette_action(
         &mut self,
@@ -1139,6 +1201,17 @@ impl ShellView {
             }
             CommandId::OpenSettingsReset => {
                 self.open_settings_entry(SettingsEntry::ResetAndCleanup, cx);
+            }
+            CommandId::OpenWorkbench => self.navigate_to(ShellRoute::Workbench, cx),
+            CommandId::NewWorkbenchSession => {
+                self.navigate_to(ShellRoute::Workbench, cx);
+                self.workbench_view
+                    .update(cx, |view, cx| view.new_session_in_active_workspace(cx));
+            }
+            CommandId::ToggleWorkbenchTerminal => {
+                self.navigate_to(ShellRoute::Workbench, cx);
+                self.workbench_view
+                    .update(cx, |view, cx| view.toggle_terminal(window, cx));
             }
             CommandId::OpenPluginHub => self.navigate_to(ShellRoute::PluginHub, cx),
             // 插件页面的入口由插件中心动态产出：停用后命令随 Rail 一起消失。
@@ -1230,6 +1303,7 @@ impl ShellView {
     /// 搜索词、勾选列表项、窗口失焦）拿到的 id 不变，动画不会重播。
     fn render_card(&self, route: &ShellRoute, motion_enabled: bool, cx: &App) -> AnyElement {
         let content = match route {
+            ShellRoute::Workbench => self.workbench_view.clone().into_any_element(),
             ShellRoute::PluginHub => self.plugin_hub_view.clone().into_any_element(),
             ShellRoute::Settings => self.settings_view.clone().into_any_element(),
             ShellRoute::Plugin(plugin_id) => self
@@ -1501,37 +1575,68 @@ impl Render for ShellView {
                 })
             }
         });
-        let sidebar_content = animated_enter(
-            transition_id(
-                "sidebar-mode",
-                &sidebar_anim_key,
-                self.generations.sidebar_mode,
-            ),
-            motion_enabled,
-            SidebarView {
-                mode,
-                collapsed,
-                // 插件管理页自己也会切到插件设置子页，侧栏高亮必须读设置视图
-                // 的当前入口，而不是壳层里那份可能过期的副本。
-                active_settings: self.settings_view.read(cx).entry().clone(),
-                // 设置侧栏要列出全部声明了设置项的插件（禁用状态也可以先改配置）；
-                // Icon Rail 与 ⌘K 只列已启用的，见 `plugin_summaries`。
-                plugins: self.plugin_center.read(cx).summaries(cx),
-                settings_search: if mode == SidebarMode::Settings {
-                    Some(self.settings_search.clone())
-                } else {
-                    None
-                },
-                plugin: plugin_sidebar,
+        let sidebar_content = if matches!(self.route, ShellRoute::Workbench) {
+            animated_enter(
+                transition_id(
+                    "sidebar-mode",
+                    &sidebar_anim_key,
+                    self.generations.sidebar_mode,
+                ),
                 motion_enabled,
-                palette: palette.clone(),
-                on_action: on_sidebar_action,
-                on_back,
-                on_forward,
-                drag_state: self.drag_state.clone(),
-            }
-            .into_any_element(),
-        );
+                v_flex()
+                    .id("melody-sidebar-column")
+                    .size_full()
+                    .text_color(palette.text)
+                    .child(SidebarTitleBar {
+                        collapsed,
+                        text: palette.text,
+                        on_toggle: on_toggle_sidebar.clone(),
+                        on_back,
+                        on_forward,
+                        drag_state: self.drag_state.clone(),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.workbench_sidebar.clone().into_any_element()),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            animated_enter(
+                transition_id(
+                    "sidebar-mode",
+                    &sidebar_anim_key,
+                    self.generations.sidebar_mode,
+                ),
+                motion_enabled,
+                SidebarView {
+                    mode,
+                    collapsed,
+                    // 插件管理页自己也会切到插件设置子页，侧栏高亮必须读设置视图
+                    // 的当前入口，而不是壳层里那份可能过期的副本。
+                    active_settings: self.settings_view.read(cx).entry().clone(),
+                    // 设置侧栏要列出全部声明了设置项的插件（禁用状态也可以先改配置）；
+                    // Icon Rail 与 ⌘K 只列已启用的，见 `plugin_summaries`。
+                    plugins: self.plugin_center.read(cx).summaries(cx),
+                    settings_search: if mode == SidebarMode::Settings {
+                        Some(self.settings_search.clone())
+                    } else {
+                        None
+                    },
+                    plugin: plugin_sidebar,
+                    motion_enabled,
+                    palette: palette.clone(),
+                    on_action: on_sidebar_action,
+                    on_back,
+                    on_forward,
+                    drag_state: self.drag_state.clone(),
+                }
+                .into_any_element(),
+            )
+        };
         // 内容始终按保存的完整宽度排版，只让外层容器变窄并被裁切：这样
         // 侧栏内部不会每帧重排，观感上也更像“抽屉”而不是“压扁”。
         let sidebar = div()
@@ -1635,6 +1740,9 @@ impl Render for ShellView {
             .on_action(cx.listener(Self::on_navigate_forward_action))
             .on_action(cx.listener(Self::on_toggle_theme_mode_action))
             .on_action(cx.listener(Self::on_toggle_sidebar_action))
+            .on_action(cx.listener(Self::on_open_workbench_action))
+            .on_action(cx.listener(Self::on_new_workbench_session_action))
+            .on_action(cx.listener(Self::on_toggle_workbench_terminal_action))
             .on_drag_move(cx.listener(Self::drag_sidebar))
             // 插件图标拖拽排序：根容器先清空上一帧的插入位置，槽位监听再按
             // 命中重设（捕获阶段从根到叶，顺序有保证）。
@@ -1644,6 +1752,7 @@ impl Render for ShellView {
             .capture_key_down(cx.listener(Self::on_rail_menu_key_down))
             .child(WorkspaceShell {
                 icon_rail: IconRail {
+                    leading_entry: Some(icon_rail::RailEntry::builtin(&ShellRoute::Workbench)),
                     top_entries: rail_sections.pinned,
                     temp_entry: rail_sections.temporary,
                     has_enabled_plugins: rail_sections.has_enabled,
@@ -1806,20 +1915,15 @@ mod tests {
     }
 
     #[test]
-    fn start_route_prefers_the_first_enabled_plugin_and_falls_back_to_the_hub() {
-        // 排序第一的已启用插件就是启动页（排序已在 `enabled_summaries` 里完成）。
+    fn start_route_is_always_the_native_workbench() {
+        // M1a：原生工作台是唯一启动页，与已启用插件顺序无关。
         let plugins = [
             plugin_summary("melody.notes", 100),
             plugin_summary("melody.assistant", 200),
         ];
-        assert_eq!(
-            start_route_for(&plugins),
-            ShellRoute::Plugin("melody.notes".to_string())
-        );
-
-        // 没有启用插件：落到插件中心。
-        assert_eq!(start_route_for(&[]), ShellRoute::PluginHub);
-        assert_eq!(ShellRoute::default(), ShellRoute::PluginHub);
+        assert_eq!(start_route_for(&plugins), ShellRoute::Workbench);
+        assert_eq!(start_route_for(&[]), ShellRoute::Workbench);
+        assert_eq!(ShellRoute::default(), ShellRoute::Workbench);
     }
 
     #[test]
@@ -1882,12 +1986,16 @@ mod tests {
             !route_has_sidebar(&plugin, None),
             "插件还没产出视图时不能假设有侧栏"
         );
-        // 内置路由里只有「设置」有侧栏，插件中心是一级全宽页面。
-        for route in ShellRoute::BUILTIN {
+        // 内置路由里设置与工作台都有侧栏；插件中心是一级全宽页面。
+        for route in ShellRoute::BUILTIN
+            .iter()
+            .cloned()
+            .chain(std::iter::once(ShellRoute::Workbench))
+        {
             assert_eq!(
                 route_has_sidebar(&route, None),
-                route == ShellRoute::Settings,
-                "只有设置页有侧栏：{}",
+                route != ShellRoute::PluginHub,
+                "只有设置页与工作台有侧栏：{}",
                 route.key()
             );
         }
@@ -1980,7 +2088,11 @@ mod tests {
         let mut titles = BTreeSet::new();
         let mut keys = BTreeSet::new();
 
-        for route in ShellRoute::BUILTIN {
+        for route in ShellRoute::BUILTIN
+            .iter()
+            .cloned()
+            .chain(std::iter::once(ShellRoute::Workbench))
+        {
             assert!(
                 titles.insert(route.title()),
                 "路由标题重复：{}",
@@ -1989,8 +2101,9 @@ mod tests {
             assert!(keys.insert(route.key()), "路由 key 重复：{}", route.key());
         }
 
-        assert_eq!(titles.len(), ShellRoute::BUILTIN.len());
-        assert_eq!(ShellRoute::default(), ShellRoute::PluginHub);
+        assert_eq!(titles.len(), ShellRoute::BUILTIN.len() + 1);
+        assert_eq!(keys.len(), ShellRoute::BUILTIN.len() + 1);
+        assert_eq!(ShellRoute::default(), ShellRoute::Workbench);
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod services;
 mod settings;
 mod shell;
 mod shortcuts;
+mod terminal_surface;
 mod theme_bridge;
 mod tray;
 mod ui;
@@ -280,8 +281,9 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             // 避免防抖窗口内退出丢掉最后一次改动。
             let flush_state = shell.clone();
             cx.on_app_quit(move |cx| {
-                // 先回收插件进程（sidecar 进程组），再落盘。
+                // 先回收插件进程（sidecar 进程组）与工作台 PTY，再落盘。
                 flush_state.update(cx, |shell, cx| shell.shutdown_plugins(cx));
+                flush_state.update(cx, |shell, cx| shell.shutdown_workbench_terminals(cx));
                 let flush = flush_state.update(cx, |shell, cx| shell.save_now(cx));
                 async move {
                     if let Err(error) = flush {

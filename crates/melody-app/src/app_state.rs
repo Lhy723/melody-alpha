@@ -287,6 +287,25 @@ impl AppState {
         self.store.save(&self.config)
     }
 
+    /// 原生工作台的窗口形态设置（选中项 / 抽屉）。
+    pub fn workbench(&self) -> &melody_core::WorkbenchSettings {
+        &self.config.workbench
+    }
+
+    /// 用一份新的工作台设置替换当前值并安排防抖写盘（自动 `normalize`）。
+    pub fn set_workbench(
+        &mut self,
+        mut settings: melody_core::WorkbenchSettings,
+        cx: &mut Context<Self>,
+    ) {
+        settings.sanitize();
+        if self.config.workbench == settings {
+            return;
+        }
+        self.config.workbench = settings;
+        self.schedule_save(cx);
+    }
+
     /// 通知设置（快照；发送通知前取一次，避免在后台线程里碰 GPUI 状态）。
     pub fn notification_settings(&self) -> NotificationSettings {
         self.config.notifications.clone()

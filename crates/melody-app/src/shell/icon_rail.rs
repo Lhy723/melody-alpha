@@ -77,6 +77,7 @@ impl RailEntry {
             ShellRoute::PluginHub => (IconName::Puzzle, "puzzle", "插件中心"),
             ShellRoute::Settings => (IconName::Settings, "settings", "设置"),
             ShellRoute::Plugin(_) => (IconName::Puzzle, "puzzle", "插件"),
+            ShellRoute::Workbench => (IconName::Bot, "bot", "工作台"),
         };
         Self {
             route: route.clone(),
@@ -166,6 +167,8 @@ impl Render for RailDragPreview {
 /// 最左侧固定图标栏。
 #[derive(IntoElement)]
 pub struct IconRail {
+    /// 顶部固定第一位入口（工作台）：不参与插件拖拽排序。
+    pub leading_entry: Option<RailEntry>,
     /// 顶部常驻固定区（只放固定 + 已启用的插件，按用户顺序）。
     pub top_entries: Vec<RailEntry>,
     /// 临时激活区：当前激活但未固定的插件（`...` 下方、细分割线之后）。
@@ -391,6 +394,12 @@ impl RenderOnce for IconRail {
                     .gap(px(6.))
                     .pt(px(4.))
                     .px(px(8.))
+                    .when_some(
+                        self.leading_entry
+                            .as_ref()
+                            .map(|entry| self.nav_button("rail-leading", 0, entry)),
+                        |this, button| this.child(button),
+                    )
                     .children(top_slots)
                     // `...`：只要存在已启用插件就常驻（全部取消固定时也要能
                     // 从菜单里把插件固定回来）。

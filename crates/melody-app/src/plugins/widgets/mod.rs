@@ -95,8 +95,6 @@ pub struct TerminalEntry {
     pub focus: FocusHandle,
     /// 只用来量可视区尺寸（不承载滚动）。
     pub measure: ScrollHandle,
-    /// 上一次绘制时的窗口坐标（鼠标 → 单元格换算用）。
-    pub bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// 拖选锚点与光标 `((row, column), (row, column))`。
     pub selection: Option<((usize, usize), (usize, usize))>,
     /// 是否正在拖选。
@@ -208,7 +206,6 @@ impl WidgetRuntime {
                 pane: Rc::new(RefCell::new(pane)),
                 focus,
                 measure: ScrollHandle::new(),
-                bounds: Rc::new(RefCell::new(None)),
                 selection: None,
                 dragging: false,
                 measure_requested: false,
