@@ -117,7 +117,10 @@ fn main() {
                 }
                 reply(&mut stdout, id, session_payload(&session_id));
             }
-            "session/set_model" | "session/set_mode" => reply(&mut stdout, id, json!({})),
+            "session/set_model" | "session/set_mode" => {
+                dump_option(&frame);
+                reply(&mut stdout, id, json!({}))
+            }
             "session/prompt" => {
                 prompt_id = id;
                 thought(&mut stdout, &session_id, "先读一下现有实现。");
@@ -148,6 +151,25 @@ fn main() {
             }
             _ => {}
         }
+    }
+}
+
+/// 把 `session/set_model` / `session/set_mode` 的请求记到 `FAKE_AGENT_OPTION_DUMP`。
+///
+/// 引擎测试靠它验证「用户选了模型/模式后，协议帧真的下发了」，而不是只看事件。
+fn dump_option(frame: &Value) {
+    let Some(path) = std::env::var_os("FAKE_AGENT_OPTION_DUMP") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{frame}");
     }
 }
 
