@@ -290,8 +290,11 @@ impl StartupFailure {
 }
 
 impl std::fmt::Display for StartupFailure {
+    /// 只拼「现场证据」，**不带「Agent 启动失败」标题**：标题由引擎在
+    /// `SlotEvent::StartFailed` 处统一加一次，否则 UI 会出现双前缀
+    /// （`Agent 启动失败：Agent 启动失败：…`）。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Agent 启动失败：{}\n命令：{}", self.reason, self.command)?;
+        write!(f, "{}\n命令：{}", self.reason, self.command)?;
         if let Some(exit) = &self.exit {
             write!(f, "\n进程：{exit}")?;
         }

@@ -643,6 +643,19 @@ fn injects_mcp_server_and_revokes_token_on_close() {
         server.get("command").and_then(|command| command.as_str()),
         Some(std::env::current_exe().unwrap().to_string_lossy().as_ref())
     );
+    // 回归 -32602：stdio 条目按 ACP schema 不得带 `type`，`args` 必须写成空数组。
+    assert!(
+        server.get("type").is_none(),
+        "stdio 条目不该带 type：{server}"
+    );
+    assert_eq!(
+        server
+            .get("args")
+            .and_then(|args| args.as_array())
+            .map(Vec::len),
+        Some(0),
+        "args 必须序列化为空数组而不是省略：{server}"
+    );
     let env: std::collections::HashMap<&str, &str> = server
         .get("env")
         .and_then(|env| env.as_array())
