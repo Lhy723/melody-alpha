@@ -57,6 +57,12 @@ pub(crate) struct ReadyPayload {
     pub requested_resume: bool,
     pub models: Vec<SessionChoice>,
     pub modes: Vec<SessionChoice>,
+    /// 建会话时真正写进 `SessionConfig` 的模型/模式。
+    ///
+    /// 握手窗口里用户可能又改了一次；`on_ready` 拿它和槽里的当前值比对，
+    /// 不一致就补发 `session/set_*`，否则 UI 显示新值、Agent 还在跑旧值。
+    pub started_model: Option<String>,
+    pub started_mode: Option<String>,
     pub stream: JoinHandle<()>,
     pub flush: UnboundedSender<oneshot::Sender<()>>,
 }
@@ -363,20 +369,10 @@ impl Engine {
         }
         let tx = self.slot_tx.clone();
         tokio::spawn(async move {
-            let mut errors = Vec::new();
-            if let Some(model) = set_model {
-                if let Err(error) = client.set_model(&model).await {
-                    errors.push(option_error("模型", &error));
-                }
-            }
-            if let Some(mode) = set_mode {
-                if let Err(error) = client.set_mode(&mode).await {
-                    errors.push(option_error("模式", &error));
-                }
-            }
+            let error = apply_session_options(&client, set_model, set_mode).await;
             let _ = tx.send(SlotEvent::OptionApplied {
                 session_id: applied_session,
-                error: (!errors.is_empty()).then(|| errors.join("；")),
+                error,
             });
         });
     }
@@ -619,6 +615,8 @@ impl Engine {
             error: None,
         });
         let requested_resume = resume.is_some();
+        let started_model = key.model.clone();
+        let started_mode = key.mode.clone();
         // 桥就绪且同目录有转发二进制时，为本次 ACP 会话签发专用 token，并把
         // stdio MCP server 注入 session/new / session/load。
         let bridge_target = self.mcp_bridge.clone().zip(
@@ -667,6 +665,8 @@ impl Engine {
                         requested_resume,
                         models,
                         modes,
+                        started_model,
+                        started_mode,
                         stream,
                         flush,
                     })));
@@ -710,7 +710,7 @@ impl Engine {
         let mut out = Vec::new();
         let mut user_text = None;
         if let Some(slot) = self.slots.get_mut(session_id) {
-            if slot.turn.is_some() {
+            if slot.turn.is_some() || slot.options_pending {
                 return;
             }
             let Some(client) = slot.client.clone() else {
@@ -787,6 +787,8 @@ impl Engine {
             requested_resume,
             models,
             modes,
+            started_model,
+            started_mode,
             stream,
             flush,
         } = ready;
@@ -798,6 +800,26 @@ impl Engine {
             slot.acp_session_id = Some(acp_session_id.clone());
             // 回写进 key：本运行内新建的会话此后重启也走 `session/load`。
             slot.key.acp_session_id = Some(acp_session_id.clone());
+            // 握手期间改过模型/模式：配置里带的是启动快照，需要补发一次。
+            let late_model = (slot.key.model != started_model)
+                .then(|| slot.key.model.clone())
+                .flatten();
+            let late_mode = (slot.key.mode != started_mode)
+                .then(|| slot.key.mode.clone())
+                .flatten();
+            if late_model.is_some() || late_mode.is_some() {
+                slot.options_pending = true;
+                let client = client.clone();
+                let tx = self.slot_tx.clone();
+                let applied_session = session_id.clone();
+                tokio::spawn(async move {
+                    let error = apply_session_options(&client, late_model, late_mode).await;
+                    let _ = tx.send(SlotEvent::OptionApplied {
+                        session_id: applied_session,
+                        error,
+                    });
+                });
+            }
             slot.client = Some(client);
             out.push(EngineEvent::Ready {
                 session_id: session_id.clone(),
@@ -1159,9 +1181,15 @@ impl Engine {
                 });
             }
             SlotEvent::OptionApplied { session_id, error } => {
-                let _ = self
-                    .events
-                    .send(EngineEvent::OptionApplied { session_id, error });
+                if let Some(slot) = self.slots.get_mut(&session_id) {
+                    slot.options_pending = false;
+                }
+                let _ = self.events.send(EngineEvent::OptionApplied {
+                    session_id: session_id.clone(),
+                    error,
+                });
+                // 补发期间积压的 prompt 在这里才真正下发。
+                self.pump(&session_id);
             }
         }
     }
@@ -1329,6 +1357,26 @@ fn summary_of(preset: &AgentPreset, probe: Option<&ProbeSnapshot>) -> AgentSumma
 }
 
 /// 把切换失败翻译成用户能照着做的提示。
+/// 把模型/模式下发到已就绪的 ACP 会话，多个失败合并成一句给 UI。
+async fn apply_session_options(
+    client: &AcpClient,
+    model: Option<String>,
+    mode: Option<String>,
+) -> Option<String> {
+    let mut errors = Vec::new();
+    if let Some(model) = model {
+        if let Err(error) = client.set_model(&model).await {
+            errors.push(option_error("模型", &error));
+        }
+    }
+    if let Some(mode) = mode {
+        if let Err(error) = client.set_mode(&mode).await {
+            errors.push(option_error("模式", &error));
+        }
+    }
+    (!errors.is_empty()).then(|| errors.join("；"))
+}
+
 fn option_error(label: &str, error: &agents_acp::AcpError) -> String {
     if error.is_method_not_found() {
         format!("该 Agent 没有暴露{label}切换接口，选择已保存；它仍按自己的默认{label}运行。")
@@ -1380,6 +1428,11 @@ struct Slot {
     stream_task: Option<JoinHandle<()>>,
     /// 事件泵的冲刷请求：回合结束时先让它把已到达的通知转发完，再发 `TurnFinished`。
     flush: Option<UnboundedSender<oneshot::Sender<()>>>,
+    /// 握手期间改过模型/模式，正在向刚就绪的 Agent 补发。
+    ///
+    /// 补发完成前不允许出队 prompt：ACP 的连接是串行请求，先发的 prompt 会让
+    /// 补发排在它后面，用户看到的就是「设了但第一轮没生效」。
+    options_pending: bool,
 }
 
 impl Slot {
@@ -1395,6 +1448,7 @@ impl Slot {
             pending_prompts: VecDeque::new(),
             stream_task: None,
             flush: None,
+            options_pending: false,
         }
     }
 }

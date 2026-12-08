@@ -791,3 +791,141 @@ fn set_option_reaches_the_agent_after_handshake() {
         "没有下发 session/set_mode：{dump}"
     );
 }
+
+/// 握手窗口里切模型/模式不能静默丢失。
+///
+/// 建会话时配置带的是启动快照，`starting` 期间改的值只写进了槽；就绪后必须
+/// 补发 `session/set_model` / `session/set_mode`，且补发要排在 prompt 之前。
+#[test]
+fn option_set_during_handshake_is_replayed_before_the_prompt() {
+    let fixture = fixture();
+    let mut preset = preset(&fixture);
+    preset.env.insert(
+        "FAKE_AGENT_HANDSHAKE_DELAY_MS".to_string(),
+        "1500".to_string(),
+    );
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset]),
+    )
+    .into_handle();
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "你好".to_string(),
+    });
+    let mut early = Vec::new();
+    while let Some(event) = engine.poll() {
+        early.push(event);
+    }
+    assert!(
+        !early
+            .iter()
+            .any(|event| matches!(event, EngineEvent::Ready { .. })),
+        "握手已经完成，测不到「握手中切换」的窗口：{early:#?}"
+    );
+
+    engine.send(EngineCmd::SetSessionOption {
+        session_id: fixture.session_id.clone(),
+        model: Some(OptionChange::Set("late-model".to_string())),
+        mode: Some(OptionChange::Set("late-mode".to_string())),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        saw_turn_finished,
+    );
+
+    let dump = std::fs::read_to_string(&fixture.option_dump).unwrap_or_default();
+    let set_at = dump
+        .find("\"modelId\":\"late-model\"")
+        .unwrap_or_else(|| panic!("就绪后没有补发 session/set_model：{dump}"));
+    assert!(
+        dump.contains("\"modeId\":\"late-mode\""),
+        "就绪后没有补发 session/set_mode：{dump}"
+    );
+    let prompt_at = dump
+        .find("\"session/prompt\"")
+        .unwrap_or_else(|| panic!("prompt 没有留痕：{dump}"));
+    assert!(
+        set_at < prompt_at,
+        "补发必须排在 prompt 之前，否则第一轮还是旧配置：{dump}"
+    );
+
+    let applied: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::OptionApplied { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!applied.is_empty(), "应收到切换结果");
+    assert!(
+        applied.iter().all(Option::is_none),
+        "补发不该报错：{applied:?}"
+    );
+}
+
+/// 补发失败要透错，不能回一句「已应用」。
+#[test]
+fn failed_replay_after_handshake_surfaces_the_error() {
+    let fixture = fixture();
+    let mut preset = preset(&fixture);
+    preset.env.insert(
+        "FAKE_AGENT_HANDSHAKE_DELAY_MS".to_string(),
+        "1200".to_string(),
+    );
+    preset
+        .env
+        .insert("FAKE_AGENT_REJECT_OPTIONS".to_string(), "1".to_string());
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset]),
+    )
+    .into_handle();
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "你好".to_string(),
+    });
+    engine.send(EngineCmd::SetSessionOption {
+        session_id: fixture.session_id.clone(),
+        model: Some(OptionChange::Set("late-model".to_string())),
+        mode: None,
+    });
+
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::OptionApplied { error: Some(_), .. }))
+        },
+    );
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::OptionApplied {
+                error: Some(error), ..
+            } => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("没有暴露模型切换接口")),
+        "补发失败必须带可读原因：{errors:?}"
+    );
+}

@@ -43,6 +43,13 @@ fn main() {
     let exit_after: Option<u32> = std::env::var("FAKE_AGENT_EXIT_AFTER")
         .ok()
         .and_then(|value| value.parse().ok());
+    // `FAKE_AGENT_HANDSHAKE_DELAY_MS=<n>`：把建会话拖慢 n 毫秒，让测试有机会
+    // 在「握手还没完成」的窗口里下发命令（复现握手中切模型/模式）。
+    let handshake_delay: Option<u64> = std::env::var("FAKE_AGENT_HANDSHAKE_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse().ok());
+    // `FAKE_AGENT_REJECT_OPTIONS=1`：像不支持切换的 Agent 那样回 -32601。
+    let reject_options = std::env::var("FAKE_AGENT_REJECT_OPTIONS").as_deref() == Ok("1");
     let mut prompts_served = 0u32;
 
     let stdin = std::io::stdin();
@@ -108,10 +115,16 @@ fn main() {
             ),
             "session/new" => {
                 dump_mcp(&frame);
+                if let Some(delay) = handshake_delay {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
                 reply(&mut stdout, id, session_payload(&session_id));
             }
             "session/load" => {
                 dump_mcp(&frame);
+                if let Some(delay) = handshake_delay {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
                 if let Some(sid) = frame.pointer("/params/sessionId").and_then(Value::as_str) {
                     session_id = sid.to_string();
                 }
@@ -119,9 +132,22 @@ fn main() {
             }
             "session/set_model" | "session/set_mode" => {
                 dump_option(&frame);
-                reply(&mut stdout, id, json!({}))
+                if reject_options {
+                    send(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "Method not found" },
+                        }),
+                    );
+                } else {
+                    reply(&mut stdout, id, json!({}))
+                }
             }
             "session/prompt" => {
+                // 也记进 option dump：测试靠行序断言补发的 set_* 先于 prompt。
+                dump_option(&frame);
                 prompt_id = id;
                 thought(&mut stdout, &session_id, "先读一下现有实现。");
                 text(&mut stdout, &session_id, "你好，");
