@@ -44,8 +44,8 @@ use crate::process::AgentProcess;
 use crate::protocol::{
     AgentCapabilities, AvailableCommand, ContentBlock, InitializeParams, InitializeResult,
     LoadSessionParams, McpServerConfig, NewSessionParams, PermissionOutcome, PermissionRequest,
-    PlanEntry, PromptPart, PromptResponse, SessionInfo, StopReason, ToolCall, ToolCallUpdate,
-    Usage, ACP_PROTOCOL_VERSION,
+    PlanEntry, PromptPart, PromptResponse, SessionInfo, SessionModels, SessionModes, StopReason,
+    ToolCall, ToolCallUpdate, Usage, ACP_PROTOCOL_VERSION,
 };
 use crate::registry::AgentPreset;
 use crate::rpc::{RpcErrorObject, RpcId, RpcMessage, INTERNAL_ERROR, METHOD_NOT_FOUND};
@@ -441,6 +441,10 @@ struct Inner {
     load_requested: AtomicBool,
     capabilities: StdRwLock<AgentCapabilities>,
     initialize: StdRwLock<Option<InitializeResult>>,
+    /// `session/new` / `session/load` 里 Agent 自报的可选模型。
+    session_models: StdRwLock<Option<SessionModels>>,
+    /// 同上，可选模式。
+    session_modes: StdRwLock<Option<SessionModes>>,
     events: mpsc::Sender<SessionEvent>,
     authorized: AuthorizedDirs,
     terminals: TerminalManager,
@@ -569,6 +573,8 @@ impl AcpClient {
             load_requested: AtomicBool::new(false),
             capabilities: StdRwLock::new(AgentCapabilities::default()),
             initialize: StdRwLock::new(None),
+            session_models: StdRwLock::new(None),
+            session_modes: StdRwLock::new(None),
             events: events_tx,
             authorized: config.authorized_dirs.clone(),
             terminals: TerminalManager::new(terminal_timeout),
@@ -722,6 +728,8 @@ impl AcpClient {
 
     async fn apply_session(&self, session: &SessionInfo) {
         *write(&self.inner.session_id) = session.session_id.clone();
+        *write(&self.inner.session_models) = session.models.clone();
+        *write(&self.inner.session_modes) = session.modes.clone();
         let session_id = session.session_id.clone();
         if let Some(model) = &self.inner.config.model {
             let params = json!({ "sessionId": session_id, "modelId": model });
@@ -758,6 +766,16 @@ impl AcpClient {
     /// Agent 能力（握手后可用）。
     pub fn agent_capabilities(&self) -> AgentCapabilities {
         read(&self.inner.capabilities).clone()
+    }
+
+    /// Agent 自报的可选模型（会话建立前为 `None`）。
+    pub fn session_models(&self) -> Option<SessionModels> {
+        read(&self.inner.session_models).clone()
+    }
+
+    /// Agent 自报的可选模式（会话建立前为 `None`）。
+    pub fn session_modes(&self) -> Option<SessionModes> {
+        read(&self.inner.session_modes).clone()
     }
 
     /// 完整握手结果。

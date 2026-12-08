@@ -15,6 +15,14 @@ const WORKBENCH_DB: &str = "workbench.db";
 /// 一次加载的分页上限：工作台是本地单机，一次性读取足够，避免多页拼接。
 const PAGE_LIMIT: i64 = 500;
 
+/// 工作台数据库文件路径：`<config_root>/workbench/workbench.db`。
+///
+/// 引擎与工作台视图必须指向同一个文件（会话、消息、回合都在这个库里），
+/// 因此路径只在这里推导一次。
+pub(crate) fn workbench_db_path(config_root: &Path) -> PathBuf {
+    config_root.join(WORKBENCH_DIR).join(WORKBENCH_DB)
+}
+
 /// 一个工作区及其会话（按最近活动排序）。
 #[derive(Debug, Clone)]
 pub struct WorkspaceNode {
@@ -33,7 +41,7 @@ pub struct WorkbenchStore {
 impl WorkbenchStore {
     /// 打开（或创建）配置目录下的工作台数据库并跑迁移。
     pub fn open(config_root: &Path) -> DbResult<Self> {
-        let path: PathBuf = config_root.join(WORKBENCH_DIR).join(WORKBENCH_DB);
+        let path: PathBuf = workbench_db_path(config_root);
         let db = Db::open(&path)?;
         db.migrate()?;
         Ok(Self::from_db(db))
@@ -111,6 +119,11 @@ impl WorkbenchStore {
     /// 删除会话。
     pub fn delete_session(&self, id: &str) -> DbResult<bool> {
         self.sessions.delete(id)
+    }
+
+    /// 记录 Agent 侧的会话 id（`session/new` / `session/load` 返回），重启后续接用。
+    pub fn set_acp_session(&self, id: &str, acp_session_id: &str) -> DbResult<bool> {
+        self.sessions.set_acp_session_id(id, Some(acp_session_id))
     }
 
     /// 标记会话的运行状态（M1a 只用于失败 / 空闲切换）。

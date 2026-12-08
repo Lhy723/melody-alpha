@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
@@ -95,6 +96,9 @@ impl AgentProcess {
         if let Some(directory) = cwd {
             standard.current_dir(directory);
         }
+        // GUI 启动的 `.app` 拿不到用户的 `PATH`：显式透传增强后的值，Agent
+        // 及其拉起的 `npx` / `node` 才能找到。
+        standard.env("PATH", crate::registry::search_path());
         for (key, value) in &command.env {
             standard.env(key, value);
         }
@@ -157,9 +161,10 @@ impl AgentProcess {
         self.child.try_wait().map_err(AcpError::Io)
     }
 
-    /// 杀掉整个进程组。返回是否真的发出了信号（已退出返回 `false`）。
+    /// 杀掉整个进程组并回收子进程。返回是否真的发出了信号（已退出返回 `false`）。
     pub fn terminate_group(&mut self) -> bool {
         if self.terminated {
+            self.reap();
             return false;
         }
         self.terminated = true;
@@ -168,7 +173,22 @@ impl AgentProcess {
         if !signalled {
             let _ = self.child.start_kill();
         }
+        self.reap();
         signalled
+    }
+
+    /// 回收已退出的子进程，避免留下僵尸。
+    ///
+    /// `SIGKILL` 之后内核几乎立刻收尾，但父进程不 `wait` 的话，僵尸会一直挂在
+    /// 进程表里——`kill -0` 仍然成功，看起来就像没清理干净。这里同步等一小会儿；
+    /// 真遇到不肯死的进程也不会把退出流程卡住。
+    fn reap(&mut self) {
+        for _ in 0..100 {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
     }
 
     /// 等待进程退出（不杀）。

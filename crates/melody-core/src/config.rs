@@ -121,6 +121,12 @@ pub struct WorkbenchSettings {
     /// 上下文面板宽度，约束在
     /// [`WORKBENCH_CONTEXT_WIDTH_MIN`]..=[`WORKBENCH_CONTEXT_WIDTH_MAX`]。
     pub context_panel_width: f32,
+    /// Composer 里选中的 Agent 预设 id（`None` 表示跟随会话已记录的 Agent）。
+    pub composer_agent_id: Option<String>,
+    /// Composer 里选中的模型 id（`None` 表示跟随 Agent 默认）。
+    pub composer_model: Option<String>,
+    /// Composer 里选中的模式 id（`None` 表示跟随 Agent 默认）。
+    pub composer_mode: Option<String>,
 }
 
 /// 终端抽屉高度下限。
@@ -145,6 +151,9 @@ impl Default for WorkbenchSettings {
             terminal_height: WORKBENCH_TERMINAL_HEIGHT_DEFAULT,
             context_panel_open: false,
             context_panel_width: WORKBENCH_CONTEXT_WIDTH_DEFAULT,
+            composer_agent_id: None,
+            composer_model: None,
+            composer_mode: None,
         }
     }
 }
@@ -620,6 +629,20 @@ mod tests {
             Some("sess-1")
         );
         assert!(loaded.workbench.terminal_open);
+
+        // Composer 偏好（Agent / 模型 / 模式）必须随配置一起往返。
+        assert_eq!(loaded.workbench.composer_agent_id, None);
+        config.workbench.composer_agent_id = Some("claude-code".to_string());
+        config.workbench.composer_model = Some("sonnet".to_string());
+        config.workbench.composer_mode = Some("plan".to_string());
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(
+            loaded.workbench.composer_agent_id.as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(loaded.workbench.composer_model.as_deref(), Some("sonnet"));
+        assert_eq!(loaded.workbench.composer_mode.as_deref(), Some("plan"));
 
         // NaN 不能把 `clamp` 变成 NaN，必须回退到默认值。
         let mut broken = WorkbenchSettings {

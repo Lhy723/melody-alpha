@@ -11,6 +11,8 @@ members = [
     "crates/agents-db",
     "crates/agents-acp",
     "crates/agents-git",
+    # M1b：多本地 Agent 会话引擎（依赖 agents-acp / agents-db，不引入 runtime/git）。
+    "crates/melody-engine",
 ]
 # 示范插件是**独立工作区**（`plugins/`）：它们只编译到 `wasm32-unknown-unknown`，
 # 宿主的 fmt / clippy / test 不应该把它们编进本机目标。
@@ -42,6 +44,18 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 toml = "0.8"
 melody-plugin-api = { path = "crates/melody-plugin-api" }
+agents-acp = { path = "crates/agents-acp" }
+agents-db = { path = "crates/agents-db" }
+# 引擎线程用的 multi-thread runtime。只开实际用到的 feature：
+# `timeout`/`sync`/`spawn_blocking`（SQLite 写）与 `process`（ACP 子进程）。
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "io-util",
+    "process",
+] }
 
 # Release 瘦身配置。每一项都有实测数据支撑，完整矩阵见
 # docs/07-RELEASE-PROFILE-ACCEPTANCE.md：

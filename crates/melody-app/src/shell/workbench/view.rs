@@ -4,24 +4,39 @@
 //! `border_t_1`，不嵌套卡片、不加渐变、不写任何调试信息。工作区 / 会话
 //! 实体只在渲染时从 SQLite 读取一份快照，交互后立刻重读，避免双源。
 
-use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 
 use agents_db::{Session, SessionStatus};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use melody_core::{WORKBENCH_TERMINAL_HEIGHT_MAX, WORKBENCH_TERMINAL_HEIGHT_MIN};
+use melody_core::{
+    WorkbenchSettings, WORKBENCH_TERMINAL_HEIGHT_MAX, WORKBENCH_TERMINAL_HEIGHT_MIN,
+};
+use melody_engine::{
+    AgentSummary, EngineCmd, EngineConfig, EngineEvent, EngineHandle, EngineRuntime,
+    PermissionView, RpcId, SessionChoice, SessionKey,
+};
 use melody_pty::PtySession;
 
-use super::store::{WorkbenchStore, WorkspaceNode};
+use super::chat::{Block, ChatState};
+use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use crate::app_state::AppState;
 use crate::plugins::pages::PathPickGuard;
+use crate::plugins::renderer::{palette_from_app, render_markdown_readonly, TokenPalette};
 use crate::terminal_surface::{
     TerminalHooks, TerminalInputHook, TerminalPane, TerminalSelection, TerminalSelectionEndHook,
     TerminalSurface,
@@ -35,6 +50,10 @@ const TERMINAL_BAR_HEIGHT: f32 = 32.0;
 const TERMINAL_HANDLE_HEIGHT: f32 = 4.0;
 /// 终端输出轮询间隔：33ms 约 30fps，肉眼连续且不会空转（无输出时不重绘）。
 const PUMP_INTERVAL: Duration = Duration::from_millis(33);
+/// 引擎事件轮询间隔：16ms 一轮把流式增量合并成一次重绘。
+const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// 工具卡片里入参 / 输出的可见行数（超出折叠，避免一张卡吃掉整屏）。
+const TOOL_PREVIEW_LINES: usize = 14;
 
 /// 终端抽屉改高的拖拽载荷。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +106,29 @@ pub(crate) struct WorkbenchView {
     rename_input: Entity<InputState>,
     focus_handle: FocusHandle,
     _rename_subscription: Subscription,
+    /// 引擎句柄：`Option` 是为了退出时先 `take` 再同步关闭。
+    engine: Rc<RefCell<Option<EngineHandle>>>,
+    /// 事件消费循环（16ms 一轮，合并成一次重绘）。
+    engine_pump: Option<Task<()>>,
+    /// 内置 Agent 预设与可用状态。
+    agents: Vec<AgentSummary>,
+    /// 各会话运行状态（侧栏圆点用；比 DB 里的快照更及时）。
+    statuses: HashMap<String, SessionStatus>,
+    /// 各会话的对话流。
+    chats: HashMap<String, ChatState>,
+    /// 引擎级错误（启动失败等，不属于某个会话）。
+    engine_error: Option<String>,
+    /// 已经发过历史请求的会话（渲染每帧都会问，去重靠它）。
+    history_requested: HashSet<String>,
+    /// 各会话 Agent 自报的模型 / 模式候选（Composer 的胶囊菜单用）。
+    options: HashMap<String, SessionOptions>,
+    /// 沉底 Composer 的多行输入。
+    composer: Entity<TextareaState>,
+    /// Composer 是否聚焦（聚焦时描边提亮）。
+    composer_focused: bool,
+    /// `Enter` 在事件回调里拿不到窗口，先排队到下一次渲染再发送。
+    pending_send: bool,
+    _composer_subscription: Subscription,
 }
 
 impl WorkbenchView {
@@ -109,6 +151,37 @@ impl WorkbenchView {
                 this.commit_rename(cx);
             }
         });
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("给 Agent 一条指令，Enter 发送，Shift+Enter 换行")
+                .submit_on_enter(true)
+        });
+        let composer_subscription =
+            cx.subscribe(&composer, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.pending_send = true;
+                    cx.notify();
+                }
+                InputEvent::Focus => {
+                    this.composer_focused = true;
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.composer_focused = false;
+                    cx.notify();
+                }
+                _ => {}
+            });
+        let engine = Rc::new(RefCell::new(None));
+        if store.is_some() {
+            let handle = EngineRuntime::start(EngineConfig::new(
+                workbench_db_path(&config_root),
+                config_root.clone(),
+            ))
+            .into_handle();
+            handle.send(EngineCmd::ListAgents);
+            *engine.borrow_mut() = Some(handle);
+        }
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let mut view = Self {
@@ -127,10 +200,24 @@ impl WorkbenchView {
             rename_input,
             focus_handle,
             _rename_subscription: rename_subscription,
+            engine,
+            engine_pump: None,
+            agents: Vec::new(),
+            statuses: HashMap::new(),
+            chats: HashMap::new(),
+            engine_error: None,
+            history_requested: HashSet::new(),
+            options: HashMap::new(),
+            composer,
+            composer_focused: false,
+            pending_send: false,
+            _composer_subscription: composer_subscription,
         };
         view.adopt_startup_workspaces();
         view.reload(cx);
         view.restore_selection();
+        view.ensure_engine_pump(cx);
+        view.load_active_history(cx);
         view
     }
 
@@ -277,6 +364,8 @@ impl WorkbenchView {
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session_id.to_string());
         self.persist(cx);
+        // 每个会话各自的历史与流式状态：切过去时按需从库里恢复。
+        self.load_active_history(cx);
         cx.notify();
     }
 
@@ -327,6 +416,19 @@ impl WorkbenchView {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        // 级联删除会话前先关掉它们各自的 Agent 子进程。
+        let session_ids: Vec<String> = store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| node.workspace.id == workspace_id)
+            .flat_map(|node| node.sessions.into_iter().map(|session| session.id))
+            .collect();
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            for session_id in session_ids {
+                handle.send(EngineCmd::CloseSession { session_id });
+            }
+        }
         match store.remove_workspace(workspace_id) {
             Ok(true) => {
                 if self.active_workspace.as_deref() == Some(workspace_id) {
@@ -399,6 +501,12 @@ impl WorkbenchView {
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        // 先让引擎杀掉该会话的 Agent：删库后它再跑就会撞 FK 报错。
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::CloseSession {
+                session_id: session_id.to_string(),
+            });
+        }
         match store.delete_session(session_id) {
             Ok(_) => {
                 if self.active_session.as_deref() == Some(session_id) {
@@ -408,6 +516,328 @@ impl WorkbenchView {
                 cx.notify();
             }
             Err(error) => tracing::warn!(%error, "删除会话失败"),
+        }
+    }
+
+    // ===== 引擎：事件泵 / 发送 / 审批 / 历史 =====
+
+    /// 每 16ms 拉一次引擎事件，把这一批合并成一次重绘。
+    fn ensure_engine_pump(&mut self, cx: &mut Context<Self>) {
+        if self.engine_pump.is_some() {
+            return;
+        }
+        let engine = self.engine.clone();
+        self.engine_pump = Some(cx.spawn(async move |this, cx| loop {
+            let batch = {
+                let mut guard = engine.borrow_mut();
+                let Some(handle) = guard.as_mut() else {
+                    break;
+                };
+                let mut batch = Vec::new();
+                while let Some(event) = handle.poll() {
+                    batch.push(event);
+                }
+                batch
+            };
+            if batch.is_empty() {
+                cx.background_executor().timer(ENGINE_POLL_INTERVAL).await;
+                continue;
+            }
+            if this
+                .update(cx, |view, cx| view.apply_engine_events(batch, cx))
+                .is_err()
+            {
+                break;
+            }
+        }));
+    }
+
+    fn apply_engine_events(&mut self, events: Vec<EngineEvent>, cx: &mut Context<Self>) {
+        let mut reload = false;
+        for event in events {
+            match event {
+                EngineEvent::Agents { agents } => {
+                    self.agents = agents;
+                    // 探测出本机已装 Agent 且用户还没选过时，默认选中第一个可用的。
+                    let chosen = self
+                        .app_state
+                        .read(cx)
+                        .workbench()
+                        .composer_agent_id
+                        .clone()
+                        .filter(|id| !id.is_empty());
+                    if chosen.is_none() {
+                        if let Some(agent) = self.agents.iter().find(|agent| agent.installed) {
+                            let id = agent.id.clone();
+                            self.set_composer_pref(cx, |settings| {
+                                settings.composer_agent_id = Some(id);
+                            });
+                        }
+                    }
+                }
+                EngineEvent::Options {
+                    session_id,
+                    models,
+                    modes,
+                } => {
+                    self.options
+                        .insert(session_id, SessionOptions { models, modes });
+                }
+                EngineEvent::Status {
+                    session_id,
+                    status,
+                    error,
+                } => {
+                    self.statuses.insert(session_id.clone(), status);
+                    let chat = self.chats.entry(session_id).or_default();
+                    chat.status = status;
+                    chat.error = error;
+                    reload = true;
+                }
+                EngineEvent::Ready {
+                    session_id,
+                    acp_session_id,
+                    // 续接降级时引擎自己会发 Notice，这里不再重复提示。
+                    resumed: _,
+                } => {
+                    if let Some(store) = self.store.as_ref() {
+                        if let Err(error) = store.set_acp_session(&session_id, &acp_session_id) {
+                            tracing::warn!(%error, "记录 Agent 会话 id 失败");
+                        }
+                    }
+                }
+                EngineEvent::Delta {
+                    session_id,
+                    thought,
+                    text,
+                } => {
+                    self.chats
+                        .entry(session_id)
+                        .or_default()
+                        .delta(thought, &text);
+                }
+                EngineEvent::Tool { session_id, tool } => {
+                    self.chats.entry(session_id).or_default().tool(tool);
+                }
+                EngineEvent::Permission {
+                    session_id,
+                    permission,
+                } => {
+                    self.statuses
+                        .insert(session_id.clone(), SessionStatus::WaitingApproval);
+                    let chat = self.chats.entry(session_id).or_default();
+                    chat.status = SessionStatus::WaitingApproval;
+                    chat.permission(permission);
+                    reload = true;
+                }
+                EngineEvent::PermissionResolved {
+                    session_id,
+                    request_id,
+                } => {
+                    if let Some(chat) = self.chats.get_mut(&session_id) {
+                        chat.permission_resolved(&request_id);
+                    }
+                }
+                EngineEvent::TurnFinished {
+                    session_id,
+                    usage,
+                    duration_ms,
+                    ..
+                } => {
+                    if let Some(chat) = self.chats.get_mut(&session_id) {
+                        chat.finished(usage, duration_ms);
+                    }
+                }
+                EngineEvent::History {
+                    session_id,
+                    messages,
+                } => {
+                    self.chats.entry(session_id).or_default().history(messages);
+                }
+                EngineEvent::Mode {
+                    session_id,
+                    mode_id,
+                } => {
+                    if let Some(chat) = self.chats.get_mut(&session_id) {
+                        chat.mode = Some(mode_id);
+                    }
+                }
+                EngineEvent::Notice {
+                    session_id,
+                    message,
+                } => {
+                    if let Some(chat) = self.chats.get_mut(&session_id) {
+                        chat.notice(message);
+                    }
+                }
+                EngineEvent::Error {
+                    session_id,
+                    message,
+                } => {
+                    if session_id.is_empty() {
+                        self.engine_error = Some(message);
+                    } else if let Some(chat) = self.chats.get_mut(&session_id) {
+                        chat.notice(message);
+                    }
+                }
+                // 计划与斜杠命令暂不进对话流（Agent 侧已把它们体现在工具卡里）。
+                EngineEvent::Plan { .. } | EngineEvent::Commands { .. } => {}
+            }
+        }
+        if reload {
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+
+    /// 当前 Composer 选中的 Agent：显式选择 > 第一个可用预设。
+    fn composer_agent_id(&self, cx: &App) -> String {
+        let selected = self
+            .app_state
+            .read(cx)
+            .workbench()
+            .composer_agent_id
+            .clone();
+        selected
+            .filter(|id| self.agents.iter().any(|agent| &agent.id == id))
+            .or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|agent| agent.installed)
+                    .map(|agent| agent.id.clone())
+            })
+            .or_else(|| self.agents.first().map(|agent| agent.id.clone()))
+            .unwrap_or_else(|| "claude-code".to_string())
+    }
+
+    fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_send = false;
+        let text = self.composer.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let (Some(session), Some(workspace)) =
+            (self.active_session().cloned(), self.workspace_cwd())
+        else {
+            return;
+        };
+        // 运行中按 Enter 直接忽略：不吞输入、不产生幻影用户消息。
+        if matches!(
+            self.statuses.get(&session.id),
+            Some(SessionStatus::Running | SessionStatus::WaitingApproval)
+        ) {
+            return;
+        };
+        let settings = self.app_state.read(cx).workbench().clone();
+        let key = SessionKey {
+            session_id: session.id.clone(),
+            workspace,
+            agent_id: self.composer_agent_id(cx),
+            acp_session_id: session.acp_session_id.clone(),
+            model: settings.composer_model.clone(),
+            mode: settings.composer_mode.clone(),
+        };
+        if self.engine.borrow().is_none() {
+            return;
+        }
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::SendPrompt {
+                session: key,
+                text: text.clone(),
+            });
+        }
+        self.composer
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        let chat = self.chats.entry(session.id.clone()).or_default();
+        chat.push_user(text);
+        chat.error = None;
+        chat.status = SessionStatus::Running;
+        self.statuses.insert(session.id, SessionStatus::Running);
+        cx.notify();
+    }
+
+    fn cancel_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::CancelTurn { session_id });
+        }
+        cx.notify();
+    }
+
+    fn respond_permission(&mut self, request_id: RpcId, option_id: String, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::RespondPermission {
+                session_id: session_id.clone(),
+                request_id: request_id.clone(),
+                option_id,
+            });
+        }
+        if let Some(chat) = self.chats.get_mut(&session_id) {
+            chat.permission_resolved(&request_id);
+        }
+        cx.notify();
+    }
+
+    /// 展开/收起某张工具卡（折叠状态按块下标存在会话里）。
+    fn toggle_tool_at(&mut self, index: usize) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        if let Some(chat) = self.chats.get_mut(&session_id) {
+            chat.toggle_tool_at(index);
+        }
+    }
+
+    /// 展开/收起某段思考。
+    fn toggle_thinking_at(&mut self, index: usize) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        if let Some(chat) = self.chats.get_mut(&session_id) {
+            chat.toggle_thinking_at(index);
+        }
+    }
+
+    /// 切到某个会话时按需从 `agents-db` 取一次历史。
+    ///
+    /// 渲染会反复调用，所以按会话去重：请求发出后就不再发，直到历史回来
+    /// （`ChatState::history` 把 `loaded` 置位）。
+    fn load_active_history(&mut self, _cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        if self.chats.get(&session_id).is_some_and(|chat| chat.loaded)
+            || self.history_requested.contains(&session_id)
+        {
+            return;
+        }
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            self.history_requested.insert(session_id.clone());
+            handle.send(EngineCmd::LoadHistory { session_id });
+        }
+    }
+
+    fn set_composer_pref(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut WorkbenchSettings),
+    ) {
+        let mut settings = self.app_state.read(cx).workbench().clone();
+        update(&mut settings);
+        self.app_state
+            .update(cx, |state, cx| state.set_workbench(settings, cx));
+        cx.notify();
+    }
+
+    /// 退出时同步关闭全部 ACP 子进程（幂等：`main.rs` 的退出钩子也会调一次）。
+    pub(crate) fn shutdown_engine(&self) {
+        if let Some(handle) = self.engine.borrow_mut().take() {
+            handle.shutdown_all();
         }
     }
 
@@ -775,6 +1205,14 @@ impl WorkbenchView {
             .into_any_element()
     }
 
+    /// 会话的实时状态：内存里的运行态优先于数据库快照。
+    fn session_status(&self, session: &Session) -> SessionStatus {
+        self.statuses
+            .get(&session.id)
+            .copied()
+            .unwrap_or(session.status)
+    }
+
     fn render_session_row(
         &self,
         weak: &WeakEntity<Self>,
@@ -784,10 +1222,12 @@ impl WorkbenchView {
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().accent;
+        let warning = cx.theme().warning;
         let danger = cx.theme().danger;
-        let dot = match session.status {
+        let dot = match self.session_status(session) {
             SessionStatus::Idle => muted,
-            SessionStatus::Running | SessionStatus::WaitingApproval => accent,
+            SessionStatus::Running => accent,
+            SessionStatus::WaitingApproval => warning,
             SessionStatus::Error => danger,
         };
         let selected = self.active_session.as_deref() == Some(session.id.as_str());
@@ -972,6 +1412,16 @@ impl WorkbenchView {
             (Some(node), None) => node.workspace.name.clone(),
             _ => "工作台".to_string(),
         };
+        let status = self
+            .active_session()
+            .map(|session| self.session_status(session))
+            .unwrap_or(SessionStatus::Idle);
+        let dot = match status {
+            SessionStatus::Idle => muted,
+            SessionStatus::Running => cx.theme().accent,
+            SessionStatus::WaitingApproval => cx.theme().warning,
+            SessionStatus::Error => cx.theme().danger,
+        };
         let weak = cx.entity().downgrade();
         let new_session = {
             let weak = weak.clone();
@@ -1003,21 +1453,39 @@ impl WorkbenchView {
             .gap_2()
             .items_center()
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child(title),
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_shrink_0().size(px(6.)).rounded(px(999.)).bg(dot))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(title),
+                    ),
             )
             .child(new_session)
             .child(terminal)
             .into_any_element()
     }
 
-    fn render_main_body(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
+    fn render_main_body(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // `Enter` 的发送事件在输入框回调里拿不到窗口：这里补一次。
+        // 放到渲染之后再发，避免在渲染中改另一个实体（输入框）的值。
+        if self.pending_send {
+            self.pending_send = false;
+            cx.defer_in(window, |this, window, cx| this.send_prompt(window, cx));
+        }
         let Some(node) = self.active_node() else {
             let weak = weak.clone();
             return centered_empty(
@@ -1037,13 +1505,13 @@ impl WorkbenchView {
                 cx,
             );
         };
-
-        let Some(session) = self.active_session() else {
+        let workspace_path = node.workspace.root_path.clone();
+        let Some(session_id) = self.active_session.clone() else {
             let weak = weak.clone();
             let workspace_id = node.workspace.id.clone();
             return centered_empty(
                 "还没有会话",
-                "为这个工作区新建一个会话，准备接入流式对话。",
+                "为这个工作区新建一个会话，交给本地 Agent 执行。",
                 Some((
                     "wb-body-new",
                     "新建会话",
@@ -1061,39 +1529,380 @@ impl WorkbenchView {
             );
         };
 
-        let workspace_path = node.workspace.root_path.clone();
-        let session_title = session.title.clone();
-        let weak = weak.clone();
+        self.load_active_history(cx);
+        let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
+        let approvals = self.render_approvals(weak, &session_id, cx);
+        let composer = self.render_composer(weak, &session_id, cx);
         v_flex()
-            .id("wb-session-body")
+            .id("wb-chat")
             .size_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .px_6()
+            .min_h_0()
+            .child(transcript)
+            .child(approvals)
+            .child(composer)
+            .into_any_element()
+    }
+
+    /// 对话流：贴底滚动 + 用户消息 / 助手正文 / 工具卡 / 提示。
+    fn render_transcript(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        workspace_path: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = palette_from_app(cx);
+        // 历史还没到（`chats` 里没有这条会话）与历史为空走同一个空态：
+        // 否则 `History` 到达前的那几帧会闪成一片纯白。
+        if !self
+            .chats
+            .get(session_id)
+            .is_some_and(|chat| !chat.blocks.is_empty())
+        {
+            let muted = cx.theme().muted_foreground;
+            return v_flex()
+                .id("wb-chat-empty")
+                .flex_1()
+                .min_h_0()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px(px(24.))
+                .child(div().text_size(px(13.)).child("开始一段对话"))
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .child(workspace_path.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .child("输入一条指令，Agent 会在当前工作区里执行。"),
+                )
+                .into_any_element();
+        }
+
+        let Some(chat) = self.chats.get_mut(session_id) else {
+            return div().flex_1().min_h_0().into_any_element();
+        };
+        // 贴底策略：内容变高不算用户上滚，偏移真的往上走了才暂停。
+        let offset = f32::from(chat.scroll.offset().y);
+        let max = f32::from(chat.scroll.max_offset().y);
+        if offset < chat.last_offset - 1.0 {
+            chat.stick = false;
+        }
+        if max > 0.0 && (max + offset).abs() <= 4.0 {
+            chat.stick = true;
+        }
+        if chat.stick && max > 0.0 {
+            chat.scroll.scroll_to_bottom();
+            chat.last_offset = -max;
+        } else {
+            chat.last_offset = offset;
+        }
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(chat.blocks.len());
+        for (index, block) in chat.blocks.iter().enumerate() {
+            rows.push(render_block(weak, index, block, &palette, cx));
+        }
+        let scroll = chat.scroll.clone();
+        v_flex()
+            .id(SharedString::from(format!("wb-transcript-{session_id}")))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(18.))
+            .py(px(14.))
+            .gap(px(10.))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// 内联审批：紧贴 Composer 上方，点击即回写并消失。
+    fn render_approvals(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(chat) = self.chats.get(session_id) else {
+            return div().into_any_element();
+        };
+        if chat.permissions.is_empty() {
+            return div().into_any_element();
+        }
+        let warning = cx.theme().warning;
+        let danger = cx.theme().danger;
+        let success = cx.theme().success;
+        let muted = cx.theme().muted_foreground;
+        let surface = cx.theme().muted.alpha(0.45);
+        let border = warning.alpha(0.45);
+        let mono = cx.theme().mono_font_family.clone();
+        let pending: Vec<PermissionView> = chat.permissions.iter().cloned().collect();
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(pending.len());
+        for permission in pending {
+            let mut body = v_flex().w_full().gap_2();
+            if let Some(command) = permission.command.clone() {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .rounded(px(5.))
+                        .bg(surface)
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.))
+                        .child(command),
+                );
+            }
+            for path in &permission.paths {
+                body = body.child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .child(path.clone()),
+                );
+            }
+            for diff in &permission.diffs {
+                body = body.child(render_diff(diff, &danger, &success, &muted, &mono));
+            }
+            let mut options = h_flex().w_full().gap_1().flex_wrap();
+            for option in &permission.options {
+                let weak = weak.clone();
+                let request_id = permission.request_id.clone();
+                let option_id = option.option_id.clone();
+                // 作用域标签由引擎归一化（本次 / 本会话 / 始终），空串表示不标。
+                let label = if option.scope.is_empty() {
+                    option.name.clone()
+                } else {
+                    format!("{} · {}", option.name, option.scope)
+                };
+                let button = Button::new(SharedString::from(format!(
+                    "wb-perm-{}-{}",
+                    request_id, option_id
+                )))
+                .small()
+                .label(label);
+                let button = if option.allow {
+                    button.primary()
+                } else {
+                    button
+                };
+                options = options.child(button.on_click(move |_, _, cx| {
+                    let request_id = request_id.clone();
+                    let option_id = option_id.clone();
+                    let _ = weak.update(cx, |view, cx| {
+                        view.respond_permission(request_id, option_id, cx)
+                    });
+                }));
+            }
+            let queue = permission.queue;
+            cards.push(
+                v_flex()
+                    .id(SharedString::from(format!(
+                        "wb-perm-card-{}",
+                        permission.request_id
+                    )))
+                    .w_full()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(warning.alpha(0.07))
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::Shield)
+                                    .with_size(px(13.))
+                                    .text_color(warning),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .child(permission.title.clone()),
+                            )
+                            .when(queue > 1, |element| {
+                                element.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(muted)
+                                        .child(format!("还有 {queue} 个待审批")),
+                                )
+                            }),
+                    )
+                    .child(body)
+                    .child(options)
+                    .into_any_element(),
+            );
+        }
+        v_flex()
+            .id("wb-approvals")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(18.))
+            .pb(px(6.))
+            .gap_2()
+            .children(cards)
+            .into_any_element()
+    }
+
+    /// 沉底一体化 Composer：多行输入 + 紧凑控制条。
+    fn render_composer(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (primary, border, surface) = {
+            let theme = cx.theme();
+            (theme.primary, theme.border, theme.muted)
+        };
+        let border_color = if self.composer_focused {
+            primary.alpha(0.55)
+        } else {
+            border.alpha(0.6)
+        };
+        let running = self
+            .chats
+            .get(session_id)
+            .is_some_and(|chat| chat.is_running());
+        let options = self.options.get(session_id).cloned().unwrap_or_default();
+        let agents = self.agents.clone();
+        let selected = self.composer_agent_id(cx);
+        let settings = self.app_state.read(cx).workbench().clone();
+        let agent_label = agents
+            .iter()
+            .find(|agent| agent.id == selected)
+            .map(|agent| agent.name.clone())
+            .unwrap_or_else(|| "选择 Agent".to_string());
+        let model_label = settings
+            .composer_model
+            .clone()
+            .unwrap_or_else(|| "默认模型".to_string());
+        let mode_label = settings
+            .composer_mode
+            .clone()
+            .unwrap_or_else(|| "默认模式".to_string());
+
+        let weak_agent = weak.clone();
+        let selected_id = selected.clone();
+        let agent_button = Button::new("wb-composer-agent")
+            .ghost()
+            .small()
+            .label(agent_label)
+            .icon(Icon::new(gpui_kit::assets::IconName::Sparkles).size_3())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                agents.iter().fold(menu, |menu, agent| {
+                    let weak = weak_agent.clone();
+                    let id = agent.id.clone();
+                    let checked = agent.id == selected_id;
+                    let label = if agent.installed {
+                        agent.name.clone()
+                    } else {
+                        format!("{}（未安装）", agent.name)
+                    };
+                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                        move |_, _, cx| {
+                            let id = id.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.set_composer_pref(cx, |settings| {
+                                    settings.composer_agent_id = Some(id);
+                                });
+                            });
+                        },
+                    ))
+                })
+            });
+
+        let action = if running {
+            let weak = weak.clone();
+            Button::new("wb-composer-stop")
+                .danger()
+                .small()
+                .label("停止")
+                .icon(Icon::new(gpui_kit::assets::IconName::Square).size_3())
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| view.cancel_turn(cx));
+                })
+                .into_any_element()
+        } else {
+            let weak = weak.clone();
+            Button::new("wb-composer-send")
+                .primary()
+                .small()
+                .label("发送")
+                .icon(Icon::new(gpui_kit::assets::IconName::ArrowUp).size_3())
+                .on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.send_prompt(window, cx));
+                })
+                .into_any_element()
+        };
+
+        v_flex()
+            .id("wb-composer")
+            .flex_shrink_0()
+            .w_full()
+            .px(px(18.))
+            .pt(px(4.))
+            .pb(px(12.))
             .child(
-                div()
-                    .text_size(px(16.))
-                    .font_semibold()
-                    .text_center()
-                    .child(session_title),
-            )
-            .child(
-                div()
-                    .max_w(px(520.))
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .child(workspace_path),
-            )
-            .child(
-                Button::new("wb-open-terminal")
-                    .small()
-                    .label("打开底部终端")
-                    .icon(Icon::new(gpui_kit::assets::IconName::Terminal).size_4())
-                    .on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |view, cx| view.toggle_terminal(window, cx));
-                    }),
+                v_flex()
+                    .w_full()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(surface.alpha(0.30))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .gap_1()
+                    .child(
+                        Textarea::new(&self.composer)
+                            .h(px(52.))
+                            .bordered(false)
+                            .appearance(false)
+                            .accessibility_id("wb-composer-input"),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .child(agent_button)
+                            .child(choice_menu(
+                                "wb-composer-model",
+                                model_label,
+                                options.models.clone(),
+                                settings.composer_model.clone(),
+                                weak.clone(),
+                                |settings, value| settings.composer_model = value,
+                            ))
+                            .child(choice_menu(
+                                "wb-composer-mode",
+                                mode_label,
+                                options.modes.clone(),
+                                settings.composer_mode.clone(),
+                                weak.clone(),
+                                |settings, value| settings.composer_mode = value,
+                            ))
+                            .child(div().flex_1())
+                            .child(action),
+                    ),
             )
             .into_any_element()
     }
@@ -1405,14 +2214,442 @@ impl WorkbenchView {
     }
 }
 
+/// 一块对话流内容 → 元素。
+///
+/// 折叠状态留在 [`ChatState`] 里（按块下标），这里只负责画和把点击转成一次
+/// `update`，所以流式重绘不会丢掉用户展开的那几张卡。
+fn render_block(
+    weak: &WeakEntity<WorkbenchView>,
+    index: usize,
+    block: &Block,
+    palette: &TokenPalette,
+    cx: &mut Context<WorkbenchView>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let mono = theme.mono_font_family.clone();
+    match block {
+        Block::User { text } => {
+            let copy_text = text.clone();
+            h_flex()
+                .w_full()
+                .justify_end()
+                .child(
+                    v_flex()
+                        .max_w(px(600.))
+                        .rounded(px(9.))
+                        .bg(theme.muted.alpha(0.40))
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(20.))
+                                .child(text.clone()),
+                        )
+                        .child(
+                            h_flex().w_full().justify_end().child(
+                                div()
+                                    .id(SharedString::from(format!("wb-copy-{index}")))
+                                    .text_size(px(10.))
+                                    .text_color(muted)
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(theme.foreground))
+                                    .on_click(move |_, _, cx: &mut App| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
+                                    })
+                                    .child("复制"),
+                            ),
+                        ),
+                )
+                .into_any_element()
+        }
+        Block::Assistant(assistant) => {
+            let mut column = v_flex().w_full().gap_2();
+            if !assistant.thinking.is_empty() {
+                let open = assistant.thinking_open;
+                let caret = if open {
+                    gpui_kit::assets::IconName::ChevronDown
+                } else {
+                    gpui_kit::assets::IconName::ChevronRight
+                };
+                let label = if assistant.streaming {
+                    "思考中…".to_string()
+                } else if assistant.duration_ms > 0 {
+                    format!("思考 · {:.1}s", assistant.duration_ms as f64 / 1000.0)
+                } else {
+                    "思考".to_string()
+                };
+                let weak_toggle = weak.clone();
+                let mut thinking = v_flex().w_full().gap_1().child(
+                    h_flex()
+                        .id(SharedString::from(format!("wb-think-{index}")))
+                        .w_full()
+                        .gap_1()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .on_click(move |_, _, cx: &mut App| {
+                            let _ = weak_toggle.update(cx, |view, cx| {
+                                view.toggle_thinking_at(index);
+                                cx.notify();
+                            });
+                        })
+                        .child(Icon::new(caret).with_size(px(11.)).text_color(muted))
+                        .child(label),
+                );
+                if open {
+                    thinking = thinking.child(
+                        div()
+                            .w_full()
+                            .pl_4()
+                            .text_size(px(12.))
+                            .line_height(px(19.))
+                            .text_color(muted)
+                            .child(assistant.thinking.clone()),
+                    );
+                }
+                column = column.child(thinking);
+            }
+            if !assistant.text.is_empty() {
+                column = column.child(
+                    div()
+                        .w_full()
+                        .child(render_markdown_readonly(&assistant.text, palette)),
+                );
+            }
+            if let Some(usage) = assistant.usage.as_ref() {
+                let mut parts = vec![
+                    format!("输入 {}", usage.input_tokens),
+                    format!("输出 {}", usage.output_tokens),
+                ];
+                if usage.cache_read_tokens > 0 {
+                    parts.push(format!("缓存读 {}", usage.cache_read_tokens));
+                }
+                if assistant.duration_ms > 0 {
+                    parts.push(format!("{:.1}s", assistant.duration_ms as f64 / 1000.0));
+                }
+                column = column.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(muted)
+                        .child(parts.join(" · ")),
+                );
+            }
+            column.into_any_element()
+        }
+        Block::Tool { view, expanded } => {
+            let status_color = match view.status.as_str() {
+                "completed" => theme.success,
+                "failed" => theme.danger,
+                _ => theme.primary,
+            };
+            let caret = if *expanded {
+                gpui_kit::assets::IconName::ChevronDown
+            } else {
+                gpui_kit::assets::IconName::ChevronRight
+            };
+            let weak_toggle = weak.clone();
+            let mut card = v_flex()
+                .id(SharedString::from(format!("wb-tool-{}-{index}", view.id)))
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border.alpha(0.7))
+                .bg(theme.muted.alpha(0.18))
+                .px_2()
+                .py_1()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("wb-tool-head-{index}")))
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx: &mut App| {
+                            let _ = weak_toggle.update(cx, |view, cx| {
+                                view.toggle_tool_at(index);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(tool_icon(&view.kind))
+                                .with_size(px(12.))
+                                .text_color(muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .child(view.title.clone()),
+                        )
+                        .when_some(view.duration_ms, |element, ms| {
+                            element.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(muted)
+                                    .child(format!("{:.1}s", ms as f64 / 1000.0)),
+                            )
+                        })
+                        .child(div().size(px(6.)).rounded_full().bg(status_color))
+                        .child(Icon::new(caret).with_size(px(11.)).text_color(muted)),
+                );
+            if *expanded {
+                let mut details = v_flex().w_full().gap_1();
+                for path in &view.locations {
+                    details = details.child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(muted)
+                            .child(path.clone()),
+                    );
+                }
+                if let Some(input) = view.input.as_ref() {
+                    details =
+                        details.child(preview_block("入参", input, &mono, muted, theme.muted));
+                }
+                if let Some(output) = view.output.as_ref() {
+                    details =
+                        details.child(preview_block("输出", output, &mono, muted, theme.muted));
+                }
+                if !view.content.is_empty() {
+                    details = details.child(preview_block(
+                        "内容",
+                        &view.content,
+                        &mono,
+                        muted,
+                        theme.muted,
+                    ));
+                }
+                for diff in &view.diffs {
+                    details = details.child(render_diff(
+                        diff,
+                        &theme.danger,
+                        &theme.success,
+                        &muted,
+                        &mono,
+                    ));
+                }
+                card = card.child(details);
+            }
+            card.into_any_element()
+        }
+        Block::Notice { text } => h_flex()
+            .w_full()
+            .gap_1()
+            .items_start()
+            .child(
+                Icon::new(gpui_kit::assets::IconName::Info)
+                    .with_size(px(11.))
+                    .text_color(muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(text.clone()),
+            )
+            .into_any_element(),
+    }
+}
+
+/// 工具类别 → 图标（`agents_acp::ToolKind::as_str` 的稳定值）。
+fn tool_icon(kind: &str) -> gpui_kit::assets::IconName {
+    use gpui_kit::assets::IconName;
+    match kind {
+        "execute" => IconName::Terminal,
+        "edit" | "delete" | "move" => IconName::Pencil,
+        "search" => IconName::Search,
+        "fetch" => IconName::Globe,
+        "read" => IconName::FileText,
+        "think" => IconName::Brain,
+        _ => IconName::Wrench,
+    }
+}
+
+/// 单侧预览块：标题 + 等宽正文，超过 [`TOOL_PREVIEW_LINES`] 行只留前几行。
+fn preview_block(
+    label: &str,
+    text: &str,
+    mono: &SharedString,
+    muted: Hsla,
+    surface: Hsla,
+) -> AnyElement {
+    let lines: Vec<&str> = text.lines().collect();
+    let shown = lines.len().min(TOOL_PREVIEW_LINES);
+    let mut body = String::new();
+    for line in lines.iter().take(shown) {
+        body.push_str(line);
+        body.push('\n');
+    }
+    if lines.len() > shown {
+        body.push_str(&format!("…（还有 {} 行）", lines.len() - shown));
+    }
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(muted)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .w_full()
+                .rounded(px(5.))
+                .bg(surface.alpha(0.35))
+                .px_2()
+                .py_1()
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .font_family(mono.clone())
+                .child(body.trim_end().to_string()),
+        )
+        .into_any_element()
+}
+
+/// Diff 预览：旧行按删除色、新行按新增色，各自只留前几行。
+fn render_diff(
+    diff: &melody_engine::ToolDiff,
+    danger: &Hsla,
+    success: &Hsla,
+    muted: &Hsla,
+    mono: &SharedString,
+) -> AnyElement {
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(TOOL_PREVIEW_LINES * 2 + 1);
+    rows.push(
+        div()
+            .w_full()
+            .truncate()
+            .text_size(px(10.))
+            .text_color(*muted)
+            .child(diff.path.clone())
+            .into_any_element(),
+    );
+    let mut clipped = 0;
+    for line in diff.old.lines() {
+        if rows.len() > TOOL_PREVIEW_LINES {
+            clipped += 1;
+            continue;
+        }
+        rows.push(diff_line(format!("- {line}"), *danger, mono));
+    }
+    for line in diff.new.lines() {
+        if rows.len() > TOOL_PREVIEW_LINES * 2 {
+            clipped += 1;
+            continue;
+        }
+        rows.push(diff_line(format!("+ {line}"), *success, mono));
+    }
+    if clipped > 0 {
+        rows.push(
+            div()
+                .text_size(px(10.))
+                .text_color(*muted)
+                .child(format!("…（还有 {clipped} 行）"))
+                .into_any_element(),
+        );
+    }
+    v_flex()
+        .w_full()
+        .rounded(px(5.))
+        .bg(muted.alpha(0.14))
+        .px_2()
+        .py_1()
+        .gap(px(1.))
+        .children(rows)
+        .into_any_element()
+}
+
+/// Diff 的一行。
+fn diff_line(text: String, color: Hsla, mono: &SharedString) -> AnyElement {
+    div()
+        .w_full()
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .font_family(mono.clone())
+        .text_color(color.alpha(0.95))
+        .child(text)
+        .into_any_element()
+}
+
+/// 一个会话的模型 / 模式候选。
+#[derive(Clone, Default)]
+struct SessionOptions {
+    models: Vec<SessionChoice>,
+    modes: Vec<SessionChoice>,
+}
+
+/// Composer 控制条上的选择器胶囊：点开列出 Agent 自报的候选，选中即落设置。
+///
+/// 候选取自 `session/new` / `session/load` 的响应，引擎不猜；空列表时只剩
+/// 「默认」一项，等价于让 Agent 自己决定。
+fn choice_menu(
+    id: &'static str,
+    label: String,
+    choices: Vec<SessionChoice>,
+    current: Option<String>,
+    weak: WeakEntity<WorkbenchView>,
+    apply: fn(&mut WorkbenchSettings, Option<String>),
+) -> AnyElement {
+    Button::new(id)
+        .ghost()
+        .small()
+        .label(label)
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            let menu = menu.item(
+                PopupMenuItem::new("默认")
+                    .checked(current.is_none())
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.set_composer_pref(cx, |settings| apply(settings, None));
+                            });
+                        }
+                    }),
+            );
+            choices.iter().fold(menu, |menu, choice| {
+                let weak = weak.clone();
+                let value = choice.id.clone();
+                let checked = current.as_deref() == Some(choice.id.as_str());
+                menu.item(
+                    PopupMenuItem::new(choice.name.clone())
+                        .checked(checked)
+                        .on_click(move |_, _, cx| {
+                            let value = value.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.set_composer_pref(cx, |settings| apply(settings, Some(value)));
+                            });
+                        }),
+                )
+            })
+        })
+        .into_any_element()
+}
+
 impl Drop for WorkbenchView {
     fn drop(&mut self) {
+        // 视图先走一步时也要把 Agent 子进程收干净，不留孤儿。
+        self.shutdown_engine();
         self.shutdown_terminals();
     }
 }
 
 impl Render for WorkbenchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
 
         if !cx.has_active_drag() {
@@ -1420,7 +2657,7 @@ impl Render for WorkbenchView {
         }
 
         let header = self.render_main_header(cx);
-        let body = self.render_main_body(&weak, cx);
+        let body = self.render_main_body(&weak, window, cx);
         let drawer = self.render_terminal_drawer(&weak, cx);
 
         v_flex()

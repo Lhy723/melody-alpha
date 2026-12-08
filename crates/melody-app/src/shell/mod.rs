@@ -649,8 +649,11 @@ impl ShellView {
     /// 退出前回收工作台的全部 PTY：工作台实体不一定在主窗口销毁前析构，
     /// 显式收一次才能保证不留下孤儿 shell / 前台作业。
     pub fn shutdown_workbench_terminals(&self, cx: &mut App) {
-        self.workbench_view
-            .update(cx, |view, _| view.shutdown_terminals());
+        self.workbench_view.update(cx, |view, _| {
+            // ACP 子进程和 PTY 一起收：任一漏掉都会在退出后留下孤儿。
+            view.shutdown_engine();
+            view.shutdown_terminals();
+        });
     }
 
     /// 已启用插件的快照（Icon Rail / 侧栏 / 命令面板共用一份顺序）。

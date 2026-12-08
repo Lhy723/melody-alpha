@@ -4007,6 +4007,7 @@ dependencies = [
  "gpui-kit",
  "gpui-tray",
  "melody-core",
+ "melody-engine",
  "melody-plugin-api",
  "melody-plugin-host",
  "melody-pty",
@@ -4034,6 +4035,19 @@ dependencies = [
  "ureq",
  "velopack",
  "zip 2.6.1",
+]
+
+[[package]]
+name = "melody-engine"
+version = "0.1.0"
+dependencies = [
+ "agents-acp",
+ "agents-db",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

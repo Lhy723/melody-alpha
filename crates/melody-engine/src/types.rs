@@ -1,0 +1,570 @@
+//! 引擎对外的命令、事件与视图数据。
+//!
+//! 视图结构刻意保持「可直接渲染」：工具卡片、审批卡片、计划条目都已经是扁平化、
+//! 带字符串枚举的形态，UI 不需要再理解 ACP 协议细节，也不需要跨线程持有原始 JSON。
+
+use std::path::PathBuf;
+
+use agents_acp::{
+    PermissionOption, PermissionOptionKind, PermissionRequest, RpcId, ToolCall, ToolCallContent,
+    ToolCallUpdate, Usage,
+};
+use agents_db::SessionStatus;
+use serde::{Deserialize, Serialize};
+
+/// 单段预览（工具入参/输出、diff 单侧）的最大字符数。
+///
+/// ACP 的 `rawInput` / `rawOutput` 经常带上整个文件内容，原样塞进 UI 会把一帧的
+/// 布局成本推到几十毫秒；8 KiB 足够看清一次写文件/一次命令的全部要点。
+pub const PREVIEW_LIMIT: usize = 8 * 1024;
+
+/// 按字符边界截断到 [`PREVIEW_LIMIT`]，超出时补一行说明。
+pub fn cap_preview(text: &str) -> String {
+    if text.len() <= PREVIEW_LIMIT {
+        return text.to_string();
+    }
+    let mut end = PREVIEW_LIMIT;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut capped = String::with_capacity(end + 24);
+    capped.push_str(&text[..end]);
+    capped.push_str("\n…（预览已截断）");
+    capped
+}
+
+fn preview_json(value: &serde_json::Value) -> String {
+    cap_preview(&serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()))
+}
+
+// ── Agent 列表 ─────────────────────────────────────────────────────────────
+
+/// 内置 Agent 预设的可用状态（异步探测结果）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSummary {
+    /// 预设 id（写进 `sessions.agent_id`）。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+    /// 一句话描述。
+    pub description: String,
+    /// 本机是否已安装（PATH 探测）。
+    pub installed: bool,
+    /// 探测到的版本。
+    pub version: Option<String>,
+}
+
+// ── 用量 ───────────────────────────────────────────────────────────────────
+
+/// 一个回合的用量。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    /// 输入 token。
+    pub input_tokens: u64,
+    /// 输出 token。
+    pub output_tokens: u64,
+    /// 命中缓存的输入 token。
+    pub cache_read_tokens: u64,
+    /// 写入缓存的 token。
+    pub cache_write_tokens: u64,
+}
+
+impl TurnUsage {
+    /// 是否完全没有数据（用来决定要不要渲染脚注）。
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0
+    }
+}
+
+impl From<Usage> for TurnUsage {
+    fn from(usage: Usage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+        }
+    }
+}
+
+// ── 工具调用卡片 ───────────────────────────────────────────────────────────
+
+/// 工具调用附带的文件 diff（原始两侧文本，渲染时再算增删行）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDiff {
+    /// 文件路径。
+    pub path: String,
+    /// 旧文本（新建文件时为空串）。
+    pub old: String,
+    /// 新文本。
+    pub new: String,
+}
+
+/// 一张工具调用卡片的完整数据。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallView {
+    /// ACP 工具调用 id。
+    pub id: String,
+    /// 标题（Agent 生成）。
+    pub title: String,
+    /// 类别（[`agents_acp::ToolKind::as_str`] 的稳定值）。
+    pub kind: String,
+    /// 状态（`pending` / `in_progress` / `completed` / `failed`）。
+    pub status: String,
+    /// 文本内容块预览。
+    pub content: String,
+    /// 完整入参预览。
+    pub input: Option<String>,
+    /// 完整输出预览。
+    pub output: Option<String>,
+    /// 文件 diff。
+    pub diffs: Vec<ToolDiff>,
+    /// 涉及位置（`path` 或 `path:line`）。
+    pub locations: Vec<String>,
+    /// 从首次出现到进入终态的耗时（毫秒）。
+    pub duration_ms: Option<u64>,
+}
+
+impl ToolCallView {
+    /// 是否处于终态。
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "failed")
+    }
+}
+
+/// 把一次 `tool_call` 归一化成卡片数据。
+pub(crate) fn tool_view(call: &ToolCall) -> ToolCallView {
+    let mut view = ToolCallView {
+        id: call.tool_call_id.clone(),
+        title: call.title.clone(),
+        kind: call.kind.as_str().to_string(),
+        status: call.status.as_str().to_string(),
+        input: call.raw_input.as_ref().map(preview_json),
+        output: call.raw_output.as_ref().map(preview_json),
+        locations: call
+            .locations
+            .iter()
+            .map(|location| match location.line {
+                Some(line) => format!("{}:{line}", location.path),
+                None => location.path.clone(),
+            })
+            .collect(),
+        ..ToolCallView::default()
+    };
+    apply_content(&mut view, &call.content);
+    view
+}
+
+/// 把 `tool_call_update` 合并进已有卡片；返回是否发生了变化。
+pub(crate) fn apply_tool_update(view: &mut ToolCallView, update: &ToolCallUpdate) -> bool {
+    let mut changed = false;
+    if let Some(title) = update.title.as_ref() {
+        if !title.is_empty() && *title != view.title {
+            view.title = title.clone();
+            changed = true;
+        }
+    }
+    if let Some(status) = update.status.as_ref() {
+        let status = status.as_str().to_string();
+        if status != view.status {
+            view.status = status;
+            changed = true;
+        }
+    }
+    if let Some(content) = update.content.as_ref() {
+        view.content.clear();
+        view.diffs.clear();
+        apply_content(view, content);
+        changed = true;
+    }
+    if let Some(output) = update.raw_output.as_ref() {
+        view.output = Some(preview_json(output));
+        changed = true;
+    }
+    changed
+}
+
+fn apply_content(view: &mut ToolCallView, content: &[ToolCallContent]) {
+    for block in content {
+        match block {
+            ToolCallContent::Content(block) => {
+                if let Some(text) = block.text() {
+                    if !view.content.is_empty() {
+                        view.content.push('\n');
+                    }
+                    view.content.push_str(text);
+                }
+            }
+            ToolCallContent::Diff {
+                path,
+                old_text,
+                new_text,
+            } => view.diffs.push(ToolDiff {
+                path: path.clone(),
+                old: old_text.as_deref().map(cap_preview).unwrap_or_default(),
+                new: cap_preview(new_text),
+            }),
+            ToolCallContent::Terminal { terminal_id } => {
+                view.locations.push(format!("终端 {terminal_id}"));
+            }
+            ToolCallContent::Unknown(_) => {}
+        }
+    }
+    if view.content.len() > PREVIEW_LIMIT {
+        view.content = cap_preview(&view.content);
+    }
+}
+
+// ── 内联审批卡片 ───────────────────────────────────────────────────────────
+
+/// 一个审批选项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionOptionView {
+    /// 回传给 Agent 的 option id。
+    pub option_id: String,
+    /// 展示名（Agent 原文）。
+    pub name: String,
+    /// 作用域标签：本次 / 本会话 / 始终。
+    pub scope: String,
+    /// 是否放行（决定按钮主色/危险色）。
+    pub allow: bool,
+}
+
+/// 一张待审批卡片。
+#[derive(Clone, Debug)]
+pub struct PermissionView {
+    /// 反向请求 id（回写时原样带回）。
+    pub request_id: RpcId,
+    /// 工具标题。
+    pub title: String,
+    /// 工具类别。
+    pub kind: String,
+    /// 待执行的命令（能从入参里读出来时）。
+    pub command: Option<String>,
+    /// 涉及的文件路径。
+    pub paths: Vec<String>,
+    /// diff 摘要。
+    pub diffs: Vec<ToolDiff>,
+    /// 全部选项。
+    pub options: Vec<PermissionOptionView>,
+    /// 队列位置（1 起）。
+    pub queue: usize,
+}
+
+/// 把 ACP 审批请求归一化成卡片数据。
+pub(crate) fn permission_view(
+    request_id: RpcId,
+    request: &PermissionRequest,
+    queue: usize,
+) -> PermissionView {
+    let call = &request.tool_call;
+    let mut paths: Vec<String> = call.locations.iter().map(|l| l.path.clone()).collect();
+    let mut diffs = Vec::new();
+    for block in &call.content {
+        if let ToolCallContent::Diff {
+            path,
+            old_text,
+            new_text,
+        } = block
+        {
+            if !paths.iter().any(|known| known == path) {
+                paths.push(path.clone());
+            }
+            diffs.push(ToolDiff {
+                path: path.clone(),
+                old: old_text.as_deref().map(cap_preview).unwrap_or_default(),
+                new: cap_preview(new_text),
+            });
+        }
+    }
+    PermissionView {
+        request_id,
+        title: call.title.clone(),
+        kind: call.kind.as_str().to_string(),
+        command: call.raw_input.as_ref().and_then(command_of),
+        paths,
+        diffs,
+        options: request.options.iter().map(option_view).collect(),
+        queue,
+    }
+}
+
+fn option_view(option: &PermissionOption) -> PermissionOptionView {
+    PermissionOptionView {
+        option_id: option.option_id.clone(),
+        name: option.name.clone(),
+        scope: scope_label(&option.kind).to_string(),
+        allow: option.kind.is_allow(),
+    }
+}
+
+/// 作用域标签：一次性放行是「本次」，放行并记住是「本会话」，拒绝并记住是「始终」。
+fn scope_label(kind: &PermissionOptionKind) -> &'static str {
+    match kind {
+        PermissionOptionKind::AllowOnce => "本次",
+        PermissionOptionKind::AllowAlways => "本会话",
+        PermissionOptionKind::RejectOnce => "本次",
+        PermissionOptionKind::RejectAlways => "始终",
+        PermissionOptionKind::Unknown(_) => "",
+    }
+}
+
+/// 从工具入参里读出一条可展示的命令（Codex/Claude 都放在 `command`）。
+fn command_of(input: &serde_json::Value) -> Option<String> {
+    match input.get("command") {
+        Some(serde_json::Value::String(command)) => Some(cap_preview(command)),
+        Some(serde_json::Value::Array(parts)) => {
+            let joined = parts
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!joined.is_empty()).then(|| cap_preview(&joined))
+        }
+        _ => None,
+    }
+}
+
+// ── 计划 / 命令 ────────────────────────────────────────────────────────────
+
+/// 计划条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanEntryView {
+    /// 内容。
+    pub content: String,
+    /// 状态：`pending` / `in_progress` / `completed`。
+    pub status: String,
+}
+
+/// 一个可用斜杠命令。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandView {
+    /// 命令名（不带 `/`）。
+    pub name: String,
+    /// 描述。
+    pub description: String,
+}
+
+// ── 持久化消息 ─────────────────────────────────────────────────────────────
+
+/// 从 `agents-db` 读回的一条消息（渲染历史用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredMessage {
+    /// 主键。
+    pub id: String,
+    /// `user` / `assistant` / `system` / `tool`。
+    pub role: String,
+    /// 正文 Markdown。
+    pub content: String,
+    /// 思考内容。
+    pub thinking: Option<String>,
+    /// 工具调用摘要。
+    pub tools: Vec<ToolCallView>,
+    /// 输入 token。
+    pub input_tokens: u64,
+    /// 输出 token。
+    pub output_tokens: u64,
+    /// 创建时间（毫秒）。
+    pub created_at: i64,
+}
+
+impl StoredMessage {
+    /// 是否是用户消息。
+    pub fn is_user(&self) -> bool {
+        self.role == "user"
+    }
+}
+
+// ── 命令 ───────────────────────────────────────────────────────────────────
+
+/// 发起一个回合所需的会话上下文。
+#[derive(Clone, Debug)]
+pub struct SessionKey {
+    /// melody 会话 id（`sessions.id`）。
+    pub session_id: String,
+    /// 工作区根目录（ACP 的 `cwd`）。
+    pub workspace: PathBuf,
+    /// Agent 预设 id。
+    pub agent_id: String,
+    /// 已存在的 ACP 会话 id（续接历史用）。
+    pub acp_session_id: Option<String>,
+    /// 会话级模型。
+    pub model: Option<String>,
+    /// 会话级模式。
+    pub mode: Option<String>,
+}
+
+/// GPUI 侧发给引擎的命令。
+#[derive(Clone, Debug)]
+pub enum EngineCmd {
+    /// 探测内置 Agent 列表与可用状态。
+    ListAgents,
+    /// 发送一条用户消息（首次会懒启动子进程）。
+    SendPrompt {
+        /// 会话上下文。
+        session: SessionKey,
+        /// 用户输入。
+        text: String,
+    },
+    /// 停止当前回合。
+    CancelTurn {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 彻底关闭一个会话：停回合、杀子进程、丢弃槽。
+    ///
+    /// 会话被删除后调用，避免被删会话的 Agent 继续在后台跑、继续往库里写。
+    CloseSession {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 回写内联审批结果。
+    RespondPermission {
+        /// 会话 id。
+        session_id: String,
+        /// 审批请求 id。
+        request_id: RpcId,
+        /// 选中的 option id。
+        option_id: String,
+    },
+    /// 从数据库读取历史消息。
+    LoadHistory {
+        /// 会话 id。
+        session_id: String,
+    },
+    /// 关闭全部子进程并退出引擎线程。
+    Shutdown,
+}
+
+/// Agent 自报的一个可选项（模型 / 模式）。
+///
+/// 只透传 id 与展示名：支持哪些值是 Agent 的能力，引擎不猜。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionChoice {
+    /// 选项 id（回写给 `session/set_model` / `session/set_mode`）。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+}
+
+// ── 事件 ───────────────────────────────────────────────────────────────────
+
+/// 引擎发给 GPUI 侧的事件。
+#[derive(Clone, Debug)]
+pub enum EngineEvent {
+    /// Agent 列表探测完成。
+    Agents {
+        /// 全部预设及可用状态。
+        agents: Vec<AgentSummary>,
+    },
+    /// ACP 会话就绪（懒启动完成）。
+    Ready {
+        /// 会话 id。
+        session_id: String,
+        /// ACP 会话 id。
+        acp_session_id: String,
+        /// 是否走 `session/load` 续接了历史。
+        resumed: bool,
+    },
+    /// 会话自报的可选模型与模式（握手后一次性给出）。
+    Options {
+        /// 会话 id。
+        session_id: String,
+        /// 可选模型。
+        models: Vec<SessionChoice>,
+        /// 可选模式。
+        modes: Vec<SessionChoice>,
+    },
+    /// 运行状态变化。
+    Status {
+        /// 会话 id。
+        session_id: String,
+        /// 新状态。
+        status: SessionStatus,
+        /// 失败原因（`Error` 状态时）。
+        error: Option<String>,
+    },
+    /// 流式增量。
+    Delta {
+        /// 会话 id。
+        session_id: String,
+        /// 是否是思考内容。
+        thought: bool,
+        /// 增量文本。
+        text: String,
+    },
+    /// 工具卡片新增或更新。
+    Tool {
+        /// 会话 id。
+        session_id: String,
+        /// 完整卡片。
+        tool: ToolCallView,
+    },
+    /// 需要内联审批。
+    Permission {
+        /// 会话 id。
+        session_id: String,
+        /// 审批卡片。
+        permission: PermissionView,
+    },
+    /// 审批已回写。
+    PermissionResolved {
+        /// 会话 id。
+        session_id: String,
+        /// 已处理的请求 id。
+        request_id: RpcId,
+    },
+    /// 计划更新。
+    Plan {
+        /// 会话 id。
+        session_id: String,
+        /// 全部条目。
+        entries: Vec<PlanEntryView>,
+    },
+    /// 模式变化。
+    Mode {
+        /// 会话 id。
+        session_id: String,
+        /// 新模式 id。
+        mode_id: String,
+    },
+    /// 可用命令更新。
+    Commands {
+        /// 会话 id。
+        session_id: String,
+        /// 命令列表。
+        commands: Vec<CommandView>,
+    },
+    /// 回合结束（消息已落库）。
+    TurnFinished {
+        /// 会话 id。
+        session_id: String,
+        /// 用量。
+        usage: TurnUsage,
+        /// 结束原因。
+        stop_reason: String,
+        /// 耗时（毫秒）。
+        duration_ms: u64,
+    },
+    /// 历史消息（切回会话 / 重启恢复 / 回合结束后校准）。
+    History {
+        /// 会话 id。
+        session_id: String,
+        /// 按时间升序的消息。
+        messages: Vec<StoredMessage>,
+    },
+    /// 需要提示用户但不算失败的信息。
+    Notice {
+        /// 会话 id。
+        session_id: String,
+        /// 文案。
+        message: String,
+    },
+    /// 错误。
+    Error {
+        /// 会话 id（引擎启动失败时为空串）。
+        session_id: String,
+        /// 文案。
+        message: String,
+    },
+}

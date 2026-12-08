@@ -21,6 +21,7 @@
 mod distribution;
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -145,6 +146,7 @@ impl AgentPreset {
         let program = self.resolved_program()?;
         let mut command = std::process::Command::new(program);
         command
+            .env("PATH", search_path())
             .args(self.version_probe_args())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -516,6 +518,79 @@ impl AgentRegistry {
     }
 }
 
+/// 探测与启动 Agent 时使用的 `PATH`。
+///
+/// macOS 从 Finder / LaunchServices 启动 `.app` 时，进程继承的 `PATH` 只有
+/// `/usr/bin:/bin:/usr/sbin:/sbin`：`claude` / `codex` / `opencode` 全都
+/// 探测不到，`npx` / `node` 也拉不起来。这里在当前 `PATH` 之后按固定顺序补上
+/// 用户级可执行目录（已存在的条目去重），既保留用户自己配的顺序，又让 GUI
+/// 启动与终端启动看到同一批命令。Windows 不动 `PATH`。
+pub fn search_path() -> OsString {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    if cfg!(windows) {
+        return current;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    augmented_path(
+        &current,
+        home.as_deref(),
+        &default_search_dirs(home.as_deref()),
+    )
+}
+
+/// `search_path` 的纯函数部分：当前值在前、补充分隔在后，整体去重。
+fn augmented_path(current: &OsStr, _home: Option<&Path>, extra: &[PathBuf]) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(current) {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for dir in extra {
+        if !dirs.contains(dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    std::env::join_paths(&dirs).unwrap_or_else(|_| current.to_os_string())
+}
+
+/// GUI 启动时容易缺失的用户级目录（顺序即优先级）。
+fn default_search_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    let Some(home) = home else {
+        return dirs;
+    };
+    for suffix in [
+        ".local/bin",
+        ".opencode/bin",
+        ".cargo/bin",
+        ".volta/bin",
+        ".npm-global/bin",
+        ".bun/bin",
+        "bin",
+    ] {
+        dirs.push(home.join(suffix));
+    }
+    // nvm 当前默认 node：`$NVM_DIR/alias/default` 里写着版本号。
+    let nvm_dir = std::env::var_os("NVM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".nvm"));
+    if let Ok(version) = std::fs::read_to_string(nvm_dir.join("alias/default")) {
+        let version = version.trim();
+        if !version.is_empty() {
+            let bin = nvm_dir.join("versions/node").join(version).join("bin");
+            if bin.is_dir() {
+                dirs.push(bin);
+            }
+        }
+    }
+    dirs
+}
+
 /// 在 PATH 上解析程序（`which` 的无依赖实现）。
 ///
 /// - 含路径分隔符：只判断该文件是否存在且可执行；
@@ -533,7 +608,7 @@ pub fn resolve_program(program: &str) -> Option<PathBuf> {
             None
         };
     }
-    let path = std::env::var_os("PATH")?;
+    let path = search_path();
     let extensions: Vec<String> = if cfg!(windows) {
         let mut values: Vec<String> = std::env::var("PATHEXT")
             .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
@@ -907,6 +982,29 @@ fn preset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn augmented_path_keeps_order_and_dedups() -> AcpResult<()> {
+        // 用平台的路径分隔符拼，Windows 上不会把整串当成一个目录。
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let current = OsString::from(format!("/usr/bin{separator}/bin{separator}/usr/bin"));
+        let extra = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+        ];
+        let joined = augmented_path(&current, None, &extra);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn builtin_registry_covers_twenty_presets() -> AcpResult<()> {
