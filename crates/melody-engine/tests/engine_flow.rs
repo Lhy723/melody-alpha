@@ -643,6 +643,19 @@ fn injects_mcp_server_and_revokes_token_on_close() {
         server.get("command").and_then(|command| command.as_str()),
         Some(std::env::current_exe().unwrap().to_string_lossy().as_ref())
     );
+    // 回归 -32602：stdio 条目按 ACP schema 不得带 `type`，`args` 必须写成空数组。
+    assert!(
+        server.get("type").is_none(),
+        "stdio 条目不该带 type：{server}"
+    );
+    assert_eq!(
+        server
+            .get("args")
+            .and_then(|args| args.as_array())
+            .map(Vec::len),
+        Some(0),
+        "args 必须序列化为空数组而不是省略：{server}"
+    );
     let env: std::collections::HashMap<&str, &str> = server
         .get("env")
         .and_then(|env| env.as_array())
@@ -792,6 +805,93 @@ fn set_option_reaches_the_agent_after_handshake() {
     );
 }
 
+/// pi-acp 没有 `session/set_model`（-32601），只在 `configOptions` 里暴露模型；
+/// 引擎必须自动降级到 `session/set_config_option` 并视为切换成功。
+#[test]
+fn option_switch_falls_back_to_set_config_option() {
+    let fixture = fixture();
+    let mut preset = preset(&fixture);
+    preset
+        .env
+        .insert("FAKE_AGENT_CONFIG_OPTIONS".to_string(), "1".to_string());
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![preset]),
+    )
+    .into_handle();
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "先握个手".to_string(),
+    });
+    drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Options { .. }))
+        },
+    );
+
+    engine.send(EngineCmd::SetSessionOption {
+        session_id: fixture.session_id.clone(),
+        model: Some(OptionChange::Set("fake-model-2".to_string())),
+        mode: Some(OptionChange::Set("plan".to_string())),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::OptionApplied { .. }))
+        },
+    );
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::OptionApplied { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("应收到切换结果");
+    assert!(error.is_none(), "降级切换不该报错：{error:?}");
+
+    let dump = std::fs::read_to_string(&fixture.option_dump).unwrap_or_default();
+    assert!(
+        dump.contains("\"method\":\"session/set_model\""),
+        "没有先尝试 session/set_model：{dump}"
+    );
+    assert!(
+        dump.contains("\"method\":\"session/set_config_option\"")
+            && dump.contains("\"configId\":\"model\"")
+            && dump.contains("\"value\":\"fake-model-2\""),
+        "模型切换没有降级到 set_config_option：{dump}"
+    );
+    assert!(
+        dump.contains("\"configId\":\"mode\"") && dump.contains("\"value\":\"plan\""),
+        "模式切换没有降级到 set_config_option：{dump}"
+    );
+}
+
 /// 握手窗口里切模型/模式不能静默丢失。
 ///
 /// 建会话时配置带的是启动快照，`starting` 期间改的值只写进了槽；就绪后必须
@@ -887,6 +987,10 @@ fn failed_replay_after_handshake_surfaces_the_error() {
     preset
         .env
         .insert("FAKE_AGENT_REJECT_OPTIONS".to_string(), "1".to_string());
+    // 即使 Agent 暴露了 configOptions（pi 风格），两个方法都回 -32601 时也必须透错。
+    preset
+        .env
+        .insert("FAKE_AGENT_CONFIG_OPTIONS".to_string(), "1".to_string());
     let mut engine = EngineRuntime::start(
         EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
             .with_agents(vec![preset]),

@@ -1089,32 +1089,97 @@ impl McpTransport {
 
 /// 传给 Agent 的 MCP server 配置（`session/new` 的 `mcpServers`）。
 ///
-/// stdio 与远程两种形态共用一个结构：ACP 的联合类型在 JSON 上是「同层字段 +
-/// `type` 判别」，用 `Option` 承载另一侧的字段比定义两个 Rust 类型更好对账
-/// （序列化时 `None` 一律不写出，不会出现「stdio 条目带着 url」的脏数据）。
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// stdio 与远程两种形态共用一个结构，**序列化必须逐字段对齐 ACP v1 的
+/// `McpServer` 联合**（`@agentclientprotocol/sdk` 用 Zod 严格校验，缺一个
+/// 必填字段整帧就被 `-32602 Invalid params` 打回）：
+///
+/// - stdio：`{ name, command, args, env }`，**没有 `type` 字段**，`args` 与
+///   `env` 即使为空也必须写出；
+/// - http / sse：`{ name, type, url, headers }`，`headers` 即使为空也必须写出。
+///
+/// 反序列化时 `type` 缺省按 stdio 处理（官方 schema 的 stdio 分支没有判别字段），
+/// 缺失的 `args` / `env` / `headers` 按空数组补齐，兼容旧版本写出的报文。
+#[derive(Clone, Debug, Default)]
 pub struct McpServerConfig {
     /// 名称（Agent 侧展示用）。
     pub name: String,
     /// 传输方式。
-    #[serde(rename = "type", default)]
     pub transport: McpTransport,
     /// 启动命令（仅 stdio）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// 命令参数（仅 stdio）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// 环境变量（仅 stdio）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<EnvVar>,
     /// 远程地址（仅 http / sse）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// 远程请求头（仅 http / sse，例如 `Authorization: Bearer …`）。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<EnvVar>,
+}
+
+impl Serialize for McpServerConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        match self.transport {
+            McpTransport::Stdio => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("name", &self.name)?;
+                // 空 command 也写出：Zod 要求 `command: string`，缺字段直接拒收。
+                map.serialize_entry("command", self.command.as_deref().unwrap_or_default())?;
+                map.serialize_entry("args", &self.args)?;
+                map.serialize_entry("env", &self.env)?;
+                map.end()
+            }
+            McpTransport::Http | McpTransport::Sse => {
+                let mut map = serializer.serialize_map(Some(4))?;
+                map.serialize_entry("name", &self.name)?;
+                map.serialize_entry("type", self.transport.as_str())?;
+                map.serialize_entry("url", self.url.as_deref().unwrap_or_default())?;
+                map.serialize_entry("headers", &self.headers)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for McpServerConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            name: String,
+            #[serde(rename = "type", default)]
+            transport: McpTransport,
+            #[serde(default)]
+            command: Option<String>,
+            #[serde(default)]
+            args: Vec<String>,
+            #[serde(default)]
+            env: Vec<EnvVar>,
+            #[serde(default)]
+            url: Option<String>,
+            #[serde(default)]
+            headers: Vec<EnvVar>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(Self {
+            name: raw.name,
+            transport: raw.transport,
+            command: raw.command,
+            args: raw.args,
+            env: raw.env,
+            url: raw.url,
+            headers: raw.headers,
+        })
+    }
 }
 
 impl McpServerConfig {
@@ -1248,6 +1313,11 @@ pub struct SessionModels {
     pub current_model_id: String,
     /// 可选模型。
     pub available: Vec<ModelInfo>,
+    /// `configOptions` 里承载模型的 `configId`（如 `pi-acp` 的 `model`）。
+    ///
+    /// 有它时，`session/set_model` 返回 -32601 可降级为
+    /// `session/set_config_option { configId, value }`。
+    pub config_option_id: Option<String>,
 }
 
 /// 单个模型信息。
@@ -1268,6 +1338,8 @@ pub struct SessionModes {
     pub current_mode_id: String,
     /// 可选模式。
     pub available: Vec<ModeInfo>,
+    /// `configOptions` 里承载模式的 `configId`（如 `pi-acp` 的 `mode`）。
+    pub config_option_id: Option<String>,
 }
 
 /// 单个模式信息。
@@ -1304,7 +1376,7 @@ impl SessionInfo {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| AcpError::protocol("会话响应缺少 `sessionId`"))?;
 
-        let models = get_object(object, "models", "models").map(|models| SessionModels {
+        let mut models = get_object(object, "models", "models").map(|models| SessionModels {
             current_model_id: get_str(models, "currentModelId", "current_model_id")
                 .unwrap_or_default(),
             available: get_array(models, "availableModels", "available_models")
@@ -1316,8 +1388,9 @@ impl SessionInfo {
                     description: get_str(model, "description", "description"),
                 })
                 .collect(),
+            config_option_id: None,
         });
-        let modes = get_object(object, "modes", "modes").map(|modes| SessionModes {
+        let mut modes = get_object(object, "modes", "modes").map(|modes| SessionModes {
             current_mode_id: get_str(modes, "currentModeId", "current_mode_id").unwrap_or_default(),
             available: get_array(modes, "availableModes", "available_modes")
                 .iter()
@@ -1328,7 +1401,67 @@ impl SessionInfo {
                     description: get_str(mode, "description", "description"),
                 })
                 .collect(),
+            config_option_id: None,
         });
+        // 新式 `configOptions`：pi-acp / opencode / claude 只在这里暴露模型与模式，
+        // 且没有 `session/set_model`；记下 `configId` 供切换时降级到
+        // `session/set_config_option`。
+        for option in get_array(object, "configOptions", "config_options") {
+            let Some(option) = option.as_object() else {
+                continue;
+            };
+            let id = get_str(option, "id", "id").unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let category = get_str(option, "category", "category").unwrap_or_default();
+            let current = get_str(option, "currentValue", "current_value").unwrap_or_default();
+            let choices: Vec<(String, String, Option<String>)> =
+                get_array(option, "options", "options")
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .map(|choice| {
+                        (
+                            get_str(choice, "value", "value").unwrap_or_default(),
+                            get_str(choice, "name", "name").unwrap_or_default(),
+                            get_str(choice, "description", "description"),
+                        )
+                    })
+                    .collect();
+            if category == "model" || id == "model" {
+                let slot = models.get_or_insert_with(SessionModels::default);
+                slot.config_option_id = Some(id.clone());
+                if slot.current_model_id.is_empty() {
+                    slot.current_model_id = current;
+                }
+                if slot.available.is_empty() {
+                    slot.available = choices
+                        .iter()
+                        .map(|(value, name, description)| ModelInfo {
+                            model_id: value.clone(),
+                            name: name.clone(),
+                            description: description.clone(),
+                        })
+                        .collect();
+                }
+            } else if category == "mode" || id == "mode" {
+                let slot = modes.get_or_insert_with(SessionModes::default);
+                slot.config_option_id = Some(id.clone());
+                if slot.current_mode_id.is_empty() {
+                    slot.current_mode_id = current;
+                }
+                if slot.available.is_empty() {
+                    slot.available = choices
+                        .iter()
+                        .map(|(value, name, description)| ModeInfo {
+                            id: value.clone(),
+                            name: name.clone(),
+                            description: description.clone(),
+                        })
+                        .collect();
+                }
+            }
+        }
 
         Ok(Self {
             session_id,
@@ -1467,21 +1600,25 @@ pub fn request_id_of(id: &RpcId) -> RpcId {
 mod tests {
     use super::*;
 
-    /// stdio 条目：`type` 必须写出，远程字段一个都不能出现。
+    /// stdio 条目必须**不带 `type`**，且 `args` / `env` 即使为空也要写出：
+    /// `@agentclientprotocol/sdk` 的 Zod union 把这两项当必填，缺了就整帧 -32602。
     #[test]
-    fn stdio_entry_serializes_without_remote_fields() -> Result<(), Box<dyn std::error::Error>> {
-        let mut config =
-            McpServerConfig::new("files", "npx", vec!["-y".to_string(), "srv".to_string()]);
-        config.env.push(EnvVar {
-            name: "TOKEN".to_string(),
-            value: "x".to_string(),
-        });
+    fn stdio_entry_matches_acp_schema() -> Result<(), Box<dyn std::error::Error>> {
+        let config = McpServerConfig::new("files", "npx", Vec::new());
         let value = serde_json::to_value(&config)?;
-        assert_eq!(value["type"], "stdio");
-        assert_eq!(value["name"], "files");
-        assert_eq!(value["command"], "npx");
-        assert_eq!(value["args"][1], "srv");
-        assert_eq!(value["env"][0]["name"], "TOKEN");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "name": "files",
+                "command": "npx",
+                "args": [],
+                "env": [],
+            })
+        );
+        assert!(
+            value.get("type").is_none(),
+            "stdio 条目不该带 type：{value}"
+        );
         assert!(value.get("url").is_none(), "stdio 条目不该带 url：{value}");
         assert!(
             value.get("headers").is_none(),
@@ -1490,17 +1627,57 @@ mod tests {
         Ok(())
     }
 
-    /// 远程条目：带 `type` / `url` / `headers`，不带 command / args / env。
+    /// 带参数与环境变量的 stdio 条目：结构与官方 schema 一致，无多余字段。
     #[test]
-    fn remote_entry_serializes_with_url_and_headers() -> Result<(), Box<dyn std::error::Error>> {
-        let config = McpServerConfig::remote("docs", McpTransport::Sse, "https://example.com/sse")
-            .ok_or("远程条目构造失败")?
-            .with_header("Authorization", "Bearer abc");
+    fn stdio_entry_with_args_and_env_serializes_flat() -> Result<(), Box<dyn std::error::Error>> {
+        let config = McpServerConfig::new(
+            "melody",
+            "/Applications/melody.app/Contents/MacOS/melody-mcp-bridge",
+            vec!["--stdio".to_string()],
+        )
+        .with_env("MELODY_MCP_TOKEN", "secret");
+        let value = serde_json::to_value(&config)?;
+        assert!(
+            value.get("type").is_none(),
+            "stdio 条目不该带 type：{value}"
+        );
+        assert_eq!(value["name"], "melody");
+        assert_eq!(value["args"], serde_json::json!(["--stdio"]));
+        assert_eq!(
+            value["env"],
+            serde_json::json!([{ "name": "MELODY_MCP_TOKEN", "value": "secret" }])
+        );
+        assert!(value.get("url").is_none(), "stdio 条目不该带 url：{value}");
+        assert!(
+            value.get("headers").is_none(),
+            "stdio 条目不该带 headers：{value}"
+        );
+        Ok(())
+    }
+
+    /// 远程条目：`type` / `url` / `headers` 都存在，`headers` 为空也要写出。
+    #[test]
+    fn remote_entry_matches_acp_schema() -> Result<(), Box<dyn std::error::Error>> {
+        let bare = McpServerConfig::remote("docs", McpTransport::Sse, "https://example.com/sse")
+            .ok_or("远程条目构造失败")?;
+        assert_eq!(
+            serde_json::to_value(&bare)?,
+            serde_json::json!({
+                "name": "docs",
+                "type": "sse",
+                "url": "https://example.com/sse",
+                "headers": [],
+            })
+        );
+
+        let config = bare.with_header("Authorization", "Bearer abc");
         let value = serde_json::to_value(&config)?;
         assert_eq!(value["type"], "sse");
         assert_eq!(value["url"], "https://example.com/sse");
-        assert_eq!(value["headers"][0]["name"], "Authorization");
-        assert_eq!(value["headers"][0]["value"], "Bearer abc");
+        assert_eq!(
+            value["headers"],
+            serde_json::json!([{ "name": "Authorization", "value": "Bearer abc" }])
+        );
         assert!(
             value.get("command").is_none(),
             "远程条目不该带 command：{value}"
@@ -1510,42 +1687,108 @@ mod tests {
         Ok(())
     }
 
-    /// 往返：ACP 收到的 JSON 能原样解析回同一个结构。
+    /// 往返：官方形态（stdio 无 `type`）能解析回同一个结构；旧报文也能读。
     #[test]
     fn entries_round_trip_through_json() -> Result<(), Box<dyn std::error::Error>> {
         let stdio = McpServerConfig::new("local", "/usr/bin/srv", Vec::new());
         let remote = McpServerConfig::remote("remote", McpTransport::Http, "https://x.test/mcp")
-            .ok_or("远程条目构造失败")?;
+            .ok_or("远程条目构造失败")?
+            .with_header("X-Token", "t");
         for config in [stdio, remote] {
             let text = serde_json::to_string(&config)?;
             let parsed: McpServerConfig = serde_json::from_str(&text)?;
             assert_eq!(parsed.name, config.name);
             assert_eq!(parsed.transport, config.transport);
             assert_eq!(parsed.command, config.command);
+            assert_eq!(parsed.args, config.args);
+            assert_eq!(parsed.env.len(), config.env.len());
             assert_eq!(parsed.url, config.url);
             assert_eq!(parsed.headers.len(), config.headers.len());
         }
+
+        // 旧版本会写出 `type: "stdio"` 并省略 `args`：读回来按空数组补齐。
+        let legacy: McpServerConfig =
+            serde_json::from_str(r#"{"name":"a","type":"stdio","command":"srv","env":[]}"#)?;
+        assert_eq!(legacy.transport, McpTransport::Stdio);
+        assert!(legacy.args.is_empty(), "缺失的 args 应按空数组补齐");
         Ok(())
     }
 
-    /// `session/new` 的 `mcpServers` 里两种形态并存，序列化后仍是合法联合。
+    /// `session/new` 与 `session/load` 的 `mcpServers` 序列化完全一致。
     #[test]
-    fn new_session_params_carry_mixed_transports() -> Result<(), Box<dyn std::error::Error>> {
-        let params = NewSessionParams {
+    fn session_params_serialize_mcp_servers_per_schema() -> Result<(), Box<dyn std::error::Error>> {
+        let servers = vec![
+            McpServerConfig::new("a", "srv", Vec::new()),
+            McpServerConfig::remote("b", McpTransport::Http, "https://x.test/mcp")
+                .ok_or("远程条目构造失败")?,
+        ];
+        let expected = serde_json::json!([
+            { "name": "a", "command": "srv", "args": [], "env": [] },
+            { "name": "b", "type": "http", "url": "https://x.test/mcp", "headers": [] },
+        ]);
+
+        let new_params = NewSessionParams {
             cwd: "/tmp".to_string(),
-            mcp_servers: vec![
-                McpServerConfig::new("a", "srv", Vec::new()),
-                McpServerConfig::remote("b", McpTransport::Http, "https://x.test/mcp")
-                    .ok_or("远程条目构造失败")?,
-            ],
+            mcp_servers: servers.clone(),
         };
-        let value = serde_json::to_value(&params)?;
-        let servers = value["mcpServers"]
-            .as_array()
-            .ok_or("mcpServers 不是数组")?;
-        assert_eq!(servers.len(), 2);
-        assert_eq!(servers[0]["type"], "stdio");
-        assert_eq!(servers[1]["type"], "http");
+        let new_value = serde_json::to_value(&new_params)?;
+        assert_eq!(new_value["mcpServers"], expected);
+
+        let load_params = LoadSessionParams {
+            session_id: "s-1".to_string(),
+            cwd: "/tmp".to_string(),
+            mcp_servers: servers,
+            meta: None,
+        };
+        let load_value = serde_json::to_value(&load_params)?;
+        assert_eq!(load_value["mcpServers"], expected);
+        assert_eq!(load_value["sessionId"], "s-1");
+        Ok(())
+    }
+
+    /// `configOptions` 是 pi-acp / opencode / claude 唯一暴露模型与模式的地方：
+    /// 必须把 `configId` 与当前值/选项都读出来，供 -32601 时降级切换。
+    #[test]
+    fn config_options_expose_model_and_mode_config_ids() -> Result<(), Box<dyn std::error::Error>> {
+        let value = serde_json::json!({
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "magpie/mimo-pro",
+                    "options": [
+                        { "value": "magpie/mimo-pro", "name": "MiMo Pro", "description": null },
+                        { "value": "magpie/deepseek-flash", "name": "DeepSeek Flash" },
+                    ],
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [{ "value": "high", "name": "High" }],
+                },
+                {
+                    "id": "mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [{ "value": "default", "name": "默认" }],
+                },
+            ],
+        });
+        let info = SessionInfo::from_value(&value)?;
+        let models = info.models.as_ref().ok_or("缺少模型配置")?;
+        assert_eq!(models.config_option_id.as_deref(), Some("model"));
+        assert_eq!(models.current_model_id, "magpie/mimo-pro");
+        assert_eq!(models.available.len(), 2);
+        assert_eq!(models.available[1].model_id, "magpie/deepseek-flash");
+        let modes = info.modes.as_ref().ok_or("缺少模式配置")?;
+        assert_eq!(modes.config_option_id.as_deref(), Some("mode"));
+        assert_eq!(modes.current_mode_id, "default");
+        assert_eq!(modes.available[0].id, "default");
         Ok(())
     }
 

@@ -50,6 +50,10 @@ fn main() {
         .and_then(|value| value.parse().ok());
     // `FAKE_AGENT_REJECT_OPTIONS=1`：像不支持切换的 Agent 那样回 -32601。
     let reject_options = std::env::var("FAKE_AGENT_REJECT_OPTIONS").as_deref() == Ok("1");
+    // `FAKE_AGENT_CONFIG_OPTIONS=1`：像 pi-acp 一样只在 `configOptions` 里暴露
+    // 模型/模式，且没有 `session/set_model`（回 -32601），只接受
+    // `session/set_config_option`。
+    let config_options = std::env::var("FAKE_AGENT_CONFIG_OPTIONS").as_deref() == Ok("1");
     let mut prompts_served = 0u32;
 
     let stdin = std::io::stdin();
@@ -118,7 +122,11 @@ fn main() {
                 if let Some(delay) = handshake_delay {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
-                reply(&mut stdout, id, session_payload(&session_id));
+                reply(
+                    &mut stdout,
+                    id,
+                    session_payload(&session_id, config_options),
+                );
             }
             "session/load" => {
                 dump_mcp(&frame);
@@ -128,9 +136,28 @@ fn main() {
                 if let Some(sid) = frame.pointer("/params/sessionId").and_then(Value::as_str) {
                     session_id = sid.to_string();
                 }
-                reply(&mut stdout, id, session_payload(&session_id));
+                reply(
+                    &mut stdout,
+                    id,
+                    session_payload(&session_id, config_options),
+                );
             }
             "session/set_model" | "session/set_mode" => {
+                dump_option(&frame);
+                if config_options || reject_options {
+                    send(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "Method not found" },
+                        }),
+                    );
+                } else {
+                    reply(&mut stdout, id, json!({}))
+                }
+            }
+            "session/set_config_option" => {
                 dump_option(&frame);
                 if reject_options {
                     send(
@@ -199,8 +226,8 @@ fn dump_option(frame: &Value) {
     }
 }
 
-fn session_payload(session_id: &str) -> Value {
-    json!({
+fn session_payload(session_id: &str, config_options: bool) -> Value {
+    let mut payload = json!({
         "sessionId": session_id,
         "models": {
             "currentModelId": "fake-model",
@@ -210,7 +237,35 @@ fn session_payload(session_id: &str) -> Value {
             "currentModeId": "default",
             "availableModes": [{ "id": "default", "name": "默认" }]
         }
-    })
+    });
+    if config_options {
+        // pi-acp 风格：模型/模式只在 `configOptions` 里，且没有 `session/set_*`。
+        payload["configOptions"] = json!([
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "name": "Model",
+                "currentValue": "fake-model",
+                "options": [
+                    { "value": "fake-model", "name": "Fake 模型" },
+                    { "value": "fake-model-2", "name": "Fake 模型 2" },
+                ],
+            },
+            {
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "name": "Mode",
+                "currentValue": "default",
+                "options": [
+                    { "value": "default", "name": "默认" },
+                    { "value": "plan", "name": "计划" },
+                ],
+            },
+        ]);
+    }
+    payload
 }
 
 fn text(out: &mut impl Write, session_id: &str, chunk: &str) {
