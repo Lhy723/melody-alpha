@@ -32,9 +32,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-# 真实 GPUI 窗口/布局测试需要 gpui 的 test-support；由这个空壳 crate 统一
-# 打开（melody-app 直接依赖 gpui 会与 `gpui_kit::*` 的 `gpui` glob 名字冲突）。
-melody-test-support = { path = "../melody-test-support" }
+# 真实 GPUI 窗口/布局测试（TestAppContext / debug_bounds / 滚轮事件）需要
+# test-support；只在测试构建里打开，生产构建不带它。
+gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 # 最小 WAT 插件：验证 Wasmtime 后端与宿主编排器的接线（PL-3）。
 wat = "1"
