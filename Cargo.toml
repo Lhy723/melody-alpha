@@ -15,6 +15,8 @@ members = [
     "crates/melody-engine",
     # M1c：Plugin Bus ↔ MCP 自动桥接（宿主 Server + stdio 透明转发）。
     "crates/melody-mcp-bridge",
+    # 测试专用依赖锚点（无代码）：给 GPUI 打开 test-support。
+    "crates/melody-test-support",
 ]
 # 示范插件是**独立工作区**（`plugins/`）：它们只编译到 `wasm32-unknown-unknown`，
 # 宿主的 fmt / clippy / test 不应该把它们编进本机目标。
@@ -82,3 +84,10 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
+
+# `gpui-pre 0.3.14` 的 `test-support` feature 会激活
+# `gpui-pre-bench-metrics = "=0.3.14"`，但 crates.io 上只发布到 0.3.12，依赖
+# 解析会直接失败（gpui-kit 的 test-support 同样受影响）。gpui 的 bench 模块
+# 只在 `bench-support` feature 下编译，因此用同版本空壳补位；生产构建不会编译它。
+[patch.crates-io]
+gpui-pre-bench-metrics = { path = "vendor/gpui-pre-bench-metrics" }
