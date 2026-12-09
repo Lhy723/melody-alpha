@@ -82,3 +82,4 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
+

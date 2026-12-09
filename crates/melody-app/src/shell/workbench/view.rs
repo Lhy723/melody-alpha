@@ -74,6 +74,20 @@ const MODEL_FILTER_THRESHOLD: usize = 8;
 /// 模型浮层里过滤框占的高度（含与列表的间距），算列表上限时扣掉。
 const MODEL_FILTER_HEIGHT: f32 = 34.0;
 
+/// 给布局探针挂上 `debug_selector`（仅测试构建记录边界）。
+///
+/// `debug_selector` 在 gpui 里只在 `test` / `test-support` 下存在，生产构建
+/// 直接原样返回，调用点不必写两套分支。
+#[cfg(test)]
+fn probe<E: InteractiveElement>(el: E, selector: &'static str) -> E {
+    el.debug_selector(move || selector.to_string())
+}
+
+#[cfg(not(test))]
+fn probe<E>(el: E, _selector: &'static str) -> E {
+    el
+}
+
 /// 工作台要壳层替它做的事（工作台不持有路由）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkbenchEvent {
@@ -1917,8 +1931,11 @@ impl WorkbenchView {
         let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
         let approvals = self.render_approvals(weak, &session_id, cx);
         let composer = self.render_composer(weak, &session_id, window, cx);
-        let chat = v_flex()
-            .id("wb-chat")
+        // 对话区必须撑满主区：横排行默认 `items_center`，`flex_1` 只作用于主轴
+        // （宽度），交叉轴高度会退化成内容高度。100 行 Markdown 表格因此把
+        // `wb-chat` 撑到约 2000px，Composer 被推到视口下方裁掉，transcript 的
+        // 滚动视口也等于内容高度（`max_offset == 0`，滚轮无效）。
+        let chat = probe(v_flex().id("wb-chat"), "wb-chat")
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1927,7 +1944,14 @@ impl WorkbenchView {
             .child(approvals)
             .child(composer)
             .into_any_element();
-        let mut row = h_flex().id("wb-main-row").size_full().min_h_0().child(chat);
+        // 交叉轴必须拉伸：`h_flex()` 默认 `items_center`，子项没有显式高度时
+        // 只按内容测量，长对话会把整行顶出视口。
+        let mut row = h_flex()
+            .id("wb-main-row")
+            .size_full()
+            .min_h_0()
+            .items_stretch()
+            .child(chat);
         if self.context_panel_open() {
             row = row.child(self.render_context_panel_handle(weak, cx));
             row = row.child(self.render_context_panel(weak, window, cx));
@@ -2001,16 +2025,16 @@ impl WorkbenchView {
         let Some(chat) = self.chats.get_mut(session_id) else {
             return div().flex_1().min_h_0().into_any_element();
         };
-        // 贴底策略：内容变高不算用户上滚，偏移真的往上走了才暂停。
+        // 贴底策略：内容变高不算用户上滚（max 变了、offset 没变），只有偏移
+        // 真的被用户改动超过 1px 才重新判定。向上滚离底部必须暂停贴底，否则
+        // 下一帧又被 `scroll_to_bottom` 拉回去，滚轮看起来「纹丝不动」。
         let offset = f32::from(chat.scroll.offset().y);
         let max = f32::from(chat.scroll.max_offset().y);
-        if offset < chat.last_offset - 1.0 {
-            chat.stick = false;
+        let at_bottom = max > 0.0 && (max + offset).abs() <= 4.0;
+        if (offset - chat.last_offset).abs() > 1.0 {
+            chat.stick = at_bottom;
         }
-        if max > 0.0 && (max + offset).abs() <= 4.0 {
-            chat.stick = true;
-        }
-        if chat.stick && max > 0.0 {
+        if chat.stick && max > 0.0 && !at_bottom {
             chat.scroll.scroll_to_bottom();
             chat.last_offset = -max;
         } else {
@@ -2022,35 +2046,41 @@ impl WorkbenchView {
             rows.push(render_block(weak, index, block, &palette, cx));
         }
         // 双层结构：外层是硬边界（固定剩余高度、裁切一切溢出、挂滚动条），
-        // 内层才是滚动流。只给单层挂 `flex_1 + overflow_y_scroll` 时，
-        // 长对话会把内容高度顶出父容器：Composer 被挤出视口，正文还会画到
-        // 顶栏与终端条上。外层 `overflow_hidden` 与 `min_h_0` 是硬约束，
-        // 内层 `size_full + overflow_y_scroll` 保证 50 行和 5000 行都只在
-        // 中区滚动。
+        // 内层才是滚动流。`relative` + 外层 `overflow_hidden`/`min_h_0` 是硬
+        // 约束；内层 `absolute().inset_0()` 让它只跟随视口、不再参与父级内容
+        // 测量，`overflow_y_scroll` 才有真实的滚动行程。
         let scroll = chat.scroll.clone();
-        v_flex()
-            .id(SharedString::from(format!(
+        probe(
+            v_flex().id(SharedString::from(format!(
                 "wb-transcript-shell-{session_id}"
-            )))
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .relative()
-            .overflow_hidden()
-            .vertical_scrollbar(&scroll)
-            .child(
-                v_flex()
-                    .id(SharedString::from(format!("wb-transcript-{session_id}")))
-                    .size_full()
-                    .min_h_0()
-                    .px(px(18.))
-                    .py(px(14.))
-                    .gap(px(10.))
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .children(rows),
+            ))),
+            "wb-transcript-shell",
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .relative()
+        .overflow_hidden()
+        .vertical_scrollbar(&scroll)
+        .child(
+            // 绝对定位让滚动内容彻底脱离文档流：内层高度只由外层视口决定，
+            // 不再把「内容有多高」反传给 Taffy 的父级测量。否则长表格会把
+            // 内层量成 2000px，外层 `flex_1` 跟着拿到 2000px，滚动范围归零。
+            probe(
+                v_flex().id(SharedString::from(format!("wb-transcript-{session_id}"))),
+                "wb-transcript",
             )
-            .into_any_element()
+            .absolute()
+            .inset_0()
+            .min_h_0()
+            .px(px(18.))
+            .py(px(14.))
+            .gap(px(10.))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .children(rows),
+        )
+        .into_any_element()
     }
 
     /// 内联审批：紧贴 Composer 上方，点击即回写并消失。
@@ -2193,6 +2223,10 @@ impl WorkbenchView {
                 v_flex()
                     .id("wb-approvals")
                     .w_full()
+                    // 与外层同一个上限：内层自己定高后才是真滚动视口，
+                    // 否则内容高度把内层撑到外层的裁切框之外，滑块无行程。
+                    .max_h(px(APPROVALS_MAX_HEIGHT))
+                    .flex_shrink_0()
                     .px(px(18.))
                     .pb(px(6.))
                     .gap_2()
@@ -2778,8 +2812,7 @@ impl WorkbenchView {
             .when_some(mention_popover, |this, popover| this.child(popover));
 
         let weak_drop = weak.clone();
-        v_flex()
-            .id("wb-composer")
+        probe(v_flex().id("wb-composer"), "wb-composer")
             .flex_shrink_0()
             .w_full()
             .px(px(18.))
@@ -3313,16 +3346,18 @@ impl WorkbenchView {
                         let _ = weak.update(cx, |view, cx| view.new_terminal(window, cx));
                     })
             };
-            return h_flex()
-                .id("wb-terminal-collapsed")
-                .h(px(TERMINAL_BAR_HEIGHT))
-                .flex_shrink_0()
-                .w_full()
-                .border_t_1()
-                .border_color(border)
-                .child(open_bar)
-                .child(div().pr_2().child(new_terminal))
-                .into_any_element();
+            return probe(
+                h_flex().id("wb-terminal-collapsed"),
+                "wb-terminal-collapsed",
+            )
+            .h(px(TERMINAL_BAR_HEIGHT))
+            .flex_shrink_0()
+            .w_full()
+            .border_t_1()
+            .border_color(border)
+            .child(open_bar)
+            .child(div().pr_2().child(new_terminal))
+            .into_any_element();
         }
 
         let handle = {
@@ -4358,8 +4393,7 @@ impl Render for WorkbenchView {
         let body = self.render_main_body(&weak, window, cx);
         let drawer = self.render_terminal_drawer(&weak, cx);
 
-        v_flex()
-            .id("wb-root")
+        probe(v_flex().id("wb-root"), "wb-root")
             .size_full()
             .min_h_0()
             .overflow_hidden()
@@ -4546,5 +4580,219 @@ mod tests {
         assert_eq!(selection_text(&lines, (1, 2), (1, 10)), "cond");
         // 反向拖拽（右下 → 左上）与正向一致。
         assert_eq!(selection_text(&lines, (1, 10), (1, 2)), "cond");
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::{WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT};
+    use crate::app_state::AppState;
+    use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
+    use crate::shell::workbench::store::WorkspaceNode;
+    use agents_db::{Session, Workspace};
+    use gpui_kit::{
+        point, px, size, AppContext as _, Entity, Pixels, ScrollDelta, ScrollEvent, ScrollSource,
+        TestAppContext, TouchPhase, VisualTestContext,
+    };
+    use melody_core::{AppConfig, ConfigStore};
+    use std::path::Path;
+
+    const WINDOW_W: f32 = 1450.0;
+    const WINDOW_H: f32 = 843.0;
+
+    fn long_markdown_table(rows: usize) -> String {
+        let mut text = String::from("| 序号 | 名称 | 说明 |\n| --- | --- | --- |\n");
+        for index in 0..rows {
+            text.push_str(&format!(
+                "| {index} | 第 {index} 行 | 这是一段足够长的说明文字，用来把表格撑到远超一屏的高度 |\n"
+            ));
+        }
+        text
+    }
+
+    /// 配置根目录指向一个普通文件之下：`WorkbenchStore::open` 必然失败，
+    /// 于是 store/engine 都是 None，测试不碰真实数据库、也不拉引擎子进程。
+    fn blocked_config_store(dir: &Path) -> ConfigStore {
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("写占位文件");
+        ConfigStore::new(blocker.join("config"))
+    }
+
+    fn scroll_state(
+        cx: &mut VisualTestContext,
+        view: &Entity<WorkbenchView>,
+        session: &str,
+    ) -> (Pixels, Pixels) {
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            let chat = view.chats.get(session).expect("会话已注入");
+            (chat.scroll.offset().y, chat.scroll.max_offset().y)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn long_markdown_table_keeps_composer_visible_and_scrollable(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: long_markdown_table(100),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+        }));
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let root = cx.debug_bounds("wb-root").expect("wb-root");
+        let chat_box = cx.debug_bounds("wb-chat").expect("wb-chat");
+        let transcript = cx.debug_bounds("wb-transcript").expect("wb-transcript");
+        let composer = cx.debug_bounds("wb-composer").expect("wb-composer");
+        let terminal = cx
+            .debug_bounds("wb-terminal-collapsed")
+            .expect("终端折叠条");
+
+        assert!(root.size.height >= px(WINDOW_H - 1.0) && root.size.height <= px(WINDOW_H + 1.0));
+        // 关键回归 1：对话区被限高在窗口内，而不是被长表格撑成 2000px。
+        assert!(
+            chat_box.size.height <= px(WINDOW_H - HEADER_HEIGHT - TERMINAL_BAR_HEIGHT + 1.0),
+            "wb-chat 高度 {} 超过窗口 {} 减去顶栏/终端条后的高度",
+            chat_box.size.height,
+            WINDOW_H
+        );
+        assert!(chat_box.bottom() <= px(WINDOW_H));
+        // 对话区必须占满「顶栏之下、终端条之上」，不能缩成内容高度。
+        assert!(
+            chat_box.size.height >= px(WINDOW_H - HEADER_HEIGHT - TERMINAL_BAR_HEIGHT - 1.0),
+            "wb-chat 高度 {} 没有占满主区 {}",
+            chat_box.size.height,
+            WINDOW_H - HEADER_HEIGHT - TERMINAL_BAR_HEIGHT
+        );
+        // 关键回归 2：Composer 完整可见，且紧贴终端折叠条上方。
+        assert!(
+            composer.top() > transcript.top()
+                && composer.bottom() <= px(WINDOW_H - TERMINAL_BAR_HEIGHT + 1.0),
+            "composer {:?} 被挤出视口（窗口高 {WINDOW_H}）",
+            composer
+        );
+        assert!(
+            (composer.bottom() - terminal.top()).abs() <= px(1.0),
+            "composer 底边 {:?} 未贴住终端条顶边 {:?}",
+            composer.bottom(),
+            terminal.top()
+        );
+        assert!(
+            (terminal.bottom() - px(WINDOW_H)).abs() <= px(1.0),
+            "终端折叠条 {:?} 不在窗口底边",
+            terminal
+        );
+        // 关键回归 3：transcript 是真正的滚动视口。
+        let (offset, max) = scroll_state(cx, &view, &session_id);
+        assert!(
+            max > transcript.size.height,
+            "transcript 视口 {} 没有滚动范围（max_offset {max}）",
+            transcript.size.height
+        );
+        assert!(
+            max + offset <= px(4.0),
+            "首帧应贴底：offset {offset} / max {max}"
+        );
+
+        // 关键回归 4：滚轮向上真的改变偏移，且不会被贴底逻辑抢回。
+        let wheel_at = point(transcript.center().x, transcript.center().y);
+        cx.simulate_event(ScrollEvent {
+            position: wheel_at,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(180.0))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (offset_up, _) = scroll_state(cx, &view, &session_id);
+        assert!(
+            offset_up > offset + px(100.0),
+            "向上滚后偏移 {offset_up} 没有离开底部（原 {offset}）"
+        );
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (offset_hold, _) = scroll_state(cx, &view, &session_id);
+        assert!(
+            (offset_hold - offset_up).abs() <= px(1.0),
+            "向上滚后又被自动拉回：{offset_up} → {offset_hold}"
+        );
+
+        // 滚轮向下回到最底：偏移被夹到底部，可滚到最后一行。
+        cx.simulate_event(ScrollEvent {
+            position: wheel_at,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-(f32::from(max) + 500.0)))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (offset_bottom, max_bottom) = scroll_state(cx, &view, &session_id);
+        assert!(
+            max_bottom + offset_bottom <= px(4.0),
+            "向下滚到底失败：offset {offset_bottom} / max {max_bottom}"
+        );
+
+        // 右栏打开时依然严格限高、Composer 依然可见可滚。
+        view.update(cx, |view, cx| {
+            view.context_panel_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let chat_with_panel = cx.debug_bounds("wb-chat").expect("wb-chat");
+        let composer_with_panel = cx.debug_bounds("wb-composer").expect("wb-composer");
+        assert!(
+            chat_with_panel.size.height <= px(WINDOW_H - HEADER_HEIGHT - TERMINAL_BAR_HEIGHT + 1.0)
+        );
+        assert!(
+            composer_with_panel.bottom() <= px(WINDOW_H - TERMINAL_BAR_HEIGHT + 1.0),
+            "右栏打开后 composer 被挤出视口：{:?}",
+            composer_with_panel
+        );
+        let (_, max_with_panel) = scroll_state(cx, &view, &session_id);
+        assert!(max_with_panel > px(0.0));
     }
 }
