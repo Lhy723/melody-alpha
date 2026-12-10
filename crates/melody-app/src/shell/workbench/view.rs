@@ -18,7 +18,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Position, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
     switch::Switch,
@@ -40,7 +40,7 @@ use melody_pty::PtySession;
 
 use super::attachments::{self, AttachedImage};
 use super::chat::{Block, ChatState};
-use super::context_panel::ContextPanel;
+use super::context_panel::{ContextPanel, ContextTab};
 use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use crate::app_state::AppState;
 use crate::plugins::mention_input::detect_mention;
@@ -138,6 +138,9 @@ pub(crate) struct WorkbenchView {
     collapsed: BTreeSet<String>,
     active_workspace: Option<String>,
     active_session: Option<String>,
+    /// 未落库的新会话：用户发出第一条消息前不写 SQLite，左栏也就不会堆一串
+    /// 空「新会话」。`active_session` 指向它时渲染按普通会话走。
+    draft_session: Option<Session>,
     terminal_drag_origin: Option<(f32, f32)>,
     terminals: Vec<TerminalTab>,
     active_terminal: usize,
@@ -153,10 +156,19 @@ pub(crate) struct WorkbenchView {
     engine_pump: Option<Task<()>>,
     /// 内置 Agent 预设与可用状态。
     agents: Vec<AgentSummary>,
+    /// 切换 Agent 的代次：只用于给胶囊的入场动画换 id。
+    ///
+    /// 普通重绘（输入、探测结果到达）不改变它，动画就不会重播。
+    agent_switch_seq: u64,
+    /// 上一个选中的 Agent：切走后它的胶囊要收缩回圆形。
+    previous_agent_id: Option<String>,
     /// 各会话运行状态（侧栏圆点用；比 DB 里的快照更及时）。
     statuses: HashMap<String, SessionStatus>,
     /// 各会话的对话流。
     chats: HashMap<String, ChatState>,
+    /// 窗口是否在前台：动效只在可见时走，失焦就停帧。
+    window_active: bool,
+    _activation_subscription: Subscription,
     /// 引擎级错误（启动失败等，不属于某个会话）。
     engine_error: Option<String>,
     /// 已经发过历史请求的会话（渲染每帧都会问，去重靠它）。
@@ -313,8 +325,14 @@ impl WorkbenchView {
             handle.send(EngineCmd::ListAgents);
             *engine.borrow_mut() = Some(handle);
         }
+        super::ascii_wordmark::warm();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let window_active = window.is_window_active();
+        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            cx.notify();
+        });
         let model_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("按名称或 ID 过滤模型"));
         let model_filter_subscription =
@@ -333,6 +351,7 @@ impl WorkbenchView {
             collapsed: BTreeSet::new(),
             active_workspace: settings.active_workspace_id.clone(),
             active_session: settings.active_session_id.clone(),
+            draft_session: None,
             terminal_drag_origin: None,
             terminals: Vec::new(),
             active_terminal: 0,
@@ -345,8 +364,12 @@ impl WorkbenchView {
             engine,
             engine_pump: None,
             agents: Vec::new(),
+            agent_switch_seq: 0,
+            previous_agent_id: None,
             statuses: HashMap::new(),
             chats: HashMap::new(),
+            window_active,
+            _activation_subscription: activation_subscription,
             engine_error: None,
             history_requested: HashSet::new(),
             options: HashMap::new(),
@@ -380,6 +403,13 @@ impl WorkbenchView {
             context_panel_drag_origin: None,
         };
         view.adopt_startup_workspaces();
+        if let Some(store) = view.store.as_ref() {
+            match store.prune_empty_sessions() {
+                Ok(0) => {}
+                Ok(removed) => tracing::debug!(removed, "清理空的新会话行"),
+                Err(error) => tracing::warn!(%error, "清理空会话失败"),
+            }
+        }
         view.reload(cx);
         view.restore_selection();
         view.ensure_engine_pump(cx);
@@ -457,18 +487,71 @@ impl WorkbenchView {
         if !workspace_valid {
             self.active_workspace = self.nodes.first().map(|node| node.workspace.id.clone());
             self.active_session = None;
+            self.draft_session = None;
         }
-        let session_valid = self.active_session.as_ref().is_some_and(|session_id| {
-            self.nodes.iter().any(|node| {
-                node.sessions
-                    .iter()
-                    .any(|session| &session.id == session_id)
-            })
-        });
-        if !session_valid {
-            self.active_session = None;
+        // 草稿会话必须仍然属于当前工作区，否则丢弃。
+        self.draft_session = self
+            .draft_session
+            .take()
+            .filter(|draft| Some(&draft.workspace_id) == self.active_workspace.as_ref());
+        let in_nodes = |session_id: &str| {
+            self.nodes
+                .iter()
+                .any(|node| node.sessions.iter().any(|session| session.id == session_id))
+        };
+        match self.active_session.clone() {
+            // 草稿还没进 nodes，重读列表（状态事件、发送前的落库）不能把它
+            // 当成失效选择清掉。
+            Some(id)
+                if self
+                    .draft_session
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == id) => {}
+            Some(id) if in_nodes(&id) => {}
+            // 重启 / 重读后找不到的 id 只可能是没落库的草稿：按原 id 重建，
+            // 让「新建对话」这一页跨重启留在原地，而不是退回「还没有会话」。
+            Some(id) => match self.active_workspace.clone() {
+                Some(workspace_id) => {
+                    let mut draft = Session::new(&workspace_id, "workbench", "新会话");
+                    draft.id = id;
+                    self.activate_draft(draft);
+                }
+                None => {
+                    self.active_session = None;
+                }
+            },
+            None => {}
         }
+        self.ensure_draft_session();
         self.persist(cx);
+    }
+
+    /// 当前工作区还没有会话时直接开一个草稿：工作区一旦选中，主区就是
+    /// 「新建对话」，不再有中间那张「还没有会话」的空页。
+    fn ensure_draft_session(&mut self) {
+        if self.active_session.is_some() || self.store.is_none() {
+            return;
+        }
+        let Some(workspace_id) = self.active_workspace.clone() else {
+            return;
+        };
+        if !self
+            .nodes
+            .iter()
+            .any(|node| node.workspace.id == workspace_id)
+        {
+            return;
+        }
+        self.activate_draft(Session::new(&workspace_id, "workbench", "新会话"));
+    }
+
+    /// 把草稿设为当前会话，并标记成已加载的空对话（首帧直接走新建对话页）。
+    fn activate_draft(&mut self, draft: Session) {
+        let chat = self.chats.entry(draft.id.clone()).or_default();
+        chat.loaded = true;
+        chat.blocks.clear();
+        self.active_session = Some(draft.id.clone());
+        self.draft_session = Some(draft);
     }
 
     /// 把当前选中项 / 抽屉状态写回配置（内部防抖落盘）。
@@ -502,6 +585,11 @@ impl WorkbenchView {
 
     fn active_session(&self) -> Option<&Session> {
         let session_id = self.active_session.as_ref()?;
+        if let Some(draft) = self.draft_session.as_ref() {
+            if &draft.id == session_id {
+                return Some(draft);
+            }
+        }
         self.nodes
             .iter()
             .flat_map(|node| node.sessions.iter())
@@ -522,6 +610,8 @@ impl WorkbenchView {
         if self.active_workspace.as_deref() != Some(workspace_id.as_str()) {
             self.active_workspace = Some(workspace_id);
             self.active_session = None;
+            self.draft_session = None;
+            self.ensure_draft_session();
         }
         self.persist(cx);
     }
@@ -529,6 +619,7 @@ impl WorkbenchView {
     fn select_session(&mut self, workspace_id: &str, session_id: &str, cx: &mut Context<Self>) {
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session_id.to_string());
+        self.draft_session = None;
         self.persist(cx);
         // 每个会话各自的历史与流式状态：切过去时按需从库里恢复。
         self.load_active_history(cx);
@@ -542,9 +633,9 @@ impl WorkbenchView {
         match store.add_workspace(&path) {
             Ok(workspace) => {
                 self.collapsed.remove(&workspace.id);
-                if self.active_workspace.is_none() {
-                    self.active_workspace = Some(workspace.id.clone());
-                }
+                // 刚添加的项目直接切过去：否则从下拉里添加完还停在旧项目上。
+                self.active_workspace = Some(workspace.id.clone());
+                self.active_session = None;
                 self.reload(cx);
                 cx.notify();
             }
@@ -573,6 +664,45 @@ impl WorkbenchView {
                         view.add_workspace_dir(path, cx);
                     });
                 }
+            }
+        })
+        .detach();
+    }
+
+    /// 新建对话页的「+」：从原生面板添加附件，走与拖放相同的分类路径。
+    fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(guard) = PathPickGuard::acquire("workbench-attach") else {
+            return;
+        };
+        cx.activate(true);
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("附加文件".into()),
+        });
+        let this = cx.weak_entity();
+        cx.spawn_in(window, async move |_, cx| {
+            let _guard = guard;
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update_in(cx, |view, _window, cx| {
+                    let root = view.workspace_cwd();
+                    let dropped = attachments::classify(
+                        root.as_deref(),
+                        crate::plugins::drop_target::normalize_dropped_paths(paths),
+                    );
+                    view.attached_files.extend(dropped.files);
+                    view.attached_images.extend(dropped.images);
+                    if let Some(reason) = dropped.rejected.first() {
+                        if let Some(session_id) = view.active_session.clone() {
+                            view.chats
+                                .entry(session_id)
+                                .or_default()
+                                .notice(reason.clone());
+                        }
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -610,19 +740,36 @@ impl WorkbenchView {
     }
 
     pub(super) fn create_session(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
+        // 先不落库：用户在这个会话里发出第一条消息时才写 SQLite。
+        // 否则每点一次「新会话」左栏就多一行永远为空的会话。
+        let session = Session::new(workspace_id, "workbench", "新会话");
+        self.active_workspace = Some(workspace_id.to_string());
+        self.active_session = Some(session.id.clone());
+        self.collapsed.remove(workspace_id);
+        self.draft_session = Some(session.clone());
+        // 新会话没有历史：直接标成「已加载的空对话」，首帧就走
+        // 新建对话页，不必等一次 `LoadHistory` 往返再闪过去。
+        let chat = self.chats.entry(session.id).or_default();
+        chat.loaded = true;
+        chat.blocks.clear();
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// 把草稿会话落库；失败就留着草稿，下次发送再试。
+    fn flush_draft_session(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.draft_session.clone() else {
+            return;
+        };
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        match store.create_session(workspace_id) {
-            Ok(session) => {
-                self.active_workspace = Some(workspace_id.to_string());
-                self.active_session = Some(session.id.clone());
-                self.collapsed.remove(workspace_id);
+        match store.insert_session(&session) {
+            Ok(()) => {
+                self.draft_session = None;
                 self.reload(cx);
-                self.persist(cx);
-                cx.notify();
             }
-            Err(error) => tracing::warn!(%error, "新建会话失败"),
+            Err(error) => tracing::warn!(%error, "新会话落库失败"),
         }
     }
 
@@ -740,6 +887,7 @@ impl WorkbenchView {
                     ready,
                     models,
                     modes,
+                    efforts,
                     error,
                 } => {
                     self.probing_agents.remove(&agent_id);
@@ -750,6 +898,7 @@ impl WorkbenchView {
                             SessionOptions {
                                 models: models.clone(),
                                 modes: modes.clone(),
+                                efforts: efforts.clone(),
                             },
                         );
                         // 用户没显式选过、当前自动选中的又还没打通：换这个能说话的。
@@ -788,9 +937,16 @@ impl WorkbenchView {
                     session_id,
                     models,
                     modes,
+                    efforts,
                 } => {
-                    self.options
-                        .insert(session_id, SessionOptions { models, modes });
+                    self.options.insert(
+                        session_id,
+                        SessionOptions {
+                            models,
+                            modes,
+                            efforts,
+                        },
+                    );
                 }
                 EngineEvent::Status {
                     session_id,
@@ -942,9 +1098,11 @@ impl WorkbenchView {
     fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_send = false;
         let text = self.composer.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() || self.engine.borrow().is_none() {
             return;
         }
+        // 第一条消息这一刻才把草稿会话写进库：左栏此时才需要它。
+        self.flush_draft_session(cx);
         let (Some(session), Some(workspace)) =
             (self.active_session().cloned(), self.workspace_cwd())
         else {
@@ -965,10 +1123,8 @@ impl WorkbenchView {
             acp_session_id: session.acp_session_id.clone(),
             model: settings.composer_model.clone(),
             mode: settings.composer_mode.clone(),
+            effort: settings.composer_effort.clone(),
         };
-        if self.engine.borrow().is_none() {
-            return;
-        }
         let resources: Vec<PromptResource> = self
             .attached_files
             .iter()
@@ -1090,6 +1246,25 @@ impl WorkbenchView {
         cx.notify();
     }
 
+    /// 用户显式选了一个 Agent：记住选择，并重新握一次手。
+    ///
+    /// 之前的失败结论作废（登录状态可能刚变过），下一帧 `ensure_agent_probe`
+    /// 会重新探测。
+    fn choose_composer_agent(&mut self, id: String, cx: &mut Context<Self>) {
+        let current = self.composer_agent_id(cx);
+        if current != id {
+            // 真的换了 Agent 才推进代次：同一目标重复点击不重播动画。
+            self.previous_agent_id = Some(current);
+            self.agent_switch_seq = self.agent_switch_seq.wrapping_add(1);
+        }
+        self.set_composer_pref(cx, |settings| {
+            settings.composer_agent_id = Some(id.clone());
+        });
+        self.probe_attempts.remove(&id);
+        self.agent_probe_errors.remove(&id);
+        self.ensure_agent_probe(cx);
+    }
+
     /// 后台探测当前选中 Agent 的模型/模式：每个 Agent 只探一次。
     ///
     /// 探测在引擎里跑（`ProbeAgent`），结果按 `agent_id` 缓存；用户在发第一条
@@ -1142,12 +1317,13 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 把用户的模型 / 模式选择下发给引擎：已连上的会话立刻切，未连上的等握手。
+    /// 把用户的模型 / 模式 / 思考强度选择下发给引擎：已连上的会话立刻切，
+    /// 未连上的等握手。
     fn apply_session_option(
         &mut self,
         cx: &mut Context<Self>,
         session_id: Option<String>,
-        is_model: bool,
+        kind: OptionKind,
         change: OptionChange,
     ) {
         let Some(session_id) = session_id else {
@@ -1156,8 +1332,9 @@ impl WorkbenchView {
         if let Some(handle) = self.engine.borrow().as_ref() {
             handle.send(EngineCmd::SetSessionOption {
                 session_id,
-                model: is_model.then(|| change.clone()),
-                mode: (!is_model).then_some(change),
+                model: (kind == OptionKind::Model).then(|| change.clone()),
+                mode: (kind == OptionKind::Mode).then(|| change.clone()),
+                effort: (kind == OptionKind::Effort).then_some(change),
             });
         }
         cx.notify();
@@ -1409,6 +1586,18 @@ impl WorkbenchView {
 
     fn render_sidebar_header(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let new_chat = {
+            let weak = weak.clone();
+            icon_action(
+                ("wb-new-session", 0usize),
+                gpui_kit::assets::IconName::FilePlus,
+                muted,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = weak.update(cx, |view, cx| view.new_session_in_active_workspace(cx));
+            })
+        };
         let add = {
             let weak = weak.clone();
             icon_action(
@@ -1451,6 +1640,7 @@ impl WorkbenchView {
                     .font_semibold()
                     .child("工作台"),
             )
+            .child(new_chat)
             .child(add)
             .child(refresh)
             .into_any_element()
@@ -1899,6 +2089,7 @@ impl WorkbenchView {
             );
         };
         let workspace_path = node.workspace.root_path.clone();
+        let workspace_id = node.workspace.id.clone();
         let Some(session_id) = self.active_session.clone() else {
             let weak = weak.clone();
             let workspace_id = node.workspace.id.clone();
@@ -1928,22 +2119,40 @@ impl WorkbenchView {
             self.reset_context_panel(Path::new(&workspace_path), cx);
             self.ensure_context_panel_loaded(cx);
         }
-        let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
-        let approvals = self.render_approvals(weak, &session_id, cx);
-        let composer = self.render_composer(weak, &session_id, window, cx);
-        // 对话区必须撑满主区：横排行默认 `items_center`，`flex_1` 只作用于主轴
-        // （宽度），交叉轴高度会退化成内容高度。100 行 Markdown 表格因此把
-        // `wb-chat` 撑到约 2000px，Composer 被推到视口下方裁掉，transcript 的
-        // 滚动视口也等于内容高度（`max_offset == 0`，滚轮无效）。
-        let chat = probe(v_flex().id("wb-chat"), "wb-chat")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .child(transcript)
-            .child(approvals)
-            .child(composer)
-            .into_any_element();
+        let new_conversation = self.is_new_conversation(&session_id);
+        let chat = if new_conversation {
+            probe(v_flex().id("wb-chat-new"), "wb-chat-new")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .child(self.render_new_conversation(
+                    weak,
+                    &session_id,
+                    &workspace_id,
+                    &workspace_path,
+                    window,
+                    cx,
+                ))
+        } else {
+            let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
+            let approvals = self.render_approvals(weak, &session_id, cx);
+            let composer = self.render_composer(weak, &session_id, window, cx);
+            // 对话区必须撑满主区：横排行默认 `items_center`，`flex_1` 只作用于主轴
+            // （宽度），交叉轴高度会退化成内容高度。100 行 Markdown 表格因此把
+            // `wb-chat` 撑到约 2000px，Composer 被推到视口下方裁掉，transcript 的
+            // 滚动视口也等于内容高度（`max_offset == 0`，滚轮无效）。
+            probe(v_flex().id("wb-chat"), "wb-chat")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(transcript)
+                .child(approvals)
+                .child(composer)
+        }
+        .into_any_element();
         // 交叉轴必须拉伸：`h_flex()` 默认 `items_center`，子项没有显式高度时
         // 只按内容测量，长对话会把整行顶出视口。
         let mut row = h_flex()
@@ -1957,6 +2166,305 @@ impl WorkbenchView {
             row = row.child(self.render_context_panel(weak, window, cx));
         }
         row.into_any_element()
+    }
+
+    /// 空会话的唯一判据：历史已到、没有消息 / 授权 / 错误，也不在运行。
+    /// 刚新建的会话在 `create_session` 里直接置 `loaded = true`，避免等
+    /// `LoadHistory` 那几帧先闪一次贴底 Composer。
+    fn is_new_conversation(&self, session_id: &str) -> bool {
+        self.chats.get(session_id).is_some_and(|chat| {
+            chat.loaded
+                && chat.blocks.is_empty()
+                && chat.permissions.is_empty()
+                && chat.error.is_none()
+                && !chat.is_running()
+        })
+    }
+
+    /// 新建对话页：Agent 胶囊行 + 大输入框 + 工作区 / 分支一行。
+    fn render_new_conversation(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        workspace_id: &str,
+        workspace_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+            let theme = cx.theme();
+            (
+                theme.border,
+                theme.muted,
+                theme.muted_foreground,
+                theme.foreground,
+            )
+        };
+        let current_agent = self.composer_agent_id(cx);
+        // 不可用的 Agent 不占位置：装都没装，列出来只会制造噪音。
+        let agents: Vec<AgentSummary> = self
+            .agents
+            .iter()
+            .filter(|agent| agent.installed)
+            .cloned()
+            .collect();
+        let detected = !self.agents.is_empty();
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let switch_seq = self.agent_switch_seq;
+        let previous_agent = self.previous_agent_id.clone();
+        // 只有真的切换过（代次 > 0）才让胶囊做宽度动画；首帧直接落位。
+        let switching = switch_seq > 0;
+        let pills = if agents.is_empty() && !detected {
+            vec![div()
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(999.))
+                .border_1()
+                .border_color(border.alpha(0.6))
+                .text_size(px(12.))
+                .text_color(muted)
+                .child("正在检测 Agent…")
+                .into_any_element()]
+        } else if agents.is_empty() {
+            vec![div()
+                .h(px(30.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(999.))
+                .border_1()
+                .border_color(border.alpha(0.6))
+                .text_size(px(12.))
+                .text_color(muted)
+                .child("没有可用的 Agent")
+                .into_any_element()]
+        } else {
+            agents
+                .iter()
+                .map(|agent| {
+                    let selected = agent.id == current_agent;
+                    let leaving = !selected && previous_agent.as_deref() == Some(agent.id.as_str());
+                    let animated = motion_enabled && switching && (selected || leaving);
+                    let weak = weak.clone();
+                    let id = agent.id.clone();
+                    // 展开宽度按真实文本量出来，胶囊才能从圆形滑出、再滑回去。
+                    let (from_w, to_w) = if animated {
+                        let full_w = agent_pill_full_width(window, cx, &agent.name);
+                        if selected {
+                            (px(30.), full_w)
+                        } else {
+                            (full_w, px(30.))
+                        }
+                    } else {
+                        (px(0.), px(0.))
+                    };
+                    let pill = div()
+                        .id(format!("wb-new-agent-{}", agent.id))
+                        .h(px(30.))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded(px(999.))
+                        .cursor_pointer()
+                        .when(animated, |this| {
+                            this.relative().pl(px(6.)).overflow_hidden()
+                        })
+                        .when(!animated, |this| this.justify_center())
+                        .when(!animated && selected, |this| {
+                            this.pl(px(6.))
+                                .pr(px(12.))
+                                .bg(surface.alpha(0.85))
+                                .border_1()
+                                .border_color(border.alpha(0.9))
+                        })
+                        .when(!selected, |this| {
+                            this.hover(|this| this.bg(surface.alpha(0.5)))
+                        })
+                        .when(!animated && !selected, |this| this.w(px(30.)))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let id = id.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.choose_composer_agent(id, cx);
+                            });
+                        })
+                        .child(
+                            // 图标不许被 flex 压缩：胶囊收起时文字先让位，
+                            // 否则图标会被挤成 0px（GPUI 会刷 "can't render at a zero size"）。
+                            div()
+                                .id(format!("wb-new-agent-icon-{}", agent.id))
+                                .debug_selector({
+                                    let selector = format!("wb-new-agent-icon-{}", agent.id);
+                                    move || selector
+                                })
+                                .flex_shrink_0()
+                                .child(super::agent_icon::agent_icon(&agent.id, px(16.))),
+                        )
+                        .when(selected || leaving, |this| {
+                            let label = div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(13.))
+                                .child(agent.name.clone());
+                            if animated {
+                                // 绝对定位：文字不参与 flex，宽度动画期间不会被压缩或挤掉图标。
+                                // 同时随宽度淡入淡出，收起末尾不留文字残边。
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(28.))
+                                        .top(px(0.))
+                                        .h(px(30.))
+                                        .flex()
+                                        .items_center()
+                                        .child(label)
+                                        .with_animation(
+                                            crate::motion::transition_id(
+                                                "wb-agent-label",
+                                                &agent.id,
+                                                switch_seq,
+                                            ),
+                                            Animation::new(crate::motion::DURATION_STANDARD)
+                                                .with_easing(crate::motion::ease_out),
+                                            move |this, delta| {
+                                                this.opacity(if selected {
+                                                    delta
+                                                } else {
+                                                    1. - delta
+                                                })
+                                            },
+                                        ),
+                                )
+                            } else {
+                                this.child(label)
+                            }
+                        });
+                    if !animated {
+                        return pill.into_any_element();
+                    }
+                    // 宽度、内边距、底色、描边同步插值：选中展开、旧的收起。
+                    pill.with_animation(
+                        crate::motion::transition_id("wb-agent-pill", &agent.id, switch_seq),
+                        Animation::new(crate::motion::DURATION_STANDARD)
+                            .with_easing(crate::motion::ease_out),
+                        move |this, delta| {
+                            let tint = if selected { delta } else { 1. - delta };
+                            this.w(from_w + (to_w - from_w) * delta)
+                                .border_1()
+                                .border_color(border.alpha(0.9 * tint))
+                                .bg(surface.alpha(0.85 * tint))
+                        },
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        };
+        let agent_row = probe(h_flex().id("wb-new-agents"), "wb-new-agents")
+            .items_center()
+            .gap(px(2.))
+            .p(px(4.))
+            .rounded(px(999.))
+            .border_1()
+            .border_color(border.alpha(0.7))
+            .bg(surface.alpha(0.28))
+            .children(pills);
+
+        let composer = self.render_composer_inner(weak, session_id, true, window, cx);
+
+        let workspaces: Vec<(String, String)> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let name = Path::new(&node.workspace.root_path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&node.workspace.root_path)
+                    .to_string();
+                (node.workspace.id.clone(), name)
+            })
+            .collect();
+        let workspace_label = Path::new(workspace_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(workspace_path)
+            .to_string();
+        let active_workspace = workspace_id.to_string();
+        let weak_workspace = weak.clone();
+        let workspace_menu = Button::new("wb-new-workspace")
+            .ghost()
+            .small()
+            .icon(Icon::new(gpui_kit::assets::IconName::Folder).size_3())
+            .label(workspace_label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                let weak_add = weak_workspace.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new("添加本地仓库")
+                            .icon(Icon::new(gpui_kit::assets::IconName::Plus))
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    weak_add.update(cx, |view, cx| view.pick_workspace(window, cx));
+                            }),
+                    )
+                    .separator();
+                for (id, name) in &workspaces {
+                    let weak = weak_workspace.clone();
+                    let id = id.clone();
+                    let mut item = PopupMenuItem::new(name.clone());
+                    if id == active_workspace {
+                        item = item.checked(true);
+                    }
+                    menu = menu.item(item.on_click(move |_, _, cx| {
+                        let id = id.clone();
+                        let _ = weak.update(cx, |view, cx| view.create_session(&id, cx));
+                    }));
+                }
+                menu
+            });
+
+        let branch = self
+            .context_panel
+            .git
+            .as_ref()
+            .filter(|_git| self.context_panel.git_root.as_deref() == Some(workspace_path))
+            .and_then(|git| git.branch.clone())
+            .filter(|branch| !branch.is_empty());
+        let weak_branch = weak.clone();
+        let branch_button = Button::new("wb-new-branch")
+            .ghost()
+            .small()
+            .icon(Icon::new(gpui_kit::assets::IconName::GitBranch).size_3())
+            .label(branch.unwrap_or_else(|| "分支".to_string()))
+            .on_click(move |_, _, cx| {
+                let _ = weak_branch.update(cx, |view, cx| {
+                    view.open_context_tab(ContextTab::Git, cx);
+                });
+            });
+
+        v_flex()
+            .w(px(880.))
+            .max_w_full()
+            .px(px(24.))
+            .items_center()
+            .gap(px(18.))
+            .child(
+                div()
+                    .relative()
+                        wordmark_animate,
+            )
+            .child(agent_row)
+            .child(composer)
+            .child(
+                probe(h_flex().id("wb-new-context"), "wb-new-context")
+                    .w_full()
+                    .px(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .child(workspace_menu)
+                    .child(branch_button),
+            )
+            .into_any_element()
     }
 
     /// 右栏左侧 4px 拖拽把手。
@@ -2004,7 +2512,7 @@ impl WorkbenchView {
                 .justify_center()
                 .gap_2()
                 .px(px(24.))
-                .child(div().text_size(px(13.)).child("开始一段对话"))
+                .child(div().text_size(px(13.)).child("正在载入对话…"))
                 .child(
                     div()
                         .max_w(px(560.))
@@ -2393,6 +2901,19 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_composer_inner(weak, session_id, false, window, cx)
+    }
+
+    /// `hero` = 新建对话页中央的大输入框；否则是对话底部的贴底输入框。
+    /// 两者共用同一个 `TextareaState`，账号、附件、@ 浮层与菜单逻辑只有一份。
+    fn render_composer_inner(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        hero: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (primary, border, surface) = {
             let theme = cx.theme();
             (theme.primary, theme.border, theme.muted)
@@ -2436,8 +2957,17 @@ impl WorkbenchView {
         } else {
             session_choices.modes.clone()
         };
+        let efforts = if session_choices.efforts.is_empty() {
+            probed
+                .as_ref()
+                .map(|options| options.efforts.clone())
+                .unwrap_or_default()
+        } else {
+            session_choices.efforts.clone()
+        };
         let model_label = choice_label(&models, settings.composer_model.as_deref(), "默认模型");
         let mode_label = choice_label(&modes, settings.composer_mode.as_deref(), "默认模式");
+        let effort_label = choice_label(&efforts, settings.composer_effort.as_deref(), "思考强度");
 
         if self.pending_mention_accept {
             self.pending_mention_accept = false;
@@ -2508,14 +3038,7 @@ impl WorkbenchView {
                             .on_click(move |_, _, cx| {
                                 let id = id.clone();
                                 let _ = weak.update(cx, |view, cx| {
-                                    view.set_composer_pref(cx, |settings| {
-                                        settings.composer_agent_id = Some(id.clone());
-                                    });
-                                    // 用户亲手点了这个 Agent：之前的失败结论作废，
-                                    // 重新握一次手（登录状态可能刚变过）。
-                                    view.probe_attempts.remove(&id);
-                                    view.agent_probe_errors.remove(&id);
-                                    view.ensure_agent_probe(cx);
+                                    view.choose_composer_agent(id, cx);
                                 });
                             }),
                     )
@@ -2599,6 +3122,127 @@ impl WorkbenchView {
                 popover = popover.child(panel);
             }
             popover.into_any_element()
+        };
+
+        // 新建对话页底栏：附件、模型 / 模式、圆形发送。插件入口留给会话内的
+        // 贴底 Composer，这里不重复摆一个胶囊。
+        let hero_footer = if hero {
+            let weak_attach = weak.clone();
+            let attach = Button::new("wb-composer-attach")
+                .ghost()
+                .rounded(px(999.))
+                .tooltip("附加文件")
+                .icon(Icon::new(gpui_kit::assets::IconName::Plus).size_3())
+                .on_click(move |_, window, cx| {
+                    let _ = weak_attach.update(cx, |view, cx| view.pick_attachments(window, cx));
+                });
+            let model = self.render_model_menu(
+                ChoiceMenuSpec {
+                    label: model_label.clone(),
+                    choices: models.clone(),
+                    current: settings.composer_model.clone(),
+                    session_id: Some(session_id.to_string()),
+                    kind: OptionKind::Model,
+                    loading: probing,
+                    note: probe_note.clone(),
+                },
+                weak,
+                window,
+                cx,
+            );
+            // 思考强度只有 Agent 在 `configOptions` 里报了 thought_level 才出现；
+            // 不支持就整段不渲染，别给用户一个永远空着的下拉。
+            let effort = (!efforts.is_empty()).then(|| {
+                probe(
+                    div().id("wb-composer-effort-slot").flex_shrink_0(),
+                    "wb-composer-effort-slot",
+                )
+                .child(choice_menu(
+                    "wb-composer-effort",
+                    ChoiceMenuSpec {
+                        label: effort_label.clone(),
+                        choices: efforts.clone(),
+                        current: settings.composer_effort.clone(),
+                        session_id: Some(session_id.to_string()),
+                        kind: OptionKind::Effort,
+                        loading: probing,
+                        note: probe_note.clone(),
+                    },
+                    weak.clone(),
+                    |settings, value| settings.composer_effort = value,
+                ))
+                .into_any_element()
+            });
+            let mode = choice_menu(
+                "wb-composer-mode",
+                ChoiceMenuSpec {
+                    label: mode_label.clone(),
+                    choices: modes.clone(),
+                    current: settings.composer_mode.clone(),
+                    session_id: Some(session_id.to_string()),
+                    kind: OptionKind::Mode,
+                    loading: probing,
+                    note: probe_note.clone(),
+                },
+                weak.clone(),
+                |settings, value| settings.composer_mode = value,
+            );
+            // 空输入时发送键保持中性灰（和截图一致），有内容才点亮成主色。
+            let can_send = !self.composer.read(cx).value().trim().is_empty()
+                || !self.attached_files.is_empty()
+                || !self.attached_images.is_empty();
+            let (send_bg, send_fg) = if can_send {
+                (primary, cx.theme().primary_foreground)
+            } else {
+                (surface.alpha(0.9), cx.theme().muted_foreground)
+            };
+            let weak_send = weak.clone();
+            let send = div()
+                .id("wb-composer-send-round")
+                .size(px(30.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(999.))
+                .bg(send_bg)
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.9))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    let _ = weak_send.update(cx, |view, cx| view.send_prompt(window, cx));
+                })
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::Send)
+                        .size_3()
+                        .text_color(send_fg),
+                );
+            Some(
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .items_center()
+                    .child(attach)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .rounded(px(999.))
+                            .border_1()
+                            .border_color(border.alpha(0.6))
+                            .bg(surface.alpha(0.35))
+                            .px(px(4.))
+                            .child(model)
+                            .when_some(effort, |this, effort| {
+                                this.child(div().text_size(px(11.)).text_color(subtitle).child("/"))
+                                    .child(effort)
+                            })
+                            .child(div().text_size(px(11.)).text_color(subtitle).child("/"))
+                            .child(mode),
+                    )
+                    .child(div().flex_1())
+                    .child(send),
+            )
+        } else {
+            None
         };
 
         let attachment_chips = if self.attached_files.is_empty() && self.attached_images.is_empty()
@@ -2804,7 +3448,7 @@ impl WorkbenchView {
             })
             .child(
                 Textarea::new(&self.composer)
-                    .h(px(52.))
+                    .h(if hero { px(92.) } else { px(52.) })
                     .bordered(false)
                     .appearance(false)
                     .accessibility_id("wb-composer-input"),
@@ -2815,9 +3459,7 @@ impl WorkbenchView {
         probe(v_flex().id("wb-composer"), "wb-composer")
             .flex_shrink_0()
             .w_full()
-            .px(px(18.))
-            .pt(px(4.))
-            .pb(px(12.))
+            .when(!hero, |this| this.px(px(18.)).pt(px(4.)).pb(px(12.)))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover.alpha(0.6)))
             .on_drop::<ExternalPaths>(move |paths, _, cx| {
                 let raw = paths.paths().to_vec();
@@ -2843,36 +3485,61 @@ impl WorkbenchView {
             .child(
                 v_flex()
                     .w_full()
-                    .rounded(px(10.))
+                    .rounded(if hero { px(14.) } else { px(10.) })
                     .border_1()
                     .border_color(border_color)
-                    .bg(surface.alpha(0.30))
-                    .px(px(10.))
-                    .py(px(8.))
+                    .bg(surface.alpha(if hero { 0.42 } else { 0.30 }))
+                    .px(if hero { px(14.) } else { px(10.) })
+                    .py(if hero { px(12.) } else { px(8.) })
                     .gap_1()
                     .when_some(attachment_chips, |this, chips| this.child(chips))
                     .child(input)
-                    .child(
+                    .child(if let Some(footer) = hero_footer {
+                        footer
+                    } else {
+                        let effort_menu = (!efforts.is_empty()).then(|| {
+                            probe(
+                                div().id("wb-composer-effort-slot").flex_shrink_0(),
+                                "wb-composer-effort-slot",
+                            )
+                            .child(choice_menu(
+                                "wb-composer-effort",
+                                ChoiceMenuSpec {
+                                    label: effort_label.clone(),
+                                    choices: efforts.clone(),
+                                    current: settings.composer_effort.clone(),
+                                    session_id: Some(session_id.to_string()),
+                                    kind: OptionKind::Effort,
+                                    loading: probing,
+                                    note: probe_note.clone(),
+                                },
+                                weak.clone(),
+                                |settings, value| settings.composer_effort = value,
+                            ))
+                            .into_any_element()
+                        });
+                        let model_menu = self.render_model_menu(
+                            ChoiceMenuSpec {
+                                label: model_label,
+                                choices: models,
+                                current: settings.composer_model.clone(),
+                                session_id: Some(session_id.to_string()),
+                                kind: OptionKind::Model,
+                                loading: probing,
+                                note: probe_note.clone(),
+                            },
+                            weak,
+                            window,
+                            cx,
+                        );
                         h_flex()
                             .w_full()
                             .gap_1()
                             .items_center()
                             .child(capsule)
                             .child(agent_button)
-                            .child(self.render_model_menu(
-                                ChoiceMenuSpec {
-                                    label: model_label,
-                                    choices: models,
-                                    current: settings.composer_model.clone(),
-                                    session_id: Some(session_id.to_string()),
-                                    is_model: true,
-                                    loading: probing,
-                                    note: probe_note.clone(),
-                                },
-                                weak,
-                                window,
-                                cx,
-                            ))
+                            .child(model_menu)
+                            .when_some(effort_menu, |this, effort| this.child(effort))
                             .child(choice_menu(
                                 "wb-composer-mode",
                                 ChoiceMenuSpec {
@@ -2880,7 +3547,7 @@ impl WorkbenchView {
                                     choices: modes,
                                     current: settings.composer_mode.clone(),
                                     session_id: Some(session_id.to_string()),
-                                    is_model: false,
+                                    kind: OptionKind::Mode,
                                     loading: probing,
                                     note: probe_note,
                                 },
@@ -2888,8 +3555,8 @@ impl WorkbenchView {
                                 |settings, value| settings.composer_mode = value,
                             ))
                             .child(div().flex_1())
-                            .child(action),
-                    ),
+                            .child(action)
+                    }),
             )
             .into_any_element()
     }
@@ -2965,7 +3632,7 @@ impl WorkbenchView {
                             view.apply_session_option(
                                 cx,
                                 Some(session.clone()),
-                                true,
+                                OptionKind::Model,
                                 OptionChange::Clear,
                             );
                             view.model_menu_open = false;
@@ -3013,7 +3680,7 @@ impl WorkbenchView {
                             view.apply_session_option(
                                 cx,
                                 Some(session.clone()),
-                                true,
+                                OptionKind::Model,
                                 OptionChange::Set(value.clone()),
                             );
                             view.model_menu_open = false;
@@ -4142,11 +4809,20 @@ fn diff_line(text: String, color: Hsla, mono: &SharedString) -> AnyElement {
         .into_any_element()
 }
 
-/// 一个会话的模型 / 模式候选。
+/// 一个会话的模型 / 模式 / 思考强度候选。
 #[derive(Clone, Default)]
 struct SessionOptions {
     models: Vec<SessionChoice>,
     modes: Vec<SessionChoice>,
+    efforts: Vec<SessionChoice>,
+}
+
+/// 选择器同步的是哪一种会话选项（决定回写给引擎的 `OptionChange` 落到哪个槽）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionKind {
+    Model,
+    Mode,
+    Effort,
 }
 
 /// 选择器胶囊的数据源与状态。
@@ -4159,8 +4835,8 @@ struct ChoiceMenuSpec {
     current: Option<String>,
     /// 需要同步切换的会话（没有会话时只落设置）。
     session_id: Option<String>,
-    /// 这是模型选择器还是模式选择器。
-    is_model: bool,
+    /// 这是模型 / 模式 / 思考强度选择器。
+    kind: OptionKind,
     /// 该 Agent 正在探测：下拉里如实说「正在加载」。
     loading: bool,
     /// 探测失败原因：下拉里说清为什么没有可选项。
@@ -4219,11 +4895,11 @@ fn choice_menu(
     apply: fn(&mut WorkbenchSettings, Option<String>),
 ) -> AnyElement {
     let session = spec.session_id.clone();
-    let is_model = spec.is_model;
-    let loading_label = if is_model {
-        "正在加载模型列表…"
-    } else {
-        "正在加载模式列表…"
+    let kind = spec.kind;
+    let loading_label = match kind {
+        OptionKind::Model => "正在加载模型列表…",
+        OptionKind::Mode => "正在加载模式列表…",
+        OptionKind::Effort => "正在加载思考强度列表…",
     };
     Button::new(id)
         .ghost()
@@ -4244,7 +4920,7 @@ fn choice_menu(
                                 view.apply_session_option(
                                     cx,
                                     session.clone(),
-                                    is_model,
+                                    kind,
                                     OptionChange::Clear,
                                 );
                             });
@@ -4279,7 +4955,7 @@ fn choice_menu(
                                     view.apply_session_option(
                                         cx,
                                         session.clone(),
-                                        is_model,
+                                        kind,
                                         OptionChange::Set(value.clone()),
                                     );
                                 });
@@ -4583,11 +5259,33 @@ mod tests {
     }
 }
 
+/// Agent 胶囊展开后的整宽：左右内边距 + 图标 + 间距 + 名字（含 2px 余量）。
+///
+/// 胶囊宽度是布局动画的终点，必须提前量出来；宽度由 `w()` 显式给定，
+/// 文本在动画过程中被 `overflow_hidden` 裁掉。
+fn agent_pill_full_width(window: &Window, cx: &App, name: &str) -> Pixels {
+    let theme = cx.theme();
+    let run = TextRun {
+        len: name.len(),
+        font: font(theme.font_family.clone()),
+        color: theme.foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let text_width = window
+        .text_system()
+        .shape_line(name.to_string().into(), px(13.), &[run], None)
+        .width();
+    // 左 6 + 图标 16 + 间距 6 + 文字 + 右 12 + 边框 2
+    px(6.) + px(16.) + px(6.) + text_width + px(12.) + px(2.)
+}
+
 #[cfg(test)]
 mod layout_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use super::{WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT};
+    use super::{SessionOptions, WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT};
     use crate::app_state::AppState;
     use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
     use crate::shell::workbench::store::WorkspaceNode;
@@ -4597,6 +5295,7 @@ mod layout_tests {
         TestAppContext, TouchPhase, VisualTestContext,
     };
     use melody_core::{AppConfig, ConfigStore};
+    use melody_engine::{AgentAcpState, AgentSummary, SessionChoice};
     use std::path::Path;
 
     const WINDOW_W: f32 = 1450.0;
@@ -4794,5 +5493,470 @@ mod layout_tests {
         );
         let (_, max_with_panel) = scroll_state(cx, &view, &session_id);
         assert!(max_with_panel > px(0.0));
+    }
+
+    /// 空会话走中央新建对话页：Agent 行、大输入框、工作区/分支行依次排开，
+    /// 输入框居中且不再贴底；有内容的会话仍走 `wb-chat`。
+    /// 切换 Agent 时，新选中的胶囊从 30px 圆形开始展开，旧的在首帧还保持展开——
+    /// 宽度插值真的在跑，而不是瞬间换宽度。
+    #[gpui_kit::test]
+    fn switching_agent_animates_pill_width(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let agent = |id: &str, name: &str| AgentSummary {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            installed: true,
+            version: None,
+            acp: AgentAcpState::Ready,
+            acp_note: None,
+            install_hint: None,
+        };
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.agents = vec![agent("pi", "Claude Code"), agent("codex", "Codex CLI")];
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let before = cx.debug_bounds("wb-new-agents").expect("Agent 行");
+        // 两个名字宽度不同：真切换后行宽必然变化；首帧动画未跨步时应与旧版一致。
+        assert!(
+            before.size.width > px(100.0) && before.size.width < px(400.0),
+            "胶囊行宽度 {} 异常",
+            before.size.width
+        );
+
+        view.update(cx, |view, cx| {
+            view.choose_composer_agent("codex".to_string(), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (seq, previous) = view.read_with(cx, |view, _| {
+            (view.agent_switch_seq, view.previous_agent_id.clone())
+        });
+        let after = cx.debug_bounds("wb-new-agents").expect("Agent 行");
+        assert_eq!(seq, 1, "切换应推进动画代次");
+        assert_eq!(previous.as_deref(), Some("pi"));
+        assert!(
+            (after.size.width - before.size.width).abs() <= px(1.0),
+            "首帧宽度应停在旧布局（旧胶囊仍展开、新胶囊仍收着）：{} → {}",
+            before.size.width,
+            after.size.width
+        );
+        // 两个胶囊都在动画中：图标不能被文字挤出 0 宽。
+        let pi_icon = cx.debug_bounds("wb-new-agent-icon-pi").expect("pi 图标");
+        eprintln!(
+            "DBG pi={:?} codex={:?} row={:?}",
+            pi_icon.size,
+            cx.debug_bounds("wb-new-agent-icon-codex").unwrap().size,
+            after.size
+        );
+        let codex_icon = cx
+            .debug_bounds("wb-new-agent-icon-codex")
+            .expect("codex 图标");
+        assert_eq!(pi_icon.size.width, px(16.0), "pi 图标被压缩");
+        assert_eq!(codex_icon.size.width, px(16.0), "codex 图标被压缩");
+
+        // 重复点同一个不重播。
+        view.update(cx, |view, cx| {
+            view.choose_composer_agent("codex".to_string(), cx);
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.agent_switch_seq), 1);
+    }
+
+    #[gpui_kit::test]
+    fn blank_session_renders_centered_hero(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.agents = vec![
+                AgentSummary {
+                    id: "pi".to_string(),
+                    name: "Claude Code".to_string(),
+                    description: String::new(),
+                    installed: true,
+                    version: None,
+                    acp: AgentAcpState::Ready,
+                    acp_note: None,
+                    install_hint: None,
+                },
+                AgentSummary {
+                    id: "codex".to_string(),
+                    name: "Codex CLI".to_string(),
+                    description: String::new(),
+                    installed: false,
+                    version: None,
+                    acp: AgentAcpState::Ready,
+                    acp_note: None,
+                    install_hint: None,
+                },
+            ];
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(
+            cx.debug_bounds("wb-chat").is_none(),
+            "空会话不应再渲染贴底对话区"
+        );
+        let hero = cx.debug_bounds("wb-chat-new").expect("新建对话页");
+        let agents = cx.debug_bounds("wb-new-agents").expect("Agent 行");
+        let composer = cx.debug_bounds("wb-composer").expect("wb-composer");
+        let context = cx.debug_bounds("wb-new-context").expect("工作区行");
+
+        assert!(
+            agents.bottom() <= composer.top() && composer.bottom() <= context.top(),
+            "三段顺序错乱：agents {agents:?} composer {composer:?} context {context:?}"
+        );
+        assert!(
+            hero.top() <= agents.top() && context.bottom() <= hero.bottom() + px(1.0),
+            "新建对话页内容超出可视区：hero {hero:?} context {context:?}"
+        );
+        // 输入卡明显高于贴底 Composer（52px 输入 + 30px 底栏）。
+        assert!(
+            composer.size.height > px(120.0),
+            "大输入框高度只有 {}",
+            composer.size.height
+        );
+        assert!(
+            (composer.center().x - px(WINDOW_W / 2.0)).abs() <= px(1.0),
+            "输入框没有水平居中：{:?}",
+            composer
+        );
+        assert!(
+            composer.size.width <= px(880.0) && composer.size.width >= px(800.0),
+            "输入框宽度 {} 不在 880 上限内",
+            composer.size.width
+        );
+        // 选中 Agent 带文字、未选中的只有图标：胶囊行必须真的撑开，
+        // 且整行仍收在 680 的列宽内。
+        assert!(
+            agents.size.width > px(100.0) && agents.size.width <= px(880.0),
+            "Agent 胶囊行宽度 {} 异常",
+            agents.size.width
+        );
+        // 未安装的 Agent 不进胶囊行。
+        assert!(
+            cx.debug_bounds("wb-new-agent-codex").is_none(),
+            "未安装的 Agent 不该出现"
+        );
+    }
+
+    /// 思考强度选择器只在 Agent 自报 `thought_level` 时出现；不支持时
+    /// 不能给用户一个永远空着的下拉。
+    #[gpui_kit::test]
+    fn effort_picker_appears_only_when_agent_reports_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            let store = view.store.as_ref().expect("测试用 store 应已打开");
+            store.add_workspace(&workspace_root).expect("添加工作区")
+        });
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            // 显式选择只在 Agent 已安装时才生效；这个用例不拉引擎，只验证渲染。
+            view.agents = vec![AgentSummary {
+                id: "codex".to_string(),
+                name: "Codex CLI".to_string(),
+                description: String::new(),
+                installed: true,
+                version: None,
+                acp: AgentAcpState::Ready,
+                acp_note: None,
+                install_hint: None,
+            }];
+            view.create_session(&workspace.id, cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("codex".to_string())
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-composer-effort-slot").is_none(),
+            "Agent 没报思考强度时不该出现选择器"
+        );
+
+        view.update(cx, |view, cx| {
+            view.agent_options.insert(
+                "codex".to_string(),
+                SessionOptions {
+                    models: Vec::new(),
+                    modes: Vec::new(),
+                    efforts: vec![
+                        SessionChoice {
+                            id: "low".to_string(),
+                            name: "Low".to_string(),
+                        },
+                        SessionChoice {
+                            id: "high".to_string(),
+                            name: "High".to_string(),
+                        },
+                    ],
+                },
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-composer-effort-slot").is_some(),
+            "Agent 报了 thought_level 后应出现思考强度选择器"
+        );
+    }
+
+    /// 新建会话的第一帧就是新建对话页：`create_session` 直接把空对话标成
+    /// 已加载，不等 `LoadHistory` 那一趟往返。
+    #[gpui_kit::test]
+    fn create_session_shows_hero_on_first_frame(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            let store = view.store.as_ref().expect("测试用 store 应已打开");
+            store.add_workspace(&workspace_root).expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("新会话已是当前会话")
+        });
+        // 草稿会话只是在内存里：左栏列表和 SQLite 都不该出现空会话。
+        let node = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")[0].clone()
+        });
+        assert!(
+            node.sessions.is_empty(),
+            "没发消息的新会话不该落库：{:?}",
+            node.sessions.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        cx.update(|_, cx| {
+            let chat = view.read(cx).chats.get(&session_id).expect("会话已入表");
+            assert!(chat.loaded && chat.blocks.is_empty(), "新会话应是空对话");
+        });
+        assert!(
+            cx.debug_bounds("wb-chat-new").is_some(),
+            "新建会话首帧没有走新建对话页"
+        );
+        assert!(cx.debug_bounds("wb-chat").is_none());
+        assert!(cx.debug_bounds("wb-composer").is_some());
+
+        // 第一次发送（这里直接触发落库步骤）才写进库，且 id 保持同一份。
+        view.update(cx, |view, cx| view.flush_draft_session(cx));
+        let node = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")[0].clone()
+        });
+        assert_eq!(node.sessions.len(), 1, "发送后会话应落库");
+        assert_eq!(node.sessions[0].id, session_id, "落库沿用草稿 id");
+    }
+
+    /// 侧栏顶部的新建会话入口：没有选中工作区时什么都不做；
+    /// 选中后得到一个不落库的草稿。
+    #[gpui_kit::test]
+    fn new_session_action_starts_a_draft(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        // 没有工作区时点了也不该凭空造会话。
+        view.update(cx, |view, cx| view.new_session_in_active_workspace(cx));
+        view.update(cx, |view, _| assert!(view.active_session.is_none()));
+
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.select_workspace(workspace.id.clone(), cx);
+        });
+        view.update(cx, |view, cx| view.new_session_in_active_workspace(cx));
+        // 引擎状态事件会顺手重读列表；草稿不在 nodes 里，不能被当成失效选择删掉。
+        view.update(cx, |view, cx| view.reload(cx));
+        view.update(cx, |view, _| {
+            assert!(
+                view.draft_session.is_some() && view.active_session.is_some(),
+                "重读列表不该清掉草稿会话"
+            );
+        });
+        let node = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")[0].clone()
+        });
+        assert!(node.sessions.is_empty(), "草稿会话不该落库");
+        view.update(cx, |view, _| {
+            assert!(view.active_session.is_some(), "点新建后应有当前会话");
+            assert!(view.draft_session.is_some(), "当前会话应是草稿");
+        });
+    }
+
+    /// 重启后配置里记着的草稿 id 不在库里：按原 id 重建草稿，页面保持
+    /// 新建对话，而不是退回「还没有会话」。
+    #[gpui_kit::test]
+    fn remembers_draft_session_across_restart(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        view.update(cx, |view, cx| {
+            // 造一个「上次退出时选中的是草稿」的状态：库里没有这一行。
+            view.active_workspace = Some(workspace.id.clone());
+            view.active_session = Some("draft-from-last-run".to_string());
+            view.draft_session = None;
+            view.reload(cx);
+        });
+        view.update(cx, |view, _| {
+            let draft = view.draft_session.as_ref().expect("草稿应按原 id 重建");
+            assert_eq!(draft.id, "draft-from-last-run");
+            assert_eq!(view.active_session.as_deref(), Some(draft.id.as_str()));
+            assert!(view.chats[&draft.id].loaded, "重建的草稿应直接走新建对话页");
+        });
+        let node = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")[0].clone()
+        });
+        assert!(node.sessions.is_empty(), "重建草稿不该写库");
+    }
+
+    /// 配置里没记任何会话（旧版本清空过 / 首次进入空工作区）：直接进
+    /// 新建对话页，而不是「还没有会话」的空页。
+    #[gpui_kit::test]
+    fn empty_workspace_opens_on_new_conversation(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("cicada");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        view.update(cx, |view, cx| {
+            view.active_workspace = Some(workspace.id.clone());
+            view.active_session = None;
+            view.draft_session = None;
+            view.reload(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.update(cx, |view, _| {
+            assert!(view.draft_session.is_some(), "空工作区应自动开草稿");
+        });
+        assert!(
+            cx.debug_bounds("wb-chat-new").is_some(),
+            "空工作区的主区应直接是新建对话页"
+        );
+        assert!(
+            cx.debug_bounds("wb-body-new").is_none(),
+            "不该再出现空会话页"
+        );
     }
 }
