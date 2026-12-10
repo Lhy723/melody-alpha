@@ -54,6 +54,9 @@ fn main() {
     // 模型/模式，且没有 `session/set_model`（回 -32601），只接受
     // `session/set_config_option`。
     let config_options = std::env::var("FAKE_AGENT_CONFIG_OPTIONS").as_deref() == Ok("1");
+    // `FAKE_AGENT_EFFORTS=1`：像 codex-acp 一样在 `configOptions` 里报
+    // `reasoning_effort`（v2 帧用 `configId`，category 为 `thought_level`）。
+    let efforts = std::env::var("FAKE_AGENT_EFFORTS").as_deref() == Ok("1");
     let mut prompts_served = 0u32;
     // `FAKE_AGENT_STARTUP_BANNER=1`：像 pi-acp 一样在建会话成功后、任何 prompt
     // 之前推一条「启动环境清单」正文（`pi v1.8.0` + 已加载 SKILL.md 路径）。
@@ -129,7 +132,7 @@ fn main() {
                 reply(
                     &mut stdout,
                     id,
-                    session_payload(&session_id, config_options),
+                    session_payload(&session_id, config_options, efforts),
                 );
                 if send_banner {
                     send_startup_banner(&mut stdout, &session_id);
@@ -146,7 +149,7 @@ fn main() {
                 reply(
                     &mut stdout,
                     id,
-                    session_payload(&session_id, config_options),
+                    session_payload(&session_id, config_options, efforts),
                 );
             }
             "session/set_model" | "session/set_mode" => {
@@ -233,7 +236,7 @@ fn dump_option(frame: &Value) {
     }
 }
 
-fn session_payload(session_id: &str, config_options: bool) -> Value {
+fn session_payload(session_id: &str, config_options: bool, efforts: bool) -> Value {
     let mut payload = json!({
         "sessionId": session_id,
         "models": {
@@ -271,6 +274,25 @@ fn session_payload(session_id: &str, config_options: bool) -> Value {
                 ],
             },
         ]);
+    }
+    if efforts {
+        let mut options = payload["configOptions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        options.push(json!({
+                "configId": "reasoning_effort",
+                "category": "thought_level",
+                "type": "select",
+                "name": "Reasoning effort",
+                "currentValue": "medium",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" },
+            ],
+        }));
+        payload["configOptions"] = Value::Array(options);
     }
     payload
 }

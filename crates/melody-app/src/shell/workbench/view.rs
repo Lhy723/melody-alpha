@@ -2191,12 +2191,14 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (border, surface, muted, foreground, mono_family) = {
             let theme = cx.theme();
             (
                 theme.border,
                 theme.muted,
                 theme.muted_foreground,
                 theme.foreground,
+                theme.mono_font_family.clone(),
             )
         };
         let current_agent = self.composer_agent_id(cx);
@@ -2209,6 +2211,7 @@ impl WorkbenchView {
             .collect();
         let detected = !self.agents.is_empty();
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let wordmark_animate = motion_enabled && self.window_active;
         let switch_seq = self.agent_switch_seq;
         let previous_agent = self.previous_agent_id.clone();
         // 只有真的切换过（代次 > 0）才让胶囊做宽度动画；首帧直接落位。
@@ -2451,7 +2454,13 @@ impl WorkbenchView {
             .child(
                 div()
                     .relative()
+                    .w(px(super::ascii_wordmark::ASCII_WIDTH))
+                    .h(px(super::ascii_wordmark::ASCII_HEIGHT))
+                    .child(super::ascii_wordmark::AsciiWordmark::new(
+                        foreground.alpha(0.92),
+                        mono_family,
                         wordmark_animate,
+                    )),
             )
             .child(agent_row)
             .child(composer)

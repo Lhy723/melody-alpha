@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agents_db::{Db, DbResult, Session, SessionRepo, Workspace, WorkspaceRepo};
+use agents_db::{Db, DbResult, MessageRepo, Session, SessionRepo, Workspace, WorkspaceRepo};
 
 /// 工作台数据库在配置根目录下的相对路径。
 const WORKBENCH_DIR: &str = "workbench";
@@ -36,6 +36,7 @@ pub struct WorkspaceNode {
 pub struct WorkbenchStore {
     workspaces: WorkspaceRepo,
     sessions: SessionRepo,
+    messages: MessageRepo,
 }
 
 impl WorkbenchStore {
@@ -58,7 +59,8 @@ impl WorkbenchStore {
     fn from_db(db: Db) -> Self {
         Self {
             workspaces: WorkspaceRepo::new(db.clone()),
-            sessions: SessionRepo::new(db),
+            sessions: SessionRepo::new(db.clone()),
+            messages: MessageRepo::new(db),
         }
     }
 
@@ -101,10 +103,37 @@ impl WorkbenchStore {
     }
 
     /// 在工作区下新建一个空闲会话。
+    #[cfg(test)]
     pub fn create_session(&self, workspace_id: &str) -> DbResult<Session> {
         let session = Session::new(workspace_id, "workbench", "新会话");
         self.sessions.insert(&session)?;
         Ok(session)
+    }
+
+    /// 删掉历史遗留的空「新会话」行：早期每点一次新建会话就落库一条，
+    /// 没发过消息的会话没有任何可恢复内容。只清理标题仍是默认值的，
+    /// 用户自己改过名的会话保留。
+    pub fn prune_empty_sessions(&self) -> DbResult<usize> {
+        let mut removed = 0;
+        for workspace in self.workspaces.list(0, PAGE_LIMIT)? {
+            for session in self
+                .sessions
+                .list_by_workspace(&workspace.id, 0, PAGE_LIMIT)?
+            {
+                if session.title != "新会话" || self.messages.count(&session.id)? > 0 {
+                    continue;
+                }
+                if self.sessions.delete(&session.id)? {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// 写入一个调用方已经构造好的会话（草稿会话在第一条消息时落库）。
+    pub fn insert_session(&self, session: &Session) -> DbResult<()> {
+        self.sessions.insert(session)
     }
 
     /// 重命名会话；空白标题视为无操作。
@@ -163,6 +192,34 @@ mod tests {
         assert!(store.list()?[0].sessions.is_empty());
         assert!(store.remove_workspace(&workspace.id)?);
         assert!(store.list()?.is_empty());
+        Ok(())
+    }
+
+    /// 只清理默认标题且没有消息的会话；改过名的和发过消息的都留着。
+    #[test]
+    fn prune_empty_sessions_keeps_titled_and_used_sessions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkbenchStore::open_in_memory()?;
+        let workspace = store.add_workspace(Path::new("/tmp/melody-prune"))?;
+        let empty = store.create_session(&workspace.id)?;
+        let titled = store.create_session(&workspace.id)?;
+        store.rename_session(&titled.id, "自留地")?;
+        let used = store.create_session(&workspace.id)?;
+        store.messages.insert(&agents_db::Message::new(
+            used.id.clone(),
+            agents_db::MessageRole::User,
+            "你好",
+        ))?;
+
+        assert_eq!(store.prune_empty_sessions()?, 1);
+        let ids: Vec<String> = store.list()?[0]
+            .sessions
+            .iter()
+            .map(|session| session.id.clone())
+            .collect();
+        assert!(!ids.contains(&empty.id), "空的新会话应被清理");
+        assert!(ids.contains(&titled.id), "改过名的会话应保留");
+        assert!(ids.contains(&used.id), "发过消息的会话应保留");
         Ok(())
     }
 }

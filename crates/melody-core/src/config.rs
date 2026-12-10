@@ -127,6 +127,8 @@ pub struct WorkbenchSettings {
     pub composer_model: Option<String>,
     /// Composer 里选中的模式 id（`None` 表示跟随 Agent 默认）。
     pub composer_mode: Option<String>,
+    /// Composer 里选中的思考强度 id（`None` 表示跟随 Agent 默认）。
+    pub composer_effort: Option<String>,
 }
 
 /// 终端抽屉高度下限。
@@ -154,6 +156,7 @@ impl Default for WorkbenchSettings {
             composer_agent_id: None,
             composer_model: None,
             composer_mode: None,
+            composer_effort: None,
         }
     }
 }
@@ -643,6 +646,7 @@ mod tests {
         config.workbench.composer_agent_id = Some("claude-code".to_string());
         config.workbench.composer_model = Some("sonnet".to_string());
         config.workbench.composer_mode = Some("plan".to_string());
+        config.workbench.composer_effort = Some("high".to_string());
         store.save(&config)?;
         let loaded = store.read()?;
         assert_eq!(
@@ -651,6 +655,7 @@ mod tests {
         );
         assert_eq!(loaded.workbench.composer_model.as_deref(), Some("sonnet"));
         assert_eq!(loaded.workbench.composer_mode.as_deref(), Some("plan"));
+        assert_eq!(loaded.workbench.composer_effort.as_deref(), Some("high"));
 
         // NaN 不能把 `clamp` 变成 NaN，必须回退到默认值。
         let mut broken = WorkbenchSettings {

@@ -57,12 +57,14 @@ pub(crate) struct ReadyPayload {
     pub requested_resume: bool,
     pub models: Vec<SessionChoice>,
     pub modes: Vec<SessionChoice>,
-    /// 建会话时真正写进 `SessionConfig` 的模型/模式。
+    pub efforts: Vec<SessionChoice>,
+    /// 建会话时真正写进 `SessionConfig` 的模型/模式/思考强度。
     ///
     /// 握手窗口里用户可能又改了一次；`on_ready` 拿它和槽里的当前值比对，
     /// 不一致就补发 `session/set_*`，否则 UI 显示新值、Agent 还在跑旧值。
     pub started_model: Option<String>,
     pub started_mode: Option<String>,
+    pub started_effort: Option<String>,
     pub stream: JoinHandle<()>,
     pub flush: UnboundedSender<oneshot::Sender<()>>,
 }
@@ -105,9 +107,10 @@ pub(crate) enum SlotEvent {
         ready: bool,
         models: Vec<SessionChoice>,
         modes: Vec<SessionChoice>,
+        efforts: Vec<SessionChoice>,
         error: Option<String>,
     },
-    /// 运行中会话的模型/模式切换结果。
+    /// 运行中会话的模型/模式/思考强度切换结果。
     OptionApplied {
         session_id: String,
         error: Option<String>,
@@ -209,7 +212,8 @@ impl Engine {
                 session_id,
                 model,
                 mode,
-            } => self.set_session_option(&session_id, model, mode),
+                effort,
+            } => self.set_session_option(&session_id, model, mode, effort),
             EngineCmd::SendPrompt { session, text } => self.send_prompt(session, text),
             EngineCmd::SendPromptWithResources {
                 session,
@@ -268,6 +272,7 @@ impl Engine {
                 ready: false,
                 models: Vec::new(),
                 modes: Vec::new(),
+                efforts: Vec::new(),
                 error: Some("找不到该 Agent 预设".to_string()),
             });
             return;
@@ -283,7 +288,7 @@ impl Engine {
                 AcpClient::spawn(config),
             )
             .await;
-            let (ready, models, modes, error) = match outcome {
+            let (ready, models, modes, efforts, error) = match outcome {
                 Ok(Ok((client, _handle))) => {
                     let models = client
                         .session_models()
@@ -295,12 +300,25 @@ impl Engine {
                         .session_modes()
                         .map(|modes| choices(modes.available.into_iter().map(|m| (m.id, m.name))))
                         .unwrap_or_default();
+                    let efforts = client
+                        .session_efforts()
+                        .map(|efforts| {
+                            choices(efforts.available.into_iter().map(|e| (e.id, e.name)))
+                        })
+                        .unwrap_or_default();
                     let _ = client.shutdown().await;
-                    (true, models, modes, None)
+                    (true, models, modes, efforts, None)
                 }
-                Ok(Err(error)) => (false, Vec::new(), Vec::new(), Some(error.to_string())),
+                Ok(Err(error)) => (
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(error.to_string()),
+                ),
                 Err(_) => (
                     false,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Some(format!(
@@ -314,6 +332,7 @@ impl Engine {
                 ready,
                 models,
                 modes,
+                efforts,
                 error,
             });
         });
@@ -325,6 +344,7 @@ impl Engine {
         session_id: &str,
         model: Option<OptionChange>,
         mode: Option<OptionChange>,
+        effort: Option<OptionChange>,
     ) {
         let Some(slot) = self.slots.get_mut(session_id) else {
             let _ = self.events.send(EngineEvent::OptionApplied {
@@ -351,6 +371,15 @@ impl Engine {
             Some(OptionChange::Clear) => slot.key.mode = None,
             None => {}
         }
+        let mut set_effort = None;
+        match effort {
+            Some(OptionChange::Set(id)) => {
+                slot.key.effort = Some(id.clone());
+                set_effort = Some(id);
+            }
+            Some(OptionChange::Clear) => slot.key.effort = None,
+            None => {}
+        }
         let applied_session = session_id.to_string();
         // 还没建立 ACP 连接：值已经记进槽里，首轮握手会按它应用。
         let Some(client) = slot.client.clone() else {
@@ -360,7 +389,7 @@ impl Engine {
             });
             return;
         };
-        if set_model.is_none() && set_mode.is_none() {
+        if set_model.is_none() && set_mode.is_none() && set_effort.is_none() {
             let _ = self.events.send(EngineEvent::OptionApplied {
                 session_id: applied_session,
                 error: None,
@@ -369,7 +398,7 @@ impl Engine {
         }
         let tx = self.slot_tx.clone();
         tokio::spawn(async move {
-            let error = apply_session_options(&client, set_model, set_mode).await;
+            let error = apply_session_options(&client, set_model, set_mode, set_effort).await;
             let _ = tx.send(SlotEvent::OptionApplied {
                 session_id: applied_session,
                 error,
@@ -607,6 +636,9 @@ impl Engine {
         if let Some(mode) = key.mode.clone() {
             config = config.with_mode(mode);
         }
+        if let Some(effort) = key.effort.clone() {
+            config = config.with_effort(effort);
+        }
         let tx = self.slot_tx.clone();
         let sid = session_id.to_string();
         let _ = self.events.send(EngineEvent::Status {
@@ -617,6 +649,7 @@ impl Engine {
         let requested_resume = resume.is_some();
         let started_model = key.model.clone();
         let started_mode = key.mode.clone();
+        let started_effort = key.effort.clone();
         // 桥就绪且同目录有转发二进制时，为本次 ACP 会话签发专用 token，并把
         // stdio MCP server 注入 session/new / session/load。
         let bridge_target = self.mcp_bridge.clone().zip(
@@ -656,6 +689,12 @@ impl Engine {
                         .session_modes()
                         .map(|modes| choices(modes.available.into_iter().map(|m| (m.id, m.name))))
                         .unwrap_or_default();
+                    let efforts = client
+                        .session_efforts()
+                        .map(|efforts| {
+                            choices(efforts.available.into_iter().map(|e| (e.id, e.name)))
+                        })
+                        .unwrap_or_default();
                     let (stream, flush) = spawn_stream(sid.clone(), handle, tx.clone());
                     let _ = tx.send(SlotEvent::Ready(Box::new(ReadyPayload {
                         session_id: sid,
@@ -665,8 +704,10 @@ impl Engine {
                         requested_resume,
                         models,
                         modes,
+                        efforts,
                         started_model,
                         started_mode,
+                        started_effort,
                         stream,
                         flush,
                     })));
@@ -787,8 +828,10 @@ impl Engine {
             requested_resume,
             models,
             modes,
+            efforts,
             started_model,
             started_mode,
+            started_effort,
             stream,
             flush,
         } = ready;
@@ -807,13 +850,17 @@ impl Engine {
             let late_mode = (slot.key.mode != started_mode)
                 .then(|| slot.key.mode.clone())
                 .flatten();
-            if late_model.is_some() || late_mode.is_some() {
+            let late_effort = (slot.key.effort != started_effort)
+                .then(|| slot.key.effort.clone())
+                .flatten();
+            if late_model.is_some() || late_mode.is_some() || late_effort.is_some() {
                 slot.options_pending = true;
                 let client = client.clone();
                 let tx = self.slot_tx.clone();
                 let applied_session = session_id.clone();
                 tokio::spawn(async move {
-                    let error = apply_session_options(&client, late_model, late_mode).await;
+                    let error =
+                        apply_session_options(&client, late_model, late_mode, late_effort).await;
                     let _ = tx.send(SlotEvent::OptionApplied {
                         session_id: applied_session,
                         error,
@@ -826,11 +873,12 @@ impl Engine {
                 acp_session_id: acp_session_id.clone(),
                 resumed,
             });
-            if !models.is_empty() || !modes.is_empty() {
+            if !models.is_empty() || !modes.is_empty() || !efforts.is_empty() {
                 out.push(EngineEvent::Options {
                     session_id: session_id.clone(),
                     models,
                     modes,
+                    efforts,
                 });
             }
             out.push(EngineEvent::Status {
@@ -1167,6 +1215,7 @@ impl Engine {
                 ready,
                 models,
                 modes,
+                efforts,
                 error,
             } => {
                 self.probing.remove(&agent_id);
@@ -1182,6 +1231,7 @@ impl Engine {
                     ready,
                     models,
                     modes,
+                    efforts,
                     error,
                 });
             }
@@ -1362,11 +1412,12 @@ fn summary_of(preset: &AgentPreset, probe: Option<&ProbeSnapshot>) -> AgentSumma
 }
 
 /// 把切换失败翻译成用户能照着做的提示。
-/// 把模型/模式下发到已就绪的 ACP 会话，多个失败合并成一句给 UI。
+/// 把模型/模式/思考强度下发到已就绪的 ACP 会话，多个失败合并成一句给 UI。
 async fn apply_session_options(
     client: &AcpClient,
     model: Option<String>,
     mode: Option<String>,
+    effort: Option<String>,
 ) -> Option<String> {
     let mut errors = Vec::new();
     if let Some(model) = model {
@@ -1377,6 +1428,11 @@ async fn apply_session_options(
     if let Some(mode) = mode {
         if let Err(error) = client.set_mode(&mode).await {
             errors.push(option_error("模式", &error));
+        }
+    }
+    if let Some(effort) = effort {
+        if let Err(error) = client.set_effort(&effort).await {
+            errors.push(option_error("思考强度", &error));
         }
     }
     (!errors.is_empty()).then(|| errors.join("；"))

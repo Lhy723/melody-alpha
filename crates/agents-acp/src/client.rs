@@ -44,8 +44,8 @@ use crate::process::AgentProcess;
 use crate::protocol::{
     AgentCapabilities, AvailableCommand, ContentBlock, InitializeParams, InitializeResult,
     LoadSessionParams, McpServerConfig, NewSessionParams, PermissionOutcome, PermissionRequest,
-    PlanEntry, PromptPart, PromptResponse, SessionInfo, SessionModels, SessionModes, StopReason,
-    ToolCall, ToolCallUpdate, Usage, ACP_PROTOCOL_VERSION,
+    PlanEntry, PromptPart, PromptResponse, SessionEfforts, SessionInfo, SessionModels,
+    SessionModes, StopReason, ToolCall, ToolCallUpdate, Usage, ACP_PROTOCOL_VERSION,
 };
 use crate::registry::AgentPreset;
 use crate::rpc::{RpcErrorObject, RpcId, RpcMessage, INTERNAL_ERROR, METHOD_NOT_FOUND};
@@ -95,6 +95,8 @@ pub struct SessionConfig {
     pub model: Option<String>,
     /// 会话级模式（`session/set_mode`）。
     pub mode: Option<String>,
+    /// 会话级思考强度（`session/set_config_option`）。
+    pub effort: Option<String>,
     /// 是否把 cwd 覆盖成 `config_dir/sessions/<id>/`（临时目录隔离）。
     pub isolate_session_dir: bool,
     /// 审批策略。
@@ -143,6 +145,7 @@ impl SessionConfig {
             mcp_servers: Vec::new(),
             model: None,
             mode: None,
+            effort: None,
             isolate_session_dir: false,
             permission_policy: PermissionPolicy::Ask,
             cancel_grace: DEFAULT_CANCEL_GRACE,
@@ -189,6 +192,12 @@ impl SessionConfig {
     /// 设置模式。
     pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
         self.mode = Some(mode.into());
+        self
+    }
+
+    /// 设置思考强度。
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = Some(effort.into());
         self
     }
 
@@ -445,6 +454,8 @@ struct Inner {
     session_models: StdRwLock<Option<SessionModels>>,
     /// 同上，可选模式。
     session_modes: StdRwLock<Option<SessionModes>>,
+    /// 同上，可选思考强度。
+    session_efforts: StdRwLock<Option<SessionEfforts>>,
     events: mpsc::Sender<SessionEvent>,
     authorized: AuthorizedDirs,
     terminals: TerminalManager,
@@ -623,6 +634,7 @@ impl AcpClient {
             initialize: StdRwLock::new(None),
             session_models: StdRwLock::new(None),
             session_modes: StdRwLock::new(None),
+            session_efforts: StdRwLock::new(None),
             events: events_tx,
             authorized: config.authorized_dirs.clone(),
             terminals: TerminalManager::new(terminal_timeout),
@@ -791,6 +803,7 @@ impl AcpClient {
         *write(&self.inner.session_id) = session.session_id.clone();
         *write(&self.inner.session_models) = session.models.clone();
         *write(&self.inner.session_modes) = session.modes.clone();
+        *write(&self.inner.session_efforts) = session.efforts.clone();
         if let Some(model) = &self.inner.config.model {
             // 不支持的 Agent 会回 method_not_found，`set_model` 会在有
             // `configOptions` 时降级；仍失败也不算错误，只是没有这个能力。
@@ -798,6 +811,9 @@ impl AcpClient {
         }
         if let Some(mode) = &self.inner.config.mode {
             let _ = self.set_mode(mode).await;
+        }
+        if let Some(effort) = &self.inner.config.effort {
+            let _ = self.set_effort(effort).await;
         }
     }
 
@@ -829,6 +845,11 @@ impl AcpClient {
     /// Agent 自报的可选模式（会话建立前为 `None`）。
     pub fn session_modes(&self) -> Option<SessionModes> {
         read(&self.inner.session_modes).clone()
+    }
+
+    /// Agent 自报的可选思考强度（不支持推理强度调节时为 `None`）。
+    pub fn session_efforts(&self) -> Option<SessionEfforts> {
+        read(&self.inner.session_efforts).clone()
     }
 
     /// 实时切换当前会话的模型（ACP `session/set_model`）。
@@ -891,6 +912,25 @@ impl AcpClient {
         }
         if let Some(modes) = write(&self.inner.session_modes).as_mut() {
             modes.current_mode_id = mode_id.to_string();
+        }
+        Ok(())
+    }
+
+    /// 实时切换当前会话的思考强度。
+    ///
+    /// ACP 没有独立的 `session/set_*` 方法：Agent 在 `configOptions` 里报出
+    /// `category = "thought_level"` 的项（如 codex-acp 的 `reasoning_effort`），
+    /// 这里直接走 `session/set_config_option`。
+    pub async fn set_effort(&self, effort_id: &str) -> AcpResult<()> {
+        let config_id = read(&self.inner.session_efforts)
+            .as_ref()
+            .and_then(|efforts| efforts.config_option_id.clone())
+            .ok_or_else(|| {
+                AcpError::protocol("该 Agent 没有暴露思考强度配置项（configOptions）")
+            })?;
+        self.set_config_option_value(&config_id, effort_id).await?;
+        if let Some(efforts) = write(&self.inner.session_efforts).as_mut() {
+            efforts.current_effort_id = effort_id.to_string();
         }
         Ok(())
     }

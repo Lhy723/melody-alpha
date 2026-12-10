@@ -444,6 +444,8 @@ pub struct SessionKey {
     pub model: Option<String>,
     /// 会话级模式。
     pub mode: Option<String>,
+    /// 会话级思考强度。
+    pub effort: Option<String>,
 }
 
 /// Composer 里选中的文件 / 资源，随用户消息一起发给 Agent。
@@ -806,6 +808,8 @@ pub enum EngineCmd {
         model: Option<OptionChange>,
         /// 模式变更（`None` = 不动）。
         mode: Option<OptionChange>,
+        /// 思考强度变更（`None` = 不动）。
+        effort: Option<OptionChange>,
     },
     /// 发送一条用户消息（首次会懒启动子进程）。
     SendPrompt {
@@ -897,6 +901,8 @@ pub enum EngineEvent {
         models: Vec<SessionChoice>,
         /// 自报的可选模式（失败时为空）。
         modes: Vec<SessionChoice>,
+        /// 自报的可选思考强度（失败或不支持时为空）。
+        efforts: Vec<SessionChoice>,
         /// 失败原因（带命令、stderr 摘要与建议）。
         error: Option<String>,
     },
@@ -924,6 +930,8 @@ pub enum EngineEvent {
         models: Vec<SessionChoice>,
         /// 可选模式。
         modes: Vec<SessionChoice>,
+        /// 可选思考强度（不支持时为空）。
+        efforts: Vec<SessionChoice>,
     },
     /// 运行状态变化。
     Status {

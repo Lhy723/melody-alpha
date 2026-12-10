@@ -26,6 +26,7 @@
 #![recursion_limit = "512"]
 
 mod app_state;
+mod assets;
 mod command_palette;
 mod menus;
 mod motion;
@@ -82,7 +83,7 @@ fn main() {
     let tray_enabled = config.tray.enabled;
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(assets::AppAssets)
         // 托盘常驻的前提：关掉最后一个窗口也不结束进程，只有托盘菜单的
         // 「退出 Melody Alpha」才会真正 `cx.quit()`。
         .with_quit_mode(QuitMode::Explicit)

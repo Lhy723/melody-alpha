@@ -1353,6 +1353,32 @@ pub struct ModeInfo {
     pub description: Option<String>,
 }
 
+/// 会话可用的思考强度（`configOptions` 里 category 为 `thought_level` 的项）。
+///
+/// 只有支持推理强度调节的 Agent 才会报（如 codex-acp 的
+/// `reasoning_effort`）；没有独立的 `session/set_*` 方法，切换一律走
+/// `session/set_config_option`。
+#[derive(Clone, Debug, Default)]
+pub struct SessionEfforts {
+    /// 当前思考强度 id。
+    pub current_effort_id: String,
+    /// 可选强度。
+    pub available: Vec<EffortInfo>,
+    /// `configOptions` 里承载强度的 `configId`（如 `reasoning_effort`）。
+    pub config_option_id: Option<String>,
+}
+
+/// 单个思考强度信息。
+#[derive(Clone, Debug, Default)]
+pub struct EffortInfo {
+    /// 强度 id（`low` / `medium` / `high` …）。
+    pub id: String,
+    /// 名称。
+    pub name: String,
+    /// 描述。
+    pub description: Option<String>,
+}
+
 /// `session/new` / `session/load` / `session/fork` 的响应。
 #[derive(Clone, Debug, Default)]
 pub struct SessionInfo {
@@ -1362,6 +1388,8 @@ pub struct SessionInfo {
     pub models: Option<SessionModels>,
     /// 模式信息。
     pub modes: Option<SessionModes>,
+    /// 思考强度信息（仅支持推理强度调节的 Agent 会报）。
+    pub efforts: Option<SessionEfforts>,
     /// 原始响应。
     pub raw: Value,
 }
@@ -1406,11 +1434,15 @@ impl SessionInfo {
         // 新式 `configOptions`：pi-acp / opencode / claude 只在这里暴露模型与模式，
         // 且没有 `session/set_model`；记下 `configId` 供切换时降级到
         // `session/set_config_option`。
+        let mut efforts: Option<SessionEfforts> = None;
         for option in get_array(object, "configOptions", "config_options") {
             let Some(option) = option.as_object() else {
                 continue;
             };
-            let id = get_str(option, "id", "id").unwrap_or_default();
+            // ACP v1 用 `id`，codex-acp 的 v2 帧用 `configId`；两者都认。
+            let id = get_str(option, "configId", "config_id")
+                .or_else(|| get_str(option, "id", "id"))
+                .unwrap_or_default();
             if id.is_empty() {
                 continue;
             }
@@ -1460,6 +1492,27 @@ impl SessionInfo {
                         })
                         .collect();
                 }
+            } else if category == "thought_level"
+                || category == "thinking"
+                || id == "reasoning_effort"
+                || id == "thought_level"
+                || id == "effort"
+            {
+                let slot = efforts.get_or_insert_with(SessionEfforts::default);
+                slot.config_option_id = Some(id.clone());
+                if slot.current_effort_id.is_empty() {
+                    slot.current_effort_id = current;
+                }
+                if slot.available.is_empty() {
+                    slot.available = choices
+                        .iter()
+                        .map(|(value, name, description)| EffortInfo {
+                            id: value.clone(),
+                            name: name.clone(),
+                            description: description.clone(),
+                        })
+                        .collect();
+                }
             }
         }
 
@@ -1467,6 +1520,7 @@ impl SessionInfo {
             session_id,
             models,
             modes,
+            efforts,
             raw: value.clone(),
         })
     }
@@ -1789,6 +1843,37 @@ mod tests {
         assert_eq!(modes.config_option_id.as_deref(), Some("mode"));
         assert_eq!(modes.current_mode_id, "default");
         assert_eq!(modes.available[0].id, "default");
+        let efforts = info.efforts.as_ref().ok_or("缺少思考强度配置")?;
+        assert_eq!(efforts.config_option_id.as_deref(), Some("thought_level"));
+        assert_eq!(efforts.current_effort_id, "high");
+        assert_eq!(efforts.available[0].id, "high");
+        Ok(())
+    }
+
+    /// codex-acp 的 v2 帧用 `configId` 而不是 `id`，也要读到思考强度。
+    #[test]
+    fn config_options_accept_config_id_key_for_effort() -> Result<(), Box<dyn std::error::Error>> {
+        let value = serde_json::json!({
+            "sessionId": "s-1",
+            "configOptions": [{
+                "configId": "reasoning_effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "medium",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                ],
+            }],
+        });
+        let info = SessionInfo::from_value(&value)?;
+        let efforts = info.efforts.as_ref().ok_or("缺少思考强度配置")?;
+        assert_eq!(
+            efforts.config_option_id.as_deref(),
+            Some("reasoning_effort")
+        );
+        assert_eq!(efforts.current_effort_id, "medium");
+        assert_eq!(efforts.available.len(), 2);
         Ok(())
     }
 

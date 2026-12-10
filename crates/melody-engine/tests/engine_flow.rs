@@ -104,6 +104,7 @@ fn key(fixture: &Fixture) -> SessionKey {
         acp_session_id: None,
         model: None,
         mode: None,
+        effort: None,
     }
 }
 
@@ -732,6 +733,114 @@ fn probe_reports_models_before_any_prompt() {
 }
 
 #[test]
+fn effort_is_probed_and_switched_via_config_option() {
+    // 回归：codex-acp 只用 `configOptions` 里的 `reasoning_effort`
+    // （category `thought_level`，v2 帧字段名 `configId`）暴露思考强度。
+    // 探测要读出来，切换要走 `session/set_config_option`。
+    let fixture = fixture();
+    let mut agent = preset(&fixture);
+    agent
+        .env
+        .insert("FAKE_AGENT_EFFORTS".to_string(), "1".to_string());
+    let mut engine = EngineRuntime::start(
+        EngineConfig::new(fixture.db_path.clone(), fixture.config_dir.clone())
+            .with_agents(vec![agent]),
+    )
+    .into_handle();
+    engine.send(EngineCmd::ProbeAgent {
+        agent_id: "fake".to_string(),
+        workspace: fixture.workspace.clone(),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::AgentProbe { .. }))
+        },
+    );
+    let efforts = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::AgentProbe { efforts, .. } => Some(efforts.clone()),
+            _ => None,
+        })
+        .expect("应收到探测结果");
+    assert_eq!(
+        efforts.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["low", "medium", "high"]
+    );
+
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "先握个手".to_string(),
+    });
+    drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Options { .. }))
+        },
+    );
+
+    engine.send(EngineCmd::SetSessionOption {
+        session_id: fixture.session_id.clone(),
+        model: None,
+        mode: None,
+        effort: Some(OptionChange::Set("high".to_string())),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::OptionApplied { .. }))
+        },
+    );
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::OptionApplied { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("应收到切换结果");
+    assert!(error.is_none(), "切换失败：{error:?}");
+
+    let dump = std::fs::read_to_string(&fixture.option_dump).unwrap_or_default();
+    assert!(
+        dump.contains("\"configId\":\"reasoning_effort\""),
+        "没有下发 session/set_config_option：{dump}"
+    );
+    assert!(
+        dump.contains("\"value\":\"high\""),
+        "思考强度没有传到 Agent：{dump}"
+    );
+}
+
+#[test]
 fn set_option_reaches_the_agent_after_handshake() {
     // 回归：用户在 Composer 选完模型/模式后，协议层要真的收到
     // `session/set_model` / `session/set_mode`，而不是只落进设置里。
@@ -765,6 +874,7 @@ fn set_option_reaches_the_agent_after_handshake() {
         session_id: fixture.session_id.clone(),
         model: Some(OptionChange::Set("fake-model".to_string())),
         mode: Some(OptionChange::Set("default".to_string())),
+        effort: None,
     });
     let events = drive(
         &mut engine,
@@ -847,6 +957,7 @@ fn option_switch_falls_back_to_set_config_option() {
         session_id: fixture.session_id.clone(),
         model: Some(OptionChange::Set("fake-model-2".to_string())),
         mode: Some(OptionChange::Set("plan".to_string())),
+        effort: None,
     });
     let events = drive(
         &mut engine,
@@ -929,6 +1040,7 @@ fn option_set_during_handshake_is_replayed_before_the_prompt() {
         session_id: fixture.session_id.clone(),
         model: Some(OptionChange::Set("late-model".to_string())),
         mode: Some(OptionChange::Set("late-mode".to_string())),
+        effort: None,
     });
     let events = drive(
         &mut engine,
@@ -1005,6 +1117,7 @@ fn failed_replay_after_handshake_surfaces_the_error() {
         session_id: fixture.session_id.clone(),
         model: Some(OptionChange::Set("late-model".to_string())),
         mode: None,
+        effort: None,
     });
 
     let events = drive(
