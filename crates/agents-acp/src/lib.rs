@@ -48,6 +48,7 @@ pub mod client;
 pub mod error;
 pub mod handoff;
 pub mod history;
+pub mod install;
 pub mod parsers;
 pub mod paths;
 pub mod process;
@@ -84,8 +85,8 @@ pub use protocol::{
     ToolCallUpdate, ToolKind, Usage, ACP_PROTOCOL_VERSION,
 };
 pub use registry::{
-    resolve_program, validate_agent_id, AgentPreset, AgentRegistry, CustomAgentSpec, Distribution,
-    DistributionKind,
+    resolve_program, validate_agent_id, version_cmp, version_is_newer, AgentPreset, AgentRegistry,
+    CustomAgentSpec, Distribution, DistributionKind,
 };
 pub use rpc::{RpcErrorObject, RpcId, RpcMessage};
 pub use transcript::{

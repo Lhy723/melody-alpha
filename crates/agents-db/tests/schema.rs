@@ -461,6 +461,7 @@ fn schema_columns_match_the_contract() -> Result<(), Box<dyn std::error::Error>>
                 ("error", "TEXT"),
                 ("created_at", "INTEGER"),
                 ("updated_at", "INTEGER"),
+                ("child_session_id", "TEXT"),
             ],
         ),
     ];

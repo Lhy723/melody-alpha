@@ -120,6 +120,77 @@ impl AgentPreset {
         }
     }
 
+    /// 指定版本的受管安装目录（`<root>/<id>/<version>`）。
+    ///
+    /// 只有「npx + 已知入口名 + 没有显式 command」的预设支持受管安装；其它
+    /// 分发仍走原启动路径。
+    pub fn managed_install_dir_for(&self, root: &Path, version: &str) -> Option<PathBuf> {
+        if self.distribution.kind != DistributionKind::Npx || !self.command.trim().is_empty() {
+            return None;
+        }
+        self.distribution.bin.as_deref()?;
+        Some(root.join(&self.id).join(version))
+    }
+
+    /// 注册表 pin 的版本的安装目录；没有 pin 时返回 `None`。
+    pub fn managed_install_dir(&self, root: &Path) -> Option<PathBuf> {
+        let version = self.distribution.version.as_deref()?;
+        self.managed_install_dir_for(root, version)
+    }
+
+    /// 已完整安装（二进制存在）的版本列表，按版本从旧到新排序。
+    ///
+    /// 更新会装进新版本目录、旧目录保留；启动时取最高版本，回滚只需删掉
+    /// 新目录。
+    pub fn managed_versions(&self, root: &Path) -> Vec<String> {
+        if self.distribution.kind != DistributionKind::Npx || !self.command.trim().is_empty() {
+            return Vec::new();
+        }
+        let Some(bin) = self.distribution.bin.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(root.join(&self.id)) else {
+            return Vec::new();
+        };
+        let mut versions: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+            .filter(|entry| managed_bin_path(&entry.path(), bin).is_file())
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .collect();
+        versions.sort_by(|left, right| version_cmp(left, right));
+        versions
+    }
+
+    /// 受管安装的最高版本（安装不完整时返回 `None`）。
+    pub fn managed_version(&self, root: &Path) -> Option<String> {
+        self.managed_versions(root).pop()
+    }
+
+    /// 最高版本受管安装的可执行文件路径（`node_modules/.bin/<bin>`）。
+    pub fn managed_bin(&self, root: &Path) -> Option<PathBuf> {
+        let version = self.managed_version(root)?;
+        let bin = self.distribution.bin.as_deref()?;
+        Some(managed_bin_path(&root.join(&self.id).join(version), bin))
+    }
+
+    /// 把启动命令改写成受管安装里的可执行文件；未安装时原样返回。
+    ///
+    /// 只对 npx 预设生效（`managed_install_dir` 的前置条件），自定义 Agent 的
+    /// 显式 command 不受影响。
+    pub fn with_managed_launch(mut self, root: &Path) -> Self {
+        if let Some(bin) = self.managed_bin(root) {
+            if bin.is_file() {
+                self.command = bin.to_string_lossy().into_owned();
+                self.args = self.distribution.args.clone();
+                self.env
+                    .entry("MELODY_MANAGED_AGENT".to_string())
+                    .or_insert_with(|| "1".to_string());
+            }
+        }
+        self
+    }
+
     /// 在本机 PATH 上解析程序路径。命令里带路径分隔符时直接看文件是否存在。
     pub fn resolved_program(&self) -> Option<PathBuf> {
         resolve_program(self.program_name())
@@ -130,6 +201,15 @@ impl AgentPreset {
     /// 注意：`npx` / `uvx` 只说明「启动器在」，不代表包已经下载过。真正的
     /// 「版本不符」判定要靠 `--version` 探测或 `initialize` 握手，见 docs/07 §3.1。
     pub fn is_installed(&self) -> bool {
+        if self.command.trim().is_empty() {
+            // 没有显式 command 时按分发方式判断启动器：npx/uvx 包本身不是
+            // PATH 上的可执行文件。
+            return match self.distribution.kind {
+                DistributionKind::Npx => resolve_program("npx").is_some(),
+                DistributionKind::Uvx => resolve_program("uvx").is_some(),
+                DistributionKind::Binary => self.resolved_program().is_some(),
+            };
+        }
         self.resolved_program().is_some()
     }
 
@@ -683,9 +763,11 @@ fn builtin_presets() -> Vec<AgentPreset> {
         "claude-code",
         "Claude Code",
         "Anthropic 官方编码 Agent，经 `claude-agent-acp` 适配器接入 ACP",
-        "npx",
-        &["-y", "@agentclientprotocol/claude-agent-acp"],
-        Distribution::npx("@agentclientprotocol/claude-agent-acp"),
+        "",
+        &[],
+        Distribution::npx("@agentclientprotocol/claude-agent-acp")
+            .with_version("0.117.0")
+            .with_bin("claude-agent-acp"),
         "https://claude.com/product/claude-code",
         "https://github.com/agentclientprotocol/claude-agent-acp",
     ));
@@ -693,9 +775,11 @@ fn builtin_presets() -> Vec<AgentPreset> {
         "codex",
         "Codex CLI",
         "OpenAI Codex 命令行 Agent，经 `codex-acp` 适配器接入 ACP",
-        "npx",
-        &["-y", "@agentclientprotocol/codex-acp"],
-        Distribution::npx("@agentclientprotocol/codex-acp"),
+        "",
+        &[],
+        Distribution::npx("@agentclientprotocol/codex-acp")
+            .with_version("2.13.0")
+            .with_bin("codex-acp"),
         "https://openai.com/codex",
         "https://github.com/agentclientprotocol/codex-acp",
     ));
@@ -733,9 +817,12 @@ fn builtin_presets() -> Vec<AgentPreset> {
         "cline",
         "Cline",
         "Cline 的无头 CLI，带 ACP 入口",
-        "npx",
-        &["-y", "cline", "--acp"],
-        Distribution::npx("cline").with_args(["--acp"]),
+        "",
+        &[],
+        Distribution::npx("cline")
+            .with_version("3.0.76")
+            .with_bin("cline")
+            .with_args(["--acp"]),
         "https://cline.bot",
         "https://github.com/cline/cline",
     ));
@@ -846,9 +933,11 @@ fn builtin_presets() -> Vec<AgentPreset> {
         "pi",
         "Pi",
         "Pi 编码 Agent，经 `pi-acp` 适配器接入 ACP",
-        "npx",
-        &["-y", "pi-acp"],
-        Distribution::npx("pi-acp"),
+        "",
+        &[],
+        Distribution::npx("pi-acp")
+            .with_version("0.0.36")
+            .with_bin("pi-acp"),
         "https://pi.dev",
         "https://www.npmjs.com/package/pi-acp",
     ));
@@ -980,6 +1069,57 @@ fn preset(
         website: website.to_string(),
         docs_url: docs_url.to_string(),
     }
+}
+/// 版本目录下的可执行文件路径。
+fn managed_bin_path(dir: &Path, bin: &str) -> PathBuf {
+    let name = if cfg!(windows) {
+        format!("{bin}.cmd")
+    } else {
+        bin.to_string()
+    };
+    dir.join("node_modules").join(".bin").join(name)
+}
+
+/// 比较两个版本号（`npm view` 返回的语义化版本）。
+///
+/// 先按核心数字段逐段比较（`0.10.0 > 0.9.0`，不能按字符串比）；核心相同
+/// 时发布版高于预发布版，同为预发布则按后缀字典序。
+pub fn version_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let (left_core, left_pre) = split_version(left);
+    let (right_core, right_pre) = split_version(right);
+    for index in 0..left_core.len().max(right_core.len()) {
+        let left_part = left_core.get(index).copied().unwrap_or(0);
+        let right_part = right_core.get(index).copied().unwrap_or(0);
+        match left_part.cmp(&right_part) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    match (left_pre, right_pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(left), Some(right)) => left.cmp(right),
+    }
+}
+
+/// `latest` 是否严格新于 `current`。
+pub fn version_is_newer(latest: &str, current: &str) -> bool {
+    version_cmp(latest, current) == std::cmp::Ordering::Greater
+}
+
+fn split_version(version: &str) -> (Vec<u64>, Option<&str>) {
+    let version = version.trim();
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let core = core.split('+').next().unwrap_or(core);
+    let parts = core
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect();
+    (parts, pre)
 }
 
 #[cfg(test)]

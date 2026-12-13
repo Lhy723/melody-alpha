@@ -12,7 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, SwashCache};
 use gpui_kit::*;
@@ -161,16 +161,24 @@ pub struct AsciiWordmark {
     color: Hsla,
     font: Font,
     animate: bool,
+    /// 动画起点：新建页可见后的第一帧，由调用方保存并传入。
+    epoch: Option<Instant>,
 }
 
 impl AsciiWordmark {
-    pub fn new(color: Hsla, family: impl Into<SharedString>, animate: bool) -> Self {
+    pub fn new(
+        color: Hsla,
+        family: impl Into<SharedString>,
+        animate: bool,
+        epoch: Option<Instant>,
+    ) -> Self {
         let mut font = font(family);
         font.weight = CHAR_WEIGHT;
         Self {
             color,
             font,
             animate,
+            epoch,
         }
     }
 }
@@ -228,11 +236,12 @@ impl Element for AsciiWordmark {
         let Some(mask) = MASK.get() else {
             return;
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs_f64())
-            .unwrap_or(0.0);
-        let phase = now % CYCLE;
+        // 相位从新建页可见的第一帧算起。取墙上时间取模的话，页面出现时
+        // 可能正好落在书写中段，看起来像"字已经写了一半"。
+        let phase = match (self.animate, self.epoch) {
+            (true, Some(epoch)) => epoch.elapsed().as_secs_f64() % CYCLE,
+            _ => 0.0,
+        };
         let font_size = px(CHAR_SIZE);
         let line_height = px(LINE_HEIGHT);
         for row in 0..ROWS {
@@ -280,11 +289,10 @@ fn ink_level(col: usize, row: usize, coverage: f32, phase: f64, animate: bool) -
         return coverage;
     }
     let sweep = band(col, row);
-    let write = smoothstep(
-        sweep - 0.35,
-        sweep - 0.02,
-        (phase / ASSEMBLE).min(1.0) as f32,
-    );
+    // 留出开头 0.35 个跨度：q=0 时最左一格也还没动笔，
+    // 页面出现的第一帧必须是整块空白，而不是已经写了左边一条。
+    let q = ((phase / ASSEMBLE).min(1.0) as f32 - 0.35) / 0.65;
+    let write = smoothstep(sweep - 0.35, sweep - 0.02, q);
     let erase_at = ((phase - (ASSEMBLE + HOLD)) / DISSOLVE).clamp(0.0, 1.0) as f32;
     let erase = smoothstep(sweep, sweep + 0.10, erase_at);
     coverage * write * (1.0 - erase)
@@ -403,6 +411,19 @@ mod tests {
                 let ink = ink_level(col, row, 0.9, t, true);
                 assert!(ink + 1e-6 >= previous, "col={col} row={row} t={t} 墨量回退");
                 previous = ink;
+            }
+        }
+    }
+
+    /// 第一帧必须整块空白：页面刚出现时不能已经有字。
+    #[test]
+    fn first_frame_is_blank() {
+        for col in [0, COLS / 2, COLS - 1] {
+            for row in [0, ROWS / 2, ROWS - 1] {
+                assert!(
+                    cell_char(col, row, 1.0, 0.0, true).is_none(),
+                    "col={col} row={row} 首帧不该有字符"
+                );
             }
         }
     }

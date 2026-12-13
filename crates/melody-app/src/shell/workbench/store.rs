@@ -6,7 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use agents_db::{Db, DbResult, MessageRepo, Session, SessionRepo, Workspace, WorkspaceRepo};
+use agents_db::{
+    Db, DbResult, Delegation, DelegationRepo, MessageRepo, Session, SessionRepo, Workspace,
+    WorkspaceRepo,
+};
 
 /// 工作台数据库在配置根目录下的相对路径。
 const WORKBENCH_DIR: &str = "workbench";
@@ -37,6 +40,7 @@ pub struct WorkbenchStore {
     workspaces: WorkspaceRepo,
     sessions: SessionRepo,
     messages: MessageRepo,
+    delegations: DelegationRepo,
 }
 
 impl WorkbenchStore {
@@ -60,7 +64,8 @@ impl WorkbenchStore {
         Self {
             workspaces: WorkspaceRepo::new(db.clone()),
             sessions: SessionRepo::new(db.clone()),
-            messages: MessageRepo::new(db),
+            messages: MessageRepo::new(db.clone()),
+            delegations: DelegationRepo::new(db),
         }
     }
 
@@ -69,9 +74,11 @@ impl WorkbenchStore {
         let workspaces = self.workspaces.list(0, PAGE_LIMIT)?;
         let mut nodes = Vec::with_capacity(workspaces.len());
         for workspace in workspaces {
-            let sessions = self
+            let mut sessions = self
                 .sessions
                 .list_by_workspace(&workspace.id, 0, PAGE_LIMIT)?;
+            // 委托子会话只在发起它的主会话里以卡片形式出现，不再占侧栏一行。
+            sessions.retain(|session| session.parent_session_id.is_none());
             nodes.push(WorkspaceNode {
                 workspace,
                 sessions,
@@ -159,6 +166,39 @@ impl WorkbenchStore {
     #[cfg(test)]
     pub fn set_session_status(&self, id: &str, status: agents_db::SessionStatus) -> DbResult<bool> {
         self.sessions.update_status(id, status)
+    }
+
+    /// 按 id 取会话（委托子会话不在侧栏快照里）。
+    pub fn get_session(&self, id: &str) -> DbResult<Option<Session>> {
+        self.sessions.get(id)
+    }
+
+    /// 某个主会话下的全部委托（按创建时间正序）。
+    pub fn list_delegations(&self, parent_session_id: &str) -> DbResult<Vec<Delegation>> {
+        self.delegations
+            .list_by_parent(parent_session_id, 0, PAGE_LIMIT)
+    }
+
+    /// 登记一条委托。
+    pub fn insert_delegation(&self, delegation: &Delegation) -> DbResult<()> {
+        self.delegations.insert(delegation)
+    }
+
+    pub fn finish_delegation(
+        &self,
+        id: &str,
+        status: &str,
+        message: &str,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+    ) -> DbResult<bool> {
+        self.delegations
+            .finish(id, status, message, result_summary, error)
+    }
+
+    /// 启动时把上次退出时仍在跑的委托标成中断。
+    pub fn recover_interrupted_delegations(&self) -> DbResult<usize> {
+        self.delegations.recover_interrupted()
     }
 }
 

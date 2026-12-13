@@ -19,8 +19,9 @@ pub use appearance::{
     SIDEBAR_OPACITY_MIN, SYSTEM_FONT_ID, THEME_PRESETS,
 };
 pub use config::{
-    apply_sidebar_width, AppConfig, ConfigError, ConfigStore, NotificationSettings, TraySettings,
-    UpdaterSettings, WorkbenchSettings, CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME, CONFIG_VERSION,
+    apply_sidebar_width, AgentSettings, AppConfig, ChatSettings, ConfigError, ConfigStore,
+    CustomAgentConfig, NotificationSettings, TraySettings, UpdaterSettings, WorkbenchSettings,
+    CHAT_WIDTH_DEFAULT, CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME, CONFIG_VERSION,
     WORKBENCH_CONTEXT_WIDTH_DEFAULT, WORKBENCH_CONTEXT_WIDTH_MAX, WORKBENCH_CONTEXT_WIDTH_MIN,
     WORKBENCH_TERMINAL_HEIGHT_DEFAULT, WORKBENCH_TERMINAL_HEIGHT_MAX,
     WORKBENCH_TERMINAL_HEIGHT_MIN,

@@ -393,6 +393,14 @@ const MIGRATION_V6: &str = r#"
 ALTER TABLE todos ADD COLUMN priority INTEGER NOT NULL DEFAULT 1;
 "#;
 
+/// 迁移 7：委托子会话 id。
+///
+/// 委托真正跑在一个独立会话里（浏览器/数据库里都能单独打开），
+/// 只靠 `parent_session_id` 反查既慢又丢信息，所以把子会话 id 直接记在委托行上。
+const MIGRATION_V7: &str = r#"
+ALTER TABLE delegations ADD COLUMN child_session_id TEXT;
+"#;
+
 /// 全部迁移，按版本号升序。
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -419,10 +427,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 6,
         sql: MIGRATION_V6,
     },
+    Migration {
+        version: 7,
+        sql: MIGRATION_V7,
+    },
 ];
 
 /// 当前代码期望的 Schema 版本。
-pub const LATEST_VERSION: i64 = 6;
+pub const LATEST_VERSION: i64 = 7;
 
 /// 应用所有未执行的迁移（幂等、原子）。
 pub(crate) fn migrate(db: &Db) -> Result<(), DbError> {

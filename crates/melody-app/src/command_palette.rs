@@ -94,6 +94,10 @@ pub enum CommandId {
     OpenSettingsGeneral,
     /// 打开「设置 → 外观」。
     OpenSettingsAppearance,
+    /// 打开「设置 → 对话」。
+    OpenSettingsChat,
+    /// 打开「设置 → Agent」。
+    OpenSettingsAgents,
     /// 打开「设置 → 通知」。
     OpenSettingsNotifications,
     /// 打开「设置 → 布局与标签页」。
@@ -179,7 +183,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 22] = [
+pub static COMMANDS: [CommandItem; 24] = [
     CommandItem {
         id: CommandId::OpenWorkbench,
         title: Cow::Borrowed("工作台"),
@@ -217,6 +221,22 @@ pub static COMMANDS: [CommandItem; 22] = [
         subtitle: Cow::Borrowed("颜色模式、主题预设、字体与侧栏透明度"),
         category: CommandCategory::Navigation,
         keywords: &["appearance", "颜色", "主题", "字体", "毛玻璃"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsChat,
+        title: Cow::Borrowed("设置：对话"),
+        subtitle: Cow::Borrowed("对话宽度与思考 / 工具默认展开"),
+        category: CommandCategory::Navigation,
+        keywords: &["chat", "对话", "宽度", "思维链", "工具", "展开"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsAgents,
+        title: Cow::Borrowed("设置：Agent"),
+        subtitle: Cow::Borrowed("默认 Agent、探测开关与自定义 Agent"),
+        category: CommandCategory::Navigation,
+        keywords: &["agent", "智能体", "默认", "自定义", "命令", "探测", "禁用"],
         shortcut: None,
     },
     CommandItem {
@@ -1012,6 +1032,8 @@ mod tests {
         for required in [
             CommandId::OpenSettingsGeneral,
             CommandId::OpenSettingsAppearance,
+            CommandId::OpenSettingsChat,
+            CommandId::OpenSettingsAgents,
             CommandId::OpenSettingsNotifications,
             CommandId::OpenSettingsLayout,
             CommandId::OpenSettingsShortcuts,
@@ -1034,17 +1056,19 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 22);
+        assert_eq!(COMMANDS.len(), 24);
     }
 
     #[test]
     fn catalog_covers_every_settings_page() {
-        // `⌘K` / `Ctrl+K` 必须能直接跳到全部 8 个设置页（侧栏分组里的每一项）。
+        // `⌘K` / `Ctrl+K` 必须能直接跳到全部 10 个设置页（侧栏分组里的每一项）。
         // 期望值逐一列出、并与 `SettingsEntry::ALL` 对账：新增设置页而忘了
         // 补命令时，这里会先失败。
         let expected = [
             (SettingsEntry::General, "设置：常规"),
             (SettingsEntry::Appearance, "设置：外观"),
+            (SettingsEntry::Chat, "设置：对话"),
+            (SettingsEntry::Agents, "设置：Agent"),
             (SettingsEntry::Notifications, "设置：通知"),
             (SettingsEntry::LayoutAndTabs, "设置：布局与标签页"),
             (SettingsEntry::Shortcuts, "设置：快捷键"),
@@ -1188,6 +1212,8 @@ mod tests {
         let settings_ids = [
             CommandId::OpenSettingsGeneral,
             CommandId::OpenSettingsAppearance,
+            CommandId::OpenSettingsChat,
+            CommandId::OpenSettingsAgents,
             CommandId::OpenSettingsNotifications,
             CommandId::OpenSettingsLayout,
             CommandId::OpenSettingsShortcuts,
@@ -1195,7 +1221,7 @@ mod tests {
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
         ];
-        // 前八位按目录顺序就是八个设置页（同分 → 稳定排序保持目录顺序）。
+        // 前九位按目录顺序就是九个设置页（同分 → 稳定排序保持目录顺序）。
         let expected: Vec<usize> = settings_ids.iter().map(|id| index_of(id.clone())).collect();
         assert_eq!(&matched[..expected.len()], expected.as_slice());
     }

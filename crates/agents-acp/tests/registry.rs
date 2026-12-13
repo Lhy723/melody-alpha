@@ -173,3 +173,115 @@ fn install_hint_mentions_the_package() -> TestResult {
     assert!(hint.contains("claude-agent-acp"));
     Ok(())
 }
+
+#[test]
+fn managed_install_needs_pinned_npx_with_bin() -> TestResult {
+    let registry = AgentRegistry::builtin();
+    let pinned = registry.require("claude-code")?;
+    let root = std::path::Path::new("/tmp/melody-managed-check");
+    assert_eq!(
+        pinned.managed_install_dir(root),
+        Some(root.join("claude-code").join("0.117.0"))
+    );
+    assert_eq!(
+        pinned.managed_install_dir_for(root, "0.10.0"),
+        Some(root.join("claude-code").join("0.10.0"))
+    );
+    // 没有完整安装时解析不到可执行文件。
+    assert_eq!(pinned.managed_bin(root), None);
+
+    // 没有 pin / bin / 显式 command 的预设不能受管安装。
+    let mut unpinned = pinned.clone();
+    unpinned.distribution.version = None;
+    assert_eq!(unpinned.managed_install_dir(root), None);
+    let mut explicit = pinned.clone();
+    explicit.command = "npx".to_string();
+    assert_eq!(explicit.managed_install_dir(root), None);
+    Ok(())
+}
+
+#[test]
+fn managed_launch_rewrites_command_only_when_bin_exists() -> TestResult {
+    let registry = AgentRegistry::builtin();
+    let preset = registry.require("claude-code")?;
+    let root = std::env::temp_dir().join(format!(
+        "melody-managed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+
+    // 没装：保持 npx 推导。
+    assert_eq!(preset.clone().with_managed_launch(&root), preset.clone());
+    assert_eq!(preset.managed_version(&root), None);
+
+    let dir = preset
+        .managed_install_dir(&root)
+        .ok_or("受管安装目录缺失")?;
+    let bin = dir
+        .join("node_modules")
+        .join(".bin")
+        .join("claude-agent-acp");
+    std::fs::create_dir_all(bin.parent().ok_or("bin 目录缺失")?)?;
+    std::fs::write(&bin, b"#!/bin/sh\n")?;
+
+    let launched = preset.clone().with_managed_launch(&root);
+    assert_eq!(launched.command, bin.to_string_lossy());
+    assert_eq!(launched.launch_command().program, bin.to_string_lossy());
+    assert_eq!(
+        launched.env.get("MELODY_MANAGED_AGENT").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(preset.managed_version(&root), Some("0.117.0".to_string()));
+
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn managed_versions_resolve_highest_numeric_version() -> TestResult {
+    let registry = AgentRegistry::builtin();
+    let preset = registry.require("claude-code")?;
+    let root = std::env::temp_dir().join(format!(
+        "melody-managed-versions-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+
+    // 0.9.0 与 0.10.0 完整安装，字符串排序会把 0.9.0 排后面。
+    for version in ["0.9.0", "0.10.0"] {
+        let dir = preset
+            .managed_install_dir_for(&root, version)
+            .ok_or("受管目录缺失")?;
+        let bin = dir
+            .join("node_modules")
+            .join(".bin")
+            .join("claude-agent-acp");
+        std::fs::create_dir_all(bin.parent().ok_or("bin 目录缺失")?)?;
+        std::fs::write(&bin, b"#!/bin/sh\n")?;
+    }
+    // 只有目录、没有二进制的版本不算安装。
+    std::fs::create_dir_all(root.join("claude-code").join("0.11.0"))?;
+
+    assert_eq!(preset.managed_versions(&root), vec!["0.9.0", "0.10.0"]);
+    assert_eq!(preset.managed_version(&root), Some("0.10.0".to_string()));
+    let launched = preset.clone().with_managed_launch(&root);
+    assert!(launched
+        .command
+        .ends_with("claude-code/0.10.0/node_modules/.bin/claude-agent-acp"));
+
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn version_compare_orders_numerically_and_prefers_release() {
+    assert!(agents_acp::version_is_newer("0.10.0", "0.9.0"));
+    assert!(!agents_acp::version_is_newer("0.9.0", "0.10.0"));
+    assert!(!agents_acp::version_is_newer("1.2.3", "1.2.3"));
+    assert!(agents_acp::version_is_newer("1.2.3", "1.2.3-beta.1"));
+    assert!(!agents_acp::version_is_newer("1.2.3-beta.1", "1.2.3"));
+}

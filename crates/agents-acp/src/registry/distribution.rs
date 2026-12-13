@@ -76,6 +76,12 @@ pub struct Distribution {
     /// 版本锁定（`None` = 跟随最新）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// 包安装后的可执行文件名（`node_modules/.bin/<bin>`）。
+    ///
+    /// `npx` 能从包的 `bin` 字段自己挑入口，但「装到私有前缀、直接启动」需要
+    /// 知道入口名。`None` = 只有 npx 启动路径，不能受管安装。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
     /// 未知字段（Registry 里会带 `sha256`、`homepage` 等，保留不影响解析）。
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
@@ -89,6 +95,7 @@ impl Distribution {
             package: package.into(),
             args: Vec::new(),
             version: None,
+            bin: None,
             extra: Map::new(),
         }
     }
@@ -100,6 +107,7 @@ impl Distribution {
             package: package.into(),
             args: Vec::new(),
             version: None,
+            bin: None,
             extra: Map::new(),
         }
     }
@@ -111,6 +119,7 @@ impl Distribution {
             package: program.into(),
             args: Vec::new(),
             version: None,
+            bin: None,
             extra: Map::new(),
         }
     }
@@ -124,6 +133,12 @@ impl Distribution {
     /// 锁定版本。
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
         self.version = Some(version.into());
+        self
+    }
+
+    /// 指定安装后的可执行文件名。
+    pub fn with_bin(mut self, bin: impl Into<String>) -> Self {
+        self.bin = Some(bin.into());
         self
     }
 
@@ -185,12 +200,19 @@ impl Distribution {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_string);
+        let bin = object
+            .get("bin")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
 
         Ok(Self {
             kind,
             package,
             args,
             version,
+            bin,
             extra: object.clone(),
         })
     }

@@ -11,6 +11,15 @@ use agents_db::SessionStatus;
 use gpui_kit::ScrollHandle;
 use melody_engine::{PermissionView, RpcId, StoredMessage, ToolCallView, TurnUsage};
 
+/// 折叠默认值：来自设置页「对话」，只影响新建块，不改已展开的块。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ChatDefaults {
+    /// 历史里的思考块是否默认展开。
+    pub thinking_expanded: bool,
+    /// 工具卡片是否默认展开。
+    pub tool_expanded: bool,
+}
+
 /// 对话流里的一块。
 pub(super) enum Block {
     /// 用户消息。
@@ -31,6 +40,11 @@ pub(super) enum Block {
     Notice {
         /// 文案。
         text: String,
+    },
+    /// 一次委派（卡片内容按 id 到 `WorkbenchView::delegations` 取）。
+    Delegation {
+        /// 委托 id。
+        id: String,
     },
 }
 
@@ -144,7 +158,7 @@ impl ChatState {
     }
 
     /// 工具卡片新增或更新（同一个 id 只保留一张卡）。
-    pub fn tool(&mut self, view: ToolCallView) {
+    pub fn tool(&mut self, view: ToolCallView, defaults: ChatDefaults) {
         for block in self.blocks.iter_mut() {
             if let Block::Tool { view: known, .. } = block {
                 if known.id == view.id {
@@ -155,7 +169,7 @@ impl ChatState {
         }
         self.blocks.push(Block::Tool {
             view,
-            expanded: false,
+            expanded: defaults.tool_expanded,
         });
     }
 
@@ -170,19 +184,28 @@ impl ChatState {
             .retain(|pending| &pending.request_id != request_id);
     }
 
-    /// 回合结束：收尾正文、记用量、折叠思考。
-    pub fn finished(&mut self, usage: TurnUsage, duration_ms: u64) {
+    /// 回合结束：收尾正文、记用量、按默认值折叠 / 保留思考。
+    pub fn finished(&mut self, usage: TurnUsage, duration_ms: u64, defaults: ChatDefaults) {
         self.status = SessionStatus::Idle;
         if let Some(Block::Assistant(assistant)) = self.blocks.last_mut() {
             assistant.streaming = false;
-            assistant.thinking_open = false;
+            assistant.thinking_open = defaults.thinking_expanded;
             assistant.usage = (!usage.is_empty()).then_some(usage);
             assistant.duration_ms = duration_ms;
         }
     }
 
     /// 用数据库里的消息整体替换对话流。
-    pub fn history(&mut self, messages: Vec<StoredMessage>) {
+    pub fn history(&mut self, messages: Vec<StoredMessage>, defaults: ChatDefaults) {
+        // 委派卡片不来自消息表，重建历史时按原顺序保留在尾部。
+        let delegations: Vec<String> = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Delegation { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
         self.blocks.clear();
         for message in messages {
             if message.is_user() {
@@ -197,10 +220,12 @@ impl ChatState {
                     output_tokens: message.output_tokens,
                     ..TurnUsage::default()
                 });
+            let thinking = message.thinking.unwrap_or_default();
+            let thinking_open = defaults.thinking_expanded && !thinking.is_empty();
             self.blocks.push(Block::Assistant(AssistantBlock {
                 text: message.content,
-                thinking: message.thinking.unwrap_or_default(),
-                thinking_open: false,
+                thinking,
+                thinking_open,
                 streaming: false,
                 usage,
                 duration_ms: 0,
@@ -208,12 +233,42 @@ impl ChatState {
             for tool in message.tools {
                 self.blocks.push(Block::Tool {
                     view: tool,
-                    expanded: false,
+                    expanded: defaults.tool_expanded,
                 });
             }
         }
+        for id in delegations {
+            self.blocks.push(Block::Delegation { id });
+        }
         self.loaded = true;
         self.stick = true;
+    }
+
+    /// 追加一张委派卡片（已存在则忽略）。
+    pub fn push_delegation(&mut self, id: String) {
+        if self.has_delegation(&id) {
+            return;
+        }
+        self.finish_streaming();
+        self.blocks.push(Block::Delegation { id });
+        self.stick = true;
+    }
+
+    /// 对话流里是否已有这张委派卡片。
+    pub fn has_delegation(&self, id: &str) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| matches!(block, Block::Delegation { id: known } if known == id))
+    }
+
+    /// 最后一条非空助手正文（委派结果摘要用）。
+    pub fn last_assistant_text(&self) -> Option<String> {
+        self.blocks.iter().rev().find_map(|block| match block {
+            Block::Assistant(assistant) if !assistant.text.trim().is_empty() => {
+                Some(assistant.text.clone())
+            }
+            _ => None,
+        })
     }
 
     /// 引擎提示：续接降级、回合被拒之类，作为一条轻量通知块插进流里。
@@ -241,5 +296,89 @@ impl ChatState {
             assistant.streaming = false;
             assistant.thinking_open = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assistant_with_thinking() -> Block {
+        Block::Assistant(AssistantBlock {
+            text: String::new(),
+            thinking: "先看代码".to_string(),
+            thinking_open: true,
+            streaming: true,
+            usage: None,
+            duration_ms: 0,
+        })
+    }
+
+    #[test]
+    fn finished_keeps_thinking_open_only_when_default_says_so() {
+        let mut chat = ChatState::new();
+        chat.blocks.push(assistant_with_thinking());
+        chat.finished(TurnUsage::default(), 12, ChatDefaults::default());
+        let Block::Assistant(assistant) = &chat.blocks[0] else {
+            panic!("块类型被改写");
+        };
+        assert!(!assistant.thinking_open, "默认收起");
+
+        let mut chat = ChatState::new();
+        chat.blocks.push(assistant_with_thinking());
+        chat.finished(
+            TurnUsage::default(),
+            12,
+            ChatDefaults {
+                thinking_expanded: true,
+                tool_expanded: false,
+            },
+        );
+        let Block::Assistant(assistant) = &chat.blocks[0] else {
+            panic!("块类型被改写");
+        };
+        assert!(assistant.thinking_open, "默认展开时回合结束不收起");
+    }
+
+    #[test]
+    fn history_keeps_delegation_cards() {
+        let mut chat = ChatState::new();
+        chat.push_delegation("d1".to_string());
+        chat.push_delegation("d1".to_string());
+        chat.history(Vec::new(), ChatDefaults::default());
+        assert!(chat.has_delegation("d1"));
+        assert_eq!(
+            chat.blocks
+                .iter()
+                .filter(|block| matches!(block, Block::Delegation { .. }))
+                .count(),
+            1,
+            "同一张委派卡片不重复"
+        );
+    }
+
+    #[test]
+    fn last_assistant_text_skips_empty_blocks() {
+        let mut chat = ChatState::new();
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: String::new(),
+            thinking: "只有思考".to_string(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+        }));
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: "最终答案".to_string(),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+        }));
+        chat.blocks.push(Block::Notice {
+            text: "收尾".to_string(),
+        });
+        assert_eq!(chat.last_assistant_text().as_deref(), Some("最终答案"));
     }
 }

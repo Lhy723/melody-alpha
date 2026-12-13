@@ -3,8 +3,9 @@
 //! 结构对应 `docs/01-ARCHITECTURE-AND-DESIGN-SPEC.md`：
 //!
 //! - [`settings_view`]：设置总入口，持有搜索输入框、各设置页的控件状态与写盘逻辑；
-//! - [`appearance_page`]：图二同款外观面板（颜色模式三连预览卡 / 主题预设 /
+//! - [`appearance_page`]：外观面板（颜色模式三连预览卡 / 主题预设 /
 //!   强调色 / 前背景色 / 字体 / 高级毛玻璃区）；
+//! - [`chat_page`]：「对话」子页（对话宽度、思维链与工具默认展开）；
 //! - [`layout_page`]：「布局与标签页」子页；
 //! - [`shortcuts_page`]：「快捷键」子页（数据来自 [`crate::shortcuts::SHORTCUT_SPECS`]）；
 //! - [`about_page`]：独立关于页（版本、构建架构、检查更新、复制诊断信息）；
@@ -15,7 +16,9 @@
 //! 数据（分组、标题、关键词、过滤结果）。
 
 pub mod about_page;
+pub mod agents_page;
 pub mod appearance_page;
+pub mod chat_page;
 pub mod config_io_page;
 pub mod general_page;
 pub mod layout_page;
@@ -92,7 +95,7 @@ pub(crate) fn settings_group(
                         div()
                             .text_xs()
                             .text_color(muted_foreground)
-                            .child(description),
+                            .child(description.to_string()),
                     )
                 }),
         )
@@ -119,12 +122,14 @@ pub(crate) fn settings_group(
 
 /// 标准设置行：左列标题 + 灰色说明，右列控件。
 pub(crate) fn setting_row(
-    title: &'static str,
-    description: &'static str,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
     control: AnyElement,
     cx: &App,
 ) -> AnyElement {
     let muted_foreground = cx.theme().muted_foreground;
+    let title: SharedString = title.into();
+    let description: SharedString = description.into();
 
     h_flex()
         .w_full()
@@ -136,12 +141,12 @@ pub(crate) fn setting_row(
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().text_sm().child(title))
+                .child(div().text_sm().child(title.to_string()))
                 .child(
                     div()
                         .text_xs()
                         .text_color(muted_foreground)
-                        .child(description),
+                        .child(description.to_string()),
                 ),
         )
         .child(div().flex_shrink_0().child(control))
@@ -163,12 +168,12 @@ pub(crate) fn setting_row_stacked(
         .child(
             v_flex()
                 .gap(px(2.))
-                .child(div().text_sm().child(title))
+                .child(div().text_sm().child(title.to_string()))
                 .child(
                     div()
                         .text_xs()
                         .text_color(muted_foreground)
-                        .child(description),
+                        .child(description.to_string()),
                 ),
         )
         .child(control)
@@ -216,6 +221,8 @@ impl SettingsSection {
             Self::Application => vec![
                 SettingsEntry::General,
                 SettingsEntry::Appearance,
+                SettingsEntry::Chat,
+                SettingsEntry::Agents,
                 SettingsEntry::Notifications,
                 SettingsEntry::LayoutAndTabs,
                 SettingsEntry::Shortcuts,
@@ -249,6 +256,10 @@ pub enum SettingsEntry {
     /// 外观（默认选中）。
     #[default]
     Appearance,
+    /// 对话（宽度 / 默认展开）。
+    Chat,
+    /// Agent（默认选择、禁用与自定义）。
+    Agents,
     /// 通知（Wave 4 接入系统通知）。
     Notifications,
     /// 布局与标签页。
@@ -273,9 +284,11 @@ pub enum SettingsEntry {
 impl SettingsEntry {
     /// 静态入口（不含插件动态子页；单测用来校验分组与标题的完整性）。
     #[cfg(test)]
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::General,
         Self::Appearance,
+        Self::Chat,
+        Self::Agents,
         Self::Notifications,
         Self::LayoutAndTabs,
         Self::Shortcuts,
@@ -289,6 +302,8 @@ impl SettingsEntry {
         match self {
             Self::General => "常规".to_string(),
             Self::Appearance => "外观".to_string(),
+            Self::Chat => "对话".to_string(),
+            Self::Agents => "Agent".to_string(),
             Self::Notifications => "通知".to_string(),
             Self::LayoutAndTabs => "布局与标签页".to_string(),
             Self::Shortcuts => "快捷键".to_string(),
@@ -304,6 +319,8 @@ impl SettingsEntry {
         match self {
             Self::General => "启动行为、默认语言与基础偏好".to_string(),
             Self::Appearance => "选择应用中显示的颜色和字体".to_string(),
+            Self::Chat => "对话宽度与思考 / 工具默认展开".to_string(),
+            Self::Agents => "默认 Agent、探测开关与自定义 Agent".to_string(),
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
@@ -349,6 +366,19 @@ impl SettingsEntry {
                 "外观",
                 "vibrancy",
             ],
+            Self::Chat => &[
+                "对话",
+                "宽度",
+                "会话",
+                "思维链",
+                "思考",
+                "工具",
+                "展开",
+                "折叠",
+                "transcript",
+                "composer",
+            ],
+            Self::Agents => &["agent", "智能体", "默认", "自定义", "命令", "探测", "禁用"],
             Self::Notifications => &[
                 "通知",
                 "系统通知",
@@ -395,6 +425,8 @@ impl SettingsEntry {
         match self {
             Self::General => "general".to_string(),
             Self::Appearance => "appearance".to_string(),
+            Self::Chat => "chat".to_string(),
+            Self::Agents => "agents".to_string(),
             Self::Notifications => "notifications".to_string(),
             Self::LayoutAndTabs => "layout-tabs".to_string(),
             Self::Shortcuts => "shortcuts".to_string(),

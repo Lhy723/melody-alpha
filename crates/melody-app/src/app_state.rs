@@ -3,14 +3,16 @@
 //! `AppState` 是壳层与配置持久化之间的唯一桥接：视图只读它、只把用户操作
 //! 交回它，磁盘写入的时机（防抖）也由它统一管理。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
 use melody_core::{
-    apply_sidebar_width, clamp_sidebar_width, sanitize_window_bounds, AppConfig,
-    AppearanceSettings, ConfigError, ConfigStore, DisplayWorkArea, LayoutSettings,
+    apply_sidebar_width, clamp_sidebar_width, sanitize_window_bounds, AgentSettings, AppConfig,
+    AppearanceSettings, ChatSettings, ConfigError, ConfigStore, DisplayWorkArea, LayoutSettings,
     NotificationSettings, PluginError, PluginsSettings, UpdateChannel, WindowBoundsConfig,
 };
+use melody_engine::{AgentSummary, AgentUpdate, EngineCmd};
 
 /// 侧边栏宽度写盘防抖时长：拖动结束后静置这么久才落盘。
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -103,10 +105,32 @@ pub fn window_bounds_snapshot(window: &Window) -> Option<WindowBoundsConfig> {
     snapshot.is_valid().then_some(snapshot)
 }
 
+/// 受管安装的界面状态（设置页只读）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AgentInstallState {
+    /// 没有进行中的操作。
+    #[default]
+    Idle,
+    /// 正在装。
+    Running,
+    /// 装好了（版本）。
+    Done(String),
+    /// 失败原因。
+    Failed(String),
+}
+
 /// 应用级状态。
 pub struct AppState {
     store: ConfigStore,
     config: AppConfig,
+    /// 工作台最近一次收到的 Agent 目录快照（设置页只读缓存，不落盘）。
+    agent_catalog: Vec<AgentSummary>,
+    /// 引擎命令通道的转发闭包；工作台启动引擎后注入。
+    engine_commands: Option<Arc<dyn Fn(EngineCmd) + Send + Sync>>,
+    /// 每个 Agent 的安装状态（只在内存里）。
+    agent_installs: std::collections::HashMap<String, AgentInstallState>,
+    /// registry 上可更新的版本（`agent_id` → `latest`，只在内存里）。
+    agent_updates: std::collections::HashMap<String, String>,
     save_generation: u64,
     pending_save: Option<Task<()>>,
 }
@@ -124,6 +148,10 @@ impl AppState {
         Self {
             store,
             config,
+            agent_catalog: Vec::new(),
+            engine_commands: None,
+            agent_installs: std::collections::HashMap::new(),
+            agent_updates: std::collections::HashMap::new(),
             save_generation: 0,
             pending_save: None,
         }
@@ -443,6 +471,108 @@ impl AppState {
         }
         self.config.notifications = settings;
         self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 对话偏好快照（宽度 / 默认展开）。
+    pub fn chat_settings(&self) -> ChatSettings {
+        self.config.chat.clone()
+    }
+
+    /// 更新对话偏好并安排防抖写盘。
+    pub fn set_chat_settings(&mut self, settings: ChatSettings, cx: &mut Context<Self>) {
+        if self.config.chat == settings {
+            return;
+        }
+        self.config.chat = settings;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Agent 管理设置快照（禁用 / 自定义 / 默认）。
+    pub fn agents_settings(&self) -> AgentSettings {
+        self.config.agents.clone()
+    }
+
+    /// 更新 Agent 管理设置并安排防抖写盘。
+    pub fn set_agents_settings(&mut self, mut settings: AgentSettings, cx: &mut Context<Self>) {
+        settings.sanitize();
+        if self.config.agents == settings {
+            return;
+        }
+        self.config.agents = settings;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// 最近一次探测到的 Agent 目录（设置页展示安装状态用）。
+    pub fn agent_catalog(&self) -> &[AgentSummary] {
+        &self.agent_catalog
+    }
+
+    /// 注入引擎命令转发（工作台拿到句柄后调用一次）。
+    pub fn set_engine_commands(&mut self, send: Arc<dyn Fn(EngineCmd) + Send + Sync>) {
+        self.engine_commands = Some(send);
+    }
+
+    /// 向引擎发一条命令；引擎尚未启动时静默丢弃。
+    pub fn send_engine_command(&self, command: EngineCmd) {
+        if let Some(send) = &self.engine_commands {
+            send(command);
+        }
+    }
+
+    /// 某个 Agent 的安装状态。
+    pub fn agent_install_state(&self, agent_id: &str) -> AgentInstallState {
+        self.agent_installs
+            .get(agent_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 某个 Agent 可更新的最新版本；没有更新（或还没查）时返回 `None`。
+    pub fn agent_update(&self, agent_id: &str) -> Option<&str> {
+        self.agent_updates.get(agent_id).map(String::as_str)
+    }
+
+    /// 引擎查询完 registry 后整体替换更新表。
+    pub fn set_agent_updates(&mut self, updates: Vec<AgentUpdate>, cx: &mut Context<Self>) {
+        self.agent_updates = updates
+            .into_iter()
+            .map(|update| (update.agent_id, update.latest))
+            .collect();
+        cx.notify();
+    }
+
+    /// 安装开始。
+    pub fn set_agent_install_started(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        self.agent_installs
+            .insert(agent_id.to_string(), AgentInstallState::Running);
+        cx.notify();
+    }
+
+    /// 安装结束（`error` 为空表示成功）。
+    pub fn set_agent_install_finished(
+        &mut self,
+        agent_id: &str,
+        version: Option<String>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let state = match error {
+            Some(error) => AgentInstallState::Failed(error),
+            None => AgentInstallState::Done(version.unwrap_or_default()),
+        };
+        self.agent_installs.insert(agent_id.to_string(), state);
+        cx.notify();
+    }
+
+    /// 工作台收到 `Agents` 事件后回填目录缓存。
+    pub fn set_agent_catalog(&mut self, agents: Vec<AgentSummary>, cx: &mut Context<Self>) {
+        if self.agent_catalog == agents {
+            return;
+        }
+        self.agent_catalog = agents;
         cx.notify();
     }
 

@@ -78,6 +78,11 @@ impl EngineHandle {
         let _ = self.commands.send(command);
     }
 
+    /// 命令通道的克隆，给设置页等拿不到句柄的地方用。
+    pub fn command_sender(&self) -> mpsc::UnboundedSender<EngineCmd> {
+        self.commands.clone()
+    }
+
     /// 取走一条事件。
     pub fn poll(&mut self) -> Option<EngineEvent> {
         self.events.try_recv().ok()

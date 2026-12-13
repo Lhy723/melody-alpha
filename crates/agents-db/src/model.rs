@@ -903,6 +903,8 @@ pub struct Delegation {
     pub agent_name: String,
     /// 交给对方的提示词。
     pub prompt: String,
+    /// 委托真正执行的子会话 id（下载/流式都挂在它下面）。
+    pub child_session_id: Option<String>,
     /// `queued` / `running` / `done` / `failed` / `cancelled` / `interrupted`。
     pub status: String,
     /// 嵌套深度。
@@ -936,6 +938,7 @@ impl Delegation {
             target_agent: target_agent.into(),
             agent_name: String::new(),
             prompt: prompt.into(),
+            child_session_id: None,
             status: "queued".to_string(),
             depth: 0,
             percent: 0,

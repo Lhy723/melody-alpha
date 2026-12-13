@@ -1250,6 +1250,12 @@ impl ShellView {
             CommandId::OpenSettingsAppearance => {
                 self.open_settings_entry(SettingsEntry::Appearance, cx);
             }
+            CommandId::OpenSettingsChat => {
+                self.open_settings_entry(SettingsEntry::Chat, cx);
+            }
+            CommandId::OpenSettingsAgents => {
+                self.open_settings_entry(SettingsEntry::Agents, cx);
+            }
             CommandId::OpenSettingsNotifications => {
                 self.open_settings_entry(SettingsEntry::Notifications, cx);
             }

@@ -5,7 +5,7 @@
 //! [`SettingsView::set_entry`]，这里只负责渲染当前页。
 //!
 //! - 全部静态入口均已落地：常规（[`super::general_page`]）、外观
-//!   （[`super::appearance_page`]）、通知（[`super::notification_page`]）、
+//!   （[`super::appearance_page`]）、对话（[`super::chat_page`]）、通知（[`super::notification_page`]）、
 //!   布局与标签页（[`super::layout_page`]）、快捷键（[`super::shortcuts_page`]）、
 //!   关于（[`super::about_page`]）、配置导入导出（[`super::config_io_page`]）、
 //!   重置与清理（[`super::reset_page`]）；
@@ -22,7 +22,9 @@ use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, transition_id};
 use crate::plugins::pages::{PluginCenter, PluginSettingsPage};
 use crate::settings::about_page::AboutPage;
+use crate::settings::agents_page::AgentsPage;
 use crate::settings::appearance_page::AppearancePage;
+use crate::settings::chat_page::ChatPage;
 use crate::settings::config_io_page::ConfigIoPage;
 use crate::settings::general_page::GeneralPage;
 use crate::settings::layout_page::LayoutPage;
@@ -45,6 +47,8 @@ pub struct SettingsView {
     generation: u64,
     general: Entity<GeneralPage>,
     appearance: Entity<AppearancePage>,
+    chat: Entity<ChatPage>,
+    agents: Entity<AgentsPage>,
     notifications: Entity<NotificationPage>,
     layout: Entity<LayoutPage>,
     shortcuts: Entity<ShortcutsPage>,
@@ -72,6 +76,14 @@ impl SettingsView {
         let appearance = {
             let app_state = app_state.clone();
             cx.new(|cx| AppearancePage::new(app_state, window, cx))
+        };
+        let chat = {
+            let app_state = app_state.clone();
+            cx.new(|cx| ChatPage::new(app_state, window, cx))
+        };
+        let agents = {
+            let app_state = app_state.clone();
+            cx.new(|cx| AgentsPage::new(app_state, window, cx))
         };
         let notifications = {
             let app_state = app_state.clone();
@@ -105,6 +117,8 @@ impl SettingsView {
             generation: 0,
             general,
             appearance,
+            chat,
+            agents,
             notifications,
             layout,
             shortcuts,
@@ -155,6 +169,8 @@ impl SettingsView {
         match &self.entry {
             SettingsEntry::General => self.general.clone().into_any_element(),
             SettingsEntry::Appearance => self.appearance.clone().into_any_element(),
+            SettingsEntry::Chat => self.chat.clone().into_any_element(),
+            SettingsEntry::Agents => self.agents.clone().into_any_element(),
             SettingsEntry::Notifications => self.notifications.clone().into_any_element(),
             SettingsEntry::LayoutAndTabs => self.layout.clone().into_any_element(),
             SettingsEntry::Shortcuts => self.shortcuts.clone().into_any_element(),

@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,9 +28,10 @@ use tokio::{
 use crate::{
     git, store,
     types::{
-        apply_tool_update, permission_view, tool_view, AgentAcpState, AgentSummary, CommandView,
-        EngineCmd, EngineEvent, OptionChange, PlanEntryView, PromptResource, SessionChoice,
-        SessionKey, StoredMessage, ToolCallView, TurnUsage, WorkspaceCmd,
+        apply_tool_update, permission_view, tool_view, AgentAcpState, AgentDistribution,
+        AgentSummary, AgentUpdate, CommandView, EngineCmd, EngineEvent, OptionChange,
+        PlanEntryView, PromptResource, SessionChoice, SessionKey, StoredMessage, ToolCallView,
+        TurnUsage, WorkspaceCmd,
     },
     workspace,
 };
@@ -58,6 +59,9 @@ pub(crate) struct ReadyPayload {
     pub models: Vec<SessionChoice>,
     pub modes: Vec<SessionChoice>,
     pub efforts: Vec<SessionChoice>,
+    /// 握手完成时 Agent 自报的当前模式 / 思考强度。
+    pub current_mode: Option<String>,
+    pub current_effort: Option<String>,
     /// 建会话时真正写进 `SessionConfig` 的模型/模式/思考强度。
     ///
     /// 握手窗口里用户可能又改了一次；`on_ready` 拿它和槽里的当前值比对，
@@ -108,6 +112,8 @@ pub(crate) enum SlotEvent {
         models: Vec<SessionChoice>,
         modes: Vec<SessionChoice>,
         efforts: Vec<SessionChoice>,
+        current_mode: Option<String>,
+        current_effort: Option<String>,
         error: Option<String>,
     },
     /// 运行中会话的模型/模式/思考强度切换结果。
@@ -204,6 +210,13 @@ impl Engine {
     fn handle_command(&mut self, command: EngineCmd) {
         match command {
             EngineCmd::ListAgents => self.list_agents(),
+            EngineCmd::InstallAgent { agent_id, version } => self.install_agent(&agent_id, version),
+            EngineCmd::UninstallAgent { agent_id } => self.uninstall_agent(&agent_id),
+            EngineCmd::CheckAgentUpdates => self.check_agent_updates(),
+            EngineCmd::SetAgents { agents } => {
+                self.extra_agents = agents;
+                self.list_agents();
+            }
             EngineCmd::ProbeAgent {
                 agent_id,
                 workspace,
@@ -240,21 +253,175 @@ impl Engine {
     }
 
     fn list_agents(&self) {
-        let mut presets = self.extra_agents.clone();
-        presets.extend(self.registry.list().iter().cloned());
+        let presets = self.all_presets();
         let probes = self.probes.clone();
+        let root = self.install_root();
         let events = self.events.clone();
         tokio::spawn(async move {
             let agents = tokio::task::spawn_blocking(move || {
                 presets
                     .iter()
-                    .map(|preset| summary_of(preset, probes.get(&preset.id)))
+                    .map(|preset| summary_of(preset, probes.get(&preset.id), &root))
                     .collect::<Vec<_>>()
             })
             .await
             .unwrap_or_default();
             let _ = events.send(EngineEvent::Agents { agents });
         });
+    }
+
+    /// 自定义预设优先，内置追加在后面（同 id 时自定义覆盖）。
+    fn all_presets(&self) -> Vec<AgentPreset> {
+        let mut presets = self.extra_agents.clone();
+        presets.extend(self.registry.list().iter().cloned());
+        presets
+    }
+
+    /// 受管安装根目录：`<config_dir>/agents`。
+    fn install_root(&self) -> PathBuf {
+        self.config_dir.join("agents")
+    }
+
+    /// 把注册表 pin 的 npx，包装进应用私有前缀。
+    /// 查询各 npx 包的最新版本；只有确实比当前版本新时才发事件。
+    ///
+    /// 网络查询放后台线程（`npm view`，每个包一个线程），失败静默：拿不到
+    /// registry 信息时界面只是不显示「更新」，不影响安装/启动。
+    fn check_agent_updates(&self) {
+        let root = self.install_root();
+        let targets: Vec<(String, String, String)> = self
+            .all_presets()
+            .into_iter()
+            .filter(|preset| preset.distribution.kind == agents_acp::DistributionKind::Npx)
+            .filter_map(|preset| {
+                let package = preset.distribution.package.clone();
+                if package.trim().is_empty() {
+                    return None;
+                }
+                let current = preset
+                    .managed_version(&root)
+                    .or_else(|| preset.distribution.version.clone())?;
+                Some((preset.id.clone(), package, current))
+            })
+            .collect();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let updates = tokio::task::spawn_blocking(move || {
+                let handles: Vec<_> = targets
+                    .into_iter()
+                    .map(|(agent_id, package, current)| {
+                        std::thread::spawn(move || {
+                            npm_latest(&package)
+                                .filter(|latest| agents_acp::version_is_newer(latest, &current))
+                                .map(|latest| AgentUpdate { agent_id, latest })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok().flatten())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = events.send(EngineEvent::AgentUpdates { updates });
+        });
+    }
+
+    fn install_agent(&self, agent_id: &str, version: Option<String>) {
+        let Some(preset) = self.preset(agent_id) else {
+            let _ = self.events.send(EngineEvent::AgentInstallFinished {
+                agent_id: agent_id.to_string(),
+                version: None,
+                error: Some("找不到该 Agent 预设".to_string()),
+            });
+            return;
+        };
+        let version = version.or_else(|| preset.distribution.version.clone());
+        let Some(version) = version else {
+            let _ = self.events.send(EngineEvent::AgentInstallFinished {
+                agent_id: agent_id.to_string(),
+                version: None,
+                error: Some("该 Agent 没有固定版本，暂不支持受管安装".to_string()),
+            });
+            return;
+        };
+        let Some(bin) = preset.distribution.bin.clone() else {
+            let _ = self.events.send(EngineEvent::AgentInstallFinished {
+                agent_id: agent_id.to_string(),
+                version: None,
+                error: Some("注册表没有声明可执行文件名".to_string()),
+            });
+            return;
+        };
+        // 受管目录按版本分家：装新版本不覆盖旧版本。
+        let root = self.install_root();
+        let Some(dir) = preset.managed_install_dir_for(&root, &version) else {
+            let _ = self.events.send(EngineEvent::AgentInstallFinished {
+                agent_id: agent_id.to_string(),
+                version: None,
+                error: Some("该 Agent 不是可受管安装的 npx 预设".to_string()),
+            });
+            return;
+        };
+        let package = preset.distribution.package.clone();
+        let presets = self.all_presets();
+        let probes = self.probes.clone();
+        let events = self.events.clone();
+        let id = agent_id.to_string();
+        let _ = events.send(EngineEvent::AgentInstallStarted {
+            agent_id: id.clone(),
+        });
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking({
+                let dir = dir.clone();
+                let package = package.clone();
+                let version = version.clone();
+                move || {
+                    agents_acp::install::npm_install(&dir, &package, &version)?;
+                    agents_acp::install::installed_bin(&dir, &bin)
+                        .map(|_| ())
+                        .ok_or_else(|| format!("安装完成但找不到可执行文件 `{bin}`"))
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("安装任务失败：{error}")));
+            let error = result.err();
+            let _ = events.send(EngineEvent::AgentInstallFinished {
+                agent_id: id,
+                version: error.is_none().then_some(version),
+                error,
+            });
+            let agents = tokio::task::spawn_blocking(move || {
+                presets
+                    .iter()
+                    .map(|preset| summary_of(preset, probes.get(&preset.id), &root))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = events.send(EngineEvent::Agents { agents });
+        });
+    }
+
+    fn uninstall_agent(&self, agent_id: &str) {
+        match agents_acp::install::remove_agent(&self.install_root(), agent_id) {
+            Ok(()) => {
+                let _ = self.events.send(EngineEvent::AgentInstallFinished {
+                    agent_id: agent_id.to_string(),
+                    version: None,
+                    error: None,
+                });
+                self.list_agents();
+            }
+            Err(error) => {
+                let _ = self.events.send(EngineEvent::AgentInstallFinished {
+                    agent_id: agent_id.to_string(),
+                    version: None,
+                    error: Some(format!("删除安装目录失败：{error}")),
+                });
+            }
+        }
     }
 
     /// 后台探测一个 Agent 的 ACP 就绪状态与可选模型/模式。
@@ -265,7 +432,10 @@ impl Engine {
         if !self.probing.insert(agent_id.clone()) {
             return;
         }
-        let Some(preset) = self.preset(&agent_id) else {
+        let Some(preset) = self
+            .preset(&agent_id)
+            .map(|preset| preset.with_managed_launch(&self.install_root()))
+        else {
             self.probing.remove(&agent_id);
             let _ = self.events.send(EngineEvent::AgentProbe {
                 agent_id,
@@ -273,6 +443,8 @@ impl Engine {
                 models: Vec::new(),
                 modes: Vec::new(),
                 efforts: Vec::new(),
+                current_mode: None,
+                current_effort: None,
                 error: Some("找不到该 Agent 预设".to_string()),
             });
             return;
@@ -288,7 +460,8 @@ impl Engine {
                 AcpClient::spawn(config),
             )
             .await;
-            let (ready, models, modes, efforts, error) = match outcome {
+            let (ready, models, modes, efforts, current_mode, current_effort, error) = match outcome
+            {
                 Ok(Ok((client, _handle))) => {
                     let models = client
                         .session_models()
@@ -306,14 +479,32 @@ impl Engine {
                             choices(efforts.available.into_iter().map(|e| (e.id, e.name)))
                         })
                         .unwrap_or_default();
+                    let current_mode = client
+                        .session_modes()
+                        .map(|modes| modes.current_mode_id)
+                        .filter(|id| !id.is_empty());
+                    let current_effort = client
+                        .session_efforts()
+                        .map(|efforts| efforts.current_effort_id)
+                        .filter(|id| !id.is_empty());
                     let _ = client.shutdown().await;
-                    (true, models, modes, efforts, None)
+                    (
+                        true,
+                        models,
+                        modes,
+                        efforts,
+                        current_mode,
+                        current_effort,
+                        None,
+                    )
                 }
                 Ok(Err(error)) => (
                     false,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
+                    None,
                     Some(error.to_string()),
                 ),
                 Err(_) => (
@@ -321,6 +512,8 @@ impl Engine {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    None,
+                    None,
                     Some(format!(
                         "探测超时（{}s）：该 Agent 没有在期限内完成 ACP 握手。",
                         PROBE_TIMEOUT.as_secs()
@@ -333,6 +526,8 @@ impl Engine {
                 models,
                 modes,
                 efforts,
+                current_mode,
+                current_effort,
                 error,
             });
         });
@@ -613,7 +808,10 @@ impl Engine {
             .acp_session_id
             .clone()
             .or_else(|| key.acp_session_id.clone());
-        let Some(preset) = self.preset(&key.agent_id) else {
+        let Some(preset) = self
+            .preset(&key.agent_id)
+            .map(|preset| preset.with_managed_launch(&self.install_root()))
+        else {
             self.fail(
                 session_id,
                 format!("找不到 Agent「{}」，请检查预设或安装状态。", key.agent_id),
@@ -695,6 +893,14 @@ impl Engine {
                             choices(efforts.available.into_iter().map(|e| (e.id, e.name)))
                         })
                         .unwrap_or_default();
+                    let current_mode = client
+                        .session_modes()
+                        .map(|modes| modes.current_mode_id)
+                        .filter(|id| !id.is_empty());
+                    let current_effort = client
+                        .session_efforts()
+                        .map(|efforts| efforts.current_effort_id)
+                        .filter(|id| !id.is_empty());
                     let (stream, flush) = spawn_stream(sid.clone(), handle, tx.clone());
                     let _ = tx.send(SlotEvent::Ready(Box::new(ReadyPayload {
                         session_id: sid,
@@ -705,6 +911,8 @@ impl Engine {
                         models,
                         modes,
                         efforts,
+                        current_mode,
+                        current_effort,
                         started_model,
                         started_mode,
                         started_effort,
@@ -829,6 +1037,8 @@ impl Engine {
             models,
             modes,
             efforts,
+            current_mode,
+            current_effort,
             started_model,
             started_mode,
             started_effort,
@@ -879,6 +1089,8 @@ impl Engine {
                     models,
                     modes,
                     efforts,
+                    current_mode,
+                    current_effort,
                 });
             }
             out.push(EngineEvent::Status {
@@ -1216,6 +1428,8 @@ impl Engine {
                 models,
                 modes,
                 efforts,
+                current_mode,
+                current_effort,
                 error,
             } => {
                 self.probing.remove(&agent_id);
@@ -1232,6 +1446,8 @@ impl Engine {
                     models,
                     modes,
                     efforts,
+                    current_mode,
+                    current_effort,
                     error,
                 });
             }
@@ -1388,8 +1604,9 @@ fn choices(items: impl Iterator<Item = (String, String)>) -> Vec<SessionChoice> 
         .collect()
 }
 
-fn summary_of(preset: &AgentPreset, probe: Option<&ProbeSnapshot>) -> AgentSummary {
-    let installed = preset.is_installed();
+fn summary_of(preset: &AgentPreset, probe: Option<&ProbeSnapshot>, root: &Path) -> AgentSummary {
+    let managed = preset.managed_version(root);
+    let installed = managed.is_some() || preset.is_installed();
     let acp = match probe {
         Some(probe) if probe.ready => AgentAcpState::Ready,
         Some(_) => AgentAcpState::Unavailable,
@@ -1400,14 +1617,20 @@ fn summary_of(preset: &AgentPreset, probe: Option<&ProbeSnapshot>) -> AgentSumma
         name: preset.name.clone(),
         description: preset.description.clone(),
         installed,
-        version: if installed {
+        version: if installed && managed.is_none() {
             preset.detect_version(Duration::from_secs(3))
         } else {
             None
         },
+        managed_version: managed,
         acp,
         acp_note: probe.and_then(|probe| probe.error.clone()),
         install_hint: Some(preset.install_hint()),
+        distribution: Some(AgentDistribution {
+            kind: preset.distribution.kind.as_str().to_string(),
+            package: preset.distribution.package.clone(),
+            pinned_version: preset.distribution.version.clone(),
+        }),
     }
 }
 
@@ -1603,4 +1826,26 @@ impl Turn {
         message.cache_read_tokens = self.usage.cache_read_tokens as i64;
         message
     }
+}
+
+/// 查询 npm 包的最新版本；失败或输出不可信时返回 `None`。
+fn npm_latest(package: &str) -> Option<String> {
+    let output = std::process::Command::new("npm")
+        .args([
+            "view",
+            package,
+            "version",
+            "--fetch-retries=0",
+            "--fetch-timeout=15000",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if version.is_empty() || version.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(version)
 }

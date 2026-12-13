@@ -20,8 +20,8 @@ use crate::util::{checked_paging, now_ms};
 use crate::Db;
 
 const COLUMNS: &str = "id, parent_session_id, workspace_id, target_agent, agent_name, prompt, \
-                       status, depth, percent, message, result_summary, error, created_at, \
-                       updated_at";
+                       child_session_id, status, depth, percent, message, result_summary, error, \
+                       created_at, updated_at";
 
 /// 未结束的状态（重启时一律改写为 `interrupted`）。
 const LIVE_STATUSES: &str = "('queued', 'running', 'pending')";
@@ -34,14 +34,15 @@ fn map_row(row: &Row<'_>) -> DbResult<Delegation> {
         target_agent: row.get(3)?,
         agent_name: row.get(4)?,
         prompt: row.get(5)?,
-        status: row.get(6)?,
-        depth: row.get(7)?,
-        percent: row.get(8)?,
-        message: row.get(9)?,
-        result_summary: row.get(10)?,
-        error: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        child_session_id: row.get(6)?,
+        status: row.get(7)?,
+        depth: row.get(8)?,
+        percent: row.get(9)?,
+        message: row.get(10)?,
+        result_summary: row.get(11)?,
+        error: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
     })
 }
 
@@ -64,9 +65,9 @@ impl DelegationRepo {
                 conn,
                 "INSERT INTO delegations
                      (id, parent_session_id, workspace_id, target_agent, agent_name, prompt,
-                      status, depth, percent, message, result_summary, error, created_at,
-                      updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                      child_session_id, status, depth, percent, message, result_summary, error,
+                      created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     delegation.id,
                     delegation.parent_session_id,
@@ -74,6 +75,7 @@ impl DelegationRepo {
                     delegation.target_agent,
                     delegation.agent_name,
                     delegation.prompt,
+                    delegation.child_session_id,
                     delegation.status,
                     delegation.depth,
                     delegation.percent,
@@ -95,15 +97,16 @@ impl DelegationRepo {
                 conn,
                 "INSERT INTO delegations
                      (id, parent_session_id, workspace_id, target_agent, agent_name, prompt,
-                      status, depth, percent, message, result_summary, error, created_at,
-                      updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                      child_session_id, status, depth, percent, message, result_summary, error,
+                      created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(id) DO UPDATE SET
                      parent_session_id = excluded.parent_session_id,
                      workspace_id = excluded.workspace_id,
                      target_agent = excluded.target_agent,
                      agent_name = excluded.agent_name,
                      prompt = excluded.prompt,
+                     child_session_id = excluded.child_session_id,
                      status = excluded.status,
                      depth = excluded.depth,
                      percent = excluded.percent,
@@ -118,6 +121,7 @@ impl DelegationRepo {
                     delegation.target_agent,
                     delegation.agent_name,
                     delegation.prompt,
+                    delegation.child_session_id,
                     delegation.status,
                     delegation.depth,
                     delegation.percent,

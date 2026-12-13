@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use agents_acp::{
-    PermissionOption, PermissionOptionKind, PermissionRequest, PromptPart, RpcId, ToolCall,
-    ToolCallContent, ToolCallUpdate, Usage,
+    AgentPreset, PermissionOption, PermissionOptionKind, PermissionRequest, PromptPart, RpcId,
+    ToolCall, ToolCallContent, ToolCallUpdate, Usage,
 };
 use agents_db::SessionStatus;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,15 @@ fn preview_json(value: &serde_json::Value) -> String {
 
 // ── Agent 列表 ─────────────────────────────────────────────────────────────
 
+/// 某个 Agent 在 registry 上有更新的版本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentUpdate {
+    /// Agent 预设 id。
+    pub agent_id: String,
+    /// registry 上的最新版本。
+    pub latest: String,
+}
+
 /// 内置 Agent 预设的可用状态（异步探测结果）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSummary {
@@ -50,14 +59,29 @@ pub struct AgentSummary {
     pub description: String,
     /// 本机是否已安装（PATH 探测）。
     pub installed: bool,
-    /// 探测到的版本。
+    /// 探测到的版本（npx/uvx 是启动器版本）。
     pub version: Option<String>,
+    /// 受管安装的包版本（装进应用私有前缀后才有）。
+    pub managed_version: Option<String>,
     /// ACP 就绪状态（只来自真实握手探测，不靠猜）。
     pub acp: AgentAcpState,
     /// 不可用时的第一手原因（stderr 摘要 / 缺适配器说明），给下拉做 tooltip。
     pub acp_note: Option<String>,
     /// 安装或补适配器的命令提示。
     pub install_hint: Option<String>,
+    /// 分发方式（包管理器 / 原生二进制），用于展示启动来源。
+    pub distribution: Option<AgentDistribution>,
+}
+
+/// Agent 的分发方式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentDistribution {
+    /// `npx` / `uvx` / `binary`。
+    pub kind: String,
+    /// 包名或可执行文件名。
+    pub package: String,
+    /// 锁定的版本；`None` 表示跟随最新。
+    pub pinned_version: Option<String>,
 }
 
 /// Agent 的 ACP 就绪状态。
@@ -787,6 +811,25 @@ pub enum GitOutcome {
 pub enum EngineCmd {
     /// 探测内置 Agent 列表与可用状态。
     ListAgents,
+    /// 把固定版本的 npx 包装进应用私有前缀（受管安装）。
+    InstallAgent {
+        /// Agent 预设 id。
+        agent_id: String,
+        /// 覆盖版本；`None` = 注册表 pin 的版本。
+        version: Option<String>,
+    },
+    /// 删除某个 Agent 的全部受管安装。
+    UninstallAgent {
+        /// Agent 预设 id。
+        agent_id: String,
+    },
+    /// 查询各 npx 包在 registry 上的最新版本，用于「更新」提示。
+    CheckAgentUpdates,
+    /// 替换自定义 Agent 预设（设置页增删改后热更新，无需重启）。
+    SetAgents {
+        /// 完整预设列表（内置注册表仍会追加在后面，同 id 时这里的优先）。
+        agents: Vec<AgentPreset>,
+    },
     /// 探测某个 Agent 的 ACP 就绪状态与可选模型/模式。
     ///
     /// 后台执行，结果按 `agent_id` 缓存：Composer 在用户发第一条消息前就能列出
@@ -891,6 +934,25 @@ pub enum EngineEvent {
         /// 全部预设及可用状态。
         agents: Vec<AgentSummary>,
     },
+    /// 受管安装开始。
+    AgentInstallStarted {
+        /// Agent 预设 id。
+        agent_id: String,
+    },
+    /// 受管安装结束（成功或失败）。
+    AgentInstallFinished {
+        /// Agent 预设 id。
+        agent_id: String,
+        /// 安装成功的版本。
+        version: Option<String>,
+        /// 失败原因。
+        error: Option<String>,
+    },
+    /// 各 Agent 是否有比当前版本更新的 registry 版本。
+    AgentUpdates {
+        /// 只包含确实有更新的条目，按 Agent 目录顺序。
+        updates: Vec<AgentUpdate>,
+    },
     /// 某个 Agent 的 ACP 探测结果（模型/模式可选项一并回传）。
     AgentProbe {
         /// Agent 预设 id。
@@ -903,6 +965,10 @@ pub enum EngineEvent {
         modes: Vec<SessionChoice>,
         /// 自报的可选思考强度（失败或不支持时为空）。
         efforts: Vec<SessionChoice>,
+        /// Agent 自报的当前模式 id（探测成功且支持模式时）。
+        current_mode: Option<String>,
+        /// Agent 自报的当前思考强度 id（不支持时为空）。
+        current_effort: Option<String>,
         /// 失败原因（带命令、stderr 摘要与建议）。
         error: Option<String>,
     },
@@ -932,6 +998,10 @@ pub enum EngineEvent {
         modes: Vec<SessionChoice>,
         /// 可选思考强度（不支持时为空）。
         efforts: Vec<SessionChoice>,
+        /// 握手后的当前模式 id。
+        current_mode: Option<String>,
+        /// 握手后的当前思考强度 id。
+        current_effort: Option<String>,
     },
     /// 运行状态变化。
     Status {

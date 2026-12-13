@@ -725,6 +725,14 @@ fn probe_reports_models_before_any_prompt() {
     assert_eq!(models[0].id, "fake-model");
     assert_eq!(models[0].name, "Fake 模型");
     assert_eq!(modes[0].id, "default");
+    let current_mode = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::AgentProbe { current_mode, .. } => Some(current_mode.clone()),
+            _ => None,
+        })
+        .flatten();
+    assert_eq!(current_mode.as_deref(), Some("default"));
     assert!(error.is_none());
     // 探测本身不该建用户会话：没有任何 prompt 事件。
     assert!(!events
@@ -772,6 +780,14 @@ fn effort_is_probed_and_switched_via_config_option() {
         efforts.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
         vec!["low", "medium", "high"]
     );
+    let current_effort = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::AgentProbe { current_effort, .. } => Some(current_effort.clone()),
+            _ => None,
+        })
+        .flatten();
+    assert_eq!(current_effort.as_deref(), Some("medium"));
 
     engine.send(EngineCmd::SendPrompt {
         session: key(&fixture),

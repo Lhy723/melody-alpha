@@ -4,7 +4,7 @@
 //! 保证崩溃/断电不会留下半截配置。读取时如果 JSON 已损坏，则把损坏文件
 //! 重命名为 `config.json.bak` 并回退到默认配置，同时记录 `tracing` 日志。
 
-use std::{fs, io::ErrorKind, io::Write, path::PathBuf};
+use std::{collections::BTreeMap, fs, io::ErrorKind, io::Write, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,85 @@ impl Default for NotificationSettings {
             silent: false,
             activate_on_click: true,
         }
+    }
+}
+
+/// 对话列默认宽度（「默认」档）：与新建对话页原固定宽度一致。
+pub const CHAT_WIDTH_DEFAULT: f32 = 880.0;
+
+/// 对话偏好（宽度档位、折叠默认值）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatSettings {
+    /// 对话列是否占满主区。
+    ///
+    /// `false` = 默认档：[`CHAT_WIDTH_DEFAULT`] 像素居中；`true` = 全宽档。
+    pub full_width: bool,
+    /// 从历史恢复时思维链是否默认展开。
+    pub thinking_expanded: bool,
+    /// 工具卡片是否默认展开。
+    pub tool_expanded: bool,
+}
+
+/// 一个用户添加的自定义 ACP Agent（设置页「Agent」）。
+///
+/// 只保留接入所需的最小字段；`distribution` / 官网这类预设高级字段留给
+/// 内置注册表，自定义入口只需要「一条能拉起 ACP 的命令」。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomAgentConfig {
+    /// 稳定 id（写进 `sessions.agent_id`，只允许小写字母/数字与 `._-`）。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+    /// 一句话描述。
+    pub description: String,
+    /// 可执行文件（命令名或绝对路径）。
+    pub command: String,
+    /// 启动参数。
+    pub args: Vec<String>,
+    /// 额外环境变量。
+    pub env: BTreeMap<String, String>,
+}
+
+/// Agent 管理设置：禁用列表、自定义 Agent 与默认选择。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSettings {
+    /// 不在 Composer / 探测里出现的 Agent id。
+    pub disabled: Vec<String>,
+    /// 用户自定义 ACP Agent。
+    pub custom: Vec<CustomAgentConfig>,
+    /// 新建会话的默认 Agent（`None` = 上一次选择 / 自动探测）。
+    pub default_agent: Option<String>,
+}
+
+impl AgentSettings {
+    /// 修正空白与重复项；被禁用的默认 Agent 直接清空。
+    pub fn sanitize(&mut self) {
+        self.disabled.retain(|id| !id.trim().is_empty());
+        self.disabled.sort();
+        self.disabled.dedup();
+
+        self.custom.retain_mut(|agent| {
+            agent.id = agent.id.trim().to_string();
+            agent.name = agent.name.trim().to_string();
+            agent.description = agent.description.trim().to_string();
+            agent.command = agent.command.trim().to_string();
+            agent.args.retain(|arg| !arg.is_empty());
+            agent
+                .env
+                .retain(|key, value| !key.trim().is_empty() && !value.is_empty());
+            !agent.id.is_empty() && !agent.name.is_empty() && !agent.command.is_empty()
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        self.custom.retain(|agent| seen.insert(agent.id.clone()));
+
+        self.default_agent = self
+            .default_agent
+            .take()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty() && !self.disabled.contains(id));
     }
 }
 
@@ -200,6 +279,12 @@ pub struct AppConfig {
     pub layout: LayoutSettings,
     /// 通知设置。
     pub notifications: NotificationSettings,
+    /// 对话偏好（宽度 / 默认展开）。
+    #[serde(default)]
+    pub chat: ChatSettings,
+    /// Agent 管理（禁用列表 / 自定义 Agent / 默认选择）。
+    #[serde(default)]
+    pub agents: AgentSettings,
     /// 自动更新设置。
     pub updater: UpdaterSettings,
     /// 托盘设置。
@@ -224,6 +309,8 @@ impl Default for AppConfig {
             appearance: AppearanceSettings::default(),
             layout: LayoutSettings::default(),
             notifications: NotificationSettings::default(),
+            chat: ChatSettings::default(),
+            agents: AgentSettings::default(),
             updater: UpdaterSettings::default(),
             tray: TraySettings::default(),
             plugins: PluginsSettings::default(),
@@ -242,6 +329,7 @@ impl AppConfig {
         self.appearance.sanitize();
         self.layout.sanitize();
         self.plugins.normalize();
+        self.agents.sanitize();
         self.workbench.sanitize();
         self.mcp_disabled_plugins
             .retain(|plugin_id| !plugin_id.trim().is_empty());
@@ -467,6 +555,26 @@ mod tests {
         assert_eq!(config.layout.sidebar_width, 240.0);
         assert!(!config.layout.sidebar_collapsed);
         assert!(config.appearance.sidebar_vibrancy);
+    }
+
+    #[test]
+    fn chat_settings_default_two_width_modes_and_partial_json() -> TestResult {
+        let chat = ChatSettings::default();
+        assert!(!chat.full_width, "默认档：固定 880px 居中");
+        assert!(!chat.thinking_expanded);
+        assert!(!chat.tool_expanded);
+
+        // 旧版 config.json 没有 `chat` 字段：整体默认值，不报错。
+        let loaded: AppConfig = serde_json::from_str("{}")?;
+        assert_eq!(loaded.chat, ChatSettings::default());
+
+        // 只写了部分字段时，其余字段取默认值。
+        let loaded: AppConfig =
+            serde_json::from_str(r#"{"chat":{"full_width":true,"thinking_expanded":true}}"#)?;
+        assert!(loaded.chat.full_width);
+        assert!(loaded.chat.thinking_expanded);
+        assert!(!loaded.chat.tool_expanded);
+        Ok(())
     }
 
     #[test]
