@@ -298,6 +298,15 @@ pub(crate) struct WorkbenchView {
     /// 队列被暂停的会话（Kettu `queuePaused`）：Stop 或回合出错后不自动开下一轮，
     /// 等用户点「继续发送」；正常回合结束（Status Idle）才自动发送队首。
     queued_paused: HashSet<String>,
+    /// 正在等待 `SteerOutcome` 的排队消息：会话 id → 排队消息 id。
+    ///
+    /// 同一会话一次只允许一条在途引导，避免没有请求 id 的结果无法对应。
+    pub(super) pending_steer: HashMap<String, u64>,
+    /// 正在等待 `ForkOutcome` 的会话（原生分叉进行中，按钮禁用）。
+    pub(super) pending_fork: HashSet<String>,
+    /// 测试用：记录 [`Self::send_engine`] 发出的命令，便于断言按钮真的下发了引擎命令。
+    #[cfg(test)]
+    pub(super) sent_commands: Vec<EngineCmd>,
     /// 模型浮层的显隐状态机：关闭时先渐出再卸载（Kettu A9 关闭 260ms）。
     model_menu_presence: crate::motion::PresenceTransition,
     /// 模型浮层每次打开的代次：菜单项错峰入场与面板形态过渡按它换 id。
@@ -595,6 +604,10 @@ impl WorkbenchView {
             queued: HashMap::new(),
             queue_seq: 0,
             queued_paused: HashSet::new(),
+            pending_steer: HashMap::new(),
+            pending_fork: HashSet::new(),
+            #[cfg(test)]
+            sent_commands: Vec::new(),
             model_menu_presence: crate::motion::PresenceTransition::new(
                 false,
                 crate::motion::DURATION_STANDARD,
@@ -1115,6 +1128,68 @@ impl WorkbenchView {
                 self.select_session(&fork.workspace_id, &fork.id, cx);
             }
             Err(error) => self.report_session_error(&error, cx),
+        }
+    }
+
+    /// 原生分叉：让引擎调用 Agent 的 `session/fork`（不支持时由引擎降级并如实回报）。
+    ///
+    /// 结果通过 [`EngineEvent::ForkOutcome`] 回传；本地数据库分叉
+    /// （[`Self::fork_session_at_block`]）保持可用，作为消息级回退入口。
+    pub(super) fn fork_session_native(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            self.report_session_error("没有可分叉的会话", cx);
+            return;
+        };
+        if self.engine.borrow().is_none() {
+            self.report_session_error("引擎不可用，无法原生分叉", cx);
+            return;
+        }
+        if self
+            .draft_session
+            .as_ref()
+            .is_some_and(|draft| draft.id == session_id)
+        {
+            self.report_session_error("当前会话尚未保存，先发送一条消息再分叉", cx);
+            return;
+        }
+        if self.pending_fork.contains(&session_id) {
+            return;
+        }
+        if self.session_is_running(&session_id) {
+            self.report_session_error("当前回合仍在运行，请先停止或等待结束后再分叉", cx);
+            return;
+        }
+        self.pending_fork.insert(session_id.clone());
+        self.send_engine(EngineCmd::ForkSession {
+            session_id,
+            external_path: None,
+            seed: None,
+            auto_seed: false,
+        });
+        cx.notify();
+    }
+
+    /// 会话是否有回合在跑（等待审批也算占用回合）。
+    fn session_is_running(&self, session_id: &str) -> bool {
+        self.chats.get(session_id).is_some_and(|chat| {
+            matches!(
+                chat.status,
+                SessionStatus::Running | SessionStatus::WaitingApproval
+            )
+        }) || self.statuses.get(session_id).is_some_and(|status| {
+            matches!(
+                status,
+                SessionStatus::Running | SessionStatus::WaitingApproval
+            )
+        })
+    }
+
+    /// 向引擎发命令；测试构建里同时记一份，供按钮派发断言。
+    fn send_engine(&mut self, command: EngineCmd) {
+        #[cfg(test)]
+        self.sent_commands.push(command.clone());
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(command);
         }
     }
 
@@ -1658,6 +1733,20 @@ impl WorkbenchView {
                     outcome,
                     error,
                 } => {
+                    let pending_id = self.pending_steer.remove(&session_id);
+                    let accepted = error.is_none()
+                        && matches!(
+                            &outcome,
+                            Some(
+                                melody_engine::types::SteerResult::Delivered { .. }
+                                    | melody_engine::types::SteerResult::Queued { .. }
+                            )
+                        );
+                    let not_running = error.is_none()
+                        && matches!(
+                            &outcome,
+                            Some(melody_engine::types::SteerResult::NotRunning)
+                        );
                     let message = if let Some(error) = error {
                         format!("插话失败：{error}")
                     } else {
@@ -1676,16 +1765,35 @@ impl WorkbenchView {
                     if let Some(chat) = self.chats.get_mut(&session_id) {
                         chat.notice(message);
                     }
+                    if accepted {
+                        // 引擎已接管这条消息（并发投递或内部排队），从本地队列摘掉，
+                        // 避免回合结束后又被普通派发重复发送。
+                        if let Some(id) = pending_id {
+                            self.remove_queued_entry(&session_id, id);
+                        }
+                    } else if not_running && !self.queued_paused.contains(&session_id) {
+                        // 引擎说没有运行中的回合：保留队列，按原有排队行为在空闲时派发。
+                        self.dispatch_next_queued(&session_id, cx);
+                    }
                 }
                 EngineEvent::ForkOutcome {
                     session_id,
                     outcome,
                     error,
                 } => {
+                    self.pending_fork.remove(&session_id);
                     let message = if let Some(error) = error {
-                        format!("分叉失败：{error}")
+                        format!("分叉失败：{error}（可用消息上的「分叉」复制本地历史）")
                     } else if let Some(result) = outcome {
-                        format!("已分叉会话（{}）", result.method.label())
+                        let mut text = format!(
+                            "已分叉会话（{}）· 新会话 {}",
+                            result.method.label(),
+                            result.session_id
+                        );
+                        if result.seed_prompt.is_some() {
+                            text.push_str("；种子提示词未发送");
+                        }
+                        text
                     } else {
                         "分叉未返回结果".to_string()
                     };
@@ -2332,15 +2440,55 @@ impl WorkbenchView {
 
     /// 删掉一条排队消息（排队卡片的 × ）。
     pub(super) fn remove_queued(&mut self, session_id: &str, id: u64, cx: &mut Context<Self>) {
+        self.remove_queued_entry(session_id, id);
+        cx.notify();
+    }
+
+    /// 从本地队列摘掉一条消息；队列空了顺手清掉暂停标记。返回是否真的移除了。
+    fn remove_queued_entry(&mut self, session_id: &str, id: u64) -> bool {
+        let mut removed = false;
         let mut empty = false;
         if let Some(queue) = self.queued.get_mut(session_id) {
+            let before = queue.len();
             queue.retain(|prompt| prompt.id != id);
+            removed = queue.len() != before;
             empty = queue.is_empty();
         }
         if empty {
             self.queued.remove(session_id);
             self.queued_paused.remove(session_id);
         }
+        removed
+    }
+
+    /// 运行中插话：把一条排队消息作为 `SteerPrompt` 送进当前回合。
+    ///
+    /// 结果由 [`EngineEvent::SteerOutcome`] 回传：`Delivered` / `Queued` 时引擎已接管，
+    /// 把该条从本地队列摘掉；`NotRunning` / 失败时保留在队列里，继续走原有排队派发。
+    /// 带附件的消息不提供引导入口（`SteerPrompt` 只携带文本，避免静默丢附件）。
+    pub(super) fn steer_queued(&mut self, session_id: &str, id: u64, cx: &mut Context<Self>) {
+        if self.pending_steer.contains_key(session_id) {
+            return;
+        }
+        let Some(prompt) = self
+            .queued
+            .get(session_id)
+            .and_then(|queue| queue.iter().find(|prompt| prompt.id == id))
+        else {
+            return;
+        };
+        if !prompt.files.is_empty() || !prompt.images.is_empty() {
+            return;
+        }
+        let text = prompt.text.clone();
+        if self.engine.borrow().is_none() {
+            return;
+        }
+        self.pending_steer.insert(session_id.to_string(), id);
+        self.send_engine(EngineCmd::SteerPrompt {
+            session_id: session_id.to_string(),
+            text,
+        });
         cx.notify();
     }
 
@@ -3356,6 +3504,42 @@ impl WorkbenchView {
                 "wb-header-worktree-session",
             )
         };
+        let native_fork = {
+            let weak = weak.clone();
+            let session_id = self.active_session.clone();
+            let saved = session_id.as_ref().is_some_and(|id| {
+                !self
+                    .draft_session
+                    .as_ref()
+                    .is_some_and(|draft| &draft.id == id)
+            });
+            let engine_ready = self.engine.borrow().is_some();
+            let running = session_id
+                .as_deref()
+                .is_some_and(|id| self.session_is_running(id));
+            let pending = session_id
+                .as_ref()
+                .is_some_and(|id| self.pending_fork.contains(id));
+            let enabled = saved && engine_ready && !running && !pending;
+            let label = if pending {
+                "分叉中…"
+            } else {
+                "原生分叉"
+            };
+            probe(
+                Button::new("wb-header-native-fork")
+                    .ghost()
+                    .small()
+                    .disabled(!enabled)
+                    .tooltip("原生分叉（Agent session/fork，不支持时由引擎降级并如实回报）")
+                    .label(label)
+                    .icon(Icon::new(gpui_kit::assets::IconName::Split).size_3())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.fork_session_native(cx));
+                    }),
+                "wb-header-native-fork",
+            )
+        };
         let terminal = {
             let weak = weak.clone();
             Button::new("wb-header-terminal")
@@ -3451,6 +3635,7 @@ impl WorkbenchView {
                 ),
             )
             .child(handoff)
+            .child(native_fork)
             .child(worktree_session)
             .child(import_sessions)
             .child(new_session)
@@ -4615,6 +4800,9 @@ impl WorkbenchView {
         } = palette;
 
         let paused = self.queued_paused.contains(session_id);
+        let engine_ready = self.engine.borrow().is_some();
+        let running = self.session_is_running(session_id);
+        let pending_steer = self.pending_steer.contains_key(session_id);
         let weak_clear = weak.clone();
         let session = session_id.to_string();
         let clear = Button::new("wb-queue-clear")
@@ -4673,6 +4861,34 @@ impl WorkbenchView {
             let weak_remove = weak.clone();
             let session = session_id.to_string();
             let id = row.id;
+            // 运行中且引擎可用时给「立即引导」：把这条排队消息作为 steer 送进当前回合。
+            // 带附件的消息不提供（SteerPrompt 只携带文本，避免静默丢附件）。
+            let can_steer =
+                engine_ready && running && !paused && !pending_steer && row.attachments == 0;
+            let steer = can_steer.then(|| {
+                let weak_steer = weak.clone();
+                let session = session_id.to_string();
+                probe_dynamic(
+                    div()
+                        .id(SharedString::from(format!("wb-queue-steer-{id}")))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .text_size(px(11.))
+                        .text_color(primary)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hover))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let session = session.clone();
+                            let _ = weak_steer.update(cx, |view, cx| {
+                                view.steer_queued(&session, id, cx);
+                            });
+                        })
+                        .child("立即引导"),
+                    move || format!("wb-queue-steer-{id}"),
+                )
+            });
             let remove = probe_dynamic(
                 div()
                     .id(SharedString::from(format!("wb-queue-remove-{id}")))
@@ -4728,6 +4944,7 @@ impl WorkbenchView {
                                 .child(format!("附件 {}", row.attachments)),
                         )
                     })
+                    .when_some(steer, |this, steer| this.child(steer))
                     .child(remove),
                 move || format!("wb-queue-card-{id}"),
             );
@@ -7439,7 +7656,7 @@ mod layout_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::{
-        choice_current, is_full_access_look, next_mode, QueuedPrompt, SessionOptions,
+        choice_current, is_full_access_look, next_mode, AttachedFile, QueuedPrompt, SessionOptions,
         WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
@@ -7455,8 +7672,10 @@ mod layout_tests {
     };
     use melody_core::routines::{Routine, RoutineList, RoutineSchedule};
     use melody_core::{AppConfig, ConfigStore, CustomAgentConfig};
+    use melody_engine::types::{ForkMethod, ForkResult, SteerResult};
     use melody_engine::{
-        AgentAcpState, AgentDistribution, AgentSummary, EngineEvent, GitOutcome, SessionChoice,
+        AgentAcpState, AgentDistribution, AgentSummary, EngineCmd, EngineEvent, GitOutcome, RpcId,
+        SessionChoice,
     };
     use std::path::Path;
     use std::time::Instant;
@@ -10237,6 +10456,400 @@ mod layout_tests {
             cx.debug_bounds("wb-queue").is_none(),
             "队列空了后排队长不渲染"
         );
+    }
+
+    /// 排队卡片的「立即引导」：点击下发 SteerPrompt；Delivered/Queued 摘掉本地队列，
+    /// NotRunning/失败保留队列走原有派发，并如实提示结果。
+    #[gpui_kit::test]
+    fn queued_prompt_steer_button_dispatches_and_handles_outcomes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let (workspace, session) = view.update(cx, |view, _| {
+            let store = view.store.as_ref().expect("测试用 store 应已打开");
+            let workspace = store.add_workspace(&root).expect("添加工作区");
+            let session = store.create_session(&workspace.id).expect("创建会话");
+            (workspace, session)
+        });
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user("正在跑".to_string());
+        chat.status = SessionStatus::Running;
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Running);
+            view.queued.insert(
+                session_id.clone(),
+                std::collections::VecDeque::from([QueuedPrompt {
+                    id: 7,
+                    text: "插话内容".to_string(),
+                    files: Vec::new(),
+                    images: Vec::new(),
+                }]),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let steer = cx.debug_bounds("wb-queue-steer-7").expect("立即引导按钮");
+        cx.simulate_click(steer.center(), Modifiers::default());
+        assert!(
+            view.read_with(cx, |view, _| view.sent_commands.iter().any(
+                |command| matches!(
+                    command,
+                    EngineCmd::SteerPrompt { session_id: sid, text }
+                        if sid == &session_id && text == "插话内容"
+                )
+            )),
+            "点击立即引导应下发 SteerPrompt"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.pending_steer.get(&session_id).copied()),
+            Some(7),
+            "等待结果期间记录在途引导"
+        );
+
+        let notices = |cx: &mut VisualTestContext, session_id: &str| -> Vec<String> {
+            view.read_with(cx, |view, _| {
+                view.chats[session_id]
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        Block::Notice { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        };
+        let queued_ids = |cx: &mut VisualTestContext, session_id: &str| -> Vec<u64> {
+            view.read_with(cx, |view, _| {
+                view.queued
+                    .get(session_id)
+                    .map(|queue| queue.iter().map(|prompt| prompt.id).collect())
+                    .unwrap_or_default()
+            })
+        };
+
+        // Delivered：引擎已接管，本地队列摘掉。
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::SteerOutcome {
+                    session_id: sid.clone(),
+                    outcome: Some(SteerResult::Delivered {
+                        request_id: RpcId::Number(1),
+                    }),
+                    error: None,
+                }],
+                cx,
+            );
+        });
+        assert!(
+            queued_ids(cx, &session_id).is_empty(),
+            "Delivered 后应摘掉排队项"
+        );
+        assert!(view.read_with(cx, |view, _| view.pending_steer.is_empty()));
+        assert!(notices(cx, &session_id)
+            .iter()
+            .any(|text| text.contains("已插话")));
+
+        // Queued：引擎内部排队，本地同样摘掉，避免回合结束后重复发送。
+        view.update(cx, |view, cx| {
+            view.queued.insert(
+                session_id.clone(),
+                std::collections::VecDeque::from([QueuedPrompt {
+                    id: 8,
+                    text: "第二条插话".to_string(),
+                    files: Vec::new(),
+                    images: Vec::new(),
+                }]),
+            );
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let steer = cx.debug_bounds("wb-queue-steer-8").expect("立即引导按钮");
+        cx.simulate_click(steer.center(), Modifiers::default());
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::SteerOutcome {
+                    session_id: sid.clone(),
+                    outcome: Some(SteerResult::Queued { position: 2 }),
+                    error: None,
+                }],
+                cx,
+            );
+        });
+        assert!(
+            queued_ids(cx, &session_id).is_empty(),
+            "Queued 后应摘掉排队项"
+        );
+        assert!(notices(cx, &session_id)
+            .iter()
+            .any(|text| text.contains("第 2 位")));
+
+        // NotRunning：保留队列，走原有排队行为，并如实提示未发送。
+        view.update(cx, |view, cx| {
+            view.queued.insert(
+                session_id.clone(),
+                std::collections::VecDeque::from([QueuedPrompt {
+                    id: 9,
+                    text: "第三条插话".to_string(),
+                    files: Vec::new(),
+                    images: Vec::new(),
+                }]),
+            );
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let steer = cx.debug_bounds("wb-queue-steer-9").expect("立即引导按钮");
+        cx.simulate_click(steer.center(), Modifiers::default());
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::SteerOutcome {
+                    session_id: sid.clone(),
+                    outcome: Some(SteerResult::NotRunning),
+                    error: None,
+                }],
+                cx,
+            );
+        });
+        assert_eq!(
+            queued_ids(cx, &session_id),
+            vec![9],
+            "NotRunning 时保留排队项"
+        );
+        assert!(notices(cx, &session_id)
+            .iter()
+            .any(|text| text.contains("没有运行中的回合")));
+
+        // 失败：保留队列，提示失败原因。
+        view.update(cx, |view, cx| {
+            view.queued.insert(
+                session_id.clone(),
+                std::collections::VecDeque::from([QueuedPrompt {
+                    id: 10,
+                    text: "第四条插话".to_string(),
+                    files: Vec::new(),
+                    images: Vec::new(),
+                }]),
+            );
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let steer = cx.debug_bounds("wb-queue-steer-10").expect("立即引导按钮");
+        cx.simulate_click(steer.center(), Modifiers::default());
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::SteerOutcome {
+                    session_id: sid.clone(),
+                    outcome: None,
+                    error: Some("boom".to_string()),
+                }],
+                cx,
+            );
+        });
+        assert_eq!(queued_ids(cx, &session_id), vec![10], "失败时保留排队项");
+        assert!(notices(cx, &session_id)
+            .iter()
+            .any(|text| text.contains("插话失败：boom")));
+
+        // 带附件的排队消息不提供引导入口（SteerPrompt 只携带文本）。
+        view.update(cx, |view, cx| {
+            view.queued.insert(
+                session_id.clone(),
+                std::collections::VecDeque::from([QueuedPrompt {
+                    id: 11,
+                    text: "带附件".to_string(),
+                    files: vec![AttachedFile {
+                        relative: "a.txt".to_string(),
+                        uri: "file:///a.txt".to_string(),
+                        mime: None,
+                    }],
+                    images: Vec::new(),
+                }]),
+            );
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-queue-steer-11").is_none(),
+            "带附件的排队消息不显示立即引导"
+        );
+    }
+
+    /// 顶栏「原生分叉」：点击下发 ForkSession；ForkOutcome 如实提示路径 / 错误，
+    /// 运行中拒绝并提示；本地消息分叉仍保留为回退。
+    #[gpui_kit::test]
+    fn native_fork_button_dispatches_and_surfaces_outcome(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let (workspace, session) = view.update(cx, |view, _| {
+            let store = view.store.as_ref().expect("测试用 store 应已打开");
+            let workspace = store.add_workspace(&root).expect("添加工作区");
+            let session = store.create_session(&workspace.id).expect("创建会话");
+            (workspace, session)
+        });
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user("已有内容".to_string());
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Idle);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let fork = cx
+            .debug_bounds("wb-header-native-fork")
+            .expect("原生分叉按钮");
+        cx.simulate_click(fork.center(), Modifiers::default());
+        assert!(
+            view.read_with(cx, |view, _| view.sent_commands.iter().any(
+                |command| matches!(
+                    command,
+                    EngineCmd::ForkSession {
+                        session_id: sid,
+                        external_path: None,
+                        seed: None,
+                        auto_seed: false,
+                    } if sid == &session_id
+                )
+            )),
+            "点击原生分叉应下发 ForkSession"
+        );
+        assert!(view.read_with(cx, |view, _| view.pending_fork.contains(&session_id)));
+
+        let notices = |cx: &mut VisualTestContext, session_id: &str| -> Vec<String> {
+            view.read_with(cx, |view, _| {
+                view.chats[session_id]
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        Block::Notice { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        };
+
+        // 原生路径成功：如实提示方法与新会话 id。
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::ForkOutcome {
+                    session_id: sid.clone(),
+                    outcome: Some(ForkResult {
+                        session_id: "agent-fork-1".to_string(),
+                        method: ForkMethod::Native,
+                        seed_prompt: None,
+                    }),
+                    error: None,
+                }],
+                cx,
+            );
+        });
+        assert!(view.read_with(cx, |view, _| view.pending_fork.is_empty()));
+        assert!(notices(cx, &session_id)
+            .iter()
+            .any(|text| text.contains("原生 Fork") && text.contains("agent-fork-1")));
+
+        // 降级路径：如实提示方法，种子未发送也要说明。
+        view.update(cx, |view, cx| view.fork_session_native(cx));
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::ForkOutcome {
+                    session_id: sid.clone(),
+                    outcome: Some(ForkResult {
+                        session_id: "agent-fork-2".to_string(),
+                        method: ForkMethod::NewSessionWithSeed,
+                        seed_prompt: Some("seed".to_string()),
+                    }),
+                    error: None,
+                }],
+                cx,
+            );
+        });
+        assert!(notices(cx, &session_id).iter().any(|text| {
+            text.contains("新会话 + 摘要种子") && text.contains("种子提示词未发送")
+        }));
+
+        // 失败：提示原因并指向本地消息分叉回退。
+        view.update(cx, |view, cx| view.fork_session_native(cx));
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::ForkOutcome {
+                    session_id: sid.clone(),
+                    outcome: None,
+                    error: Some("boom".to_string()),
+                }],
+                cx,
+            );
+        });
+        assert!(notices(cx, &session_id)
+            .iter()
+            .any(|text| text.contains("分叉失败：boom") && text.contains("复制本地历史")));
+
+        // 运行中：不发 ForkSession，提示先停止或等待结束。
+        view.update(cx, |view, cx| {
+            view.sent_commands.clear();
+            view.chats.get_mut(&session_id).expect("chat").status = SessionStatus::Running;
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Running);
+            view.fork_session_native(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.sent_commands.is_empty()),
+            "运行中不得下发 ForkSession"
+        );
+        assert!(notices(cx, &session_id)
+            .iter()
+            .any(|text| text.contains("当前回合仍在运行")));
     }
 
     #[test]
