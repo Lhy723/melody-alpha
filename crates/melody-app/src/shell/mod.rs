@@ -15,7 +15,9 @@ pub mod window_controls;
 pub mod workbench;
 mod workspace_shell;
 
-use std::{borrow::Cow, cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow, cell::Cell, collections::HashMap, path::Path, rc::Rc, sync::Arc, time::Instant,
+};
 
 use gpui_kit::component::{
     input::{InputEvent, InputState},
@@ -23,6 +25,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
 use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode, UpdateState};
 use melody_mcp_bridge::McpBridge;
 
@@ -51,8 +54,9 @@ use melody_plugin_api::{UiEvent, ViewNode};
 
 use icon_rail::IconRail;
 use pages::{
-    ArtifactsPage, BotPage, BotPageActions, BotRemoveHandler, OverviewData, OverviewPage,
-    PageActions, RoutinesPage, UsageData, UsagePage,
+    AgentPresetChoice, ArtifactsPage, BotEntry, BotLaunchHandler, BotPage, BotPageActions,
+    BotPresetHandler, BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutinesPage,
+    UsageData, UsagePage,
 };
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
@@ -410,6 +414,10 @@ pub struct ShellView {
     projects_presence: PresenceTransition,
     /// 主路由 / 侧栏模式切换代次（入场动画的 `ElementId` 一环）。
     generations: MotionGenerations,
+    /// 用量页最近一次从本地 `token_usage` 表读出的快照。
+    ///
+    /// 只在进入用量页 / 点「刷新」时重建：渲染路径不读 SQLite。
+    usage: UsageData,
     /// 分割条拖拽的起点：`(按下属标 X, 按下时的侧栏宽度)`，都是窗口坐标。
     ///
     /// 宽度必须在这里记一份：拖拽过程中 `AppState` 会不断被写成本次拖拽的
@@ -666,6 +674,7 @@ impl ShellView {
             bots_presence,
             projects_presence,
             generations: MotionGenerations::default(),
+            usage: UsageData::default(),
             sidebar_drag_origin: None,
             sidebar_route_width: SidebarRouteWidth::default(),
             drag_state: Rc::new(Cell::new(false)),
@@ -1159,7 +1168,50 @@ impl ShellView {
         let previous = self.route.clone();
         self.route = route;
         self.enter_route(previous);
+        self.refresh_usage_if_visible(cx);
         cx.notify();
+    }
+
+    /// 进入用量页时重新读一次本地 `token_usage` 表；其他路由不做磁盘 I/O。
+    fn refresh_usage_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.route == ShellRoute::Usage {
+            self.refresh_usage(cx);
+        }
+    }
+
+    /// 重新读取本地用量库并刷新页面快照。
+    ///
+    /// 读取失败时页面显示错误状态而不是「没有用量」；任何一次读取都不会生成
+    /// 估算值。
+    fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        let config_root = self.app_state.read(cx).config_root();
+        self.usage = read_usage_snapshot(&config_root);
+        cx.notify();
+    }
+
+    /// 记录某个 Bot 的 Agent 预设（Bot 页下拉）。
+    fn set_bot_agent_preset(&mut self, name: &str, preset: &str, cx: &mut Context<Self>) {
+        self.update_sidebar_nav(cx, |nav| nav.set_bot_agent_preset(name, preset));
+    }
+
+    /// 用一个 Bot 的配置开一个新会话。
+    ///
+    /// 工作台视图是会话的唯一真源：这里只切换 Composer 的 Agent 偏好，再走既有的
+    /// 「在活动工作区新建会话」入口。没有活动工作区时留在 Bot 页（页面上的说明
+    /// 已经告诉用户先添加工作区），不假装启动成功。
+    fn launch_bot(&mut self, name: &str, cx: &mut Context<Self>) {
+        let config = self.app_state.read(cx).config_snapshot();
+        if config.workbench.active_workspace_id.is_none() {
+            cx.notify();
+            return;
+        }
+        let mut settings = config.workbench;
+        settings.composer_agent_id = Some(config.sidebar_nav.bot_agent_preset(name).to_string());
+        self.app_state
+            .update(cx, |state, cx| state.set_workbench(settings, cx));
+        self.navigate_to(ShellRoute::Workbench, cx);
+        self.workbench_view
+            .update(cx, |view, cx| view.new_session_in_active_workspace(cx));
     }
 
     fn can_go_back(&self) -> bool {
@@ -1178,6 +1230,7 @@ impl ShellView {
         let previous = self.route.clone();
         self.route = self.history[self.history_index].clone();
         self.enter_route(previous);
+        self.refresh_usage_if_visible(cx);
         cx.notify();
     }
 
@@ -1189,6 +1242,7 @@ impl ShellView {
         let previous = self.route.clone();
         self.route = self.history[self.history_index].clone();
         self.enter_route(previous);
+        self.refresh_usage_if_visible(cx);
         cx.notify();
     }
 
@@ -1239,18 +1293,13 @@ impl ShellView {
             }
             SidebarAction::AddBot => {
                 self.update_sidebar_nav(cx, |nav| {
-                    // 选第一个未被占用的序号：「删掉 Bot 2 再新增」仍能得到 Bot 2，
-                    // 而不是因为 `len + 1` 撞名而静默无操作。
-                    let mut ordinal = 1usize;
-                    while nav.bots.iter().any(|bot| bot == &format!("Bot {ordinal}")) {
-                        ordinal += 1;
-                    }
-                    nav.bots.push(format!("Bot {ordinal}"));
+                    // 新 Bot 自动带默认 Agent 预设；名称序号复用空出来的位置。
+                    nav.add_bot();
                     nav.bots_expanded = true;
                 });
             }
             SidebarAction::RemoveBot(name) => {
-                self.update_sidebar_nav(cx, |nav| nav.bots.retain(|bot| bot != &name));
+                self.update_sidebar_nav(cx, |nav| nav.remove_bot(&name));
             }
         }
     }
@@ -1531,19 +1580,10 @@ impl ShellView {
             .into_any_element(),
             ShellRoute::Usage => {
                 let state = self.app_state.read(cx);
-                let theme = match state.appearance().mode {
-                    ThemeMode::Light => "浅色",
-                    ThemeMode::Dark => "深色",
-                    ThemeMode::System => "跟随系统",
-                };
                 UsagePage {
-                    data: UsageData {
-                        enabled_plugins: self.plugin_center.read(cx).enabled_summaries(cx).len(),
-                        agents: state.agent_catalog().len(),
-                        sidebar_width: state.sidebar_width() as u32,
-                        theme: theme.to_string(),
-                        reduce_motion: state.reduce_motion(),
-                    },
+                    data: self.usage.clone(),
+                    actions: page_actions_from(&dispatch),
+                    on_refresh: usage_refresh_handler(cx.weak_entity()),
                     palette: ShellPalette::new(cx, state.appearance()),
                     motion_enabled,
                 }
@@ -1551,12 +1591,25 @@ impl ShellView {
             }
             ShellRoute::Bot => {
                 let state = self.app_state.read(cx);
-                let bots = state.config_snapshot().sidebar_nav.bots.clone();
+                let config = state.config_snapshot();
+                let bots = config
+                    .sidebar_nav
+                    .bots
+                    .iter()
+                    .map(|name| BotEntry {
+                        name: name.clone(),
+                        agent_preset: config.sidebar_nav.bot_agent_preset(name).to_string(),
+                    })
+                    .collect();
                 BotPage {
                     bots,
+                    presets: bot_preset_choices(state),
+                    can_launch: config.workbench.active_workspace_id.is_some(),
                     actions: BotPageActions {
                         on_add: sidebar_click(&dispatch, SidebarAction::AddBot),
                         on_remove: bot_remove_handler(&dispatch),
+                        on_select_preset: bot_preset_handler(cx.weak_entity()),
+                        on_launch: bot_launch_handler(cx.weak_entity()),
                         on_workbench: sidebar_click(&dispatch, SidebarAction::OpenWorkbench),
                     },
                     palette: ShellPalette::new(cx, state.appearance()),
@@ -2093,6 +2146,87 @@ fn page_actions_from(dispatch: &SidebarActionHandler) -> PageActions {
         on_new_session: sidebar_click(dispatch, SidebarAction::NewSession),
         on_workbench: sidebar_click(dispatch, SidebarAction::OpenWorkbench),
     }
+}
+
+/// 用量页的「刷新」：重新读一次本地 `token_usage` 表。
+fn usage_refresh_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, _window, cx| {
+        let _ = shell.update(cx, |view, cx| view.refresh_usage(cx));
+    })
+}
+
+/// Bot 页的 Agent 预设下拉：把选择写回 `SidebarNavSettings`。
+fn bot_preset_handler(shell: gpui_kit::WeakEntity<ShellView>) -> BotPresetHandler {
+    Rc::new(move |_event, _window, cx, name, preset| {
+        let _ = shell.update(cx, |view, cx| {
+            view.set_bot_agent_preset(&name, &preset, cx);
+        });
+    })
+}
+
+/// Bot 页的「开始会话」：切到工作台并用 Bot 的 Agent 预设新开会话。
+fn bot_launch_handler(shell: gpui_kit::WeakEntity<ShellView>) -> BotLaunchHandler {
+    Rc::new(move |_event, _window, cx, name| {
+        let _ = shell.update(cx, |view, cx| view.launch_bot(&name, cx));
+    })
+}
+
+/// Bot 页可选的 Agent 预设：本地 Agent 目录；目录还没回来时至少给出默认预设。
+fn bot_preset_choices(state: &AppState) -> Vec<AgentPresetChoice> {
+    let mut presets: Vec<AgentPresetChoice> = state
+        .agent_catalog()
+        .iter()
+        .map(|agent| AgentPresetChoice {
+            id: agent.id.clone(),
+            label: agent.name.clone(),
+        })
+        .collect();
+    if presets.is_empty() {
+        presets.push(AgentPresetChoice {
+            id: DEFAULT_BOT_AGENT_PRESET.to_string(),
+            label: "Claude Code".to_string(),
+        });
+    }
+    presets
+}
+
+/// 读取本地 `token_usage` 表的用量快照。
+///
+/// 任何失败都落成页面上的中文错误状态：不伪造数字，也不把「读不到」误报成
+/// 「没有用量」。
+fn read_usage_snapshot(config_root: &Path) -> UsageData {
+    let repo = match open_usage_repo(config_root) {
+        Ok(repo) => repo,
+        Err(error) => {
+            tracing::warn!(%error, "本地工作台数据库不可用，用量页显示错误状态");
+            return UsageData {
+                error: Some(format!("本地用量库不可用：{error}")),
+                ..UsageData::default()
+            };
+        }
+    };
+    match pages::load_usage_snapshot(&repo, agents_db::now_ms()) {
+        Ok(data) => data,
+        Err(error) => {
+            tracing::warn!(%error, "读取本地 token 用量失败");
+            UsageData {
+                error: Some(format!("读取本地用量库失败：{error}")),
+                ..UsageData::default()
+            }
+        }
+    }
+}
+
+/// 打开工作台数据库里的 token 用量仓储。
+///
+/// 工作台数据库固定在 `<config_root>/workbench/workbench.db`（与
+/// `workbench::store` 同一个文件）；`Db` 走 WAL + busy_timeout，这里的第二个
+/// 连接只做只读聚合，不和写入方抢锁。
+fn open_usage_repo(config_root: &Path) -> agents_db::DbResult<agents_db::TokenUsageRepo> {
+    let path = config_root.join("workbench").join("workbench.db");
+    let db = agents_db::Db::open(&path)?;
+    db.migrate()?;
+    Ok(agents_db::TokenUsageRepo::new(db))
 }
 
 /// 当前路由在 Kettu 侧栏导航里的高亮项。
