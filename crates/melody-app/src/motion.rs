@@ -1,6 +1,6 @@
 //! 统一动效底座：时长阶梯、缓动曲线、可打断状态机、双向显隐与方向性入场原语。
 //!
-//! 设计规范见 `docs/08-MOTION-SYSTEM-SPEC.md`。这里的原则与
+//! 设计规范见 `docs/08-MOTION-SYSTEM-SPEC.md`（含 Kettu 动效对照表）。这里的原则与
 //! [`crate::theme_bridge`] 管理颜色完全一致：所有时长、缓动与可打断插值
 //! 只在这一处定义，业务视图**禁止**散落硬编码时长和临时补间逻辑。
 //!
@@ -17,17 +17,46 @@
 //! [`transition_id`] 用「目标键 + 切换代次」拼出来，代次只在真正切换目标时
 //! 自增，页面内的搜索输入、勾选、失焦重绘都不会改变它。
 
+// 动效原语库供后续视图接入；在接线完成前允许尚未被业务视图引用的原语，
+// 避免 `cargo clippy -- -D warnings` 的 dead_code 误报。
+#![allow(dead_code)]
+
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::animation::ease_out_cubic;
+use gpui_kit::component::animation::{cubic_bezier, ease_out_cubic};
 use gpui_kit::*;
 
 /// 控件微反馈时长（激活指示、反馈横幅、空状态浮现、轻量淡入）。
 pub const DURATION_MICRO: Duration = Duration::from_millis(100);
+/// Kettu `--duration-xs` = 120ms（行尾工具、菜单项淡出、按钮微反馈）。
+pub const DURATION_XS: Duration = Duration::from_millis(120);
+/// Kettu `--duration-fast` = 150ms（悬停底色、轻淡出）。
+pub const DURATION_FAST: Duration = Duration::from_millis(150);
 /// 内容区切换时长（主路由、设置子页、侧栏模式、列表 ↔ 网格）。
 pub const DURATION_STANDARD: Duration = Duration::from_millis(160);
+/// Kettu `--duration-base` = 180ms（共享滑行填充、队列卡片、拾取卡折叠）。
+pub const DURATION_BASE: Duration = Duration::from_millis(180);
+/// Kettu `--duration-frame-rise` = 200ms（侧栏 peek、底栏上浮、分段滑块）。
+pub const DURATION_FRAME_RISE: Duration = Duration::from_millis(200);
 /// 空间结构变化时长（侧边栏展开/收起、折叠态顶栏衔接）。
 pub const DURATION_SPATIAL: Duration = Duration::from_millis(210);
+/// 淡入上浮时长（Kettu `--duration-slow` = 220ms，设置正文与列表行入场）。
+pub const DURATION_RISE: Duration = Duration::from_millis(220);
+/// Kettu `--duration-lg` = 260ms（下拉菜单形态过渡）。
+pub const DURATION_LG: Duration = Duration::from_millis(260);
+/// Kettu `--duration-present-step` / `--duration-open` = 280–320ms（滑块与分组折叠）。
+pub const DURATION_THUMB: Duration = Duration::from_millis(280);
+pub const DURATION_OPEN: Duration = Duration::from_millis(320);
+/// 共享悬停填充 / 面板滑入时长（Kettu `--duration-base` = 180ms）。
+pub const DURATION_GLIDE: Duration = DURATION_BASE;
+/// 选中态图标弹入时长（Kettu `--duration-morph` = 300ms）。
+pub const DURATION_POP: Duration = Duration::from_millis(300);
+/// 按下即时反馈时长（Kettu `--duration-instant` 60ms / `--duration-xs` 120ms 的折中）。
+pub const DURATION_PRESS: Duration = Duration::from_millis(100);
+/// Kettu `kettu-composer-attention` 焦点环脉冲时长（650ms，有限一轮）。
+pub const DURATION_PULSE_ATTENTION: Duration = Duration::from_millis(650);
+/// Kettu `kettu-reveal-pulse` 定位脉冲时长（950ms，有限一轮）。
+pub const DURATION_PULSE_REVEAL: Duration = Duration::from_millis(950);
 
 /// 入场动画的轻量垂直位移（起点的下沉量，单位 px）。
 ///
@@ -52,17 +81,37 @@ pub const PRESENCE_OFFSET: f32 = 6.0;
 /// 有方向感，又不会让文字在动画期间明显横向晃动。
 pub const DIRECTION_OFFSET: f32 = 12.0;
 
+/// Kettu `.ui-as-rise` / `.kettu-settings__body` 的垂直上浮位移（px）。
+pub const RISE_OFFSET: f32 = 8.0;
+
+/// Kettu `.kettu-peek-in` 侧栏浮层的左侧滑入位移（px）。
+pub const PEEK_OFFSET: f32 = 8.0;
+
+/// Kettu `.kp-glide-overlay-in` 覆盖面板的右侧推入位移（px）。
+pub const OVERLAY_OFFSET: f32 = 16.0;
+
+/// Kettu `:active { scale: 0.9 }` 的按压缩放比例。
+pub const PRESS_SCALE: f32 = 0.9;
+
+/// Kettu `kettu-picker-pop` 的起始缩放比例。
+pub const POP_SCALE_FROM: f32 = 0.88;
+
+/// Kettu `kettu-picker-pop` 的过冲峰值比例。
+pub const POP_SCALE_OVERSHOOT: f32 = 1.04;
+
+/// Kettu `kettu-picker-pop` 过冲峰值出现的进度（60%）。
+pub const POP_OVERSHOOT_AT: f32 = 0.6;
+
 /// 错峰入场的步长：第 `index` 项比前一项晚这么多入场。
 ///
-/// 宿主壳层目前不再有列表页，这里保留纯函数与预算断言，供未来视图复用。
-#[cfg(test)]
+/// Kettu 的 `.ui-as-rise` 用 35ms、`--stagger-frame-rise` 用 12ms；
+/// 这里取 18ms，配合前 8 项上限把总时长压在 260ms 以内。
 pub const STAGGER_STEP: Duration = Duration::from_millis(18);
 
 /// 施加错峰的最大条目数（第 9 项起直接就位，不做动画）。
 ///
 /// 与 [`STAGGER_STEP`] 一起决定总视觉完成时间：`(8 - 1) * 18ms + 100ms = 226ms`，
 /// 落在规范的 260ms 以内，轻快不拖沓。
-#[cfg(test)]
 pub const STAGGER_LIMIT: usize = 8;
 
 /// 统一缓动曲线：快出慢收，适合所有入场与空间过渡。
@@ -70,10 +119,42 @@ pub fn ease_out(delta: f32) -> f32 {
     ease_out_cubic(delta)
 }
 
+/// Kettu `--ease-standard`（`cubic-bezier(0.2, 0.8, 0.2, 1)`），通用过渡。
+pub fn ease_standard(delta: f32) -> f32 {
+    cubic_bezier(0.2, 0.8, 0.2, 1)(delta)
+}
+
+/// Kettu `--ease-out-quart`（`cubic-bezier(0.165, 0.84, 0.44, 1)`）。
+pub fn ease_out_quart(delta: f32) -> f32 {
+    cubic_bezier(0.165, 0.84, 0.44, 1)(delta)
+}
+
+/// Kettu `--ease-out-quint`（`cubic-bezier(0.22, 1, 0.36, 1)`），用于淡入上浮。
+pub fn ease_out_quint(delta: f32) -> f32 {
+    cubic_bezier(0.22, 1.0, 0.36, 1.0)(delta)
+}
+
+/// Kettu `--ease-out-expo`（`cubic-bezier(0.16, 1, 0.3, 1)`），用于共享填充滑动。
+pub fn ease_out_expo(delta: f32) -> f32 {
+    cubic_bezier(0.16, 1.0, 0.3, 1.0)(delta)
+}
+
+/// Kettu `--ease-fold`（`cubic-bezier(0.32, 0.72, 0, 1)`），用于折叠列表收放。
+pub fn ease_fold(delta: f32) -> f32 {
+    cubic_bezier(0.32, 0.72, 0.0, 1.0)(delta)
+}
+
+/// Kettu `--ui-segc-ease`（`cubic-bezier(0.25, 0.9, 0.3, 1)`），分段控件滑块。
+pub fn ease_segment(delta: f32) -> f32 {
+    cubic_bezier(0.25, 0.9, 0.3, 1)(delta)
+}
+
+/// Kettu `--kettu-picker-glide`（`cubic-bezier(0.25, 1, 0.3, 1)`），菜单填充与选中轨。
+pub fn ease_picker_glide(delta: f32) -> f32 {
+    cubic_bezier(0.25, 1.0, 0.3, 1.0)(delta)
+}
+
 /// 第 `index` 项的错峰延迟；超出前 [`STAGGER_LIMIT`] 项时返回 `None`（直接就位）。
-///
-/// 纯函数，方便单测断言「只有前 8 项被错峰」这条规范。
-#[cfg(test)]
 pub fn stagger_delay(index: usize) -> Option<Duration> {
     (index < STAGGER_LIMIT).then(|| STAGGER_STEP.saturating_mul(index as u32))
 }
@@ -338,18 +419,25 @@ pub enum MotionDirection {
     Forward,
     /// 返回上一级：自左侧 12px 回退 + 淡入（详情 → 列表）。
     Backward,
+    /// 侧栏浮层 peek：自左侧 8px 滑入 + 淡入（Kettu `kettu-peek-in`）。
+    Left,
+    /// 覆盖面板：自右侧 16px 推入 + 淡入（Kettu `kp-glide-overlay-in`）。
+    Right,
 }
 
 /// 方向性入场的水平起点（px）。
 ///
-/// `Forward` 从 `+12px` 推入，`Backward` 从 `-12px` 回退，`Up` 不做水平
-/// 位移（垂直方向复用 [`enter_offset`]）。纯函数，方便单测方向语义。
+/// `Forward` 从 `+12px` 推入，`Backward` 从 `-12px` 回退，`Left` 从 `-8px` 滑入，
+/// `Right` 从 `+16px` 推入，`Up` 不做水平位移（垂直方向复用 [`enter_offset`]）。
+/// 纯函数，方便单测方向语义。
 pub fn directional_offset(direction: MotionDirection, delta: f32) -> Pixels {
     let remaining = 1.0 - delta.clamp(0.0, 1.0);
     match direction {
         MotionDirection::Up => px(0.0),
         MotionDirection::Forward => px(DIRECTION_OFFSET * remaining),
         MotionDirection::Backward => px(-DIRECTION_OFFSET * remaining),
+        MotionDirection::Left => px(-PEEK_OFFSET * remaining),
+        MotionDirection::Right => px(OVERLAY_OFFSET * remaining),
     }
 }
 
@@ -379,7 +467,10 @@ pub fn animated_enter_directional(
                 let this = this.opacity(enter_opacity(delta));
                 match direction {
                     MotionDirection::Up => this.pt(enter_offset(delta)),
-                    MotionDirection::Forward | MotionDirection::Backward => {
+                    MotionDirection::Forward
+                    | MotionDirection::Backward
+                    | MotionDirection::Left
+                    | MotionDirection::Right => {
                         this.relative().left(directional_offset(direction, delta))
                     }
                 }
@@ -452,6 +543,570 @@ fn enter_wrapper(
         .into_any_element()
 }
 
+// ── Kettu 动效家族原语 ──────────────────────────────────────────────────────
+// 对照 /tmp/kettu-ref/src/renderer/src/styles/affect/ 与 features/sidebar/sidebar-glide.ts。
+// 全部基于 with_animation / with_animations 的有限 oneshot 动画或纯函数状态机，
+// 不使用 .repeat()，enable == false（reduce_motion）时直接返回原元素。
+
+/// 淡入上浮的垂直位移：`distance → 0`，越界输入夹紧。
+///
+/// Kettu `.ui-as-rise` 走 8px、`kettu-settings-body-in` 走 4px；
+/// 由调用方传入距离，统一走 [`ease_out_quint`] 与 `opacity: 0 → 1`。
+pub fn fade_slide_offset(distance: f32, delta: f32) -> Pixels {
+    px(distance * (1.0 - delta.clamp(0.0, 1.0)))
+}
+
+/// Kettu 风格淡入上浮：`DURATION_RISE` (220ms) + `ease_out_quint` + `distance` 上浮
+/// （Kettu `.ui-as-rise` 为 [`RISE_OFFSET`] 8px，设置正文为 4px）。
+///
+/// 用 `relative + top` 只改绘制偏移，不改变布局；`enabled == false` 时零开销返回原元素。
+pub fn animated_fade_slide(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    distance: f32,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    if !enabled {
+        return content.into_any_element();
+    }
+    div()
+        .child(content)
+        .with_animation(
+            id,
+            Animation::new(DURATION_RISE).with_easing(ease_out_quint),
+            move |this, delta| {
+                this.relative()
+                    .top(fade_slide_offset(distance, delta))
+                    .opacity(enter_opacity(delta))
+            },
+        )
+        .into_any_element()
+}
+
+/// 按压缩放采样：`pressed == true` 时 `1.0 → PRESS_SCALE`，否则反向回到 `1.0`。
+pub fn press_scale(pressed: bool, delta: f32) -> f32 {
+    let t = delta.clamp(0.0, 1.0);
+    let eased = ease_out(t);
+    if pressed {
+        1.0 - (1.0 - PRESS_SCALE) * eased
+    } else {
+        PRESS_SCALE + (1.0 - PRESS_SCALE) * eased
+    }
+}
+
+/// Kettu `kettu-picker-pop` 的过冲缩放：`0.88 → 1.04`（60% 处）`→ 1.0`。
+///
+/// 入参是线性进度（不预施缓动），两端与越界输入均夹紧，保证有限且不发散。
+pub fn pop_scale(delta: f32) -> f32 {
+    let t = delta.clamp(0.0, 1.0);
+    if t <= POP_OVERSHOOT_AT {
+        let rise = ease_out(t / POP_OVERSHOOT_AT);
+        POP_SCALE_FROM + (POP_SCALE_OVERSHOOT - POP_SCALE_FROM) * rise
+    } else {
+        let settle = ease_out((t - POP_OVERSHOOT_AT) / (1.0 - POP_OVERSHOOT_AT));
+        POP_SCALE_OVERSHOOT + (1.0 - POP_SCALE_OVERSHOOT) * settle
+    }
+}
+
+/// 可打断的按压缩放状态机（快速连按从当前采样值无缝折返）。
+///
+/// 复用 [`InterruptibleTransition`] 的「插值当前值」语义：按下/松开的中间
+/// 状态不会跳回 1.0 或 [`PRESS_SCALE`]，播完后 [`Self::is_running`] 返回
+/// `false`，不产生残留重绘。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScaleTransition {
+    transition: InterruptibleTransition,
+}
+
+impl ScaleTransition {
+    /// 以静止态创建（通常为 `1.0`）。
+    pub fn new(scale: f32) -> Self {
+        Self {
+            transition: InterruptibleTransition::new(scale, DURATION_PRESS),
+        }
+    }
+
+    /// 设定按压目标；`reduce_motion == true` 时瞬间落位。
+    pub fn set_pressed(&mut self, pressed: bool, now: Instant, reduce_motion: bool) {
+        let target = if pressed { PRESS_SCALE } else { 1.0 };
+        self.transition.retarget(target, now, reduce_motion);
+    }
+
+    /// 当前缩放值，用于驱动视图自己的尺寸或视觉比例。
+    pub fn scale_at(&self, now: Instant) -> f32 {
+        self.transition.value_at(now)
+    }
+
+    /// 是否仍需请求下一帧重绘。
+    pub fn is_running(&self, now: Instant) -> bool {
+        self.transition.is_running(now)
+    }
+}
+
+/// 按压反馈原语（Kettu `:active { scale: 0.9 }`）：作用于已知基础尺寸的元素。
+///
+/// `key` 与 `pressed` 一起构成动画 id，按压/松开各播一次有限动画；同一状态下
+/// 的普通重绘不会重播。如果需要在快速连按时无缝折返，改用 [`ScaleTransition`]。
+/// 本 GPUI 版本没有通用 `transform: scale`，因此缩放通过尺寸实现，仅建议用于
+/// 图标块这类小控件，避免大面积 Taffy 重排。
+pub fn animated_press<E>(
+    key: &str,
+    pressed: bool,
+    enabled: bool,
+    base_size: Pixels,
+    content: E,
+) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    if !enabled {
+        return content.into_any_element();
+    }
+    let id = transition_id("press", key, u64::from(pressed));
+    content
+        .w(base_size)
+        .h(base_size)
+        .with_animation(
+            id,
+            Animation::new(DURATION_PRESS).with_easing(ease_out_cubic),
+            move |this, delta| {
+                let scale = press_scale(pressed, delta);
+                let size = px(base_size.as_f32() * scale);
+                this.w(size).h(size)
+            },
+        )
+        .into_any_element()
+}
+
+/// 选中态弹入原语（Kettu `kettu-picker-pop` / `ui-as-pop`）：淡入 + 过冲缩放。
+///
+/// 与 [`animated_press`] 一样作用于已知基础尺寸的小控件；`id` 应由
+/// [`transition_id`] 在真正切换选中项时换代次，避免普通重绘重播。
+pub fn animated_scale_pop<E>(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    base_size: Pixels,
+    content: E,
+) -> AnyElement
+where
+    E: IntoElement + Styled + 'static,
+{
+    if !enabled {
+        return content.into_any_element();
+    }
+    content
+        .w(base_size)
+        .h(base_size)
+        .with_animation(id, Animation::new(DURATION_POP), move |this, delta| {
+            let scale = pop_scale(delta);
+            let size = px(base_size.as_f32() * scale);
+            this.w(size).h(size).opacity(enter_opacity(delta))
+        })
+        .into_any_element()
+}
+
+/// 单项错峰入场：前 [`STAGGER_LIMIT`] 项按 [`stagger_delay`] 延后 `DURATION_MICRO` 淡入，
+/// 超出上限的条目直接就位。
+///
+/// GPUI 的 `with_animations` 会按顺序播完一组 oneshot 动画；这里用一段「等待期」
+/// （只保持 `opacity: 0`、不请求超出一次的重绘）接一段 100ms 淡入实现相位偏移，
+/// 既无定时器也不常驻调度。包装层不施加尺寸约束，保留条目原有布局属性。
+pub fn animated_stagger_item(
+    id: impl Into<ElementId>,
+    index: usize,
+    enabled: bool,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    let Some(delay) = stagger_delay(index).filter(|_| enabled) else {
+        return content.into_any_element();
+    };
+    let has_delay = !delay.is_zero();
+    let mut animations = Vec::with_capacity(2);
+    if has_delay {
+        animations.push(Animation::new(delay));
+    }
+    animations.push(Animation::new(DURATION_MICRO).with_easing(ease_out_cubic));
+    div()
+        .child(content)
+        .with_animations(id, animations, move |this, animation_ix, delta| {
+            if has_delay && animation_ix == 0 {
+                this.opacity(0.0)
+            } else {
+                this.opacity(enter_opacity(delta))
+            }
+        })
+        .into_any_element()
+}
+
+/// 列表错峰入场包装：按 `prefix + generation` 为每一项分配稳定 id，
+/// 普通重绘不会重播；`enabled == false` 时逐项零开销直接返回。
+pub fn staggered_enter<I>(prefix: &str, generation: u64, enabled: bool, items: I) -> AnyElement
+where
+    I: IntoIterator,
+    I::Item: IntoElement + 'static,
+{
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .children(items.into_iter().enumerate().map(|(index, item)| {
+            animated_stagger_item(
+                transition_id(prefix, &index.to_string(), generation),
+                index,
+                enabled,
+                item,
+            )
+        }))
+        .into_any_element()
+}
+
+/// 共享悬停填充 / 面板滑入的几何盒子（纯 `f32`，不依赖 `Window` / `App`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlideRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl GlideRect {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// 在两个几何盒之间插值（`delta` 是已经缓动过的进度，越界夹紧）。
+pub fn glide_rect(from: GlideRect, to: GlideRect, delta: f32) -> GlideRect {
+    let t = delta.clamp(0.0, 1.0);
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    GlideRect::new(
+        mix(from.x, to.x),
+        mix(from.y, to.y),
+        mix(from.width, to.width),
+        mix(from.height, to.height),
+    )
+}
+
+/// 共享填充的透明度插值（越界夹紧）。
+pub fn glide_opacity(from: f32, to: f32, delta: f32) -> f32 {
+    from + (to - from) * delta.clamp(0.0, 1.0)
+}
+
+/// 侧栏共享悬停填充的可打断几何状态机（Kettu `sidebar-glide.ts` + `.kettu-glide-fill`）。
+///
+/// 一个填充层在行与行之间滑行，同时插值 `x / y / width / height` 与 `opacity`；
+/// 指针中途移到另一行时以当前采样几何为新起点，不闪跳。消失时只淡出透明度、
+/// 几何停在最后位置（与 Kettu 的 `fadeOut` 行为一致）。播完 [`Self::is_running`]
+/// 返回 `false`，`reduce_motion == true` 时直接落位。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlideTransition {
+    from: GlideRect,
+    to: GlideRect,
+    from_opacity: f32,
+    to_opacity: f32,
+    started_at: Option<Instant>,
+    duration: Duration,
+    easing: fn(f32) -> f32,
+}
+
+impl GlideTransition {
+    /// 以不可见的静止填充创建，`idle` 是隐藏时的停靠几何，默认走 [`ease_out_expo`]。
+    pub fn new(idle: GlideRect, duration: Duration) -> Self {
+        Self::with_easing(idle, duration, ease_out_expo)
+    }
+
+    /// 同 [`Self::new`]，但指定 Kettu 曲线（如分段滑块的 [`ease_segment`]、
+    /// 菜单填充的 [`ease_picker_glide`]）。
+    pub fn with_easing(idle: GlideRect, duration: Duration, easing: fn(f32) -> f32) -> Self {
+        Self {
+            from: idle,
+            to: idle,
+            from_opacity: 0.0,
+            to_opacity: 0.0,
+            started_at: None,
+            duration,
+            easing,
+        }
+    }
+
+    /// 切换到目标行；`visible == false` 时保持当前几何只把透明度渐隐到 0。
+    ///
+    /// 每帧重复调用安全：目标未变时不重播；`reduce_motion == true` 时瞬切并停帧。
+    pub fn retarget(&mut self, rect: GlideRect, visible: bool, now: Instant, reduce_motion: bool) {
+        let target_opacity = if visible { 1.0 } else { 0.0 };
+        if self.to == rect && (self.to_opacity - target_opacity).abs() < f32::EPSILON {
+            return;
+        }
+        if reduce_motion || self.duration.is_zero() {
+            self.from = rect;
+            self.to = rect;
+            self.from_opacity = target_opacity;
+            self.to_opacity = target_opacity;
+            self.started_at = None;
+            return;
+        }
+        self.from = self.rect_at(now);
+        self.from_opacity = self.opacity_at(now);
+        self.to = rect;
+        self.to_opacity = target_opacity;
+        self.started_at = Some(now);
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        let Some(started_at) = self.started_at else {
+            return 1.0;
+        };
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        let elapsed = now.saturating_duration_since(started_at);
+        if elapsed >= self.duration {
+            return 1.0;
+        }
+        (self.easing)(elapsed.as_secs_f32() / self.duration.as_secs_f32())
+    }
+
+    /// 当前几何，供 `left / top / w / h` 采样。
+    pub fn rect_at(&self, now: Instant) -> GlideRect {
+        glide_rect(self.from, self.to, self.progress(now))
+    }
+
+    /// 当前透明度，供 `opacity` 采样。
+    pub fn opacity_at(&self, now: Instant) -> f32 {
+        glide_opacity(self.from_opacity, self.to_opacity, self.progress(now))
+    }
+
+    /// 目标是否可见（决定是否渲染填充节点）。
+    pub fn is_visible(&self) -> bool {
+        self.to_opacity > 0.0
+    }
+
+    /// 是否仍需请求下一帧重绘；超时即返回 `false`（零残留调度）。
+    pub fn is_running(&self, now: Instant) -> bool {
+        let Some(started_at) = self.started_at else {
+            return false;
+        };
+        !self.duration.is_zero() && now.saturating_duration_since(started_at) < self.duration
+    }
+}
+
+/// 滑入的水平偏移：`from_x → 0`，越界输入夹紧。
+pub fn glide_slide_offset(from_x: f32, delta: f32) -> Pixels {
+    px(from_x * (1.0 - delta.clamp(0.0, 1.0)))
+}
+
+/// 一次性横向滑入 + 淡入（Kettu `kp-glide-overlay-in` / `kettu-arrive-side`）。
+///
+/// 与 [`animated_fade_slide`] 不同，这里走 `DURATION_GLIDE` + `ease_out_expo` 且
+/// 水平位移用 `relative + left`，不改布局；包装层不施加尺寸约束。
+pub fn animated_glide(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    from_x: f32,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    if !enabled {
+        return content.into_any_element();
+    }
+    div()
+        .child(content)
+        .with_animation(
+            id,
+            Animation::new(DURATION_GLIDE).with_easing(ease_out_expo),
+            move |this, delta| {
+                this.relative()
+                    .left(glide_slide_offset(from_x, delta))
+                    .opacity(enter_opacity(delta))
+            },
+        )
+        .into_any_element()
+}
+
+/// 将 [`PresenceTransition::progress`] 应用到元素：进度即透明度，并附带对称的 6px 位移。
+///
+/// 与 [`PresenceTransition`] 搭配使用，让「渐出播完再卸载」的面板无需在视图里
+/// 重复写 `presence_opacity` / `presence_offset`；包装层不施加尺寸约束。
+pub fn animated_presence(progress: f32, content: impl IntoElement + 'static) -> AnyElement {
+    div()
+        .child(content)
+        .opacity(presence_opacity(progress))
+        .pt(presence_offset(progress))
+        .into_any_element()
+}
+
+/// Kettu `ui-as-popover`（A27）的垂直偏移：`from_y → 0`，越界夹紧。
+pub fn popover_offset(from_y: f32, delta: f32) -> Pixels {
+    px(from_y * (1.0 - delta.clamp(0.0, 1.0)))
+}
+
+/// 弹层 / 菜单入场：`DURATION_RISE` (220ms) + `ease_out_quint` + `opacity` 与 ±4px 落位。
+///
+/// 对应 Kettu `ui-as-popover`（`scale(0.96)` + `translateY(±4px)` 的 GPUI 近似）；
+/// 包装层不施加尺寸约束，`enabled == false` 时零开销返回原元素。
+pub fn animated_popover(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    from_y: f32,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    if !enabled {
+        return content.into_any_element();
+    }
+    div()
+        .child(content)
+        .with_animation(
+            id,
+            Animation::new(DURATION_RISE).with_easing(ease_out_quint),
+            move |this, delta| {
+                this.relative()
+                    .top(popover_offset(from_y, delta))
+                    .opacity(enter_opacity(delta))
+            },
+        )
+        .into_any_element()
+}
+
+/// Kettu `kettu-reveal-pulse`（A20）的有限脉冲透明度：`0 → 1 (18%) → 0.9 (42%) → 0`。
+///
+/// 入参为线性进度；仅播放一轮，结束后停在 `0.0`，不调度任何常驻重绘。
+pub fn pulse_opacity(delta: f32) -> f32 {
+    let t = delta.clamp(0.0, 1.0);
+    if t <= 0.18 {
+        ease_out(t / 0.18)
+    } else if t <= 0.42 {
+        1.0 - 0.1 * ease_out((t - 0.18) / 0.24)
+    } else {
+        0.9 * (1.0 - ease_out((t - 0.42) / 0.58))
+    }
+}
+
+/// 有限焦点 / 定位脉冲（Kettu `kettu-reveal-pulse` 950ms、`kettu-composer-attention` 650ms）。
+///
+/// 用 `transition_id("pulse", key, generation)` 指定 id，只在真正需要提示时换代次；
+/// 动画播完即停止重绘，状态点等常驻指示改用静态样式，严禁 `.repeat()`。
+pub fn animated_attention_pulse(
+    id: impl Into<ElementId>,
+    enabled: bool,
+    duration: Duration,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    if !enabled {
+        return content.into_any_element();
+    }
+    div()
+        .child(content)
+        .with_animation(id, Animation::new(duration), |this, delta| {
+            this.opacity(pulse_opacity(delta))
+        })
+        .into_any_element()
+}
+
+/// 分组折叠的高度插值（`delta` 是已经缓动过的进度，越界夹紧）。
+pub fn fold_height(from: f32, to: f32, delta: f32) -> f32 {
+    from + (to - from) * delta.clamp(0.0, 1.0)
+}
+
+/// 分组折叠的内容透明度：Kettu `glideFold`（A19）几何 320ms、内容 180ms。
+///
+/// 展开时内容在前 180ms 淡入，折叠时内容在后 180ms 淡出；`opening` 由
+/// [`FoldTransition`] 根据目标高度方向决定。
+pub fn fold_content_opacity(opening: bool, delta: f32) -> f32 {
+    let ratio = DURATION_BASE.as_secs_f32() / DURATION_OPEN.as_secs_f32();
+    let t = delta.clamp(0.0, 1.0);
+    if opening {
+        ease_out((t / ratio).clamp(0.0, 1.0))
+    } else {
+        1.0 - ease_out(((t - (1.0 - ratio)) / ratio).clamp(0.0, 1.0))
+    }
+}
+
+/// 侧栏分组折叠的可打断状态机（Kettu `fold-glide.ts` + `--ease-fold`）。
+///
+/// 高度走 [`DURATION_OPEN`] 320ms + [`ease_fold`]，内容透明度按
+/// [`DURATION_BASE`] 180ms 的节奏同步；快速连点箭头从当前采样高度折返，
+/// `reduce_motion == true` 时瞬切且 `is_running == false`。高度仅建议用于
+/// 侧栏局部折叠区，避免每帧触发整窗 Taffy 重排。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoldTransition {
+    from_height: f32,
+    to_height: f32,
+    expanded_height: f32,
+    started_at: Option<Instant>,
+    duration: Duration,
+}
+
+impl FoldTransition {
+    pub fn new(expanded_height: f32, initially_collapsed: bool) -> Self {
+        let height = if initially_collapsed { 0.0 } else { expanded_height };
+        Self {
+            from_height: height,
+            to_height: height,
+            expanded_height,
+            started_at: None,
+            duration: DURATION_OPEN,
+        }
+    }
+
+    /// 切换折叠目标；每帧重复调用安全，`reduce_motion == true` 时瞬切。
+    pub fn set_collapsed(&mut self, collapsed: bool, now: Instant, reduce_motion: bool) {
+        let target = if collapsed { 0.0 } else { self.expanded_height };
+        if (self.to_height - target).abs() < f32::EPSILON {
+            return;
+        }
+        if reduce_motion || self.duration.is_zero() {
+            self.from_height = target;
+            self.to_height = target;
+            self.started_at = None;
+            return;
+        }
+        self.from_height = self.height_at(now);
+        self.to_height = target;
+        self.started_at = Some(now);
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        let Some(started_at) = self.started_at else {
+            return 1.0;
+        };
+        if self.duration.is_zero() {
+            return 1.0;
+        }
+        let elapsed = now.saturating_duration_since(started_at);
+        if elapsed >= self.duration {
+            return 1.0;
+        }
+        ease_fold(elapsed.as_secs_f32() / self.duration.as_secs_f32())
+    }
+
+    /// 当前高度，供折叠区 `h(px(...))` 或 `overflow_hidden` 采样。
+    pub fn height_at(&self, now: Instant) -> f32 {
+        fold_height(self.from_height, self.to_height, self.progress(now))
+    }
+
+    /// 当前内容透明度，按 180ms 的内容节奏淡入 / 淡出。
+    pub fn content_opacity(&self, now: Instant) -> f32 {
+        let opening = if self.is_running(now) {
+            self.to_height > self.from_height
+        } else {
+            self.to_height > 0.0
+        };
+        fold_content_opacity(opening, self.progress(now))
+    }
+
+    /// 是否仍需请求下一帧重绘；播完即返回 `false`。
+    pub fn is_running(&self, now: Instant) -> bool {
+        let Some(started_at) = self.started_at else {
+            return false;
+        };
+        !self.duration.is_zero() && now.saturating_duration_since(started_at) < self.duration
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // 说明：这里逐个导入，避免 `use super::*` 把 gpui 的 `test` 属性宏带进来，
@@ -459,10 +1114,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        directional_offset, ease_out, enter_offset, enter_opacity, presence_offset,
-        presence_opacity, stagger_delay, transition_id, InterruptibleTransition, MotionDirection,
-        PresenceTransition, DIRECTION_OFFSET, DURATION_MICRO, DURATION_SPATIAL, DURATION_STANDARD,
-        ENTER_OFFSET, PRESENCE_OFFSET, STAGGER_LIMIT, STAGGER_STEP,
+        directional_offset, ease_fold, ease_out, ease_out_expo, ease_out_quint, enter_offset,
+        enter_opacity, fade_slide_offset, glide_opacity, glide_rect, glide_slide_offset, pop_scale,
+        presence_offset, presence_opacity, press_scale, stagger_delay, transition_id, GlideRect,
+        GlideTransition, InterruptibleTransition, MotionDirection, PresenceTransition,
+        ScaleTransition, DIRECTION_OFFSET, DURATION_GLIDE, DURATION_MICRO, DURATION_POP,
+        DURATION_PRESS, DURATION_RISE, DURATION_SPATIAL, DURATION_STANDARD, ENTER_OFFSET,
+        OVERLAY_OFFSET, PEEK_OFFSET, POP_OVERSHOOT_AT, POP_SCALE_FROM, POP_SCALE_OVERSHOOT,
+        PRESENCE_OFFSET, PRESS_SCALE, RISE_OFFSET, STAGGER_LIMIT, STAGGER_STEP,
     };
 
     /// 采样步长（16ms ≈ 60fps）。
@@ -949,5 +1608,229 @@ mod tests {
             (directional_offset(MotionDirection::Forward, -1.0).as_f32() - DIRECTION_OFFSET).abs()
                 < f32::EPSILON
         );
+
+        // Kettu peek-in：自左侧 8px 滑入；覆盖面板：自右侧 16px 推入。
+        assert_eq!(PEEK_OFFSET, 8.0);
+        assert_eq!(OVERLAY_OFFSET, 16.0);
+        assert!(
+            (directional_offset(MotionDirection::Left, 0.0).as_f32() + PEEK_OFFSET).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            directional_offset(MotionDirection::Left, 1.0)
+                .as_f32()
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (directional_offset(MotionDirection::Right, 0.0).as_f32() - OVERLAY_OFFSET).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (directional_offset(MotionDirection::Right, 0.5).as_f32() - OVERLAY_OFFSET / 2.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            directional_offset(MotionDirection::Right, 1.0)
+                .as_f32()
+                .abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn kettu_duration_and_easing_tokens_match_the_reference() {
+        assert_eq!(DURATION_RISE, Duration::from_millis(220));
+        assert_eq!(DURATION_GLIDE, Duration::from_millis(180));
+        assert_eq!(DURATION_POP, Duration::from_millis(300));
+        assert_eq!(DURATION_PRESS, Duration::from_millis(100));
+        assert_eq!(RISE_OFFSET, 8.0);
+        assert_eq!(PRESS_SCALE, 0.9);
+        assert_eq!(POP_SCALE_FROM, 0.88);
+        assert_eq!(POP_SCALE_OVERSHOOT, 1.04);
+        assert_eq!(POP_OVERSHOOT_AT, 0.6);
+        assert!(DURATION_PRESS <= DURATION_MICRO);
+        assert!(DURATION_STANDARD <= DURATION_RISE);
+        assert!(DURATION_GLIDE <= DURATION_SPATIAL);
+
+        for curve in [ease_out_quint, ease_out_expo, ease_fold] {
+            assert!(curve(0.0).abs() < f32::EPSILON);
+            assert!((curve(1.0) - 1.0).abs() < f32::EPSILON);
+            assert!(curve(0.5) > 0.5, "Kettu 缓动必须先快后慢");
+            assert!((curve(-1.0) - 0.0).abs() < f32::EPSILON);
+            assert!((curve(3.0) - 1.0).abs() < f32::EPSILON);
+        }
+        // `--ease-out-expo` 比 `--ease-out-quint` 更急，折叠曲线更柔和。
+        assert!(ease_out_expo(0.5) > ease_out_quint(0.5));
+        assert!(ease_out_quint(0.5) > ease_fold(0.5));
+    }
+
+    #[test]
+    fn fade_slide_and_glide_offsets_interpolate_and_clamp() {
+        assert_eq!(RISE_OFFSET, 8.0);
+        assert!((fade_slide_offset(RISE_OFFSET, 0.0).as_f32() - RISE_OFFSET).abs() < f32::EPSILON);
+        assert!(
+            (fade_slide_offset(RISE_OFFSET, 0.5).as_f32() - RISE_OFFSET / 2.0).abs() < f32::EPSILON
+        );
+        assert!(fade_slide_offset(RISE_OFFSET, 1.0).as_f32().abs() < f32::EPSILON);
+        assert!(fade_slide_offset(RISE_OFFSET, 2.0).as_f32().abs() < f32::EPSILON);
+        assert!((fade_slide_offset(RISE_OFFSET, -1.0).as_f32() - RISE_OFFSET).abs() < f32::EPSILON);
+
+        assert!((glide_slide_offset(-16.0, 0.0).as_f32() + 16.0).abs() < f32::EPSILON);
+        assert!((glide_slide_offset(-16.0, 0.5).as_f32() + 8.0).abs() < f32::EPSILON);
+        assert!(glide_slide_offset(-16.0, 1.0).as_f32().abs() < f32::EPSILON);
+        assert!((glide_slide_offset(-16.0, -2.0).as_f32() + 16.0).abs() < f32::EPSILON);
+        assert!(glide_slide_offset(-16.0, 3.0).as_f32().abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn press_scale_reaches_the_active_scale_and_returns_to_one() {
+        assert!((press_scale(true, 0.0) - 1.0).abs() < f32::EPSILON);
+        assert!((press_scale(true, 1.0) - PRESS_SCALE).abs() < f32::EPSILON);
+        assert!((press_scale(false, 0.0) - PRESS_SCALE).abs() < f32::EPSILON);
+        assert!((press_scale(false, 1.0) - 1.0).abs() < f32::EPSILON);
+
+        let mid_press = press_scale(true, 0.5);
+        assert!(mid_press < 1.0 && mid_press > PRESS_SCALE);
+        assert!(mid_press < (1.0 + PRESS_SCALE) / 2.0, "按压同样先快后慢");
+        assert!((press_scale(true, -1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((press_scale(false, 2.0) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn pop_scale_follows_kettu_anticipation_and_settle() {
+        assert!((pop_scale(0.0) - POP_SCALE_FROM).abs() < f32::EPSILON);
+        assert!((pop_scale(POP_OVERSHOOT_AT) - POP_SCALE_OVERSHOOT).abs() < 1e-4);
+        assert!((pop_scale(1.0) - 1.0).abs() < f32::EPSILON);
+
+        // 前半段升到过冲峰值，后半段回落到 1；始终不会发散。
+        let rising = pop_scale(0.3);
+        assert!(rising > POP_SCALE_FROM && rising < POP_SCALE_OVERSHOOT);
+        let settling = pop_scale(0.8);
+        assert!(settling > 1.0 && settling < POP_SCALE_OVERSHOOT);
+        assert!((pop_scale(-2.0) - POP_SCALE_FROM).abs() < f32::EPSILON);
+        assert!((pop_scale(4.0) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn scale_transition_interrupts_seamlessly_and_honors_reduce_motion() {
+        let start = Instant::now();
+        let mut scale = ScaleTransition::new(1.0);
+        assert!(!scale.is_running(start));
+        assert!((scale.scale_at(start) - 1.0).abs() < f32::EPSILON);
+
+        scale.set_pressed(true, start, false);
+        let interrupt_at = start + step(40);
+        let sampled = scale.scale_at(interrupt_at);
+        assert!(sampled < 1.0 && sampled > PRESS_SCALE);
+
+        // 松手打断：从当前采样值无缝回升，并在 100ms 后精确回到 1.0。
+        scale.set_pressed(false, interrupt_at, false);
+        assert!((scale.scale_at(interrupt_at) - sampled).abs() < f32::EPSILON);
+        assert!(scale.is_running(interrupt_at));
+        let after = scale.scale_at(interrupt_at + step(20));
+        assert!(after > sampled && after <= 1.0);
+        assert!((scale.scale_at(interrupt_at + DURATION_PRESS) - 1.0).abs() < f32::EPSILON);
+        assert!(!scale.is_running(interrupt_at + DURATION_PRESS));
+
+        scale.set_pressed(true, interrupt_at + DURATION_PRESS, true);
+        assert!((scale.scale_at(interrupt_at + DURATION_PRESS) - PRESS_SCALE).abs() < f32::EPSILON);
+        assert!(!scale.is_running(interrupt_at + DURATION_PRESS));
+    }
+
+    #[test]
+    fn stagger_phase_animation_stays_within_the_budget() {
+        // 前 8 项各有延迟，第 9 项起无包装；最后一项在 226ms 内就位。
+        for index in 0..STAGGER_LIMIT {
+            assert!(stagger_delay(index).is_some());
+        }
+        assert_eq!(stagger_delay(STAGGER_LIMIT), None);
+        let last_delay = stagger_delay(STAGGER_LIMIT - 1).unwrap_or_default();
+        assert_eq!(last_delay + DURATION_MICRO, Duration::from_millis(226));
+        assert!(last_delay + DURATION_MICRO <= Duration::from_millis(260));
+    }
+
+    #[test]
+    fn glide_rect_and_opacity_interpolate_all_four_edges() {
+        let from = GlideRect::new(0.0, 10.0, 40.0, 20.0);
+        let to = GlideRect::new(100.0, 30.0, 80.0, 36.0);
+        assert_eq!(glide_rect(from, to, 0.0), from);
+        assert_eq!(glide_rect(from, to, 1.0), to);
+        assert_eq!(
+            glide_rect(from, to, 0.5),
+            GlideRect::new(50.0, 20.0, 60.0, 28.0)
+        );
+        assert_eq!(glide_rect(from, to, -1.0), from);
+        assert_eq!(glide_rect(from, to, 9.0), to);
+        assert!((glide_opacity(0.0, 1.0, 0.25) - 0.25).abs() < f32::EPSILON);
+        assert!((glide_opacity(1.0, 0.0, 2.0) - 0.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn glide_transition_moves_between_rows_and_fades_out_at_the_last_position() {
+        let start = Instant::now();
+        let row_a = GlideRect::new(0.0, 0.0, 200.0, 32.0);
+        let row_b = GlideRect::new(0.0, 36.0, 200.0, 32.0);
+        let mut glide = GlideTransition::new(row_a, DURATION_GLIDE);
+        assert!(!glide.is_visible());
+        assert!(!glide.is_running(start));
+
+        glide.retarget(row_a, true, start, false);
+        assert!(glide.is_visible());
+        assert!(glide.is_running(start));
+        assert!((glide.opacity_at(start) - 0.0).abs() < f32::EPSILON);
+        let mid = glide.opacity_at(start + step(60));
+        assert!(mid > 0.0 && mid < 1.0);
+        assert_eq!(glide.rect_at(start + DURATION_GLIDE), row_a);
+        assert!(!glide.is_running(start + DURATION_GLIDE));
+
+        // 指针移到下一行：从当前几何无缝滑向新行。
+        let move_at = start + DURATION_GLIDE;
+        glide.retarget(row_b, true, move_at, false);
+        let halfway = glide.rect_at(move_at + step(40));
+        assert!(halfway.y > row_a.y && halfway.y < row_b.y);
+        assert!((glide.opacity_at(move_at + step(40)) - 1.0).abs() < f32::EPSILON);
+
+        // 离开列表：只淡出透明度，几何停在 row_b（Kettu fadeOut 语义）。
+        let leave_at = move_at + DURATION_GLIDE;
+        glide.retarget(row_b, false, leave_at, false);
+        assert_eq!(glide.rect_at(leave_at + step(40)), row_b);
+        let fading = glide.opacity_at(leave_at + step(40));
+        assert!(fading > 0.0 && fading < 1.0);
+        assert!((glide.opacity_at(leave_at + DURATION_GLIDE) - 0.0).abs() < f32::EPSILON);
+        assert!(!glide.is_visible());
+        assert!(!glide.is_running(leave_at + DURATION_GLIDE));
+    }
+
+    #[test]
+    fn glide_transition_reverses_midflight_and_snaps_on_reduce_motion() {
+        let start = Instant::now();
+        let row_a = GlideRect::new(0.0, 0.0, 200.0, 32.0);
+        let row_b = GlideRect::new(0.0, 36.0, 200.0, 32.0);
+        let mut glide = GlideTransition::new(row_a, DURATION_GLIDE);
+        glide.retarget(row_a, true, start, false);
+
+        // 指针先移到 row_b，再在途中折返到 row_a。
+        let switch_at = start + DURATION_GLIDE;
+        glide.retarget(row_b, true, switch_at, false);
+        let interrupt_at = switch_at + step(30);
+        let sampled = glide.rect_at(interrupt_at);
+        assert!(sampled.y > row_a.y && sampled.y < row_b.y);
+
+        // 途中折返：不能跳回 row_a 或跳到 row_b。
+        glide.retarget(row_a, true, interrupt_at, false);
+        assert_eq!(glide.rect_at(interrupt_at), sampled);
+        assert_eq!(glide.rect_at(interrupt_at + DURATION_GLIDE), row_a);
+        assert!(!glide.is_running(interrupt_at + DURATION_GLIDE));
+
+        // 重复目标不重播。
+        glide.retarget(row_a, true, interrupt_at + DURATION_GLIDE, false);
+        assert!(!glide.is_running(interrupt_at + DURATION_GLIDE));
+
+        // reduce_motion：瞬移到目标且立即停帧。
+        glide.retarget(row_b, true, interrupt_at + DURATION_GLIDE, true);
+        assert_eq!(glide.rect_at(interrupt_at + DURATION_GLIDE), row_b);
+        assert!((glide.opacity_at(interrupt_at + DURATION_GLIDE) - 1.0).abs() < f32::EPSILON);
+        assert!(!glide.is_running(interrupt_at + DURATION_GLIDE));
     }
 }

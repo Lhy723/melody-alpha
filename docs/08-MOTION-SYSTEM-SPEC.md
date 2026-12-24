@@ -1,6 +1,6 @@
 # Melody Alpha 全界面动效系统设计规范（Motion System）
 
-> **部分过时**：文中 `workspace/home_view.rs` 的列表/网格错峰入场示例已随演示页移除（`staggered_enter` 仅保留纯函数单测）；动效底座、时长阶梯与可打断插值仍为当前实现。
+> **同步状态**：`staggered_enter` 已在 `motion.rs` 落地；本文第 3.5 节补齐 Kettu（`kettu-ref`）动效审计与 parity 原语对照表。时长阶梯、缓动曲线与可打断插值仍为当前实现。
 
 > **定位**：继 [01-ARCHITECTURE-AND-DESIGN-SPEC.md](./01-ARCHITECTURE-AND-DESIGN-SPEC.md) 的视觉与配色体系之后，补齐 Melody Alpha 的统一动效底座（`motion.rs`）与全界面交互过渡规范。
 > **原则**：像 `theme_bridge.rs` 统一管理颜色一样，所有时长、缓动曲线、可打断状态机与入场原语集中收口到 `crates/melody-app/src/motion.rs`，禁止在业务视图中散落硬编码时长与临时补间逻辑。
@@ -33,6 +33,12 @@ GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `t
 | `DURATION_MICRO` | `100 ms` | `ease_out_cubic` | 控件微反馈（激活指示、反馈横幅、空状态浮现、轻量淡入） |
 | `DURATION_STANDARD` | `160 ms` | `ease_out_cubic` | 内容区切换（主路由切换、设置子页切换、侧栏模式切换、列表 ↔ 网格、分类筛选） |
 | `DURATION_SPATIAL` | `210 ms` | `ease_out_cubic` / `ease_in_out_cubic` | 空间结构变化（侧边栏展开/收起、折叠态顶栏衔接） |
+| `DURATION_RISE` | `220 ms` | `ease_out_quint` | Kettu 风格淡入上浮（设置正文、列表行 `.ui-as-rise`） |
+| `DURATION_GLIDE` | `180 ms` | `ease_out_expo` | 共享悬停填充、面板横向滑入 |
+| `DURATION_POP` | `300 ms` | 分段过冲曲线 | 选中态图标弹入（`kettu-picker-pop`） |
+| `DURATION_PRESS` | `100 ms` | `ease_out_cubic` | 按压缩放反馈（`:active { scale: 0.9 }`） |
+
+对应缓动函数：`ease_out`（`ease_out_cubic`）、`ease_out_quint` `cubic-bezier(0.22, 1, 0.36, 1)`、`ease_out_expo` `cubic-bezier(0.16, 1, 0.3, 1)`、`ease_fold` `cubic-bezier(0.32, 0.72, 0, 1)`，均直接来自 `gpui_kit::component::animation::cubic_bezier`，无新增依赖。
 
 ### 3.2 核心类型与函数
 
@@ -51,8 +57,9 @@ GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `t
    - `enabled == true` 时使用 `DURATION_STANDARD` + `ease_out_cubic`，执行 `opacity: 0.0 → 1.0` 叠加 `pt(px(6.0 * (1.0 - delta)))`（或等价轻量垂直偏移），让内容轻柔浮现就位。
 3. **`animated_fade`（轻量淡入原语，用于横幅 / 折叠顶栏 / 空状态）**
    - 使用 `DURATION_MICRO` + `ease_out_cubic`，只动 `opacity: 0.0 → 1.0`，零布局抖动。
-4. **`staggered_enter`（轻量错峰入场，用于 Card M2 列表/网格）**
+4. **`staggered_enter` / `animated_stagger_item`（轻量错峰入场）**
    - 仅对前 `8` 个条目施加 `index * 18ms` 的相位偏移，超出 8 项的条目直接以 `1.0` 就位，总视觉完成时间控制在 `260ms` 以内，轻快不拖沓。
+   - 用 `with_animations` 的「等待期 + `DURATION_MICRO` 淡入」两段有限 oneshot 动画实现相位延迟，不引入定时器；`ElementId` 由 `transition_id(prefix, &index.to_string(), generation)` 生成，普通重绘不重播。
 5. **`PresenceTransition`（双向显隐状态机，M-3 新增）**
    - 内部封装 `InterruptibleTransition`，进度为 `0.0`（完全收起）`↔ 1.0`（完全展开）。
    - `new(initially_open: bool, duration: Duration)`：以静止态创建，初始进度由 `initially_open` 决定。
@@ -89,6 +96,21 @@ GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `t
 - 在 `crates/melody-app/src/app_state.rs` 中提供 `reduce_motion(&self) -> bool` 与 `set_reduce_motion(&mut self, value: bool, cx: &mut Context<Self>)`（复用现有防抖落盘）。
 - 在 `crates/melody-app/src/settings/appearance_page.rs` 中新增「减弱动态效果」开关行，即时生效。
 
+### 3.5 Kettu 动效审计与 parity 原语对照（M2）
+
+审计对象：`/tmp/kettu-ref/src/renderer/src/styles/affect/*.css`（重点 `shell.css`、`settings.css`、`panes.css`、`agent-picker.css`、`sidebar.css`、`sidebar-computers.css`、`new-session.css`）、`styles/theme.css` 的时长/缓动 token、`features/sidebar/sidebar-glide.ts` 与 `lib/glide-fill.ts`。Kettu 的重复循环动画（加载指示、呼吸光晕、波形等）按本项目红线 2 不移植；其余可复用的有限动效归纳为六类：
+
+| 动效家族 | Kettu 参照 | Melody `motion.rs` 原语 | 时长 / 缓动 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **淡入 + 上浮** | `.ui-as-rise`（8px / 420ms / `--stagger-frame-rise` 12ms）、`.kettu-settings__body`（4px / `--duration-slow` 220ms）、`kp-rise`（-4px）、`ui-as-cmd-in` | `animated_fade_slide(id, enabled, distance, content)` + `fade_slide_offset(distance, delta)` | `DURATION_RISE` 220ms / `ease_out_quint` | `relative + top` + `opacity`，只改绘制偏移；`RISE_OFFSET = 8.0`；现有 `animated_enter` 保留 160ms / 6px 的更轻节奏 |
+| **缩放 / 按压** | `kettu-picker-pop`（0.88 → 1.04 → 1，`--duration-morph` 300ms）、`:active { scale: 0.9 }`、`ui-as-pop`（0.6 → 1） | `animated_press(key, pressed, enabled, base_size, content)`、`animated_scale_pop(id, enabled, base_size, content)`、`ScaleTransition`、`press_scale`、`pop_scale` | `DURATION_PRESS` 100ms / `DURATION_POP` 300ms | 本 GPUI 版本无通用 `transform: scale`，故通过小控件尺寸插值实现，建议只用于图标块；`ScaleTransition` 复用 `InterruptibleTransition` 保证快速连按无缝折返 |
+| **列表错峰** | `.ui-as-rise` 的 `--i * 35ms`、`--stagger-frame-rise` 12ms、`bot-head.tsx` 的 `staggerChildren: 0.025` | `staggered_enter(prefix, generation, enabled, items)`、`animated_stagger_item(id, index, enabled, content)`、`stagger_delay(index)` | 前 8 项 `18ms` 步长 + `DURATION_MICRO` 100ms = 226ms ≤ 260ms | `with_animations` 的等待期 + 淡入两段有限动画；第 9 项起直接就位，总时长不随列表增长 |
+| **滑行 / 共享填充** | `sidebar-glide.ts` + `lib/glide-fill.ts` + `.kettu-glide-fill`（transform/width/height/border-radius 180ms `--ease-out-expo`，opacity 160ms）、`kp-glide-*` 420ms、`kettu-peek-in`（-8px）、`kp-glide-overlay-in`（+16px） | `GlideTransition`、`GlideRect`、`glide_rect`、`glide_opacity`、`animated_glide(id, enabled, from_x, content)`、`glide_slide_offset`、`MotionDirection::Left/Right` | `DURATION_GLIDE` 180ms / `ease_out_expo` | `GlideTransition` 是可打断的四边几何 + 透明度状态机：指针滑向另一行时从当前采样几何折返；离开时只淡出 opacity、几何停在最后位置；播完即停帧 |
+| **双向显隐** | `new-session.css` `.kettu-pickup`（`grid-template-rows: 1fr ↔ 0fr` + `opacity` + `visibility` 延迟）、弹层渐出 | `PresenceTransition` + `presence_opacity` / `presence_offset` + `animated_presence(progress, content)` | `DURATION_STANDARD` 160ms / `ease_out` | 打开即挂载、渐出播完（`<= PRESENCE_EPSILON`）再卸载；用透明度 + 6px 位移代替 CSS 高度折叠动画，避免每帧 Taffy 重排 |
+| **方向性入场** | `kettu-peek-in`（自左 -8px）、`kp-glide-overlay-in`（自右 +16px）、`kettu-arrive-side`（自左 -14px） | `MotionDirection { Up, Forward, Backward, Left, Right }`、`animated_enter_directional`、`directional_offset` | `DURATION_STANDARD` 160ms / `ease_out_cubic` | `Forward` +12px、`Backward` -12px、`Left` -8px（`PEEK_OFFSET`）、`Right` +16px（`OVERLAY_OFFSET`）；水平位移用 `relative + left` |
+
+**统一约束**：所有新原语只使用 `gpui` 原生 `AnimationExt` / `with_animations` 与 `gpui_kit::component::animation` 缓动函数，零新增 crate；动画均为 oneshot 有限时长，播完零重绘调度；`reduce_motion == true` 时包装函数直接返回原元素，状态机（`ScaleTransition` / `GlideTransition`）瞬间落位且 `is_running == false`；`ElementId` 统一经 `transition_id` 绑定「目标键 + 代次」，同一页面内普通重绘不重播。
+
 ## 4. 全界面动效落地规划（拆分为 2 张看板卡）
 
 ### Card M1：动效底座 + 壳层空间与页面过渡（优先落地）
@@ -118,7 +140,8 @@ GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `t
 - **单元测试**：
   - `InterruptibleTransition` 覆盖：初始静止态、正向展开、反向收起、途中打断反向无缝衔接、超时自动收敛且 `is_running == false`、`reduce_motion == true` 瞬间到位。
   - `PresenceTransition` 覆盖：初始开 / 关静止态、打开 `0 → 1`、关闭保持挂载直到渐出播完、播完 `is_mounted == false` 且 `is_running == false`、途中反向无缝折返、重复目标不重播、`reduce_motion == true` 瞬切并立即卸载。
-  - `MotionDirection` 覆盖：`Up` 无水平位移、`Forward` 从 `+12px` 推入归零、`Backward` 从 `-12px` 回退归零、越界输入夹紧。
+  - `MotionDirection` 覆盖：`Up` 无水平位移、`Forward` 从 `+12px` 推入归零、`Backward` 从 `-12px` 回退归零、`Left` -8px、`Right` +16px、越界输入夹紧。
+  - Kettu parity 原语覆盖：新增时长与缓动 token、`fade_slide_offset`、`press_scale` / `ScaleTransition`、`pop_scale`、`stagger_delay` 预算、`glide_rect` / `glide_opacity` / `GlideTransition`（行间折返、淡出保几何、`reduce_motion` 瞬切）。
   - `AppearanceSettings::reduce_motion` 覆盖：默认值、旧配置缺字段反序列化兼容、`reset()` 恢复。
 - **行为回归**：
   - 连续快速按 `Cmd+B` 10 次后，侧边栏准确回到原宽度，配置文件 `sidebar_width` 未被中间值覆盖。
