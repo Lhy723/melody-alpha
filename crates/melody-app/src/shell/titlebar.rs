@@ -5,10 +5,12 @@
 
 use std::{cell::Cell, rc::Rc};
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    h_flex, Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
+    h_flex, Disableable as _, Icon, InteractiveElementExt as _, Selectable as _, Sizable as _,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::shell::ClickHandler;
@@ -72,6 +74,14 @@ pub struct SidebarTitleBar {
     pub on_back: Option<ClickHandler>,
     /// 前进回调；同上。
     pub on_forward: Option<ClickHandler>,
+    /// 侧栏是否钉住（决定图钉按钮的选中态）。
+    pub pinned: bool,
+    /// 钉住 / 取消钉住回调；`None` 时不渲染图钉按钮。
+    pub on_pin: Option<ClickHandler>,
+    /// 打开全局搜索（命令面板）回调；`None` 时不渲染搜索按钮。
+    pub on_search: Option<ClickHandler>,
+    /// 新建会话回调；`None` 时不渲染新建按钮。
+    pub on_new: Option<ClickHandler>,
     /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
     pub drag_state: Rc<Cell<bool>>,
 }
@@ -102,6 +112,36 @@ impl RenderOnce for SidebarTitleBar {
             self.on_forward,
         );
 
+        let pin_button = self.on_pin.map(|handler| {
+            Button::new("sidebar-pin")
+                .ghost()
+                .small()
+                .selected(self.pinned)
+                .icon(Icon::new(IconName::Pin).size_4())
+                .tooltip(if self.pinned {
+                    "取消钉住侧栏"
+                } else {
+                    "钉住侧栏"
+                })
+                .on_click(move |event, window, cx| handler(event, window, cx))
+        });
+        let search_button = self.on_search.map(|handler| {
+            Button::new("sidebar-search")
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::Search).size_4())
+                .tooltip(shortcut_tooltip("搜索", "open-command-palette"))
+                .on_click(move |event, window, cx| handler(event, window, cx))
+        });
+        let new_button = self.on_new.map(|handler| {
+            Button::new("sidebar-new")
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::SquarePen).size_4())
+                .tooltip(shortcut_tooltip("新建会话", "new-workbench-session"))
+                .on_click(move |event, window, cx| handler(event, window, cx))
+        });
+
         h_flex()
             .id("sidebar-titlebar")
             .h(TITLEBAR_HEIGHT)
@@ -119,14 +159,32 @@ impl RenderOnce for SidebarTitleBar {
                     .tooltip(toggle_tooltip)
                     .on_click(move |event, window, cx| (self.on_toggle)(event, window, cx)),
             )
+            .child(back_button)
+            .child(forward_button)
+            .when_some(pin_button, |this, button| this.child(button))
+            .when_some(search_button, |this, button| this.child(button))
             // 顶栏空白处：按住拖动整个窗口，双击执行系统标题栏双击行为。
             .child(
                 drag_area("sidebar-titlebar-drag", self.drag_state.clone())
                     .flex_1()
                     .h_full(),
             )
-            .child(back_button)
-            .child(forward_button)
+            .when_some(new_button, |this, button| this.child(button))
+    }
+}
+
+/// 按 `SHORTCUT_SPECS` 拼「动作（键位）」Tooltip；macOS 用符号、其他平台用
+/// 单词修饰键（Windows 显示 `Ctrl+K` / `Ctrl+Shift+N`），键位只有一份真源。
+fn shortcut_tooltip(label: &str, spec_id: &str) -> String {
+    let hint = crate::shortcuts::SHORTCUT_SPECS
+        .iter()
+        .find(|spec| spec.id == spec_id)
+        .map(|spec| crate::shortcuts::keycaps_text(&spec.keycaps(), spec.uses_mac_symbols()))
+        .unwrap_or_default();
+    if hint.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}（{hint}）")
     }
 }
 
