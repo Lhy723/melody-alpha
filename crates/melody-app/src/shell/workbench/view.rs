@@ -187,7 +187,7 @@ pub(crate) struct WorkbenchView {
     /// 上一个选中的 Agent：切走后它的胶囊要收缩回圆形。
     pub(super) previous_agent_id: Option<String>,
     /// 各会话运行状态（侧栏圆点用；比 DB 里的快照更及时）。
-    pub(super) statuses: HashMap<String, SessionStatus>,
+    pub(crate) statuses: HashMap<String, SessionStatus>,
     /// 各会话的对话流。
     pub(super) chats: HashMap<String, ChatState>,
     /// 窗口是否在前台：动效只在可见时走，失焦就停帧。
@@ -808,7 +808,7 @@ impl WorkbenchView {
         self.persist(cx);
     }
 
-    pub(super) fn select_session(
+    pub(crate) fn select_session(
         &mut self,
         workspace_id: &str,
         session_id: &str,

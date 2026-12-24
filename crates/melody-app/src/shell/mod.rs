@@ -6,6 +6,7 @@
 //! 过渡动效统一走 [`crate::motion`]：侧栏宽度是可打断插值的实时值，主路由与
 //! 侧栏模式切换用「目标键 + 切换代次」作为动画 id，普通重绘不会重播。
 
+pub mod artifacts_preview;
 pub mod icon_rail;
 pub mod pages;
 pub mod rail_menu;
@@ -63,13 +64,15 @@ use crate::shortcuts::{
 use crate::theme_bridge::ShellPalette;
 use melody_plugin_api::{UiEvent, ViewNode};
 
+use artifacts_preview::ArtifactPreview;
 use icon_rail::IconRail;
 use pages::{
-    format_usage_badge, AgentPresetChoice, ArtifactsData, ArtifactsPage, BotEntry,
-    BotLaunchHandler, BotPage, BotPageActions, BotPresetHandler, BotRemoveHandler, OverviewData,
-    OverviewPage, PageActions, RoutineIdHandler, RoutinePresetHandler, RoutineScheduleKindHandler,
-    RoutineToggleHandler, RoutinesPage, RoutinesPageActions, UsageData, UsagePage,
-    ARTIFACTS_MAX_ENTRIES,
+    format_usage_badge, map_session_board, AgentPresetChoice, ArtifactOpenHandler, ArtifactsData,
+    ArtifactsPage, BoardResumeHandler, BotEntry, BotLaunchHandler, BotPage, BotPageActions,
+    BotPresetHandler, BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutineIdHandler,
+    RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler, RoutinesPage,
+    RoutinesPageActions, SessionBoardData, UsageData, UsagePage, ARTIFACTS_MAX_ENTRIES,
+    SESSION_BOARD_MAX_ENTRIES,
 };
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
@@ -439,6 +442,14 @@ pub struct ShellView {
     ///
     /// 只在进入产物页 / 点「刷新」时重建：渲染路径不读文件系统。
     artifacts: ArtifactsData,
+    /// 产物页当前打开的文件预览（`None` 表示显示文件列表）。
+    ///
+    /// 只在点击文件 / 刷新时读取磁盘：渲染路径不读文件内容。
+    artifacts_preview: Option<ArtifactPreview>,
+    /// 总览页会话看板最近一次读取的快照。
+    ///
+    /// 只在进入总览页 / 点「刷新」/ 低频调度器 tick 时重建。
+    session_board: SessionBoardData,
     /// 定时任务页的本地持久化列表（`<config_root>/routines.json`）。
     routines: RoutineList,
     /// 低频调度器的 tick 计数（决定何时顺带刷新用量徽标）。
@@ -789,6 +800,8 @@ impl ShellView {
             usage: UsageData::default(),
             usage_badge,
             artifacts: ArtifactsData::default(),
+            artifacts_preview: None,
+            session_board: SessionBoardData::default(),
             routines,
             routine_tick: 1,
             _routine_task: routine_task,
@@ -812,6 +825,7 @@ impl ShellView {
             _plugin_observation: plugin_observation,
         };
         shell.sync_plugin_pages(cx);
+        shell.refresh_overview_if_visible(cx);
         shell
     }
 
@@ -1297,6 +1311,7 @@ impl ShellView {
         self.enter_route(previous);
         self.refresh_usage_if_visible(cx);
         self.refresh_artifacts_if_visible(cx);
+        self.refresh_overview_if_visible(cx);
         cx.notify();
     }
 
@@ -1311,6 +1326,13 @@ impl ShellView {
     fn refresh_artifacts_if_visible(&mut self, cx: &mut Context<Self>) {
         if self.route == ShellRoute::Artifacts {
             self.refresh_artifacts(cx);
+        }
+    }
+
+    /// 进入总览页时重新读取一次会话看板；其他路由不做数据库读取。
+    fn refresh_overview_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.route == ShellRoute::Overview {
+            self.refresh_session_board(cx);
         }
     }
 
@@ -1344,6 +1366,9 @@ impl ShellView {
         self.routine_tick = self.routine_tick.wrapping_add(1);
         if plan.refresh_usage_badge {
             self.refresh_usage_badge(cx);
+        }
+        if self.route == ShellRoute::Overview {
+            self.refresh_session_board(cx);
         }
         if plan.due.is_empty() {
             return;
@@ -1404,7 +1429,74 @@ impl ShellView {
             )
         };
         self.artifacts = read_artifacts_snapshot(&config_root, active_workspace_id.as_deref());
+        self.reload_artifacts_preview();
         cx.notify();
+    }
+
+    /// 刷新后重读当前预览：文件还在列表里就重读内容，否则关闭预览。
+    fn reload_artifacts_preview(&mut self) {
+        let Some(preview) = self.artifacts_preview.as_ref() else {
+            return;
+        };
+        let relative_path = preview.relative_path.clone();
+        let Some(root) = self.artifacts.workspace_path.as_deref() else {
+            self.artifacts_preview = None;
+            return;
+        };
+        if !self
+            .artifacts
+            .entries
+            .iter()
+            .any(|entry| entry.relative_path == relative_path)
+        {
+            self.artifacts_preview = None;
+            return;
+        }
+        self.artifacts_preview = Some(ArtifactPreview {
+            relative_path: relative_path.clone(),
+            content: artifacts_preview::load_preview(Path::new(root), &relative_path),
+        });
+    }
+
+    /// 点击产物文件：读取内容并打开预览（不伪造内容，失败也如实展示）。
+    fn open_artifact_preview(&mut self, relative_path: String, cx: &mut Context<Self>) {
+        let Some(root) = self.artifacts.workspace_path.clone() else {
+            return;
+        };
+        let content = artifacts_preview::load_preview(Path::new(&root), &relative_path);
+        self.artifacts_preview = Some(ArtifactPreview {
+            relative_path,
+            content,
+        });
+        cx.notify();
+    }
+
+    /// 关闭产物预览，回到文件列表。
+    fn close_artifact_preview(&mut self, cx: &mut Context<Self>) {
+        if self.artifacts_preview.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 重新读取工作台会话与实时状态，刷新总览页的会话看板。
+    fn refresh_session_board(&mut self, cx: &mut Context<Self>) {
+        let config_root = self.app_state.read(cx).config_root();
+        let live_statuses = self.workbench_view.read(cx).statuses.clone();
+        self.session_board = read_session_board_snapshot(&config_root, &live_statuses);
+        cx.notify();
+    }
+
+    /// 从会话看板切换 / 继续某个会话：进入工作台并选中它。
+    fn resume_board_session(
+        &mut self,
+        workspace_id: String,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Workbench, cx);
+        self.workbench_view.update(cx, |view, cx| {
+            view.select_session(&workspace_id, &session_id, cx);
+        });
     }
 
     /// 把定时任务列表写回 `<config_root>/routines.json`。
@@ -1609,6 +1701,7 @@ impl ShellView {
         self.enter_route(previous);
         self.refresh_usage_if_visible(cx);
         self.refresh_artifacts_if_visible(cx);
+        self.refresh_overview_if_visible(cx);
         cx.notify();
     }
 
@@ -1622,6 +1715,7 @@ impl ShellView {
         self.enter_route(previous);
         self.refresh_usage_if_visible(cx);
         self.refresh_artifacts_if_visible(cx);
+        self.refresh_overview_if_visible(cx);
         cx.notify();
     }
 
@@ -1938,27 +2032,37 @@ impl ShellView {
                 let state = self.app_state.read(cx);
                 let config = state.config_snapshot();
                 let actions = page_actions_from(&dispatch);
+                let weak = cx.weak_entity();
                 OverviewPage {
                     data: OverviewData {
                         enabled_plugins: self.plugin_center.read(cx).enabled_summaries(cx).len(),
                         agents: state.agent_catalog().len(),
                         workspace: config.workbench.active_workspace_id.clone(),
                         session: config.workbench.active_session_id.clone(),
+                        board: self.session_board.clone(),
                     },
                     actions,
+                    on_refresh_board: session_board_refresh_handler(weak.clone()),
+                    on_resume_session: session_board_resume_handler(weak),
                     palette: ShellPalette::new(cx, state.appearance()),
                     motion_enabled,
                 }
                 .into_any_element()
             }
-            ShellRoute::Artifacts => ArtifactsPage {
-                data: self.artifacts.clone(),
-                actions: page_actions_from(&dispatch),
-                on_refresh: artifacts_refresh_handler(cx.weak_entity()),
-                palette: ShellPalette::new(cx, self.app_state.read(cx).appearance()),
-                motion_enabled,
+            ShellRoute::Artifacts => {
+                let weak = cx.weak_entity();
+                ArtifactsPage {
+                    data: self.artifacts.clone(),
+                    actions: page_actions_from(&dispatch),
+                    on_refresh: artifacts_refresh_handler(weak.clone()),
+                    preview: self.artifacts_preview.clone(),
+                    on_open: artifact_open_handler(weak.clone()),
+                    on_close_preview: artifact_close_handler(weak),
+                    palette: ShellPalette::new(cx, self.app_state.read(cx).appearance()),
+                    motion_enabled,
+                }
+                .into_any_element()
             }
-            .into_any_element(),
             ShellRoute::Routines => {
                 let state = self.app_state.read(cx);
                 let weak = cx.weak_entity();
@@ -2595,6 +2699,38 @@ fn artifacts_refresh_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHan
     })
 }
 
+/// 产物页点击文件：读取内容并打开预览。
+fn artifact_open_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ArtifactOpenHandler {
+    Rc::new(move |_event, _window, cx, relative_path| {
+        let _ = shell.update(cx, |view, cx| {
+            view.open_artifact_preview(relative_path, cx);
+        });
+    })
+}
+
+/// 产物页关闭预览 / 返回列表。
+fn artifact_close_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, _window, cx| {
+        let _ = shell.update(cx, |view, cx| view.close_artifact_preview(cx));
+    })
+}
+
+/// 会话看板的「刷新」：重新读取工作台会话与实时状态。
+fn session_board_refresh_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, _window, cx| {
+        let _ = shell.update(cx, |view, cx| view.refresh_session_board(cx));
+    })
+}
+
+/// 会话看板点击会话：在工作台切换并继续。
+fn session_board_resume_handler(shell: gpui_kit::WeakEntity<ShellView>) -> BoardResumeHandler {
+    Rc::new(move |_event, _window, cx, workspace_id, session_id| {
+        let _ = shell.update(cx, |view, cx| {
+            view.resume_board_session(workspace_id, session_id, cx);
+        });
+    })
+}
+
 /// 定时任务表单的「保存」。
 fn routine_save_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
     Rc::new(move |_event, window, cx| {
@@ -2809,6 +2945,62 @@ fn read_artifacts_snapshot(config_root: &Path, active_workspace_id: Option<&str>
     }
 }
 
+/// 读取工作台 SQLite 的会话看板快照。
+///
+/// 只读查询（不跑 migrate）；工作台数据库还没创建时返回空看板，读取失败时
+/// 返回中文错误状态，不伪造会话。状态优先取工作台内存里的实时状态。
+fn read_session_board_snapshot(
+    config_root: &Path,
+    live_statuses: &HashMap<String, agents_db::SessionStatus>,
+) -> SessionBoardData {
+    let loaded_at_ms = agents_db::now_ms();
+    let path = config_root.join("workbench").join("workbench.db");
+    if !path.exists() {
+        return SessionBoardData {
+            loaded_at_ms,
+            ..SessionBoardData::default()
+        };
+    }
+    let result =
+        (|| -> agents_db::DbResult<(Vec<agents_db::Workspace>, Vec<agents_db::Session>)> {
+            // 只读查询：迁移由 WorkbenchStore::open / 引擎启动负责，这里再跑一次
+            // migrate 会和引擎线程的 open_db 并发抢写锁。
+            let db = agents_db::Db::open(&path)?;
+            let workspaces = agents_db::WorkspaceRepo::new(db.clone()).list(0, 500)?;
+            let sessions = agents_db::SessionRepo::new(db).list(0, 500)?;
+            Ok((workspaces, sessions))
+        })();
+    match result {
+        Ok((workspaces, sessions)) => {
+            let truncated = sessions
+                .iter()
+                .filter(|session| session.parent_session_id.is_none())
+                .count()
+                > SESSION_BOARD_MAX_ENTRIES;
+            let sessions = map_session_board(
+                &workspaces,
+                &sessions,
+                live_statuses,
+                SESSION_BOARD_MAX_ENTRIES,
+            );
+            SessionBoardData {
+                sessions,
+                truncated,
+                loaded_at_ms,
+                error: None,
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "读取会话看板失败");
+            SessionBoardData {
+                loaded_at_ms,
+                error: Some(format!("无法读取工作台会话：{error}")),
+                ..SessionBoardData::default()
+            }
+        }
+    }
+}
+
 /// 打开工作台数据库里的 token 用量仓储。
 ///
 /// 工作台数据库固定在 `<config_root>/workbench/workbench.db`（与
@@ -2913,8 +3105,8 @@ mod tests {
     };
 
     use super::{
-        fallback_route_for, sidebar_content_opacity, start_route_for, MotionGenerations,
-        ShellRoute, SidebarRouteWidth,
+        fallback_route_for, read_session_board_snapshot, sidebar_content_opacity, start_route_for,
+        MotionGenerations, ShellRoute, SidebarRouteWidth,
     };
     use crate::plugins::pages::PluginSummary;
     use crate::theme_bridge::ShellPalette;
@@ -3677,5 +3869,49 @@ mod tests {
             !production.contains("on_rail_menu_escape"),
             "不能回退到 Escape 动作（菜单不抢焦点时永不触发）"
         );
+    }
+
+    #[test]
+    fn session_board_snapshot_reads_real_db_and_live_statuses(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let missing = read_session_board_snapshot(dir.path(), &std::collections::HashMap::new());
+        assert!(
+            missing.error.is_none(),
+            "数据库还没创建时是空看板，不是错误"
+        );
+        assert!(missing.sessions.is_empty());
+        assert!(missing.loaded_at_ms > 0);
+
+        let workbench_dir = dir.path().join("workbench");
+        std::fs::create_dir_all(&workbench_dir)?;
+        let db = agents_db::Db::open(&workbench_dir.join("workbench.db"))?;
+        db.migrate()?;
+        let mut workspace = agents_db::Workspace::new("melody", "/tmp/melody");
+        workspace.id = "ws-1".to_string();
+        agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        let mut session = agents_db::Session::new("ws-1", "claude-code", "实现会话看板");
+        session.id = "s-1".to_string();
+        session.updated_at = 1_700_000_000_000;
+        agents_db::SessionRepo::new(db.clone()).insert(&session)?;
+        let mut child = agents_db::Session::new("ws-1", "claude-code", "子会话");
+        child.id = "s-child".to_string();
+        child.parent_session_id = Some("s-1".to_string());
+        agents_db::SessionRepo::new(db).insert(&child)?;
+
+        let mut live = std::collections::HashMap::new();
+        live.insert("s-1".to_string(), agents_db::SessionStatus::Running);
+        let snapshot = read_session_board_snapshot(dir.path(), &live);
+        assert!(snapshot.error.is_none());
+        assert_eq!(snapshot.sessions.len(), 1, "委托子会话不进入看板");
+        assert_eq!(snapshot.sessions[0].session_id, "s-1");
+        assert_eq!(snapshot.sessions[0].workspace_name, "melody");
+        assert_eq!(
+            snapshot.sessions[0].status,
+            agents_db::SessionStatus::Running,
+            "实时状态覆盖落库快照"
+        );
+        assert!(!snapshot.truncated);
+        Ok(())
     }
 }
