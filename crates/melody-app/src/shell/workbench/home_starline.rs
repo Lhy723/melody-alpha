@@ -206,8 +206,10 @@ fn particle_frame(
     delta: f32,
 ) -> (f32, f32, Pixels, f32) {
     if has_delay && animation_ix == 0 {
+        // 等待帧保持非零尺寸：SVG 图标在 0px 尺寸下会被 gpui 的 svg_renderer 拒绝
+        // （"can't render at a zero size"），靠透明度 0 隐藏即可。
         let (dx, dy) = particle_offset(p, 0.0);
-        (dx, dy, px(0.0), 0.0)
+        (dx, dy, px(particle_size(p, 0.0)), 0.0)
     } else {
         let travelled = fly_easing(delta);
         let (dx, dy) = particle_offset(p, travelled);
@@ -320,7 +322,10 @@ mod tests {
         let delayed = particle(1);
         assert!(delayed.delay_ms > 0);
         let (_, _, size, opacity) = particle_frame(&delayed, true, 0, 0.5);
-        assert!(size.as_f32().abs() < f32::EPSILON, "等待段尺寸为 0");
+        assert!(
+            (size.as_f32() - delayed.size * 0.5).abs() < 1e-4,
+            "等待段保持非零起始尺寸，避免 SVG 零尺寸渲染报错"
+        );
         assert!(opacity.abs() < f32::EPSILON, "等待段完全透明");
         let (_, _, size, opacity) = particle_frame(&delayed, true, 1, 0.0);
         assert!((size.as_f32() - delayed.size * 0.5).abs() < 1e-4);
