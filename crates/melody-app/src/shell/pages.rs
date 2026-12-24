@@ -3,9 +3,12 @@
 //! 这里只呈现宿主真实持有的配置与工作台状态；没有数据源的能力给出明确的
 //! 中文空状态与回到工作台的入口，不塞假统计或伪造的用量数字。
 
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Icon, IconName, Sizable as _,
+    h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -21,7 +24,7 @@ pub struct OverviewData {
     pub enabled_plugins: usize,
     /// Agent 目录条目数。
     pub agents: usize,
-    /// 上次选中的工作区名（`None` 表示还没有工作区）。
+    /// 上次选中的工作区 id（`None` 表示还没有工作区）。
     pub workspace: Option<String>,
     /// 上次选中的会话 id（`None` 表示当前没有活跃会话）。
     pub session: Option<String>,
@@ -64,17 +67,21 @@ pub struct PageActions {
 }
 
 /// 页面骨架：标题 + 副标题 + 可选右侧徽标 + 可滚动正文。
+#[allow(clippy::too_many_arguments)]
 fn page_frame(
     key: &'static str,
     title: &str,
     subtitle: &str,
     badge: Option<String>,
     palette: &ShellPalette,
+    selection: Hsla,
     motion_enabled: bool,
     body: AnyElement,
 ) -> AnyElement {
     let content = v_flex()
-        .id(("kettu-page", key))
+        .id(ElementId::Name(SharedString::from(format!(
+            "kettu-page-{key}"
+        ))))
         .size_full()
         .overflow_y_scroll()
         .px(px(28.))
@@ -101,7 +108,7 @@ fn page_frame(
                                     .px(px(8.))
                                     .py(px(2.))
                                     .rounded_full()
-                                    .bg(palette.sidebar_selection.alpha(0.8))
+                                    .bg(selection.alpha(0.8))
                                     .text_xs()
                                     .child(badge),
                             )
@@ -124,14 +131,20 @@ fn page_frame(
 }
 
 /// 带真实数据的概览卡片。
-fn stat_card(title: &str, value: &str, hint: &str, palette: &ShellPalette) -> AnyElement {
+fn stat_card(
+    title: &str,
+    value: &str,
+    hint: &str,
+    palette: &ShellPalette,
+    selection: Hsla,
+) -> AnyElement {
     v_flex()
         .flex_1()
         .min_w(px(150.))
         .gap(px(6.))
         .p(px(14.))
         .rounded(px(10.))
-        .bg(palette.sidebar_selection.alpha(0.55))
+        .bg(selection.alpha(0.55))
         .border_1()
         .border_color(palette.muted_text.alpha(0.14))
         .child(
@@ -140,7 +153,12 @@ fn stat_card(title: &str, value: &str, hint: &str, palette: &ShellPalette) -> An
                 .text_color(palette.muted_text)
                 .child(title.to_string()),
         )
-        .child(div().text_size(px(20.)).font_semibold().child(value.to_string()))
+        .child(
+            div()
+                .text_size(px(20.))
+                .font_semibold()
+                .child(value.to_string()),
+        )
         .child(
             div()
                 .text_xs()
@@ -165,7 +183,7 @@ fn empty_state(
         .justify_center()
         .gap(px(10.))
         .child(Icon::new(icon).size_8().text_color(palette.muted_text))
-        .child(div().text_base().font_semibold().child(title.to_string()))
+        .child(div().text_sm().font_semibold().child(title.to_string()))
         .child(
             div()
                 .text_sm()
@@ -195,8 +213,9 @@ pub struct OverviewPage {
 }
 
 impl RenderOnce for OverviewPage {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = self.palette.clone();
+        let selection = cx.theme().sidebar_accent;
         let cards = v_flex()
             .w_full()
             .gap(px(14.))
@@ -209,12 +228,14 @@ impl RenderOnce for OverviewPage {
                         self.data.workspace.as_deref().unwrap_or("未选择"),
                         "当前上下文目录",
                         &palette,
+                        selection,
                     ))
                     .child(stat_card(
                         "活跃会话",
                         self.data.session.as_deref().unwrap_or("无"),
                         "工作台 SQLite 中记录的会话",
                         &palette,
+                        selection,
                     )),
             )
             .child(
@@ -226,12 +247,14 @@ impl RenderOnce for OverviewPage {
                         &self.data.enabled_plugins.to_string(),
                         "来自插件中心",
                         &palette,
+                        selection,
                     ))
                     .child(stat_card(
                         "可用 Agent",
                         &self.data.agents.to_string(),
                         "内置与自定义 ACP Agent",
                         &palette,
+                        selection,
                     )),
             );
         let new_session = self.actions.on_new_session.clone();
@@ -261,8 +284,14 @@ impl RenderOnce for OverviewPage {
             "本机工作台与扩展的运行状态",
             None,
             &palette,
+            selection,
             self.motion_enabled,
-            v_flex().w_full().gap(px(18.)).child(cards).child(actions).into_any_element(),
+            v_flex()
+                .w_full()
+                .gap(px(18.))
+                .child(cards)
+                .child(actions)
+                .into_any_element(),
         )
     }
 }
@@ -276,13 +305,15 @@ pub struct ArtifactsPage {
 }
 
 impl RenderOnce for ArtifactsPage {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let selection = cx.theme().sidebar_accent;
         page_frame(
             "artifacts",
             "产物",
             "会话生成的文件与交付物",
             None,
             &self.palette,
+            selection,
             self.motion_enabled,
             empty_state(
                 IconName::Files,
@@ -304,13 +335,15 @@ pub struct RoutinesPage {
 }
 
 impl RenderOnce for RoutinesPage {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let selection = cx.theme().sidebar_accent;
         page_frame(
             "routines",
             "定时任务",
             "循环与预约运行的任务",
             None,
             &self.palette,
+            selection,
             self.motion_enabled,
             empty_state(
                 IconName::CalendarClock,
@@ -332,8 +365,9 @@ pub struct UsagePage {
 }
 
 impl RenderOnce for UsagePage {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = self.palette.clone();
+        let selection = cx.theme().sidebar_accent;
         let cards = v_flex()
             .w_full()
             .gap(px(10.))
@@ -346,12 +380,14 @@ impl RenderOnce for UsagePage {
                         &self.data.enabled_plugins.to_string(),
                         "本地插件清单",
                         &palette,
+                        selection,
                     ))
                     .child(stat_card(
                         "可用 Agent",
                         &self.data.agents.to_string(),
                         "本地 Agent 目录",
                         &palette,
+                        selection,
                     )),
             )
             .child(
@@ -363,6 +399,7 @@ impl RenderOnce for UsagePage {
                         &format!("{} px", self.data.sidebar_width),
                         "可在外观设置里调整",
                         &palette,
+                        selection,
                     ))
                     .child(stat_card(
                         "外观模式",
@@ -373,6 +410,7 @@ impl RenderOnce for UsagePage {
                             "动态效果已开启"
                         },
                         &palette,
+                        selection,
                     )),
             );
         let note = div()
@@ -387,8 +425,14 @@ impl RenderOnce for UsagePage {
             "本机配置与服务概览",
             None,
             &palette,
+            selection,
             self.motion_enabled,
-            v_flex().w_full().gap(px(16.)).child(cards).child(note).into_any_element(),
+            v_flex()
+                .w_full()
+                .gap(px(16.))
+                .child(cards)
+                .child(note)
+                .into_any_element(),
         )
     }
 }
@@ -403,8 +447,9 @@ pub struct BotPage {
 }
 
 impl RenderOnce for BotPage {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = self.palette.clone();
+        let selection = cx.theme().sidebar_accent;
         let body = if self.bots.is_empty() {
             empty_state(
                 IconName::Bot,
@@ -426,9 +471,16 @@ impl RenderOnce for BotPage {
                         .gap(px(8.))
                         .p(px(10.))
                         .rounded(px(8.))
-                        .bg(palette.sidebar_selection.alpha(0.55))
+                        .bg(selection.alpha(0.55))
                         .child(Icon::new(IconName::Bot).size_4())
-                        .child(div().flex_1().min_w_0().truncate().text_sm().child(name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(name.clone()),
+                        )
                         .child(
                             Button::new(id)
                                 .ghost()
@@ -441,6 +493,7 @@ impl RenderOnce for BotPage {
                         ),
                 );
             }
+            let on_add = self.actions.on_add.clone();
             list.child(
                 h_flex().child(
                     Button::new("kettu-bot-page-add")
@@ -448,7 +501,7 @@ impl RenderOnce for BotPage {
                         .small()
                         .label("新增 Bot")
                         .icon(Icon::new(IconName::Plus).size_4())
-                        .on_click(self.actions.on_add.clone()),
+                        .on_click(move |event, window, cx| on_add(event, window, cx)),
                 ),
             )
             .into_any_element()
@@ -460,6 +513,7 @@ impl RenderOnce for BotPage {
             "本机 Bot 列表",
             Some(format!("{} 个", self.bots.len())),
             &palette,
+            selection,
             self.motion_enabled,
             body,
         )

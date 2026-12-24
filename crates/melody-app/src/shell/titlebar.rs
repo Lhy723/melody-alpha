@@ -5,9 +5,10 @@
 
 use std::{cell::Cell, rc::Rc};
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    h_flex, Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
+    h_flex, Disableable as _, Icon, InteractiveElementExt as _, Selectable as _, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;

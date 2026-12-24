@@ -78,6 +78,13 @@ impl RailEntry {
             ShellRoute::Settings => (IconName::Settings, "settings", "设置"),
             ShellRoute::Plugin(_) => (IconName::Puzzle, "puzzle", "插件"),
             ShellRoute::Workbench => (IconName::Bot, "bot", "工作台"),
+            // Kettu 导航页不占 Icon Rail 入口（只由工作台侧栏进入），这里
+            // 仅补齐穷尽匹配，保持 `RailEntry::builtin` 的契约。
+            ShellRoute::Overview => (IconName::LayoutDashboard, "overview", "总览"),
+            ShellRoute::Artifacts => (IconName::Package, "artifacts", "产物"),
+            ShellRoute::Routines => (IconName::CalendarClock, "routines", "定时任务"),
+            ShellRoute::Usage => (IconName::ChartPie, "usage", "用量"),
+            ShellRoute::Bot => (IconName::Bot, "bot", "Bot"),
         };
         Self {
             route: route.clone(),

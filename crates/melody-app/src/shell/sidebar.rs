@@ -8,14 +8,14 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState},
     sidebar::{Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenuItem},
-    v_flex, Icon, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::motion::{
@@ -102,8 +102,6 @@ pub struct WorkbenchSidebarData {
     pub update_detail: String,
     /// 更新卡是否已被用户关闭。
     pub update_card_dismissed: bool,
-    /// 尚无工作区时显示 Kettu 的会话空提示。
-    pub show_session_hint: bool,
     /// 工作台原生的项目 / 会话树（由 `WorkbenchSidebar` 提供）。
     pub workbench_tree: AnyElement,
 }
@@ -147,6 +145,8 @@ pub enum SidebarAction {
     OpenUsage,
     /// 打开 Bot 页。
     OpenBot,
+    /// 打开工作台。
+    OpenWorkbench,
     /// 打开设置页。
     OpenSettings,
     /// 钉住 / 取消钉住侧栏。
@@ -206,6 +206,11 @@ impl SidebarView {
         let on_action = self.on_action.clone();
         move |event, window, cx| on_action(action.clone(), event, window, cx)
     }
+
+    /// 需要存入结构体 / 跨调用持有时，把动作升级成共享回调。
+    fn handler(&self, action: SidebarAction) -> ClickHandler {
+        Rc::new(self.dispatch(action))
+    }
 }
 
 /// 侧边栏内容段落：带标题的设置分组。
@@ -214,7 +219,7 @@ type SidebarSection = SidebarGroup<SidebarMenuItem>;
 impl RenderOnce for SidebarView {
     fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         if self.mode == SidebarMode::Workbench {
-            return self.render_workbench();
+            return self.render_workbench(cx);
         }
         let palette = self.palette.clone();
         let mut plugin_panel = self.plugin.take();
@@ -242,7 +247,8 @@ impl RenderOnce for SidebarView {
                 }
             }
             // 插件模式不使用 `Sidebar` 的分组导航：正文就是插件自己的子树。
-            SidebarMode::Plugin => {}
+            // 工作台模式已在函数开头提前返回。
+            SidebarMode::Workbench | SidebarMode::Plugin => {}
         }
 
         let header: AnyElement = match self.mode {
@@ -251,6 +257,8 @@ impl RenderOnce for SidebarView {
                 Some(panel) => render_plugin_header(panel),
                 None => div().into_any_element(),
             },
+            // 工作台模式已在函数开头提前返回。
+            SidebarMode::Workbench => div().into_any_element(),
         };
 
         let body: AnyElement = match self.mode {
@@ -275,6 +283,8 @@ impl RenderOnce for SidebarView {
                 ),
                 None => sidebar.into_any_element(),
             },
+            // 工作台模式已在函数开头提前返回。
+            SidebarMode::Workbench => div().into_any_element(),
         };
 
         v_flex()
@@ -290,10 +300,16 @@ impl RenderOnce for SidebarView {
                 on_toggle: Rc::new(self.dispatch(SidebarAction::Toggle)),
                 on_back: self.on_back.clone(),
                 on_forward: self.on_forward.clone(),
+                // 设置 / 插件侧栏不承载 Kettu 工具条：图钉 / 搜索 / 新建都不出现。
+                pinned: false,
+                on_pin: None,
+                on_search: None,
+                on_new: None,
                 drag_state: self.drag_state.clone(),
             })
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
     }
 }
 
@@ -458,27 +474,25 @@ impl SidebarView {
     }
 
     /// Kettu 风格工作台侧栏：顶栏工具条 + 导航菜单 + Bot / 项目折叠列表 + 更新卡 + 用户底栏。
-    fn render_workbench(mut self) -> AnyElement {
+    fn render_workbench(mut self, cx: &mut App) -> AnyElement {
         let Some(wb) = self.workbench.take() else {
             return div().into_any_element();
         };
         let palette = self.palette.clone();
-        let hover_fill = palette.sidebar_selection.alpha(0.55);
-        let active_fill = palette.sidebar_selection.alpha(0.95);
+        // 悬停 / 选中填充统一取组件主题的中性侧栏高亮色，和设置侧栏同源。
+        let selection = cx.theme().sidebar_accent;
+        let hover_fill = selection.alpha(0.55);
+        let active_fill = selection.alpha(0.95);
         let hairline = palette.muted_text.alpha(0.14);
 
-        let on_pin = wb
-            .pinned
-            .then(|| self.dispatch(SidebarAction::TogglePin));
-        let on_search = Some(self.dispatch(SidebarAction::OpenSearch));
-        let on_new = Some(self.dispatch(SidebarAction::NewSession));
+        let on_pin = Some(self.handler(SidebarAction::TogglePin));
+        let on_search = Some(self.handler(SidebarAction::OpenSearch));
+        let on_new = Some(self.handler(SidebarAction::NewSession));
 
         let new_shortcut = crate::shortcuts::SHORTCUT_SPECS
             .iter()
             .find(|spec| spec.action == crate::shortcuts::ShortcutAction::NewWorkbenchSession)
-            .map(|spec| {
-                crate::shortcuts::keycaps_text(&spec.keycaps(), spec.uses_mac_symbols())
-            })
+            .map(|spec| crate::shortcuts::keycaps_text(&spec.keycaps(), spec.uses_mac_symbols()))
             .unwrap_or_default();
 
         let mut nav = v_flex()
@@ -488,24 +502,32 @@ impl SidebarView {
             .px(px(10.))
             .pt(px(4.))
             .pb(px(10.))
-            .child(self.workbench_nav_row(
-                "kettu-nav-new-session",
-                "新建会话",
-                IconName::SquarePen,
-                wb.active == WorkbenchNav::NewSession,
-                active_fill,
-                hover_fill,
-                Some(
-                    div()
-                        .text_xs()
-                        .text_color(palette.muted_text)
-                        .child(new_shortcut)
-                        .into_any_element(),
+            .child(
+                self.workbench_nav_row(
+                    "kettu-nav-new-session",
+                    "新建会话",
+                    IconName::SquarePen,
+                    wb.active == WorkbenchNav::NewSession,
+                    active_fill,
+                    hover_fill,
+                    Some(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted_text)
+                            .child(new_shortcut)
+                            .into_any_element(),
+                    ),
+                    self.handler(SidebarAction::NewSession),
                 ),
-                self.dispatch(SidebarAction::NewSession),
-            ));
+            );
 
-        let items: [(WorkbenchNav, &str, IconName, SidebarAction, Option<AnyElement>); 6] = [
+        let items: [(
+            WorkbenchNav,
+            &str,
+            IconName,
+            SidebarAction,
+            Option<AnyElement>,
+        ); 6] = [
             (
                 WorkbenchNav::Overview,
                 "总览",
@@ -564,7 +586,7 @@ impl SidebarView {
                 active_fill,
                 hover_fill,
                 end,
-                self.dispatch(action),
+                self.handler(action),
             ));
         }
         let nav = nav.child(div().h(px(1.)).w_full().bg(hairline));
@@ -626,18 +648,9 @@ impl SidebarView {
             .into_any_element()
         };
 
-        let mut projects_body = v_flex().w_full().gap(px(2.));
-        if wb.show_session_hint {
-            projects_body = projects_body.child(
-                div()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_xs()
-                    .text_color(palette.muted_text)
-                    .child("会话会显示在这里。"),
-            );
-        }
-        projects_body = projects_body.child(wb.workbench_tree);
+        // 项目 / 会话列表直接复用工作台原生树：它自带「还没有工作区」的真实
+        // 空状态，这里不再叠加第二层提示。
+        let projects_body = v_flex().w_full().gap(px(2.)).child(wb.workbench_tree);
 
         let list = v_flex()
             .id("kettu-sidebar-list")
@@ -653,7 +666,7 @@ impl SidebarView {
                 wb.bots_mounted,
                 wb.bots_progress,
                 wb.bots_expanded,
-                Some(self.dispatch(SidebarAction::ToggleBots)),
+                Some(self.handler(SidebarAction::ToggleBots)),
                 bots_body,
             ))
             .child(self.workbench_fold_section(
@@ -662,7 +675,7 @@ impl SidebarView {
                 wb.projects_mounted,
                 wb.projects_progress,
                 wb.projects_expanded,
-                Some(self.dispatch(SidebarAction::ToggleProjects)),
+                Some(self.handler(SidebarAction::ToggleProjects)),
                 projects_body.into_any_element(),
             ));
 
@@ -701,7 +714,7 @@ impl SidebarView {
                     .p(px(10.))
                     .gap(px(8.))
                     .rounded(px(10.))
-                    .bg(palette.sidebar_selection.alpha(0.7))
+                    .bg(selection.alpha(0.7))
                     .border_1()
                     .border_color(hairline)
                     .child(
@@ -728,9 +741,7 @@ impl SidebarView {
                                     .xsmall()
                                     .icon(Icon::new(IconName::X).size_3())
                                     .tooltip("关闭更新提示")
-                                    .on_click(move |event, window, cx| {
-                                        dismiss(event, window, cx)
-                                    }),
+                                    .on_click(move |event, window, cx| dismiss(event, window, cx)),
                             ),
                     )
                     .child(
@@ -746,9 +757,7 @@ impl SidebarView {
                             .w_full()
                             .small()
                             .label("全部更新")
-                            .on_click(move |event, window, cx| {
-                                open_updates(event, window, cx)
-                            }),
+                            .on_click(move |event, window, cx| open_updates(event, window, cx)),
                     )
                     .into_any_element(),
             );
@@ -775,7 +784,7 @@ impl SidebarView {
                         .flex_shrink_0()
                         .size(px(22.))
                         .rounded_full()
-                        .bg(palette.sidebar_selection.alpha(0.9))
+                        .bg(selection.alpha(0.9))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -850,23 +859,15 @@ impl SidebarView {
             row = row.child(animated_fade_overlay(
                 transition_id("kettu-nav-active", id, 0),
                 self.motion_enabled,
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(7.))
-                    .bg(active_fill),
+                div().absolute().inset_0().rounded(px(7.)).bg(active_fill),
             ));
         }
         row = row
-            .child(
-                Icon::new(icon)
-                    .size_4()
-                    .text_color(if active {
-                        self.palette.text
-                    } else {
-                        self.palette.text.alpha(0.88)
-                    }),
-            )
+            .child(Icon::new(icon).size_4().text_color(if active {
+                self.palette.text
+            } else {
+                self.palette.text.alpha(0.88)
+            }))
             .child(
                 div()
                     .flex_1()
@@ -897,8 +898,10 @@ impl SidebarView {
         } else {
             IconName::ChevronRight
         };
+        let head_id = ElementId::Name(SharedString::from(format!("{id}-head")));
+        let body_id = ElementId::Name(SharedString::from(format!("{id}-body")));
         let mut head = h_flex()
-            .id((id, "head"))
+            .id(head_id)
             .w_full()
             .items_center()
             .gap(px(4.))
@@ -917,7 +920,7 @@ impl SidebarView {
         if mounted {
             section = section.child(
                 div()
-                    .id((id, "body"))
+                    .id(body_id)
                     .w_full()
                     .opacity(presence_opacity(progress))
                     .pt(presence_offset(progress))

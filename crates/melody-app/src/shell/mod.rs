@@ -23,7 +23,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode};
+use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode, UpdateState};
 use melody_mcp_bridge::McpBridge;
 
 use crate::app_state::AppState;
@@ -54,8 +54,9 @@ use pages::{
     ArtifactsPage, BotPage, BotPageActions, BotRemoveHandler, OverviewData, OverviewPage,
     PageActions, RoutinesPage, UsageData, UsagePage,
 };
-use sidebar::{PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData};
-use titlebar::SidebarTitleBar;
+use sidebar::{
+    PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
+};
 use workbench::{WorkbenchSidebar, WorkbenchView};
 use workspace_shell::WorkspaceShell;
 
@@ -209,7 +210,11 @@ impl ShellRoute {
     pub fn sidebar_mode(&self) -> SidebarMode {
         match self {
             Self::Settings => SidebarMode::Settings,
-            Self::Workbench | Self::Overview | Self::Artifacts | Self::Routines | Self::Usage
+            Self::Workbench
+            | Self::Overview
+            | Self::Artifacts
+            | Self::Routines
+            | Self::Usage
             | Self::Bot => SidebarMode::Workbench,
             // 插件路由的侧栏内容完全由插件自己提供；宿主只保留毛玻璃容器。
             Self::PluginHub | Self::Plugin(_) => SidebarMode::Plugin,
@@ -1080,7 +1085,7 @@ impl ShellView {
     fn update_sidebar_nav(
         &mut self,
         cx: &mut Context<Self>,
-        edit: impl FnOnce(&mut melody_core::SidebarNavSettings),
+        edit: impl FnOnce(&mut melody_core::config::SidebarNavSettings),
     ) {
         let mut config = self.app_state.read(cx).config_snapshot();
         edit(&mut config.sidebar_nav);
@@ -1210,6 +1215,7 @@ impl ShellView {
             SidebarAction::OpenMarketplace => self.navigate_to(ShellRoute::PluginHub, cx),
             SidebarAction::OpenUsage => self.navigate_to(ShellRoute::Usage, cx),
             SidebarAction::OpenBot => self.navigate_to(ShellRoute::Bot, cx),
+            SidebarAction::OpenWorkbench => self.navigate_to(ShellRoute::Workbench, cx),
             SidebarAction::OpenSettings => self.navigate_to(ShellRoute::Settings, cx),
             SidebarAction::TogglePin => {
                 let next_pinned = !self.app_state.read(cx).config_snapshot().sidebar_nav.pinned;
@@ -1550,7 +1556,7 @@ impl ShellView {
                     actions: BotPageActions {
                         on_add: sidebar_click(&dispatch, SidebarAction::AddBot),
                         on_remove: bot_remove_handler(&dispatch),
-                        on_workbench: sidebar_click(&dispatch, SidebarAction::OpenOverview),
+                        on_workbench: sidebar_click(&dispatch, SidebarAction::OpenWorkbench),
                     },
                     palette: ShellPalette::new(cx, state.appearance()),
                     motion_enabled,
@@ -1826,68 +1832,80 @@ impl Render for ShellView {
                 })
             }
         });
-        let sidebar_content = if matches!(self.route, ShellRoute::Workbench) {
-            animated_enter(
-                transition_id(
-                    "sidebar-mode",
-                    &sidebar_anim_key,
-                    self.generations.sidebar_mode,
-                ),
-                motion_enabled,
-                v_flex()
-                    .id("melody-sidebar-column")
-                    .size_full()
-                    .text_color(palette.text)
-                    .child(SidebarTitleBar {
-                        collapsed,
-                        text: palette.text,
-                        on_toggle: on_toggle_sidebar.clone(),
-                        on_back,
-                        on_forward,
-                        drag_state: self.drag_state.clone(),
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(self.workbench_sidebar.clone().into_any_element()),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            animated_enter(
-                transition_id(
-                    "sidebar-mode",
-                    &sidebar_anim_key,
-                    self.generations.sidebar_mode,
-                ),
-                motion_enabled,
-                SidebarView {
-                    mode,
-                    collapsed,
-                    // 插件管理页自己也会切到插件设置子页，侧栏高亮必须读设置视图
-                    // 的当前入口，而不是壳层里那份可能过期的副本。
-                    active_settings: self.settings_view.read(cx).entry().clone(),
-                    // 设置侧栏要列出全部声明了设置项的插件（禁用状态也可以先改配置）；
-                    // Icon Rail 与 ⌘K 只列已启用的，见 `plugin_summaries`。
-                    plugins: self.plugin_center.read(cx).summaries(cx),
-                    settings_search: if mode == SidebarMode::Settings {
-                        Some(self.settings_search.clone())
-                    } else {
-                        None
-                    },
-                    plugin: plugin_sidebar,
-                    motion_enabled,
-                    palette: palette.clone(),
-                    on_action: on_sidebar_action,
-                    on_back,
-                    on_forward,
-                    drag_state: self.drag_state.clone(),
-                }
-                .into_any_element(),
-            )
+        // Kettu 侧栏的两个折叠分组：显隐走 `PresenceTransition`（固定时长，
+        // 播完即停帧），`reduce_motion` 时瞬切。
+        let nav_settings = self.app_state.read(cx).config_snapshot().sidebar_nav;
+        self.bots_presence
+            .set_open(nav_settings.bots_expanded, now, !motion_enabled);
+        self.projects_presence
+            .set_open(nav_settings.projects_expanded, now, !motion_enabled);
+        if self.bots_presence.is_running(now) || self.projects_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+
+        // 更新卡只由真实的更新状态驱动：没有可用版本时整卡不出现。
+        let (update_count, update_detail) = match crate::services::AppServices::get(cx)
+            .map(|services| services.updater.read(cx).state().clone())
+        {
+            Some(UpdateState::Available(release)) | Some(UpdateState::ReadyToRestart(release)) => {
+                (1, format!("v{} 已可安装", release.version))
+            }
+            _ => (0, String::new()),
         };
+        // 「用量」行尾的计数只放本地可核对的事实（Agent 目录条目数）。
+        let agent_count = self.app_state.read(cx).agent_catalog().len();
+
+        let workbench = (mode == SidebarMode::Workbench).then(|| WorkbenchSidebarData {
+            active: workbench_nav_for(&self.route),
+            pinned: nav_settings.pinned,
+            display_name: nav_settings.display_name.clone(),
+            usage_badge: (agent_count > 0).then(|| format!("{agent_count} Agent")),
+            bots: nav_settings.bots.clone(),
+            bots_mounted: self.bots_presence.is_mounted(now),
+            bots_progress: self.bots_presence.progress(now),
+            bots_expanded: nav_settings.bots_expanded,
+            projects_mounted: self.projects_presence.is_mounted(now),
+            projects_progress: self.projects_presence.progress(now),
+            projects_expanded: nav_settings.projects_expanded,
+            update_count,
+            update_detail,
+            update_card_dismissed: nav_settings.update_card_dismissed,
+            // 项目 / 会话列表复用工作台原生树（含它自己的真实空状态）。
+            workbench_tree: self.workbench_sidebar.clone().into_any_element(),
+        });
+
+        let sidebar_content = animated_enter(
+            transition_id(
+                "sidebar-mode",
+                &sidebar_anim_key,
+                self.generations.sidebar_mode,
+            ),
+            motion_enabled,
+            SidebarView {
+                mode,
+                collapsed,
+                // 插件管理页自己也会切到插件设置子页，侧栏高亮必须读设置视图
+                // 的当前入口，而不是壳层里那份可能过期的副本。
+                active_settings: self.settings_view.read(cx).entry().clone(),
+                // 设置侧栏要列出全部声明了设置项的插件（禁用状态也可以先改配置）；
+                // Icon Rail 与 ⌘K 只列已启用的，见 `plugin_summaries`。
+                plugins: self.plugin_center.read(cx).summaries(cx),
+                settings_search: if mode == SidebarMode::Settings {
+                    Some(self.settings_search.clone())
+                } else {
+                    None
+                },
+                plugin: plugin_sidebar,
+                workbench,
+                motion_enabled,
+                palette: palette.clone(),
+                on_action: on_sidebar_action,
+                on_back,
+                on_forward,
+                drag_state: self.drag_state.clone(),
+            }
+            .into_any_element(),
+        );
         // 内容始终按保存的完整宽度排版，只让外层容器变窄并被裁切：这样
         // 侧栏内部不会每帧重排，观感上也更像“抽屉”而不是“压扁”。
         let sidebar = div()
@@ -2054,9 +2072,9 @@ struct RailMenuHandlers {
 
 /// 把侧栏 / 页面动作统一派发回 `ShellView`。
 fn sidebar_dispatch(shell: gpui_kit::WeakEntity<ShellView>) -> SidebarActionHandler {
-    Rc::new(move |action, event, window, cx| {
+    Rc::new(move |action, _event, window, cx| {
         let _ = shell.update(cx, |this, cx| {
-            this.handle_sidebar_action(action, event, window, cx)
+            this.handle_sidebar_action(action, window, cx)
         });
     })
 }
@@ -2076,7 +2094,22 @@ fn bot_remove_handler(dispatch: &SidebarActionHandler) -> BotRemoveHandler {
 fn page_actions_from(dispatch: &SidebarActionHandler) -> PageActions {
     PageActions {
         on_new_session: sidebar_click(dispatch, SidebarAction::NewSession),
-        on_workbench: sidebar_click(dispatch, SidebarAction::OpenOverview),
+        on_workbench: sidebar_click(dispatch, SidebarAction::OpenWorkbench),
+    }
+}
+
+/// 当前路由在 Kettu 侧栏导航里的高亮项。
+///
+/// `市场` 复用一级「插件中心」；工作台与未知路由都落到首行「新建会话」。
+fn workbench_nav_for(route: &ShellRoute) -> WorkbenchNav {
+    match route {
+        ShellRoute::Overview => WorkbenchNav::Overview,
+        ShellRoute::Artifacts => WorkbenchNav::Artifacts,
+        ShellRoute::Routines => WorkbenchNav::Routines,
+        ShellRoute::Usage => WorkbenchNav::Usage,
+        ShellRoute::Bot => WorkbenchNav::Bot,
+        ShellRoute::PluginHub => WorkbenchNav::Marketplace,
+        _ => WorkbenchNav::NewSession,
     }
 }
 
