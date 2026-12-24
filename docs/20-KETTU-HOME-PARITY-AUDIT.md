@@ -2,7 +2,7 @@
 
 > 基准：用户提供的截图（我方 Workbench 对话页 / Kettu 新建会话主页）与只读参考检出 `/tmp/kettu-ref`。
 > 目标：给出 Kettu 主页与侧栏的组件清单、全量动效参数、以及与我方 `melody-app` GPUI 实现的逐项映射。
-> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `048a827`，M2–M18），只记录已合入 `main` 的行为，并列出仍未落地的差距。
+> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `aa9f517`，M2–M24），只记录已合入 `main` 的行为，并列出仍未落地的差距。
 
 ## 0. 结论摘要
 
@@ -99,7 +99,7 @@
 
 ## 4. 与我方 GPUI 组件的映射
 
-> 本节行号为 M1 调研时的基线；M2–M18 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
+> 本节行号为 M1 调研时的基线；M2–M24 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，外部会话导入在 `shell/workbench/import.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，MCP 服务器设置在 `settings/mcp_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
 
 ### 4.1 已存在、可直接复用（无需新建基础组件）
 
@@ -186,9 +186,9 @@
 4. GPUI 无原生 CSS `blur` / `clip-path` 插值，A8/A9 以 `opacity + translate + scale` 近似是否满足预期？
    - **决策**：接受近似；`motion.rs` 以 `animated_popover`（±4px + 淡入）等原语表达。
 
-## 7. 最终实现状态（`main` @ `048a827`）
+## 7. 最终实现状态（`main` @ `aa9f517`）
 
-本节只记录已合入 `main` 的行为与代码事实；M2–M18、侧栏导航行修复与只读数据库迁移竞态修复均已合入，§7.3 列出仍未落地的差距。
+本节只记录已合入 `main` 的行为与代码事实；M2–M24、侧栏导航行修复、只读数据库迁移竞态修复与引擎启动重试均已合入，§7.3 列出仍未落地的差距。
 
 ### 7.1 已合入提交
 
@@ -210,6 +210,13 @@
 | `eb7684f`（合并 `31d0811`） | M16 工作流设置页 | `crates/melody-app/src/settings/workflows_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`crates/melody-core/src/config.rs` |
 | `5031cdd` + `ea0421f`（合并 `fb01a4d`） | M17 会话分叉 / 交接 / Worktree | `crates/melody-app/src/shell/workbench/handoff.rs`、`chat.rs`、`view.rs`、`mod.rs` |
 | `ba56450`（合并 `048a827`） | M18 产物预览 / 会话看板 | `crates/melody-app/src/shell/artifacts_preview.rs`、`shell/pages.rs`、`shell/mod.rs`、`workbench/view.rs` |
+| `2a1ca94`（合并 `a1f877e`） | M20 命令面板工作流与页面命令 | `crates/melody-app/src/command_palette.rs`、`shell/mod.rs` |
+| `6b3f29f`（合并 `69434ce`） | M21 MCP 服务器设置页与引擎注入 | `crates/melody-app/src/settings/mcp_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`shell/workbench/view.rs`、`crates/melody-core/src/config.rs`、`crates/melody-engine/src/engine.rs`、`runtime.rs`、`types.rs` |
+| `ed400f1`（合并 `38bc9af`） | M22 外部 Agent 会话导入 | `crates/melody-app/src/shell/workbench/import.rs`、`workbench/store.rs`、`workbench/view.rs`、`workbench/mod.rs`、`crates/melody-app/Cargo.toml` |
+| `26421c8`（合并 `d5aee40`） | M23 命令面板 MCP 命令与 `SettingsEntry::ALL` 12 | `crates/melody-app/src/command_palette.rs`、`settings/mod.rs`、`shell/mod.rs` |
+| `1b7e72b`（合并 `9f45118`，含 `65480d8`、`dbf75d5`） | M24 引擎运行中插话与原生分叉 | `crates/melody-engine/src/engine.rs`、`types.rs`、`bin/fake_agent.rs`、`tests/engine_flow.rs` |
+| `aa9f517` | 工作台处理插话 / 分叉结果通知 | `crates/melody-app/src/shell/workbench/view.rs` |
+| `9022b62` | 引擎启动数据库打开 / 迁移重试 | `crates/melody-engine/src/runtime.rs`、`crates/melody-app/src/shell/workbench/view.rs` |
 
 M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
@@ -277,11 +284,14 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | Composer 菜单 morph / 菜单滑行填充 / 勾选 pop / 模型权限切换浮现 | 部分合入 | 模型菜单自定义开合（160ms `PresenceTransition` 淡入 + 6px 落位 + 宽度 94%→100%，关闭保留到渐出播完再卸载）与菜单项 18ms 错峰已合入；选项胶囊切换 200ms `ease_out_quint` 淡入 + 3px 上浮已合入（按模型 / 模式 / 思考强度独立代次）；模式 / 思考强度菜单仍用 gpui-component `PopupMenu`（开合 morph 由组件负责）；菜单内滑行填充与勾选 pop 未做 |
 | 分段控件 200ms 滑块；`attention` 650ms 脉冲 | 部分合入 | 「对话 / 工作流」滑块 160ms `ease_out`（非 Kettu 的 200ms `--ui-segc-ease`）；首页输入框重新获得焦点时 650ms 焦点环脉冲已合入（`pulse_opacity`，描边 0.55→1.0→0.55，M5） |
 | 会话行 Undo 恢复 / QUIET 退出 / 定位脉冲 950ms / 拖拽排序 250ms | 部分合入 | 导航项切换 950ms 定位脉冲已合入（首帧不播、仅激活项变化时起跑，M6）；会话行 Undo / 退出 / 拖拽排序未做（项目 / 会话列表复用原工作台树） |
-| 侧栏顶栏工具与 `⌘K` | 已合入 | 折叠 / 展开、后退、前进、图钉、搜索（命令面板）、新建会话按钮与 Tooltip 键位均已合入 |
+| 侧栏顶栏工具与 `⌘K` | 已合入 | 折叠 / 展开、后退、前进、图钉、搜索（命令面板）、新建会话按钮与 Tooltip 键位均已合入；M20 / M23 起命令面板 31 条内置命令覆盖 5 个 Kettu 原生页面与全部 12 个设置子页（含工作流与 MCP 服务器），见 §7.2.18 |
 | 连接中状态点闪烁 / 状态文字微光 | 未做（按约束） | 不做常驻循环以保空闲 CPU 0.0%；`pulse_opacity` / `animated_attention_pulse` 提供有限一轮替代；状态点本身未接 |
 | StarLine / onboarding 入场 / 排队消息扇出 | 部分合入 | StarLine 有限爆开已合入（星标 560ms / 粒子 680ms 按 18ms 错峰 / 光环 620ms，`reduce_motion` 静态，纯装饰）；排队消息卡片扇出已合入（340ms `ease_out_quint` + 90ms 错峰，前 4 张动画，M5）；onboarding 入场（A5/A6）未做 |
 | 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；用量页读本地 `token_usage` 表真实聚合（今日 / 最近 7 天 / 累计 + Top Agent / 模型，空表空态、错误态、刷新，M7），侧栏用量行显示本地累计 token 徽标（M14）；产物页真实扫描活动工作区最近修改的文件（M11），M18 起可点击预览文本 / Markdown / 代码（256 KiB 上限）与常见图片（8 MiB 上限）；定时任务持久化到 `routines.json` 并由 30 秒低频调度器到期启动会话（M11 / M14）；Bot 可绑定 Agent 预设与开场提示词并启动会话（M7 / M14）；总览页新增跨工作区会话看板（实时状态 / 工作区 / 相对更新时间 / 快速继续，最多 20 条，M18）；跨主机未做 |
-| 工作流编排（主页「工作流」档位） | 已合入 | 首页工作流发起卡（选择器 + 步骤蓝图 + 人工确认徽标 + 开始运行）+ 顺序执行状态机 + 人工确认闸门 + 对话区进度条（继续 / 停止 / 关闭）；定义保存在 `config.json`，M16 起可在「设置 → 工作流」创建 / 编辑 / 删除 / 恢复内置模板 / 设为当前（首页无内联步骤编辑器，命令面板暂无入口）；步骤 `agent_preset` 仅首条提示词生效（M10 / M16，§7.2.9 / §7.2.14） |
+| 工作流编排（主页「工作流」档位） | 已合入 | 首页工作流发起卡（选择器 + 步骤蓝图 + 人工确认徽标 + 开始运行）+ 顺序执行状态机 + 人工确认闸门 + 对话区进度条（继续 / 停止 / 关闭）；定义保存在 `config.json`，M16 起可在「设置 → 工作流」创建 / 编辑 / 删除 / 恢复内置模板 / 设为当前（首页无内联步骤编辑器；M20 起命令面板提供「设置：工作流」入口）；步骤 `agent_preset` 仅首条提示词生效（M10 / M16 / M20，§7.2.9 / §7.2.14 / §7.2.18） |
+| MCP 服务器（设置页 + 引擎注入） | 已合入 | 「设置 → MCP 服务器」可增删改与启停 stdio / http / sse 服务器（最多 64 个，`melody` 保留给插件桥）；启用的条目经 `EngineCmd::SetMcpServers` 推给引擎，随 ACP `session/new` 与插件桥一起注入；无 OAuth 一键授权 / 连接测试 / 批量导入，改动只对新会话生效（M21 / M23，§7.2.19） |
+| 外部 Agent 会话导入 | 已合入 | 工作台顶栏 / 侧栏「导入会话」打开右侧 420px 面板，后台扫描本机 26 个解析器的历史（单次最多 200 文件、每条最多 2,000 条消息），按 Agent 筛选、单选导入到当前活动工作区并按 `external_path` 去重；无消息预览 / 编辑、多选或增量同步（M22，§7.2.20） |
+| 运行中插话 / 原生分叉 | 部分合入 | 引擎与 ACP 层已实现 `SteerPrompt` / `ForkSession` 及三级分叉降级（原生 `session/fork` → 复制 transcript + `session/load` → 新会话 + 摘要种子）与并发保护；工作台只处理 `SteerOutcome` / `ForkOutcome` 通知，尚无 UI 触发入口（现有「分叉」按钮仍是本地数据库历史复制）（M24 / `aa9f517`，§7.2.21） |
 
 #### 7.2.5 提示词队列与文件拖放（最终状态）
 
@@ -391,7 +401,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
 #### 7.2.14 M16 工作流设置页（`settings/workflows_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`melody-core/src/config.rs`）
 
-- **入口与页面**：新增 `SettingsEntry::Workflows`（标题「工作流」，key `workflows`，说明「内置模板、自定义步骤与当前工作流」，搜索关键词含工作流 / workflow / 模板 / 步骤 / 提示词 / agent / 预设 / 确认 / 闸门 / 自动化），加入 `SettingsSection::Application` 侧栏分组（位于 Agent 与通知之间）；`SettingsView` 持有 `WorkflowsPage` 实体。`SettingsEntry::ALL` 仍为 10 个带命令面板入口的页面，工作流页暂不列入（命令面板仍 24 条，`catalog_covers_every_settings_page` 不变）。
+- **入口与页面**：新增 `SettingsEntry::Workflows`（标题「工作流」，key `workflows`，说明「内置模板、自定义步骤与当前工作流」，搜索关键词含工作流 / workflow / 模板 / 步骤 / 提示词 / agent / 预设 / 确认 / 闸门 / 自动化），加入 `SettingsSection::Application` 侧栏分组（位于 Agent 与通知之间）；`SettingsView` 持有 `WorkflowsPage` 实体。M16 时 `SettingsEntry::ALL` 仍为 10 个带命令面板入口的页面、工作流页暂不列入（命令面板仍 24 条）；M20 已补「设置：工作流」命令，M23 起 `SettingsEntry::ALL` 扩为 12 项（含工作流与 MCP 服务器），见 §7.2.18。
 - **页面结构**：顶部「工作流」分组显示当前工作流（名称 + 步数，未选择显示「未选择」）、定义总数与「新建工作流」按钮、错误 / 提示行；「全部工作流」分组列出每条定义：名称、内置模板 / 自定义徽标、当前徽标、说明、`N 步 · M 个确认闸门 · id`（改过的内置模板追加「已修改」），操作按钮「设为当前」（非当前项）、「编辑」、「恢复默认」（仅改过的内置模板）、「删除」（仅自定义）；空列表显示「还没有工作流定义。」。
 - **编辑器**：新建生成未占用的 `custom-N` id 与一个空白步骤；编辑保留原 id。字段：名称、说明、步骤卡片（步骤名、提示词 Textarea、Agent 预设输入框（留空跟随当前 Agent）、人工确认闸门 Switch、删除步骤按钮（仅剩一步时禁用））、「添加步骤」「取消」「保存」；步骤 id 自动分配未占用的 `step-N`，最多 `MAX_WORKFLOW_STEPS = 30` 步。
 - **校验与保存**：`validate_draft` 先于 `upsert` 给出中文错误（id 为空 / 内置模板 id 不可修改 / id 已存在 / 定义数达 `MAX_WORKFLOW_DEFINITIONS = 50` / 名称必填且 ≤ 80 字符 / 说明 ≤ 2,000 / 至少一步且 ≤ 30 步 / 每步名称必填且 ≤ 80、提示词必填且 ≤ 20,000）；`save_draft` 裁剪空白、空 Agent 预设归一为 `None`、编辑自定义工作流改 id 时移除旧 id，经 `WorkflowSettings::upsert`（内部 `sanitize`）写回，再经 `AppState::replace_config` 防抖落盘；保存成功提示「已创建工作流」/「已保存工作流」。
@@ -437,11 +447,68 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 - **问题**：`read_usage_badge`（经 `open_usage_repo`）与 `read_artifacts_snapshot` 在启动期对 `workbench.db` 调用 `Db::migrate()`，与引擎线程打开 / 迁移同一个数据库并发抢写锁，可能导致引擎初始化失败、Agent 目录为空。
 - **修复**：只读打开（`open_usage_repo`、`read_artifacts_snapshot`、M18 的 `read_session_board_snapshot`）只做查询，不再调用 `migrate()`；迁移由 `WorkbenchStore::open` / 引擎线程负责（`handoff::open_workbench_db` 用于分叉写入，仍会 `migrate()`，因为分叉需要读写消息表）。
 
+#### 7.2.18 M20 / M23 命令面板（`command_palette.rs`、`shell/mod.rs`、`settings/mod.rs`）
+
+- **命令目录**：`COMMANDS` 从 24 条扩到 31 条（M20 加 6 条、M23 加 1 条），分类计数为导航 20 / 外观与视图 8 / 工具与系统 3；`catalog_is_grouped_and_has_no_duplicate_ids` 增加标题唯一性断言。
+- **M20 新增命令**：
+  - 5 个 Kettu 原生页面入口（`CommandCategory::Navigation`）：`OpenOverview`「总览」、`OpenArtifacts`「产物」、`OpenRoutines`「定时任务」、`OpenUsage`「用量」、`OpenBot`「Bot 快捷启动」，各带中文副标题与中英文搜索关键词；执行时 `ShellView` 调 `navigate_to(ShellRoute::{Overview, Artifacts, Routines, Usage, Bot})`。
+  - `OpenSettingsWorkflows`「设置：工作流」（副标题「内置模板、自定义步骤与当前工作流」），执行时 `open_settings_entry(SettingsEntry::Workflows)`；M20 时工作流页尚未列入 `SettingsEntry::ALL`，命令面板单独补入口。
+- **M23 新增命令**：`OpenSettingsMcpServers`「设置：MCP 服务器」（副标题「配置注入会话的 stdio / http / sse MCP 服务器」，关键词含 mcp / mcp server / 服务器 / stdio / http / sse / 工具 / 模型上下文），执行时 `open_settings_entry(SettingsEntry::McpServers)`。
+- **`SettingsEntry::ALL` 扩为 12 项**：顺序与侧栏分组一致——应用分组 10 项（常规、外观、对话、Agent、MCP 服务器、工作流、通知、布局与标签页、快捷键、关于）+ 数据与隐私分组 2 项（配置导入导出、重置与清理）；`all_static_entries()` 不再额外追加工作流 / MCP 页。`catalog_covers_every_settings_page` 对账 12 个设置页命令，`catalog_covers_every_kettu_page` 对账 5 个页面命令，`filter_commands` 按标题 / 英文别名都能把对应命令排在第一位。
+- **边界**：命令面板仍只有内置目录，没有用户自定义命令、最近使用或别名编辑；插件动态命令仍由已启用插件提供。
+
+#### 7.2.19 M21 MCP 服务器设置页与引擎注入（`settings/mcp_page.rs`、`melody-core/src/config.rs`、`melody-engine/src/engine.rs`、`runtime.rs`、`types.rs`、`workbench/view.rs`）
+
+- **配置模型（`melody-core/src/config.rs`）**：
+  - `McpServerTransport::{Stdio, Http, Sse}`（`#[serde(rename_all = "lowercase")]`，反序列化对未知字面量宽容回退 stdio；`parse` 接受 `streamable-http` / `streamable_http` / 大小写变体）。
+  - `McpServerSettings { id, name, transport, command, args, env, url, enabled }`（`#[serde(default)]`，`enabled` 默认 `true`）；上限常量 `MAX_MCP_SERVERS = 64`、名称 80、id 64、命令 1024、url 2048、单个参数 1024、参数 64 个、环境变量 64 个。
+  - `validate()` 给出中文原因：名称必填；stdio 必须有 command；http / sse 必须有 `http://` 或 `https://` 地址。`sanitize()` 裁剪空白 / 截断越界字段、丢弃空参数与空环境变量、按传输方式清掉无关字段（stdio 清 url，远程清 command / args / env），返回条目是否仍有效；`sanitize_mcp_servers` 丢弃无效条目、按 id 去重（保留第一条）并截断到 64 条。
+  - `AppConfig.mcp_servers: Vec<McpServerSettings>`（`#[serde(default)]`），`AppConfig::normalize()` 调用 `sanitize_mcp_servers`；`enabled_mcp_servers()` 返回启用条目。
+- **设置页（`settings/mcp_page.rs`）**：
+  - 入口 `SettingsEntry::McpServers`（标题「MCP 服务器」，key `mcp-servers`，说明「配置注入会话的 stdio / http / sse MCP 服务器」，搜索关键词含 mcp / mcp server / 服务器 / stdio / http / sse / 工具 / tool / 插件桥），加入 `SettingsSection::Application`（位于 Agent 与工作流之间）；`SettingsView` 持有 `McpPage` 实体。
+  - 列表：每行显示名称、传输方式徽标、已启用 / 已停用徽标、`endpoint · id`（stdio 为命令 + 参数，远程为 url），以及启用开关（关闭后保留配置但不注入新会话）、编辑、删除；空态「还没有 MCP Server。点击「添加服务器」配置本地 stdio 或远程 http / SSE 服务器。」；顶部显示已配置数量与「添加服务器」按钮。
+  - 编辑器：标题「新建 MCP Server · mcp-N」/「编辑 MCP Server · id」；字段为名称、传输方式 Tab（stdio / http / sse）、stdio 的启动命令 / 参数 Textarea / 环境变量 Textarea（每行 `KEY=VALUE`，`#` 注释与空行忽略）或远程地址、启用开关、取消 / 保存。新建自动分配未占用的 `mcp-N` id；编辑保留原 id。
+  - 校验与保存（纯数据函数，便于单测）：`validate_draft` 检查名称必填且 ≤ 80、`melody` 保留给插件桥、id / 名称在列表内唯一、stdio 必填命令、http / sse 必填 url；`parse_args` 按 shell 规则分词（引号保留空格、反斜杠转义，未闭合 / 未转义完整给出中文错误）；`parse_env` 对缺 `=` / 缺名称的行给出带行号的错误；`save_draft` 编辑时内容未变返回 `false`，新建超过 64 条报错；`delete_server` / `toggle_server` 对不存在的 id 报错。
+- **工作台推送（`workbench/view.rs`）**：`WorkbenchView` 持有 `mcp_servers` 并观察 `AppState`，配置变化时经 `EngineCmd::SetMcpServers { servers }` 推给引擎；`mcp_server_configs` 只转换启用条目（stdio 要求 command 非空，带 args / env；http / sse 转远程 `McpServerConfig`）。
+- **引擎注入（`melody-engine`）**：
+  - `EngineConfig.extra_mcp_servers` + `with_mcp_servers`；`Engine::new` 与 `EngineCmd::SetMcpServers` 都经 `sanitize_extra_mcp_servers` 过滤：跳过保留名 `melody`、`validate()` 失败与重名条目（保留第一条）。
+  - 建会话时 `session_mcp_servers` 把用户启用的服务器排在前面、插件桥 `melody` 固定追加在后，一起写入 ACP `session/new` 的 `mcpServers`；没有插件桥时只注入用户服务器。
+- **边界**：没有 OAuth 一键授权、连接测试 / 工具列表探测、JSON 批量导入或从其他客户端配置导入；远程服务器只支持 http / sse 地址，不管理凭据；改动保存后只对新会话生效；`melody` 名称保留给插件桥。
+
+#### 7.2.20 M22 外部 Agent 会话导入（`workbench/import.rs`、`workbench/store.rs`、`workbench/view.rs`、`agents-acp/src/history.rs`）
+
+- **入口与面板**：工作台侧栏「会话」标题行（`wb-sidebar-import-sessions`）与对话页主顶栏（`wb-header-import-sessions`）各有一个「导入会话」按钮，切换右侧 420px 导入面板（`wb-import-panel`）；打开时在后台扫描本机外部 Agent 历史（`cx.background_executor().spawn`，只读），已有扫描在跑时不重复启动；扫描代次 `scan_seq` 只接受最新一次结果。
+- **扫描范围（`agents-acp/src/history.rs`）**：`scan_transcripts` 复用 26 个本地历史解析器（Claude Code、Codex、Gemini、Qwen、Antigravity、Cline、Roo、Cursor、OpenCode、Aider、Goose、Copilot、Droid、Trae、Zcode、Minimax、Hermes、Pi、Kimi、OpenClaw、Command Code、Kiro、Qoder、Grok、Crush、Amp），单次最多处理 200 个候选文件（`MAX_FILES`）、每条会话最多保留最近 2,000 条消息（`MAX_MESSAGES`）；解析失败、空会话与超限文件计入 `skipped_files` 并在面板底部注明「已跳过 N 个无法读取的文件（原因）」。
+- **面板内容**：头部「导入会话」+ 关闭；工具栏说明「选择一条外部会话，导入到当前工作区。」+「刷新」（扫描中显示「扫描中…」并禁用）；Agent 筛选芯片「全部 N」+ 每个 Agent 的展示名与会话数（按会话数倒序、同数按展示名排序，再次点击同一 Agent 回到全部）；会话列表按最近活动倒序，每行显示标题、Agent 胶囊、「已导入」徽标、相对更新时间 / 日期（刚刚 / N 分钟前 / N 小时前 / N 天前 / 日期）、消息数与源文件路径；底部显示「导入到：<工作区名>」与「导入会话」按钮（已导入时按钮文案为「已导入」）。扫描中 / 扫描失败 / 没有可导入会话各有居中状态与「重新扫描」。
+- **导入行为（`WorkbenchStore::import_transcript_session`）**：
+  - 单选一条会话后导入到当前活动工作区；`build_import` 生成会话（`agent_id`、标题为空时回退文件名 /「未命名会话」、`external_path`、`created_at` / `updated_at` 取消息时间或会话更新时间）与消息（正文、思考、工具调用卡片、时间缺失回退会话更新时间），消息整批在一个事务里落库；消息写入失败时删掉刚建的会话，不留空壳。
+  - 去重：同一 `external_path` 只允许导入一次（`SessionRepo::get_by_external_path`），重复导入提示「该会话已导入（标题）」；`imported_external_paths` 为面板标记「已导入」。
+  - 成功后重载工作台并 `select_session` 打开导入的会话；没有活动工作区、工作台存储不可用、选中的会话已不在扫描结果中分别给出中文错误。
+- **边界**：单选、无消息预览 / 编辑；只导入到当前活动工作区；按源文件路径去重，不能重复导入或增量同步；不写回源 Agent，也不继承源 Agent 的会话 id（导入后是本地数据库历史）。
+
+#### 7.2.21 M24 引擎运行中插话与原生分叉（`melody-engine/src/engine.rs`、`types.rs`、`agents-acp/src/client.rs`、`workbench/view.rs`）
+
+- **引擎命令（`EngineCmd`）**：
+  - `SteerPrompt { session_id, text }`：后台调用 ACP `steer`，结果经 `SlotEvent::SteerDone` → `EngineEvent::SteerOutcome { session_id, outcome, error }` 回传，不阻塞命令循环；空文本、分叉进行中直接返回错误。
+  - `ForkSession { session_id, external_path, seed, auto_seed }`：后台调用 ACP `fork`，结果经 `SlotEvent::ForkDone` → `EngineEvent::ForkOutcome { session_id, outcome, error }` 回传；只在会话已存在、未启动中、无运行中回合、无进行中分叉时允许，否则给出中文错误。
+- **ACP 层（`agents-acp/src/client.rs`）**：
+  - `steer`：空文本报错；当前没有运行中回合返回 `SteerOutcome::NotRunning`；Agent 允许并发 prompt 时以 `send_prompt_background` 投递并返回 `Delivered { request_id }`；否则把文本放进队列并返回 `Queued { position }`（不假装成功）。
+  - `fork`：先尝试 `session/fork`（成功为 `ForkMethod::Native`）；方法不存在时降级：有 `external_path` 且文件存在则复制 transcript 到新会话目录并 `session/load`（`LoadedCopy`），加载失败继续降级为 `session/new` + 摘要种子（`NewSessionWithSeed`，`auto_seed` 时立刻发送种子）。
+- **引擎结果类型（`melody-engine/src/types.rs`）**：`SteerResult::{Delivered { request_id }, Queued { position }, NotRunning}`；`ForkMethod::{Native, LoadedCopy, NewSessionWithSeed}`（`as_str` / `label`：原生 Fork / 复制历史后加载 / 新会话 + 摘要种子）；`ForkResult { session_id, method, seed_prompt }`。
+- **并发保护（`engine.rs`）**：槽位新增 `fork_pending`；分叉进行中暂缓 `pump` 与新 prompt（入队等待）、拒绝并发分叉与 `set_*` 选项修改（回 `OptionApplied` 错误「会话正在分叉，请稍候。」）、拒绝 `SteerPrompt`；`ForkDone` 成功后 `detach_client` 摘掉源会话客户端（撤销桥 token、停流、置空闲），下一次发消息按原 `acp_session_id` 重新续接，再 `resume_pending` 下发积压 prompt；失败时清 `fork_pending` 并回错误。
+- **工作台通知（`aa9f517`，`workbench/view.rs`）**：`EngineEvent::SteerOutcome` 在当前对话流给出中文通知——`Delivered`「已插话，Agent 会在当前回合处理」、`Queued { position }`「已排队（第 N 位），将在当前回合结束后处理」、`NotRunning` / `None`「当前没有运行中的回合，未发送插话」、错误「插话失败：…」；`ForkOutcome` 给出「已分叉会话（原生 Fork / 复制历史后加载 / 新会话 + 摘要种子）」「分叉失败：…」或「分叉未返回结果」。
+- **边界**：工作台尚无触发 `SteerPrompt` / `ForkSession` 的 UI 入口（现有消息块悬停「分叉」仍是本地数据库历史复制，见 §7.2.15）；分叉只在会话空闲时允许，运行中插话是否真正投递给模型取决于 Agent 是否支持并发 prompt（不支持时排队）。
+
+#### 7.2.22 引擎启动数据库重试（`9022b62`，`melody-engine/src/runtime.rs`、`workbench/view.rs`）
+
+- **问题**：Release 启动时 UI 侧只读用量查询与引擎线程的 `open_db` / `migrate` 重叠，SQLite WAL / 迁移在极短时间窗内可能返回 busy，导致引擎线程因一次瞬时锁冲突直接退出、Agent 目录为空。
+- **修复**：`open_db` 对 `Db::open` + `migrate` 最多重试 5 次（每次失败间隔 100ms），全部失败才返回最后一次错误；工作台收到空 `session_id` 的 `EngineEvent::Error` 时额外 `tracing::warn!` 记录「引擎启动失败」。
+
 ### 7.3 仍未落地的差距（最终状态）
 
 | 项 | 现状 |
 | --- | --- |
-| 工作流定义编辑 | 「设置 → 工作流」页可创建 / 编辑 / 删除 / 恢复内置模板 / 设为当前，定义仍保存在 `config.json` 的 `workflows.definitions`；首页没有内联步骤编辑器；命令面板暂无工作流页入口 |
+| 工作流定义编辑 | 「设置 → 工作流」页可创建 / 编辑 / 删除 / 恢复内置模板 / 设为当前，定义仍保存在 `config.json` 的 `workflows.definitions`；首页没有内联步骤编辑器；M20 起命令面板提供「设置：工作流」入口 |
 | 工作流步骤 Agent 预设 | 步骤的 `agent_preset` 只在它是该会话的首条提示词（通常第一步）时生效；后续步骤复用同一会话的 Agent |
 | 工作流运行状态 | 同一时刻只允许一条活动运行；运行状态保存在内存中，重启不保留；运行期间用户消息入队 |
 | 模式 / 思考强度菜单开合 morph | 仍用 gpui-component `PopupMenu`（`choice_menu`），开合 morph 由组件自身负责；模型菜单已做自定义开合过渡 |
@@ -454,7 +521,10 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 交接给另一个 Agent | 只带最近 24 条用户 / 助手正文（单条 ≤ 4,000 字符，不含工具卡与思考），在新会话里作为首条提示词发送；当前 Agent 在菜单中禁用；没有活动工作区或对话为空时不可用 |
 | 新 Worktree 会话 | 要求当前工作区是 Git 仓库且引擎可用；分支 `melody/wt-<n>`、目录 `<仓库名>-worktree-<n>`；创建后注册为新工作区并开草稿会话；没有 Worktree 删除 / 清理界面 |
 | 会话看板 | 总览页最多 20 条（排除委托子会话），按最近活动倒序；状态来自工作台内存实时态与落库快照，只在进入总览页 / 点刷新 / 停留在总览页的 30 秒 tick 更新；没有筛选 / 搜索 / 批量操作 |
-| 命令面板工作流入口 | 未做；`SettingsEntry::Workflows` 暂不列入 `SettingsEntry::ALL`，命令面板仍为 24 条（覆盖 10 个带命令的设置页） |
+| 命令面板工作流 / MCP 入口 | 已做（M20 / M23）；`SettingsEntry::ALL` 已扩为 12 项，命令面板 31 条内置命令覆盖 12 个设置子页与 5 个 Kettu 原生页面；没有用户自定义命令或最近使用列表 |
+| MCP 服务器 | 设置页可增删改与启停 stdio / http / sse 服务器（最多 64 个，`melody` 保留给插件桥），启用的条目随新会话注入 `session/new`；没有 OAuth 一键授权、连接测试 / 工具列表探测、JSON 批量导入或凭据管理；改动只对新会话生效 |
+| 外部 Agent 会话导入 | 右侧面板扫描本机 26 个解析器的历史（单次最多 200 个文件、每条最多 2,000 条消息），单选导入到当前活动工作区并按源文件路径去重；没有消息预览 / 编辑、多选或批量导入，不能重复导入或增量同步，也不写回源 Agent |
+| 运行中插话 / 原生分叉 | 引擎与 ACP 层已实现 `SteerPrompt` / `ForkSession` 及三级分叉降级与并发保护，工作台只处理 `SteerOutcome` / `ForkOutcome` 通知；尚无 UI 触发入口（现有「分叉」按钮仍是本地数据库历史复制）；分叉只在会话空闲时允许，运行中插话是否真正投递给模型取决于 Agent 是否支持并发 prompt（不支持时排队） |
 | 用量套餐额度 / 跨设备汇总 | 不展示；仅本地 `token_usage` 表（UTC 日桶）；侧栏徽标只显示累计 token 总量 |
 | 队列持久化 / 长按「立即发送 / 排队」 | 队列按会话保存在内存中，重启不保留；无长按菜单 |
 | 侧栏会话行 Undo / 退出淡出 / 拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲已做 |
@@ -465,7 +535,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
 ### 7.4 验收说明
 
-- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `048a827` 的实际代码（`settings/workflows_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`melody-engine/src/bin/fake_agent.rs`、`motion.rs`、`melody-engine/src/engine.rs`）核对。
+- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `aa9f517` 的实际代码（`command_palette.rs`、`settings/mcp_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`settings/workflows_page.rs`、`workbench/import.rs`、`workbench/store.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`agents-acp/src/history.rs`、`agents-acp/src/parsers/mod.rs`、`melody-engine/src/bin/fake_agent.rs`、`melody-engine/src/engine.rs`、`melody-engine/src/runtime.rs`、`melody-engine/src/types.rs`、`motion.rs`）核对。
 - 已合入代码自带的测试覆盖：
   - `workbench/workflow.rs`：`start_sends_first_step_and_advances_on_turn_finished`、`approval_gate_pauses_and_continue_resumes`、`approval_gate_on_last_step_completes_after_continue`、`cancel_marks_current_step_cancelled_and_reports_running_turn`、`fail_marks_current_step_failed_and_is_sticky`、`empty_workflow_does_not_start`、`agent_preset_is_carried_into_send_action`；
   - `workbench/view.rs`：`workflow_launch_card_starts_and_advances_through_approval_gate`、`workflow_stop_cancels_and_engine_error_marks_failed`、`full_access_modes_are_alert_and_skipped_by_shift_tab`、`home_leaving_transition_holds_home_then_switches_to_chat`、`header_exposes_harness_toggle_and_refresh`、`harness_button_opens_right_panel_and_composer_drops_agent_picker`、`harness_panel_opens_without_workspace`、`launch_session_with_agent_and_prompt_sets_preset_and_sends`、`launch_with_draft_in_bottom_composer_reports_sent_and_records_run`、`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`、`send_prompt_while_running_enqueues_instead_of_dropping`、`home_renders_with_motion_enabled_and_active_window`、`queued_prompt_dispatches_on_status_idle_and_pauses_on_error`、`home_hides_session_header_and_terminal_drawer_until_messages_exist`、`home_pickup_lists_real_sessions_and_folds_to_zero`、`home_drop_overlay_appears_on_drag_and_attaches_dropped_files`、`queued_prompt_card_renders_above_composer_and_removes`；
@@ -484,4 +554,13 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - `shell/pages.rs`（M18 新增）：`session_board_maps_workspaces_statuses_and_order`、`session_board_is_capped_and_status_labels_are_chinese`、`board_session_is_plain_data`；
   - `shell/mod.rs`：`session_board_snapshot_reads_real_db_and_live_statuses`；
   - `melody-core/src/config.rs`（M16 新增）：`workflow_settings_restore_builtin_restores_template`；
+  - `command_palette.rs`（M20 / M23 新增 / 更新）：`catalog_is_grouped_and_has_no_duplicate_ids`、`catalog_covers_every_settings_page`（12 个设置页）、`catalog_covers_every_kettu_page`（5 个页面）、`filter_commands` 排序断言；
+  - `settings/mcp_page.rs`（M21 新增）：`split_command_handles_quotes_escapes_and_errors`、`args_roundtrip_through_format_and_parse`、`parse_env_accepts_comments_and_reports_bad_lines`、`validate_draft_checks_required_fields_and_uniqueness`、`save_edit_delete_and_toggle_flow`、`save_draft_enforces_server_cap_and_next_id_reuses_gaps`、`summaries_describe_stdio_and_remote_endpoints`；
+  - `settings/mod.rs`（M21 / M23 新增 / 更新）：`mcp_servers_entry_is_listed_and_searchable`、`every_entry_has_unique_title_and_key`、`workflows_entry_is_listed_and_searchable`、`no_entry_is_left_as_a_placeholder`；
+  - `melody-core/src/config.rs`（M21 新增）：`mcp_server_settings_defaults_and_partial_json`、`mcp_server_settings_validate_and_sanitize`、`sanitize_mcp_servers_drops_invalid_dedupes_and_caps`、`mcp_servers_roundtrip_through_config_file`；
+  - `melody-engine/src/engine.rs`（M21 新增）：`session_mcp_servers_keeps_user_servers_and_appends_bridge`、`session_mcp_servers_works_without_bridge_and_skips_reserved_or_invalid`、`engine_set_mcp_servers_replaces_and_filters`；
+  - `workbench/view.rs`（M21 / M22 新增）：`mcp_server_configs_maps_enabled_stdio_and_remote_servers`、`import_panel_opens_from_header_and_lists_transcripts`；
+  - `workbench/import.rs`（M22 新增）：`filter_transcripts_by_agent_and_all`、`agent_chips_sort_by_count_then_label`、`build_import_maps_session_and_messages`、`build_import_falls_back_for_empty_title_and_missing_times`、`format_updated_at_is_relative_then_date`、`import_state_visible_and_selected_respect_filter`；
+  - `workbench/store.rs`（M22 新增）：`import_transcript_session_writes_session_and_messages`、`import_transcript_session_rejects_duplicate_external_path`、`import_transcript_session_rejects_missing_workspace`；
+  - `melody-engine/tests/engine_flow.rs`（M24 新增）：`steer_delivers_while_running_and_reports_not_running_when_idle`、`steer_queues_when_agent_lacks_concurrent_prompt`、`fork_uses_native_session_fork_and_keeps_source_session`、`fork_falls_back_to_loaded_transcript_copy`、`fork_falls_back_to_new_session_with_seed`、`fork_reports_errors_without_live_idle_session`、`prompt_and_second_fork_are_held_while_fork_is_in_flight`、`fork_is_rejected_while_session_is_starting`、`option_change_during_fork_is_rejected_and_prompt_stays_deferred`；
   - `motion.rs`（Kettu 时长与缓动曲线、`popover_offset`、`pulse_opacity` 边界、`fold_height` / `fold_content_opacity` / `FoldTransition` 展开-中途反向-`reduce_motion`、StarLine 采样有限有界、排队扇出与菜单形态 token）、`sidebar.rs`（滑行填充 / 悬停工具 / 定位脉冲 / 折叠滑行 / `reduce_motion` / gpui 行网格）、`home_pickup.rs`（收集 / 排序 / 截断 / 高度 / 状态标签 / 可见性）、`home_starline.rs`（粒子表 / 偏移 / 零延迟帧）。
