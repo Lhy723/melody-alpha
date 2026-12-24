@@ -1896,6 +1896,9 @@ impl ShellView {
             CommandId::OpenSettingsAgents => {
                 self.open_settings_entry(SettingsEntry::Agents, cx);
             }
+            CommandId::OpenSettingsWorkflows => {
+                self.open_settings_entry(SettingsEntry::Workflows, cx);
+            }
             CommandId::OpenSettingsNotifications => {
                 self.open_settings_entry(SettingsEntry::Notifications, cx);
             }
@@ -1918,6 +1921,11 @@ impl ShellView {
                 self.workbench_view
                     .update(cx, |view, cx| view.new_session_in_active_workspace(cx));
             }
+            CommandId::OpenOverview => self.navigate_to(ShellRoute::Overview, cx),
+            CommandId::OpenArtifacts => self.navigate_to(ShellRoute::Artifacts, cx),
+            CommandId::OpenRoutines => self.navigate_to(ShellRoute::Routines, cx),
+            CommandId::OpenUsage => self.navigate_to(ShellRoute::Usage, cx),
+            CommandId::OpenBot => self.navigate_to(ShellRoute::Bot, cx),
             CommandId::ToggleWorkbenchTerminal => {
                 self.navigate_to(ShellRoute::Workbench, cx);
                 self.workbench_view
