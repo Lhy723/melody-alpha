@@ -8,6 +8,9 @@ mod chat;
 mod context_panel;
 mod home;
 mod home_composer;
+mod home_drop;
+mod home_pickup;
+mod home_starline;
 mod store;
 mod view;
 
