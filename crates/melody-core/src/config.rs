@@ -270,6 +270,12 @@ fn clamp_size(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// 新 Bot 的默认 Agent 预设。
+///
+/// 与 Composer 的兜底一致（`WorkbenchView::composer_agent_id` 在没有任何可用
+/// Agent 时同样回退到它），因此即使本机还没装这个 Agent，配置也保持可读。
+pub const DEFAULT_BOT_AGENT_PRESET: &str = "claude-code";
+
 /// Kettu 风格工作台侧栏的导航偏好。
 ///
 /// 只存纯界面状态（钉住、折叠区块、更新卡关闭、用户展示名与 Bot 列表）；
@@ -290,6 +296,12 @@ pub struct SidebarNavSettings {
     pub projects_expanded: bool,
     /// 侧栏里展示的 Bot 名称列表。
     pub bots: Vec<String>,
+    /// Bot 名称 → 启动会话时使用的 Agent 预设 id。
+    ///
+    /// 旧版 `config.json` 没有这个字段：`serde(default)` 先给出空表，
+    /// [`Self::sanitize`] 再按名称列表补齐默认预设，因此历史配置可以无损升级。
+    #[serde(default)]
+    pub bot_agent_presets: BTreeMap<String, String>,
 }
 
 impl Default for SidebarNavSettings {
@@ -301,12 +313,13 @@ impl Default for SidebarNavSettings {
             bots_expanded: true,
             projects_expanded: true,
             bots: Vec::new(),
+            bot_agent_presets: BTreeMap::new(),
         }
     }
 }
 
 impl SidebarNavSettings {
-    /// 修正空白与重复项，保证展示名与 Bot 列表始终可读。
+    /// 修正空白与重复项，保证展示名、Bot 列表与 Agent 预设始终可读。
     pub fn sanitize(&mut self) {
         self.display_name = self.display_name.trim().to_string();
         if self.display_name.is_empty() {
@@ -318,6 +331,73 @@ impl SidebarNavSettings {
         });
         let mut seen = std::collections::BTreeSet::new();
         self.bots.retain(|name| seen.insert(name.clone()));
+        self.sanitize_bot_presets();
+    }
+
+    /// 某个 Bot 的 Agent 预设；缺失（旧配置 / 刚新建）时回退到默认预设。
+    pub fn bot_agent_preset(&self, name: &str) -> &str {
+        self.bot_agent_presets
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_BOT_AGENT_PRESET)
+    }
+
+    /// 记录某个 Bot 的 Agent 预设。
+    ///
+    /// 空白值按「跟随默认」处理；不在名称列表里的 Bot 不会留下孤儿预设。
+    pub fn set_bot_agent_preset(&mut self, name: &str, preset: &str) {
+        if !self.bots.iter().any(|bot| bot == name) {
+            return;
+        }
+        let preset = preset.trim();
+        let preset = if preset.is_empty() {
+            DEFAULT_BOT_AGENT_PRESET
+        } else {
+            preset
+        };
+        self.bot_agent_presets
+            .insert(name.to_string(), preset.to_string());
+    }
+
+    /// 新增一个 Bot：分配第一个未占用的序号，并写入默认 Agent 预设。
+    ///
+    /// 返回新 Bot 的名称（与侧栏展示一致）。
+    pub fn add_bot(&mut self) -> String {
+        // 「删掉 Bot 2 再新增」仍能得到 Bot 2，而不是因为 `len + 1` 撞名。
+        let mut ordinal = 1usize;
+        while self.bots.iter().any(|bot| bot == &format!("Bot {ordinal}")) {
+            ordinal += 1;
+        }
+        let name = format!("Bot {ordinal}");
+        self.bots.push(name.clone());
+        self.bot_agent_presets
+            .insert(name.clone(), DEFAULT_BOT_AGENT_PRESET.to_string());
+        name
+    }
+
+    /// 删除一个 Bot 及其 Agent 预设。
+    pub fn remove_bot(&mut self, name: &str) {
+        self.bots.retain(|bot| bot != name);
+        self.bot_agent_presets.remove(name);
+    }
+
+    /// 预设表与名称列表双向对齐：空白项丢弃、孤儿项清掉、缺省项补默认预设。
+    fn sanitize_bot_presets(&mut self) {
+        let mut presets = BTreeMap::new();
+        for (name, preset) in std::mem::take(&mut self.bot_agent_presets) {
+            let name = name.trim().to_string();
+            let preset = preset.trim().to_string();
+            if !name.is_empty() && !preset.is_empty() {
+                presets.insert(name, preset);
+            }
+        }
+        presets.retain(|name, _| self.bots.iter().any(|bot| bot == name));
+        for name in &self.bots {
+            presets
+                .entry(name.clone())
+                .or_insert_with(|| DEFAULT_BOT_AGENT_PRESET.to_string());
+        }
+        self.bot_agent_presets = presets;
     }
 }
 
@@ -855,6 +935,79 @@ mod tests {
         assert!(!loaded.updater.auto_check);
         assert_eq!(loaded.updater.channel, "stable");
         assert_eq!(loaded.updater.channel_kind(), crate::UpdateChannel::Stable);
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_nav_bots_migrate_agent_presets_backward_compatibly() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+
+        // 旧版只写 Bot 名称列表：没有预设字段也必须能载入，并补上默认预设。
+        fs::write(
+            store.config_path(),
+            br#"{"sidebar_nav":{"bots":["Bot 1","  Bot 2  ","Bot 1",""]}}"#,
+        )?;
+        let loaded = store.read()?;
+        assert_eq!(
+            loaded.sidebar_nav.bots,
+            vec!["Bot 1".to_string(), "Bot 2".to_string()]
+        );
+        assert_eq!(
+            loaded.sidebar_nav.bot_agent_preset("Bot 1"),
+            DEFAULT_BOT_AGENT_PRESET
+        );
+        assert_eq!(
+            loaded
+                .sidebar_nav
+                .bot_agent_presets
+                .get("Bot 2")
+                .map(String::as_str),
+            Some(DEFAULT_BOT_AGENT_PRESET)
+        );
+
+        // 已不存在的 Bot / 空白键的预设是脏数据，normalize 时清掉。
+        fs::write(
+            store.config_path(),
+            br#"{"sidebar_nav":{"bots":["Bot 1"],"bot_agent_presets":{"Bot 1":"codex","Ghost":"gemini","":"opus"}}}"#,
+        )?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.sidebar_nav.bot_agent_preset("Bot 1"), "codex");
+        assert_eq!(loaded.sidebar_nav.bot_agent_presets.len(), 1);
+
+        // 新增 Bot 分配第一个空闲序号并带默认预设；删除会连带清掉预设。
+        let mut nav = SidebarNavSettings::default();
+        assert_eq!(nav.add_bot(), "Bot 1");
+        assert_eq!(nav.add_bot(), "Bot 2");
+        assert_eq!(
+            nav.bot_agent_preset("Bot 2"),
+            DEFAULT_BOT_AGENT_PRESET,
+            "新增 Bot 必须带一个可用的默认 Agent 预设"
+        );
+        nav.set_bot_agent_preset("Bot 2", "codex");
+        assert_eq!(nav.bot_agent_preset("Bot 2"), "codex");
+        nav.remove_bot("Bot 1");
+        assert_eq!(nav.add_bot(), "Bot 1");
+        assert_eq!(
+            nav.bots,
+            vec!["Bot 2".to_string(), "Bot 1".to_string()],
+            "侧栏名称列表保持原顺序，空出来的序号可以被复用"
+        );
+
+        // 空白预设按「跟随默认」处理；不在列表里的 Bot 不接受预设写入。
+        nav.set_bot_agent_preset("Bot 2", "   ");
+        assert_eq!(nav.bot_agent_preset("Bot 2"), DEFAULT_BOT_AGENT_PRESET);
+        nav.set_bot_agent_preset("Ghost", "codex");
+        assert!(!nav.bot_agent_presets.contains_key("Ghost"));
+
+        // 保存后再读回：Agent 预设随配置一起持久化，侧栏名称列表保持原样。
+        let mut config = AppConfig::default();
+        config.sidebar_nav.bots = vec!["Bot 1".to_string()];
+        config.sidebar_nav.set_bot_agent_preset("Bot 1", "codex");
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.sidebar_nav.bots, vec!["Bot 1".to_string()]);
+        assert_eq!(loaded.sidebar_nav.bot_agent_preset("Bot 1"), "codex");
         Ok(())
     }
 }
