@@ -37,8 +37,8 @@ use melody_core::{
 };
 use melody_engine::{
     AgentAcpState, AgentSummary, CommandView, CustomAgentSpec, EngineCmd, EngineConfig,
-    EngineEvent, EngineHandle, EngineRuntime, OptionChange, PermissionView, PromptResource, RpcId,
-    SessionChoice, SessionKey,
+    EngineEvent, EngineHandle, EngineRuntime, GitCmd, GitOutcome, OptionChange, PermissionView,
+    PromptResource, RpcId, SessionChoice, SessionKey,
 };
 use melody_mcp_bridge::{ExposedTool, McpBridge};
 use melody_pty::PtySession;
@@ -46,6 +46,7 @@ use melody_pty::PtySession;
 use super::attachments::{self, AttachedImage};
 use super::chat::{Block, ChatDefaults, ChatState};
 use super::context_panel::ContextPanel;
+use super::handoff::{self, ForkPoint, HandoffLine};
 use super::home::{HomeState, OptionChip};
 use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use super::workflow::WorkflowRunner;
@@ -295,6 +296,11 @@ pub(crate) struct WorkbenchView {
     pub(super) workflow_run: Option<WorkflowRunner>,
     /// 会话行悬停工具（重命名 / 删除）的渐显状态机，按会话 id 分开。
     session_tools_hover: HashMap<String, crate::motion::InterruptibleTransition>,
+    /// 顶栏「在新 Worktree 中新建会话」等待创建结果的目录。
+    ///
+    /// 只在 `GitOutcome::Worktrees` 到达且目录已真实存在时才开会话，
+    /// 避免把先到的 `ListWorktrees` 响应误当成创建完成。
+    pending_worktree: Option<PathBuf>,
 }
 
 /// 一条排队消息：文本 + 发送时一起带走的附件芯片。
@@ -571,6 +577,7 @@ impl WorkbenchView {
             model_menu_seq: 0,
             workflow_run: None,
             session_tools_hover: HashMap::new(),
+            pending_worktree: None,
         };
         view.adopt_startup_workspaces();
         if let Some(store) = view.store.as_ref() {
@@ -1016,6 +1023,184 @@ impl WorkbenchView {
             cx.notify();
         }
         sent
+    }
+
+    /// 把错误作为一条轻量通知放进当前对话流（没有会话时落到引擎级错误）。
+    fn report_session_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.active_session.clone() {
+            self.chats
+                .entry(session_id)
+                .or_default()
+                .notice(message.to_string());
+        } else {
+            self.engine_error = Some(message.to_string());
+        }
+        cx.notify();
+    }
+
+    /// 在第 `block_index` 个消息块处分叉当前会话。
+    ///
+    /// 历史块带数据库消息 id，按 id 精确截断；实时块还没落库 id，按
+    /// 「截至该块的消息序号」截断。新会话落在同一工作区并立即打开。
+    pub(super) fn fork_session_at_block(&mut self, block_index: usize, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        if self.store.is_none() {
+            self.report_session_error("工作台存储不可用，无法分叉会话", cx);
+            return;
+        }
+        if self
+            .draft_session
+            .as_ref()
+            .is_some_and(|draft| draft.id == session_id)
+        {
+            self.report_session_error("当前会话尚未保存，先发送一条消息再分叉", cx);
+            return;
+        }
+        let Some(source) = self.session_by_id(&session_id).cloned() else {
+            self.report_session_error("找不到当前会话，无法分叉", cx);
+            return;
+        };
+        let Some(chat) = self.chats.get(&session_id) else {
+            self.report_session_error("对话流尚未加载，无法分叉", cx);
+            return;
+        };
+        let message_id = chat.message_id_at(block_index).map(str::to_string);
+        let ordinal = chat.message_ordinal_through(block_index);
+        let config_root = self.app_state.read(cx).config_root();
+        let db = match handoff::open_workbench_db(&workbench_db_path(&config_root)) {
+            Ok(db) => db,
+            Err(error) => {
+                self.report_session_error(&format!("打开工作台数据库失败：{error}"), cx);
+                return;
+            }
+        };
+        let point = match message_id.as_deref() {
+            Some(id) => ForkPoint::MessageId(id),
+            None => ForkPoint::Ordinal(ordinal),
+        };
+        match handoff::fork_session(&db, &source, point) {
+            Ok(fork) => {
+                self.reload(cx);
+                self.select_session(&fork.workspace_id, &fork.id, cx);
+            }
+            Err(error) => self.report_session_error(&error, cx),
+        }
+    }
+
+    /// 当前会话里可交给下一个 Agent 的发言（用户 / 助手正文）。
+    fn handoff_lines(&self, session_id: &str) -> Vec<HandoffLine> {
+        let Some(chat) = self.chats.get(session_id) else {
+            return Vec::new();
+        };
+        chat.blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::User { text, .. } if !text.trim().is_empty() => Some(HandoffLine {
+                    user: true,
+                    text: text.clone(),
+                }),
+                Block::Assistant(assistant) if !assistant.text.trim().is_empty() => {
+                    Some(HandoffLine {
+                        user: false,
+                        text: assistant.text.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 把当前会话交接给另一个 Agent：新建会话、写入交接上下文并发送。
+    ///
+    /// 走与 Bot / 定时任务相同的 `launch_session_with_agent_and_prompt` 路径，
+    /// 由引擎按新 Agent 预设启动会话；交接提示词包含最近的对话正文。
+    pub(super) fn handoff_to_agent(
+        &mut self,
+        agent_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session_id) = self.active_session.clone() else {
+            self.report_session_error("没有可交接的会话", cx);
+            return false;
+        };
+        let lines = self.handoff_lines(&session_id);
+        if lines.is_empty() {
+            self.report_session_error("当前会话还没有可交接的内容", cx);
+            return false;
+        }
+        let source_title = self
+            .session_by_id(&session_id)
+            .map(|session| session.title.clone())
+            .unwrap_or_default();
+        let prompt = handoff::handoff_prompt(&lines);
+        if !self.launch_session_with_agent_and_prompt(&agent_id, &prompt, window, cx) {
+            self.report_session_error("无法交接：没有活动工作区或引擎不可用", cx);
+            return false;
+        }
+        if let (Some(store), Some(new_id)) = (self.store.as_ref(), self.active_session.clone()) {
+            let title = handoff::handoff_title(&source_title);
+            match store.rename_session(&new_id, &title) {
+                Ok(true) => self.reload(cx),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "重命名交接会话失败"),
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// 在新 Git Worktree 里新建会话：创建 Worktree，成功后在该目录注册工作区并开会话。
+    ///
+    /// 复用引擎现有的 `GitCmd::CreateWorktree`；结果由 `GitOutcome::Worktrees`
+    /// 回来时确认目录已存在再打开（见 [`Self::apply_engine_events`]）。
+    pub(super) fn new_session_in_new_worktree(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(root) = self.workspace_cwd() else {
+            self.report_session_error("没有活动工作区，无法创建 Worktree", cx);
+            return false;
+        };
+        if self.engine.borrow().is_none() {
+            self.report_session_error("引擎不可用，无法创建 Worktree", cx);
+            return false;
+        }
+        if !handoff::is_git_workspace(&root) {
+            self.report_session_error("当前工作区不是 Git 仓库，无法创建 Worktree", cx);
+            return false;
+        }
+        let mut taken: Vec<String> = Vec::new();
+        if let Some(branch) = self
+            .context_panel
+            .git
+            .as_ref()
+            .and_then(|git| git.branch.clone())
+        {
+            taken.push(branch);
+        }
+        taken.extend(
+            self.context_panel
+                .branches
+                .iter()
+                .map(|branch| branch.name.clone()),
+        );
+        taken.extend(
+            self.context_panel
+                .worktrees
+                .iter()
+                .filter_map(|entry| entry.branch.clone()),
+        );
+        let (branch, path) = handoff::next_worktree_target(&root, &taken);
+        self.pending_worktree = Some(path.clone());
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::Git(GitCmd::CreateWorktree {
+                root,
+                branch,
+                path,
+            }));
+        }
+        cx.notify();
+        true
     }
 
     fn start_rename(
@@ -1472,8 +1657,28 @@ impl WorkbenchView {
                     self.refresh_slash_state(cx);
                 }
                 EngineEvent::Fs(outcome) => self.apply_fs_outcome(outcome, cx),
-                EngineEvent::Git(outcome) => self.apply_git_outcome(outcome, cx),
+                EngineEvent::Git(outcome) => {
+                    if matches!(outcome, GitOutcome::Worktrees { .. }) {
+                        if let Some(path) = self.pending_worktree.clone() {
+                            // 先到的 `ListWorktrees` 响应里目录还不存在，不能当成创建完成。
+                            if path.exists() {
+                                self.pending_worktree = None;
+                                self.open_workspace_session(path, cx);
+                            }
+                        }
+                    }
+                    self.apply_git_outcome(outcome, cx);
+                }
                 EngineEvent::WorkspaceError { action, message } => {
+                    if action == "新建 Worktree" {
+                        if self.pending_worktree.take().is_some() {
+                            self.report_session_error(
+                                &format!("新建 Worktree 失败：{message}"),
+                                cx,
+                            );
+                        }
+                        self.context_panel.pending_worktree_session = None;
+                    }
                     self.apply_workspace_error(&action, &message);
                 }
             }
@@ -2941,6 +3146,77 @@ impl WorkbenchView {
                     let _ = weak.update(cx, |view, cx| view.new_session_in_active_workspace(cx));
                 })
         };
+        let handoff = {
+            let weak = weak.clone();
+            let agents = self.agents.clone();
+            let disabled: HashSet<String> = self.agents_settings.disabled.iter().cloned().collect();
+            let probe_errors = self.agent_probe_errors.clone();
+            let current_agent = self.composer_agent_id(cx);
+            let has_context = self
+                .active_session
+                .as_deref()
+                .and_then(|session_id| self.chats.get(session_id))
+                .is_some_and(|chat| {
+                    chat.blocks.iter().any(|block| match block {
+                        Block::User { text, .. } => !text.trim().is_empty(),
+                        Block::Assistant(assistant) => !assistant.text.trim().is_empty(),
+                        _ => false,
+                    })
+                });
+            let can_handoff = has_context && self.active_workspace.is_some();
+            Button::new("wb-header-handoff")
+                .ghost()
+                .small()
+                .disabled(!can_handoff)
+                .tooltip("交接给另一个 Agent")
+                .label("交接")
+                .icon(Icon::new(gpui_kit::assets::IconName::Split).size_3())
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, window, _| {
+                    let menu = agents
+                        .iter()
+                        .filter(|agent| agent.installed && !disabled.contains(&agent.id))
+                        .fold(menu, |menu, agent| {
+                            let weak = weak.clone();
+                            let id = agent.id.clone();
+                            let is_current = id == current_agent;
+                            let label = if is_current {
+                                format!("{}（当前）", agent.name)
+                            } else {
+                                agent_menu_label(
+                                    agent,
+                                    probe_errors.get(&agent.id).map(String::as_str),
+                                )
+                            };
+                            menu.item(PopupMenuItem::new(label).disabled(is_current).on_click(
+                                move |_, window, cx| {
+                                    let id = id.clone();
+                                    let _ = weak.update(cx, |view, cx| {
+                                        view.handoff_to_agent(id, window, cx);
+                                    });
+                                },
+                            ))
+                        });
+                    menu.scrollable(true).max_h(menu_max_height(window))
+                })
+                .into_any_element()
+        };
+        let worktree_session = {
+            let weak = weak.clone();
+            let enabled = self.active_workspace.is_some() && self.engine.borrow().is_some();
+            probe(
+                Button::new("wb-header-worktree-session")
+                    .ghost()
+                    .small()
+                    .disabled(!enabled)
+                    .tooltip("在新 Worktree 中新建会话")
+                    .icon(Icon::new(gpui_kit::assets::IconName::GitBranch).size_4())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.new_session_in_new_worktree(cx));
+                    }),
+                "wb-header-worktree-session",
+            )
+        };
         let terminal = {
             let weak = weak.clone();
             Button::new("wb-header-terminal")
@@ -3035,6 +3311,8 @@ impl WorkbenchView {
                     ),
                 ),
             )
+            .child(handoff)
+            .child(worktree_session)
             .child(new_session)
             .child(refresh)
             .child(harness)
@@ -5191,7 +5469,7 @@ fn render_block(
     let muted = theme.muted_foreground;
     let mono = theme.mono_font_family.clone();
     match block {
-        Block::User { text } => {
+        Block::User { text, .. } => {
             let copy_text = text.clone();
             let bubble = probe_dynamic(
                 v_flex()
@@ -5208,13 +5486,14 @@ fn render_block(
                     ),
                 move || format!("wb-user-bubble-{index}"),
             );
+            let weak_fork = weak.clone();
             probe_dynamic(
                 h_flex()
                     .group("wb-user-msg")
                     .relative()
                     .w_full()
                     .justify_end()
-                    // 右侧留一条窄槽给悬浮出现的复制图标：贴边、不压正文。
+                    // 右侧留一条窄槽给悬浮出现的复制 / 分叉图标：贴边、不压正文。
                     .pr(px(16.))
                     .child(bubble)
                     .child(probe_dynamic(
@@ -5234,13 +5513,33 @@ fn render_block(
                             })
                             .child(gpui_kit::assets::IconName::Copy),
                         move || format!("wb-copy-{index}"),
+                    ))
+                    .child(probe_dynamic(
+                        div()
+                            .id(SharedString::from(format!("wb-fork-{index}")))
+                            .absolute()
+                            .right(px(0.))
+                            .bottom(px(24.))
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .opacity(0.)
+                            .group_hover("wb-user-msg", |style| style.opacity(1.))
+                            .hover(|style| style.text_color(theme.foreground))
+                            .on_click(move |_, _, cx: &mut App| {
+                                let _ = weak_fork.update(cx, |view, cx| {
+                                    view.fork_session_at_block(index, cx);
+                                });
+                            })
+                            .child(gpui_kit::assets::IconName::Split),
+                        move || format!("wb-fork-{index}"),
                     )),
                 move || format!("wb-user-row-{index}"),
             )
             .into_any_element()
         }
         Block::Assistant(assistant) => {
-            let mut column = v_flex().w_full().gap_2();
+            let mut column = v_flex().w_full().gap_2().group("wb-assistant-msg");
             if !assistant.thinking.is_empty() {
                 let open = assistant.thinking_open;
                 let caret = if open {
@@ -5312,6 +5611,26 @@ fn render_block(
                         .child(parts.join(" · ")),
                 );
             }
+            let weak_fork = weak.clone();
+            column = column.child(
+                h_flex().w_full().justify_end().child(probe_dynamic(
+                    div()
+                        .id(SharedString::from(format!("wb-fork-{index}")))
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover("wb-assistant-msg", |style| style.opacity(1.))
+                        .hover(|style| style.text_color(theme.foreground))
+                        .on_click(move |_, _, cx: &mut App| {
+                            let _ = weak_fork.update(cx, |view, cx| {
+                                view.fork_session_at_block(index, cx);
+                            });
+                        })
+                        .child("分叉"),
+                    move || format!("wb-fork-{index}"),
+                )),
+            );
             column.into_any_element()
         }
         Block::Tool { view, expanded } => {
@@ -6952,9 +7271,10 @@ mod layout_tests {
     use crate::app_state::AppState;
     use crate::shell::routines_scheduler;
     use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
+    use crate::shell::workbench::handoff;
     use crate::shell::workbench::home::{HomeMode, HOME_GREETING};
-    use crate::shell::workbench::store::WorkspaceNode;
-    use agents_db::{Session, SessionStatus, Workspace};
+    use crate::shell::workbench::store::{workbench_db_path, WorkspaceNode};
+    use agents_db::{Message, MessageRepo, MessageRole, Session, SessionStatus, Workspace};
     use gpui_kit::{
         point, px, size, AppContext as _, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent,
         ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
@@ -6962,7 +7282,7 @@ mod layout_tests {
     use melody_core::routines::{Routine, RoutineList, RoutineSchedule};
     use melody_core::{AppConfig, ConfigStore, CustomAgentConfig};
     use melody_engine::{
-        AgentAcpState, AgentDistribution, AgentSummary, EngineEvent, SessionChoice,
+        AgentAcpState, AgentDistribution, AgentSummary, EngineEvent, GitOutcome, SessionChoice,
     };
     use std::path::Path;
     use std::time::Instant;
@@ -7025,6 +7345,7 @@ mod layout_tests {
             streaming: false,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         }));
         chat.loaded = true;
         view.update(cx, |view, cx| {
@@ -7762,9 +8083,9 @@ mod layout_tests {
         view.read_with(cx, |view, cx| {
             let chat = view.chats.get(&session_id).expect("会话已入表");
             assert!(
-                chat.blocks
-                    .iter()
-                    .any(|block| matches!(block, Block::User { text } if text == "整理今天的改动")),
+                chat.blocks.iter().any(
+                    |block| matches!(block, Block::User { text, .. } if text == "整理今天的改动")
+                ),
                 "开场提示词应进入对话流"
             );
             assert_eq!(chat.status, SessionStatus::Running);
@@ -7867,9 +8188,9 @@ mod layout_tests {
         view.read_with(cx, |view, cx| {
             let chat = view.chats.get(&session_id).expect("会话已入表");
             assert!(
-                chat.blocks
-                    .iter()
-                    .any(|block| matches!(block, Block::User { text } if text == "整理今天的改动")),
+                chat.blocks.iter().any(
+                    |block| matches!(block, Block::User { text, .. } if text == "整理今天的改动")
+                ),
                 "定时任务提示词应进入对话流"
             );
             assert_eq!(
@@ -7984,6 +8305,7 @@ mod layout_tests {
         let mut chat = ChatState::new();
         chat.blocks.push(Block::User {
             text: "你好".to_string(),
+            message_id: None,
         });
         chat.loaded = true;
         view.update(cx, |view, cx| {
@@ -8592,7 +8914,7 @@ mod layout_tests {
             let chat = view.chats.get(&session_id).expect("会话已入表");
             assert!(
                 chat.blocks.iter().any(
-                    |block| matches!(block, Block::User { text } if text == "帮我整理首页测试")
+                    |block| matches!(block, Block::User { text, .. } if text == "帮我整理首页测试")
                 ),
                 "首条消息没有进入对话流"
             );
@@ -8799,7 +9121,7 @@ mod layout_tests {
                 view.chats[session_id]
                     .blocks
                     .iter()
-                    .filter(|block| matches!(block, Block::User { text: t } if t == text))
+                    .filter(|block| matches!(block, Block::User { text: t, .. } if t == text))
                     .count()
             })
         };
@@ -9034,7 +9356,7 @@ mod layout_tests {
             assert!(
                 chat.blocks
                     .iter()
-                    .any(|block| matches!(block, Block::User { text } if text == "执行 a")),
+                    .any(|block| matches!(block, Block::User { text, .. } if text == "执行 a")),
                 "第一步提示词应进入对话流"
             );
             assert_eq!(chat.status, SessionStatus::Running);
@@ -9080,7 +9402,7 @@ mod layout_tests {
             assert!(chat
                 .blocks
                 .iter()
-                .any(|block| matches!(block, Block::User { text } if text == "执行 b")));
+                .any(|block| matches!(block, Block::User { text, .. } if text == "执行 b")));
             assert_eq!(chat.status, SessionStatus::Running);
             assert_eq!(
                 view.statuses.get(&session_id).copied(),
@@ -9120,7 +9442,7 @@ mod layout_tests {
                 !chat
                     .blocks
                     .iter()
-                    .any(|block| matches!(block, Block::User { text } if text == "执行 c")),
+                    .any(|block| matches!(block, Block::User { text, .. } if text == "执行 c")),
                 "闸门未确认前不得发下一步"
             );
             assert_eq!(chat.status, SessionStatus::Idle);
@@ -9151,7 +9473,7 @@ mod layout_tests {
             assert!(chat
                 .blocks
                 .iter()
-                .any(|block| matches!(block, Block::User { text } if text == "执行 c")));
+                .any(|block| matches!(block, Block::User { text, .. } if text == "执行 c")));
             assert_eq!(chat.status, SessionStatus::Running);
         });
 
@@ -9284,7 +9606,7 @@ mod layout_tests {
                 !chat
                     .blocks
                     .iter()
-                    .any(|block| matches!(block, Block::User { text } if text == "执行 b")),
+                    .any(|block| matches!(block, Block::User { text, .. } if text == "执行 b")),
                 "停止后不得再发下一步"
             );
         });
@@ -9849,5 +10171,492 @@ mod layout_tests {
         });
         assert!(cx.debug_bounds("wb-home").is_none(), "180ms 后应切到对话流");
         assert!(cx.debug_bounds("wb-chat").is_some(), "过渡结束后渲染对话流");
+    }
+
+    fn agent_summary(id: &str, name: &str) -> AgentSummary {
+        AgentSummary {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            installed: true,
+            version: None,
+            managed_version: None,
+            acp: AgentAcpState::Ready,
+            acp_note: None,
+            install_hint: None,
+            distribution: None,
+        }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("运行 git");
+        assert!(status.success(), "git {args:?} 失败");
+    }
+
+    fn init_git_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("仓库目录");
+        run_git(dir, &["init", "-q"]);
+        run_git(dir, &["config", "user.email", "test@example.com"]);
+        run_git(dir, &["config", "user.name", "Test"]);
+        std::fs::write(dir.join("README.md"), "hello\n").expect("写文件");
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-q", "-m", "init"]);
+    }
+
+    /// 消息行上的分叉：按消息 id 截断复制到同工作区的新会话并立即打开。
+    #[gpui_kit::test]
+    fn fork_session_at_message_copies_history_and_opens_new_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config_root = dir.path().join("config");
+        let config = ConfigStore::new(config_root.clone());
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let source = Session::new(&workspace.id, "claude-code", "原会话");
+        let db = handoff::open_workbench_db(&workbench_db_path(&config_root)).expect("打开数据库");
+        agents_db::SessionRepo::new(db.clone())
+            .insert(&source)
+            .expect("写入会话");
+        let mut first = Message::new(&source.id, MessageRole::User, "第一条");
+        first.created_at = 1;
+        let mut second = Message::new(&source.id, MessageRole::Assistant, "第二条");
+        second.created_at = 2;
+        let mut third = Message::new(&source.id, MessageRole::User, "第三条");
+        third.created_at = 3;
+        let third_id = third.id.clone();
+        MessageRepo::new(db.clone())
+            .insert_many(&[first.clone(), second.clone(), third])
+            .expect("写入消息");
+
+        let source_id = source.id.clone();
+        let workspace_id = workspace.id.clone();
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(source_id.clone());
+            view.draft_session = None;
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.blocks.push(Block::User {
+                text: "第一条".to_string(),
+                message_id: Some(first.id.clone()),
+            });
+            chat.blocks.push(Block::Assistant(AssistantBlock {
+                text: "第二条".to_string(),
+                thinking: String::new(),
+                thinking_open: false,
+                streaming: false,
+                usage: None,
+                duration_ms: 0,
+                message_id: Some(second.id.clone()),
+            }));
+            chat.blocks.push(Block::User {
+                text: "第三条".to_string(),
+                message_id: Some(third_id),
+            });
+            view.chats.insert(source_id.clone(), chat);
+            view.fork_session_at_block(1, cx);
+        });
+
+        let fork_id = view
+            .read_with(cx, |view, _| view.active_session.clone())
+            .expect("分叉后应有活动会话");
+        assert_ne!(fork_id, source_id, "分叉应打开新会话");
+        let nodes = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")
+        });
+        let sessions = &nodes[0].sessions;
+        assert_eq!(sessions.len(), 2, "同工作区应多出一个分叉会话");
+        let fork = sessions
+            .iter()
+            .find(|session| session.id == fork_id)
+            .expect("分叉会话已落库");
+        assert_eq!(fork.title, "原会话 · 分叉");
+        assert_eq!(fork.workspace_id, workspace.id);
+        assert!(fork.parent_session_id.is_none(), "分叉不能写成委托子会话");
+
+        let copied = MessageRepo::new(db.clone())
+            .list_page(&fork_id, 0, 10)
+            .expect("读取分叉消息");
+        assert_eq!(copied.len(), 2, "只复制到被点的那条消息为止");
+        assert_eq!(copied[0].content_md, "第一条");
+        assert_eq!(copied[1].content_md, "第二条");
+        let original = MessageRepo::new(db)
+            .list_page(&source_id, 0, 10)
+            .expect("读取原消息");
+        assert_eq!(original.len(), 3, "原会话消息保持不变");
+    }
+
+    /// 存储不可用时，分叉给出明确提示而不是静默失败。
+    #[gpui_kit::test]
+    fn fork_session_reports_error_when_store_unavailable(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        let workspace = Workspace::new("tst", "/tmp/tst");
+        let session = Session::new(&workspace.id, "workbench", "原会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user("你好".to_string());
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            view.fork_session_at_block(0, cx);
+        });
+        view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话");
+            assert!(
+                chat.blocks.iter().any(|block| matches!(
+                    block,
+                    Block::Notice { text } if text.contains("存储不可用")
+                )),
+                "存储不可用时应给出明确提示"
+            );
+        });
+    }
+
+    /// 交接：选另一个 Agent 预设，新建会话并把当前对话上下文作为提示词发送。
+    #[gpui_kit::test]
+    fn handoff_to_agent_creates_session_with_context_prompt(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let source = Session::new(&workspace.id, "agent-a", "原会话");
+        let source_id = source.id.clone();
+        let workspace_id = workspace.id.clone();
+        view.update(cx, |view, cx| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .insert_session(&source)
+                .expect("写入会话");
+            view.reload(cx);
+            view.agents = vec![
+                agent_summary("agent-a", "Agent A"),
+                agent_summary("agent-b", "Agent B"),
+            ];
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("agent-a".to_string())
+            });
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(source_id.clone());
+            view.draft_session = None;
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.push_user("帮我修登录".to_string());
+            chat.blocks.push(Block::Assistant(AssistantBlock {
+                text: "登录走 OAuth".to_string(),
+                thinking: String::new(),
+                thinking_open: false,
+                streaming: false,
+                usage: None,
+                duration_ms: 0,
+                message_id: None,
+            }));
+            view.chats.insert(source_id.clone(), chat);
+        });
+
+        let handed = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.handoff_to_agent("agent-b".to_string(), window, cx)
+            })
+        });
+        assert!(handed, "有对话内容时应成功交接");
+        let new_id = view
+            .read_with(cx, |view, _| view.active_session.clone())
+            .expect("交接后应有活动会话");
+        assert_ne!(new_id, source_id, "交接应打开新会话");
+        view.read_with(cx, |view, cx| {
+            let chat = view.chats.get(&new_id).expect("新会话入表");
+            let prompt = chat
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    Block::User { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .expect("交接提示词应进入对话流");
+            assert!(prompt.contains("你正在接手另一个 Agent 的会话"));
+            assert!(prompt.contains("帮我修登录"));
+            assert!(prompt.contains("登录走 OAuth"));
+            assert_eq!(chat.status, SessionStatus::Running);
+            assert_eq!(
+                view.composer_agent_id(cx),
+                "agent-b",
+                "新会话应使用目标 Agent"
+            );
+        });
+        let nodes = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")
+        });
+        let sessions = &nodes[0].sessions;
+        assert_eq!(sessions.len(), 2, "交接后应多出一个会话");
+        let created = sessions
+            .iter()
+            .find(|session| session.id == new_id)
+            .expect("交接会话已落库");
+        assert_eq!(created.title, "原会话 · 交接");
+    }
+
+    /// 空对话没有可交接的内容：不新建会话，给出提示。
+    #[gpui_kit::test]
+    fn handoff_without_conversation_reports_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        let workspace_root = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session = Session::new(&workspace.id, "agent-a", "空会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.draft_session = None;
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            view.chats.insert(session_id.clone(), chat);
+        });
+        let handed = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.handoff_to_agent("agent-b".to_string(), window, cx)
+            })
+        });
+        assert!(!handed, "空对话不应交接");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.active_session.clone()),
+            Some(session_id.clone())
+        );
+        view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话");
+            assert!(chat.blocks.iter().any(|block| matches!(
+                block,
+                Block::Notice { text } if text.contains("还没有可交接的内容")
+            )));
+        });
+    }
+
+    /// 非 Git 工作区：拒绝创建 Worktree 并说明原因。
+    #[gpui_kit::test]
+    fn new_session_in_new_worktree_rejects_non_git_workspace(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        let plain_root = dir.path().join("plain");
+        std::fs::create_dir_all(&plain_root).expect("普通目录");
+        let plain = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&plain_root)
+                .expect("添加工作区")
+        });
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.active_workspace = Some(plain.id.clone());
+            view.active_session = None;
+            view.draft_session = None;
+            view.ensure_draft_session();
+            assert!(!view.new_session_in_new_worktree(cx));
+            assert!(view.pending_worktree.is_none());
+        });
+        let session_id = view
+            .read_with(cx, |view, _| view.active_session.clone())
+            .expect("草稿会话");
+        view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话");
+            assert!(chat.blocks.iter().any(|block| matches!(
+                block,
+                Block::Notice { text } if text.contains("不是 Git 仓库")
+            )));
+        });
+    }
+
+    /// 先到的 Worktrees 列表（目录还不存在）不算创建完成；失败时清掉等待状态。
+    #[gpui_kit::test]
+    fn worktree_result_waits_for_directory_and_clears_on_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        let workspace = Workspace::new("repo", "/tmp/repo");
+        let session = Session::new(&workspace.id, "workbench", "原会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let missing = dir.path().join("repo-worktree-1");
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.push_user("你好".to_string());
+            view.chats.insert(session_id.clone(), chat);
+            view.pending_worktree = Some(missing.clone());
+            view.apply_engine_events(
+                vec![EngineEvent::Git(GitOutcome::Worktrees {
+                    root: "/tmp/repo".to_string(),
+                    entries: Vec::new(),
+                })],
+                cx,
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.pending_worktree.clone()),
+            Some(missing),
+            "目录还没出现时不能把列表响应当成创建完成"
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.nodes.len()), 1);
+
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::WorkspaceError {
+                    action: "新建 Worktree".to_string(),
+                    message: "分支已存在".to_string(),
+                }],
+                cx,
+            );
+        });
+        assert!(view.read_with(cx, |view, _| view.pending_worktree.is_none()));
+        view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话");
+            assert!(chat.blocks.iter().any(|block| matches!(
+                block,
+                Block::Notice { text } if text.contains("新建 Worktree 失败")
+            )));
+        });
+    }
+
+    /// 端到端：真实 Git 仓库里点「新 Worktree 会话」，引擎建好 Worktree 后
+    /// 自动注册工作区并在该目录开会话。
+    #[gpui_kit::test]
+    fn new_session_in_new_worktree_creates_worktree_and_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let repo_root = dir.path().join("repo");
+        init_git_repo(&repo_root);
+        let repo = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&repo_root)
+                .expect("添加工作区")
+        });
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.active_workspace = Some(repo.id.clone());
+            view.active_session = None;
+            view.draft_session = None;
+            view.ensure_draft_session();
+            assert!(view.new_session_in_new_worktree(cx));
+        });
+        let target = view
+            .read_with(cx, |view, _| view.pending_worktree.clone())
+            .expect("应记录待创建的 Worktree 目录");
+        assert_eq!(target, dir.path().join("repo-worktree-1"));
+
+        let mut created = false;
+        for _ in 0..80 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| view.nodes.len()) >= 2 {
+                created = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(created, "引擎应在超时前建好 Worktree 并注册工作区");
+        assert!(target.join(".git").exists(), "Worktree 目录应真实存在");
+        assert!(view.read_with(cx, |view, _| view.pending_worktree.is_none()));
+
+        let nodes = view.read_with(cx, |view, _| view.nodes.clone());
+        let worktree_node = nodes
+            .iter()
+            .find(|node| node.workspace.root_path == target.to_string_lossy())
+            .expect("Worktree 应注册为独立工作区");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.active_workspace.clone()),
+            Some(worktree_node.workspace.id.clone())
+        );
+        let active_session = view
+            .read_with(cx, |view, _| view.active_session.clone())
+            .expect("应在 Worktree 里开新会话");
+        assert!(
+            view.read_with(cx, |view, _| {
+                view.draft_session
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == active_session)
+            }),
+            "新会话应是 Worktree 工作区里的草稿"
+        );
     }
 }

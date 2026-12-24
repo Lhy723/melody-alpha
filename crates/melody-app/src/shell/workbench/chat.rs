@@ -28,6 +28,8 @@ pub(super) enum Block {
     User {
         /// 原文（保留换行）。
         text: String,
+        /// 数据库消息 id（历史块才有；实时块落库前为 `None`）。
+        message_id: Option<String>,
     },
     /// 一段助手回复（正文 + 思考 + 用量）。
     Assistant(AssistantBlock),
@@ -64,6 +66,8 @@ pub(super) struct AssistantBlock {
     pub usage: Option<TurnUsage>,
     /// 回合耗时（毫秒）。
     pub duration_ms: u64,
+    /// 数据库消息 id（历史块才有；实时块落库前为 `None`）。
+    pub message_id: Option<String>,
 }
 
 impl AssistantBlock {
@@ -75,6 +79,7 @@ impl AssistantBlock {
             streaming: true,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         }
     }
 }
@@ -143,8 +148,32 @@ impl ChatState {
     /// 追加一条用户消息（本地先行显示，等引擎落库后再用历史校准）。
     pub fn push_user(&mut self, text: String) {
         self.finish_streaming();
-        self.blocks.push(Block::User { text });
+        self.blocks.push(Block::User {
+            text,
+            message_id: None,
+        });
         self.stick = true;
+    }
+
+    /// 第 `index` 个块对应的数据库消息 id（历史块才有）。
+    pub fn message_id_at(&self, index: usize) -> Option<&str> {
+        match self.blocks.get(index)? {
+            Block::User { message_id, .. } => message_id.as_deref(),
+            Block::Assistant(assistant) => assistant.message_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 截至第 `index` 个块（含）对应的用户 / 助手消息序号（1 起）。
+    ///
+    /// 实时块还没有落库 id 时用它换算分叉点：历史重建与实时追加都按
+    /// 「一条用户 / 助手消息对应一个块」排列，工具卡不单独计数。
+    pub fn message_ordinal_through(&self, index: usize) -> usize {
+        self.blocks
+            .iter()
+            .take(index + 1)
+            .filter(|block| matches!(block, Block::User { .. } | Block::Assistant(_)))
+            .count()
     }
 
     /// 流式增量。
@@ -254,6 +283,7 @@ impl ChatState {
             if message.is_user() {
                 self.blocks.push(Block::User {
                     text: message.content,
+                    message_id: Some(message.id),
                 });
                 continue;
             }
@@ -272,6 +302,7 @@ impl ChatState {
                 streaming: false,
                 usage,
                 duration_ms: 0,
+                message_id: Some(message.id),
             }));
             for tool in message.tools {
                 self.blocks.push(Block::Tool {
@@ -354,6 +385,7 @@ mod tests {
             streaming: true,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         })
     }
 
@@ -410,6 +442,7 @@ mod tests {
             streaming: false,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         }));
         chat.blocks.push(Block::Assistant(AssistantBlock {
             text: "最终答案".to_string(),
@@ -418,11 +451,49 @@ mod tests {
             streaming: false,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         }));
         chat.blocks.push(Block::Notice {
             text: "收尾".to_string(),
         });
         assert_eq!(chat.last_assistant_text().as_deref(), Some("最终答案"));
+    }
+
+    #[test]
+    fn history_records_message_ids_and_ordinals() {
+        let mut chat = ChatState::new();
+        chat.history(
+            vec![
+                StoredMessage {
+                    id: "m1".to_string(),
+                    role: "user".to_string(),
+                    content: "问".to_string(),
+                    thinking: None,
+                    tools: Vec::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    created_at: 1,
+                },
+                StoredMessage {
+                    id: "m2".to_string(),
+                    role: "assistant".to_string(),
+                    content: "答".to_string(),
+                    thinking: None,
+                    tools: Vec::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    created_at: 2,
+                },
+            ],
+            ChatDefaults::default(),
+        );
+        assert_eq!(chat.message_id_at(0), Some("m1"));
+        assert_eq!(chat.message_id_at(1), Some("m2"));
+        assert_eq!(chat.message_ordinal_through(0), 1);
+        assert_eq!(chat.message_ordinal_through(1), 2);
+        chat.push_user("实时".to_string());
+        assert_eq!(chat.message_id_at(2), None, "实时块还没有落库 id");
+        assert_eq!(chat.message_ordinal_through(2), 3);
     }
 
     #[test]
