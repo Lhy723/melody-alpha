@@ -2765,8 +2765,9 @@ fn read_artifacts_snapshot(config_root: &Path, active_workspace_id: Option<&str>
         };
     }
     let workspace = (|| -> agents_db::DbResult<Option<agents_db::Workspace>> {
+        // 只读查询：迁移由 WorkbenchStore::open / 引擎启动负责，这里再跑一次
+        // migrate 会和引擎线程的 open_db 并发抢写锁，导致引擎初始化失败。
         let db = agents_db::Db::open(&path)?;
-        db.migrate()?;
         agents_db::WorkspaceRepo::new(db).get(workspace_id)
     })();
     let workspace = match workspace {
@@ -2815,8 +2816,9 @@ fn read_artifacts_snapshot(config_root: &Path, active_workspace_id: Option<&str>
 /// 连接只做只读聚合，不和写入方抢锁。
 fn open_usage_repo(config_root: &Path) -> agents_db::DbResult<agents_db::TokenUsageRepo> {
     let path = config_root.join("workbench").join("workbench.db");
+    // 只读查询：迁移由 WorkbenchStore::open / 引擎启动负责，避免启动期与引擎
+    // 线程的 open_db 并发 migrate 抢写锁。
     let db = agents_db::Db::open(&path)?;
-    db.migrate()?;
     Ok(agents_db::TokenUsageRepo::new(db))
 }
 
