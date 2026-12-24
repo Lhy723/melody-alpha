@@ -28,6 +28,8 @@ pub(super) enum Block {
     User {
         /// 原文（保留换行）。
         text: String,
+        /// 数据库消息 id（历史块才有；实时块落库前为 `None`）。
+        message_id: Option<String>,
     },
     /// 一段助手回复（正文 + 思考 + 用量）。
     Assistant(AssistantBlock),
@@ -64,6 +66,8 @@ pub(super) struct AssistantBlock {
     pub usage: Option<TurnUsage>,
     /// 回合耗时（毫秒）。
     pub duration_ms: u64,
+    /// 数据库消息 id（历史块才有；实时块落库前为 `None`）。
+    pub message_id: Option<String>,
 }
 
 impl AssistantBlock {
@@ -75,6 +79,7 @@ impl AssistantBlock {
             streaming: true,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         }
     }
 }
@@ -143,8 +148,52 @@ impl ChatState {
     /// 追加一条用户消息（本地先行显示，等引擎落库后再用历史校准）。
     pub fn push_user(&mut self, text: String) {
         self.finish_streaming();
-        self.blocks.push(Block::User { text });
+        self.blocks.push(Block::User {
+            text,
+            message_id: None,
+        });
         self.stick = true;
+    }
+
+    /// 第 `index` 个块对应的数据库消息 id（历史块才有）。
+    pub fn message_id_at(&self, index: usize) -> Option<&str> {
+        match self.blocks.get(index)? {
+            Block::User { message_id, .. } => message_id.as_deref(),
+            Block::Assistant(assistant) => assistant.message_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 实时块的分叉锚点：`(最后一个已落库历史消息 id, 锚点之后的实时消息数)`。
+    ///
+    /// 历史块带数据库消息 id，实时块（`None`）追加在历史之后；被点的实时块
+    /// 可能还没落库，调用方据此返回「尚未保存」而不是少复制消息。
+    pub fn live_fork_anchor(&self, index: usize) -> (Option<String>, usize) {
+        let mut anchor: Option<String> = None;
+        let mut live = 0usize;
+        for (position, block) in self.blocks.iter().enumerate() {
+            if position > index {
+                break;
+            }
+            match block {
+                Block::User { message_id, .. } => match message_id {
+                    Some(id) => {
+                        anchor = Some(id.clone());
+                        live = 0;
+                    }
+                    None => live += 1,
+                },
+                Block::Assistant(assistant) => match assistant.message_id.as_deref() {
+                    Some(id) => {
+                        anchor = Some(id.to_string());
+                        live = 0;
+                    }
+                    None => live += 1,
+                },
+                _ => {}
+            }
+        }
+        (anchor, live)
     }
 
     /// 流式增量。
@@ -254,6 +303,7 @@ impl ChatState {
             if message.is_user() {
                 self.blocks.push(Block::User {
                     text: message.content,
+                    message_id: Some(message.id),
                 });
                 continue;
             }
@@ -272,6 +322,7 @@ impl ChatState {
                 streaming: false,
                 usage,
                 duration_ms: 0,
+                message_id: Some(message.id),
             }));
             for tool in message.tools {
                 self.blocks.push(Block::Tool {
@@ -354,6 +405,7 @@ mod tests {
             streaming: true,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         })
     }
 
@@ -410,6 +462,7 @@ mod tests {
             streaming: false,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         }));
         chat.blocks.push(Block::Assistant(AssistantBlock {
             text: "最终答案".to_string(),
@@ -418,11 +471,56 @@ mod tests {
             streaming: false,
             usage: None,
             duration_ms: 0,
+            message_id: None,
         }));
         chat.blocks.push(Block::Notice {
             text: "收尾".to_string(),
         });
         assert_eq!(chat.last_assistant_text().as_deref(), Some("最终答案"));
+    }
+
+    #[test]
+    fn history_records_message_ids_and_ordinals() {
+        let mut chat = ChatState::new();
+        chat.history(
+            vec![
+                StoredMessage {
+                    id: "m1".to_string(),
+                    role: "user".to_string(),
+                    content: "问".to_string(),
+                    thinking: None,
+                    tools: Vec::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    created_at: 1,
+                },
+                StoredMessage {
+                    id: "m2".to_string(),
+                    role: "assistant".to_string(),
+                    content: "答".to_string(),
+                    thinking: None,
+                    tools: Vec::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    created_at: 2,
+                },
+            ],
+            ChatDefaults::default(),
+        );
+        assert_eq!(chat.message_id_at(0), Some("m1"));
+        assert_eq!(chat.message_id_at(1), Some("m2"));
+        assert_eq!(chat.live_fork_anchor(0), (Some("m1".to_string()), 0));
+        assert_eq!(chat.live_fork_anchor(1), (Some("m2".to_string()), 0));
+        chat.push_user("实时".to_string());
+        assert_eq!(chat.message_id_at(2), None, "实时块还没有落库 id");
+        assert_eq!(chat.live_fork_anchor(2), (Some("m2".to_string()), 1));
+        chat.delta(false, "流式回复");
+        assert_eq!(chat.message_id_at(3), None);
+        assert_eq!(
+            chat.live_fork_anchor(3),
+            (Some("m2".to_string()), 2),
+            "锚点之后连续两条实时块"
+        );
     }
 
     #[test]
