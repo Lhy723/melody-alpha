@@ -6,7 +6,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -271,6 +271,33 @@ pub(crate) struct WorkbenchView {
     pub(super) context_panel_open: bool,
     /// 右栏宽度拖拽起点（指针横坐标，起始宽度）。
     pub(super) context_panel_drag_origin: Option<(f32, f32)>,
+    /// 排队消息：会话运行中按 Enter 不再丢弃，队首在本轮结束后自动发送。
+    pub(super) queued: HashMap<String, VecDeque<QueuedPrompt>>,
+    /// 排队消息的自增 id（排队卡片动画 id 与删除按钮共用它）。
+    queue_seq: u64,
+    /// 模型浮层的显隐状态机：关闭时先渐出再卸载（Kettu A9 关闭 260ms）。
+    model_menu_presence: crate::motion::PresenceTransition,
+    /// 模型浮层每次打开的代次：菜单项错峰入场与面板形态过渡按它换 id。
+    model_menu_seq: u64,
+}
+
+/// 一条排队消息：文本 + 发送时一起带走的附件芯片。
+pub(super) struct QueuedPrompt {
+    /// 自增 id（同一条消息在不同帧里保持同一个动画 id）。
+    pub(super) id: u64,
+    /// 消息正文（已 trim）。
+    pub(super) text: String,
+    /// 入队时摘下来的文件芯片。
+    pub(super) files: Vec<AttachedFile>,
+    /// 入队时摘下来的图片芯片。
+    pub(super) images: Vec<AttachedImage>,
+}
+
+/// 排队消息卡片一行的展示数据（渲染时不再借用队列本身）。
+struct QueuedRow {
+    id: u64,
+    text: String,
+    attachments: usize,
 }
 
 /// 一张委派卡片（子会话聊天记录不在这里）。
@@ -332,6 +359,17 @@ impl WorkbenchView {
         }
     }
 
+    /// 首页输入框的事件：在共用逻辑之前先记一次「重新获得焦点」。
+    ///
+    /// 焦点提示脉冲（Kettu A4 `kettu-composer-attention`）只在真正的 Focus 事件上
+    /// 推进代次，普通重绘（输入、探测结果到达）不会重播。
+    pub(super) fn on_home_composer_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Focus) {
+            self.home.pulse_focus();
+        }
+        self.on_composer_event(event, cx);
+    }
+
     /// 当前空会话的首条消息走首页输入框，已有对话走贴底 Composer。
     pub(super) fn composer_state(&self, _cx: &App) -> Entity<TextareaState> {
         let home = self
@@ -388,7 +426,7 @@ impl WorkbenchView {
         });
         let home_composer_subscription =
             cx.subscribe(&home_composer, |this, _, event: &InputEvent, cx| {
-                this.on_composer_event(event, cx);
+                this.on_home_composer_event(event, cx);
             });
         let engine = Rc::new(RefCell::new(None));
         if store.is_some() {
@@ -505,6 +543,13 @@ impl WorkbenchView {
             context_panel,
             context_panel_open: settings.context_panel_open,
             context_panel_drag_origin: None,
+            queued: HashMap::new(),
+            queue_seq: 0,
+            model_menu_presence: crate::motion::PresenceTransition::new(
+                false,
+                crate::motion::DURATION_STANDARD,
+            ),
+            model_menu_seq: 0,
         };
         view.adopt_startup_workspaces();
         if let Some(store) = view.store.as_ref() {
@@ -730,7 +775,12 @@ impl WorkbenchView {
         self.persist(cx);
     }
 
-    fn select_session(&mut self, workspace_id: &str, session_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn select_session(
+        &mut self,
+        workspace_id: &str,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session_id.to_string());
         self.draft_session = None;
@@ -1209,6 +1259,17 @@ impl WorkbenchView {
                             None,
                         );
                     }
+                    // 排队消息：本轮结束后自动发送队首（含入队时摘下的附件）。
+                    let next = self
+                        .queued
+                        .get_mut(&session_id)
+                        .and_then(VecDeque::pop_front);
+                    if let Some(prompt) = next {
+                        if self.queued.get(&session_id).is_some_and(VecDeque::is_empty) {
+                            self.queued.remove(&session_id);
+                        }
+                        self.dispatch_queued(&session_id, prompt, cx);
+                    }
                 }
                 EngineEvent::History {
                     session_id,
@@ -1608,7 +1669,10 @@ impl WorkbenchView {
 
     pub(super) fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_send = false;
-        let text = self.composer_state(cx).read(cx).value().trim().to_string();
+        // 先记住本条消息来自哪个输入框：草稿会话发出首条消息后 `composer_state`
+        // 会切到贴底 Composer，晚了就清错输入框。
+        let composer = self.composer_state(cx);
+        let text = composer.read(cx).value().trim().to_string();
         if text.is_empty() || self.engine.borrow().is_none() {
             return;
         }
@@ -1619,13 +1683,60 @@ impl WorkbenchView {
         else {
             return;
         };
-        // 运行中按 Enter 直接忽略：不吞输入、不产生幻影用户消息。
+        // 运行中按 Enter 不再丢弃：与 Kettu 一样入队（排队卡片扇出，本轮结束后
+        // 自动发送），附件芯片跟着这条消息一起排队，不会被下一条消息串走。
         if matches!(
             self.statuses.get(&session.id),
             Some(SessionStatus::Running | SessionStatus::WaitingApproval)
         ) {
+            let id = self.next_queue_id();
+            let files = std::mem::take(&mut self.attached_files);
+            let images = std::mem::take(&mut self.attached_images);
+            self.queued
+                .entry(session.id.clone())
+                .or_default()
+                .push_back(QueuedPrompt {
+                    id,
+                    text,
+                    files,
+                    images,
+                });
+            composer.update(cx, |state, cx| state.set_value("", window, cx));
+            cx.notify();
             return;
-        };
+        }
+        let files = std::mem::take(&mut self.attached_files);
+        let images = std::mem::take(&mut self.attached_images);
+        if !self.dispatch_prompt(&session, workspace, text, &files, &images, cx) {
+            // 引擎没接上：保持原行为，不吞输入也不丢附件。
+            self.attached_files = files;
+            self.attached_images = images;
+            return;
+        }
+        composer.update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    /// 下一条排队消息的 id。
+    fn next_queue_id(&mut self) -> u64 {
+        self.queue_seq = self.queue_seq.wrapping_add(1);
+        self.queue_seq
+    }
+
+    /// 把一条消息交给引擎并落到本地对话流；`send_prompt` 与排队派发共用这一份。
+    ///
+    /// 返回 `false` 表示引擎不在（调用方据此保留输入与附件）。
+    fn dispatch_prompt(
+        &mut self,
+        session: &Session,
+        workspace: PathBuf,
+        text: String,
+        files: &[AttachedFile],
+        images: &[AttachedImage],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.engine.borrow().is_none() {
+            return false;
+        }
         let settings = self.app_state.read(cx).workbench().clone();
         let key = SessionKey {
             session_id: session.id.clone(),
@@ -1636,8 +1747,7 @@ impl WorkbenchView {
             mode: settings.composer_mode.clone(),
             effort: settings.composer_effort.clone(),
         };
-        let resources: Vec<PromptResource> = self
-            .attached_files
+        let resources: Vec<PromptResource> = files
             .iter()
             .map(|file| PromptResource {
                 uri: file.uri.clone(),
@@ -1645,8 +1755,7 @@ impl WorkbenchView {
                 mime_type: file.mime.clone(),
             })
             .collect();
-        let attachment_parts =
-            attachments::prompt_parts(&self.attached_files, &self.attached_images);
+        let attachment_parts = attachments::prompt_parts(files, images);
         if let Some(handle) = self.engine.borrow().as_ref() {
             if !attachment_parts.is_empty() {
                 handle.send(EngineCmd::SendPromptWithParts {
@@ -1667,16 +1776,72 @@ impl WorkbenchView {
                 });
             }
         }
-        self.attached_files.clear();
-        self.attached_images.clear();
-        self.composer_state(cx)
-            .update(cx, |state, cx| state.set_value("", window, cx));
         let chat = self.chats.entry(session.id.clone()).or_default();
         chat.push_user(text);
         chat.error = None;
         chat.status = SessionStatus::Running;
-        self.statuses.insert(session.id, SessionStatus::Running);
+        self.statuses
+            .insert(session.id.clone(), SessionStatus::Running);
         cx.notify();
+        true
+    }
+
+    /// 会话的工作区根目录：排队派发时用户可能已经切走，不能再用当前工作区。
+    fn workspace_path_for(&self, workspace_id: &str) -> Option<PathBuf> {
+        self.nodes
+            .iter()
+            .find(|node| node.workspace.id == workspace_id)
+            .map(|node| PathBuf::from(&node.workspace.root_path))
+    }
+
+    /// 派发队首：本轮结束（`EngineEvent::TurnFinished`）后调用。
+    fn dispatch_queued(&mut self, session_id: &str, prompt: QueuedPrompt, cx: &mut Context<Self>) {
+        let session = self
+            .nodes
+            .iter()
+            .flat_map(|node| node.sessions.iter())
+            .find(|session| session.id == session_id)
+            .cloned()
+            .or_else(|| self.child_sessions.get(session_id).cloned())
+            .or_else(|| {
+                self.draft_session
+                    .as_ref()
+                    .filter(|session| session.id == session_id)
+                    .cloned()
+            });
+        let Some(session) = session else {
+            return;
+        };
+        let Some(workspace) = self.workspace_path_for(&session.workspace_id) else {
+            return;
+        };
+        let QueuedPrompt {
+            id: _,
+            text,
+            files,
+            images,
+        } = prompt;
+        self.dispatch_prompt(&session, workspace, text, &files, &images, cx);
+    }
+
+    /// 删掉一条排队消息（排队卡片的 × ）。
+    pub(super) fn remove_queued(&mut self, session_id: &str, id: u64, cx: &mut Context<Self>) {
+        let mut empty = false;
+        if let Some(queue) = self.queued.get_mut(session_id) {
+            queue.retain(|prompt| prompt.id != id);
+            empty = queue.is_empty();
+        }
+        if empty {
+            self.queued.remove(session_id);
+        }
+        cx.notify();
+    }
+
+    /// 清空某个会话的排队消息。
+    pub(super) fn clear_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.queued.remove(session_id).is_some() {
+            cx.notify();
+        }
     }
 
     fn cancel_turn(&mut self, cx: &mut Context<Self>) {
@@ -3001,6 +3166,16 @@ impl WorkbenchView {
         });
     }
 
+    /// 首页（Kettu 起始页）是否正在主区显示：空草稿会话才算。
+    ///
+    /// 顶栏与终端条据此隐藏；会话有内容后 [`Self::is_new_conversation`] 变假，两者
+    /// 自动回来，不需要额外的开关状态。
+    pub(super) fn home_view_active(&self) -> bool {
+        self.active_session
+            .as_deref()
+            .is_some_and(|session_id| self.is_new_conversation(session_id))
+    }
+
     /// 空会话的唯一判据：历史已到、没有消息 / 授权 / 错误，也不在运行。
     /// 刚新建的会话在 `create_session` 里直接置 `loaded = true`，避免等
     /// `LoadHistory` 那几帧先闪一次贴底 Composer。
@@ -3679,7 +3854,170 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_composer_inner(weak, session_id, window, cx)
+        let composer = self.render_composer_inner(weak, session_id, window, cx);
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let motion = !reduce_motion && self.window_active;
+        let queue = self.render_queued_prompts(weak, session_id, motion, cx);
+        match queue {
+            Some(queue) => v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .child(queue)
+                .child(composer)
+                .into_any_element(),
+            None => composer,
+        }
+    }
+
+    /// 排队消息卡片（Kettu `kettu-queue__card`，A16）：贴在 Composer 上方，
+    /// 逐条扇出、可单条删除或清空，本轮结束后自动发送。
+    fn render_queued_prompts(
+        &self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        motion: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let queue = self.queued.get(session_id)?;
+        if queue.is_empty() {
+            return None;
+        }
+        let rows: Vec<QueuedRow> = queue
+            .iter()
+            .map(|prompt| QueuedRow {
+                id: prompt.id,
+                text: prompt.text.clone(),
+                attachments: prompt.files.len() + prompt.images.len(),
+            })
+            .collect();
+        let palette = Palette::from_app(cx);
+        let Palette {
+            border,
+            surface,
+            muted,
+            foreground,
+            hover,
+            primary,
+            subtitle,
+            ..
+        } = palette;
+
+        let weak_clear = weak.clone();
+        let session = session_id.to_string();
+        let clear = Button::new("wb-queue-clear")
+            .ghost()
+            .xsmall()
+            .label("清空")
+            .on_click(move |_, _, cx| {
+                let session = session.clone();
+                let _ = weak_clear.update(cx, |view, cx| view.clear_queued(&session, cx));
+            });
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px(px(4.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(format!("排队 · {} 条", rows.len())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(11.))
+                    .text_color(subtitle)
+                    .child("本轮结束后自动发送"),
+            )
+            .child(clear);
+
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let weak_remove = weak.clone();
+            let session = session_id.to_string();
+            let id = row.id;
+            let remove = probe_dynamic(
+                div()
+                    .id(SharedString::from(format!("wb-queue-remove-{id}")))
+                    .size(px(18.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let session = session.clone();
+                        let _ = weak_remove.update(cx, |view, cx| {
+                            view.remove_queued(&session, id, cx);
+                        });
+                    })
+                    .child(Icon::new(IconName::X).with_size(px(11.)).text_color(muted)),
+                move || format!("wb-queue-remove-{id}"),
+            );
+            let card = probe_dynamic(
+                h_flex()
+                    .id(SharedString::from(format!("wb-queue-card-{id}")))
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(border.alpha(0.5))
+                    .bg(surface.alpha(0.35))
+                    .child(
+                        Icon::new(IconName::Clock)
+                            .with_size(px(12.))
+                            .text_color(primary.alpha(0.8)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(foreground)
+                            .child(row.text.clone()),
+                    )
+                    .when(row.attachments > 0, |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(muted)
+                                .child(format!("附件 {}", row.attachments)),
+                        )
+                    })
+                    .child(remove),
+                move || format!("wb-queue-card-{id}"),
+            );
+            cards.push(crate::motion::animated_queue_card(
+                crate::motion::transition_id("wb-queue-card", &row.id.to_string(), 0),
+                index,
+                motion,
+                card,
+            ));
+        }
+
+        Some(
+            probe(
+                v_flex()
+                    .id("wb-queue")
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap(px(4.))
+                    .px(px(18.))
+                    .pb(px(6.))
+                    .child(header)
+                    .children(cards),
+                "wb-queue",
+            )
+            .into_any_element(),
+        )
     }
 
     /// 对话底部的贴底 Composer：输入、附件、`@` 浮层与菜单逻辑只有这一份；
@@ -3955,6 +4293,15 @@ impl WorkbenchView {
             .into_any_element()
     }
 
+    /// 收起模型浮层并驱动形态过渡：关闭时先渐出再卸载，不瞬灭。
+    fn close_model_menu(&mut self, cx: &mut Context<Self>) {
+        self.model_menu_open = false;
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        self.model_menu_presence
+            .set_open(false, Instant::now(), reduce_motion);
+        cx.notify();
+    }
+
     /// 清空模型过滤框并回到列表顶部：重新打开或选完一项都从干净的列表开始。
     pub(super) fn clear_model_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model_filter
@@ -4002,7 +4349,20 @@ impl WorkbenchView {
             )
         };
 
-        let panel = if self.model_menu_open {
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let now = Instant::now();
+        self.model_menu_presence
+            .set_open(self.model_menu_open, now, reduce_motion);
+        if self.model_menu_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        // 关闭时面板保留到渐出播完（Kettu A9 关闭 260ms 的量级），再卸载。
+        let menu_visible = self.model_menu_open || self.model_menu_presence.is_mounted(now);
+        let menu_progress = self.model_menu_presence.progress(now);
+        let menu_motion = !reduce_motion && self.window_active;
+        let menu_seq = self.model_menu_seq;
+
+        let panel = if menu_visible {
             let filtered = filter_choices(&models, &query);
             let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len() + 2);
             if query.trim().is_empty() {
@@ -4029,8 +4389,8 @@ impl WorkbenchView {
                                 OptionKind::Model,
                                 OptionChange::Clear,
                             );
-                            view.model_menu_open = false;
-                            cx.notify();
+                            view.home.bump_option_morph();
+                            view.close_model_menu(cx);
                         });
                     })
                     .into_any_element(),
@@ -4077,13 +4437,27 @@ impl WorkbenchView {
                                 OptionKind::Model,
                                 OptionChange::Set(value.clone()),
                             );
-                            view.model_menu_open = false;
-                            cx.notify();
+                            view.home.bump_option_morph();
+                            view.close_model_menu(cx);
                         });
                     })
                     .into_any_element(),
                 );
             }
+
+            // 菜单项错峰入场（A9）：代次只在打开时推进，普通重绘不重播。
+            let rows: Vec<AnyElement> = rows
+                .into_iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    crate::motion::animated_stagger_item(
+                        crate::motion::transition_id("wb-model-row", &index.to_string(), menu_seq),
+                        index,
+                        menu_motion,
+                        row,
+                    )
+                })
+                .collect();
 
             // 滚轮要真的滚列表：外层 `relative()` 只挂滚动条，内层才是滚动容器
             // （`max_h` + `overflow_y_scroll` + `track_scroll` 一个都不能少）。
@@ -4103,7 +4477,14 @@ impl WorkbenchView {
                         .children(rows),
                 );
 
-            let mut panel = v_flex().w(px(280.)).gap_1p5();
+            // 面板形态过渡（A9 `clip-path` 展开的近似）：淡入 + 自锚点上方 6px 落位。
+            // 宽度同时自 94% 展开（近似 `scale(0.94) → 1`）：只作用于这一个小面板。
+            let mut panel = v_flex()
+                .w(px(280. * (0.94 + 0.06 * menu_progress)))
+                .gap_1p5()
+                .relative()
+                .top(crate::motion::presence_offset(menu_progress))
+                .opacity(crate::motion::presence_opacity(menu_progress));
             if show_filter {
                 panel = panel.child(Input::new(&self.model_filter).small().w_full());
             }
@@ -4124,12 +4505,16 @@ impl WorkbenchView {
         let mut popover = Popover::new("wb-composer-model")
             .anchor(Anchor::BottomLeft)
             .offset(px(6.))
-            .open(self.model_menu_open)
+            .open(menu_visible)
             .on_open_change(move |open, window, cx| {
                 let open = *open;
                 let _ = weak_open.update(cx, |view, cx| {
                     view.model_menu_open = open;
+                    let reduce_motion = view.app_state.read(cx).reduce_motion();
+                    view.model_menu_presence
+                        .set_open(open, Instant::now(), reduce_motion);
                     if open {
+                        view.model_menu_seq = view.model_menu_seq.wrapping_add(1);
                         view.clear_model_filter(window, cx);
                         if has_filter {
                             // 长列表打开即可输入，不用先摸到输入框。
@@ -5377,6 +5762,8 @@ pub(super) fn choice_menu(
                                     kind,
                                     OptionChange::Clear,
                                 );
+                                view.home.bump_option_morph();
+                                cx.notify();
                             });
                         }
                     }),
@@ -5412,6 +5799,8 @@ pub(super) fn choice_menu(
                                         kind,
                                         OptionChange::Set(value.clone()),
                                     );
+                                    view.home.bump_option_morph();
+                                    cx.notify();
                                 });
                             }),
                     )
@@ -5623,12 +6012,16 @@ impl WorkbenchView {
             );
         }
         Some(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .flex_wrap()
-                .children(chips)
-                .into_any_element(),
+            probe(
+                h_flex()
+                    .id("wb-attachment-chips")
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(chips),
+                "wb-attachment-chips",
+            )
+            .into_any_element(),
         )
     }
 
@@ -5885,9 +6278,12 @@ impl Render for WorkbenchView {
             self.context_panel_drag_origin = None;
         }
 
-        let header = self.render_main_header(cx);
+        // 首页（空会话草稿）不显示会话顶栏与终端条：Kettu 的起始页是一整块主区。
+        // 会话有内容后两者自动回来，不额外存开关状态。
+        let home_active = self.home_view_active();
+        let header = (!home_active).then(|| self.render_main_header(cx));
         let body = self.render_main_body(&weak, window, cx);
-        let drawer = self.render_terminal_drawer(&weak, cx);
+        let drawer = (!home_active).then(|| self.render_terminal_drawer(&weak, cx));
 
         probe(v_flex().id("wb-root"), "wb-root")
             .size_full()
@@ -5895,7 +6291,7 @@ impl Render for WorkbenchView {
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_drag_move(cx.listener(Self::on_drag_move))
-            .child(header)
+            .when_some(header, |this, header| this.child(header))
             .child(
                 div()
                     .flex_1()
@@ -5904,7 +6300,7 @@ impl Render for WorkbenchView {
                     .overflow_hidden()
                     .child(body),
             )
-            .child(drawer)
+            .when_some(drawer, |this, drawer| this.child(drawer))
     }
 }
 
@@ -6152,7 +6548,8 @@ mod layout_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::{
-        choice_current, SessionOptions, WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
+        choice_current, QueuedPrompt, SessionOptions, WorkbenchView, HEADER_HEIGHT,
+        TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
@@ -7581,5 +7978,482 @@ mod layout_tests {
         });
         assert_eq!(node.sessions.len(), 1, "首条消息后草稿应落库");
         assert_eq!(node.sessions[0].id, session_id, "落库沿用草稿 id");
+    }
+
+    /// 运行中按 Enter 不再丢弃：第二条消息入队（含文本与空附件），输入清空、
+    /// 不产生幻影用户消息，本轮结束由 `TurnFinished` 派发。
+    #[gpui_kit::test]
+    fn send_prompt_while_running_enqueues_instead_of_dropping(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            // 不存在的 Agent：引擎侧不会真的拉起子进程。
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("queue-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+
+        // 第一条：首页输入框发送 → 会话 Running。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.home_composer.update(cx, |state, cx| {
+                    state.set_value("第一条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Running)
+        );
+
+        // 第二条：运行中再发 → 入队，输入清空，对话流不新增用户消息。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("第二条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        let queued_len = view.read_with(cx, |view, _| {
+            view.queued
+                .get(&session_id)
+                .map(std::collections::VecDeque::len)
+                .unwrap_or(0)
+        });
+        assert_eq!(queued_len, 1, "运行中第二条应入队");
+        let queued_text = view.read_with(cx, |view, _| {
+            view.queued
+                .get(&session_id)
+                .and_then(|queue| queue.front())
+                .map(|prompt| prompt.text.clone())
+        });
+        assert_eq!(queued_text.as_deref(), Some("第二条"));
+        let composer_text =
+            view.read_with(cx, |view, cx| view.composer.read(cx).value().to_string());
+        assert!(
+            composer_text.is_empty(),
+            "入队后输入应清空：{composer_text:?}"
+        );
+        let blocks = view.read_with(cx, |view, _| view.chats[&session_id].blocks.len());
+        assert_eq!(blocks, 1, "入队不得产生幻影用户消息");
+    }
+
+    /// 首页草稿会话的夹具：已加载、没有任何消息，`render_home` 接管主区。
+    fn home_session_fixture(
+        dir: &tempfile::TempDir,
+    ) -> (Workspace, Session, Session, Session, Session) {
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let workspace = Workspace::new("tst", root.to_string_lossy().to_string());
+        let draft = Session::new(&workspace.id, "claude-code", "新会话");
+        let mut older = Session::new(&workspace.id, "claude-code", "旧会话");
+        older.updated_at = 10;
+        let mut newer = Session::new(&workspace.id, "claude-code", "新会话");
+        newer.updated_at = 30;
+        let mut sibling = Session::new("other-ws", "codex", "隔壁项目");
+        sibling.updated_at = 20;
+        (workspace, draft, older, newer, sibling)
+    }
+
+    /// 首页（空草稿会话）隐藏会话顶栏与终端条；会话有消息后两者恢复。
+    #[gpui_kit::test]
+    fn home_hides_session_header_and_terminal_drawer_until_messages_exist(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let (workspace, draft, _older, _newer, _sibling) = home_session_fixture(&dir);
+        let workspace_id = workspace.id.clone();
+        let session_id = draft.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![draft],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(cx.debug_bounds("wb-home").is_some(), "空草稿会话应渲染首页");
+        let greeting = cx.debug_bounds("wb-home-greeting").expect("问候语");
+        let starline = cx.debug_bounds("wb-starline").expect("StarLine 星标");
+        assert!(
+            starline.size.width > px(0.0) && starline.center().x > greeting.right(),
+            "StarLine 应贴在问候语右侧：starline {starline:?} greeting {greeting:?}"
+        );
+        assert!(
+            cx.debug_bounds("wb-header-delegate-slot").is_none(),
+            "首页不应显示会话顶栏"
+        );
+        assert!(
+            cx.debug_bounds("wb-terminal-collapsed").is_none(),
+            "首页不应显示终端条"
+        );
+
+        // 会话有第一条消息后：首页退出，顶栏与终端条回来。
+        view.update(cx, |view, cx| {
+            let chat = view.chats.get_mut(&session_id).expect("会话已注入");
+            chat.push_user("你好".to_string());
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Running);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-home").is_none(), "有消息后不再渲染首页");
+        assert!(
+            cx.debug_bounds("wb-header-delegate-slot").is_some(),
+            "有消息后会话顶栏应恢复"
+        );
+        assert!(
+            cx.debug_bounds("wb-terminal-collapsed").is_some(),
+            "有消息后终端条应恢复"
+        );
+    }
+
+    /// 「继续会话」Pickup：只列真实可继续会话（排除当前草稿），点击折叠按钮后
+    /// 高度收起到 0 并卸载行，再点展开恢复。
+    #[gpui_kit::test]
+    fn home_pickup_lists_real_sessions_and_folds_to_zero(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let (workspace, draft, older, newer, sibling) = home_session_fixture(&dir);
+        let workspace_id = workspace.id.clone();
+        let session_id = draft.id.clone();
+        let resumed_id = newer.id.clone();
+        let mut other_ws = Workspace::new(
+            "other-ws",
+            dir.path().join("other-ws").to_string_lossy().to_string(),
+        );
+        other_ws.updated_at = 20;
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![
+                WorkspaceNode {
+                    workspace,
+                    sessions: vec![draft, older, newer],
+                },
+                WorkspaceNode {
+                    workspace: other_ws,
+                    sessions: vec![sibling],
+                },
+            ];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let section = cx.debug_bounds("wb-pickup").expect("Pickup 应渲染");
+        assert!(section.size.width > px(0.0) && section.size.height > px(0.0));
+        // 三个真实会话（两个本工作区 + 一个隔壁）都在，当前草稿不在。
+        let row0 = cx.debug_bounds("wb-pickup-row-0").expect("第一行");
+        let row1 = cx.debug_bounds("wb-pickup-row-1").expect("第二行");
+        let row2 = cx.debug_bounds("wb-pickup-row-2").expect("第三行");
+        assert!(
+            cx.debug_bounds("wb-pickup-row-3").is_none(),
+            "草稿不该列进 Pickup（共 4 个会话，只有 3 个真实可继续）"
+        );
+        assert!(
+            row0.top() < row1.top() && row1.top() < row2.top(),
+            "按最近活动倒序"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.nodes.len()),
+            2,
+            "跨工作区收集"
+        );
+
+        let expanded = cx.debug_bounds("wb-pickup-body").expect("Pickup 主体");
+        assert!(
+            expanded.size.height > px(60.0),
+            "展开态应容纳三行：{:?}",
+            expanded.size
+        );
+
+        // 点折叠：立刻进入折叠态（仍在播高度动画），播完高度归零并卸载行。
+        let toggle = cx.debug_bounds("wb-pickup-toggle").expect("折叠按钮");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.home.pickup_collapsed()),
+            "点击后应进入折叠态"
+        );
+        // 折叠动画 320ms：等它播完（状态机读 std::time::Instant）。
+        std::thread::sleep(std::time::Duration::from_millis(360));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let folded = cx
+            .debug_bounds("wb-pickup-body")
+            .expect("折叠后主体容器仍在");
+        assert!(
+            folded.size.height <= px(1.0),
+            "折叠到位后高度应归零：{:?}",
+            folded.size
+        );
+        assert!(
+            cx.debug_bounds("wb-pickup-row-0").is_none(),
+            "折叠到位后行应卸载"
+        );
+
+        // 再点展开：动画播完回到原高度，行重新出现。
+        let toggle = cx.debug_bounds("wb-pickup-toggle").expect("折叠按钮");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(360));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!view.read_with(cx, |view, _| view.home.pickup_collapsed()));
+        let expanded = cx.debug_bounds("wb-pickup-body").expect("展开后主体");
+        assert!(
+            expanded.size.height > px(60.0),
+            "展开后高度应恢复：{:?}",
+            expanded.size
+        );
+        assert!(
+            cx.debug_bounds("wb-pickup-row-0").is_some(),
+            "展开后行应回来"
+        );
+
+        // 点第一行（最近活动的真实会话）即恢复该会话：切出首页。
+        let row0 = cx.debug_bounds("wb-pickup-row-0").expect("第一行");
+        cx.simulate_click(row0.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.active_session.clone()),
+            Some(resumed_id),
+            "点击 Pickup 行应切到该会话"
+        );
+        assert!(cx.debug_bounds("wb-home").is_none(), "恢复会话后应离开首页");
+    }
+
+    /// 首页文件拖拽：拖入时覆盖层出现，落下后消失，且附件走既有附件链路。
+    #[gpui_kit::test]
+    fn home_drop_overlay_appears_on_drag_and_attaches_dropped_files(cx: &mut TestAppContext) {
+        use gpui_kit::{ExternalPaths, FileDropEvent};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let (workspace, draft, _older, _newer, _sibling) = home_session_fixture(&dir);
+        let workspace_id = workspace.id.clone();
+        let session_id = draft.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![draft],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-home-drop").is_none(),
+            "没有拖拽时不显示覆盖层"
+        );
+
+        let page = cx.debug_bounds("wb-home").expect("首页");
+        let drop_at = page.center();
+        // 平台拖入：文件拖拽被窗口转成内部拖拽，`drag_over` 样式求值时挂起覆盖层。
+        cx.simulate_event(FileDropEvent::Entered {
+            position: drop_at,
+            paths: ExternalPaths::default(),
+        });
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert!(
+            view.read_with(cx, |view, _| view.home.drop_hover()),
+            "拖入文件后应标记悬停"
+        );
+        assert!(
+            cx.debug_bounds("wb-home-drop").is_some(),
+            "拖入文件后应出现覆盖层"
+        );
+
+        // 落下（平台提交）：覆盖层消失，`on_drop` 走既有附件链路（空路径不附加）。
+        cx.simulate_event(FileDropEvent::Submit { position: drop_at });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !view.read_with(cx, |view, _| view.home.drop_hover()),
+            "落下后悬停复位"
+        );
+        assert!(
+            cx.debug_bounds("wb-home-drop").is_none(),
+            "落下后覆盖层消失"
+        );
+
+        // 真实文件走同一条附加路径：落到 attached_files，输入卡出现芯片。
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, b"# notes").expect("写临时文件");
+        let added = view.update(cx, |view, cx| view.attach_dropped_paths(vec![notes], cx));
+        assert_eq!(added, 1);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.attached_files.len()),
+            1,
+            "文件应附加到本条消息"
+        );
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let chips = cx
+            .debug_bounds("wb-attachment-chips")
+            .expect("附加成功后输入卡应出现文件芯片");
+        let card = cx.debug_bounds("wb-composer").expect("Composer");
+        assert!(
+            chips.size.height > px(0.0)
+                && chips.top() >= card.top()
+                && chips.bottom() <= card.bottom(),
+            "文件芯片应落在首页输入卡内：chips {chips:?} card {card:?}"
+        );
+    }
+
+    /// 排队消息卡片：贴在 Composer 上方扇出，可单条删除。
+    #[gpui_kit::test]
+    fn queued_prompt_card_renders_above_composer_and_removes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let workspace = Workspace::new("tst", root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "claude-code", "会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user("正在跑".to_string());
+        chat.status = SessionStatus::Running;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Running);
+            view.queued.insert(
+                session_id.clone(),
+                std::collections::VecDeque::from([QueuedPrompt {
+                    id: 7,
+                    text: "下一条".to_string(),
+                    files: Vec::new(),
+                    images: Vec::new(),
+                }]),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let queue = cx.debug_bounds("wb-queue").expect("排队区应渲染");
+        let card = cx.debug_bounds("wb-queue-card-7").expect("排队卡片");
+        let composer = cx.debug_bounds("wb-composer").expect("Composer");
+        assert!(queue.size.height > px(0.0));
+        assert!(
+            card.bottom() <= composer.top() + px(1.0),
+            "排队卡片应在 Composer 上方：card {:?} composer {:?}",
+            card,
+            composer
+        );
+
+        let remove = cx.debug_bounds("wb-queue-remove-7").expect("删除按钮");
+        cx.simulate_click(remove.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| !view.queued.contains_key(&session_id)),
+            "删除后队列应清空并移除空条目"
+        );
+        assert!(
+            cx.debug_bounds("wb-queue").is_none(),
+            "队列空了后排队长不渲染"
+        );
     }
 }

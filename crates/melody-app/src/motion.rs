@@ -938,6 +938,183 @@ pub fn animated_glide(
         .into_any_element()
 }
 
+/// 排队消息卡片扇出的起始下沉量（Kettu A16，px）。
+pub const QUEUE_FANOUT_OFFSET: f32 = 10.0;
+
+/// 排队消息卡片扇出的水平「由窄到宽」起始内缩（近似 `scale(0.96) → 1`，px）。
+pub const QUEUE_FANOUT_INSET: f32 = 12.0;
+
+/// 首页 Composer 卡入场时的水平内缩（近似 Kettu 卡片的 `scale(0.98) → 1`，px）。
+///
+/// GPUI 没有通用 `transform: scale`：只在入场这一轮把卡片左右各收 `inset`，播完
+/// 精确回到 0（布局宽度恢复 `w_full`）。
+pub const CARD_ENTER_INSET: f32 = 10.0;
+
+/// 排队消息卡片之间的错峰步长（Kettu A16 子项 `+90ms`）。
+pub const QUEUE_CARD_STAGGER: Duration = Duration::from_millis(90);
+
+/// 排队消息卡片入场时长（Kettu A16 几何 340ms，只动 `opacity` 与绘制位移）。
+pub const DURATION_QUEUE_FANOUT: Duration = Duration::from_millis(340);
+
+/// 全宽错峰入场 + 垂直上浮：`w_full` 容器内的块级子项（首页 Composer 卡、底栏）
+/// 需要占满列宽，[`animated_stagger_item`] 的普通包装盒会让他们退化成内容宽度。
+///
+/// 只动 `opacity` 与 `relative + top`（不改布局），走 `DURATION_RISE` +
+/// [`ease_out_quint`]，延迟仍按 [`stagger_delay`] 步进；`enabled == false` 时
+/// 零开销返回原元素。
+pub fn animated_stagger_rise(
+    id: impl Into<ElementId>,
+    index: usize,
+    enabled: bool,
+    distance: f32,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    let Some(delay) = stagger_delay(index).filter(|_| enabled) else {
+        return content.into_any_element();
+    };
+    let has_delay = !delay.is_zero();
+    let mut animations = Vec::with_capacity(2);
+    if has_delay {
+        animations.push(Animation::new(delay));
+    }
+    animations.push(Animation::new(DURATION_RISE).with_easing(ease_out_quint));
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(content)
+        .with_animations(id, animations, move |this, animation_ix, delta| {
+            if has_delay && animation_ix == 0 {
+                this.opacity(0.0).relative().top(px(distance))
+            } else {
+                this.opacity(enter_opacity(delta))
+                    .relative()
+                    .top(fade_slide_offset(distance, delta))
+            }
+        })
+        .into_any_element()
+}
+
+/// 同 [`animated_stagger_rise`]，入场同时用左右内缩 `inset` 近似 `scale(0.98) → 1`。
+///
+/// 只用于页面级的少数大块（首页 Composer 卡）：一轮错峰入场里宽度由窄到满，播完
+/// 回到 `w_full`，普通重绘不再改变布局。
+pub fn animated_stagger_scale_rise(
+    id: impl Into<ElementId>,
+    index: usize,
+    enabled: bool,
+    distance: f32,
+    inset: f32,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    let Some(delay) = stagger_delay(index).filter(|_| enabled) else {
+        return content.into_any_element();
+    };
+    let has_delay = !delay.is_zero();
+    let mut animations = Vec::with_capacity(2);
+    if has_delay {
+        animations.push(Animation::new(delay));
+    }
+    animations.push(Animation::new(DURATION_RISE).with_easing(ease_out_quint));
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(content)
+        .with_animations(id, animations, move |this, animation_ix, delta| {
+            if has_delay && animation_ix == 0 {
+                this.opacity(0.0).relative().top(px(distance)).mx(px(inset))
+            } else {
+                this.opacity(enter_opacity(delta))
+                    .relative()
+                    .top(fade_slide_offset(distance, delta))
+                    .mx(px(inset * (1.0 - delta.clamp(0.0, 1.0))))
+            }
+        })
+        .into_any_element()
+}
+
+/// 排队消息卡片扇出入场（Kettu A16）：按 [`QUEUE_CARD_STAGGER`] 错峰，从
+/// [`QUEUE_FANOUT_OFFSET`] 上浮归位，时长 [`DURATION_QUEUE_FANOUT`] + `ease_out_quint`。
+///
+/// 只动 `opacity` 与 `relative + top`；`index` 超出 4 张起直接就位（扇太多会乱）。
+pub fn animated_queue_card(
+    id: impl Into<ElementId>,
+    index: usize,
+    enabled: bool,
+    content: impl IntoElement + 'static,
+) -> AnyElement {
+    if !enabled || index >= 4 {
+        return content.into_any_element();
+    }
+    let delay = QUEUE_CARD_STAGGER.saturating_mul(index as u32);
+    let has_delay = !delay.is_zero();
+    let mut animations = Vec::with_capacity(2);
+    if has_delay {
+        animations.push(Animation::new(delay));
+    }
+    animations.push(Animation::new(DURATION_QUEUE_FANOUT).with_easing(ease_out_quint));
+    div()
+        .child(content)
+        .with_animations(id, animations, move |this, animation_ix, delta| {
+            if has_delay && animation_ix == 0 {
+                this.opacity(0.0)
+                    .relative()
+                    .top(px(QUEUE_FANOUT_OFFSET))
+                    .mx(px(QUEUE_FANOUT_INSET))
+            } else {
+                this.opacity(enter_opacity(delta))
+                    .relative()
+                    .top(fade_slide_offset(QUEUE_FANOUT_OFFSET, delta))
+                    .mx(px(QUEUE_FANOUT_INSET * (1.0 - delta.clamp(0.0, 1.0))))
+            }
+        })
+        .into_any_element()
+}
+
+/// Kettu A29 StarLine 的星标弹入时长（`kstar-pop` 560ms）。
+pub const DURATION_STAR_POP: Duration = Duration::from_millis(560);
+/// Kettu A29 StarLine 的粒子飞散时长（`kstar-fly` 680ms）。
+pub const DURATION_STAR_FLY: Duration = Duration::from_millis(680);
+/// Kettu A29 StarLine 的光环扩散时长（`kstar-ring` 620ms）。
+pub const DURATION_STAR_RING: Duration = Duration::from_millis(620);
+
+/// Kettu `kstar-pop` 关键帧：`0.6 (0%) → 1.4 (38%) → 0.92 (70%) → 1.0 (100%)`。
+///
+/// 入参是线性进度，越界夹紧；只用于小图标（通过尺寸实现缩放），最终收敛到 `1.0`。
+pub fn star_pop_scale(delta: f32) -> f32 {
+    let t = delta.clamp(0.0, 1.0);
+    let seg = |from: f32, to: f32, a: f32, b: f32| {
+        let local = ((t - from) / (to - from)).clamp(0.0, 1.0);
+        a + (b - a) * ease_out_quint(local)
+    };
+    if t < 0.38 {
+        seg(0.0, 0.38, 0.6, 1.4)
+    } else if t < 0.70 {
+        seg(0.38, 0.70, 1.4, 0.92)
+    } else {
+        seg(0.70, 1.0, 0.92, 1.0)
+    }
+}
+
+/// Kettu `kstar-fly` 的透明度：前 65% 保持 `1.0`，尾段淡出到 `0.0`。
+pub fn star_fly_opacity(delta: f32) -> f32 {
+    let t = delta.clamp(0.0, 1.0);
+    if t <= 0.65 {
+        1.0
+    } else {
+        (1.0 - (t - 0.65) / 0.35).clamp(0.0, 1.0)
+    }
+}
+
+/// Kettu `kstar-ring` 的光环：`0.3 → 2.1` 扩散且 `0.6 → 0.0` 淡出。
+///
+/// 返回 `(scale, opacity)`，入参为线性进度，有限一轮后停在 `(2.1, 0.0)`。
+pub fn star_ring_sample(delta: f32) -> (f32, f32) {
+    let t = ease_standard(delta.clamp(0.0, 1.0));
+    (0.3 + (2.1 - 0.3) * t, 0.6 * (1.0 - t))
+}
+
 /// 将 [`PresenceTransition::progress`] 应用到元素：进度即透明度，并附带对称的 6px 位移。
 ///
 /// 与 [`PresenceTransition`] 搭配使用，让「渐出播完再卸载」的面板无需在视图里
@@ -1133,14 +1310,16 @@ mod tests {
         ease_picker_glide, ease_segment, ease_standard, enter_offset, enter_opacity,
         fade_slide_offset, fold_content_opacity, fold_height, glide_opacity, glide_rect,
         glide_slide_offset, pop_scale, popover_offset, presence_offset, presence_opacity,
-        press_scale, pulse_opacity, stagger_delay, transition_id, FoldTransition, GlideRect,
-        GlideTransition, InterruptibleTransition, MotionDirection, PresenceTransition,
-        ScaleTransition, DIRECTION_OFFSET, DURATION_BASE, DURATION_FAST, DURATION_FRAME_RISE,
+        press_scale, pulse_opacity, stagger_delay, star_fly_opacity, star_pop_scale,
+        star_ring_sample, transition_id, FoldTransition, GlideRect, GlideTransition,
+        InterruptibleTransition, MotionDirection, PresenceTransition, ScaleTransition,
+        CARD_ENTER_INSET, DIRECTION_OFFSET, DURATION_BASE, DURATION_FAST, DURATION_FRAME_RISE,
         DURATION_GLIDE, DURATION_LG, DURATION_MICRO, DURATION_OPEN, DURATION_POP, DURATION_PRESS,
         DURATION_PULSE_ATTENTION, DURATION_PULSE_REVEAL, DURATION_RISE, DURATION_SPATIAL,
-        DURATION_STANDARD, DURATION_THUMB, DURATION_XS, ENTER_OFFSET, OVERLAY_OFFSET, PEEK_OFFSET,
-        POP_OVERSHOOT_AT, POP_SCALE_FROM, POP_SCALE_OVERSHOOT, PRESENCE_OFFSET, PRESS_SCALE,
-        RISE_OFFSET, STAGGER_LIMIT, STAGGER_STEP,
+        DURATION_STANDARD, DURATION_STAR_FLY, DURATION_STAR_POP, DURATION_STAR_RING,
+        DURATION_THUMB, DURATION_XS, ENTER_OFFSET, OVERLAY_OFFSET, PEEK_OFFSET, POP_OVERSHOOT_AT,
+        POP_SCALE_FROM, POP_SCALE_OVERSHOOT, PRESENCE_OFFSET, PRESS_SCALE, QUEUE_CARD_STAGGER,
+        QUEUE_FANOUT_INSET, QUEUE_FANOUT_OFFSET, RISE_OFFSET, STAGGER_LIMIT, STAGGER_STEP,
     };
 
     /// 采样步长（16ms ≈ 60fps）。
@@ -1963,5 +2142,55 @@ mod tests {
         fold.set_collapsed(false, done, true);
         assert!((fold.height_at(done) - 120.0).abs() < f32::EPSILON);
         assert!(!fold.is_running(done));
+    }
+
+    #[test]
+    fn starline_burst_samples_are_finite_and_bounded() {
+        // kstar-pop：0.6 → 1.4（38%）→ 0.92（70%）→ 1.0，过冲峰值在 38% 附近。
+        assert!((star_pop_scale(0.0) - 0.6).abs() < 1e-4);
+        assert!((star_pop_scale(0.38) - 1.4).abs() < 1e-4);
+        assert!((star_pop_scale(0.70) - 0.92).abs() < 1e-4);
+        assert!((star_pop_scale(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!((star_pop_scale(-1.0) - 0.6).abs() < 1e-4);
+        assert!((star_pop_scale(4.0) - 1.0).abs() < f32::EPSILON);
+        for step in 0..=20 {
+            let value = star_pop_scale(step as f32 / 20.0);
+            assert!(
+                (0.6 - 1e-4..=1.4 + 1e-4).contains(&value),
+                "pop 越界：{value}"
+            );
+        }
+
+        // kstar-fly：前 65% 保持可见，尾段淡出到 0。
+        assert_eq!(star_fly_opacity(0.0), 1.0);
+        assert_eq!(star_fly_opacity(0.65), 1.0);
+        assert!(star_fly_opacity(0.8) > 0.0 && star_fly_opacity(0.8) < 1.0);
+        assert!(star_fly_opacity(1.0).abs() < f32::EPSILON);
+        assert_eq!(star_fly_opacity(-1.0), 1.0);
+        assert!(star_fly_opacity(9.0).abs() < f32::EPSILON);
+
+        // kstar-ring：0.3 → 2.1 扩散，0.6 → 0 淡出。
+        let (scale, opacity) = star_ring_sample(0.0);
+        assert!((scale - 0.3).abs() < 1e-4);
+        assert!((opacity - 0.6).abs() < 1e-4);
+        let (scale, opacity) = star_ring_sample(1.0);
+        assert!((scale - 2.1).abs() < 1e-4);
+        assert!(opacity.abs() < f32::EPSILON);
+        let (mid_scale, mid_opacity) = star_ring_sample(0.5);
+        assert!(mid_scale > 0.3 && mid_scale < 2.1);
+        assert!(mid_opacity > 0.0 && mid_opacity < 0.6);
+    }
+
+    #[test]
+    fn queue_fanout_and_menu_morph_tokens_match_kettu() {
+        assert_eq!(QUEUE_CARD_STAGGER, Duration::from_millis(90));
+        assert_eq!(QUEUE_FANOUT_OFFSET, 10.0);
+        assert_eq!(QUEUE_FANOUT_INSET, 12.0);
+        assert_eq!(CARD_ENTER_INSET, 10.0);
+        assert_eq!(DURATION_STAR_POP, Duration::from_millis(560));
+        assert_eq!(DURATION_STAR_FLY, Duration::from_millis(680));
+        assert_eq!(DURATION_STAR_RING, Duration::from_millis(620));
+        assert!(DURATION_STAR_POP < DURATION_STAR_FLY);
+        assert!(DURATION_OPEN >= DURATION_LG);
     }
 }

@@ -1,0 +1,470 @@
+//! 「继续会话」Pickup：Kettu `kettu-pickup`（`new-session.tsx:2829-2900`、
+//! `new-session.css:151-260`）。
+//!
+//! 数据只来自工作台会话树里的真实会话：跨工作区按 `updated_at` 倒序，排除当前
+//! 正在看的会话，最多 [`PICKUP_LIMIT`] 条。每行是 Agent 图标 + 标题 + 真实运行
+//! 状态 + 项目名，点击恢复该会话。
+//!
+//! 动效（有限时长、`reduce_motion` 关掉）：
+//! - 入场 A1 `ui-as-cmd-in`：120ms 延迟后 320ms `ease_standard` 淡入，自上方 6px 落位；
+//! - 折叠 A2：`FoldTransition` 高度 320ms `--ease-fold` + 内容 180ms 透明度。
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use agents_db::SessionStatus;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::*;
+
+use super::agent_icon;
+#[cfg(test)]
+use super::home::HomeState;
+use super::store::WorkspaceNode;
+use super::view::{probe, probe_dynamic, Palette, WorkbenchView};
+
+/// 行高（Kettu `36px * --ui-scale`）。
+pub(super) const PICKUP_ROW_HEIGHT: f32 = 36.0;
+/// 行间距（Kettu `gap: calc(2px * --spacing-scale)`）。
+pub(super) const PICKUP_ROW_GAP: f32 = 2.0;
+/// 标题行高度（「继续会话」+ 收起按钮）。
+pub(super) const PICKUP_LABEL_HEIGHT: f32 = 24.0;
+/// 列表最多展示的会话数。
+pub(super) const PICKUP_LIMIT: usize = 5;
+/// 与 Composer 卡对齐的内容宽度上限（Kettu `max-width: 640px`）。
+pub(super) const PICKUP_MAX_WIDTH: f32 = 640.0;
+/// A1 入场延迟（Kettu `var(--duration-xs)` = 120ms）。
+const PICKUP_ENTER_DELAY: Duration = Duration::from_millis(120);
+/// A1 入场起点位移（Kettu `translateY(-6px)`）。
+const PICKUP_ENTER_OFFSET: f32 = 6.0;
+
+/// 一条可继续的真实会话（跨工作区）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PickupEntry {
+    pub(super) workspace_id: String,
+    pub(super) workspace_name: String,
+    pub(super) session_id: String,
+    pub(super) agent_id: String,
+    pub(super) title: String,
+    pub(super) updated_at: i64,
+    pub(super) status: SessionStatus,
+}
+
+/// 从真实会话树收集可继续的会话：排除当前会话，按最近活动倒序截断。
+///
+/// `live_statuses` 是本进程里的实时状态（比落库快照新），缺省回落到会话自身的
+/// `status`。没有任何会话时返回空，调用方据此不渲染 Pickup。
+pub(super) fn collect(
+    nodes: &[WorkspaceNode],
+    active_session: Option<&str>,
+    live_statuses: &HashMap<String, SessionStatus>,
+) -> Vec<PickupEntry> {
+    let mut entries: Vec<PickupEntry> = Vec::new();
+    for node in nodes {
+        for session in &node.sessions {
+            if active_session == Some(session.id.as_str()) {
+                continue;
+            }
+            let status = live_statuses
+                .get(&session.id)
+                .copied()
+                .unwrap_or(session.status);
+            entries.push(PickupEntry {
+                workspace_id: node.workspace.id.clone(),
+                workspace_name: node.workspace.name.clone(),
+                session_id: session.id.clone(),
+                agent_id: session.agent_id.clone(),
+                title: session.title.clone(),
+                updated_at: session.updated_at,
+                status,
+            });
+        }
+    }
+    entries.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| right.session_id.cmp(&left.session_id))
+    });
+    entries.truncate(PICKUP_LIMIT);
+    entries
+}
+
+/// Pickup 展开态的高度：标题行 + 每行 36px + 行间距。
+pub(super) fn expanded_height(rows: usize) -> f32 {
+    if rows == 0 {
+        return 0.0;
+    }
+    PICKUP_LABEL_HEIGHT + rows as f32 * (PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP) + PICKUP_ROW_GAP
+}
+
+/// 真实运行状态的中文标签（Kettu `PickupStatus`）。
+fn status_label(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Idle => "空闲",
+        SessionStatus::Running => "运行中",
+        SessionStatus::WaitingApproval => "等待审批",
+        SessionStatus::Error => "失败",
+    }
+}
+
+/// 状态点的颜色：等待 / 运行用强调色，失败用危险色，空闲用弱化色。
+fn status_color(status: SessionStatus, palette: &Palette, danger: Hsla) -> Hsla {
+    match status {
+        SessionStatus::Idle => palette.muted,
+        SessionStatus::Running => palette.primary,
+        SessionStatus::WaitingApproval => palette.accent,
+        SessionStatus::Error => danger,
+    }
+}
+
+impl WorkbenchView {
+    /// 首页下方「继续会话」Pickup：没有可继续的真实会话时返回 `None`。
+    pub(super) fn render_home_pickup(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let entries = collect(&self.nodes, self.active_session.as_deref(), &self.statuses);
+        self.home
+            .sync_pickup_rows(entries.len(), expanded_height(entries.len()));
+        if entries.is_empty() {
+            return None;
+        }
+
+        let palette = Palette::from_app(cx);
+        let Palette {
+            border,
+            surface,
+            muted,
+            foreground,
+            hover,
+            subtitle,
+            ..
+        } = palette;
+        let danger = cx.theme().danger;
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let motion = !reduce_motion && self.window_active;
+        let collapsed = self.home.pickup_collapsed();
+        let generation = self.home.generation();
+        let now = Instant::now();
+        let (height, content_opacity, mounted) = self.home.pickup_fold(now);
+        if self.home.pickup_fold_running(now) {
+            window.request_animation_frame();
+        }
+
+        // 标题行：「继续会话」+ 收起 / 展开按钮（折叠后仍可见，用来再展开）。
+        let weak_toggle = weak.clone();
+        let toggle = probe_dynamic(
+            div()
+                .id("wb-pickup-toggle")
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|style| style.bg(hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_toggle.update(cx, |view, cx| {
+                        let reduce_motion = view.app_state.read(cx).reduce_motion();
+                        view.home.toggle_pickup(Instant::now(), reduce_motion);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    Icon::new(if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .with_size(px(12.))
+                    .text_color(muted),
+                ),
+            || "wb-pickup-toggle".to_string(),
+        );
+        let header = h_flex()
+            .w_full()
+            .h(px(PICKUP_LABEL_HEIGHT))
+            .items_center()
+            .justify_between()
+            .px(px(10.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(subtitle)
+                            .child("继续会话"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(muted.alpha(0.7))
+                            .child(entries.len().to_string()),
+                    ),
+            )
+            .child(toggle);
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(entries.len());
+        if mounted {
+            for (index, entry) in entries.iter().enumerate() {
+                let weak = weak.clone();
+                let workspace_id = entry.workspace_id.clone();
+                let session_id = entry.session_id.clone();
+                let status = entry.status;
+                let dot = status_color(status, &palette, danger);
+                let row = probe_dynamic(
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "wb-pickup-row-{}",
+                            entry.session_id
+                        )))
+                        .w_full()
+                        .h(px(PICKUP_ROW_HEIGHT))
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hover))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let workspace_id = workspace_id.clone();
+                            let session_id = session_id.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.select_session(&workspace_id, &session_id, cx);
+                            });
+                        })
+                        .child(agent_icon::agent_icon(&entry.agent_id, px(16.)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(foreground)
+                                .child(entry.title.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
+                                .child(div().size(px(6.)).rounded(px(999.)).bg(dot))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(if status == SessionStatus::Error {
+                                            danger
+                                        } else {
+                                            muted
+                                        })
+                                        .child(status_label(status)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(96.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(subtitle)
+                                .child(entry.workspace_name.clone()),
+                        ),
+                    move || format!("wb-pickup-row-{index}"),
+                );
+                rows.push(row.into_any_element());
+            }
+        }
+
+        // 折叠容器：高度由 `FoldTransition` 插值，内容透明度按 180ms 节奏同步。
+        let body = probe(
+            div()
+                .id("wb-pickup-body")
+                .w_full()
+                .h(px(height))
+                .overflow_hidden()
+                .opacity(content_opacity),
+            "wb-pickup-body",
+        )
+        .child(v_flex().w_full().gap(px(PICKUP_ROW_GAP)).children(rows));
+
+        let section = probe(
+            v_flex()
+                .id("wb-pickup")
+                .w_full()
+                .max_w(px(PICKUP_MAX_WIDTH))
+                .mt(px(28.))
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(border.alpha(0.5))
+                        .bg(surface.alpha(0.25))
+                        .py(px(4.))
+                        .child(header)
+                        .child(body),
+                ),
+            "wb-pickup",
+        );
+
+        let key = format!("{}-{generation}", entries.len());
+        if motion {
+            // A1：延迟 120ms 后 320ms 淡入，自上方 6px 落位（只动绘制属性）。
+            Some(
+                section
+                    .with_animations(
+                        crate::motion::transition_id("wb-pickup-in", &key, generation),
+                        vec![
+                            Animation::new(PICKUP_ENTER_DELAY),
+                            Animation::new(crate::motion::DURATION_OPEN)
+                                .with_easing(crate::motion::ease_standard),
+                        ],
+                        |this, animation_ix, delta| {
+                            if animation_ix == 0 {
+                                this.opacity(0.0).relative().top(px(-PICKUP_ENTER_OFFSET))
+                            } else {
+                                this.opacity(crate::motion::enter_opacity(delta))
+                                    .relative()
+                                    .top(px(-PICKUP_ENTER_OFFSET * (1.0 - delta)))
+                            }
+                        },
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            Some(section.into_any_element())
+        }
+    }
+}
+
+/// 折叠状态机是否收起到位：`HomeState` 与 `expanded_height` 的纯函数入口。
+///
+/// 供 `home_pickup` 自己的单测验证「空列表不渲染、行数 → 高度」的映射。
+#[cfg(test)]
+pub(super) fn pickup_visible(entries: &[PickupEntry], home: &HomeState, now: Instant) -> bool {
+    !entries.is_empty() && home.pickup_fold(now).2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        collect, expanded_height, pickup_visible, status_label, PickupEntry, PICKUP_LABEL_HEIGHT,
+        PICKUP_LIMIT, PICKUP_ROW_GAP, PICKUP_ROW_HEIGHT,
+    };
+    use crate::shell::workbench::home::HomeState;
+    use crate::shell::workbench::store::WorkspaceNode;
+    use agents_db::{Session, SessionStatus, Workspace};
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    fn node(name: &str, sessions: Vec<Session>) -> WorkspaceNode {
+        WorkspaceNode {
+            workspace: Workspace::new(name, format!("/tmp/{name}")),
+            sessions,
+        }
+    }
+
+    fn session(title: &str, updated_at: i64) -> Session {
+        let mut session = Session::new("ws", "claude-code", title);
+        session.updated_at = updated_at;
+        session
+    }
+
+    #[test]
+    fn collect_skips_active_session_and_sorts_by_recent_activity() {
+        let mut older = session("旧的", 10);
+        older.id = "s-old".to_string();
+        let mut newer = session("新的", 30);
+        newer.id = "s-new".to_string();
+        let mut active = session("当前草稿", 99);
+        active.id = "s-active".to_string();
+        let nodes = vec![
+            node("alpha", vec![older, active]),
+            node("beta", vec![newer]),
+        ];
+
+        let entries = collect(&nodes, Some("s-active"), &HashMap::new());
+        assert_eq!(entries.len(), 2, "当前会话不列进 Pickup");
+        assert_eq!(entries[0].session_id, "s-new", "最近活动的排前面");
+        assert_eq!(entries[0].workspace_name, "beta");
+        assert_eq!(entries[1].session_id, "s-old");
+        assert_eq!(entries[1].workspace_name, "alpha");
+    }
+
+    #[test]
+    fn collect_prefers_live_status_and_caps_the_list() {
+        let sessions: Vec<Session> = (0..8)
+            .map(|index| {
+                let mut s = session(&format!("会话 {index}"), index as i64);
+                s.id = format!("s-{index}");
+                s
+            })
+            .collect();
+        let nodes = vec![node("alpha", sessions)];
+        let mut live = HashMap::new();
+        live.insert("s-7".to_string(), SessionStatus::Running);
+
+        let entries = collect(&nodes, None, &live);
+        assert_eq!(entries.len(), PICKUP_LIMIT, "超出上限应截断");
+        assert_eq!(entries[0].session_id, "s-7");
+        assert_eq!(entries[0].status, SessionStatus::Running, "实时状态优先");
+        // 未被实时状态覆盖的会话回落到落库状态（新建默认 Idle）。
+        assert_eq!(entries[1].status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn collect_returns_empty_without_real_sessions() {
+        let nodes = vec![node("alpha", Vec::new())];
+        assert!(collect(&nodes, None, &HashMap::new()).is_empty());
+        assert!(collect(&[], None, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn expanded_height_grows_with_rows_and_is_zero_for_empty() {
+        assert_eq!(expanded_height(0), 0.0);
+        let one = expanded_height(1);
+        assert!(
+            (one - (PICKUP_LABEL_HEIGHT + PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP + PICKUP_ROW_GAP))
+                .abs()
+                < 0.01
+        );
+        let two = expanded_height(2);
+        assert!((two - one - (PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP)).abs() < 0.01);
+    }
+
+    #[test]
+    fn status_labels_cover_every_state() {
+        assert_eq!(status_label(SessionStatus::Idle), "空闲");
+        assert_eq!(status_label(SessionStatus::Running), "运行中");
+        assert_eq!(status_label(SessionStatus::WaitingApproval), "等待审批");
+        assert_eq!(status_label(SessionStatus::Error), "失败");
+    }
+
+    #[test]
+    fn pickup_visibility_follows_rows_and_fold_state() {
+        let now = Instant::now();
+        let home = HomeState::new();
+        let entry = PickupEntry {
+            workspace_id: "ws".to_string(),
+            workspace_name: "alpha".to_string(),
+            session_id: "s".to_string(),
+            agent_id: "claude-code".to_string(),
+            title: "继续".to_string(),
+            updated_at: 1,
+            status: SessionStatus::Idle,
+        };
+        assert!(!pickup_visible(&[], &home, now), "没有真实会话时不显示");
+        assert!(pickup_visible(std::slice::from_ref(&entry), &home, now));
+
+        let mut home = HomeState::new();
+        home.sync_pickup_rows(1, expanded_height(1));
+        home.toggle_pickup(now, true);
+        assert!(!pickup_visible(std::slice::from_ref(&entry), &home, now));
+    }
+}

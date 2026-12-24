@@ -18,10 +18,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_engine::AgentSummary;
 
+use crate::motion;
+
 use super::agent_icon;
-use super::attachments;
 use super::context_panel::ContextTab;
 use super::home::{HomeMode, HOME_GREETING};
+use super::home_starline;
 use super::view::{
     choice_current, choice_label, choice_menu, probe, probe_dynamic, ChoiceMenuSpec, OptionKind,
     Palette, WorkbenchView,
@@ -143,36 +145,67 @@ impl WorkbenchView {
         let pills_motion = !self.app_state.read(cx).reduce_motion();
         let motion_enabled = pills_motion && self.window_active;
         let generation = self.home.generation();
+        // 平台拖拽没有 leave 事件：拖拽已不在窗口里时复位覆盖层。
+        if self.home.drop_hover() && !cx.has_active_drag() {
+            self.home.set_drop_hover(false);
+        }
+        // 下拉选中项切换（A8）：胶囊文字淡入并自下方 3px 落位，代次由 `choice_menu` 推进。
+        let morph_seq = self.home.option_morph_seq();
+        let chip_morph = move |id: &'static str, key: String, chip: AnyElement| -> AnyElement {
+            if !motion_enabled {
+                return chip;
+            }
+            div()
+                .child(chip)
+                .with_animation(
+                    motion::transition_id(id, &key, morph_seq),
+                    Animation::new(motion::DURATION_FRAME_RISE).with_easing(motion::ease_out_quint),
+                    |this, delta| {
+                        this.opacity(motion::enter_opacity(delta))
+                            .relative()
+                            .top(motion::fade_slide_offset(3.0, delta))
+                    },
+                )
+                .into_any_element()
+        };
 
-        // 工具行右侧：模型浮层（长列表带过滤）。
-        let model_menu = self.render_model_menu(
-            ChoiceMenuSpec {
-                label: model_label,
-                choices: models,
-                current: settings.composer_model.clone(),
-                session_id: Some(session_id.to_string()),
-                kind: OptionKind::Model,
-                loading: probing,
-                note: probe_note.clone(),
-            },
-            weak,
-            window,
-            cx,
+        // 工具行右侧：模型浮层（长列表带过滤）；选中项变了胶囊同样重播形态过渡。
+        let model_menu = chip_morph(
+            "wb-chip-model",
+            model_label.clone(),
+            self.render_model_menu(
+                ChoiceMenuSpec {
+                    label: model_label,
+                    choices: models,
+                    current: settings.composer_model.clone(),
+                    session_id: Some(session_id.to_string()),
+                    kind: OptionKind::Model,
+                    loading: probing,
+                    note: probe_note.clone(),
+                },
+                weak,
+                window,
+                cx,
+            ),
         );
         // 权限 / 模式胶囊：Agent 自报的 `mode` 候选。
-        let mode_chip = choice_menu(
-            "wb-composer-mode",
-            ChoiceMenuSpec {
-                label: mode_label,
-                choices: modes,
-                current: settings.composer_mode.clone(),
-                session_id: Some(session_id.to_string()),
-                kind: OptionKind::Mode,
-                loading: probing,
-                note: probe_note.clone(),
-            },
-            weak.clone(),
-            |settings, value| settings.composer_mode = value,
+        let mode_chip = chip_morph(
+            "wb-chip-mode",
+            mode_label.clone(),
+            choice_menu(
+                "wb-composer-mode",
+                ChoiceMenuSpec {
+                    label: mode_label,
+                    choices: modes,
+                    current: settings.composer_mode.clone(),
+                    session_id: Some(session_id.to_string()),
+                    kind: OptionKind::Mode,
+                    loading: probing,
+                    note: probe_note.clone(),
+                },
+                weak.clone(),
+                |settings, value| settings.composer_mode = value,
+            ),
         );
         // 思考强度只有 Agent 报了 `thought_level` 才出现，否则整段不渲染。
         let effort_chip = (!efforts.is_empty()).then(|| {
@@ -180,19 +213,23 @@ impl WorkbenchView {
                 div().id("wb-composer-effort-slot").flex_shrink_0(),
                 "wb-composer-effort-slot",
             )
-            .child(choice_menu(
-                "wb-composer-effort",
-                ChoiceMenuSpec {
-                    label: effort_label,
-                    choices: efforts,
-                    current: settings.composer_effort.clone(),
-                    session_id: Some(session_id.to_string()),
-                    kind: OptionKind::Effort,
-                    loading: probing,
-                    note: probe_note.clone(),
-                },
-                weak.clone(),
-                |settings, value| settings.composer_effort = value,
+            .child(chip_morph(
+                "wb-chip-effort",
+                effort_label.clone(),
+                choice_menu(
+                    "wb-composer-effort",
+                    ChoiceMenuSpec {
+                        label: effort_label,
+                        choices: efforts,
+                        current: settings.composer_effort.clone(),
+                        session_id: Some(session_id.to_string()),
+                        kind: OptionKind::Effort,
+                        loading: probing,
+                        note: probe_note.clone(),
+                    },
+                    weak.clone(),
+                    |settings, value| settings.composer_effort = value,
+                ),
             ))
             .into_any_element()
         });
@@ -428,6 +465,7 @@ impl WorkbenchView {
             .child(send);
 
         let focused = self.composer_focused;
+        let pulse_seq = self.home.focus_pulse_seq();
         let weak_drop = weak.clone();
         let card = probe(
             v_flex()
@@ -448,22 +486,7 @@ impl WorkbenchView {
                 .on_drop::<ExternalPaths>(move |paths, _, cx| {
                     let raw = paths.paths().to_vec();
                     let _ = weak_drop.update(cx, |view, cx| {
-                        let root = view.workspace_cwd();
-                        let dropped = attachments::classify(
-                            root.as_deref(),
-                            crate::plugins::drop_target::normalize_dropped_paths(raw),
-                        );
-                        view.attached_files.extend(dropped.files);
-                        view.attached_images.extend(dropped.images);
-                        if let Some(reason) = dropped.rejected.first() {
-                            if let Some(session_id) = view.active_session.clone() {
-                                view.chats
-                                    .entry(session_id)
-                                    .or_default()
-                                    .notice(reason.clone());
-                            }
-                        }
-                        cx.notify();
+                        view.attach_dropped_paths(raw, cx);
                     });
                 })
                 .when_some(attachment_chips, |this, chips| this.child(chips))
@@ -471,6 +494,20 @@ impl WorkbenchView {
                 .child(toolbar),
             "wb-composer",
         );
+        // 焦点提示脉冲（A4 `kettu-composer-attention` 650ms）：重新获得焦点时描边
+        // 由 0.55 提到 1.0 再回落，播完停在聚焦稳态；普通重绘不重播。
+        let card: AnyElement = if motion_enabled && focused && pulse_seq > 0 {
+            card.with_animation(
+                motion::transition_id("wb-home-attention", "", pulse_seq),
+                Animation::new(motion::DURATION_PULSE_ATTENTION).with_easing(motion::ease_standard),
+                move |this, delta| {
+                    this.border_color(primary.alpha(0.55 + 0.45 * motion::pulse_opacity(delta)))
+                },
+            )
+            .into_any_element()
+        } else {
+            card.into_any_element()
+        };
 
         // 底栏：本机 / 项目 / 分支，右侧「对话 / 工作流」。
         let workspaces: Vec<(String, String)> = self
@@ -582,36 +619,93 @@ impl WorkbenchView {
             .into_any_element()
         });
 
+        let pickup = self.render_home_pickup(weak, window, cx);
+        let drop_overlay = self.render_home_drop_overlay(motion_enabled, &palette);
+
+        // 问候语 + StarLine：星标锚在问候语右侧，入场代次变化时播一轮有限爆开。
+        let greeting = probe(
+            div()
+                .text_size(px(28.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(foreground)
+                .child(HOME_GREETING),
+            "wb-home-greeting",
+        );
+        let greeting = div().relative().child(greeting).child(
+            div().absolute().top(px(4.)).right(px(-28.)).child(
+                home_starline::render_home_starline(generation, motion_enabled, &palette),
+            ),
+        );
+
+        // 标题 / 胶囊 / 输入卡 / 底栏错峰入场：只动 opacity 与绘制位移，播完即停。
         let mut column = v_flex()
             .w_full()
             .items_center()
             .gap(px(18.))
             .px(px(24.))
             .py(px(24.))
-            .child(probe(
-                div()
-                    .text_size(px(28.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(foreground)
-                    .child(HOME_GREETING),
-                "wb-home-greeting",
+            .child(motion::animated_stagger_item(
+                motion::transition_id("wb-home-greeting-in", "", generation),
+                0,
+                motion_enabled,
+                greeting,
             ))
-            .child(agent_row)
-            .child(card)
-            .child(context_row)
+            .child(motion::animated_stagger_item(
+                motion::transition_id("wb-home-agents-in", "", generation),
+                1,
+                motion_enabled,
+                agent_row,
+            ))
+            .child(motion::animated_stagger_scale_rise(
+                motion::transition_id("wb-home-card-in", "", generation),
+                2,
+                motion_enabled,
+                motion::RISE_OFFSET,
+                motion::CARD_ENTER_INSET,
+                card,
+            ))
+            .child(motion::animated_stagger_rise(
+                motion::transition_id("wb-home-tray-in", "", generation),
+                3,
+                motion_enabled,
+                motion::PRESENCE_OFFSET,
+                context_row,
+            ))
+            .when_some(pickup, |this, pickup| this.child(pickup))
             .when_some(workflow_note, |this, note| this.child(note));
         if let Some(max_width) = self.chat_max_width(cx) {
             column = column.max_w(max_width);
         }
 
-        let page = v_flex()
-            .id("wb-home")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .items_center()
-            .justify_center()
-            .child(column);
+        let weak_drag = weak.clone();
+        let weak_drop_page = weak.clone();
+        let page = probe(
+            v_flex()
+                .id("wb-home")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .child(column)
+                .when_some(drop_overlay, |this, overlay| this.child(overlay))
+                .drag_over::<ExternalPaths>(move |style, _, _, cx| {
+                    let _ = weak_drag.update(cx, |view, cx| {
+                        if view.home.set_drop_hover(true) {
+                            cx.notify();
+                        }
+                    });
+                    style
+                })
+                .on_drop::<ExternalPaths>(move |paths, _, cx| {
+                    let raw = paths.paths().to_vec();
+                    let _ = weak_drop_page.update(cx, |view, cx| {
+                        view.attach_dropped_paths(raw, cx);
+                    });
+                }),
+            "wb-home",
+        );
         if motion_enabled {
             // 只淡入：入场位移会把居中的列整体下推，测到的边界会抖。
             page.with_animation(
