@@ -4,13 +4,14 @@
 //! 聚合），空表时给出明确的中文空状态，不塞假统计。Bot 是「绑定 Agent 与开场
 //! 提示词的快捷启动器」：选定 Agent 后在工作台开一个新会话并发送提示词。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
 use agents_db::{
-    day_start_ms, DbResult, TokenFilter, TokenSummary, TokenUsageRepo, UsageBucket, DAY_MS,
+    day_start_ms, DbResult, Session, SessionStatus, TokenFilter, TokenSummary, TokenUsageRepo,
+    UsageBucket, Workspace, DAY_MS,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -27,6 +28,7 @@ use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
 use melody_core::routines::{format_utc_minute, Routine, RoutineSchedule, RoutineScheduleKind};
 
 use crate::motion::{animated_enter, transition_id};
+use crate::shell::artifacts_preview::{self, ArtifactPreview, PreviewContent};
 use crate::shell::ClickHandler;
 use crate::theme_bridge::ShellPalette;
 
@@ -41,6 +43,103 @@ pub struct OverviewData {
     pub workspace: Option<String>,
     /// 上次选中的会话 id（`None` 表示当前没有活跃会话）。
     pub session: Option<String>,
+    /// 跨工作区的会话看板快照。
+    pub board: SessionBoardData,
+}
+
+/// 会话看板最多展示的会话数。
+pub const SESSION_BOARD_MAX_ENTRIES: usize = 20;
+
+/// 会话看板的一行：跨工作区的真实会话。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardSession {
+    /// 所属工作区 id。
+    pub workspace_id: String,
+    /// 所属工作区名称。
+    pub workspace_name: String,
+    /// 会话 id。
+    pub session_id: String,
+    /// 会话标题（空标题回退为「未命名会话」）。
+    pub title: String,
+    /// 驱动会话的 Agent id。
+    pub agent_id: String,
+    /// 实时状态（优先取工作台内存里的实时状态，缺省回落到落库状态）。
+    pub status: SessionStatus,
+    /// 最后活动时间（Unix 毫秒）。
+    pub updated_at: i64,
+}
+
+/// 会话看板快照（由 `ShellView` 从工作台 SQLite 与实时状态组装）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionBoardData {
+    /// 按最近活动倒序的会话（最多 [`SESSION_BOARD_MAX_ENTRIES`] 条）。
+    pub sessions: Vec<BoardSession>,
+    /// 是否因为条数上限而截断。
+    pub truncated: bool,
+    /// 读取时刻（用于相对时间展示）。
+    pub loaded_at_ms: i64,
+    /// 读取失败的原因（`None` 表示读取成功）。
+    pub error: Option<String>,
+}
+
+/// 会话状态的中文标签。
+pub fn session_status_label(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Running => "运行中",
+        SessionStatus::WaitingApproval => "等待审批",
+        SessionStatus::Idle => "空闲",
+        SessionStatus::Error => "失败",
+    }
+}
+
+/// 把工作区、会话与实时状态映射成会话看板。
+///
+/// 排除委托子会话（`parent_session_id` 非空），按最后活动时间倒序（同值按会话
+/// id 倒序），并截断到 `cap`。工作区缺失时如实标注「未知工作区」，不伪造名称。
+pub fn map_session_board(
+    workspaces: &[Workspace],
+    sessions: &[Session],
+    live_statuses: &HashMap<String, SessionStatus>,
+    cap: usize,
+) -> Vec<BoardSession> {
+    let names: HashMap<&str, &str> = workspaces
+        .iter()
+        .map(|workspace| (workspace.id.as_str(), workspace.name.as_str()))
+        .collect();
+    let mut entries: Vec<BoardSession> = sessions
+        .iter()
+        .filter(|session| session.parent_session_id.is_none())
+        .map(|session| {
+            let title = session.title.trim();
+            BoardSession {
+                workspace_id: session.workspace_id.clone(),
+                workspace_name: names
+                    .get(session.workspace_id.as_str())
+                    .map(|name| (*name).to_string())
+                    .unwrap_or_else(|| "未知工作区".to_string()),
+                session_id: session.id.clone(),
+                title: if title.is_empty() {
+                    "未命名会话".to_string()
+                } else {
+                    title.to_string()
+                },
+                agent_id: session.agent_id.clone(),
+                status: live_statuses
+                    .get(&session.id)
+                    .copied()
+                    .unwrap_or(session.status),
+                updated_at: session.updated_at,
+            }
+        })
+        .collect();
+    entries.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| right.session_id.cmp(&left.session_id))
+    });
+    entries.truncate(cap);
+    entries
 }
 
 /// 榜单最多展示的条目数。
@@ -399,11 +498,18 @@ fn empty_state(
         .into_any_element()
 }
 
+/// 会话看板点击「切换 / 继续」的回调（额外携带工作区 id 与会话 id）。
+pub type BoardResumeHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String, String)>;
+
 /// 总览页（总览）：把宿主真实持有的工作台与扩展状态汇成一屏。
 #[derive(IntoElement)]
 pub struct OverviewPage {
     pub data: OverviewData,
     pub actions: PageActions,
+    /// 重新读取工作台会话与实时状态。
+    pub on_refresh_board: ClickHandler,
+    /// 在工作台切换并继续某个会话。
+    pub on_resume_session: BoardResumeHandler,
     pub palette: ShellPalette,
     pub motion_enabled: bool,
 }
@@ -474,6 +580,15 @@ impl RenderOnce for OverviewPage {
                     .icon(Icon::new(IconName::FolderGit2).size_4())
                     .on_click(move |event, window, cx| workbench(event, window, cx)),
             );
+        let board = session_board_section(
+            &self.data.board,
+            &self.actions,
+            &self.on_refresh_board,
+            &self.on_resume_session,
+            &palette,
+            selection,
+            cx,
+        );
         page_frame(
             "overview",
             "总览",
@@ -487,9 +602,211 @@ impl RenderOnce for OverviewPage {
                 .gap(px(18.))
                 .child(cards)
                 .child(actions)
+                .child(board)
                 .into_any_element(),
         )
     }
+}
+
+/// 会话看板区块：跨工作区列出真实会话、实时状态、工作区与最近活动时间。
+fn session_board_section(
+    board: &SessionBoardData,
+    actions: &PageActions,
+    on_refresh: &ClickHandler,
+    on_resume: &BoardResumeHandler,
+    palette: &ShellPalette,
+    selection: Hsla,
+    cx: &App,
+) -> AnyElement {
+    let on_refresh = on_refresh.clone();
+    let refresh_button = Button::new("kettu-board-refresh")
+        .ghost()
+        .small()
+        .label("刷新")
+        .icon(Icon::new(IconName::RefreshCw).size_4())
+        .tooltip("重新读取工作台会话与实时状态")
+        .on_click(move |event, window, cx| on_refresh(event, window, cx));
+
+    let badge = if board.error.is_some() || board.sessions.is_empty() {
+        None
+    } else {
+        Some(format!("{} 个会话", board.sessions.len()))
+    };
+
+    let mut section = v_flex().w_full().gap(px(10.)).child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .child(div().text_sm().font_semibold().child("会话看板"))
+            .when_some(badge, |this, badge| {
+                this.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(selection.alpha(0.8))
+                        .text_xs()
+                        .child(badge),
+                )
+            })
+            .child(div().flex_1())
+            .child(refresh_button),
+    );
+
+    if let Some(error) = board.error.as_deref() {
+        section = section.child(
+            v_flex()
+                .w_full()
+                .gap(px(6.))
+                .p(px(14.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(palette.muted_text.alpha(0.14))
+                .child(div().text_sm().font_semibold().child("无法读取会话看板"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted_text)
+                        .child(error.to_string()),
+                ),
+        );
+    } else if board.sessions.is_empty() {
+        let on_new = actions.on_new_session.clone();
+        section = section.child(
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .p(px(22.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(palette.muted_text.alpha(0.14))
+                .child(
+                    Icon::new(IconName::LayoutDashboard)
+                        .size_6()
+                        .text_color(palette.muted_text),
+                )
+                .child(div().text_sm().font_semibold().child("还没有会话"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted_text)
+                        .text_center()
+                        .max_w(px(380.))
+                        .child(
+                            "在工作台新建会话后，这里会按最近活动列出跨工作区的会话与实时状态。",
+                        ),
+                )
+                .child(
+                    Button::new("kettu-board-new-session")
+                        .primary()
+                        .small()
+                        .label("新建会话")
+                        .icon(Icon::new(IconName::SquarePen).size_4())
+                        .on_click(move |event, window, cx| on_new(event, window, cx)),
+                ),
+        );
+    } else {
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
+        let primary = cx.theme().primary;
+        let mut list = v_flex()
+            .w_full()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(palette.muted_text.alpha(0.14));
+        for entry in &board.sessions {
+            let on_resume = on_resume.clone();
+            let workspace_id = entry.workspace_id.clone();
+            let session_id = entry.session_id.clone();
+            let status_color = match entry.status {
+                SessionStatus::Running => primary,
+                SessionStatus::WaitingApproval => warning,
+                SessionStatus::Idle => palette.muted_text,
+                SessionStatus::Error => danger,
+            };
+            let status_text_color = if entry.status == SessionStatus::Error {
+                danger
+            } else {
+                palette.muted_text
+            };
+            list = list.child(
+                h_flex()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "kettu-board-session-{}",
+                        entry.session_id
+                    ))))
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(palette.muted_text.alpha(0.08))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(selection.alpha(0.35)))
+                    .on_click(move |event, window, cx| {
+                        on_resume(event, window, cx, workspace_id.clone(), session_id.clone());
+                    })
+                    .child(div().size(px(7.)).rounded(px(999.)).bg(status_color))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .text_xs()
+                            .text_color(status_text_color)
+                            .child(session_status_label(entry.status)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(entry.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette.muted_text)
+                            .child(entry.workspace_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .text_right()
+                            .text_xs()
+                            .text_color(palette.muted_text)
+                            .child(format_relative_time(entry.updated_at, board.loaded_at_ms)),
+                    )
+                    .child(
+                        Icon::new(IconName::ArrowUpRight)
+                            .size_3()
+                            .text_color(palette.muted_text),
+                    ),
+            );
+        }
+        section = section.child(list).child(
+            div()
+                .text_xs()
+                .text_color(palette.muted_text)
+                .child("点击任意会话可在工作台切换并继续；状态来自工作台实时运行态。"),
+        );
+        if board.truncated {
+            section = section.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child(format!(
+                        "按最近活动倒序，最多展示 {} 条；更多会话请到工作台查看。",
+                        SESSION_BOARD_MAX_ENTRIES
+                    )),
+            );
+        }
+    }
+    section.into_any_element()
 }
 
 /// 产物页最多展示的最近修改文件数。
@@ -633,7 +950,7 @@ pub fn scan_workspace_artifacts(
 }
 
 /// 文件大小的紧凑展示。
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
@@ -663,13 +980,22 @@ fn format_relative_time(modified_ms: i64, now_ms: i64) -> String {
     }
 }
 
-/// 产物页：扫描当前活动工作区里最近修改的文件。
+/// 点击产物文件打开预览的回调（额外携带相对路径）。
+pub type ArtifactOpenHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String)>;
+
+/// 产物页：扫描当前活动工作区里最近修改的文件，点击文件打开预览。
 #[derive(IntoElement)]
 pub struct ArtifactsPage {
     pub data: ArtifactsData,
     pub actions: PageActions,
     /// 重新扫描活动工作区。
     pub on_refresh: ClickHandler,
+    /// 当前打开的文件预览（`None` 表示显示文件列表）。
+    pub preview: Option<ArtifactPreview>,
+    /// 点击文件打开预览。
+    pub on_open: ArtifactOpenHandler,
+    /// 关闭预览 / 返回列表。
+    pub on_close_preview: ClickHandler,
     pub palette: ShellPalette,
     pub motion_enabled: bool,
 }
@@ -686,6 +1012,68 @@ impl RenderOnce for ArtifactsPage {
             .icon(Icon::new(IconName::RefreshCw).size_4())
             .tooltip("重新扫描活动工作区里最近修改的文件")
             .on_click(move |event, window, cx| on_refresh(event, window, cx));
+
+        if let Some(preview) = self.preview.as_ref() {
+            let on_back = self.on_close_preview.clone();
+            let back_button = Button::new("kettu-artifacts-back")
+                .ghost()
+                .small()
+                .label("返回列表")
+                .icon(Icon::new(IconName::ArrowLeft).size_4())
+                .on_click(move |event, window, cx| on_back(event, window, cx));
+            let on_close = self.on_close_preview.clone();
+            let close_button = Button::new("kettu-artifacts-close-preview")
+                .ghost()
+                .small()
+                .label("关闭")
+                .icon(Icon::new(IconName::X).size_4())
+                .on_click(move |event, window, cx| on_close(event, window, cx));
+            let size_label = preview_size_bytes(&preview.content)
+                .map(format_bytes)
+                .unwrap_or_default();
+            let header = h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(back_button)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_semibold()
+                        .child(preview.relative_path.clone()),
+                )
+                .when(!size_label.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted_text)
+                            .child(size_label),
+                    )
+                })
+                .child(refresh_button)
+                .child(close_button);
+            let body = v_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(header)
+                .child(artifacts_preview::render_preview(
+                    preview, &palette, selection, cx,
+                ))
+                .into_any_element();
+            return page_frame(
+                "artifacts",
+                "产物",
+                "当前活动工作区里最近修改的文件（真实扫描，不伪造条目）",
+                Some("预览".to_string()),
+                &palette,
+                selection,
+                self.motion_enabled,
+                body,
+            );
+        }
 
         let badge = if self.data.error.is_some() || self.data.entries.is_empty() {
             None
@@ -738,11 +1126,14 @@ impl RenderOnce for ArtifactsPage {
             };
             let note = if self.data.truncated {
                 format!(
-                    "按修改时间倒序，最多展示 {} 条；工作区文件较多，列表已截断。",
+                    "按修改时间倒序，最多展示 {} 条；工作区文件较多，列表已截断。点击文件可预览文本 / Markdown / 代码与常见图片。",
                     ARTIFACTS_MAX_ENTRIES
                 )
             } else {
-                format!("按修改时间倒序，最多展示 {} 条。", ARTIFACTS_MAX_ENTRIES)
+                format!(
+                    "按修改时间倒序，最多展示 {} 条。点击文件可预览文本 / Markdown / 代码与常见图片。",
+                    ARTIFACTS_MAX_ENTRIES
+                )
             };
             let mut list = v_flex()
                 .w_full()
@@ -750,8 +1141,14 @@ impl RenderOnce for ArtifactsPage {
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14));
             for entry in &self.data.entries {
+                let on_open = self.on_open.clone();
+                let relative_path = entry.relative_path.clone();
                 list = list.child(
                     h_flex()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "kettu-artifact-row-{}",
+                            entry.relative_path
+                        ))))
                         .w_full()
                         .items_center()
                         .gap(px(10.))
@@ -759,6 +1156,11 @@ impl RenderOnce for ArtifactsPage {
                         .py(px(7.))
                         .border_b_1()
                         .border_color(palette.muted_text.alpha(0.08))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(selection.alpha(0.35)))
+                        .on_click(move |event, window, cx| {
+                            on_open(event, window, cx, relative_path.clone());
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -785,6 +1187,11 @@ impl RenderOnce for ArtifactsPage {
                                     entry.modified_ms,
                                     self.data.scanned_at_ms,
                                 )),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronRight)
+                                .size_3()
+                                .text_color(palette.muted_text),
                         ),
                 );
             }
@@ -822,6 +1229,17 @@ impl RenderOnce for ArtifactsPage {
             self.motion_enabled,
             body,
         )
+    }
+}
+
+/// 预览内容对应的文件大小（错误状态没有大小）。
+fn preview_size_bytes(content: &PreviewContent) -> Option<u64> {
+    match content {
+        PreviewContent::Text { total_bytes, .. } => Some(*total_bytes),
+        PreviewContent::Image { bytes, .. } => Some(bytes.len() as u64),
+        PreviewContent::Binary { size_bytes } => Some(*size_bytes),
+        PreviewContent::TooLarge { size_bytes, .. } => Some(*size_bytes),
+        PreviewContent::Error(_) => None,
     }
 }
 
@@ -1759,7 +2177,9 @@ mod tests {
 
     use super::{
         format_bytes, format_relative_time, format_tokens, format_usage_badge, load_usage_snapshot,
-        map_artifact_entries, scan_workspace_artifacts, ArtifactEntry, OverviewData, TokenTotals,
+        map_artifact_entries, map_session_board, scan_workspace_artifacts, session_status_label,
+        ArtifactEntry, BoardSession, OverviewData, SessionBoardData, TokenTotals,
+        SESSION_BOARD_MAX_ENTRIES,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1777,11 +2197,128 @@ mod tests {
             agents: 3,
             workspace: Some("melody".to_string()),
             session: None,
+            board: SessionBoardData::default(),
         };
         assert_eq!(overview.enabled_plugins, 2);
         assert_eq!(overview.agents, 3);
         assert_eq!(overview.workspace.as_deref(), Some("melody"));
         assert!(overview.session.is_none());
+        assert!(overview.board.sessions.is_empty());
+    }
+
+    #[test]
+    fn session_board_maps_workspaces_statuses_and_order() -> TestResult {
+        use agents_db::{Session, SessionStatus, Workspace};
+        use std::collections::HashMap;
+
+        let mut workspace_a = Workspace::new("melody", "/tmp/melody");
+        workspace_a.id = "ws-a".to_string();
+        let mut workspace_b = Workspace::new("kettu", "/tmp/kettu");
+        workspace_b.id = "ws-b".to_string();
+
+        let mut running = Session::new("ws-a", "claude-code", "实现预览");
+        running.id = "s-running".to_string();
+        running.updated_at = 300;
+        running.status = SessionStatus::Idle;
+
+        let mut waiting = Session::new("ws-b", "codex", "等待审批");
+        waiting.id = "s-waiting".to_string();
+        waiting.updated_at = 200;
+        waiting.status = SessionStatus::WaitingApproval;
+
+        let mut failed = Session::new("ws-a", "claude-code", "  ");
+        failed.id = "s-failed".to_string();
+        failed.updated_at = 100;
+        failed.status = SessionStatus::Error;
+
+        let mut child = Session::new("ws-a", "claude-code", "子会话");
+        child.id = "s-child".to_string();
+        child.parent_session_id = Some("s-running".to_string());
+        child.updated_at = 999;
+
+        let mut orphan = Session::new("ws-missing", "codex", "孤儿会话");
+        orphan.id = "s-orphan".to_string();
+        orphan.updated_at = 50;
+
+        let mut live = HashMap::new();
+        live.insert("s-running".to_string(), SessionStatus::Running);
+
+        let board = map_session_board(
+            &[workspace_a, workspace_b],
+            &[running, waiting, failed, child, orphan],
+            &live,
+            10,
+        );
+        assert_eq!(board.len(), 4, "委托子会话不进入看板");
+        assert_eq!(board[0].session_id, "s-running");
+        assert_eq!(board[0].status, SessionStatus::Running, "实时状态优先");
+        assert_eq!(board[0].workspace_name, "melody");
+        assert_eq!(board[0].title, "实现预览");
+        assert_eq!(board[1].session_id, "s-waiting");
+        assert_eq!(board[1].status, SessionStatus::WaitingApproval);
+        assert_eq!(board[1].workspace_name, "kettu");
+        assert_eq!(board[2].session_id, "s-failed");
+        assert_eq!(board[2].status, SessionStatus::Error);
+        assert_eq!(board[2].title, "未命名会话", "空标题回退为未命名");
+        assert_eq!(board[3].session_id, "s-orphan");
+        assert_eq!(board[3].workspace_name, "未知工作区");
+        assert_eq!(board[3].status, SessionStatus::Idle, "缺省回落到落库状态");
+        assert!(board
+            .windows(2)
+            .all(|pair| pair[0].updated_at >= pair[1].updated_at));
+        Ok(())
+    }
+
+    #[test]
+    fn session_board_is_capped_and_status_labels_are_chinese() -> TestResult {
+        use agents_db::{Session, SessionStatus, Workspace};
+        use std::collections::HashMap;
+
+        let mut workspace = Workspace::new("melody", "/tmp/melody");
+        workspace.id = "ws".to_string();
+        let sessions: Vec<Session> = (0..(SESSION_BOARD_MAX_ENTRIES + 3))
+            .map(|index| {
+                let mut session = Session::new("ws", "claude-code", format!("会话 {index}"));
+                session.id = format!("s-{index:02}");
+                session.updated_at = index as i64;
+                session
+            })
+            .collect();
+        let board = map_session_board(
+            &[workspace],
+            &sessions,
+            &HashMap::new(),
+            SESSION_BOARD_MAX_ENTRIES,
+        );
+        assert_eq!(board.len(), SESSION_BOARD_MAX_ENTRIES);
+        assert_eq!(
+            board[0].session_id,
+            format!("s-{:02}", SESSION_BOARD_MAX_ENTRIES + 2)
+        );
+
+        assert_eq!(session_status_label(SessionStatus::Running), "运行中");
+        assert_eq!(
+            session_status_label(SessionStatus::WaitingApproval),
+            "等待审批"
+        );
+        assert_eq!(session_status_label(SessionStatus::Idle), "空闲");
+        assert_eq!(session_status_label(SessionStatus::Error), "失败");
+        Ok(())
+    }
+
+    #[test]
+    fn board_session_is_plain_data() {
+        let entry = BoardSession {
+            workspace_id: "ws".to_string(),
+            workspace_name: "melody".to_string(),
+            session_id: "s-1".to_string(),
+            title: "会话".to_string(),
+            agent_id: "claude-code".to_string(),
+            status: agents_db::SessionStatus::Idle,
+            updated_at: 42,
+        };
+        assert_eq!(entry.workspace_name, "melody");
+        assert_eq!(entry.updated_at, 42);
     }
 
     #[test]
