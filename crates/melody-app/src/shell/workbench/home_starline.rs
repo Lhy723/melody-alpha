@@ -127,17 +127,23 @@ pub(super) fn render_home_starline(generation: u64, motion: bool, palette: &Pale
             let p = particle(index);
             let color = if p.accent { accent } else { primary };
             let delay = Duration::from_millis(p.delay_ms);
+            // Kettu 的 `--d: (i % 4) * 18ms` 对第 0/4/8 个粒子是 0ms：GPUI 的动画
+            // 进度是 `elapsed / duration`，零时长会算出 0/0 = NaN 并触发 gpui-pre
+            // 的 `debug_assert!(delta.is_finite())`。零延迟就不压等待段，直接播飞散。
+            let has_delay = !delay.is_zero();
+            let mut animations = Vec::with_capacity(2);
+            if has_delay {
+                animations.push(Animation::new(delay));
+            }
+            animations.push(Animation::new(DURATION_STAR_FLY).with_easing(fly_easing));
             let id = transition_id("wb-starline-particle", &index.to_string(), generation);
-            let animations = vec![
-                Animation::new(delay),
-                Animation::new(DURATION_STAR_FLY).with_easing(fly_easing),
-            ];
             let flash: AnyElement = if p.star {
                 Icon::new(IconName::Star)
                     .absolute()
                     .text_color(color)
                     .with_animations(id, animations, move |this, animation_ix, delta| {
-                        let (dx, dy, size, opacity) = particle_frame(&p, animation_ix, delta);
+                        let (dx, dy, size, opacity) =
+                            particle_frame(&p, has_delay, animation_ix, delta);
                         this.left(px(center + dx - size.as_f32() / 2.0))
                             .top(px(center + dy - size.as_f32() / 2.0))
                             .w(size)
@@ -151,7 +157,8 @@ pub(super) fn render_home_starline(generation: u64, motion: bool, palette: &Pale
                     .rounded(px(999.))
                     .bg(color)
                     .with_animations(id, animations, move |this, animation_ix, delta| {
-                        let (dx, dy, size, opacity) = particle_frame(&p, animation_ix, delta);
+                        let (dx, dy, size, opacity) =
+                            particle_frame(&p, has_delay, animation_ix, delta);
                         this.left(px(center + dx - size.as_f32() / 2.0))
                             .top(px(center + dy - size.as_f32() / 2.0))
                             .w(size)
@@ -187,10 +194,18 @@ pub(super) fn render_home_starline(generation: u64, motion: bool, palette: &Pale
     div().child(anchor.child(star)).into_any_element()
 }
 
-/// 每一帧的粒子几何：延迟段（`animation_ix == 0`）停在起点且完全透明，飞散段按
-/// 缓动进度采样位置、尺寸与透明度。
-fn particle_frame(p: &Particle, animation_ix: usize, delta: f32) -> (f32, f32, Pixels, f32) {
-    if animation_ix == 0 {
+/// 每一帧的粒子几何：有延迟段（`has_delay && animation_ix == 0`）时停在起点且
+/// 完全透明，飞散段按缓动进度采样位置、尺寸与透明度。
+///
+/// `has_delay == false`（Kettu 里 `--d: 0ms` 的粒子）时 `animation_ix == 0` 就是
+/// 飞散动画本身，不能当成等待段。
+fn particle_frame(
+    p: &Particle,
+    has_delay: bool,
+    animation_ix: usize,
+    delta: f32,
+) -> (f32, f32, Pixels, f32) {
+    if has_delay && animation_ix == 0 {
         let (dx, dy) = particle_offset(p, 0.0);
         (dx, dy, px(0.0), 0.0)
     } else {
@@ -204,7 +219,8 @@ fn particle_frame(p: &Particle, animation_ix: usize, delta: f32) -> (f32, f32, P
 #[cfg(test)]
 mod tests {
     use super::{
-        particle, particle_offset, particle_size, Particle, STARLINE_ANCHOR, STARLINE_PARTICLES,
+        particle, particle_frame, particle_offset, particle_size, Particle, STARLINE_ANCHOR,
+        STARLINE_PARTICLES,
     };
 
     #[test]
@@ -286,5 +302,28 @@ mod tests {
         assert!((particle_size(&p, 0.0) - 3.5).abs() < 1e-4);
         assert!((particle_size(&p, 1.0) - 7.0).abs() < 1e-4);
         assert!((particle_size(&p, 2.0) - 7.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zero_delay_particles_skip_the_wait_frame() {
+        // 第 0/4/8 个粒子延迟 0ms：没有等待段，`animation_ix == 0` 直接是飞散帧。
+        let p = particle(0);
+        assert_eq!(p.delay_ms, 0);
+        let (_, _, size, opacity) = particle_frame(&p, false, 0, 0.0);
+        assert!(
+            (size.as_f32() - 3.5).abs() < 1e-4,
+            "零延迟首帧应是 0.5 倍尺寸"
+        );
+        assert!((opacity - 1.0).abs() < f32::EPSILON, "零延迟首帧应可见");
+
+        // 有延迟的粒子：等待段停在起点、完全透明；第二段才是飞散。
+        let delayed = particle(1);
+        assert!(delayed.delay_ms > 0);
+        let (_, _, size, opacity) = particle_frame(&delayed, true, 0, 0.5);
+        assert!(size.as_f32().abs() < f32::EPSILON, "等待段尺寸为 0");
+        assert!(opacity.abs() < f32::EPSILON, "等待段完全透明");
+        let (_, _, size, opacity) = particle_frame(&delayed, true, 1, 0.0);
+        assert!((size.as_f32() - delayed.size * 0.5).abs() < 1e-4);
+        assert!((opacity - 1.0).abs() < f32::EPSILON);
     }
 }

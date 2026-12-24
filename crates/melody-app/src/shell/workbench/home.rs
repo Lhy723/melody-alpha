@@ -34,6 +34,27 @@ impl HomeMode {
     }
 }
 
+/// 下拉选项的类别：模型 / 模式 / 思考强度各自独立推进形态代次。
+///
+/// 共用同一个代次会让改模式时模型胶囊也跟着重播形态过渡；按类别分开后只有
+/// 真正变化的那个胶囊重播。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OptionChip {
+    Model,
+    Mode,
+    Effort,
+}
+
+impl OptionChip {
+    fn index(self) -> usize {
+        match self {
+            Self::Model => 0,
+            Self::Mode => 1,
+            Self::Effort => 2,
+        }
+    }
+}
+
 /// 首页状态：档位、入场代次、Pickup 折叠、焦点脉冲与下拉形态代次。
 pub(super) struct HomeState {
     mode: HomeMode,
@@ -50,8 +71,8 @@ pub(super) struct HomeState {
     pickup_rows: usize,
     /// 焦点提示代次：首页输入框重新获得焦点时自增，焦点环脉冲重播一轮（650ms）。
     focus_pulse_seq: u64,
-    /// 下拉选项形态代次：模型 / 模式 / 思考强度切换时自增，胶囊文字重播形态过渡。
-    option_morph_seq: u64,
+    /// 下拉选项形态代次（按 [`OptionChip`] 分开）：对应胶囊被选中时自增，重播形态过渡。
+    option_morph: [u64; 3],
     /// 文件拖到首页上方：覆盖层可见（拖拽事件驱动，离开或落下即复位）。
     drop_hover: bool,
 }
@@ -66,7 +87,7 @@ impl HomeState {
             pickup_fold: FoldTransition::new(0.0, false),
             pickup_rows: 0,
             focus_pulse_seq: 0,
-            option_morph_seq: 0,
+            option_morph: [0; 3],
             drop_hover: false,
         }
     }
@@ -103,9 +124,9 @@ impl HomeState {
         self.pickup_collapsed
     }
 
-    /// 同步 Pickup 行数：行数变化时按新展开高度重建折叠状态机并保持当前折叠档位。
+    /// 同步 Pickup 行数：行数变化时按新的主体展开高度重建折叠状态机并保持当前折叠档位。
     ///
-    /// 返回展开态高度（px），调用方据此给折叠状态机传入几何。
+    /// `expanded_height` 是 `wb-pickup-body`（只含行列表、不含标题行）的展开高度。
     pub(super) fn sync_pickup_rows(&mut self, rows: usize, expanded_height: f32) {
         if self.pickup_rows == rows {
             return;
@@ -146,14 +167,15 @@ impl HomeState {
         self.focus_pulse_seq
     }
 
-    /// 模型 / 模式 / 思考强度被选中：推进形态代次，胶囊文字重播形态过渡。
-    pub(super) fn bump_option_morph(&mut self) {
-        self.option_morph_seq = self.option_morph_seq.wrapping_add(1);
+    /// 某个下拉胶囊被选中：只推进它自己的形态代次，别的胶囊不跟着重播。
+    pub(super) fn bump_option_morph(&mut self, chip: OptionChip) {
+        let slot = &mut self.option_morph[chip.index()];
+        *slot = slot.wrapping_add(1);
     }
 
-    /// 当前选项形态代次。
-    pub(super) fn option_morph_seq(&self) -> u64 {
-        self.option_morph_seq
+    /// 某个下拉胶囊当前的形态代次。
+    pub(super) fn option_morph_seq(&self, chip: OptionChip) -> u64 {
+        self.option_morph[chip.index()]
     }
 
     /// 首页上方是否有文件正在拖入（覆盖层可见）。
@@ -175,7 +197,7 @@ impl HomeState {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{HomeMode, HomeState};
+    use super::{HomeMode, HomeState, OptionChip};
     use crate::motion::DURATION_OPEN as PICKUP_FOLD_DURATION;
 
     #[test]
@@ -270,9 +292,20 @@ mod tests {
         home.pulse_focus();
         home.pulse_focus();
         assert_eq!(home.focus_pulse_seq(), 2);
-        assert_eq!(home.option_morph_seq(), 0);
-        home.bump_option_morph();
-        assert_eq!(home.option_morph_seq(), 1);
+        for chip in [OptionChip::Model, OptionChip::Mode, OptionChip::Effort] {
+            assert_eq!(home.option_morph_seq(chip), 0);
+        }
+        home.bump_option_morph(OptionChip::Mode);
+        assert_eq!(home.option_morph_seq(OptionChip::Mode), 1);
+        assert_eq!(
+            home.option_morph_seq(OptionChip::Model),
+            0,
+            "改模式不该重播模型胶囊"
+        );
+        assert_eq!(home.option_morph_seq(OptionChip::Effort), 0);
+        home.bump_option_morph(OptionChip::Model);
+        home.bump_option_morph(OptionChip::Model);
+        assert_eq!(home.option_morph_seq(OptionChip::Model), 2);
         assert!(!home.drop_hover());
         assert!(home.set_drop_hover(true));
         assert!(!home.set_drop_hover(true), "重复设置同一状态不重绘");

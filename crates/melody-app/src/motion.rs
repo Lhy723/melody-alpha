@@ -998,7 +998,12 @@ pub fn animated_stagger_rise(
 /// 同 [`animated_stagger_rise`]，入场同时用左右内缩 `inset` 近似 `scale(0.98) → 1`。
 ///
 /// 只用于页面级的少数大块（首页 Composer 卡）：一轮错峰入场里宽度由窄到满，播完
-/// 回到 `w_full`，普通重绘不再改变布局。
+/// 回到满宽，普通重绘不再改变布局。
+///
+/// 包装层用 `self_stretch` 而不是 `w_full`：父列是 `items_center`，`w_full` 加
+/// 水平外边距只会溢出父容器而不是收窄（Taffy 里 `width: 100%` 不扣 margin）；
+/// `align-self: stretch` 的宽度是「容器宽 − 左右 margin」，`mx(inset)` 才真的
+/// 把卡片收窄。
 pub fn animated_stagger_scale_rise(
     id: impl Into<ElementId>,
     index: usize,
@@ -1017,7 +1022,7 @@ pub fn animated_stagger_scale_rise(
     }
     animations.push(Animation::new(DURATION_RISE).with_easing(ease_out_quint));
     div()
-        .w_full()
+        .self_stretch()
         .flex()
         .flex_col()
         .child(content)

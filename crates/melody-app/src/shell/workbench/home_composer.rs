@@ -22,7 +22,7 @@ use crate::motion;
 
 use super::agent_icon;
 use super::context_panel::ContextTab;
-use super::home::{HomeMode, HOME_GREETING};
+use super::home::{HomeMode, OptionChip, HOME_GREETING};
 use super::home_starline;
 use super::view::{
     choice_current, choice_label, choice_menu, probe, probe_dynamic, ChoiceMenuSpec, OptionKind,
@@ -149,16 +149,28 @@ impl WorkbenchView {
         if self.home.drop_hover() && !cx.has_active_drag() {
             self.home.set_drop_hover(false);
         }
-        // 下拉选中项切换（A8）：胶囊文字淡入并自下方 3px 落位，代次由 `choice_menu` 推进。
-        let morph_seq = self.home.option_morph_seq();
-        let chip_morph = move |id: &'static str, key: String, chip: AnyElement| -> AnyElement {
+        // 下拉选中项切换（A8）：胶囊文字淡入并自下方 3px 落位，代次由 `choice_menu`
+        // 按类别推进（模型 / 模式 / 思考强度各管各的，改一个不会重播另外两个）。
+        let model_morph = self.home.option_morph_seq(OptionChip::Model);
+        let mode_morph = self.home.option_morph_seq(OptionChip::Mode);
+        let effort_morph = self.home.option_morph_seq(OptionChip::Effort);
+        let chip_morph = move |chip_kind: OptionChip,
+                               id: &'static str,
+                               key: String,
+                               chip: AnyElement|
+              -> AnyElement {
             if !motion_enabled {
                 return chip;
             }
+            let seq = match chip_kind {
+                OptionChip::Model => model_morph,
+                OptionChip::Mode => mode_morph,
+                OptionChip::Effort => effort_morph,
+            };
             div()
                 .child(chip)
                 .with_animation(
-                    motion::transition_id(id, &key, morph_seq),
+                    motion::transition_id(id, &key, seq),
                     Animation::new(motion::DURATION_FRAME_RISE).with_easing(motion::ease_out_quint),
                     |this, delta| {
                         this.opacity(motion::enter_opacity(delta))
@@ -171,6 +183,7 @@ impl WorkbenchView {
 
         // 工具行右侧：模型浮层（长列表带过滤）；选中项变了胶囊同样重播形态过渡。
         let model_menu = chip_morph(
+            OptionChip::Model,
             "wb-chip-model",
             model_label.clone(),
             self.render_model_menu(
@@ -190,6 +203,7 @@ impl WorkbenchView {
         );
         // 权限 / 模式胶囊：Agent 自报的 `mode` 候选。
         let mode_chip = chip_morph(
+            OptionChip::Mode,
             "wb-chip-mode",
             mode_label.clone(),
             choice_menu(
@@ -214,6 +228,7 @@ impl WorkbenchView {
                 "wb-composer-effort-slot",
             )
             .child(chip_morph(
+                OptionChip::Effort,
                 "wb-chip-effort",
                 effort_label.clone(),
                 choice_menu(

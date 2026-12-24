@@ -43,7 +43,7 @@ use melody_pty::PtySession;
 use super::attachments::{self, AttachedImage};
 use super::chat::{Block, ChatDefaults, ChatState};
 use super::context_panel::ContextPanel;
-use super::home::HomeState;
+use super::home::{HomeState, OptionChip};
 use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use crate::app_state::AppState;
 use crate::plugins::mention_input::detect_mention;
@@ -275,6 +275,9 @@ pub(crate) struct WorkbenchView {
     pub(super) queued: HashMap<String, VecDeque<QueuedPrompt>>,
     /// 排队消息的自增 id（排队卡片动画 id 与删除按钮共用它）。
     queue_seq: u64,
+    /// 队列被暂停的会话（Kettu `queuePaused`）：Stop 或回合出错后不自动开下一轮，
+    /// 等用户点「继续发送」；正常回合结束（Status Idle）才自动发送队首。
+    queued_paused: HashSet<String>,
     /// 模型浮层的显隐状态机：关闭时先渐出再卸载（Kettu A9 关闭 260ms）。
     model_menu_presence: crate::motion::PresenceTransition,
     /// 模型浮层每次打开的代次：菜单项错峰入场与面板形态过渡按它换 id。
@@ -282,6 +285,7 @@ pub(crate) struct WorkbenchView {
 }
 
 /// 一条排队消息：文本 + 发送时一起带走的附件芯片。
+#[derive(Clone)]
 pub(super) struct QueuedPrompt {
     /// 自增 id（同一条消息在不同帧里保持同一个动画 id）。
     pub(super) id: u64,
@@ -545,6 +549,7 @@ impl WorkbenchView {
             context_panel_drag_origin: None,
             queued: HashMap::new(),
             queue_seq: 0,
+            queued_paused: HashSet::new(),
             model_menu_presence: crate::motion::PresenceTransition::new(
                 false,
                 crate::motion::DURATION_STANDARD,
@@ -1168,7 +1173,7 @@ impl WorkbenchView {
                 } => {
                     let child = self.delegation_by_child.get(&session_id).cloned();
                     self.statuses.insert(session_id.clone(), status);
-                    let chat = self.chats.entry(session_id).or_default();
+                    let chat = self.chats.entry(session_id.clone()).or_default();
                     chat.status = status;
                     chat.error = error;
                     if let Some(delegation_id) = child {
@@ -1179,6 +1184,28 @@ impl WorkbenchView {
                             SessionStatus::Error => "出错",
                         };
                         self.set_delegation_message(&delegation_id, message);
+                    }
+                    // 排队消息的触发点（Kettu `queuePaused` 语义）：引擎在
+                    // `TurnFinished` 之后紧跟一条 `Status Idle`，所以自动发送放在
+                    // 这里而不是 `TurnFinished`——否则同一批里随后的 `Status Idle`
+                    // 会把刚置的 Running 覆盖回 Idle，下一条 Enter 就会走直发路径、
+                    // 被引擎以「回合仍在运行」拒掉，留下幻影用户消息。
+                    // 出错（失败回合 / 流关闭）时暂停队列，等用户点「继续发送」。
+                    match status {
+                        SessionStatus::Idle => {
+                            if !self.queued_paused.contains(&session_id) {
+                                self.dispatch_next_queued(&session_id, cx);
+                            }
+                        }
+                        SessionStatus::Error
+                            if self
+                                .queued
+                                .get(&session_id)
+                                .is_some_and(|queue| !queue.is_empty()) =>
+                        {
+                            self.queued_paused.insert(session_id.clone());
+                        }
+                        _ => {}
                     }
                     reload = true;
                 }
@@ -1259,17 +1286,6 @@ impl WorkbenchView {
                             None,
                         );
                     }
-                    // 排队消息：本轮结束后自动发送队首（含入队时摘下的附件）。
-                    let next = self
-                        .queued
-                        .get_mut(&session_id)
-                        .and_then(VecDeque::pop_front);
-                    if let Some(prompt) = next {
-                        if self.queued.get(&session_id).is_some_and(VecDeque::is_empty) {
-                            self.queued.remove(&session_id);
-                        }
-                        self.dispatch_queued(&session_id, prompt, cx);
-                    }
                 }
                 EngineEvent::History {
                     session_id,
@@ -1320,6 +1336,14 @@ impl WorkbenchView {
                         let child = self.delegation_by_child.get(&session_id).cloned();
                         if let Some(chat) = self.chats.get_mut(&session_id) {
                             chat.notice(message.clone());
+                        }
+                        // 失败回合 / 流关闭：队列暂停，不往坏掉的会话里自动灌消息。
+                        if self
+                            .queued
+                            .get(&session_id)
+                            .is_some_and(|queue| !queue.is_empty())
+                        {
+                            self.queued_paused.insert(session_id.clone());
                         }
                         if let Some(delegation_id) = child {
                             self.finish_delegation(
@@ -1794,8 +1818,13 @@ impl WorkbenchView {
             .map(|node| PathBuf::from(&node.workspace.root_path))
     }
 
-    /// 派发队首：本轮结束（`EngineEvent::TurnFinished`）后调用。
-    fn dispatch_queued(&mut self, session_id: &str, prompt: QueuedPrompt, cx: &mut Context<Self>) {
+    /// 派发一条排队消息；返回 `false` 表示引擎 / 会话 / 工作区不在，消息没发出去。
+    fn dispatch_queued(
+        &mut self,
+        session_id: &str,
+        prompt: QueuedPrompt,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let session = self
             .nodes
             .iter()
@@ -1810,10 +1839,10 @@ impl WorkbenchView {
                     .cloned()
             });
         let Some(session) = session else {
-            return;
+            return false;
         };
         let Some(workspace) = self.workspace_path_for(&session.workspace_id) else {
-            return;
+            return false;
         };
         let QueuedPrompt {
             id: _,
@@ -1821,7 +1850,49 @@ impl WorkbenchView {
             files,
             images,
         } = prompt;
-        self.dispatch_prompt(&session, workspace, text, &files, &images, cx);
+        self.dispatch_prompt(&session, workspace, text, &files, &images, cx)
+    }
+
+    /// 队列未暂停、没有回合在跑、队里还有消息时发送队首（含入队时摘下的附件）。
+    ///
+    /// 触发点只有两处：正常回合结束的 `Status Idle`，以及用户点「继续发送」。
+    fn dispatch_next_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.queued_paused.contains(session_id) {
+            return;
+        }
+        if self
+            .chats
+            .get(session_id)
+            .is_some_and(ChatState::is_running)
+        {
+            return;
+        }
+        let next = self
+            .queued
+            .get_mut(session_id)
+            .and_then(VecDeque::pop_front);
+        let Some(prompt) = next else {
+            return;
+        };
+        if self.queued.get(session_id).is_some_and(VecDeque::is_empty) {
+            self.queued.remove(session_id);
+        }
+        if !self.dispatch_queued(session_id, prompt.clone(), cx) {
+            // 引擎 / 会话 / 工作区不在：把消息放回队首并重新暂停，不静默丢消息。
+            self.queued
+                .entry(session_id.to_string())
+                .or_default()
+                .push_front(prompt);
+            self.queued_paused.insert(session_id.to_string());
+        }
+    }
+
+    /// 用户点「继续发送」：解除暂停并发送队首；有回合在跑时只解除暂停，
+    /// 等它结束的 `Status Idle` 再发。
+    pub(super) fn resume_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.queued_paused.remove(session_id);
+        self.dispatch_next_queued(session_id, cx);
+        cx.notify();
     }
 
     /// 删掉一条排队消息（排队卡片的 × ）。
@@ -1833,12 +1904,14 @@ impl WorkbenchView {
         }
         if empty {
             self.queued.remove(session_id);
+            self.queued_paused.remove(session_id);
         }
         cx.notify();
     }
 
-    /// 清空某个会话的排队消息。
+    /// 清空某个会话的排队消息（暂停标记一并清掉）。
     pub(super) fn clear_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.queued_paused.remove(session_id);
         if self.queued.remove(session_id).is_some() {
             cx.notify();
         }
@@ -1848,6 +1921,16 @@ impl WorkbenchView {
         let Some(session_id) = self.active_session.clone() else {
             return;
         };
+        // Kettu：Stop 之后队列暂停（`queuePaused`），不自动开下一轮，等用户点
+        // 「继续发送」。引擎的取消也会发 TurnFinished + Status Idle，靠这个标记
+        // 把自动发送拦住。
+        if self
+            .queued
+            .get(&session_id)
+            .is_some_and(|queue| !queue.is_empty())
+        {
+            self.queued_paused.insert(session_id.clone());
+        }
         if let Some(handle) = self.engine.borrow().as_ref() {
             handle.send(EngineCmd::CancelTurn { session_id });
         }
@@ -3902,6 +3985,7 @@ impl WorkbenchView {
             ..
         } = palette;
 
+        let paused = self.queued_paused.contains(session_id);
         let weak_clear = weak.clone();
         let session = session_id.to_string();
         let clear = Button::new("wb-queue-clear")
@@ -3912,6 +3996,28 @@ impl WorkbenchView {
                 let session = session.clone();
                 let _ = weak_clear.update(cx, |view, cx| view.clear_queued(&session, cx));
             });
+        // 暂停态（Stop / 回合出错后，Kettu `queuePaused`）：给一个真实的「继续发送」
+        // 入口，卡片不再宣称会自动发送，也不会一直卡在等待里。
+        let resume = paused.then(|| {
+            let weak_resume = weak.clone();
+            let session = session_id.to_string();
+            probe(
+                Button::new("wb-queue-resume")
+                    .ghost()
+                    .xsmall()
+                    .label("继续发送")
+                    .on_click(move |_, _, cx| {
+                        let session = session.clone();
+                        let _ = weak_resume.update(cx, |view, cx| view.resume_queued(&session, cx));
+                    }),
+                "wb-queue-resume",
+            )
+        });
+        let hint = if paused {
+            "已暂停 · 点「继续发送」接着跑"
+        } else {
+            "本轮结束后自动发送"
+        };
         let header = h_flex()
             .w_full()
             .items_center()
@@ -3928,8 +4034,9 @@ impl WorkbenchView {
                     .flex_1()
                     .text_size(px(11.))
                     .text_color(subtitle)
-                    .child("本轮结束后自动发送"),
+                    .child(hint),
             )
+            .when_some(resume, |this, resume| this.child(resume))
             .child(clear);
 
         let mut cards: Vec<AnyElement> = Vec::with_capacity(rows.len());
@@ -4389,7 +4496,7 @@ impl WorkbenchView {
                                 OptionKind::Model,
                                 OptionChange::Clear,
                             );
-                            view.home.bump_option_morph();
+                            view.home.bump_option_morph(OptionChip::Model);
                             view.close_model_menu(cx);
                         });
                     })
@@ -4437,7 +4544,7 @@ impl WorkbenchView {
                                 OptionKind::Model,
                                 OptionChange::Set(value.clone()),
                             );
-                            view.home.bump_option_morph();
+                            view.home.bump_option_morph(OptionChip::Model);
                             view.close_model_menu(cx);
                         });
                     })
@@ -5622,6 +5729,15 @@ pub(super) enum OptionKind {
     Effort,
 }
 
+/// 下拉选项类别 → 首页胶囊的形态代次槽位。
+pub(super) fn option_chip(kind: OptionKind) -> OptionChip {
+    match kind {
+        OptionKind::Model => OptionChip::Model,
+        OptionKind::Mode => OptionChip::Mode,
+        OptionKind::Effort => OptionChip::Effort,
+    }
+}
+
 /// 选择器胶囊的数据源与状态。
 pub(super) struct ChoiceMenuSpec {
     /// 按钮上显示的文字（当前选中项的可读名，未选时是「默认模型 / 默认模式」）。
@@ -5762,7 +5878,7 @@ pub(super) fn choice_menu(
                                     kind,
                                     OptionChange::Clear,
                                 );
-                                view.home.bump_option_morph();
+                                view.home.bump_option_morph(option_chip(kind));
                                 cx.notify();
                             });
                         }
@@ -5799,7 +5915,7 @@ pub(super) fn choice_menu(
                                         kind,
                                         OptionChange::Set(value.clone()),
                                     );
-                                    view.home.bump_option_morph();
+                                    view.home.bump_option_morph(option_chip(kind));
                                     cx.notify();
                                 });
                             }),
@@ -8058,6 +8174,257 @@ mod layout_tests {
         assert_eq!(blocks, 1, "入队不得产生幻影用户消息");
     }
 
+    /// 动效开启 + 窗口在前台时渲染首页：StarLine 的零延迟粒子不能产生零时长动画
+    /// （gpui-pre 的 `elapsed / duration` 会算出 NaN 并触发 `debug_assert`）。
+    #[gpui_kit::test]
+    fn home_renders_with_motion_enabled_and_active_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        // 激活测试窗口：动效只在窗口前台时走（`motion_enabled = !reduce_motion && window_active`）。
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, _| view.window_active),
+            "测试窗口应已激活"
+        );
+        assert!(
+            !view.read_with(cx, |view, cx| view.app_state.read(cx).reduce_motion()),
+            "默认不减弱动效"
+        );
+
+        let (workspace, draft, _older, _newer, _sibling) = home_session_fixture(&dir);
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![draft.clone()],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(draft.id.clone());
+            view.chats.insert(draft.id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-starline").is_some(), "StarLine 应渲染");
+        assert!(cx.debug_bounds("wb-home-greeting").is_some());
+
+        // 每换一个首页草稿会话都会推进入场代次，动画 id 重新起跑：多画几轮覆盖
+        // 「首帧 elapsed == 0」的零时长路径。
+        for index in 0..8 {
+            let session_id = format!("motion-draft-{index}");
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            let sid = session_id.clone();
+            view.update(cx, |view, cx| {
+                view.active_session = Some(sid.clone());
+                view.chats.insert(sid, chat);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert!(
+                cx.debug_bounds("wb-starline").is_some(),
+                "第 {index} 轮 StarLine 应渲染"
+            );
+        }
+    }
+
+    /// 排队消息的触发点（Kettu `queuePaused` 语义）：
+    /// - 正常回合结束：引擎同一批里的 `TurnFinished` + `Status Idle` 之后自动发队首，
+    ///   状态保持 Running（不被随后的 `Status Idle` 覆盖回 Idle）；
+    /// - 失败回合（`Error` + `Status Error`）：暂停队列，不自动发，点「继续发送」才发；
+    /// - 用户 Stop（`cancel_turn`）后引擎的 `TurnFinished` + `Status Idle` 也不自动开下一轮。
+    #[gpui_kit::test]
+    fn queued_prompt_dispatches_on_status_idle_and_pauses_on_error(cx: &mut TestAppContext) {
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            // 不存在的 Agent：引擎侧不会真的拉起子进程。
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("queue-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+        let queued_len = |cx: &mut VisualTestContext, session_id: &str| -> usize {
+            view.read_with(cx, |view, _| {
+                view.queued
+                    .get(session_id)
+                    .map(std::collections::VecDeque::len)
+                    .unwrap_or(0)
+            })
+        };
+        let user_blocks = |cx: &mut VisualTestContext, session_id: &str, text: &str| -> usize {
+            view.read_with(cx, |view, _| {
+                view.chats[session_id]
+                    .blocks
+                    .iter()
+                    .filter(|block| matches!(block, Block::User { text: t } if t == text))
+                    .count()
+            })
+        };
+
+        // 第一条直发 → Running；第二条运行中入队。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.home_composer.update(cx, |state, cx| {
+                    state.set_value("第一条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("第二条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        assert_eq!(queued_len(cx, &session_id), 1);
+
+        // 引擎同一批：TurnFinished 紧跟 Status Idle → 队首自动发出，状态保持 Running。
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        assert_eq!(queued_len(cx, &session_id), 0, "队首应已发出");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Running),
+            "Status Idle 不得把刚置的 Running 覆盖回 Idle"
+        );
+        assert_eq!(user_blocks(cx, &session_id, "第二条"), 1);
+
+        // 第三条入队后失败回合（Error + Status Error）→ 暂停，不自动发。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("第三条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        assert_eq!(queued_len(cx, &session_id), 1);
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::Error {
+                        session_id: sid.clone(),
+                        message: "boom".to_string(),
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Error,
+                        error: Some("boom".to_string()),
+                    },
+                ],
+                cx,
+            );
+        });
+        assert_eq!(queued_len(cx, &session_id), 1, "失败回合不得自动发送队首");
+        assert!(
+            view.read_with(cx, |view, _| view.queued_paused.contains(&session_id)),
+            "失败回合应暂停队列"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Error)
+        );
+
+        // 点「继续发送」：解除暂停并发出队首。
+        view.update(cx, |view, cx| view.resume_queued(&session_id, cx));
+        assert_eq!(queued_len(cx, &session_id), 0, "继续发送后队首应发出");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Running)
+        );
+        assert_eq!(user_blocks(cx, &session_id, "第三条"), 1);
+
+        // 第四条入队后用户 Stop：引擎的 TurnFinished + Status Idle 不得自动开下一轮。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("第四条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        assert_eq!(queued_len(cx, &session_id), 1);
+        view.update(cx, |view, cx| view.cancel_turn(cx));
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "cancelled".to_string(),
+                        duration_ms: 5,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        assert_eq!(queued_len(cx, &session_id), 1, "Stop 后不得自动发送队首");
+        assert!(
+            view.read_with(cx, |view, _| view.queued_paused.contains(&session_id)),
+            "Stop 后队列应暂停"
+        );
+    }
+
     /// 首页草稿会话的夹具：已加载、没有任何消息，`render_home` 接管主区。
     fn home_session_fixture(
         dir: &tempfile::TempDir,
@@ -8212,9 +8579,10 @@ mod layout_tests {
         );
 
         let expanded = cx.debug_bounds("wb-pickup-body").expect("Pickup 主体");
+        // 主体只含行列表：3 行 = 3*36 + 2*2 = 112px，不含标题行（24px）。
         assert!(
-            expanded.size.height > px(60.0),
-            "展开态应容纳三行：{:?}",
+            (expanded.size.height - px(112.0)).abs() <= px(1.0),
+            "展开态高度应只按行算（112px）：{:?}",
             expanded.size
         );
 
@@ -8441,6 +8809,19 @@ mod layout_tests {
             composer
         );
 
+        // 暂停态（Stop / 回合出错后）：头部出现「继续发送」入口。
+        view.update(cx, |view, cx| {
+            view.queued_paused.insert(session_id.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-queue-resume").is_some(),
+            "暂停态应出现继续发送按钮"
+        );
+
         let remove = cx.debug_bounds("wb-queue-remove-7").expect("删除按钮");
         cx.simulate_click(remove.center(), Modifiers::default());
         cx.run_until_parked();
@@ -8450,6 +8831,10 @@ mod layout_tests {
         assert!(
             view.read_with(cx, |view, _| !view.queued.contains_key(&session_id)),
             "删除后队列应清空并移除空条目"
+        );
+        assert!(
+            view.read_with(cx, |view, _| !view.queued_paused.contains(&session_id)),
+            "队列清空后暂停标记一并清掉"
         );
         assert!(
             cx.debug_bounds("wb-queue").is_none(),

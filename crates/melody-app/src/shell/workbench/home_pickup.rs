@@ -90,12 +90,16 @@ pub(super) fn collect(
     entries
 }
 
-/// Pickup 展开态的高度：标题行 + 每行 36px + 行间距。
+/// Pickup 主体（`wb-pickup-body`，只含行列表、不含标题行）的展开态高度。
+///
+/// 标题行是主体之外的兄弟节点，不能算进折叠高度：`rows` 行 + 行间 `rows - 1` 个
+/// 间距，空列表为 0。Kettu 的 `grid-template-rows: 1fr → 0fr` 折的是整个
+/// `.kettu-pickup`（含标题），这里标题保持可见、只折行列表，所以高度只按行算。
 pub(super) fn expanded_height(rows: usize) -> f32 {
     if rows == 0 {
         return 0.0;
     }
-    PICKUP_LABEL_HEIGHT + rows as f32 * (PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP) + PICKUP_ROW_GAP
+    rows as f32 * (PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP) - PICKUP_ROW_GAP
 }
 
 /// 真实运行状态的中文标签（Kettu `PickupStatus`）。
@@ -426,16 +430,22 @@ mod tests {
     }
 
     #[test]
-    fn expanded_height_grows_with_rows_and_is_zero_for_empty() {
+    fn expanded_height_covers_rows_only_and_is_zero_for_empty() {
         assert_eq!(expanded_height(0), 0.0);
-        let one = expanded_height(1);
+        // 主体只含行列表：1 行 = 行高，不含标题行。
+        assert!((expanded_height(1) - PICKUP_ROW_HEIGHT).abs() < 0.01);
         assert!(
-            (one - (PICKUP_LABEL_HEIGHT + PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP + PICKUP_ROW_GAP))
-                .abs()
-                < 0.01
+            expanded_height(1) < PICKUP_LABEL_HEIGHT + PICKUP_ROW_HEIGHT,
+            "标题行高度不能算进主体"
+        );
+        // N 行 = N*行高 + (N-1) 个行间距。
+        assert!((expanded_height(2) - (2.0 * PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP)).abs() < 0.01);
+        assert!(
+            (expanded_height(3) - (3.0 * PICKUP_ROW_HEIGHT + 2.0 * PICKUP_ROW_GAP)).abs() < 0.01
         );
         let two = expanded_height(2);
-        assert!((two - one - (PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP)).abs() < 0.01);
+        let three = expanded_height(3);
+        assert!((three - two - (PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP)).abs() < 0.01);
     }
 
     #[test]
