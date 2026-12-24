@@ -24,7 +24,7 @@ use super::context_panel::ContextTab;
 use super::home::{HomeMode, HOME_GREETING};
 use super::view::{
     choice_current, choice_label, choice_menu, probe, probe_dynamic, ChoiceMenuSpec, OptionKind,
-    WorkbenchView,
+    Palette, WorkbenchView,
 };
 
 /// 段控每一段的宽度（两个字的档位名刚好居中）。
@@ -78,21 +78,18 @@ impl WorkbenchView {
             Vec::new()
         };
 
-        let (border, surface, muted, panel_bg, accent, foreground, primary, primary_fg) = {
-            let theme = cx.theme();
-            (
-                theme.border,
-                theme.muted,
-                theme.muted_foreground,
-                theme.background,
-                theme.accent,
-                theme.foreground,
-                theme.primary,
-                theme.primary_foreground,
-            )
-        };
-        let hover = surface.alpha(0.45);
-        let subtitle = muted.alpha(0.72);
+        let palette = Palette::from_app(cx);
+        let Palette {
+            border,
+            surface,
+            muted,
+            foreground,
+            subtitle,
+            hover,
+            primary,
+            primary_foreground: primary_fg,
+            ..
+        } = palette;
 
         let settings = self.app_state.read(cx).workbench().clone();
         let current_agent = self.composer_agent_id(cx);
@@ -350,24 +347,8 @@ impl WorkbenchView {
 
         // 附件芯片、`@` 与 `/` 浮层与贴底 Composer 共用同一套渲染。
         let attachment_chips = self.render_attachment_chips(weak, border, hover, subtitle);
-        let mention_popover = self.render_mention_popover(
-            weak,
-            &mention_candidates,
-            hover,
-            panel_bg,
-            border,
-            accent,
-            subtitle,
-        );
-        let slash_popover = self.render_slash_popover(
-            weak,
-            &slash_candidates,
-            hover,
-            panel_bg,
-            border,
-            accent,
-            subtitle,
-        );
+        let mention_popover = self.render_mention_popover(weak, &mention_candidates, &palette);
+        let slash_popover = self.render_slash_popover(weak, &slash_candidates, &palette);
 
         let weak_keys = weak.clone();
         let input = div()
@@ -578,16 +559,7 @@ impl WorkbenchView {
                     .text_color(muted),
             )
             .child(div().text_size(px(12.)).text_color(muted).child("本机"));
-        let switch = mode_switch(
-            self.home.mode(),
-            motion_enabled,
-            border,
-            surface,
-            muted,
-            foreground,
-            panel_bg,
-            weak,
-        );
+        let switch = mode_switch(self.home.mode(), motion_enabled, &palette, weak);
         let context_row = probe(h_flex().id("wb-new-context"), "wb-new-context")
             .w_full()
             .px(px(6.))
@@ -600,11 +572,14 @@ impl WorkbenchView {
             .child(switch);
 
         let workflow_note = (self.home.mode() == HomeMode::Workflow).then(|| {
-            div()
-                .text_size(px(11.))
-                .text_color(subtitle)
-                .child("工作流编排即将接入：首条消息仍按对话发起")
-                .into_any_element()
+            probe(
+                div()
+                    .text_size(px(11.))
+                    .text_color(subtitle)
+                    .child("工作流编排即将接入：首条消息仍按对话发起"),
+                "wb-home-workflow-note",
+            )
+            .into_any_element()
         });
 
         let mut column = v_flex()
@@ -613,13 +588,14 @@ impl WorkbenchView {
             .gap(px(18.))
             .px(px(24.))
             .py(px(24.))
-            .child(
+            .child(probe(
                 div()
                     .text_size(px(28.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(foreground)
                     .child(HOME_GREETING),
-            )
+                "wb-home-greeting",
+            ))
             .child(agent_row)
             .child(card)
             .child(context_row)
@@ -655,13 +631,17 @@ impl WorkbenchView {
 fn mode_switch(
     mode: HomeMode,
     motion: bool,
-    border: Hsla,
-    surface: Hsla,
-    muted: Hsla,
-    foreground: Hsla,
-    panel: Hsla,
+    palette: &Palette,
     weak: &WeakEntity<WorkbenchView>,
 ) -> AnyElement {
+    let Palette {
+        border,
+        surface,
+        muted,
+        foreground,
+        panel,
+        ..
+    } = *palette;
     let total = MODE_SEGMENT_WIDTH * 2.0 + 4.0;
     // 滑块静止位置：由档位下标决定。
     let rest = match mode {
@@ -706,28 +686,32 @@ fn mode_switch(
     let segment = |value: HomeMode| -> AnyElement {
         let weak = weak.clone();
         let active = mode == value;
-        div()
-            .id(SharedString::from(format!(
-                "wb-home-mode-{}",
-                value.label()
-            )))
-            .w(px(MODE_SEGMENT_WIDTH))
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_size(px(12.))
-            .text_color(if active { foreground } else { muted })
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if view.home.select(value) {
-                        cx.notify();
-                    }
-                });
-            })
-            .child(value.label())
-            .into_any_element()
+        let label = value.label();
+        let selector = match value {
+            HomeMode::Chat => "wb-home-mode-chat",
+            HomeMode::Workflow => "wb-home-mode-workflow",
+        };
+        probe(
+            div().id(SharedString::from(format!("wb-home-mode-{label}"))),
+            selector,
+        )
+        .w(px(MODE_SEGMENT_WIDTH))
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(if active { foreground } else { muted })
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                if view.home.select(value) {
+                    cx.notify();
+                }
+            });
+        })
+        .child(label)
+        .into_any_element()
     };
     h_flex()
         .id("wb-home-mode")

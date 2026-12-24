@@ -156,7 +156,7 @@ pub(crate) struct WorkbenchView {
     /// 空「新会话」。`active_session` 指向它时渲染按普通会话走。
     pub(super) draft_session: Option<Session>,
     pub(super) terminal_drag_origin: Option<(f32, f32)>,
-    pub(super) terminals: Vec<TerminalTab>,
+    terminals: Vec<TerminalTab>,
     pub(super) active_terminal: usize,
     pub(super) terminal_seq: usize,
     pub(super) pump: Option<Task<()>>,
@@ -213,7 +213,7 @@ pub(crate) struct WorkbenchView {
     pub(super) agents_settings: AgentSettings,
     _agents_subscription: Subscription,
     /// 当前会话下的委派卡片（key 是委托 id）。
-    pub(super) delegations: HashMap<String, DelegationCard>,
+    delegations: HashMap<String, DelegationCard>,
     /// 子会话 id → 委托 id，用于把引擎事件归并到卡片。
     pub(super) delegation_by_child: HashMap<String, String>,
     /// 打开过的子会话（不在侧栏快照里，`active_session` 需要回退到这里）。
@@ -247,7 +247,7 @@ pub(crate) struct WorkbenchView {
     /// 用户按 Esc 关闭时的查询串；查询变了才重新弹出。
     pub(super) mention_suppressed: Option<String>,
     /// 当前工作区文件索引缓存（按工作区根目录失效）。
-    pub(super) mention_files: Option<(PathBuf, Vec<MentionFile>)>,
+    mention_files: Option<(PathBuf, Vec<MentionFile>)>,
     /// 已附加到本条消息的文件芯片。
     pub(super) attached_files: Vec<AttachedFile>,
     /// 已附加到本条消息的图片（发送时转 `PromptPart::Image`）。
@@ -280,7 +280,7 @@ struct DelegationCard {
 
 /// `@` 检索到的一个工作区文件。
 #[derive(Clone, Debug)]
-struct MentionFile {
+pub(super) struct MentionFile {
     relative: String,
     absolute: PathBuf,
     mime: Option<String>,
@@ -3691,10 +3691,8 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (primary, border, surface) = {
-            let theme = cx.theme();
-            (theme.primary, theme.border, theme.muted)
-        };
+        let palette = Palette::from_app(cx);
+        let (primary, border, surface) = (palette.primary, palette.border, palette.surface);
         let border_color = if self.composer_focused {
             primary.alpha(0.55)
         } else {
@@ -3788,10 +3786,8 @@ impl WorkbenchView {
         } else {
             Vec::new()
         };
-        let subtitle = cx.theme().muted_foreground.alpha(0.72);
-        let hover = cx.theme().muted.alpha(0.45);
-        let panel_bg = cx.theme().background;
-        let accent = cx.theme().accent;
+        let subtitle = palette.subtitle;
+        let hover = palette.hover;
 
         self.ensure_agent_probe(cx);
 
@@ -3822,24 +3818,8 @@ impl WorkbenchView {
         // 新建对话页底栏：附件、模型 / 模式、圆形发送。
 
         let attachment_chips = self.render_attachment_chips(weak, border, hover, subtitle);
-        let mention_popover = self.render_mention_popover(
-            weak,
-            &mention_candidates,
-            hover,
-            panel_bg,
-            border,
-            accent,
-            subtitle,
-        );
-        let slash_popover = self.render_slash_popover(
-            weak,
-            &slash_candidates,
-            hover,
-            panel_bg,
-            border,
-            accent,
-            subtitle,
-        );
+        let mention_popover = self.render_mention_popover(weak, &mention_candidates, &palette);
+        let slash_popover = self.render_slash_popover(weak, &slash_candidates, &palette);
         let weak_keys = weak.clone();
         let input = div()
             .relative()
@@ -5523,6 +5503,44 @@ pub(super) fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// Composer 与首页浮层共用的一组语义色。
+///
+/// 浮层、胶囊和段控都从同一份主题取色；打包传引用，省得每个助手摊开一长串颜色参数。
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+    pub(super) border: Hsla,
+    pub(super) surface: Hsla,
+    pub(super) muted: Hsla,
+    pub(super) foreground: Hsla,
+    pub(super) panel: Hsla,
+    pub(super) accent: Hsla,
+    pub(super) subtitle: Hsla,
+    pub(super) hover: Hsla,
+    pub(super) primary: Hsla,
+    pub(super) primary_foreground: Hsla,
+}
+
+impl Palette {
+    /// 从当前主题取一份；`hover` / `subtitle` 是 `surface` / `muted` 的派生透明度。
+    pub(super) fn from_app(cx: &App) -> Self {
+        let theme = cx.theme();
+        let surface = theme.muted;
+        let muted = theme.muted_foreground;
+        Self {
+            border: theme.border,
+            surface,
+            muted,
+            foreground: theme.foreground,
+            panel: theme.background,
+            accent: theme.accent,
+            subtitle: muted.alpha(0.72),
+            hover: surface.alpha(0.45),
+            primary: theme.primary,
+            primary_foreground: theme.primary_foreground,
+        }
+    }
+}
+
 impl WorkbenchView {
     /// 已附加文件 / 图片芯片：首页与贴底 Composer 共用。
     pub(super) fn render_attachment_chips(
@@ -5619,15 +5637,19 @@ impl WorkbenchView {
         &self,
         weak: &WeakEntity<Self>,
         candidates: &[MentionCandidate],
-        hover: Hsla,
-        panel_bg: Hsla,
-        border: Hsla,
-        accent: Hsla,
-        subtitle: Hsla,
+        palette: &Palette,
     ) -> Option<AnyElement> {
         if candidates.is_empty() {
             return None;
         }
+        let Palette {
+            hover,
+            panel: panel_bg,
+            border,
+            accent,
+            subtitle,
+            ..
+        } = *palette;
 
         let rows = candidates
             .iter()
@@ -5694,15 +5716,19 @@ impl WorkbenchView {
         &self,
         weak: &WeakEntity<Self>,
         candidates: &[CommandView],
-        hover: Hsla,
-        panel_bg: Hsla,
-        border: Hsla,
-        accent: Hsla,
-        subtitle: Hsla,
+        palette: &Palette,
     ) -> Option<AnyElement> {
         if candidates.is_empty() {
             return None;
         }
+        let Palette {
+            hover,
+            panel: panel_bg,
+            border,
+            accent,
+            subtitle,
+            ..
+        } = *palette;
 
         let rows = candidates
             .iter()
@@ -6121,11 +6147,6 @@ mod tests {
     }
 }
 
-/// Agent 胶囊展开后的整宽：左右内边距 + 图标 + 间距 + 名字（含 2px 余量）。
-///
-/// 胶囊宽度是布局动画的终点，必须提前量出来；宽度由 `w()` 显式给定，
-/// 文本在动画过程中被 `overflow_hidden` 裁掉。
-
 #[cfg(test)]
 mod layout_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -6135,11 +6156,12 @@ mod layout_tests {
     };
     use crate::app_state::AppState;
     use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
+    use crate::shell::workbench::home::{HomeMode, HOME_GREETING};
     use crate::shell::workbench::store::WorkspaceNode;
-    use agents_db::{Session, Workspace};
+    use agents_db::{Session, SessionStatus, Workspace};
     use gpui_kit::{
-        point, px, size, AppContext as _, Entity, Pixels, ScrollDelta, ScrollEvent, ScrollSource,
-        TestAppContext, TouchPhase, VisualTestContext,
+        point, px, size, AppContext as _, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent,
+        ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
     };
     use melody_core::{AppConfig, ConfigStore, CustomAgentConfig};
     use melody_engine::{
@@ -7397,5 +7419,167 @@ mod layout_tests {
             "对话页没有铺开：{:?}",
             page.size
         );
+    }
+    /// Kettu 首页的问候语与档位段控：默认显示「对话」，切到「工作流」出现说明，
+    /// 切回「对话」说明消失。
+    #[gpui_kit::test]
+    fn home_greeting_and_mode_toggle(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id, chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert_eq!(HOME_GREETING, "你好，我是 Melody");
+        let greeting = cx.debug_bounds("wb-home-greeting").expect("问候语未渲染");
+        assert!(greeting.size.width > px(0.), "问候语宽度为 0");
+        let chat_segment = cx.debug_bounds("wb-home-mode-chat").expect("对话段");
+        let workflow_segment = cx.debug_bounds("wb-home-mode-workflow").expect("工作流段");
+        assert!(
+            chat_segment.center().x < workflow_segment.center().x,
+            "段控顺序应为 对话 → 工作流"
+        );
+        assert!(
+            cx.debug_bounds("wb-home-workflow-note").is_none(),
+            "对话档不该出现工作流说明"
+        );
+
+        cx.simulate_click(workflow_segment.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.home.mode()),
+            HomeMode::Workflow
+        );
+        assert!(
+            cx.debug_bounds("wb-home-workflow-note").is_some(),
+            "切到工作流后应出现说明"
+        );
+
+        let chat_segment = cx.debug_bounds("wb-home-mode-chat").expect("对话段");
+        cx.simulate_click(chat_segment.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.home.mode()),
+            HomeMode::Chat
+        );
+        assert!(
+            cx.debug_bounds("wb-home-workflow-note").is_none(),
+            "切回对话后说明应消失"
+        );
+    }
+
+    /// 首页草稿输入的首条消息：send_prompt 清空首页输入、把用户消息推进对话流，
+    /// 并把草稿会话落库。引擎侧用一个不存在的 Agent，避免测试真的拉起子进程。
+    #[gpui_kit::test]
+    fn home_first_prompt_is_cleared_and_sent_through_send_prompt(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.agents = vec![AgentSummary {
+                id: "home-handoff-test-agent".to_string(),
+                name: "Home Handoff Test".to_string(),
+                description: String::new(),
+                installed: true,
+                version: None,
+                managed_version: None,
+                acp: AgentAcpState::Ready,
+                acp_note: None,
+                install_hint: None,
+                distribution: None,
+            }];
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("home-handoff-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+
+        // 草稿会话的输入走首页的 home_composer。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.home_composer.update(cx, |state, cx| {
+                    state.set_value("帮我整理首页测试".to_string(), window, cx);
+                });
+            });
+        });
+        let draft_text = view.read_with(cx, |view, cx| {
+            view.composer_state(cx).read(cx).value().to_string()
+        });
+        assert_eq!(draft_text, "帮我整理首页测试");
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.send_prompt(window, cx));
+        });
+
+        let home_value = view.read_with(cx, |view, cx| {
+            view.home_composer.read(cx).value().to_string()
+        });
+        assert!(
+            home_value.is_empty(),
+            "发送后首页输入应清空，实际 {home_value:?}"
+        );
+        view.update(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话已入表");
+            assert!(
+                chat.blocks.iter().any(
+                    |block| matches!(block, Block::User { text } if text == "帮我整理首页测试")
+                ),
+                "首条消息没有进入对话流"
+            );
+            assert_eq!(chat.status, SessionStatus::Running);
+        });
+        let node = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")[0].clone()
+        });
+        assert_eq!(node.sessions.len(), 1, "首条消息后草稿应落库");
+        assert_eq!(node.sessions[0].id, session_id, "落库沿用草稿 id");
     }
 }
