@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -19,7 +20,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::motion::{
-    animated_fade, animated_fade_overlay, presence_offset, presence_opacity, transition_id,
+    animated_fade, animated_fade_overlay, ease_out, enter_opacity, presence_offset,
+    presence_opacity, pulse_opacity, transition_id, GlideRect, GlideTransition,
+    InterruptibleTransition, DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL,
+    DURATION_XS,
 };
 use crate::plugins::pages::PluginSummary;
 use crate::settings::{SettingsEntry, SettingsSection};
@@ -70,6 +74,9 @@ pub enum WorkbenchNav {
     Bot,
 }
 
+/// 指针进出回调（只带悬停布尔值，不参与逐帧布局）。
+type HoverHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
 /// 可折叠分组（Bot / 项目）的渲染参数。
 ///
 /// 收进一个结构体而不是继续堆参数：`workbench_fold_section` 已经要同时
@@ -85,6 +92,10 @@ struct FoldSection {
     progress: f32,
     /// 是否展开（决定箭头方向）。
     expanded: bool,
+    /// 指针悬停进度（0..=1），驱动 A26 的箭头渐显与标签提亮。
+    hover: f32,
+    /// 指针进出分组头时的回调。
+    on_hover: Option<HoverHandler>,
     /// 点击分组头时的回调。
     on_toggle: Option<ClickHandler>,
     /// 分组内容。
@@ -186,6 +197,410 @@ pub enum SidebarAction {
     RemoveBot(String),
 }
 
+// ── Kettu 侧栏动效（A18 / A20 / A25 / A26）──────────────────────────────────
+//
+// 对照 `docs/08-MOTION-SYSTEM-SPEC.md` 与 Kettu 的 `sidebar-glide.ts`、
+// `.kettu-glide-fill`、`.kettu-side-label`：
+//
+// - A18：一条填充在行与行之间滑行（180ms / `ease_out_expo`）；指针停在行间
+//   空隙时几何不动，离开容器才淡出；
+// - A20：当前导航项换人时播一轮 950ms 定位脉冲；
+// - A25：行尾工具（新建会话快捷键、Bot 移除按钮）悬停 120ms 渐显；
+// - A26：折叠分组标签悬停提亮，箭头 120ms 渐显、方向切换 200ms 淡入。
+//
+// 状态机全部来自 [`crate::motion`]：这里只回答「指针在哪一行」并换算几何。
+// 所有动画都有限、播完即停帧；`reduce_motion == true` 时全部瞬时落位。
+
+/// 导航行高（px）。
+const NAV_ROW_HEIGHT: f32 = 30.0;
+/// 行间距（px）。
+const ROW_GAP: f32 = 2.0;
+/// 行圆角（px）。
+const ROW_RADIUS: f32 = 7.0;
+/// Bot 子行高（px）。
+const BOT_ROW_HEIGHT: f32 = 22.0;
+/// 底栏行高（px）。
+const FOOTER_ROW_HEIGHT: f32 = 36.0;
+/// 底栏填充高度（px）：比行高少 6px，上下各留 3px 呼吸。
+const FOOTER_FILL_HEIGHT: f32 = 30.0;
+/// 折叠分组数量（Bot / 项目）。
+const FOLD_COUNT: usize = 2;
+
+/// 第 `index` 行导航的填充几何。
+///
+/// 侧栏每一行都是满宽，填充层用 `left / right: 0` 撑满，`x / width` 恒为 0；
+/// 这里只推导纵向，避免依赖运行期测量。
+fn nav_fill_rect(index: usize) -> GlideRect {
+    GlideRect::new(
+        0.0,
+        index as f32 * (NAV_ROW_HEIGHT + ROW_GAP),
+        0.0,
+        NAV_ROW_HEIGHT,
+    )
+}
+
+/// 第 `index` 个 Bot 子行的填充几何（纵向布局与导航行同构）。
+fn bot_fill_rect(index: usize) -> GlideRect {
+    GlideRect::new(
+        0.0,
+        index as f32 * (BOT_ROW_HEIGHT + ROW_GAP),
+        0.0,
+        BOT_ROW_HEIGHT,
+    )
+}
+
+/// 底栏填充几何：单行，只淡入淡出，不滑行。
+fn footer_fill_rect() -> GlideRect {
+    GlideRect::new(
+        0.0,
+        (FOOTER_ROW_HEIGHT - FOOTER_FILL_HEIGHT) / 2.0,
+        0.0,
+        FOOTER_FILL_HEIGHT,
+    )
+}
+
+/// 滑行填充的一帧采样：几何 + 透明度。
+#[derive(Clone, Copy, Debug)]
+struct GlideLayer {
+    rect: GlideRect,
+    opacity: f32,
+}
+
+impl GlideLayer {
+    /// 铺到父容器里的填充层；完全透明时不渲染节点。
+    fn into_element(self, color: Hsla, radius: f32) -> Option<AnyElement> {
+        (self.opacity > 0.001).then(|| {
+            div()
+                .absolute()
+                .left(px(self.rect.x))
+                .right(px(0.0))
+                .top(px(self.rect.y))
+                .h(px(self.rect.height))
+                .rounded(px(radius))
+                .bg(color)
+                .opacity(self.opacity)
+                .into_any_element()
+        })
+    }
+}
+
+/// A20 定位脉冲：当前导航项换人时播一轮有限脉冲。
+///
+/// 只记录「激活项 + 起跑时刻」，透明度完全交给 [`pulse_opacity`] 的曲线，
+/// 播完自然回到 `0.0`，不残留可见度也不残留调度。
+#[derive(Clone, Debug, Default)]
+struct RevealPulse {
+    active: Option<WorkbenchNav>,
+    started_at: Option<Instant>,
+}
+
+impl RevealPulse {
+    /// 记录激活项；真正换到另一个导航项时才重新起跑一轮。
+    ///
+    /// 首帧（还没有激活项）只记录不播：启动时不该出现提示动画。
+    /// `reduce_motion == true` 时停掉正在播放的脉冲，之后也不再起跑。
+    fn set_active(&mut self, active: WorkbenchNav, now: Instant, reduce_motion: bool) {
+        if reduce_motion {
+            self.started_at = None;
+        }
+        if self.active == Some(active) {
+            return;
+        }
+        let is_first = self.active.is_none();
+        self.active = Some(active);
+        self.started_at = (!is_first && !reduce_motion).then_some(now);
+    }
+
+    /// 当前脉冲强度（`0.0..=1.0`），播完回到 `0.0`。
+    fn strength(&self, now: Instant) -> f32 {
+        match self.started_at {
+            Some(started_at) => pulse_opacity(
+                (now.saturating_duration_since(started_at).as_secs_f32()
+                    / DURATION_PULSE_REVEAL.as_secs_f32())
+                .clamp(0.0, 1.0),
+            ),
+            None => 0.0,
+        }
+    }
+
+    /// 是否仍在播放。
+    fn is_running(&self, now: Instant) -> bool {
+        self.started_at.is_some_and(|started_at| {
+            now.saturating_duration_since(started_at) < DURATION_PULSE_REVEAL
+        })
+    }
+}
+
+/// Kettu 侧栏动效的跨帧状态（每个窗口一份，由 `Window::use_keyed_state` 持有）。
+///
+/// [`SidebarView`] 是 `RenderOnce`：每帧都会重建，滑行几何、悬停行与每行
+/// 120ms 的工具体渐显必须活在元素之外，否则指针一动动画就会从起点重跑。
+/// 视图只写入「指针在哪」，所有目标值都在 [`Self::sync`] 里统一推进。
+struct SidebarMotionState {
+    nav: GlideTransition,
+    bots: GlideTransition,
+    footer: GlideTransition,
+    /// 指针是否在导航容器内（含行间空隙）。
+    nav_over: bool,
+    /// 指针是否在 Bot 列表容器内。
+    bots_over: bool,
+    /// 指针是否在底栏上。
+    footer_over: bool,
+    /// 指针最后停留的导航行。
+    nav_row: Option<usize>,
+    /// 指针最后停留的 Bot 子行。
+    bots_row: Option<usize>,
+    /// 每行导航行尾工具（A25）的渐显进度。
+    nav_tools: Vec<InterruptibleTransition>,
+    /// 每个 Bot 子行移除按钮（A25）的渐显进度。
+    bots_tools: Vec<InterruptibleTransition>,
+    /// 折叠分组标签（A26）的悬停进度。
+    folds: [InterruptibleTransition; FOLD_COUNT],
+    /// 各折叠分组头是否被悬停。
+    fold_over: [bool; FOLD_COUNT],
+    pulse: RevealPulse,
+}
+
+impl SidebarMotionState {
+    fn new() -> Self {
+        Self {
+            nav: GlideTransition::new(nav_fill_rect(0), DURATION_GLIDE),
+            bots: GlideTransition::new(bot_fill_rect(0), DURATION_GLIDE),
+            footer: GlideTransition::new(footer_fill_rect(), DURATION_GLIDE),
+            nav_over: false,
+            bots_over: false,
+            footer_over: false,
+            nav_row: None,
+            bots_row: None,
+            nav_tools: Vec::new(),
+            bots_tools: Vec::new(),
+            folds: std::array::from_fn(|_| InterruptibleTransition::new(0.0, DURATION_XS)),
+            fold_over: [false; FOLD_COUNT],
+            pulse: RevealPulse::default(),
+        }
+    }
+
+    /// 把悬停 / 激活状态写进各个状态机，每帧重复调用安全（目标未变时内部直接返回）。
+    ///
+    /// 填充的可见性由「指针在容器内 + 至少停留过一行」共同决定：指针从行滑到
+    /// 2px 空隙里时几何停在最后一行继续显示，离开容器才淡出（Kettu `fadeOut`）。
+    fn sync(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+        nav_len: usize,
+        bots_len: usize,
+        active: WorkbenchNav,
+    ) {
+        resize_tools(&mut self.nav_tools, nav_len);
+        resize_tools(&mut self.bots_tools, bots_len);
+        // Bot 条目会被配置增删：行号超出当前行数时视作「已离开」，不把填充
+        // 留在已经不存在的行上。
+        let bots_row = self.bots_row.filter(|index| *index < bots_len);
+        for (index, tools) in self.nav_tools.iter_mut().enumerate() {
+            tools.retarget(
+                hover_target(self.nav_row == Some(index)),
+                now,
+                reduce_motion,
+            );
+        }
+        for (index, tools) in self.bots_tools.iter_mut().enumerate() {
+            tools.retarget(hover_target(bots_row == Some(index)), now, reduce_motion);
+        }
+        for (index, fold) in self.folds.iter_mut().enumerate() {
+            fold.retarget(hover_target(self.fold_over[index]), now, reduce_motion);
+        }
+
+        let nav_rect = match self.nav_row {
+            Some(index) => nav_fill_rect(index),
+            None => self.nav.rect_at(now),
+        };
+        glide_fill_to(
+            &mut self.nav,
+            nav_rect,
+            self.nav_over && self.nav_row.is_some(),
+            now,
+            reduce_motion,
+        );
+
+        let bots_rect = match bots_row {
+            Some(index) => bot_fill_rect(index),
+            None => self.bots.rect_at(now),
+        };
+        glide_fill_to(
+            &mut self.bots,
+            bots_rect,
+            self.bots_over && bots_row.is_some(),
+            now,
+            reduce_motion,
+        );
+
+        self.footer
+            .retarget(footer_fill_rect(), self.footer_over, now, reduce_motion);
+        self.pulse.set_active(active, now, reduce_motion);
+    }
+
+    /// 采样一帧快照，视图层只读。
+    fn frame(&self, now: Instant) -> SidebarMotionFrame {
+        SidebarMotionFrame {
+            nav_fill: GlideLayer {
+                rect: self.nav.rect_at(now),
+                opacity: self.nav.opacity_at(now),
+            },
+            bots_fill: GlideLayer {
+                rect: self.bots.rect_at(now),
+                opacity: self.bots.opacity_at(now),
+            },
+            footer_fill: GlideLayer {
+                rect: self.footer.rect_at(now),
+                opacity: self.footer.opacity_at(now),
+            },
+            nav_tools: self
+                .nav_tools
+                .iter()
+                .map(|tools| tools.value_at(now))
+                .collect(),
+            bots_tools: self
+                .bots_tools
+                .iter()
+                .map(|tools| tools.value_at(now))
+                .collect(),
+            folds: std::array::from_fn(|index| self.folds[index].value_at(now)),
+            pulse: self.pulse.strength(now),
+        }
+    }
+
+    /// 是否仍需请求下一帧重绘；全部播完即返回 `false`。
+    fn is_running(&self, now: Instant) -> bool {
+        self.nav.is_running(now)
+            || self.bots.is_running(now)
+            || self.footer.is_running(now)
+            || self.nav_tools.iter().any(|tools| tools.is_running(now))
+            || self.bots_tools.iter().any(|tools| tools.is_running(now))
+            || self.folds.iter().any(|fold| fold.is_running(now))
+            || self.pulse.is_running(now)
+    }
+
+    /// 记录指针进入的导航行；返回 `true` 表示状态确实变了（调用方据此重绘）。
+    fn set_nav_row(&mut self, index: usize) -> bool {
+        if self.nav_row == Some(index) {
+            return false;
+        }
+        self.nav_row = Some(index);
+        true
+    }
+
+    /// 记录指针进入的 Bot 子行。
+    fn set_bots_row(&mut self, index: usize) -> bool {
+        if self.bots_row == Some(index) {
+            return false;
+        }
+        self.bots_row = Some(index);
+        true
+    }
+
+    /// 记录指针是否在导航容器内。
+    fn set_nav_over(&mut self, over: bool) -> bool {
+        std::mem::replace(&mut self.nav_over, over) != over
+    }
+
+    /// 记录指针是否在 Bot 列表容器内。
+    fn set_bots_over(&mut self, over: bool) -> bool {
+        std::mem::replace(&mut self.bots_over, over) != over
+    }
+
+    /// 记录指针是否在底栏上。
+    fn set_footer_over(&mut self, over: bool) -> bool {
+        std::mem::replace(&mut self.footer_over, over) != over
+    }
+
+    /// 记录指针是否停在某个折叠分组头上。
+    fn set_fold_over(&mut self, fold: usize, over: bool) -> bool {
+        match self.fold_over.get_mut(fold) {
+            Some(slot) => std::mem::replace(slot, over) != over,
+            None => false,
+        }
+    }
+}
+
+/// 一帧的动效快照：视图层只读，不再触碰状态机。
+struct SidebarMotionFrame {
+    nav_fill: GlideLayer,
+    bots_fill: GlideLayer,
+    footer_fill: GlideLayer,
+    nav_tools: Vec<f32>,
+    bots_tools: Vec<f32>,
+    folds: [f32; FOLD_COUNT],
+    pulse: f32,
+}
+
+/// 让工具渐显状态机数量与当前行数一致（Bot 条目由配置增删）。
+fn resize_tools(tools: &mut Vec<InterruptibleTransition>, len: usize) {
+    if tools.len() == len {
+        return;
+    }
+    tools.resize_with(len, || InterruptibleTransition::new(0.0, DURATION_XS));
+}
+
+/// 推进一条滑行填充；隐藏 → 显示时先就位、再淡入。
+///
+/// Kettu 的 `.kettu-glide-fill` 在 `data-glide="false"`（还没显示过、或减弱动效）
+/// 时只过渡 `opacity`，`transform` 直接落位：第一次悬停不该从列表顶部滑下来。
+/// 淡出途中重新进入则保留当前透明度继续滑行，避免闪一下再亮起。
+fn glide_fill_to(
+    fill: &mut GlideTransition,
+    rect: GlideRect,
+    visible: bool,
+    now: Instant,
+    reduce_motion: bool,
+) {
+    let hidden = fill.opacity_at(now) <= 0.001;
+    if visible && hidden && !reduce_motion {
+        // 不可见时的换行不参与几何插值：先瞬移到位，随后只淡入透明度。
+        fill.retarget(rect, false, now, true);
+    }
+    fill.retarget(rect, visible, now, reduce_motion);
+}
+
+/// 悬停开关到插值目标的映射：`true → 1.0`（完全显形），`false → 0.0`。
+fn hover_target(hovered: bool) -> f32 {
+    if hovered {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// 折叠分组头的悬停回调：只把「指针停在第几个分组头」写进状态机。
+fn fold_hover_handler(motion: Entity<SidebarMotionState>, fold: usize) -> HoverHandler {
+    Rc::new(move |hovered, _window, cx| {
+        motion.update(cx, |state, cx| {
+            if state.set_fold_over(fold, hovered) {
+                cx.notify();
+            }
+        });
+    })
+}
+
+/// 一行导航的静态描述；悬停索引就是它在列表中的位置。
+struct NavRow {
+    nav: WorkbenchNav,
+    label: &'static str,
+    icon: IconName,
+    action: SidebarAction,
+    active: bool,
+    end: Option<AnyElement>,
+}
+
+/// 导航行共用的样式与动效句柄（每帧构造一次，避免逐行重复克隆）。
+struct NavRowContext {
+    motion: Entity<SidebarMotionState>,
+    active_fill: Hsla,
+    pulse_fill: Hsla,
+    pulse_ring: Hsla,
+    radius: f32,
+}
+
 /// 侧边栏视图。
 #[derive(IntoElement)]
 pub struct SidebarView {
@@ -236,9 +651,9 @@ impl SidebarView {
 type SidebarSection = SidebarGroup<SidebarMenuItem>;
 
 impl RenderOnce for SidebarView {
-    fn render(mut self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         if self.mode == SidebarMode::Workbench {
-            return self.render_workbench(cx);
+            return self.render_workbench(window, cx);
         }
         let palette = self.palette.clone();
         let mut plugin_panel = self.plugin.take();
@@ -493,7 +908,7 @@ impl SidebarView {
     }
 
     /// Kettu 风格工作台侧栏：顶栏工具条 + 导航菜单 + Bot / 项目折叠列表 + 更新卡 + 用户底栏。
-    fn render_workbench(mut self, cx: &mut App) -> AnyElement {
+    fn render_workbench(mut self, window: &mut Window, cx: &mut App) -> AnyElement {
         let Some(wb) = self.workbench.take() else {
             return div().into_any_element();
         };
@@ -503,10 +918,19 @@ impl SidebarView {
         let hover_fill = selection.alpha(0.55);
         let active_fill = selection.alpha(0.95);
         let hairline = palette.muted_text.alpha(0.14);
+        let reduce_motion = !self.motion_enabled;
 
         let on_pin = Some(self.handler(SidebarAction::TogglePin));
         let on_search = Some(self.handler(SidebarAction::OpenSearch));
         let on_new = Some(self.handler(SidebarAction::NewSession));
+
+        // 跨帧动效状态每个窗口一份：`SidebarView` 是 `RenderOnce`，滑行几何与
+        // 悬停行必须活在元素之外，否则每次重绘都会从起点重新起跑。
+        let motion = window.use_keyed_state(
+            ElementId::Name(SharedString::from("kettu-sidebar-motion")),
+            cx,
+            |_, _| SidebarMotionState::new(),
+        );
 
         let new_shortcut = crate::shortcuts::SHORTCUT_SPECS
             .iter()
@@ -514,101 +938,146 @@ impl SidebarView {
             .map(|spec| crate::shortcuts::keycaps_text(&spec.keycaps(), spec.uses_mac_symbols()))
             .unwrap_or_default();
 
-        let mut nav = v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .gap(px(2.))
-            .px(px(10.))
-            .pt(px(4.))
-            .pb(px(10.))
-            .child(
-                self.workbench_nav_row(
-                    "kettu-nav-new-session",
-                    "新建会话",
-                    IconName::SquarePen,
-                    wb.active == WorkbenchNav::NewSession,
-                    active_fill,
-                    hover_fill,
-                    Some(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted_text)
-                            .child(new_shortcut)
-                            .into_any_element(),
-                    ),
-                    self.handler(SidebarAction::NewSession),
-                ),
-            );
-
-        let items: [(
-            WorkbenchNav,
-            &str,
-            IconName,
-            SidebarAction,
-            Option<AnyElement>,
-        ); 6] = [
+        // 导航 7 行：新建会话 + 6 个入口；行序就是滑行填充的悬停索引。
+        let mut rows: Vec<NavRow> = Vec::with_capacity(7);
+        rows.push(NavRow {
+            nav: WorkbenchNav::NewSession,
+            label: "新建会话",
+            icon: IconName::SquarePen,
+            action: SidebarAction::NewSession,
+            active: wb.active == WorkbenchNav::NewSession,
+            end: Some(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child(new_shortcut)
+                    .into_any_element(),
+            ),
+        });
+        let items: [(WorkbenchNav, &str, IconName, SidebarAction); 6] = [
             (
                 WorkbenchNav::Overview,
                 "总览",
                 IconName::LayoutDashboard,
                 SidebarAction::OpenOverview,
-                None,
             ),
             (
                 WorkbenchNav::Artifacts,
                 "产物",
                 IconName::Package,
                 SidebarAction::OpenArtifacts,
-                None,
             ),
             (
                 WorkbenchNav::Routines,
                 "定时任务",
                 IconName::CalendarClock,
                 SidebarAction::OpenRoutines,
-                None,
             ),
             (
                 WorkbenchNav::Marketplace,
                 "市场",
                 IconName::Store,
                 SidebarAction::OpenMarketplace,
-                None,
             ),
             (
                 WorkbenchNav::Usage,
                 "用量",
                 IconName::ChartPie,
                 SidebarAction::OpenUsage,
-                None,
             ),
             (
                 WorkbenchNav::Bot,
                 "Bot",
                 IconName::Bot,
                 SidebarAction::OpenBot,
-                None,
             ),
         ];
-        for (key, label, icon, action, end) in items {
-            nav = nav.child(self.workbench_nav_row(
-                workbench_nav_id(key),
-                label,
-                icon,
-                wb.active == key,
-                active_fill,
-                hover_fill,
-                end,
-                self.handler(action),
+        rows.extend(items.into_iter().map(|(nav, label, icon, action)| NavRow {
+            nav,
+            label,
+            icon,
+            action,
+            active: wb.active == nav,
+            end: None,
+        }));
+        let nav_len = rows.len();
+
+        // 每帧只推进一次状态机：目标没变时所有 `retarget` 都是空操作，
+        // 全部播完后 `is_running` 返回 false，空闲时不再申请下一帧。
+        let now = Instant::now();
+        motion.update(cx, |state, _| {
+            state.sync(now, reduce_motion, nav_len, wb.bots.len(), wb.active);
+        });
+        let running = motion.read(cx).is_running(now);
+        let frame = motion.read(cx).frame(now);
+        if running {
+            window.request_animation_frame();
+        }
+
+        let nav_ctx = NavRowContext {
+            motion: motion.clone(),
+            active_fill,
+            pulse_fill: selection.alpha(0.30),
+            pulse_ring: selection.alpha(0.65),
+            radius: ROW_RADIUS,
+        };
+
+        // A18：一条填充铺在所有行下面，指针移到哪一行就滑到哪；容器自己接管
+        // 悬停进出，指针落在 2px 行间空隙时几何停在原处，离开容器才淡出。
+        let nav_motion = motion.clone();
+        let mut nav_host = v_flex()
+            .id("kettu-nav-fill-host")
+            .relative()
+            .w_full()
+            .gap(px(ROW_GAP))
+            .on_hover(move |hovered, _window, cx| {
+                nav_motion.update(cx, |state, cx| {
+                    if state.set_nav_over(*hovered) {
+                        cx.notify();
+                    }
+                });
+            });
+        if let Some(fill) = frame.nav_fill.into_element(hover_fill, ROW_RADIUS) {
+            nav_host = nav_host.child(fill);
+        }
+        for (index, row) in rows.into_iter().enumerate() {
+            nav_host = nav_host.child(self.workbench_nav_row(
+                index,
+                row,
+                &nav_ctx,
+                frame.nav_tools.get(index).copied().unwrap_or(0.0),
+                frame.pulse,
             ));
         }
-        let nav = nav.child(div().h(px(1.)).w_full().bg(hairline));
+        let nav = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.))
+            .pt(px(4.))
+            .pb(px(10.))
+            .child(nav_host)
+            .child(div().mt(px(ROW_GAP)).h(px(1.)).w_full().bg(hairline));
 
         // Bot 行：空态与有内容都渲染「新增 Bot」按钮；Bot 目前只是本地配置
-        // 标签（尚无运行时后端），文案如实说明。
-        let mut bots_body = v_flex().w_full().gap(px(2.));
+        // 标签（尚无运行时后端），文案如实说明。子行同样由一条滑行填充托管。
+        let bots_motion = motion.clone();
+        let mut bots_host = v_flex()
+            .id("kettu-bot-fill-host")
+            .relative()
+            .w_full()
+            .gap(px(ROW_GAP))
+            .on_hover(move |hovered, _window, cx| {
+                bots_motion.update(cx, |state, cx| {
+                    if state.set_bots_over(*hovered) {
+                        cx.notify();
+                    }
+                });
+            });
+        if let Some(fill) = frame.bots_fill.into_element(hover_fill, ROW_RADIUS) {
+            bots_host = bots_host.child(fill);
+        }
         if wb.bots.is_empty() {
-            bots_body = bots_body.child(
+            bots_host = bots_host.child(
                 div()
                     .px(px(8.))
                     .py(px(4.))
@@ -617,19 +1086,36 @@ impl SidebarView {
                     .child("还没有 Bot。Bot 目前是本地配置标签，点下方新增。"),
             );
         } else {
-            for name in &wb.bots {
+            for (index, name) in wb.bots.iter().enumerate() {
                 let remove_name = name.clone();
                 let remove_id = ElementId::Name(SharedString::from(format!(
                     "kettu-bot-remove-{remove_name}"
                 )));
                 let on_remove = self.dispatch(SidebarAction::RemoveBot(name.clone()));
-                bots_body = bots_body.child(
+                let row_motion = motion.clone();
+                let tools_opacity = frame.bots_tools.get(index).copied().unwrap_or(0.0);
+                bots_host = bots_host.child(probe_dynamic(
                     h_flex()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "kettu-bot-row-{index}"
+                        ))))
+                        .relative()
+                        .h(px(BOT_ROW_HEIGHT))
+                        .w_full()
+                        .items_center()
                         .gap(px(6.))
                         .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(6.))
-                        .hover(move |style| style.bg(hover_fill))
+                        .rounded(px(ROW_RADIUS))
+                        .on_hover(move |hovered, _window, cx| {
+                            if !*hovered {
+                                return;
+                            }
+                            row_motion.update(cx, |state, cx| {
+                                if state.set_bots_row(index) {
+                                    cx.notify();
+                                }
+                            });
+                        })
                         .child(
                             Icon::new(IconName::Bot)
                                 .size_3p5()
@@ -643,26 +1129,36 @@ impl SidebarView {
                                 .text_sm()
                                 .child(name.clone()),
                         )
+                        // A25：移除按钮占好位置，随悬停 120ms 渐显，避免行文字跳动。
                         .child(
-                            Button::new(remove_id)
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::X).size_3())
-                                .tooltip("移除 Bot")
-                                .on_click(move |event, window, cx| on_remove(event, window, cx)),
+                            div().flex_shrink_0().opacity(tools_opacity).child(
+                                Button::new(remove_id)
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X).size_3())
+                                    .tooltip("移除 Bot")
+                                    .on_click(move |event, window, cx| {
+                                        on_remove(event, window, cx)
+                                    }),
+                            ),
                         ),
-                );
+                    move || format!("kettu-bot-row-{index}"),
+                ));
             }
         }
-        bots_body = bots_body.child(
-            Button::new("kettu-bot-add")
-                .ghost()
-                .xsmall()
-                .label("新增 Bot")
-                .icon(Icon::new(IconName::Plus).size_3())
-                .on_click(self.dispatch(SidebarAction::AddBot)),
-        );
-        let bots_body = bots_body.into_any_element();
+        let bots_body = v_flex()
+            .w_full()
+            .gap(px(ROW_GAP))
+            .child(bots_host)
+            .child(
+                Button::new("kettu-bot-add")
+                    .ghost()
+                    .xsmall()
+                    .label("新增 Bot")
+                    .icon(Icon::new(IconName::Plus).size_3())
+                    .on_click(self.dispatch(SidebarAction::AddBot)),
+            )
+            .into_any_element();
 
         // 项目 / 会话列表直接复用工作台原生树：它自带「还没有工作区」的真实
         // 空状态，这里不再叠加第二层提示。
@@ -682,6 +1178,8 @@ impl SidebarView {
                 mounted: wb.bots_mounted,
                 progress: wb.bots_progress,
                 expanded: wb.bots_expanded,
+                hover: frame.folds[0],
+                on_hover: Some(fold_hover_handler(motion.clone(), 0)),
                 on_toggle: Some(self.handler(SidebarAction::ToggleBots)),
                 content: bots_body,
             }))
@@ -691,6 +1189,8 @@ impl SidebarView {
                 mounted: wb.projects_mounted,
                 progress: wb.projects_progress,
                 expanded: wb.projects_expanded,
+                hover: frame.folds[1],
+                on_hover: Some(fold_hover_handler(motion.clone(), 1)),
                 on_toggle: Some(self.handler(SidebarAction::ToggleProjects)),
                 content: projects_body.into_any_element(),
             }));
@@ -786,99 +1286,148 @@ impl SidebarView {
             .next()
             .map(String::from)
             .unwrap_or_else(|| "星".to_string());
+        // 底栏只有一行：滑行填充退化成一次淡入淡出，几何固定。
+        let footer_motion = motion.clone();
+        let mut footer_row = h_flex()
+            .id("kettu-sidebar-footer-row")
+            .relative()
+            .h_full()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .on_hover(move |hovered, _window, cx| {
+                footer_motion.update(cx, |state, cx| {
+                    if state.set_footer_over(*hovered) {
+                        cx.notify();
+                    }
+                });
+            });
+        if let Some(fill) = frame.footer_fill.into_element(hover_fill, ROW_RADIUS) {
+            footer_row = footer_row.child(fill);
+        }
+        footer_row = footer_row
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(22.))
+                    .rounded_full()
+                    .bg(selection.alpha(0.9))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_semibold()
+                    .child(initial),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .child(wb.display_name.clone()),
+            )
+            .child(
+                Button::new("kettu-footer-device")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::MonitorSmartphone).size_4())
+                    .tooltip("本机信息与版本")
+                    .on_click(self.dispatch(SidebarAction::OpenUpdates)),
+            )
+            .child(
+                Button::new("kettu-footer-settings")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::Settings).size_4())
+                    .tooltip("设置")
+                    .on_click(self.dispatch(SidebarAction::OpenSettings)),
+            );
         column = column.child(
-            h_flex()
+            div()
                 .id("kettu-sidebar-footer")
-                .h(px(36.))
+                .h(px(FOOTER_ROW_HEIGHT))
                 .w_full()
                 .flex_shrink_0()
-                .items_center()
-                .gap(px(6.))
                 .px(px(10.))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .size(px(22.))
-                        .rounded_full()
-                        .bg(selection.alpha(0.9))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_semibold()
-                        .child(initial),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .child(wb.display_name.clone()),
-                )
-                .child(
-                    Button::new("kettu-footer-device")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::MonitorSmartphone).size_4())
-                        .tooltip("本机信息与版本")
-                        .on_click(self.dispatch(SidebarAction::OpenUpdates)),
-                )
-                .child(
-                    Button::new("kettu-footer-settings")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Settings).size_4())
-                        .tooltip("设置")
-                        .on_click(self.dispatch(SidebarAction::OpenSettings)),
-                ),
+                .child(footer_row),
         );
 
         column.into_any_element()
     }
 
-    /// 一行 Kettu 导航：悬停填充与当前高亮填充分层绘制，高亮淡入由 `crate::motion` 驱动。
-    #[allow(clippy::too_many_arguments)]
+    /// 一行 Kettu 导航：悬停填充由外层那条滑行层统一绘制，行内只放高亮、
+    /// 定位脉冲（A20）与随悬停 120ms 渐显的行尾工具（A25）。
     fn workbench_nav_row(
         &self,
-        id: &'static str,
-        label: &str,
-        icon: IconName,
-        active: bool,
-        active_fill: Hsla,
-        hover_fill: Hsla,
-        end: Option<AnyElement>,
-        on_click: ClickHandler,
+        index: usize,
+        row: NavRow,
+        ctx: &NavRowContext,
+        tools_opacity: f32,
+        pulse: f32,
     ) -> AnyElement {
-        let mut row = h_flex()
-            .id(id)
-            .group(id)
-            .relative()
-            .h(px(30.))
-            .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(8.))
-            .px(px(8.))
-            .rounded(px(7.))
-            .cursor_pointer()
-            .on_click(move |event, window, cx| on_click(event, window, cx))
-            .child(
+        let NavRow {
+            nav,
+            label,
+            icon,
+            action,
+            active,
+            end,
+        } = row;
+        let id = workbench_nav_id(nav);
+        let on_click = self.handler(action);
+        let hover_motion = ctx.motion.clone();
+        let mut element = probe(
+            h_flex()
+                .id(ElementId::Name(SharedString::from(id)))
+                .relative()
+                .h(px(NAV_ROW_HEIGHT))
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .rounded(px(ctx.radius))
+                .cursor_pointer()
+                // 只记录指针进入的行；离开由容器统一收尾，滑过 2px 空隙时填充不闪。
+                .on_hover(move |hovered, _window, cx| {
+                    if !*hovered {
+                        return;
+                    }
+                    hover_motion.update(cx, |state, cx| {
+                        if state.set_nav_row(index) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_click(move |event, window, cx| on_click(event, window, cx)),
+            id,
+        );
+        if active {
+            element = element.child(animated_fade_overlay(
+                transition_id("kettu-nav-active", id, 0),
+                self.motion_enabled,
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(7.))
-                    .bg(transparent_black())
-                    .group_hover(id, move |style| style.bg(hover_fill)),
-            );
-        if active {
-            row = row.child(animated_fade_overlay(
-                transition_id("kettu-nav-active", id, 0),
-                self.motion_enabled,
-                div().absolute().inset_0().rounded(px(7.)).bg(active_fill),
+                    .rounded(px(ctx.radius))
+                    .bg(ctx.active_fill),
             ));
+            // A20：换到这一项的那一轮脉冲，播完自动消失。
+            if pulse > 0.0 {
+                element = element.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(ctx.radius))
+                        .bg(ctx.pulse_fill)
+                        .border_1()
+                        .border_color(ctx.pulse_ring)
+                        .opacity(pulse),
+                );
+            }
         }
-        row = row
+        element = element
             .child(Icon::new(icon).size_4().text_color(if active {
                 self.palette.text
             } else {
@@ -893,12 +1442,16 @@ impl SidebarView {
                     .child(label.to_string()),
             );
         if let Some(end) = end {
-            row = row.child(end);
+            // 空间先占好，只动透明度：渐显不会让标题长度跳变。
+            element = element.child(div().flex_shrink_0().opacity(tools_opacity).child(end));
         }
-        row.into_any_element()
+        element.into_any_element()
     }
 
     /// 可折叠分组（Bot / 项目）：显隐进度来自 `PresenceTransition`，位移与透明度都取 `crate::motion`。
+    ///
+    /// A26：分组标签在悬停时提亮，箭头只在折叠态常驻、展开态随悬停渐显；
+    /// 方向切换用 200ms 淡入代替 Kettu 的 90° 旋转（GPUI 没有通用旋转）。
     fn workbench_fold_section(&self, section: FoldSection) -> AnyElement {
         let FoldSection {
             id,
@@ -906,6 +1459,8 @@ impl SidebarView {
             mounted,
             progress,
             expanded,
+            hover,
+            on_hover,
             on_toggle,
             content,
         } = section;
@@ -914,6 +1469,12 @@ impl SidebarView {
         } else {
             IconName::ChevronRight
         };
+        let hover = hover.clamp(0.0, 1.0);
+        let label_color = self
+            .palette
+            .muted_text
+            .blend(self.palette.text.alpha(hover));
+        let arrow_opacity = if expanded { hover } else { 1.0 };
         let head_id = ElementId::Name(SharedString::from(format!("{id}-head")));
         let body_id = ElementId::Name(SharedString::from(format!("{id}-body")));
         let mut head = h_flex()
@@ -926,9 +1487,21 @@ impl SidebarView {
             .cursor_pointer()
             .text_xs()
             .font_semibold()
-            .text_color(self.palette.muted_text)
-            .child(Icon::new(chevron).size_3())
+            .text_color(label_color)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .opacity(arrow_opacity)
+                    .child(animated_chevron(
+                        transition_id("kettu-fold-chevron", id, u64::from(expanded)),
+                        self.motion_enabled,
+                        chevron,
+                    )),
+            )
             .child(div().child(title.to_string()));
+        if let Some(on_hover) = on_hover {
+            head = head.on_hover(move |hovered, window, cx| on_hover(*hovered, window, cx));
+        }
         if let Some(on_toggle) = on_toggle {
             head = head.on_click(move |event, window, cx| on_toggle(event, window, cx));
         }
@@ -948,6 +1521,22 @@ impl SidebarView {
     }
 }
 
+/// 折叠箭头（A26）：方向切换走 `DURATION_FRAME_RISE` 淡入，对齐 Kettu 的 200ms 旋转。
+fn animated_chevron(id: ElementId, enabled: bool, icon: IconName) -> AnyElement {
+    let icon = Icon::new(icon).size_3();
+    if !enabled {
+        return icon.into_any_element();
+    }
+    div()
+        .child(icon)
+        .with_animation(
+            id,
+            Animation::new(DURATION_FRAME_RISE).with_easing(ease_out),
+            |this, delta| this.opacity(enter_opacity(delta)),
+        )
+        .into_any_element()
+}
+
 fn workbench_nav_id(nav: WorkbenchNav) -> &'static str {
     match nav {
         WorkbenchNav::NewSession => "kettu-nav-new-session",
@@ -957,5 +1546,512 @@ fn workbench_nav_id(nav: WorkbenchNav) -> &'static str {
         WorkbenchNav::Marketplace => "kettu-nav-marketplace",
         WorkbenchNav::Usage => "kettu-nav-usage",
         WorkbenchNav::Bot => "kettu-nav-bot",
+    }
+}
+
+/// 给布局测试挂 `debug_selector`（仅测试构建记录边界，生产构建原样返回）。
+#[cfg(test)]
+fn probe<E: InteractiveElement>(el: E, selector: &'static str) -> E {
+    el.debug_selector(move || selector.to_string())
+}
+
+#[cfg(not(test))]
+fn probe<E>(el: E, _selector: &'static str) -> E {
+    el
+}
+
+/// 同 [`probe`]，选择器在运行期拼出（Bot 子行按下标编号）。
+#[cfg(test)]
+fn probe_dynamic<E: InteractiveElement>(el: E, selector: impl Fn() -> String + 'static) -> E {
+    el.debug_selector(selector)
+}
+
+#[cfg(not(test))]
+fn probe_dynamic<E>(el: E, _selector: impl Fn() -> String + 'static) -> E {
+    el
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{
+        bot_fill_rect, footer_fill_rect, nav_fill_rect, SidebarMotionState, WorkbenchNav,
+        BOT_ROW_HEIGHT, DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS, FOOTER_FILL_HEIGHT,
+        NAV_ROW_HEIGHT, ROW_GAP,
+    };
+
+    fn step(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn fill_rects_sit_on_the_row_grid() {
+        // 导航：30px 行高 + 2px 间距，逐行下移，和 `workbench_nav_row` 的布局同源。
+        assert_eq!(nav_fill_rect(0).y, 0.0);
+        assert_eq!(nav_fill_rect(0).height, NAV_ROW_HEIGHT);
+        assert_eq!(nav_fill_rect(1).y, NAV_ROW_HEIGHT + ROW_GAP);
+        assert_eq!(nav_fill_rect(6).y, 6.0 * (NAV_ROW_HEIGHT + ROW_GAP));
+
+        // Bot 子行与导航行同构，只是行高更矮。
+        assert_eq!(bot_fill_rect(2).y, 2.0 * (BOT_ROW_HEIGHT + ROW_GAP));
+        assert_eq!(bot_fill_rect(2).height, BOT_ROW_HEIGHT);
+
+        // 底栏：单行填充上下各留 3px 呼吸，不贴边。
+        let footer = footer_fill_rect();
+        assert_eq!(footer.height, FOOTER_FILL_HEIGHT);
+        assert!(footer.y > 0.0);
+    }
+
+    #[test]
+    fn first_hover_fades_in_at_the_row_without_sliding_from_the_top() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        assert!(
+            state.frame(start).nav_fill.opacity.abs() < f32::EPSILON,
+            "静止时填充完全透明"
+        );
+        assert!(!state.is_running(start), "静止态不得请求重绘");
+
+        // 第一次悬停第 3 行：几何直接落在该行，只有透明度淡入（Kettu data-glide=false）。
+        state.set_nav_over(true);
+        state.set_nav_row(3);
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        assert!(state.is_running(start));
+
+        let target = nav_fill_rect(3);
+        let appeared = state.frame(start).nav_fill;
+        assert_eq!(appeared.rect, target, "首次出现不得从列表顶部滑下来");
+        assert!(appeared.opacity.abs() < f32::EPSILON, "从全透明起跑");
+
+        let mid = state.frame(start + step(60)).nav_fill;
+        assert_eq!(mid.rect, target, "淡入期间几何不动");
+        assert!(
+            mid.opacity > 0.0 && mid.opacity < 1.0,
+            "中途透明度越界：{}",
+            mid.opacity
+        );
+
+        let landed = state.frame(start + DURATION_GLIDE).nav_fill;
+        assert_eq!(landed.rect, target);
+        assert!((landed.opacity - 1.0).abs() < f32::EPSILON);
+        assert!(
+            !state.is_running(start + DURATION_GLIDE),
+            "落地后必须停止申请重绘"
+        );
+    }
+
+    #[test]
+    fn moving_between_rows_slides_without_fading_back_in() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.set_nav_row(3);
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        let switch = start + DURATION_GLIDE;
+
+        // 指针移到下一行：几何从第 3 行滑向第 5 行，透明度保持 1。
+        state.set_nav_row(5);
+        state.sync(switch, false, 7, 0, WorkbenchNav::NewSession);
+        let halfway = state.frame(switch + step(30)).nav_fill;
+        assert!(
+            halfway.rect.y > nav_fill_rect(3).y && halfway.rect.y < nav_fill_rect(5).y,
+            "中途应停在第 3 与第 5 行之间：{}",
+            halfway.rect.y
+        );
+        assert!(
+            (halfway.opacity - 1.0).abs() < f32::EPSILON,
+            "换行只滑几何，不重新淡入"
+        );
+        assert_eq!(
+            state.frame(switch + DURATION_GLIDE).nav_fill.rect,
+            nav_fill_rect(5)
+        );
+    }
+
+    #[test]
+    fn pointer_in_the_gap_between_rows_keeps_the_fill_shown() {
+        let start = Instant::now();
+
+        // 指针只在容器内、还没进入任何一行：不显示填充（也不从第 0 行凭空淡入）。
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        assert!(state.frame(start).nav_fill.opacity.abs() < f32::EPSILON);
+
+        // 停在第 1 行后又滑到 2px 行间空隙：行悬停不变、容器仍为 hover，填充留在原处。
+        state.set_nav_row(1);
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        let after = start + DURATION_GLIDE;
+        state.sync(after, false, 7, 0, WorkbenchNav::NewSession);
+        let shown = state.frame(after);
+        assert!((shown.nav_fill.opacity - 1.0).abs() < f32::EPSILON);
+        assert_eq!(shown.nav_fill.rect, nav_fill_rect(1));
+        assert!(!state.is_running(after));
+    }
+
+    #[test]
+    fn leaving_the_container_fades_the_fill_at_its_last_row() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.set_nav_row(2);
+        state.sync(start, false, 7, 0, WorkbenchNav::Overview);
+        let landed = start + DURATION_GLIDE;
+
+        // 离开容器：只淡出透明度，几何停在最后一行（Kettu fadeOut 语义）。
+        state.set_nav_over(false);
+        state.sync(landed, false, 7, 0, WorkbenchNav::Overview);
+        let fading = state.frame(landed + step(60)).nav_fill;
+        assert_eq!(fading.rect, nav_fill_rect(2), "淡出时几何不得滑回顶部");
+        assert!(fading.opacity > 0.0 && fading.opacity < 1.0);
+
+        let gone = state.frame(landed + DURATION_GLIDE);
+        assert!(gone.nav_fill.opacity.abs() < f32::EPSILON);
+        assert!(!state.is_running(landed + DURATION_GLIDE));
+    }
+
+    #[test]
+    fn hover_tools_reveal_in_120ms_and_fade_back() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.set_nav_row(0);
+        state.set_bots_over(true);
+        state.set_bots_row(0);
+        state.sync(start, false, 7, 2, WorkbenchNav::NewSession);
+
+        // 120ms 内渐显：60ms 处半显，未悬停的行保持隐藏。
+        let mid = state.frame(start + step(60));
+        assert!(mid.nav_tools[0] > 0.0 && mid.nav_tools[0] < 1.0);
+        assert!(mid.bots_tools[0] > 0.0 && mid.bots_tools[0] < 1.0);
+        assert!(
+            mid.nav_tools[1].abs() < f32::EPSILON,
+            "未悬停的行工具保持隐藏"
+        );
+        assert!(mid.bots_tools[1].abs() < f32::EPSILON);
+
+        let shown = state.frame(start + DURATION_XS);
+        assert!((shown.nav_tools[0] - 1.0).abs() < f32::EPSILON);
+        assert!((shown.bots_tools[0] - 1.0).abs() < f32::EPSILON);
+        assert!(
+            !state.is_running(start + step(500)),
+            "滑行与工具都应在 180ms 内播完，不留常驻帧"
+        );
+
+        // 换行：旧行工具渐隐、新行渐显，互不干扰。
+        let leave = start + DURATION_XS;
+        state.set_nav_row(2);
+        state.set_bots_row(1);
+        state.sync(leave, false, 7, 2, WorkbenchNav::NewSession);
+        let leaving = state.frame(leave + step(60));
+        assert!(
+            leaving.nav_tools[0] > 0.0 && leaving.nav_tools[0] < 1.0,
+            "旧行工具渐隐"
+        );
+        assert!(
+            leaving.nav_tools[2] > 0.0 && leaving.nav_tools[2] < 1.0,
+            "新行工具渐显"
+        );
+        assert!(leaving.bots_tools[0] > 0.0 && leaving.bots_tools[0] < 1.0);
+        assert!(leaving.bots_tools[1] > 0.0 && leaving.bots_tools[1] < 1.0);
+
+        let settled = state.frame(leave + DURATION_XS);
+        assert!(settled.nav_tools[0].abs() < f32::EPSILON);
+        assert!((settled.nav_tools[2] - 1.0).abs() < f32::EPSILON);
+        assert!(settled.bots_tools[0].abs() < f32::EPSILON);
+        assert!((settled.bots_tools[1] - 1.0).abs() < f32::EPSILON);
+        assert!(!state.is_running(leave + DURATION_GLIDE));
+    }
+
+    #[test]
+    fn reveal_pulse_plays_once_per_active_change() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        assert!(
+            state.frame(start).pulse.abs() < f32::EPSILON,
+            "首帧只记录激活项，不播脉冲"
+        );
+
+        // 换到「总览」：起跑一轮 950ms 脉冲，18%（171ms）处到峰值。
+        let switch = start + step(16);
+        state.sync(switch, false, 7, 0, WorkbenchNav::Overview);
+        assert!(
+            state.frame(switch).pulse.abs() < f32::EPSILON,
+            "脉冲从 0 起跑"
+        );
+        let peak = state.frame(switch + step(171)).pulse;
+        assert!(peak > 0.9, "18% 处应到达峰值，实际 {peak}");
+
+        // 同一激活项的普通重绘不重播。
+        let sampled = state.frame(switch + step(300)).pulse;
+        state.sync(switch + step(300), false, 7, 0, WorkbenchNav::Overview);
+        let repeated = state.frame(switch + step(300)).pulse;
+        assert!(
+            (repeated - sampled).abs() < f32::EPSILON,
+            "重复 sync 不得重播脉冲"
+        );
+
+        // 有限一轮：结尾回到 0 并停止申请重绘。
+        assert!(state.frame(switch + DURATION_PULSE_REVEAL).pulse.abs() < f32::EPSILON);
+        assert!(!state.is_running(switch + DURATION_PULSE_REVEAL));
+    }
+
+    #[test]
+    fn re_entering_mid_fade_glides_back_without_a_blink() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.set_nav_row(1);
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        let shown_at = start + DURATION_GLIDE;
+
+        // 淡出到一半又重新进入另一行：保留当前透明度往回滑，不能先灭再亮。
+        state.set_nav_over(false);
+        state.sync(shown_at, false, 7, 0, WorkbenchNav::NewSession);
+        let fade_mid = shown_at + step(60);
+        let before = state.frame(fade_mid).nav_fill;
+        assert!(before.opacity > 0.0 && before.opacity < 1.0);
+
+        state.set_nav_over(true);
+        state.set_nav_row(4);
+        state.sync(fade_mid, false, 7, 0, WorkbenchNav::NewSession);
+        let reentered = state.frame(fade_mid).nav_fill;
+        assert!(
+            (reentered.opacity - before.opacity).abs() < f32::EPSILON,
+            "重新进入的瞬间不得闪断透明度"
+        );
+        assert_eq!(
+            reentered.rect,
+            nav_fill_rect(1),
+            "重新进入的瞬间几何还在原行，不会跳"
+        );
+        let sliding = state.frame(fade_mid + step(30)).nav_fill;
+        assert!(
+            sliding.rect.y > nav_fill_rect(1).y && sliding.rect.y < nav_fill_rect(4).y,
+            "淡出途中换行仍从当前位置滑过去：{}",
+            sliding.rect.y
+        );
+        assert!(
+            (state.frame(fade_mid + DURATION_GLIDE).nav_fill.opacity - 1.0).abs() < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn section_label_hover_fades_in_and_out() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        assert_eq!(state.frame(start).folds, [0.0, 0.0]);
+
+        state.set_fold_over(0, true);
+        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        let mid = state.frame(start + step(60));
+        assert!(mid.folds[0] > 0.0 && mid.folds[0] < 1.0);
+        assert!(mid.folds[1].abs() < f32::EPSILON, "未悬停的分组头保持静默");
+        assert!((state.frame(start + DURATION_XS).folds[0] - 1.0).abs() < f32::EPSILON);
+        assert!(!state.is_running(start + DURATION_XS));
+
+        state.set_fold_over(0, false);
+        state.sync(start + DURATION_XS, false, 7, 0, WorkbenchNav::NewSession);
+        let leaving = state.frame(start + DURATION_XS + step(60)).folds[0];
+        assert!(leaving > 0.0 && leaving < 1.0);
+        assert!(state.frame(start + DURATION_XS + DURATION_XS).folds[0].abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn reduce_motion_snaps_every_motion_state_and_stops_scheduling() {
+        let now = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.set_nav_row(4);
+        state.set_bots_over(true);
+        state.set_bots_row(1);
+        state.set_footer_over(true);
+        state.set_fold_over(0, true);
+        state.sync(now, true, 7, 3, WorkbenchNav::Usage);
+
+        let frame = state.frame(now);
+        assert_eq!(frame.nav_fill.rect, nav_fill_rect(4));
+        assert!((frame.nav_fill.opacity - 1.0).abs() < f32::EPSILON);
+        assert_eq!(frame.bots_fill.rect, bot_fill_rect(1));
+        assert!((frame.bots_fill.opacity - 1.0).abs() < f32::EPSILON);
+        assert!((frame.footer_fill.opacity - 1.0).abs() < f32::EPSILON);
+        assert!(
+            (frame.nav_tools[4] - 1.0).abs() < f32::EPSILON,
+            "行尾工具瞬时到位"
+        );
+        assert!((frame.bots_tools[1] - 1.0).abs() < f32::EPSILON);
+        assert!((frame.folds[0] - 1.0).abs() < f32::EPSILON);
+        assert!(frame.pulse.abs() < f32::EPSILON, "减弱动态效果不播定位脉冲");
+        assert!(!state.is_running(now), "减弱动态效果不得申请重绘");
+    }
+
+    #[test]
+    fn bot_rows_shrink_and_grow_with_the_config_without_panicking() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.set_bots_over(true);
+        state.set_bots_row(2);
+        state.sync(start, false, 7, 4, WorkbenchNav::NewSession);
+        assert_eq!(
+            state.frame(start + DURATION_GLIDE).bots_fill.rect,
+            bot_fill_rect(2)
+        );
+
+        // 删掉 Bot 后行数变少：状态机随行数收缩，帧快照不越界。
+        let shrink = start + DURATION_GLIDE;
+        state.sync(shrink, false, 7, 1, WorkbenchNav::NewSession);
+        let frame = state.frame(shrink);
+        assert_eq!(frame.bots_tools.len(), 1);
+        assert!(frame.bots_tools[0].abs() < f32::EPSILON, "悬停行已不存在");
+    }
+
+    #[test]
+    fn hover_writers_report_only_real_changes() {
+        let mut state = SidebarMotionState::new();
+        assert!(state.set_nav_row(3));
+        assert!(!state.set_nav_row(3));
+        assert!(state.set_bots_row(1));
+        assert!(!state.set_bots_row(1));
+        assert!(state.set_nav_over(true));
+        assert!(!state.set_nav_over(true));
+        assert!(state.set_fold_over(1, true));
+        assert!(!state.set_fold_over(1, true));
+        assert!(!state.set_fold_over(9, true), "越界分组不能打乱状态机");
+    }
+
+    #[test]
+    fn workbench_motion_stays_on_the_shared_primitives() {
+        let source = include_str!("sidebar.rs");
+        assert!(
+            source.contains("window.request_animation_frame()"),
+            "动效必须按需申请下一帧，不能常驻重绘"
+        );
+        assert!(
+            source.contains("window.use_keyed_state"),
+            "滑行几何与悬停行必须跨帧持有"
+        );
+        assert!(
+            source.contains("state.sync(now, reduce_motion"),
+            "必须把 reduce_motion 交给状态机"
+        );
+        // 拼接字面量，避免守卫匹配到测试源码自己。
+        let instant_hover = ["group_", "hover(id"].concat();
+        assert!(
+            !source.contains(&instant_hover),
+            "导航行不得回退到瞬时 group hover 填充"
+        );
+        let repeat = [".rep", "eat()"].concat();
+        assert!(!source.contains(&repeat), "侧栏动效必须有限，不得常驻循环");
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // 这里逐项导入，不能 `use gpui_kit::*`：glob 会把 `gpui_kit::test`
+    // 这个过程宏带进模块，遮蔽内建 `#[test]`，`#[gpui_kit::test]` 生成的
+    // 外层 `#[test]` 会被再次展开成自己，直到栈溢出。
+    use gpui_kit::{
+        div, px, size, Bounds, Context, IntoElement, Pixels, Render, TestAppContext,
+        VisualTestContext, Window,
+    };
+    use melody_core::appearance::AppearanceSettings;
+
+    use super::{
+        SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData, BOT_ROW_HEIGHT,
+        NAV_ROW_HEIGHT, ROW_GAP,
+    };
+    use crate::settings::SettingsEntry;
+    use crate::shell::SidebarActionHandler;
+    use crate::theme_bridge::ShellPalette;
+
+    /// 渲染 Kettu 工作台侧栏的最小宿主。
+    ///
+    /// `SidebarView` 是 `RenderOnce`，每帧都会被消费重建；宿主只保留「当前导航项」，
+    /// 让测试真正走一遍带 `use_keyed_state` 的渲染路径。
+    struct SidebarHarness {
+        active: WorkbenchNav,
+    }
+
+    impl Render for SidebarHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = ShellPalette::new(cx, &AppearanceSettings::default());
+            let on_action: SidebarActionHandler = Rc::new(|_, _, _, _| {});
+            SidebarView {
+                mode: SidebarMode::Workbench,
+                collapsed: false,
+                active_settings: SettingsEntry::default(),
+                plugins: Vec::new(),
+                settings_search: None,
+                plugin: None,
+                workbench: Some(WorkbenchSidebarData {
+                    active: self.active,
+                    pinned: false,
+                    display_name: "林".to_string(),
+                    bots: vec!["研究 Bot".to_string()],
+                    bots_mounted: true,
+                    bots_progress: 1.0,
+                    bots_expanded: true,
+                    projects_mounted: true,
+                    projects_progress: 1.0,
+                    projects_expanded: true,
+                    update_count: 0,
+                    update_detail: String::new(),
+                    update_card_dismissed: true,
+                    workbench_tree: div().into_any_element(),
+                }),
+                motion_enabled: true,
+                palette,
+                on_action,
+                on_back: None,
+                on_forward: None,
+                drag_state: Rc::new(Cell::new(false)),
+            }
+        }
+    }
+
+    fn row_bounds(cx: &mut VisualTestContext, id: &'static str) -> Bounds<Pixels> {
+        cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} 未渲染"))
+    }
+
+    #[gpui_kit::test]
+    fn workbench_rows_sit_on_the_glide_grid(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_harness, cx) = cx.add_window_view(|_window, _cx| SidebarHarness {
+            active: WorkbenchNav::Overview,
+        });
+        cx.simulate_resize(size(px(240.), px(720.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 滑行填充的几何按这两条常量推导：布局必须落在同一条网格上。
+        let new_session = row_bounds(cx, "kettu-nav-new-session");
+        let overview = row_bounds(cx, "kettu-nav-overview");
+        assert_eq!(new_session.size.height, px(NAV_ROW_HEIGHT));
+        assert_eq!(
+            overview.origin.y - new_session.origin.y,
+            px(NAV_ROW_HEIGHT + ROW_GAP),
+            "导航行间距与 nav_fill_rect 的推导不一致"
+        );
+        assert_eq!(
+            row_bounds(cx, "kettu-bot-row-0").size.height,
+            px(BOT_ROW_HEIGHT),
+            "Bot 子行高与 bot_fill_rect 的推导不一致"
+        );
+
+        // 再画一帧：跨帧动效状态（`use_keyed_state`）复用后几何不变，也不得 panic。
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(row_bounds(cx, "kettu-nav-overview"), overview);
     }
 }
