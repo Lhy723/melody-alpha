@@ -563,8 +563,12 @@ pub fn scan_workspace_artifacts(
             truncated = true;
             break;
         }
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
+        let read = match std::fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(error) if depth == 0 => {
+                return Err(format!("无法读取工作区目录：{error}"));
+            }
+            Err(_) => continue,
         };
         for entry in read {
             if visited >= ARTIFACTS_SCAN_LIMIT {
@@ -1961,6 +1965,34 @@ mod tests {
         let dir = tempfile::TempDir::new()?;
         let missing = dir.path().join("does-not-exist");
         assert!(scan_workspace_artifacts(&missing, 10).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_workspace_artifacts_rejects_unreadable_root() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new()?;
+        let root = dir.path().join("locked");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("secret.txt"), "x")?;
+        let mut permissions = std::fs::metadata(&root)?.permissions();
+        permissions.set_mode(0o000);
+        std::fs::set_permissions(&root, permissions)?;
+
+        // 以 root 运行时 mode 000 仍可读，无法构造不可读目录，此时跳过断言。
+        let readable = std::fs::read_dir(&root).is_ok();
+        let result = scan_workspace_artifacts(&root, 10);
+
+        let mut restore = std::fs::metadata(&root)?.permissions();
+        restore.set_mode(0o755);
+        std::fs::set_permissions(&root, restore)?;
+
+        if readable {
+            return Ok(());
+        }
+        assert!(result.is_err(), "根目录不可读时必须返回错误状态");
         Ok(())
     }
 
