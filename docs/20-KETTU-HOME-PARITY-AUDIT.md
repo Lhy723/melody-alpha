@@ -2,7 +2,7 @@
 
 > 基准：用户提供的截图（我方 Workbench 对话页 / Kettu 新建会话主页）与只读参考检出 `/tmp/kettu-ref`。
 > 目标：给出 Kettu 主页与侧栏的组件清单、全量动效参数、以及与我方 `melody-app` GPUI 实现的逐项映射。
-> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态，只记录已合入 `main` 的行为，并列出仍未落地的差距。
+> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `fdb8cee`），只记录已合入 `main` 的行为，并列出仍未落地的差距。
 
 ## 0. 结论摘要
 
@@ -99,7 +99,7 @@
 
 ## 4. 与我方 GPUI 组件的映射
 
-> 本节行号为 M1 调研时的基线；M2/M3/M4 合入后部分代码已迁移（首页在 `shell/workbench/home.rs` 与 `home_composer.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`）。
+> 本节行号为 M1 调研时的基线；M2–M7 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`）。
 
 ### 4.1 已存在、可直接复用（无需新建基础组件）
 
@@ -186,9 +186,9 @@
 4. GPUI 无原生 CSS `blur` / `clip-path` 插值，A8/A9 以 `opacity + translate + scale` 近似是否满足预期？
    - **决策**：接受近似；`motion.rs` 以 `animated_popover`（±4px + 淡入）等原语表达。
 
-## 7. 最终实现状态（`main` @ `6dbd8ea`）
+## 7. 最终实现状态（`main` @ `fdb8cee`）
 
-本节只记录已合入 `main` 的行为与代码事实；M5 / M6 / M7 尚未合入，单独列在 §7.3，不计入已实现行为。
+本节只记录已合入 `main` 的行为与代码事实；M2–M7 与侧栏导航行修复均已合入，§7.3 列出仍未落地的差距。
 
 ### 7.1 已合入提交
 
@@ -198,6 +198,9 @@
 | `cd944e1`（含 `dd7288a`、`50beb87`，及 WIP `f767572`） | M4 侧栏与原生页面 | `crates/melody-app/src/shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/titlebar.rs`、`shell/icon_rail.rs`、`crates/melody-core/src/config.rs` |
 | `7ff21e1`（含 `1891d67`、`972a3a1`，及 WIP `b19283c`） | M3 首页 | `crates/melody-app/src/shell/workbench/home.rs`、`home_composer.rs`、`workbench/mod.rs`、`workbench/view.rs` |
 | `6dbd8ea` | 侧栏导航行修复 | `workbench_nav_row` 误用纵向 `div` 改为 `h_flex`：图标、标签与快捷键提示同一行，不再上下堆叠重叠 |
+| `7ad505a`（合并 `2ce32c2`，含 `fe3393d`） | M5 首页打磨 | `crates/melody-app/src/motion.rs`、`shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`、`workbench/view.rs` |
+| `3787c9c`（合并 `fdb8cee`，含 `37c6955`、`0fb8994`） | M6 侧栏动效 | `crates/melody-app/src/shell/sidebar.rs` |
+| `b2ee920`（合并 `8a70d9e`） | M7 用量 / Bot 真实数据 | `crates/melody-app/src/shell/pages.rs`、`shell/mod.rs`、`crates/melody-core/src/config.rs` |
 
 M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
@@ -217,15 +220,15 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - 有限一轮脉冲：`animated_attention_pulse` + `pulse_opacity`（`0 → 1(18%) → 0.9(42%) → 0`，播完停在 0 并停止调度）；
   - 分组折叠状态机：`FoldTransition` + `fold_height` + `fold_content_opacity`（320ms `ease_fold`，展开时内容前 180ms 淡入、折叠时后 180ms 淡出，可中途折返，`reduce_motion` 瞬切）。
 - **约束**：全部 oneshot 有限时长、播完零重绘调度、`reduce_motion == true` 瞬切；`ElementId` 统一经 `transition_id(前缀, 目标键, 代次)` 防重播。
-- **截至 `6dbd8ea` 的真实接入点**：首页整页淡入（160ms `ease_out`）、首页「对话 / 工作流」滑块（160ms `ease_out`）、Agent 胶囊展开 / 收起（160ms `ease_out` 宽度 + 底色/描边插值）、侧栏导航高亮淡入（`animated_fade_overlay`）、更新卡淡入（`animated_fade`）、`Bot` / `项目` 分组显隐（`PresenceTransition` 160ms 透明度 + 6px 上浮，播完卸载）、各原生页与路由切换入场（`animated_enter` / `animated_enter_directional`）。`GlideTransition`、`FoldTransition`、`animated_popover`、`animated_attention_pulse` / `pulse_opacity`、`animated_press`、`ScaleTransition`、`staggered_enter` 目前只有原语与单测，尚无业务调用点（接入归 M5 / M6）。
+- **M2 合入时的真实接入点（截至 `6dbd8ea`）**：首页整页淡入（160ms `ease_out`）、首页「对话 / 工作流」滑块（160ms `ease_out`）、Agent 胶囊展开 / 收起（160ms `ease_out` 宽度 + 底色/描边插值）、侧栏导航高亮淡入（`animated_fade_overlay`）、更新卡淡入（`animated_fade`）、`Bot` / `项目` 分组显隐（`PresenceTransition` 160ms 透明度 + 6px 上浮，播完卸载）、各原生页与路由切换入场（`animated_enter` / `animated_enter_directional`）。当时 `GlideTransition`、`FoldTransition`、`animated_popover`、`animated_attention_pulse` / `pulse_opacity`、`animated_press`、`ScaleTransition`、`staggered_enter` 只有原语与单测；M5 / M6 已接入的业务调用点见 §7.2.6 / §7.2.7。
 
 #### 7.2.2 M4 侧栏与原生页面
 
 - **工作台侧栏（`shell/sidebar.rs` 的 `SidebarView::render_workbench`）**：
   - 顶栏（`SidebarTitleBar`，`shell/titlebar.rs`）：折叠 / 展开（Tooltip 键位由 `SHORTCUT_SPECS` 推导）、后退、前进、图钉（钉住后 `toggle_sidebar` 不收起已展开侧栏；历史「钉住 + 折叠」仍允许展开）、搜索（打开 `⌘K` 命令面板）、新建会话（打开当前工作区新草稿会话；Tooltip 显示真实快捷键）、标题栏拖拽区。
-  - 主导航行（`WorkbenchNav`）：`新建会话`（右侧显示 `SHORTCUT_SPECS` 里 `NewWorkbenchSession` 的真实键帽，当前为 `⌘⇧N` / `Ctrl+Shift+N`）、`总览`、`产物`、`定时任务`、`市场`、`用量`、`Bot`；当前路由对应行高亮（`workbench_nav_for`：`Overview/Artifacts/Routines/Usage/Bot/PluginHub` 分别映射，其余路由落到 `新建会话`），悬停为即时填充，高亮层由 `animated_fade_overlay` 淡入；「用量」行没有数字后缀。导航顺序 / 显隐不可自定义。
-  - 分组：`Bot` 与 `项目` 两个可折叠分组（`workbench_fold_section`），折叠箭头随展开态切换，内容显隐由 `ShellView` 持有的 `bots_presence` / `projects_presence`（`PresenceTransition`，160ms）驱动，播完卸载；展开态持久化到 `sidebar_nav.bots_expanded` / `projects_expanded`。
-    - `Bot` 分组：空态文案「还没有 Bot。Bot 目前是本地配置标签，点下方新增。」；列出 `sidebar_nav.bots` 的名称，行内 `×` 移除；底部「新增 Bot」按首个未占用序号命名（`Bot 1`、`Bot 2` …）并自动展开分组。
+  - 主导航行（`WorkbenchNav`）：`新建会话`（右侧显示 `SHORTCUT_SPECS` 里 `NewWorkbenchSession` 的真实键帽，当前为 `⌘⇧N` / `Ctrl+Shift+N`）、`总览`、`产物`、`定时任务`、`市场`、`用量`、`Bot`；当前路由对应行高亮（`workbench_nav_for`：`Overview/Artifacts/Routines/Usage/Bot/PluginHub` 分别映射，其余路由落到 `新建会话`），M4 时悬停为即时填充、高亮层由 `animated_fade_overlay` 淡入（M6 已改为共享滑行填充 + 950ms 定位脉冲，见 §7.2.7）；「用量」行没有数字后缀。导航顺序 / 显隐不可自定义。
+  - 分组：`Bot` 与 `项目` 两个可折叠分组（`workbench_fold_section`），折叠箭头随展开态切换，M4 时内容显隐由 `ShellView` 持有的 `bots_presence` / `projects_presence`（`PresenceTransition`，160ms）驱动、播完卸载（M6 已改为 `FoldTransition` 320ms 高度滑行 + 180ms 内容透明度，见 §7.2.7）；展开态持久化到 `sidebar_nav.bots_expanded` / `projects_expanded`。
+    - `Bot` 分组：空态文案「还没有 Bot。Bot 目前是本地配置标签，点下方新增。」；列出 `sidebar_nav.bots` 的名称，行内 `×` 移除；底部「新增 Bot」按首个未占用序号命名（`Bot 1`、`Bot 2` …）并自动展开分组。M7 起 Bot 页可为每个 Bot 绑定 Agent 预设并启动会话（§7.2.8），侧栏分组本身仍只做名称增删。
     - `项目` 分组：直接复用工作台原生工作区 / 会话树（`WorkbenchSidebar`，自带「还没有工作区」真实空态与两级分组），不叠加第二层提示。
   - 更新卡：仅由真实更新器状态驱动（`UpdateState::Available` 或 `UpdateState::ReadyToRestart` 时出现，计数 `1`、副标题 `v{version} 已可安装`）；关闭按钮写入 `sidebar_nav.update_card_dismissed` 后不再出现；「全部更新」打开「设置 → 关于」。没有多机 / 多插件聚合、详情弹层、撤销 toast 与自动隐藏。
   - 底部账户行（`kettu-sidebar-footer`）：首字母头像 + `sidebar_nav.display_name`（默认「星音」）+ 设备图标按钮（打开「设置 → 关于」）+ 齿轮按钮（打开「设置」）。没有主机切换器、真实头像、在线状态点。
@@ -234,10 +237,10 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - `OverviewPage`（总览）：`OverviewData` 由 `ShellView` 从真实状态组装——已启用插件数、可用 Agent 数、上次选中的工作区 id、上次选中的会话 id；附「新建会话」「进入工作台」按钮。
   - `ArtifactsPage`（产物）：暂无独立产物索引，给出说明性空状态与「打开工作台」入口。
   - `RoutinesPage`（定时任务）：暂无调度器数据，给出说明性空状态与「打开工作台」入口。
-  - `UsagePage`（用量）：只展示本机配置事实——已启用插件数、可用 Agent 数、侧栏宽度、外观模式（浅色 / 深色 / 跟随系统）、是否开启减弱动效；页内注明「Token 消耗与套餐额度由接入的 Agent 服务提供，本地不展示估算数字」。未接入 `token_usage` 表。
-  - `BotPage`（Bot）：展示与侧栏同一份 `sidebar_nav.bots` 列表，支持新增 / 移除；副标题与空态明确说明「本地 Bot 配置标签（尚未接入真实 Bot 运行时）」。
+  - `UsagePage`（用量）：M4 时只展示本机配置事实（已启用插件数、可用 Agent 数、侧栏宽度、外观模式、是否开启减弱动效）；M7 已改为读取本地 `token_usage` 表的真实聚合，见 §7.2.8。
+  - `BotPage`（Bot）：M4 时只展示与侧栏同一份 `sidebar_nav.bots` 列表并支持新增 / 移除；M7 已增加 Agent 预设下拉与「开始会话」，见 §7.2.8。
   - 「市场」导航直接路由到现有插件中心 `ShellRoute::PluginHub`；页面入场淡入走 `animated_enter`（`transition_id` 防重播）。
-- **配置（`crates/melody-core/src/config.rs`）**：`AppConfig.sidebar_nav: SidebarNavSettings`（`#[serde(default)]` 兼容旧配置），字段 `pinned`、`update_card_dismissed`、`display_name`（默认「星音」）、`bots_expanded`、`projects_expanded`、`bots: Vec<String>`；`AppConfig::normalize()` 调 `sidebar_nav.sanitize()`（去空白、空展示名回退「星音」、Bot 去重去空）。
+- **配置（`crates/melody-core/src/config.rs`）**：`AppConfig.sidebar_nav: SidebarNavSettings`（`#[serde(default)]` 兼容旧配置），字段 `pinned`、`update_card_dismissed`、`display_name`（默认「星音」）、`bots_expanded`、`projects_expanded`、`bots: Vec<String>`；`AppConfig::normalize()` 调 `sidebar_nav.sanitize()`（去空白、空展示名回退「星音」、Bot 去重去空）。M7 新增 `bot_agent_presets: BTreeMap<String, String>`（见 §7.2.8）。
 
 #### 7.2.3 M3 首页（新建会话起始页）
 
@@ -247,7 +250,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - 输入卡：`Textarea`（84px 高）+ 附件芯片行 + `@` 提及 / `/` 命令浮层（复用工作台既有浮层与键盘处理）+ 工具行：`+` 附件（系统文件选择器 `pick_attachments`）、权限 / 模式菜单（Agent 自报 `mode` 候选）、可选思考强度菜单（仅 Agent 上报 `thought_level` 时出现）、模型菜单（长列表带过滤）、圆形 `↑` 发送（空输入灰、有内容点亮主色）。
   - 底栏：「本机」胶囊（静态）、工作区下拉按钮（显示当前工作区名，含「添加本地仓库」与各工作区切换项，切换即新建会话）、分支按钮（当前 `context_panel` Git 快照归属当前工作区且有分支时显示，点击打开 Git 上下文页）、右侧「对话 / 工作流」段控（两段各 74px 宽，滑块 160ms `ease_out` 从另一档滑来；`reduce_motion` 瞬切）。
 - **档位**：`HomeMode::Chat`（默认）与 `HomeMode::Workflow`；切到「工作流」只显示说明「工作流编排即将接入：首条消息仍按对话发起」，发送行为不变，未接工作流编排。
-- **未做的 Kettu 项**：时段 / 首次 / 回归问候语轮换、`max(56px, 22vh - 8px)` 固定起点（当前整列垂直居中）、红色「完全访问」警示态与 `Shift+Tab` 循环、发送键长按 450ms「立即发送 / 排队」、`@`/`/` 外的「选择项目」独立菜单、首页退出过渡、Pickup「继续会话」、StarLine、首页拖放覆盖层、隐藏会话头与终端条。
+- **M3 合入时未做的 Kettu 项**：时段 / 首次 / 回归问候语轮换、`max(56px, 22vh - 8px)` 固定起点（当前整列垂直居中）、红色「完全访问」警示态与 `Shift+Tab` 循环、发送键长按 450ms「立即发送 / 排队」、`@`/`/` 外的「选择项目」独立菜单、首页退出过渡。其中 Pickup「继续会话」、StarLine、首页拖放覆盖层、隐藏会话头与终端条、焦点脉冲、选项胶囊形态、模型菜单开合过渡与错峰入场已由 M5 补齐（§7.2.6）；其余仍未做（§7.3）。
 - **ASCII 字标**：首页不再使用 `ascii_wordmark.rs`（`workbench/mod.rs` 仍声明该模块，首页无调用）。
 
 #### 7.2.4 §5 清单逐项状态
@@ -255,37 +258,85 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 清单项（§5） | 状态 | 说明 |
 | --- | --- | --- |
 | 侧栏顶部主导航 6 项 | 部分合入 | 已合入 7 行导航（新建会话 + 真实快捷键键帽 `⌘⇧N` / `Ctrl+Shift+N`、总览、产物、定时任务、市场、用量、Bot）与当前路由高亮淡入；「用量」行暂无数字后缀；顺序 / 显隐自定义未做 |
-| `Bot` / `项目` 分组、空态、行尾工具 120ms | 部分合入 | 两个折叠分组与各自空态 / 数据已合入（`PresenceTransition` 160ms 淡入 + 6px 上浮，播完卸载）；行尾工具显隐 120ms、悬停微动效与滑行填充未接（M6） |
-| 更新提示卡与账户行 | 部分合入 | 更新卡仅反映应用自身更新器真实状态（`1 个更新` + `vX 已可安装`），关闭持久化，「全部更新」进「设置 → 关于」；无聚合、详情弹层、撤销与自动隐藏。账户行已合入（首字母头像 + 可配置展示名 + 设备 / 设置按钮）；无主机切换与连接状态点 |
-| 主页问候语 28/34px + 文案轮换 + 22vh 起点 | 部分合入 | 居中问候语「你好，我是 Melody」28px `MEDIUM` 已合入；无时段 / 首次 / 回归轮换，无 22vh 固定起点，首页不播 ASCII 字标 |
-| Composer 三行结构 | 部分合入 | 已合入文本域、`+`、权限 / 模式菜单、可选思考强度、模型菜单、圆形 `↑` 发送（空灰 / 有内容点亮）、底栏「本机」/ 工作区下拉 / 分支 / 「对话 · 工作流」段控；未做红色「完全访问」警示态与 `Shift+Tab` 循环、长按发送 / 排队菜单、独立「选择项目」菜单 |
-| 主页 → 对话 180ms 过渡；侧栏 180ms 滑行填充 | 未做 | 首页仅 160ms 淡入，发首条消息后直接切对话流；侧栏高亮淡入、悬停即时填充；`GlideTransition` 原语已在 `motion.rs`（M6 接入） |
-| 分组折叠 320ms `--ease-fold` + 180ms 内容淡出 | 部分合入 | 侧栏折叠现用 `PresenceTransition` 160ms（透明度 + 6px 上浮）；`FoldTransition`（320ms `ease_fold` + 内容前 / 后 180ms）已在 `motion.rs` 并有单测，尚无调用点 |
-| Pickup「继续会话」列表 | 未做 | 归 M5 |
-| Composer 菜单 morph / 菜单滑行填充 / 勾选 pop / 模型权限切换浮现 | 未做 | 菜单仍为 gpui-component `PopupMenu` 默认行为；`animated_popover`、`pulse_opacity` 等原语已在 `motion.rs`；归 M5 |
-| 分段控件 200ms 滑块；`attention` 650ms 脉冲 | 部分合入 | 「对话 / 工作流」滑块已合入（160ms `ease_out`，非 Kettu 的 200ms `--ui-segc-ease`）；焦点环脉冲未接（`animated_attention_pulse` 原语已有，归 M5） |
-| 会话行 Undo 恢复 / QUIET 退出 / 定位脉冲 950ms / 拖拽排序 250ms | 未做 | 项目 / 会话列表复用原工作台树；原语已在 `motion.rs`，侧栏行动效归 M6 |
+| `Bot` / `项目` 分组、空态、行尾工具 120ms | 已合入 | 两个折叠分组与各自空态 / 数据已合入；折叠走 `FoldTransition` 320ms 高度 + 180ms 内容透明度（首次展开自 0 滑入、收起 inert、`reduce_motion` 瞬切）；分组标签悬停 120ms 提亮、箭头方向切换 200ms 淡入；行尾工具（新建会话快捷键、Bot 移除按钮）悬停 150ms 渐显、离开立即收起、隐藏不可点（M6，§7.2.7） |
+| 更新提示卡与账户行 | 部分合入 | 更新卡仅反映应用自身更新器真实状态（`1 个更新` + `vX 已可安装`），关闭持久化，「全部更新」进「设置 → 关于」；无聚合、详情弹层、撤销与自动隐藏。账户行已合入（首字母头像 + 可配置展示名 + 设备 / 设置按钮），底部单行填充只淡入淡出；无主机切换与连接状态点 |
+| 主页问候语 28/34px + 文案轮换 + 22vh 起点 | 部分合入 | 居中问候语「你好，我是 Melody」28px `MEDIUM` 与右侧 StarLine 有限爆开（560/680/620ms，装饰性）已合入；无时段 / 首次 / 回归轮换，无 22vh 固定起点（整列垂直居中），首页不播 ASCII 字标 |
+| Composer 三行结构 | 部分合入 | 已合入文本域、`+`、权限 / 模式菜单、可选思考强度、模型菜单（带过滤与开合过渡）、圆形 `↑` 发送（空灰 / 有内容点亮）、底栏「本机」/ 工作区下拉 / 分支 / 「对话 · 工作流」段控；未做红色「完全访问」警示态与 `Shift+Tab` 循环、长按发送 / 排队菜单、独立「选择项目」菜单 |
+| 主页 → 对话 180ms 过渡；侧栏 180ms 滑行填充 | 部分合入 | 侧栏 180ms `ease_out_expo` 滑行填充已合入（首次落位淡入、行间空隙停留、离开容器淡出、激活行让位，M6）；首页 → 对话离场过渡未做（发首条消息直接切对话流） |
+| 分组折叠 320ms `--ease-fold` + 180ms 内容淡出 | 已合入 | `FoldTransition` 320ms 高度 + 180ms 内容透明度，高度由 `on_children_prepainted` 实测；首次从收起态展开自 0 滑到实测高度，首帧即展开直接落位，完全展开且静止交还自然高度；收起期间 occlude + 捕获阶段截断鼠标按下 + 按钮禁用（M6，§7.2.7） |
+| Pickup「继续会话」列表 | 已合入 | 真实最近会话（跨工作区按 `updated_at` 倒序、排除当前、最多 5 条）+ Agent 图标 / 标题 / 真实状态 / 项目名 + 点击恢复；折叠 320ms 高度 + 180ms 内容透明度；入场 120ms 延迟 + 320ms `ease_standard` 自上方 6px 落位；无真实会话时不显示（M5，§7.2.6） |
+| Composer 菜单 morph / 菜单滑行填充 / 勾选 pop / 模型权限切换浮现 | 部分合入 | 模型菜单自定义开合（160ms `PresenceTransition` 淡入 + 6px 落位 + 宽度 94%→100%，关闭保留到渐出播完再卸载）与菜单项 18ms 错峰已合入；选项胶囊切换 200ms `ease_out_quint` 淡入 + 3px 上浮已合入（按模型 / 模式 / 思考强度独立代次）；模式 / 思考强度菜单仍用 gpui-component `PopupMenu`（开合 morph 由组件负责）；菜单内滑行填充与勾选 pop 未做 |
+| 分段控件 200ms 滑块；`attention` 650ms 脉冲 | 部分合入 | 「对话 / 工作流」滑块 160ms `ease_out`（非 Kettu 的 200ms `--ui-segc-ease`）；首页输入框重新获得焦点时 650ms 焦点环脉冲已合入（`pulse_opacity`，描边 0.55→1.0→0.55，M5） |
+| 会话行 Undo 恢复 / QUIET 退出 / 定位脉冲 950ms / 拖拽排序 250ms | 部分合入 | 导航项切换 950ms 定位脉冲已合入（首帧不播、仅激活项变化时起跑，M6）；会话行 Undo / 退出 / 拖拽排序未做（项目 / 会话列表复用原工作台树） |
 | 侧栏顶栏工具与 `⌘K` | 已合入 | 折叠 / 展开、后退、前进、图钉、搜索（命令面板）、新建会话按钮与 Tooltip 键位均已合入 |
 | 连接中状态点闪烁 / 状态文字微光 | 未做（按约束） | 不做常驻循环以保空闲 CPU 0.0%；`pulse_opacity` / `animated_attention_pulse` 提供有限一轮替代；状态点本身未接 |
-| StarLine / onboarding 入场 / 排队消息扇出 | 未做 | StarLine 归 M5；A16 排队卡片无实现（真实提示词队列在引擎侧，见 §7.2.5） |
-| 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；定时任务、产物为明确中文空状态；用量页仅本机配置事实，无 Token / 额度数字；Bot 为本地配置标签。M7 计划接 `agents-db::TokenUsageRepo`（本地 SQLite `token_usage` 表）与 Bot Agent 预设启动 |
+| StarLine / onboarding 入场 / 排队消息扇出 | 部分合入 | StarLine 有限爆开已合入（星标 560ms / 粒子 680ms 按 18ms 错峰 / 光环 620ms，`reduce_motion` 静态，纯装饰）；排队消息卡片扇出已合入（340ms `ease_out_quint` + 90ms 错峰，前 4 张动画，M5）；onboarding 入场（A5/A6）未做 |
+| 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；用量页读本地 `token_usage` 表真实聚合（今日 / 最近 7 天 / 累计 + Top Agent / 模型，空表空态、错误态、刷新，M7）；Bot 可绑定 Agent 预设并启动会话（开场提示词未接，M7）；定时任务、产物仍为明确中文空状态；跨主机未做 |
 
-#### 7.2.5 真实提示词队列与首页文件拖放（已合入现状）
+#### 7.2.5 提示词队列与文件拖放（最终状态）
 
-- **提示词队列（`crates/melody-engine/src/engine.rs`）**：每个会话槽持有真实 FIFO `pending_prompts: VecDeque<PendingPrompt>`。`send_prompt` / `send_prompt_with_resources` / `send_prompt_with_parts` 统一经 `queue_prompt` 入队：提示先入队再 `ensure_started` 懒启动 Agent；`pump` 在 Agent 就绪（`on_ready`）、回合结束（`on_prompt_done`）、回合失败恢复（`on_prompt_failed`）或补发选项完成（`OptionApplied`）后按队首顺序逐条派发，同一时刻只跑一个回合；启动失败（`fail`）清空队列。回合运行中若仍有入队请求，引擎回 `Notice`「当前回合仍在运行，请先停止或等待结束。」；界面 `WorkbenchView::send_prompt` 在会话处于 `Running` / `WaitingApproval` 时直接忽略 Enter（不清空输入、不产生幻影用户消息）。没有 Kettu 的排队消息扇出卡片与长按「立即发送 / 排队」菜单。
-- **文件拖放（首页与贴底 Composer 共用同一套附件状态）**：首页输入卡（`wb-composer`）与贴底 Composer 都接收 `ExternalPaths` 拖放，悬停时卡片高亮；路径经 `crate::plugins::drop_target::normalize_dropped_paths` 规范化后由 `attachments::classify` 分类：`png` / `jpg` / `jpeg` / `webp` / `gif` 图片（单张 ≤ 4 MiB）进入 `attached_images`，发送时转为 `PromptPart::Image`（base64 内联）；其余文件进入 `attached_files`，发送时转为 `PromptPart::ResourceLink`（`file:` URI；在工作区内时展示相对路径，否则用文件名；MIME 按扩展名识别，认不出则不声明）。目录、超过 4 MiB 的图片、不可读文件给出中文拒绝原因并在当前会话提示。附件以可移除芯片展示；`+` 按钮的文件选择器走同一条 `pick_attachments` 路径。没有独立的拖放覆盖层（归 M5）。
+- **界面侧提示词队列（`crates/melody-app/src/shell/workbench/view.rs`）**：
+  - 状态：`queued: HashMap<String, VecDeque<QueuedPrompt>>`（每条含自增 `id`、文本与入队时摘下的附件芯片）、`queued_paused: HashSet<String>`、`queue_seq`。队列按会话保存在内存中，重启不保留。
+  - 入队：`send_prompt` 在会话状态为 `Running` / `WaitingApproval` 时不再丢弃 Enter，而是把文本与当前附件入队、清空输入、不向对话流追加用户消息（不产生幻影用户消息）。
+  - 卡片：`render_queued_prompts` 在贴底 Composer 上方渲染 `wb-queue`——标题行 `排队 · N 条` + 提示（正常态「本轮结束后自动发送」；暂停态「已暂停 · 点「继续发送」接着跑」+「继续发送」按钮）+「清空」；每条卡片显示时钟图标、截断文本、附件数量与单条 `×` 删除。卡片入场走 `motion::animated_queue_card`（340ms `ease_out_quint`，10px 上浮 + 12px 内缩，90ms 错峰，仅前 4 张做动画）。
+  - 派发与暂停：正常回合结束的 `Status Idle` 触发 `dispatch_next_queued` 发送队首（`dispatch_prompt` 与直发共用同一份，附件随消息带走）；`Status Error` 或用户 Stop（`cancel_turn`）会暂停队列，等用户点「继续发送」（`resume_queued`）；派发失败（引擎 / 会话 / 工作区不在）把消息放回队首并重新暂停，不静默丢消息。
+  - 没有 Kettu 的发送键长按 450ms「立即发送 / 排队」菜单。
+- **引擎侧握手队列（`crates/melody-engine/src/engine.rs`）**：每个会话槽仍持有 FIFO `pending_prompts: VecDeque<PendingPrompt>`。`send_prompt` / `send_prompt_with_resources` / `send_prompt_with_parts` 统一经 `queue_prompt` 入队：提示先入队再 `ensure_started` 懒启动 Agent；`pump` 在 Agent 就绪（`on_ready`）、回合结束（`on_prompt_done`）、回合失败恢复（`on_prompt_failed`）或补发选项完成（`OptionApplied`）后按队首顺序逐条派发，同一时刻只跑一个回合；启动失败（`fail`）清空队列。回合运行中若仍有入队请求，引擎回 `Notice`「当前回合仍在运行，请先停止或等待结束。」（界面侧队列在 Running 时已先拦截，不会走到这条）。
+- **文件拖放（首页与贴底 Composer 共用同一套附件状态）**：首页输入卡（`wb-composer`）、首页整页（`wb-home`）与贴底 Composer 都接收 `ExternalPaths` 拖放，悬停时高亮；拖入首页时铺一层覆盖层（`home_drop.rs`：上传图标 +「松开以附加文件」+「图片与文件会随本条消息一起发送」，`animated_fade_overlay` 淡入，离开或落下即复位，`reduce_motion` 静态）。路径经 `crate::plugins::drop_target::normalize_dropped_paths` 规范化后由 `attachments::classify` 分类：`png` / `jpg` / `jpeg` / `webp` / `gif` 图片（单张 ≤ 4 MiB）进入 `attached_images`，发送时转为 `PromptPart::Image`（base64 内联）；其余文件进入 `attached_files`，发送时转为 `PromptPart::ResourceLink`（`file:` URI；在工作区内时展示相对路径，否则用文件名；MIME 按扩展名识别，认不出则不声明）。目录、超过 4 MiB 的图片、不可读文件给出中文拒绝原因并在当前会话提示。附件以可移除芯片展示；`+` 按钮的文件选择器走同一条 `pick_attachments` 路径。
 
-### 7.3 进行中的后续工作（未合入，不计入当前行为）
+#### 7.2.6 M5 首页打磨（`home*.rs`、`view.rs`、`motion.rs`）
 
-| 任务 | 范围 | 计划内容 |
-| --- | --- | --- |
-| M5 首页打磨 | `workbench/home*.rs`、`workbench/view.rs`、`motion.rs` | 「继续会话」Pickup 列表（真实最近会话 + 折叠）与点击恢复；StarLine 有限入场；首页拖放覆盖层并复用现有附件路径；Composer / 菜单 morph、权限 / 模型切换浮现、焦点脉冲、底栏上浮、排队卡片扇出；首页态隐藏会话头与终端条 |
-| M6 侧栏动效 | `shell/sidebar.rs`、`shell/titlebar.rs` | 基于 `GlideTransition` / `InterruptibleTransition` 的单一滑行填充（导航 / Bot / 账户行），导航行悬停微动效与定位脉冲（A20 / A25 / A26），分组折叠打磨（A19） |
-| M7 用量 / Bot 真实数据 | `shell/pages.rs`、`shell/mod.rs`、`melody-core/src/config.rs` | 用量页改读本地 SQLite `token_usage` 表聚合（总量、今日、近 7 天、Top Agent / 模型，空表给中文空态）；Bot 增加每 Bot 的 Agent 预设并可启动带可选起始提示的新会话；配置向后兼容迁移与数据聚合映射单测 |
+- **状态与职责（`home.rs`）**：`HomeState` 持有档位、入场代次 `generation`（只在换草稿会话时自增）、Pickup 折叠状态 `pickup_collapsed` / `pickup_fold` / `pickup_rows`、焦点脉冲代次 `focus_pulse_seq`、按类别分开的选项形态代次 `option_morph: [u64; 3]`（`OptionChip::{Model, Mode, Effort}`）与拖拽悬停 `drop_hover`。布局在 `home_composer.rs`，Pickup 在 `home_pickup.rs`，StarLine 在 `home_starline.rs`，拖放覆盖层在 `home_drop.rs`。
+- **入场编排（`home_composer.rs`）**：整页 160ms `ease_out` 淡入；问候语（index 0）与 Agent 胶囊行（1）用 `animated_stagger_item`（18ms 错峰、100ms `ease_out_cubic` 淡入），输入卡（2）与底栏（3）用 `animated_stagger_scale_rise` / `animated_stagger_rise`（18ms 错峰、220ms `ease_out_quint` 上浮淡入；输入卡左右各 10px 内缩近似 `scale(0.98) → 1`，`self_stretch` 避免溢出）；`reduce_motion` 或窗口失焦时直切。
+- **StarLine（`home_starline.rs`）**：问候语右侧锚点 22px，进入首页会话（`generation` 变化）时播一轮——星标 560ms 过冲弹入（`star_pop_scale`：0.6→1.4→0.92→1.0）、10 个粒子（圆点 + 星形，按 18ms 错峰，半径 15/21px）飞散 680ms（`ease_standard` 近似 Kettu 曲线，前 65% 不透明、尾段淡出）、光环 620ms 从 0.3 扩到 2.1 并淡出；零延迟粒子（0/4/8）跳过等待段，避免 0/0 产生 NaN。`reduce_motion` 时只渲染静态星标，不创建动画元素。纯装饰，不关联 GitHub 星标存储或跳转。
+- **Pickup「继续会话」（`home_pickup.rs`）**：`collect` 从工作台真实会话树跨工作区收集，排除当前会话，按 `updated_at` 倒序截断到 5 条，实时状态（`statuses`）优先于落库状态；每行 36px 高、行距 2px、最大宽 640px，显示 Agent 图标、标题、状态点 + 中文标签（空闲 / 运行中 / 等待审批 / 失败）与项目名，点击 `select_session` 恢复。标题行「继续会话 + 数量 + 折叠按钮」常驻；行列表由 `FoldTransition` 折叠（320ms 高度 `ease_fold` + 180ms 内容透明度，行数变化重建并保持折叠态，折叠到位后卸载）；入场为 120ms 延迟后 320ms `ease_standard` 淡入并自上方 6px 落位。没有真实会话时不渲染。
+- **拖放覆盖层（`home_drop.rs`）**：`wb-home` 的 `drag_over` 置 `drop_hover = true` 并显示覆盖层，`on_drop` 与输入卡共用 `attach_dropped_paths`（`attachments::classify`）；拖拽已不在窗口时复位。覆盖层不带交互监听，事件继续冒泡到首页 `on_drop`。
+- **焦点脉冲与选项形态**：首页输入框重新获得焦点时 `pulse_focus` 推进代次，描边在 650ms `ease_standard` 内按 `pulse_opacity` 从 0.55 提到 1.0 再回落；模型 / 模式 / 思考强度胶囊选中项变化时各自重播 200ms `ease_out_quint` 淡入 + 3px 上浮（`chip_morph`，代次按 `OptionChip` 独立）。
+- **模型菜单开合（`view.rs` `render_model_menu`）**：自定义 `Popover` + `PresenceTransition`（160ms）——打开时面板淡入、自上方 6px 落位、宽度由 94% 展开到 100%，菜单项按 18ms 错峰入场；关闭时保留到渐出播完再卸载；打开时清空过滤并聚焦过滤框（长列表）。首页与贴底 Composer 共用这一份。
+- **排队卡片**：见 §7.2.5。
+- **首页态隐藏会话头与终端条（`view.rs`）**：`home_view_active()` 等价于当前会话满足 `is_new_conversation`；`Render` 仅在非首页时渲染 `render_main_header` 与 `render_terminal_drawer`，会话有内容后自动恢复，不额外存开关状态。
+- **仍未做**：首页 → 对话离场过渡、问候语时段 / 首次 / 回归轮换、`22vh` 固定起点、红色「完全访问」警示态与 `Shift+Tab` 循环、发送键长按 450ms 菜单、独立「选择项目」菜单（见 §7.3）。
 
-上述任务合入后，§7.2、§7.3 与 `README.md` 中对应描述需同步更新。
+#### 7.2.7 M6 侧栏动效（`crates/melody-app/src/shell/sidebar.rs`）
+
+- **状态托管**：`SidebarMotionState` 经 `window.use_keyed_state("kettu-sidebar-motion")` 按窗口保存，`SidebarView` 作为 `RenderOnce` 重建不会重播动画；每帧 `sync` 一次，只有 `is_running` 为真才 `request_animation_frame`，全部播完即停帧；`reduce_motion == true` 时所有状态瞬切并停止调度。
+- **A18 滑行填充**：导航行、Bot 子行、底部账户行三组各一条 `GlideTransition`（180ms `ease_out_expo`，`DURATION_GLIDE = DURATION_BASE`）。首次出现先瞬移就位再淡入（Kettu `data-glide=false`）；指针在行间 2px 空隙时几何停在原处；离开容器才在最后一行淡出；悬停当前激活的导航行时滑行填充让位（`ownsFill`，停在激活行并透明度归零，移开后从该行继续滑）；底部单行填充只淡入淡出，不滑行。
+- **A20 定位脉冲**：`RevealPulse` 在激活导航项真正换人时播一轮 950ms 有限脉冲（`pulse_opacity`：0→1(18%)→0.9(42%)→0），首帧只记录不播，播完停在 0 并停止调度。
+- **A25 行尾工具**：新建会话快捷键与 Bot 移除按钮由 `InterruptibleTransition`（150ms `DURATION_FAST`）渐显；悬停行与定位填充的最后停留行分开记录，指针离开行或容器立即收起，隐藏期间按钮 `disabled`（不可误触）；Bot 移除按钮在分组折叠时禁用。
+- **A26 分组标签与箭头**：分组标签悬停 120ms（`DURATION_XS`）提亮；箭头展开态随悬停渐显、折叠态常驻；方向切换用 200ms（`DURATION_FRAME_RISE`）淡入代替旋转。
+- **A19 分组折叠**：`FoldGlide` 包装 `FoldTransition`（320ms 高度 `ease_fold` + 180ms 内容透明度），展开高度由 `on_children_prepainted` 实测；首次从收起态展开自 0 滑到实测高度，首帧即展开的折叠直接落位；完全展开且静止时交还自然高度（内容增删不被裁切）；收起期间内容 inert（`occlude` + 捕获阶段截断鼠标按下 + Bot 按钮禁用 + 悬停标记每帧清空），滑完才卸载。
+- **测试覆盖**：`sidebar.rs` 单测覆盖填充几何、首次悬停淡入、行间滑行、空隙保持、离开淡出、激活行让位、工具 150ms 显隐、定位脉冲、标签悬停、折叠滑行、首次展开、收起清悬停、`reduce_motion` 瞬切、Bot 行数变化、共享原语守卫与 gpui 行网格。
+
+#### 7.2.8 M7 用量与 Bot 真实数据（`pages.rs`、`shell/mod.rs`、`config.rs`）
+
+- **用量页（`pages.rs` `UsagePage` / `UsageData` / `load_usage_snapshot`）**：
+  - 数据源：`ShellView::read_usage_snapshot` 打开 `<config_root>/workbench/workbench.db`（`Db::open` + `migrate`，WAL + busy_timeout，只读聚合），经 `agents_db::TokenUsageRepo` 读取；进入用量路由与点击「刷新」时重新读取。
+  - 窗口：今日（`day_start_ms(now)..now`）、最近 7 天（`today_start - 6 * DAY_MS..now`）、累计；按 UTC 日桶闭区间，与表内 `token_usage.date` 语义一致。
+  - 展示：今日 / 最近 7 天 / 累计三张卡片（合计 + 输入 / 输出 / 记录数），明细表列出输入 / 输出 / 缓存读 / 缓存写 / 合计，最近 7 天按 Agent 与按模型的前 5 榜单（零 token 组丢弃，空 key 显示「未知 Agent」/「未知模型」）；数字用 `k` / `M` 紧凑格式。
+  - 空态与错误态：空表显示「还没有 Token 用量记录」与「重新读取」；读取失败显示「无法读取本地用量库」与错误原因，不把读不到误报成没有用量。不展示估算数字、套餐额度或跨设备汇总。
+- **Bot 配置（`crates/melody-core/src/config.rs`）**：`SidebarNavSettings.bot_agent_presets: BTreeMap<String, String>`（`#[serde(default)]` 向后兼容），`DEFAULT_BOT_AGENT_PRESET = "claude-code"`；`sanitize` 为列表内每个 Bot 补齐默认预设、清掉空白 / 孤儿预设；`add_bot` 分配最小空闲序号并写入默认预设；`remove_bot` 连带清预设；`set_bot_agent_preset` 空白按默认、非列表 Bot 忽略。旧配置（只有 `bots` 名称列表）载入后自动补齐默认预设。
+- **Bot 页（`pages.rs` `BotPage` + `shell/mod.rs`）**：每行显示 Bot 名称、Agent 预设下拉（选项来自 `state.agent_catalog()`，目录为空时回退 `claude-code` / Claude Code）、「开始会话」与移除；`can_launch = active_workspace_id.is_some()`，没有活动工作区时按钮禁用并提示先添加工作区。`launch_bot` 把 `composer_agent_id` 设为该 Bot 的预设、导航到工作台并调用 `new_session_in_active_workspace` 新开草稿会话。副标题明确「开场提示词待工作台接口就绪后接入」——starter prompt 尚未接入；侧栏 Bot 分组仍只做名称增删（启动入口在 Bot 页）。
+
+### 7.3 仍未落地的差距（最终状态）
+
+| 项 | 现状 |
+| --- | --- |
+| 工作流编排 | 段控切到「工作流」只显示说明，首条消息仍按对话发起 |
+| 模式 / 思考强度菜单开合 morph | 仍用 gpui-component `PopupMenu`（`choice_menu`），开合 morph 由组件自身负责；模型菜单已做自定义开合过渡 |
+| 菜单内滑行填充 / 勾选 pop | 未做 |
+| 首页 → 对话离场过渡 | 未做（发首条消息直接切对话流） |
+| 问候语轮换 / `22vh` 固定起点 / 红色「完全访问」+ `Shift+Tab` / 长按发送菜单 / 独立「选择项目」菜单 | 未做 |
+| Bot 开场提示词 / 独立运行时 / 定时触发 | 未接；侧栏 Bot 分组仍只增删名称，启动入口在 Bot 页 |
+| 产物 / 定时任务 | 暂无独立数据源，只有说明性空状态与「打开工作台」入口 |
+| 用量套餐额度 / 跨设备汇总 | 不展示；仅本地 `token_usage` 表（UTC 日桶） |
+| 队列持久化 / 长按「立即发送 / 排队」 | 队列按会话保存在内存中，重启不保留；无长按菜单 |
+| 侧栏会话行 Undo / 退出 / 拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲已做 |
+| onboarding 入场（A5/A6）/ 连接状态点 / 状态文字微光 | 未做；循环类按空闲 CPU 0.0% 约束不做，仅保留有限脉冲原语 |
+| 多机 / 多插件更新聚合、详情弹层、撤销 | 未做（更新卡只反映应用自身更新器状态） |
+| 侧栏导航顺序 / 显隐自定义、用量行数字后缀 | 未做 |
+| StarLine 星标操作 | 纯装饰，无 GitHub 星标存储或跳转 |
 
 ### 7.4 验收说明
 
-- 本次仅文档改动，未运行构建或测试。
-- 已合入代码自带的测试覆盖：`motion.rs`（Kettu 时长与缓动曲线、`popover_offset`、`pulse_opacity` 边界、`fold_height` / `fold_content_opacity` / `FoldTransition` 展开-中途反向-`reduce_motion`）、`shell/workbench/view.rs`（`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`）、`shell/pages.rs`（`overview_and_usage_snapshots_are_plain_data`）。
+- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `fdb8cee` 的实际代码（`home*.rs`、`workbench/view.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`melody-core/src/config.rs`、`motion.rs`、`melody-engine/src/engine.rs`）核对。
+- 已合入代码自带的测试覆盖：`motion.rs`（Kettu 时长与缓动曲线、`popover_offset`、`pulse_opacity` 边界、`fold_height` / `fold_content_opacity` / `FoldTransition` 展开-中途反向-`reduce_motion`、StarLine 采样有限有界、排队扇出与菜单形态 token）、`sidebar.rs`（滑行填充 / 悬停工具 / 定位脉冲 / 折叠滑行 / `reduce_motion` / gpui 行网格）、`home.rs`（入场代次、档位切换、Pickup 折叠与 `reduce_motion`、焦点脉冲与选项形态代次）、`home_pickup.rs`（收集 / 排序 / 截断 / 高度 / 状态标签 / 可见性）、`home_starline.rs`（粒子表 / 偏移 / 零延迟帧）、`workbench/view.rs`（`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`、`send_prompt_while_running_enqueues_instead_of_dropping`、`home_renders_with_motion_enabled_and_active_window`、`queued_prompt_dispatches_on_status_idle_and_pauses_on_error`、`home_hides_session_header_and_terminal_drawer_until_messages_exist`、`home_pickup_lists_real_sessions_and_folds_to_zero`、`home_drop_overlay_appears_on_drag_and_attaches_dropped_files`、`queued_prompt_card_renders_above_composer_and_removes`）、`shell/pages.rs`（`overview_snapshot_is_plain_data`、`token_totals_sum_all_categories`、`usage_snapshot_reads_real_rows_and_windows`、`unknown_group_keys_get_honest_labels`、`empty_table_maps_to_empty_snapshot`、`top_entries_are_capped_and_sorted_by_tokens`、`tokens_are_formatted_compactly`）、`melody-core/src/config.rs`（`sidebar_nav_bots_migrate_agent_presets_backward_compatibly`）。
