@@ -2,7 +2,7 @@
 
 > 基准：用户提供的截图（我方 Workbench 对话页 / Kettu 新建会话主页）与只读参考检出 `/tmp/kettu-ref`。
 > 目标：给出 Kettu 主页与侧栏的组件清单、全量动效参数、以及与我方 `melody-app` GPUI 实现的逐项映射。
-> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `19e65cd`，M2–M14），只记录已合入 `main` 的行为，并列出仍未落地的差距。
+> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `048a827`，M2–M18），只记录已合入 `main` 的行为，并列出仍未落地的差距。
 
 ## 0. 结论摘要
 
@@ -99,7 +99,7 @@
 
 ## 4. 与我方 GPUI 组件的映射
 
-> 本节行号为 M1 调研时的基线；M2–M14 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
+> 本节行号为 M1 调研时的基线；M2–M18 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
 
 ### 4.1 已存在、可直接复用（无需新建基础组件）
 
@@ -186,9 +186,9 @@
 4. GPUI 无原生 CSS `blur` / `clip-path` 插值，A8/A9 以 `opacity + translate + scale` 近似是否满足预期？
    - **决策**：接受近似；`motion.rs` 以 `animated_popover`（±4px + 淡入）等原语表达。
 
-## 7. 最终实现状态（`main` @ `19e65cd`）
+## 7. 最终实现状态（`main` @ `048a827`）
 
-本节只记录已合入 `main` 的行为与代码事实；M2–M14 与侧栏导航行修复均已合入，§7.3 列出仍未落地的差距。
+本节只记录已合入 `main` 的行为与代码事实；M2–M18、侧栏导航行修复与只读数据库迁移竞态修复均已合入，§7.3 列出仍未落地的差距。
 
 ### 7.1 已合入提交
 
@@ -206,6 +206,10 @@
 | `c02b806`（合并 `3b953e5`） | M12 启动横幅竞态修复 | `crates/agents-acp/src/client.rs`、`crates/melody-engine/src/bin/fake_agent.rs` |
 | `cecbeb6`（合并 `e6ecb1d`，含 `a8bbeff`） | M13 首页动效细节与顶栏 Harness | `crates/melody-app/src/shell/workbench/home.rs`、`home_composer.rs`、`view.rs` |
 | `28e0ca6`（合并 `19e65cd`，含 `6ca56e2`） | M14 Bot 开场提示词 / 定时调度 / 用量徽标 | `crates/melody-app/src/shell/routines_scheduler.rs`、`shell/mod.rs`、`shell/pages.rs`、`shell/sidebar.rs`、`workbench/view.rs`、`crates/melody-core/src/config.rs`、`routines.rs` |
+| `4cf9f68` | 只读数据库迁移竞态修复 | `crates/melody-app/src/shell/mod.rs`：`read_usage_badge` / `read_artifacts_snapshot` 的只读打开不再调用 `Db::migrate()`，迁移由 `WorkbenchStore::open` / 引擎线程负责 |
+| `eb7684f`（合并 `31d0811`） | M16 工作流设置页 | `crates/melody-app/src/settings/workflows_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`crates/melody-core/src/config.rs` |
+| `5031cdd` + `ea0421f`（合并 `fb01a4d`） | M17 会话分叉 / 交接 / Worktree | `crates/melody-app/src/shell/workbench/handoff.rs`、`chat.rs`、`view.rs`、`mod.rs` |
+| `ba56450`（合并 `048a827`） | M18 产物预览 / 会话看板 | `crates/melody-app/src/shell/artifacts_preview.rs`、`shell/pages.rs`、`shell/mod.rs`、`workbench/view.rs` |
 
 M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
@@ -276,8 +280,8 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 侧栏顶栏工具与 `⌘K` | 已合入 | 折叠 / 展开、后退、前进、图钉、搜索（命令面板）、新建会话按钮与 Tooltip 键位均已合入 |
 | 连接中状态点闪烁 / 状态文字微光 | 未做（按约束） | 不做常驻循环以保空闲 CPU 0.0%；`pulse_opacity` / `animated_attention_pulse` 提供有限一轮替代；状态点本身未接 |
 | StarLine / onboarding 入场 / 排队消息扇出 | 部分合入 | StarLine 有限爆开已合入（星标 560ms / 粒子 680ms 按 18ms 错峰 / 光环 620ms，`reduce_motion` 静态，纯装饰）；排队消息卡片扇出已合入（340ms `ease_out_quint` + 90ms 错峰，前 4 张动画，M5）；onboarding 入场（A5/A6）未做 |
-| 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；用量页读本地 `token_usage` 表真实聚合（今日 / 最近 7 天 / 累计 + Top Agent / 模型，空表空态、错误态、刷新，M7），侧栏用量行显示本地累计 token 徽标（M14）；产物页真实扫描活动工作区最近修改的文件（M11）；定时任务持久化到 `routines.json` 并由 30 秒低频调度器到期启动会话（M11 / M14）；Bot 可绑定 Agent 预设与开场提示词并启动会话（M7 / M14）；跨主机未做 |
-| 工作流编排（主页「工作流」档位） | 已合入 | 首页工作流发起卡（选择器 + 步骤蓝图 + 人工确认徽标 + 开始运行）+ 顺序执行状态机 + 人工确认闸门 + 对话区进度条（继续 / 停止 / 关闭）；定义保存在 `config.json`（无内联步骤编辑器），步骤 `agent_preset` 仅首条提示词生效（M10，§7.2.9） |
+| 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；用量页读本地 `token_usage` 表真实聚合（今日 / 最近 7 天 / 累计 + Top Agent / 模型，空表空态、错误态、刷新，M7），侧栏用量行显示本地累计 token 徽标（M14）；产物页真实扫描活动工作区最近修改的文件（M11），M18 起可点击预览文本 / Markdown / 代码（256 KiB 上限）与常见图片（8 MiB 上限）；定时任务持久化到 `routines.json` 并由 30 秒低频调度器到期启动会话（M11 / M14）；Bot 可绑定 Agent 预设与开场提示词并启动会话（M7 / M14）；总览页新增跨工作区会话看板（实时状态 / 工作区 / 相对更新时间 / 快速继续，最多 20 条，M18）；跨主机未做 |
+| 工作流编排（主页「工作流」档位） | 已合入 | 首页工作流发起卡（选择器 + 步骤蓝图 + 人工确认徽标 + 开始运行）+ 顺序执行状态机 + 人工确认闸门 + 对话区进度条（继续 / 停止 / 关闭）；定义保存在 `config.json`，M16 起可在「设置 → 工作流」创建 / 编辑 / 删除 / 恢复内置模板 / 设为当前（首页无内联步骤编辑器，命令面板暂无入口）；步骤 `agent_preset` 仅首条提示词生效（M10 / M16，§7.2.9 / §7.2.14） |
 
 #### 7.2.5 提示词队列与文件拖放（最终状态）
 
@@ -328,14 +332,14 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 - **定义与配置（`crates/melody-core/src/config.rs`）**：
   - `WorkflowStepConfig { id, name, prompt, agent_preset: Option<String>, approval_gate: bool }`；`WorkflowDefinition { id, name, description, steps }`；`WorkflowSettings { definitions, selected_id }` 挂在 `AppConfig.workflows`（`#[serde(default)]`）。
   - 内置模板 `builtin_workflows()` 三条：`builtin-plan-build-review`「方案 → 实现 → 审查」（需求拆解带人工确认 → 实现改动 → 审查验证）、`builtin-bugfix`「缺陷定位与修复」（复现定位 → 修复并验证带人工确认）、`builtin-docs-sync`「文档同步」（盘点差异 → 更新文档带人工确认）。
-  - 上限：名称 80 字符、描述 2,000、步骤名 80、步骤提示词 20,000、每流最多 30 步、最多 50 条定义。`sanitize` 去空白 / 去重 id、空步骤 id 补 `step-N`、跳过空提示词、补齐缺失的内置模板、校验 `selected_id`；`upsert` / `remove`（内置模板不可删除）/ `select` 为配置层 API，当前没有内联步骤编辑器，定义通过 `config.json` 编辑。
+  - 上限：名称 80 字符、描述 2,000、步骤名 80、步骤提示词 20,000、每流最多 30 步、最多 50 条定义。`sanitize` 去空白 / 去重 id、空步骤 id 补 `step-N`、跳过空提示词、补齐缺失的内置模板、校验 `selected_id`；`upsert` / `remove`（内置模板不可删除）/ `select` 为配置层 API，M10 时没有内联步骤编辑器、定义通过 `config.json` 编辑（M16 已新增「设置 → 工作流」页与 `restore_builtin`，见 §7.2.14；首页仍无内联步骤编辑器）。
 - **首页发起卡（`workflow.rs` `render_workflow_card`）**：仅 `HomeMode::Workflow` 时渲染在输入卡上方（`home_composer.rs`）。内容：工作流选择器（`PopupMenu` 列出全部定义，当前项打勾，选中写回 `workflows.selected_id`）、描述、步骤蓝图（序号 / 状态圆标、步骤名、可选 Agent 预设胶囊、人工确认徽标、提示词摘要）、摘要「N 步 · M 个人工确认」与「开始运行」按钮（无步骤 / 引擎不可用 / 已有活动运行时禁用）。没有可用定义时提示「还没有可用的工作流，请在配置里添加步骤。」
 - **顺序执行状态机（`WorkflowRunner`，与 GPUI 解耦）**：
   - 阶段 `WorkflowRunPhase::{Running, AwaitingApproval, Completed, Cancelled, Failed(String)}`；步骤状态 `Pending / Running / AwaitingApproval / Done / Failed / Cancelled`；动作 `SendStep { index, prompt, agent_preset } / AwaitApproval { index } / Completed / Cancelled`。
   - `start_workflow_run` 先落库草稿会话，再建 runner 并派发第一步；每步经 `dispatch_prompt_with_agent` 发给当前会话（`agent_override` 取步骤的 `agent_preset`，不改 Composer 偏好），等 `TurnFinished` 后推进；带 `approval_gate` 的步骤在回合结束后暂停为 `AwaitingApproval`，用户点「继续」才进入下一步或完成；`stop_reason == "cancelled"` 或用户 Stop 会取消整条工作流（运行中还会发 `CancelTurn`）；引擎报错走 `on_workflow_error` 标记 `Failed`；同一时刻只允许一条活动运行（`workflow_run: Option<WorkflowRunner>`，保存在内存中，重启不保留）。
   - 工作流刚发出下一步时，同一批里的 `Status Idle` 不会把状态覆盖回空闲（`effective_status` 保持 `Running`）；运行期间用户按 Enter 的消息照常入队，不插进步骤之间。
 - **运行进度条（`render_workflow_progress`）**：对话区顶部显示工作流名 + 进度摘要（`第 x/y 步 · 名称`、`等待确认 · 第 x/y 步 · 名称`、`全部步骤已完成`、`已停止`、`失败：原因`）+ 各步状态徽标；`Running` 显示「停止」，`AwaitingApproval` 显示「继续 / 停止」，结束态显示「关闭」（活动运行期间不能关闭）。
-- **限制**：工作流定义通过 `config.json` 编辑（无内联步骤编辑器）；步骤的 `agent_preset` 只在它是该会话的首条提示词（通常是第一步）时生效——引擎槽位在首条提示词时固定 `SessionKey`，后续步骤复用同一会话的 Agent；运行状态保存在内存中，重启不保留。
+- **限制（M10 时）**：工作流定义通过 `config.json` 编辑（无内联步骤编辑器；M16 已新增设置页编辑器，见 §7.2.14）；步骤的 `agent_preset` 只在它是该会话的首条提示词（通常是第一步）时生效——引擎槽位在首条提示词时固定 `SessionKey`，后续步骤复用同一会话的 Agent；运行状态保存在内存中，重启不保留。
 
 #### 7.2.10 M11 产物真实扫描 / 定时任务持久化 / Bot 预设（`pages.rs`、`shell/mod.rs`、`routines.rs`）
 
@@ -344,7 +348,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - 扫描规则：按修改时间倒序（同值按路径升序），最多 `ARTIFACTS_MAX_ENTRIES = 50` 条；跳过隐藏目录、`.git` / `.tower` / `node_modules` / `target` / `dist` / `build` 与符号链接；最大深度 8、最多访问 20,000 项，超限置 `truncated`；不可读子目录跳过，根目录本身不可读返回错误（`891799a`）。
   - 展示：相对路径（`/` 分隔）/ 大小（B / KB / MB / GB）/ 相对时间（刚刚 / N 分钟前 / N 小时前 / N 天前）；标题「产物」，副标题「当前活动工作区里最近修改的文件（真实扫描，不伪造条目）」，徽标「N 个文件」，工作区名 · 路径与刷新按钮，截断时注明。
   - 空态与错误态：无活动工作区「还没有工作区」；空目录 / 只有被跳过目录「工作区里还没有可展示的文件」；根目录不可读「无法读取工作区文件」+「重新扫描」；工作区记录缺失 / 读取失败给出中文错误状态。
-  - 这是活动工作区的最近文件列表，不是 Kettu 的产物存储；不提供打开 / 预览。
+  - 这是活动工作区的最近文件列表，不是 Kettu 的产物存储；M11 时不提供打开 / 预览（M18 已支持点击预览，见 §7.2.16）。
 - **定时任务模型（`crates/melody-core/src/routines.rs`）**：
   - 持久化到 `<config_root>/routines.json`（原子写盘：`.tmp` + `fsync` + `rename`，与 `config.json` 分开）；`RoutineList { version: 1, routines }`，最多 200 条。
   - `Routine { id: "r-" + 12 位十六进制, name, prompt, schedule, agent_preset, enabled, last_run_ms, created_at_ms, updated_at_ms }`；名称留空时从提示词首行派生（最多 60 字符），名称上限 120、提示词上限 100,000；`schedule` 为 `Every { minutes: 5–720（默认 60） }` 或 `Daily { time: "HH:MM"（UTC，默认 09:00） }`；`agent_preset` 默认 `claude-code`。
@@ -385,11 +389,59 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - `format_usage_badge(total)`：`≤ 0` 返回 `None`；`< 10,000` 显示原数；按一位小数四舍五入后不足 10,000 万显示 `万`，否则显示 `亿`；去掉多余的 `.0`（如 `980`、`9999`、`1万`、`1.2万`、`120万`、`1亿`、`3.3亿`；`99,999,999` 四舍五入为 `1亿`）。
   - `read_usage_badge` 读 `TokenUsageRepo::summary` 的累计总量（输入 + 输出 + 缓存读 + 缓存写），读取失败或零用量返回 `None`；侧栏「用量」行右侧以弱化文字显示，零用量隐藏；进入用量页 / 手动刷新 / 每 4 个调度 tick 刷新。
 
+#### 7.2.14 M16 工作流设置页（`settings/workflows_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`melody-core/src/config.rs`）
+
+- **入口与页面**：新增 `SettingsEntry::Workflows`（标题「工作流」，key `workflows`，说明「内置模板、自定义步骤与当前工作流」，搜索关键词含工作流 / workflow / 模板 / 步骤 / 提示词 / agent / 预设 / 确认 / 闸门 / 自动化），加入 `SettingsSection::Application` 侧栏分组（位于 Agent 与通知之间）；`SettingsView` 持有 `WorkflowsPage` 实体。`SettingsEntry::ALL` 仍为 10 个带命令面板入口的页面，工作流页暂不列入（命令面板仍 24 条，`catalog_covers_every_settings_page` 不变）。
+- **页面结构**：顶部「工作流」分组显示当前工作流（名称 + 步数，未选择显示「未选择」）、定义总数与「新建工作流」按钮、错误 / 提示行；「全部工作流」分组列出每条定义：名称、内置模板 / 自定义徽标、当前徽标、说明、`N 步 · M 个确认闸门 · id`（改过的内置模板追加「已修改」），操作按钮「设为当前」（非当前项）、「编辑」、「恢复默认」（仅改过的内置模板）、「删除」（仅自定义）；空列表显示「还没有工作流定义。」。
+- **编辑器**：新建生成未占用的 `custom-N` id 与一个空白步骤；编辑保留原 id。字段：名称、说明、步骤卡片（步骤名、提示词 Textarea、Agent 预设输入框（留空跟随当前 Agent）、人工确认闸门 Switch、删除步骤按钮（仅剩一步时禁用））、「添加步骤」「取消」「保存」；步骤 id 自动分配未占用的 `step-N`，最多 `MAX_WORKFLOW_STEPS = 30` 步。
+- **校验与保存**：`validate_draft` 先于 `upsert` 给出中文错误（id 为空 / 内置模板 id 不可修改 / id 已存在 / 定义数达 `MAX_WORKFLOW_DEFINITIONS = 50` / 名称必填且 ≤ 80 字符 / 说明 ≤ 2,000 / 至少一步且 ≤ 30 步 / 每步名称必填且 ≤ 80、提示词必填且 ≤ 20,000）；`save_draft` 裁剪空白、空 Agent 预设归一为 `None`、编辑自定义工作流改 id 时移除旧 id，经 `WorkflowSettings::upsert`（内部 `sanitize`）写回，再经 `AppState::replace_config` 防抖落盘；保存成功提示「已创建工作流」/「已保存工作流」。
+- **删除 / 恢复 / 选择**：`delete_workflow` 拒绝内置模板（「内置模板不可删除；如需还原请使用「恢复默认」」）；`restore_builtin_workflow` 调 `WorkflowSettings::restore_builtin`（新增配置层 API：把内置模板恢复为出厂内容，缺失时补回，返回内容是否变化；非内置 id 返回 `false`）；`select_workflow` 调 `WorkflowSettings::select` 写回 `workflows.selected_id`（删除当前选中项后 `sanitize` 回退到第一条）。所有改动经 `AppState::replace_config` 防抖落盘。
+- **与首页的关系**：首页「工作流」档位的选择器与发起卡读取同一份 `workflows` 配置；设置页只编辑定义与当前选择，不改变运行状态机（仍为单活动运行、内存态、步骤 `agent_preset` 仅首条提示词生效）。
+
+#### 7.2.15 M17 会话分叉 / 交接 / Worktree（`workbench/handoff.rs`、`chat.rs`、`view.rs`、`mod.rs`）
+
+- **消息块携带数据库 id**：`Block::User` 与 `AssistantBlock` 新增 `message_id: Option<String>`（历史重建时填数据库消息 id，实时块为 `None`）；`ChatState::message_id_at` 取块对应消息 id，`live_fork_anchor` 返回「最后一个已落库历史消息 id + 锚点之后的实时消息数」（`ea0421f` 修复：不再用消息序号，避免长会话 / 未落库实时块少复制）。
+- **分叉（`fork_session_at_block` / `handoff::fork_session`）**：
+  - 入口：用户消息悬停显示分叉图标（`wb-fork-<index>`），助手消息悬停显示「分叉」文本；点击调用 `fork_session_at_block(index)`。
+  - 截断点：历史块按 `ForkPoint::MessageId`（`MessageRepo::list_through`，最多 500 条）；实时块按 `ForkPoint::LiveAfter { anchor, live }`（锚点前历史 + 锚点后前 `live` 条实时消息；数据库不足 `live` 条说明被点实时块尚未落库，返回「这条消息尚未保存，稍后再分叉」，不建空壳会话）；长会话取最近 500 条历史而不是最老 500 条。
+  - 新会话：同工作区、同 Agent，标题加「 · 分叉」（空标题为「分叉会话」），沿用 `model` / `reasoning_effort` / `mode`；不继承 `acp_session_id`，不写 `parent_session_id`（避免被当成委托子会话从侧栏消失）；复制消息保留正文 / 思考 / 工具卡 / 内联 diff / UI 渲染 / 输入输出与缓存 token / `created_at`，换新消息 id 与归属会话；消息复制失败时删除刚建的会话。
+  - 错误：草稿会话提示「当前会话尚未保存，先发送一条消息再分叉」；存储不可用 / 找不到会话 / 对话流未加载 / 数据库打开失败都在当前对话流给出中文提示（`report_session_error`）。
+  - 成功后 `reload` 并 `select_session` 打开分叉会话。
+- **交接（`handoff_to_agent` / `handoff::handoff_prompt`）**：
+  - 入口：对话页主顶栏「交接」按钮（`wb-header-handoff`，Split 图标 + 下拉箭头），下拉列出已安装且未禁用的 Agent，当前 Agent 显示「（当前）」并禁用；没有对话正文或没有活动工作区时按钮禁用。
+  - 行为：从当前对话取最近 `HANDOFF_MAX_LINES = 24` 条非空用户 / 助手正文（从尾部倒取），单条最多 `HANDOFF_MAX_CHARS = 4,000` 字符（超出追加「…（已截断）」），拼成带「你正在接手另一个 Agent 的会话」与「## 你的任务」的提示词；经 `launch_session_with_agent_and_prompt` 在活动工作区新建会话、切到目标 Agent 并发送；新会话标题改为「 · 交接」（空标题「交接会话」）。
+  - 失败：没有可交接内容提示「当前会话还没有可交接的内容」；没有活动工作区或引擎不可用提示「无法交接：没有活动工作区或引擎不可用」，不新建会话。
+- **新 Worktree 会话（`new_session_in_new_worktree` / `handoff::next_worktree_target`）**：
+  - 入口：对话页主顶栏分支图标按钮（`wb-header-worktree-session`），要求有活动工作区且引擎可用。
+  - 校验：当前工作区根目录必须存在 `.git`（主仓库目录或 Worktree 的 `.git` 文件），否则提示「当前工作区不是 Git 仓库，无法创建 Worktree」；已有待创建目标时提示「正在创建 Worktree <name>，请稍候」并忽略重复点击。
+  - 目标：分支 `melody/wt-<n>`、路径 `<父目录>/<仓库目录名>-worktree-<n>`，跳过当前分支 / 分支列表 / Worktree 列表已占用的分支与已存在目录；发送 `EngineCmd::Git(GitCmd::CreateWorktree { root, branch, path })`。
+  - 完成：`GitOutcome::Worktrees` 到达时只有 `pending_worktree` 目录真实存在才 `open_workspace_session(path)`（先到的 `ListWorktrees` 响应不算完成）；`open_workspace_session` 把目录注册为新工作区、重载并新建草稿会话、关闭上下文面板；`WorkspaceError { action: "新建 Worktree" }` 清掉等待状态并在对话流提示「新建 Worktree 失败：…」。
+
+#### 7.2.16 M18 产物预览 / 会话看板（`shell/artifacts_preview.rs`、`shell/pages.rs`、`shell/mod.rs`、`workbench/view.rs`）
+
+- **产物预览（`artifacts_preview.rs` + `ArtifactsPage`）**：
+  - 入口：产物列表行可点击（`kettu-artifact-row-<path>`，悬停高亮 + 右箭头），点击经 `open_artifact_preview` 读取并打开预览；预览页头部显示「返回列表」、相对路径、文件大小、「刷新」与「关闭」，徽标「预览」；渲染路径不读磁盘，只在点击 / 刷新时调用 `load_preview`。
+  - 分类（`classify_preview`）：`md` / `markdown` / `mdx` → Markdown；`rs` / `ts` / `tsx` / `js` / `json` / `toml` / `yaml` / `html` / `css` / `sh` / `py` / `go` / `sql` / `xml` / `svg` / `lock` 等 → 代码；`txt` / `log` / `csv` / `rst` / `tex` 与 `README` / `LICENSE` / `Makefile` / `Dockerfile` / `.gitignore` 等无扩展名文件 → 纯文本；`png` / `jpg` / `jpeg` / `webp` / `gif` → 图片；其余 → 未知（嗅探前缀）。
+  - 上限与截断：文本 / Markdown / 代码最多读取 `PREVIEW_TEXT_MAX_BYTES = 256 KiB`，超出只保留合法 UTF-8 前缀并显示「文件较大，仅显示前 256 KB（共 …）」；图片超过 `PREVIEW_IMAGE_MAX_BYTES = 8 MiB` 不读取内容，显示「文件过大」说明；未知扩展名先读前缀，含 NUL 或前缀非法 UTF-8 按二进制处理，否则按纯文本预览。
+  - 图片：校验文件头（PNG / JPEG / GIF87a / GIF89a / RIFF…WEBP），不符显示「文件内容不是有效的 <格式> 图片」；通过后交给 GPUI 解码，最大显示高度 420px、`ObjectFit::Contain`。
+  - 诚实说明：二进制显示「二进制文件」与大小；超大图片显示「文件过大」与上限；路径不安全（绝对路径 / `..` / `.`）、非普通文件、读取失败显示「无法预览」与原因；空文件显示「（空文件）」。
+  - 刷新：`reload_artifacts_preview` 在刷新产物列表时重读当前预览；文件已不在列表或没有工作区时关闭预览。
+- **会话看板（`pages.rs` `map_session_board` / `session_board_section` + `shell/mod.rs` `read_session_board_snapshot`）**：
+  - 数据源：`ShellView::refresh_session_board` 读取 `<config_root>/workbench/workbench.db` 的 `WorkspaceRepo::list(0, 500)` 与 `SessionRepo::list(0, 500)`（只读查询，不跑 migrate），并合并工作台内存实时状态 `WorkbenchView::statuses`（`pub(crate)`）；数据库文件不存在时返回空看板（不是错误），读取失败显示「无法读取会话看板」与原因。
+  - 映射：排除委托子会话（`parent_session_id` 非空）；按 `updated_at` 倒序（同值按会话 id 倒序）；最多 `SESSION_BOARD_MAX_ENTRIES = 20` 条并置 `truncated`；标题空回退「未命名会话」，工作区缺失标注「未知工作区」；状态优先取实时状态，缺省回落落库状态；中文标签「运行中 / 等待审批 / 空闲 / 失败」。
+  - 展示与交互：总览页在统计卡片与操作按钮下方显示「会话看板」区块（标题 + 「N 个会话」徽标 + 「刷新」）；每行状态点 + 状态标签 + 标题 + 工作区名 + 相对更新时间 + 箭头，点击经 `resume_board_session` 进入工作台并 `select_session` 切换 / 继续；空态「还没有会话」+「新建会话」；截断时注明最多展示 20 条。
+  - 刷新时机：进入总览路由（含后退 / 前进）、点「刷新」、停留在总览页时每 30 秒调度 tick；其他路由不做数据库读取。
+
+#### 7.2.17 只读数据库迁移竞态修复（`shell/mod.rs`）
+
+- **问题**：`read_usage_badge`（经 `open_usage_repo`）与 `read_artifacts_snapshot` 在启动期对 `workbench.db` 调用 `Db::migrate()`，与引擎线程打开 / 迁移同一个数据库并发抢写锁，可能导致引擎初始化失败、Agent 目录为空。
+- **修复**：只读打开（`open_usage_repo`、`read_artifacts_snapshot`、M18 的 `read_session_board_snapshot`）只做查询，不再调用 `migrate()`；迁移由 `WorkbenchStore::open` / 引擎线程负责（`handoff::open_workbench_db` 用于分叉写入，仍会 `migrate()`，因为分叉需要读写消息表）。
+
 ### 7.3 仍未落地的差距（最终状态）
 
 | 项 | 现状 |
 | --- | --- |
-| 工作流定义编辑 | 定义保存在 `config.json` 的 `workflows.definitions`（内置模板自动补齐、不可删除），没有内联步骤编辑器 |
+| 工作流定义编辑 | 「设置 → 工作流」页可创建 / 编辑 / 删除 / 恢复内置模板 / 设为当前，定义仍保存在 `config.json` 的 `workflows.definitions`；首页没有内联步骤编辑器；命令面板暂无工作流页入口 |
 | 工作流步骤 Agent 预设 | 步骤的 `agent_preset` 只在它是该会话的首条提示词（通常第一步）时生效；后续步骤复用同一会话的 Agent |
 | 工作流运行状态 | 同一时刻只允许一条活动运行；运行状态保存在内存中，重启不保留；运行期间用户消息入队 |
 | 模式 / 思考强度菜单开合 morph | 仍用 gpui-component `PopupMenu`（`choice_menu`），开合 morph 由组件自身负责；模型菜单已做自定义开合过渡 |
@@ -397,7 +449,12 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 长按发送菜单 / 独立「选择项目」菜单 | 未做（发送键长按 450ms「立即发送 / 排队」与独立项目菜单未接） |
 | Bot 独立运行时 / 定时触发 | 未接；Bot 页可绑定 Agent 预设与开场提示词并启动会话，侧栏 Bot 分组仍只增删名称；定时触发由定时任务页承担 |
 | 定时任务时区 / 补跑 / 后台常驻 | 每日时间按 UTC 解释；调度器只在应用运行时每 30 秒检查一次，没有后台常驻或多次补跑；到期任务会新开并激活一个会话 |
-| 产物打开 / 预览 | 未做；产物页只是活动工作区最近修改的文件列表（最多 50 条），不是 Kettu 产物存储 |
+| 产物打开 / 预览 | M18 起可点击预览文本 / Markdown / 代码（256 KiB 上限，超出截断）与 `png` / `jpg` / `webp` / `gif` 图片（8 MiB 上限，校验文件头）；二进制 / 超大图片 / 读取失败给出说明；不支持编辑、PDF / Office / 视频预览，仍是活动工作区最近文件列表（最多 50 条）而非 Kettu 产物存储 |
+| 会话分叉 | 复制本地数据库历史（历史最多取最近 500 条，实时块另加锚点后的实时消息；保留正文 / 思考 / 工具卡 / 内联 diff / 用量），不继承 Agent 侧会话 id，不是 Agent 原生会话分叉；未落库的实时块提示「尚未保存」；草稿会话需先发消息 |
+| 交接给另一个 Agent | 只带最近 24 条用户 / 助手正文（单条 ≤ 4,000 字符，不含工具卡与思考），在新会话里作为首条提示词发送；当前 Agent 在菜单中禁用；没有活动工作区或对话为空时不可用 |
+| 新 Worktree 会话 | 要求当前工作区是 Git 仓库且引擎可用；分支 `melody/wt-<n>`、目录 `<仓库名>-worktree-<n>`；创建后注册为新工作区并开草稿会话；没有 Worktree 删除 / 清理界面 |
+| 会话看板 | 总览页最多 20 条（排除委托子会话），按最近活动倒序；状态来自工作台内存实时态与落库快照，只在进入总览页 / 点刷新 / 停留在总览页的 30 秒 tick 更新；没有筛选 / 搜索 / 批量操作 |
+| 命令面板工作流入口 | 未做；`SettingsEntry::Workflows` 暂不列入 `SettingsEntry::ALL`，命令面板仍为 24 条（覆盖 10 个带命令的设置页） |
 | 用量套餐额度 / 跨设备汇总 | 不展示；仅本地 `token_usage` 表（UTC 日桶）；侧栏徽标只显示累计 token 总量 |
 | 队列持久化 / 长按「立即发送 / 排队」 | 队列按会话保存在内存中，重启不保留；无长按菜单 |
 | 侧栏会话行 Undo / 退出淡出 / 拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲已做 |
@@ -408,7 +465,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
 ### 7.4 验收说明
 
-- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `19e65cd` 的实际代码（`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`workbench/view.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`melody-engine/src/bin/fake_agent.rs`、`motion.rs`、`melody-engine/src/engine.rs`）核对。
+- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `048a827` 的实际代码（`settings/workflows_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`melody-engine/src/bin/fake_agent.rs`、`motion.rs`、`melody-engine/src/engine.rs`）核对。
 - 已合入代码自带的测试覆盖：
   - `workbench/workflow.rs`：`start_sends_first_step_and_advances_on_turn_finished`、`approval_gate_pauses_and_continue_resumes`、`approval_gate_on_last_step_completes_after_continue`、`cancel_marks_current_step_cancelled_and_reports_running_turn`、`fail_marks_current_step_failed_and_is_sticky`、`empty_workflow_does_not_start`、`agent_preset_is_carried_into_send_action`；
   - `workbench/view.rs`：`workflow_launch_card_starts_and_advances_through_approval_gate`、`workflow_stop_cancels_and_engine_error_marks_failed`、`full_access_modes_are_alert_and_skipped_by_shift_tab`、`home_leaving_transition_holds_home_then_switches_to_chat`、`header_exposes_harness_toggle_and_refresh`、`harness_button_opens_right_panel_and_composer_drops_agent_picker`、`harness_panel_opens_without_workspace`、`launch_session_with_agent_and_prompt_sets_preset_and_sends`、`launch_with_draft_in_bottom_composer_reports_sent_and_records_run`、`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`、`send_prompt_while_running_enqueues_instead_of_dropping`、`home_renders_with_motion_enabled_and_active_window`、`queued_prompt_dispatches_on_status_idle_and_pauses_on_error`、`home_hides_session_header_and_terminal_drawer_until_messages_exist`、`home_pickup_lists_real_sessions_and_folds_to_zero`、`home_drop_overlay_appears_on_drag_and_attaches_dropped_files`、`queued_prompt_card_renders_above_composer_and_removes`；
@@ -418,4 +475,13 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - `melody-core/src/routines.rs`：`routines_roundtrip_through_store`、`missing_file_loads_empty_list`、`corrupted_file_loads_empty_list`、`sanitize_trims_clamps_and_drops_invalid`、`sanitize_caps_interval_and_count`、`add_update_toggle_remove`、`next_run_for_every_uses_last_run_when_recent`、`next_run_for_daily_rolls_to_next_day`、`due_selection_respects_enabled_interval_and_daily`、`utc_minute_formatting_matches_known_instants`、`parse_daily_time_accepts_and_rejects`；
   - `melody-core/src/config.rs`：`sidebar_nav_bots_migrate_agent_presets_backward_compatibly`、`sidebar_nav_bot_starter_prompts_migrate_and_sanitize`、`workflow_settings_default_to_builtin_templates`、`workflow_settings_sanitize_trims_dedupes_and_restores_builtins`、`workflow_settings_upsert_select_remove_and_persist`、`workflow_settings_truncate_overlong_text`；
   - `melody-engine/tests/engine_flow.rs`：`startup_banner_never_reaches_the_chat_or_history`；
+  - `settings/workflows_page.rs`：`new_custom_draft_gets_unique_id_and_blank_step`、`validation_reports_honest_errors`、`save_draft_trims_and_sanitizes_through_workflow_settings`、`editing_existing_workflow_keeps_id_and_updates_steps`、`builtins_are_protected_from_delete_and_restorable`、`selection_and_delete_fallback`、`step_editing_respects_limits`、`summaries_mark_selected_and_builtin`；
+  - `settings/mod.rs`：`every_entry_has_unique_title_and_key`、`workflows_entry_is_listed_and_searchable`、`no_entry_is_left_as_a_placeholder`；
+  - `workbench/handoff.rs`：`fork_session_copies_messages_through_anchor`、`fork_session_live_after_copies_anchor_and_first_live_messages`、`fork_session_live_after_reports_unpersisted_live_block`、`fork_session_live_after_long_session_uses_recent_tail`、`fork_session_reports_missing_anchor_and_empty_source`、`handoff_prompt_keeps_recent_lines_and_truncates_long_text`、`handoff_title_handles_blank`、`next_worktree_target_skips_taken_branches_and_existing_paths`、`is_git_workspace_checks_dot_git`；
+  - `workbench/chat.rs`：`history_records_message_ids_and_ordinals`；
+  - `workbench/view.rs`：`fork_session_at_message_copies_history_and_opens_new_session`、`fork_session_reports_unpersisted_live_block`、`fork_session_long_session_uses_recent_tail`、`fork_session_reports_error_when_store_unavailable`、`handoff_to_agent_creates_session_with_context_prompt`、`handoff_without_conversation_reports_error`、`new_session_in_new_worktree_rejects_non_git_workspace`、`worktree_result_waits_for_directory_and_clears_on_error`、`new_session_in_new_worktree_creates_worktree_and_session`；
+  - `shell/artifacts_preview.rs`：`classification_covers_text_markdown_code_and_images`、`classification_reports_size_caps_per_kind`、`relative_paths_must_stay_inside_the_workspace`、`text_preview_reads_real_content`、`text_preview_truncates_at_cap_on_char_boundary`、`binary_and_unknown_files_are_reported_honestly`、`images_require_matching_signature`、`oversized_images_are_not_read`、`missing_and_unsafe_paths_return_errors`；
+  - `shell/pages.rs`（M18 新增）：`session_board_maps_workspaces_statuses_and_order`、`session_board_is_capped_and_status_labels_are_chinese`、`board_session_is_plain_data`；
+  - `shell/mod.rs`：`session_board_snapshot_reads_real_db_and_live_statuses`；
+  - `melody-core/src/config.rs`（M16 新增）：`workflow_settings_restore_builtin_restores_template`；
   - `motion.rs`（Kettu 时长与缓动曲线、`popover_offset`、`pulse_opacity` 边界、`fold_height` / `fold_content_opacity` / `FoldTransition` 展开-中途反向-`reduce_motion`、StarLine 采样有限有界、排队扇出与菜单形态 token）、`sidebar.rs`（滑行填充 / 悬停工具 / 定位脉冲 / 折叠滑行 / `reduce_motion` / gpui 行网格）、`home_pickup.rs`（收集 / 排序 / 截断 / 高度 / 状态标签 / 可见性）、`home_starline.rs`（粒子表 / 偏移 / 零延迟帧）。
