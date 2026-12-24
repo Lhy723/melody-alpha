@@ -30,11 +30,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use melody_core::config::{McpServerSettings, McpServerTransport};
 use melody_core::{
     AgentSettings, NotificationRequest, WorkbenchSettings, CHAT_WIDTH_DEFAULT,
     WORKBENCH_CONTEXT_WIDTH_MAX, WORKBENCH_CONTEXT_WIDTH_MIN, WORKBENCH_TERMINAL_HEIGHT_MAX,
     WORKBENCH_TERMINAL_HEIGHT_MIN,
 };
+use melody_engine::types::{McpServerConfig, McpTransport};
 use melody_engine::{
     AgentAcpState, AgentSummary, CommandView, CustomAgentSpec, EngineCmd, EngineConfig,
     EngineEvent, EngineHandle, EngineRuntime, GitCmd, GitOutcome, OptionChange, PermissionView,
@@ -222,6 +224,9 @@ pub(crate) struct WorkbenchView {
     /// Agent 设置：默认选择、禁用列表、自定义 Agent（观察 AppState 后推给引擎）。
     pub(super) agents_settings: AgentSettings,
     _agents_subscription: Subscription,
+    /// MCP 服务器配置（观察 AppState 后推给引擎，建会话时注入 ACP）。
+    pub(super) mcp_servers: Vec<McpServerSettings>,
+    _mcp_servers_subscription: Subscription,
     /// 当前会话下的委派卡片（key 是委托 id）。
     delegations: HashMap<String, DelegationCard>,
     /// 子会话 id → 委托 id，用于把引擎事件归并到卡片。
@@ -413,12 +418,13 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (config_root, settings, agents_settings) = {
+        let (config_root, settings, agents_settings, mcp_servers) = {
             let state = app_state.read(cx);
             (
                 state.config_root(),
                 state.workbench().clone(),
                 state.agents_settings(),
+                state.config_snapshot().mcp_servers,
             )
         };
         let store = match WorkbenchStore::open(&config_root) {
@@ -455,7 +461,8 @@ impl WorkbenchView {
         if store.is_some() {
             let mut engine_config =
                 EngineConfig::new(workbench_db_path(&config_root), config_root.clone())
-                    .with_agents(agent_presets(&agents_settings));
+                    .with_agents(agent_presets(&agents_settings))
+                    .with_mcp_servers(mcp_server_configs(&mcp_servers));
             if let Some(bridge) = &mcp_bridge {
                 engine_config = engine_config.with_mcp_bridge(Arc::clone(bridge));
             }
@@ -494,6 +501,15 @@ impl WorkbenchView {
             }
             this.agents_settings = next;
             this.apply_agent_settings(cx);
+        });
+        let mcp_servers_subscription = cx.observe(&app_state, |this, state, cx| {
+            let next = state.read(cx).config_snapshot().mcp_servers;
+            if next == this.mcp_servers {
+                return;
+            }
+            this.mcp_servers = next;
+            this.apply_mcp_servers();
+            cx.notify();
         });
         let context_panel = ContextPanel::new(window, cx);
         let harness_page = cx.new(|cx| AgentsPage::new(app_state.clone(), window, cx));
@@ -537,6 +553,8 @@ impl WorkbenchView {
             agent_probe_errors: HashMap::new(),
             agents_settings,
             _agents_subscription: agents_subscription,
+            mcp_servers,
+            _mcp_servers_subscription: mcp_servers_subscription,
             delegations: HashMap::new(),
             delegation_by_child: HashMap::new(),
             child_sessions: HashMap::new(),
@@ -1784,6 +1802,15 @@ impl WorkbenchView {
         }
         self.probe_all_agents(cx);
         cx.notify();
+    }
+
+    /// MCP 服务器配置变化后推给引擎；下次建会话时按新列表注入。
+    fn apply_mcp_servers(&mut self) {
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::SetMcpServers {
+                servers: mcp_server_configs(&self.mcp_servers),
+            });
+        }
     }
 
     /// 读某个主会话的委托表，恢复卡片；每个会话只读一次。
@@ -6402,6 +6429,34 @@ fn agent_presets(settings: &AgentSettings) -> Vec<melody_engine::AgentPreset> {
         .collect()
 }
 
+/// 设置里的 MCP 服务器 → ACP `mcpServers` 条目；只转换启用的条目。
+fn mcp_server_configs(servers: &[McpServerSettings]) -> Vec<McpServerConfig> {
+    servers
+        .iter()
+        .filter(|server| server.enabled)
+        .filter_map(|server| match server.transport {
+            McpServerTransport::Stdio => {
+                let command = server.command.trim();
+                if command.is_empty() {
+                    return None;
+                }
+                let mut config =
+                    McpServerConfig::new(server.name.clone(), command, server.args.clone());
+                for (name, value) in &server.env {
+                    config = config.with_env(name.clone(), value.clone());
+                }
+                Some(config)
+            }
+            McpServerTransport::Http => {
+                McpServerConfig::remote(server.name.clone(), McpTransport::Http, server.url.clone())
+            }
+            McpServerTransport::Sse => {
+                McpServerConfig::remote(server.name.clone(), McpTransport::Sse, server.url.clone())
+            }
+        })
+        .collect()
+}
+
 fn agent_menu_label(agent: &AgentSummary, probe_error: Option<&str>) -> String {
     if !agent.installed {
         return format!("{}（未安装）", agent.name);
@@ -10869,6 +10924,73 @@ mod layout_tests {
                     .is_some_and(|draft| draft.id == active_session)
             }),
             "新会话应是 Worktree 工作区里的草稿"
+        );
+    }
+
+    #[test]
+    fn mcp_server_configs_maps_enabled_stdio_and_remote_servers() {
+        use super::mcp_server_configs;
+        use melody_core::config::{McpServerSettings, McpServerTransport};
+        use melody_engine::types::McpTransport;
+
+        let servers = vec![
+            McpServerSettings {
+                id: "mcp-1".to_string(),
+                name: "Files".to_string(),
+                transport: McpServerTransport::Stdio,
+                command: " npx ".to_string(),
+                args: vec!["-y".to_string(), "server".to_string()],
+                env: std::collections::BTreeMap::from([("TOKEN".to_string(), "abc".to_string())]),
+                url: String::new(),
+                enabled: true,
+            },
+            McpServerSettings {
+                id: "mcp-2".to_string(),
+                name: "Docs".to_string(),
+                transport: McpServerTransport::Http,
+                command: String::new(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: "https://docs.example.com/mcp".to_string(),
+                enabled: true,
+            },
+            McpServerSettings {
+                id: "mcp-3".to_string(),
+                name: "Off".to_string(),
+                transport: McpServerTransport::Sse,
+                command: String::new(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: "https://off.example.com/sse".to_string(),
+                enabled: false,
+            },
+            McpServerSettings {
+                id: "mcp-4".to_string(),
+                name: "Broken".to_string(),
+                transport: McpServerTransport::Stdio,
+                command: "   ".to_string(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                url: String::new(),
+                enabled: true,
+            },
+        ];
+        let configs = mcp_server_configs(&servers);
+        assert_eq!(configs.len(), 2);
+        assert_eq!(configs[0].name, "Files");
+        assert_eq!(configs[0].command.as_deref(), Some("npx"));
+        assert_eq!(
+            configs[0].args,
+            vec!["-y".to_string(), "server".to_string()]
+        );
+        assert_eq!(configs[0].env.len(), 1);
+        assert_eq!(configs[0].env[0].name, "TOKEN");
+        assert_eq!(configs[0].env[0].value, "abc");
+        assert_eq!(configs[1].name, "Docs");
+        assert_eq!(configs[1].transport, McpTransport::Http);
+        assert_eq!(
+            configs[1].url.as_deref(),
+            Some("https://docs.example.com/mcp")
         );
     }
 }

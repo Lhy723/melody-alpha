@@ -47,6 +47,8 @@ const START_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 /// 退出时给 ACP 子进程的优雅关闭时间，超时直接杀进程组。
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// 插件桥注入 ACP 会话时使用的 server 名称（保留名，用户条目同名会被跳过）。
+const BRIDGE_MCP_SERVER_NAME: &str = "melody";
 
 /// 握手成功后的槽载荷（`SlotEvent::Ready` 的内容）。
 pub(crate) struct ReadyPayload {
@@ -150,6 +152,8 @@ pub(crate) struct Engine {
     mcp_bridge: Option<Arc<McpBridge>>,
     /// 测试 / 打包时显式指定的桥二进制；`None` 时探测当前可执行文件同目录。
     mcp_bridge_command: Option<PathBuf>,
+    /// 用户启用的额外 MCP Server（stdio / http / sse），每次建会话时与桥一起注入。
+    extra_mcp_servers: Vec<McpServerConfig>,
 }
 
 impl Engine {
@@ -160,6 +164,7 @@ impl Engine {
         events: UnboundedSender<EngineEvent>,
         mcp_bridge: Option<Arc<McpBridge>>,
         mcp_bridge_command: Option<PathBuf>,
+        extra_mcp_servers: Vec<McpServerConfig>,
     ) -> (
         Self,
         UnboundedReceiver<SlotEvent>,
@@ -180,6 +185,7 @@ impl Engine {
             probing: HashSet::new(),
             mcp_bridge,
             mcp_bridge_command,
+            extra_mcp_servers: sanitize_extra_mcp_servers(extra_mcp_servers),
         };
         (engine, slot_rx, job_rx)
     }
@@ -216,6 +222,9 @@ impl Engine {
             EngineCmd::SetAgents { agents } => {
                 self.extra_agents = agents;
                 self.list_agents();
+            }
+            EngineCmd::SetMcpServers { servers } => {
+                self.extra_mcp_servers = sanitize_extra_mcp_servers(servers);
             }
             EngineCmd::ProbeAgent {
                 agent_id,
@@ -859,17 +868,24 @@ impl Engine {
             let token = bridge.issue_session_token(&key.session_id);
             (Arc::clone(bridge), token)
         });
-        if let Some((_, command)) = bridge_target.as_ref().filter(|_| session_token.is_some()) {
-            if let Some((_, token)) = session_token.as_ref() {
-                config = config.with_mcp_servers(vec![McpServerConfig::new(
-                    "melody",
-                    command.to_string_lossy().to_string(),
-                    Vec::new(),
-                )
-                .with_env("MELODY_MCP_ENDPOINT", bridge_endpoint(&self.mcp_bridge))
-                .with_env("MELODY_MCP_TOKEN", token.clone())
-                .with_env("MELODY_MCP_SESSION", key.session_id.clone())]);
-            }
+        let bridge_server = bridge_target
+            .as_ref()
+            .filter(|_| session_token.is_some())
+            .and_then(|(_, command)| {
+                session_token.as_ref().map(|(_, token)| {
+                    McpServerConfig::new(
+                        BRIDGE_MCP_SERVER_NAME,
+                        command.to_string_lossy().to_string(),
+                        Vec::new(),
+                    )
+                    .with_env("MELODY_MCP_ENDPOINT", bridge_endpoint(&self.mcp_bridge))
+                    .with_env("MELODY_MCP_TOKEN", token.clone())
+                    .with_env("MELODY_MCP_SESSION", key.session_id.clone())
+                })
+            });
+        let mcp_servers = session_mcp_servers(&self.extra_mcp_servers, bridge_server);
+        if !mcp_servers.is_empty() {
+            config = config.with_mcp_servers(mcp_servers);
         }
         let issued_token = session_token;
         tokio::spawn(async move {
@@ -1531,6 +1547,31 @@ fn bridge_endpoint(bridge: &Option<Arc<McpBridge>>) -> String {
         .unwrap_or_default()
 }
 
+/// 过滤用户 MCP Server：跳过保留名 `melody`、校验失败与重名条目（保留第一条）。
+fn sanitize_extra_mcp_servers(servers: Vec<McpServerConfig>) -> Vec<McpServerConfig> {
+    let mut seen = HashSet::new();
+    servers
+        .into_iter()
+        .filter(|server| {
+            server.name != BRIDGE_MCP_SERVER_NAME
+                && server.validate().is_ok()
+                && seen.insert(server.name.clone())
+        })
+        .collect()
+}
+
+/// 组装本次 ACP 会话的 `mcpServers`：用户启用的服务器在前，插件桥固定追加在后。
+fn session_mcp_servers(
+    extra: &[McpServerConfig],
+    bridge: Option<McpServerConfig>,
+) -> Vec<McpServerConfig> {
+    let mut servers = sanitize_extra_mcp_servers(extra.to_vec());
+    if let Some(bridge) = bridge {
+        servers.push(bridge);
+    }
+    servers
+}
+
 /// 转发 ACP 事件；同时接受「冲刷」请求。
 ///
 /// 回合结束的响应和通知走的是两条路：通知先进事件通道，响应直接唤醒
@@ -1849,4 +1890,84 @@ fn npm_latest(package: &str) -> Option<String> {
         return None;
     }
     Some(version)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use agents_acp::McpTransport;
+
+    fn stdio(name: &str, command: &str) -> McpServerConfig {
+        McpServerConfig::new(name, command, Vec::new())
+    }
+
+    #[test]
+    fn session_mcp_servers_keeps_user_servers_and_appends_bridge() {
+        let extra = vec![
+            stdio("files", "npx"),
+            McpServerConfig::remote("docs", McpTransport::Http, "https://docs.example.com/mcp")
+                .expect("远程条目应可构造"),
+        ];
+        let bridge = stdio(BRIDGE_MCP_SERVER_NAME, "/usr/bin/melody-mcp-bridge");
+        let servers = session_mcp_servers(&extra, Some(bridge));
+        let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(names, vec!["files", "docs", "melody"]);
+        assert_eq!(servers[0].command.as_deref(), Some("npx"));
+        assert_eq!(
+            servers[1].url.as_deref(),
+            Some("https://docs.example.com/mcp")
+        );
+        assert_eq!(
+            servers[2].command.as_deref(),
+            Some("/usr/bin/melody-mcp-bridge")
+        );
+    }
+
+    #[test]
+    fn session_mcp_servers_works_without_bridge_and_skips_reserved_or_invalid() {
+        let extra = vec![
+            stdio("melody", "spoof"),
+            stdio("broken", ""),
+            stdio("files", "npx"),
+            stdio("files", "duplicate"),
+        ];
+        let servers = session_mcp_servers(&extra, None);
+        let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(names, vec!["files"]);
+        assert_eq!(servers[0].command.as_deref(), Some("npx"));
+        assert!(session_mcp_servers(&[], None).is_empty());
+    }
+
+    #[test]
+    fn engine_set_mcp_servers_replaces_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("agents.db")).unwrap();
+        db.migrate().unwrap();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let (mut engine, _slot_rx, _job_rx) = Engine::new(
+            db,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            events,
+            None,
+            None,
+            vec![stdio("initial", "npx")],
+        );
+        assert_eq!(engine.extra_mcp_servers.len(), 1);
+        engine.handle_command(EngineCmd::SetMcpServers {
+            servers: vec![
+                stdio("melody", "spoof"),
+                stdio("broken", ""),
+                stdio("files", "npx"),
+            ],
+        });
+        let names: Vec<&str> = engine
+            .extra_mcp_servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["files"]);
+    }
 }

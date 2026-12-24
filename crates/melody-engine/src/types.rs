@@ -9,6 +9,7 @@ use agents_acp::{
     AgentPreset, PermissionOption, PermissionOptionKind, PermissionRequest, PromptPart, RpcId,
     ToolCall, ToolCallContent, ToolCallUpdate, Usage,
 };
+pub use agents_acp::{McpServerConfig, McpTransport};
 use agents_db::SessionStatus;
 use serde::{Deserialize, Serialize};
 
@@ -831,6 +832,11 @@ pub enum EngineCmd {
     SetAgents {
         /// 完整预设列表（内置注册表仍会追加在后面，同 id 时这里的优先）。
         agents: Vec<AgentPreset>,
+    },
+    /// 替换用户配置的 MCP Server（设置页增删改后热更新，下次建会话生效）。
+    SetMcpServers {
+        /// 启用的用户 MCP Server（已按 ACP 形态转换；插件桥由引擎自行追加）。
+        servers: Vec<McpServerConfig>,
     },
     /// 探测某个 Agent 的 ACP 就绪状态与可选模型/模式。
     ///

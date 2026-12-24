@@ -30,6 +30,8 @@ pub struct EngineConfig {
     pub mcp_bridge: Option<Arc<melody_mcp_bridge::McpBridge>>,
     /// 显式指定桥二进制路径（测试用）；`None` 时探测当前可执行文件同目录。
     pub mcp_bridge_command: Option<PathBuf>,
+    /// 用户启用的额外 MCP Server（stdio / http / sse），与插件桥一起注入会话。
+    pub extra_mcp_servers: Vec<agents_acp::McpServerConfig>,
 }
 
 impl EngineConfig {
@@ -41,6 +43,7 @@ impl EngineConfig {
             extra_agents: Vec::new(),
             mcp_bridge: None,
             mcp_bridge_command: None,
+            extra_mcp_servers: Vec::new(),
         }
     }
 
@@ -59,6 +62,12 @@ impl EngineConfig {
     /// 指定桥二进制路径（打包 / 测试）；不调用时自动探测可执行文件同目录。
     pub fn with_mcp_bridge_command(mut self, command: impl Into<PathBuf>) -> Self {
         self.mcp_bridge_command = Some(command.into());
+        self
+    }
+
+    /// 指定用户启用的额外 MCP Server（与插件桥一起注入 ACP 会话）。
+    pub fn with_mcp_servers(mut self, servers: Vec<agents_acp::McpServerConfig>) -> Self {
+        self.extra_mcp_servers = servers;
         self
     }
 }
@@ -170,6 +179,7 @@ fn run_engine(
                     events,
                     config.mcp_bridge,
                     config.mcp_bridge_command,
+                    config.extra_mcp_servers,
                 );
                 engine.run(commands, slot_rx, job_rx).await;
             }
