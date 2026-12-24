@@ -6,9 +6,10 @@
 //!
 //! - 全部静态入口均已落地：常规（[`super::general_page`]）、外观
 //!   （[`super::appearance_page`]）、对话（[`super::chat_page`]）、通知（[`super::notification_page`]）、
-//!   布局与标签页（[`super::layout_page`]）、快捷键（[`super::shortcuts_page`]）、
-//!   工作流（[`super::workflows_page`]）、关于（[`super::about_page`]）、
-//!   配置导入导出（[`super::config_io_page`]）、重置与清理（[`super::reset_page`]）；
+//!   布局与标签页（[`super::layout_page`]）、MCP 服务器（[`super::mcp_page`]）、
+//!   快捷键（[`super::shortcuts_page`]）、工作流（[`super::workflows_page`]）、
+//!   关于（[`super::about_page`]）、配置导入导出（[`super::config_io_page`]）、
+//!   重置与清理（[`super::reset_page`]）；
 //! - 插件分组只剩「按 `SettingField` 自动生成的插件子页」：插件本身的启停与
 //!   市场浏览在独立的一级「插件中心」（[`crate::shell::ShellRoute::PluginHub`]）。
 
@@ -28,6 +29,7 @@ use crate::settings::chat_page::ChatPage;
 use crate::settings::config_io_page::ConfigIoPage;
 use crate::settings::general_page::GeneralPage;
 use crate::settings::layout_page::LayoutPage;
+use crate::settings::mcp_page::McpPage;
 use crate::settings::notification_page::NotificationPage;
 use crate::settings::reset_page::ResetPage;
 use crate::settings::shortcuts_page::ShortcutsPage;
@@ -50,6 +52,7 @@ pub struct SettingsView {
     appearance: Entity<AppearancePage>,
     chat: Entity<ChatPage>,
     agents: Entity<AgentsPage>,
+    mcp: Entity<McpPage>,
     notifications: Entity<NotificationPage>,
     layout: Entity<LayoutPage>,
     shortcuts: Entity<ShortcutsPage>,
@@ -86,6 +89,10 @@ impl SettingsView {
         let agents = {
             let app_state = app_state.clone();
             cx.new(|cx| AgentsPage::new(app_state, window, cx))
+        };
+        let mcp = {
+            let app_state = app_state.clone();
+            cx.new(|cx| McpPage::new(app_state, cx))
         };
         let notifications = {
             let app_state = app_state.clone();
@@ -125,6 +132,7 @@ impl SettingsView {
             appearance,
             chat,
             agents,
+            mcp,
             notifications,
             layout,
             shortcuts,
@@ -178,6 +186,7 @@ impl SettingsView {
             SettingsEntry::Appearance => self.appearance.clone().into_any_element(),
             SettingsEntry::Chat => self.chat.clone().into_any_element(),
             SettingsEntry::Agents => self.agents.clone().into_any_element(),
+            SettingsEntry::McpServers => self.mcp.clone().into_any_element(),
             SettingsEntry::Workflows => self.workflows.clone().into_any_element(),
             SettingsEntry::Notifications => self.notifications.clone().into_any_element(),
             SettingsEntry::LayoutAndTabs => self.layout.clone().into_any_element(),

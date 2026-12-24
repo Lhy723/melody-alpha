@@ -7,6 +7,7 @@
 //!   强调色 / 前背景色 / 字体 / 高级毛玻璃区）；
 //! - [`chat_page`]：「对话」子页（对话宽度、思维链与工具默认展开）；
 //! - [`layout_page`]：「布局与标签页」子页；
+//! - [`mcp_page`]：「MCP 服务器」子页（stdio / http / sse 服务器的增删改与启停）；
 //! - [`shortcuts_page`]：「快捷键」子页（数据来自 [`crate::shortcuts::SHORTCUT_SPECS`]）；
 //! - [`workflows_page`]：「工作流」子页（内置模板 / 自定义步骤 / 当前工作流选择）；
 //! - [`about_page`]：独立关于页（版本、构建架构、检查更新、复制诊断信息）；
@@ -23,6 +24,7 @@ pub mod chat_page;
 pub mod config_io_page;
 pub mod general_page;
 pub mod layout_page;
+pub mod mcp_page;
 pub mod notification_page;
 pub mod reset_page;
 pub mod settings_view;
@@ -225,6 +227,7 @@ impl SettingsSection {
                 SettingsEntry::Appearance,
                 SettingsEntry::Chat,
                 SettingsEntry::Agents,
+                SettingsEntry::McpServers,
                 SettingsEntry::Workflows,
                 SettingsEntry::Notifications,
                 SettingsEntry::LayoutAndTabs,
@@ -263,6 +266,8 @@ pub enum SettingsEntry {
     Chat,
     /// Agent（默认选择、禁用与自定义）。
     Agents,
+    /// MCP 服务器（stdio / http / sse 的增删改与启停）。
+    McpServers,
     /// 工作流（内置模板、自定义步骤与当前选择）。
     Workflows,
     /// 通知（Wave 4 接入系统通知）。
@@ -289,9 +294,10 @@ pub enum SettingsEntry {
 impl SettingsEntry {
     /// 静态入口（不含插件动态子页；单测用来校验分组与标题的完整性）。
     ///
-    /// `Workflows` 暂不列入这里：命令面板的 `catalog_covers_every_settings_page`
-    /// 测试把 `ALL` 固定为 10 个带命令的设置页；工作流页的侧栏入口与页面已落地，
-    /// 命令面板入口留待后续补齐（见 M16 决策）。
+    /// `Workflows` 与 `McpServers` 暂不列入这里：命令面板的
+    /// `catalog_covers_every_settings_page` 测试把 `ALL` 固定为 10 个带命令的
+    /// 设置页；这两个页面的侧栏入口与页面已落地，命令面板入口留待后续补齐
+    /// （见 M16 / M21 决策）。
     #[cfg(test)]
     pub const ALL: [Self; 10] = [
         Self::General,
@@ -313,6 +319,7 @@ impl SettingsEntry {
             Self::Appearance => "外观".to_string(),
             Self::Chat => "对话".to_string(),
             Self::Agents => "Agent".to_string(),
+            Self::McpServers => "MCP 服务器".to_string(),
             Self::Workflows => "工作流".to_string(),
             Self::Notifications => "通知".to_string(),
             Self::LayoutAndTabs => "布局与标签页".to_string(),
@@ -331,6 +338,7 @@ impl SettingsEntry {
             Self::Appearance => "选择应用中显示的颜色和字体".to_string(),
             Self::Chat => "对话宽度与思考 / 工具默认展开".to_string(),
             Self::Agents => "默认 Agent、探测开关与自定义 Agent".to_string(),
+            Self::McpServers => "配置注入会话的 stdio / http / sse MCP 服务器".to_string(),
             Self::Workflows => "内置模板、自定义步骤与当前工作流".to_string(),
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
@@ -390,6 +398,18 @@ impl SettingsEntry {
                 "composer",
             ],
             Self::Agents => &["agent", "智能体", "默认", "自定义", "命令", "探测", "禁用"],
+            Self::McpServers => &[
+                "mcp",
+                "mcp server",
+                "mcp 服务器",
+                "服务器",
+                "stdio",
+                "http",
+                "sse",
+                "工具",
+                "tool",
+                "插件桥",
+            ],
             Self::Workflows => &[
                 "工作流",
                 "workflow",
@@ -450,6 +470,7 @@ impl SettingsEntry {
             Self::Appearance => "appearance".to_string(),
             Self::Chat => "chat".to_string(),
             Self::Agents => "agents".to_string(),
+            Self::McpServers => "mcp-servers".to_string(),
             Self::Workflows => "workflows".to_string(),
             Self::Notifications => "notifications".to_string(),
             Self::LayoutAndTabs => "layout-tabs".to_string(),
@@ -521,10 +542,11 @@ mod tests {
         ]
     }
 
-    /// 全部静态设置页：`ALL` 的 10 个带命令面板入口的页面 + 工作流页。
+    /// 全部静态设置页：`ALL` 的 10 个带命令面板入口的页面 + 工作流页 + MCP 服务器页。
     fn all_static_entries() -> Vec<SettingsEntry> {
         let mut entries = SettingsEntry::ALL.to_vec();
         entries.push(SettingsEntry::Workflows);
+        entries.push(SettingsEntry::McpServers);
         entries
     }
 
@@ -561,6 +583,21 @@ mod tests {
         );
         // 插件管理页本身已经不是设置入口：它迁到了独立的一级插件中心。
         assert!(!seen.iter().any(|key| key == "plugins"));
+    }
+
+    #[test]
+    fn mcp_servers_entry_is_listed_and_searchable() {
+        let entries = SettingsSection::Application.entries(&[]);
+        assert!(entries.contains(&SettingsEntry::McpServers));
+        let entry = SettingsEntry::McpServers;
+        assert_eq!(entry.title(), "MCP 服务器");
+        assert_eq!(entry.key(), "mcp-servers");
+        assert!(!entry.page_description().is_empty());
+        assert!(entry.matches_query("mcp"));
+        assert!(entry.matches_query("stdio"));
+        assert!(entry.matches_query("sse"));
+        assert!(entry.matches_query("服务器"));
+        assert!(!entry.matches_query("毛玻璃"));
     }
 
     #[test]

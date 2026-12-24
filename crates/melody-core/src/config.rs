@@ -128,6 +128,194 @@ impl AgentSettings {
     }
 }
 
+/// MCP Server 的传输方式（stdio / http / sse）。
+///
+/// 与 ACP `mcpServers` 的联合形态一致：stdio 走本地子进程，http / sse 走远程地址。
+/// 反序列化对未知字面量宽容回退到 stdio，避免手改 `config.json` 写错一个词就
+/// 让整份配置解析失败、被备份重置。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpServerTransport {
+    /// 本地子进程。
+    #[default]
+    Stdio,
+    /// 远程 Streamable HTTP。
+    Http,
+    /// 远程 SSE。
+    Sse,
+}
+
+impl<'de> Deserialize<'de> for McpServerTransport {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw).unwrap_or_default())
+    }
+}
+
+impl McpServerTransport {
+    /// 配置 / 界面里的字面量。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+            Self::Sse => "sse",
+        }
+    }
+
+    /// 从字面量还原（不认识的一律 `None`）。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stdio" => Some(Self::Stdio),
+            "http" | "streamable-http" | "streamable_http" => Some(Self::Http),
+            "sse" => Some(Self::Sse),
+            _ => None,
+        }
+    }
+
+    /// 是否远程（http / sse）。
+    pub fn is_remote(self) -> bool {
+        !matches!(self, Self::Stdio)
+    }
+}
+
+/// 用户配置的 MCP Server 数量上限。
+pub const MAX_MCP_SERVERS: usize = 64;
+/// MCP Server id 最大字符数。
+pub const MCP_SERVER_ID_MAX_CHARS: usize = 64;
+/// MCP Server 展示名最大字符数。
+pub const MCP_SERVER_NAME_MAX_CHARS: usize = 80;
+/// stdio 启动命令最大字符数。
+pub const MCP_SERVER_COMMAND_MAX_CHARS: usize = 1024;
+/// 远程地址最大字符数。
+pub const MCP_SERVER_URL_MAX_CHARS: usize = 2048;
+/// 单个参数最大字符数。
+pub const MCP_SERVER_ARG_MAX_CHARS: usize = 1024;
+/// stdio 参数数量上限。
+pub const MCP_SERVER_MAX_ARGS: usize = 64;
+/// stdio 环境变量数量上限。
+pub const MCP_SERVER_MAX_ENV: usize = 64;
+
+/// 一个用户添加的 MCP Server（设置页「MCP 服务器」）。
+///
+/// 字段对应 ACP `session/new` 的 `mcpServers` 条目：stdio 用 `command` / `args` /
+/// `env`，http / sse 用 `url`。`enabled` 为 `false` 的条目保留在配置里但不注入会话。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerSettings {
+    /// 稳定 id（配置内唯一，例如 `mcp-1`）。
+    pub id: String,
+    /// 展示名，同时作为 ACP 侧的 server 名称。
+    pub name: String,
+    /// 传输方式。
+    pub transport: McpServerTransport,
+    /// 启动命令（仅 stdio）。
+    pub command: String,
+    /// 命令参数（仅 stdio）。
+    pub args: Vec<String>,
+    /// 环境变量（仅 stdio）。
+    pub env: BTreeMap<String, String>,
+    /// 远程地址（仅 http / sse）。
+    pub url: String,
+    /// 是否注入新会话。
+    pub enabled: bool,
+}
+
+impl Default for McpServerSettings {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            transport: McpServerTransport::Stdio,
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl McpServerSettings {
+    /// 校验必填字段；返回中文原因，调用方决定是提示用户还是丢弃条目。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("MCP Server 名称不能为空".to_string());
+        }
+        match self.transport {
+            McpServerTransport::Stdio => {
+                if self.command.trim().is_empty() {
+                    return Err(format!(
+                        "MCP Server `{}` 是 stdio 但缺少 command",
+                        self.name
+                    ));
+                }
+            }
+            McpServerTransport::Http | McpServerTransport::Sse => {
+                let url = self.url.trim();
+                if url.is_empty() {
+                    return Err(format!(
+                        "MCP Server `{}` 是 {} 但缺少 url",
+                        self.name,
+                        self.transport.as_str()
+                    ));
+                }
+                let lower = url.to_ascii_lowercase();
+                if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                    return Err(format!(
+                        "MCP Server `{}` 的 url 必须是 http(s) 地址：{url}",
+                        self.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 修正空白 / 越界字段并清掉与当前传输方式无关的字段。
+    ///
+    /// 返回该条目是否仍然有效（id 非空且通过 [`Self::validate`]）；无效条目由
+    /// [`sanitize_mcp_servers`] 丢弃。
+    pub fn sanitize(&mut self) -> bool {
+        self.id = truncate_chars(self.id.trim(), MCP_SERVER_ID_MAX_CHARS);
+        self.name = truncate_chars(self.name.trim(), MCP_SERVER_NAME_MAX_CHARS);
+        self.command = truncate_chars(self.command.trim(), MCP_SERVER_COMMAND_MAX_CHARS);
+        self.url = truncate_chars(self.url.trim(), MCP_SERVER_URL_MAX_CHARS);
+        self.args.retain_mut(|arg| {
+            *arg = truncate_chars(arg.trim(), MCP_SERVER_ARG_MAX_CHARS);
+            !arg.is_empty()
+        });
+        self.args.truncate(MCP_SERVER_MAX_ARGS);
+        let env = std::mem::take(&mut self.env);
+        self.env = env
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let key = key.trim().to_string();
+                (!key.is_empty() && !value.trim().is_empty()).then_some((key, value))
+            })
+            .take(MCP_SERVER_MAX_ENV)
+            .collect();
+        if self.transport.is_remote() {
+            self.command.clear();
+            self.args.clear();
+            self.env.clear();
+        } else {
+            self.url.clear();
+        }
+        !self.id.is_empty() && self.validate().is_ok()
+    }
+}
+
+/// 清理 MCP Server 列表：丢弃无效条目、按 id 去重（保留第一条）并限制数量。
+pub fn sanitize_mcp_servers(servers: &mut Vec<McpServerSettings>) {
+    servers.retain_mut(McpServerSettings::sanitize);
+    let mut seen = std::collections::BTreeSet::new();
+    servers.retain(|server| seen.insert(server.id.clone()));
+    servers.truncate(MAX_MCP_SERVERS);
+}
+
 /// 自动更新设置（`mock-updater` / `updater-velopack` 后端共用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -820,6 +1008,9 @@ pub struct AppConfig {
     /// 不通过 MCP 暴露给 Agent 的插件 id；空表示已启用插件全部自动暴露。
     #[serde(default)]
     pub mcp_disabled_plugins: Vec<String>,
+    /// 用户配置的 MCP Server（stdio / http / sse）；启用的条目会注入 ACP 会话。
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerSettings>,
     /// 工作流定义与上次选中项（内置模板 + 用户可编辑步骤）。
     #[serde(default)]
     pub workflows: WorkflowSettings,
@@ -840,6 +1031,7 @@ impl Default for AppConfig {
             workbench: WorkbenchSettings::default(),
             sidebar_nav: SidebarNavSettings::default(),
             mcp_disabled_plugins: Vec::new(),
+            mcp_servers: Vec::new(),
             workflows: WorkflowSettings::default(),
         }
     }
@@ -862,10 +1054,16 @@ impl AppConfig {
             .retain(|plugin_id| !plugin_id.trim().is_empty());
         self.mcp_disabled_plugins.sort();
         self.mcp_disabled_plugins.dedup();
+        sanitize_mcp_servers(&mut self.mcp_servers);
         // 未知通道一律回退到稳定版，避免更新服务读到脏数据。
         if UpdateChannel::from_id(&self.updater.channel).is_none() {
             self.updater.channel = UpdateChannel::Stable.id().to_string();
         }
+    }
+
+    /// 启用的 MCP Server（注入 ACP 会话的候选）。
+    pub fn enabled_mcp_servers(&self) -> impl Iterator<Item = &McpServerSettings> {
+        self.mcp_servers.iter().filter(|server| server.enabled)
     }
 }
 
@@ -1675,5 +1873,234 @@ mod tests {
             definition.steps[0].prompt.chars().count(),
             WORKFLOW_STEP_PROMPT_MAX_CHARS
         );
+    }
+
+    #[test]
+    fn mcp_server_settings_defaults_and_partial_json() -> TestResult {
+        let config = AppConfig::default();
+        assert!(config.mcp_servers.is_empty());
+
+        // 旧版 config.json 没有 `mcp_servers` 字段：整体默认空列表。
+        let loaded: AppConfig = serde_json::from_str("{}")?;
+        assert!(loaded.mcp_servers.is_empty());
+
+        // 只写部分字段：transport 默认 stdio、enabled 默认 true、其余为空。
+        let loaded: AppConfig = serde_json::from_str(
+            r#"{"mcp_servers":[{"id":"mcp-1","name":"files","command":"npx"}]}"#,
+        )?;
+        let server = &loaded.mcp_servers[0];
+        assert_eq!(server.name, "files");
+        assert_eq!(server.transport, McpServerTransport::Stdio);
+        assert!(server.enabled);
+        assert!(server.args.is_empty());
+        assert!(server.env.is_empty());
+        assert!(server.url.is_empty());
+
+        // 未知 transport 宽容回退到 stdio，不让整份配置解析失败。
+        let loaded: AppConfig = serde_json::from_str(
+            r#"{"mcp_servers":[{"id":"mcp-1","name":"files","transport":"websocket","command":"npx"}]}"#,
+        )?;
+        assert_eq!(loaded.mcp_servers[0].transport, McpServerTransport::Stdio);
+        assert_eq!(
+            McpServerTransport::parse("streamable-http"),
+            Some(McpServerTransport::Http)
+        );
+        assert_eq!(
+            McpServerTransport::parse("SSE"),
+            Some(McpServerTransport::Sse)
+        );
+        assert_eq!(McpServerTransport::parse("websocket"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_server_settings_validate_and_sanitize() {
+        let mut stdio = McpServerSettings {
+            id: "  mcp-1  ".to_string(),
+            name: "  Files  ".to_string(),
+            transport: McpServerTransport::Stdio,
+            command: "  npx  ".to_string(),
+            args: vec![
+                "  -y  ".to_string(),
+                "   ".to_string(),
+                "server".to_string(),
+            ],
+            env: BTreeMap::from([
+                ("  TOKEN  ".to_string(), "  secret  ".to_string()),
+                ("EMPTY".to_string(), "   ".to_string()),
+                ("   ".to_string(), "x".to_string()),
+            ]),
+            url: "https://should-be-cleared.test/mcp".to_string(),
+            enabled: true,
+        };
+        assert!(stdio.sanitize());
+        assert_eq!(stdio.id, "mcp-1");
+        assert_eq!(stdio.name, "Files");
+        assert_eq!(stdio.command, "npx");
+        assert_eq!(stdio.args, vec!["-y".to_string(), "server".to_string()]);
+        assert_eq!(stdio.env.len(), 1);
+        assert_eq!(
+            stdio.env.get("TOKEN").map(String::as_str),
+            Some("  secret  ")
+        );
+        assert!(stdio.url.is_empty(), "stdio 条目不应保留 url");
+
+        let mut remote = McpServerSettings {
+            id: "mcp-2".to_string(),
+            name: "Docs".to_string(),
+            transport: McpServerTransport::Http,
+            command: "npx".to_string(),
+            args: vec!["--stdio".to_string()],
+            env: BTreeMap::from([("A".to_string(), "B".to_string())]),
+            url: "  https://docs.example.com/mcp  ".to_string(),
+            enabled: false,
+        };
+        assert!(remote.sanitize());
+        assert_eq!(remote.url, "https://docs.example.com/mcp");
+        assert!(remote.command.is_empty(), "远程条目不应保留 command");
+        assert!(remote.args.is_empty());
+        assert!(remote.env.is_empty());
+        assert!(!remote.enabled);
+
+        // 校验给出中文原因。
+        let missing_command = McpServerSettings {
+            id: "x".to_string(),
+            name: "X".to_string(),
+            ..McpServerSettings::default()
+        };
+        assert!(missing_command
+            .validate()
+            .is_err_and(|reason| reason.contains("缺少 command")));
+        let bad_url = McpServerSettings {
+            id: "y".to_string(),
+            name: "Y".to_string(),
+            transport: McpServerTransport::Sse,
+            url: "ftp://example.com".to_string(),
+            ..McpServerSettings::default()
+        };
+        assert!(bad_url
+            .validate()
+            .is_err_and(|reason| reason.contains("http(s)")));
+        let empty_name = McpServerSettings {
+            id: "z".to_string(),
+            name: "   ".to_string(),
+            command: "npx".to_string(),
+            ..McpServerSettings::default()
+        };
+        assert!(empty_name.validate().is_err());
+    }
+
+    #[test]
+    fn sanitize_mcp_servers_drops_invalid_dedupes_and_caps() {
+        let mut servers = vec![
+            McpServerSettings {
+                id: "dup".to_string(),
+                name: "First".to_string(),
+                command: "npx".to_string(),
+                ..McpServerSettings::default()
+            },
+            McpServerSettings {
+                id: "dup".to_string(),
+                name: "Second".to_string(),
+                command: "npx".to_string(),
+                ..McpServerSettings::default()
+            },
+            McpServerSettings {
+                id: "".to_string(),
+                name: "No id".to_string(),
+                command: "npx".to_string(),
+                ..McpServerSettings::default()
+            },
+            McpServerSettings {
+                id: "no-command".to_string(),
+                name: "Broken".to_string(),
+                ..McpServerSettings::default()
+            },
+            McpServerSettings {
+                id: "remote".to_string(),
+                name: "Remote".to_string(),
+                transport: McpServerTransport::Http,
+                url: "https://example.com/mcp".to_string(),
+                ..McpServerSettings::default()
+            },
+        ];
+        sanitize_mcp_servers(&mut servers);
+        let ids: Vec<&str> = servers.iter().map(|server| server.id.as_str()).collect();
+        assert_eq!(ids, vec!["dup", "remote"]);
+        assert_eq!(servers[0].name, "First", "重复 id 保留第一条");
+
+        let mut many: Vec<McpServerSettings> = (0..MAX_MCP_SERVERS + 5)
+            .map(|index| McpServerSettings {
+                id: format!("mcp-{index}"),
+                name: format!("Server {index}"),
+                command: "npx".to_string(),
+                ..McpServerSettings::default()
+            })
+            .collect();
+        sanitize_mcp_servers(&mut many);
+        assert_eq!(many.len(), MAX_MCP_SERVERS);
+
+        let config = AppConfig {
+            mcp_servers: vec![
+                McpServerSettings {
+                    id: "on".to_string(),
+                    name: "On".to_string(),
+                    command: "npx".to_string(),
+                    enabled: true,
+                    ..McpServerSettings::default()
+                },
+                McpServerSettings {
+                    id: "off".to_string(),
+                    name: "Off".to_string(),
+                    command: "npx".to_string(),
+                    enabled: false,
+                    ..McpServerSettings::default()
+                },
+            ],
+            ..AppConfig::default()
+        };
+        let enabled: Vec<&str> = config
+            .enabled_mcp_servers()
+            .map(|server| server.id.as_str())
+            .collect();
+        assert_eq!(enabled, vec!["on"]);
+    }
+
+    #[test]
+    fn mcp_servers_roundtrip_through_config_file() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let config = AppConfig {
+            mcp_servers: vec![
+                McpServerSettings {
+                    id: "mcp-1".to_string(),
+                    name: "Files".to_string(),
+                    transport: McpServerTransport::Stdio,
+                    command: "npx".to_string(),
+                    args: vec![
+                        "-y".to_string(),
+                        "@modelcontextprotocol/server-filesystem".to_string(),
+                    ],
+                    env: BTreeMap::from([("ROOT".to_string(), "/tmp".to_string())]),
+                    url: String::new(),
+                    enabled: true,
+                },
+                McpServerSettings {
+                    id: "mcp-2".to_string(),
+                    name: "Docs".to_string(),
+                    transport: McpServerTransport::Sse,
+                    command: String::new(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    url: "https://docs.example.com/sse".to_string(),
+                    enabled: false,
+                },
+            ],
+            ..AppConfig::default()
+        };
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.mcp_servers, config.mcp_servers);
+        Ok(())
     }
 }
