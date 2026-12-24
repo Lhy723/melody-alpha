@@ -43,6 +43,7 @@ use melody_pty::PtySession;
 use super::attachments::{self, AttachedImage};
 use super::chat::{Block, ChatDefaults, ChatState};
 use super::context_panel::{ContextPanel, ContextTab};
+use super::home::{HomeMode, HomeState};
 use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use crate::app_state::AppState;
 use crate::plugins::mention_input::detect_mention;
@@ -144,126 +145,129 @@ impl TerminalTab {
 pub(crate) struct WorkbenchView {
     pub(super) app_state: Entity<AppState>,
     pub(super) store: Option<WorkbenchStore>,
-    nodes: Vec<WorkspaceNode>,
-    collapsed: BTreeSet<String>,
-    active_workspace: Option<String>,
-    active_session: Option<String>,
+    pub(super) nodes: Vec<WorkspaceNode>,
+    pub(super) collapsed: BTreeSet<String>,
+    pub(super) active_workspace: Option<String>,
+    pub(super) active_session: Option<String>,
     /// 未落库的新会话：用户发出第一条消息前不写 SQLite，左栏也就不会堆一串
     /// 空「新会话」。`active_session` 指向它时渲染按普通会话走。
-    draft_session: Option<Session>,
-    terminal_drag_origin: Option<(f32, f32)>,
-    terminals: Vec<TerminalTab>,
-    active_terminal: usize,
-    terminal_seq: usize,
-    pump: Option<Task<()>>,
-    renaming: Option<String>,
-    rename_input: Entity<InputState>,
-    focus_handle: FocusHandle,
+    pub(super) draft_session: Option<Session>,
+    pub(super) terminal_drag_origin: Option<(f32, f32)>,
+    pub(super) terminals: Vec<TerminalTab>,
+    pub(super) active_terminal: usize,
+    pub(super) terminal_seq: usize,
+    pub(super) pump: Option<Task<()>>,
+    pub(super) renaming: Option<String>,
+    pub(super) rename_input: Entity<InputState>,
+    pub(super) focus_handle: FocusHandle,
     _rename_subscription: Subscription,
     /// 引擎句柄：`Option` 是为了退出时先 `take` 再同步关闭。
     pub(super) engine: Rc<RefCell<Option<EngineHandle>>>,
     /// 事件消费循环（16ms 一轮，合并成一次重绘）。
-    engine_pump: Option<Task<()>>,
+    pub(super) engine_pump: Option<Task<()>>,
     /// 内置 Agent 预设与可用状态。
-    agents: Vec<AgentSummary>,
+    pub(super) agents: Vec<AgentSummary>,
     /// 切换 Agent 的代次：只用于给胶囊的入场动画换 id。
     ///
     /// 普通重绘（输入、探测结果到达）不改变它，动画就不会重播。
-    agent_switch_seq: u64,
+    pub(super) agent_switch_seq: u64,
     /// 上一个选中的 Agent：切走后它的胶囊要收缩回圆形。
-    previous_agent_id: Option<String>,
+    pub(super) previous_agent_id: Option<String>,
     /// 各会话运行状态（侧栏圆点用；比 DB 里的快照更及时）。
-    statuses: HashMap<String, SessionStatus>,
+    pub(super) statuses: HashMap<String, SessionStatus>,
     /// 各会话的对话流。
-    chats: HashMap<String, ChatState>,
+    pub(super) chats: HashMap<String, ChatState>,
     /// 窗口是否在前台：动效只在可见时走，失焦就停帧。
-    window_active: bool,
-    /// 新建页字标的动画起点：按会话记一次，换会话或离开就重写。
-    wordmark_anim_start: Option<(String, Instant)>,
+    pub(super) window_active: bool,
+    /// Kettu 风格首页：问候语、Chat/Workflow 切换与显隐状态机。
+    pub(super) home: HomeState,
+    /// 首页首条消息的输入框：占位文案为「描述一个任务...」，与对话区共用工程状态。
+    pub(super) home_composer: Entity<TextareaState>,
+    _home_composer_subscription: Subscription,
     _activation_subscription: Subscription,
     /// 引擎级错误（启动失败等，不属于某个会话）。
-    engine_error: Option<String>,
+    pub(super) engine_error: Option<String>,
     /// 已经发过历史请求的会话（渲染每帧都会问，去重靠它）。
-    history_requested: HashSet<String>,
+    pub(super) history_requested: HashSet<String>,
     /// 各会话 Agent 自报的模型 / 模式候选（Composer 的胶囊菜单用）。
-    options: HashMap<String, SessionOptions>,
+    pub(super) options: HashMap<String, SessionOptions>,
     /// 按 `agent_id` 缓存的 ACP 探测结果：发第一条消息前就有模型/模式可选项。
-    agent_options: HashMap<String, SessionOptions>,
+    pub(super) agent_options: HashMap<String, SessionOptions>,
     /// 正在探测的 Agent（下拉里显示「正在加载…」）。
-    probing_agents: HashSet<String>,
+    pub(super) probing_agents: HashSet<String>,
     /// 已经探测过的 Agent（成功或失败都算）。
     ///
     /// 渲染每帧都会问一次「要不要探测」，没有这个记录，一个起不来的 Agent 会
     /// 被每帧重新拉起一个子进程。用户显式点选时才重试。
-    probe_attempts: HashSet<String>,
+    pub(super) probe_attempts: HashSet<String>,
     /// 后台探测出来的「真正能说话」的 Agent：用户没显式选过时用它。
     ///
     /// 只活在内存里：这次启动哪个 Agent 打通了，下次不一定，别把结论落盘。
-    auto_agent_id: Option<String>,
+    pub(super) auto_agent_id: Option<String>,
     /// 探测失败原因（下拉里显示原因与安装提示）。
-    agent_probe_errors: HashMap<String, String>,
+    pub(super) agent_probe_errors: HashMap<String, String>,
     /// Agent 设置：默认选择、禁用列表、自定义 Agent（观察 AppState 后推给引擎）。
-    agents_settings: AgentSettings,
+    pub(super) agents_settings: AgentSettings,
     _agents_subscription: Subscription,
     /// 当前会话下的委派卡片（key 是委托 id）。
-    delegations: HashMap<String, DelegationCard>,
+    pub(super) delegations: HashMap<String, DelegationCard>,
     /// 子会话 id → 委托 id，用于把引擎事件归并到卡片。
-    delegation_by_child: HashMap<String, String>,
+    pub(super) delegation_by_child: HashMap<String, String>,
     /// 打开过的子会话（不在侧栏快照里，`active_session` 需要回退到这里）。
-    child_sessions: HashMap<String, Session>,
+    pub(super) child_sessions: HashMap<String, Session>,
     /// 已经读过委托表的主会话。
-    delegations_loaded: HashSet<String>,
+    pub(super) delegations_loaded: HashSet<String>,
     /// 沉底 Composer 的多行输入。
-    composer: Entity<TextareaState>,
+    pub(super) composer: Entity<TextareaState>,
     /// Composer 是否聚焦（聚焦时描边提亮）。
-    composer_focused: bool,
+    pub(super) composer_focused: bool,
     /// `Enter` 在事件回调里拿不到窗口，先排队到下一次渲染再发送。
-    pending_send: bool,
+    pub(super) pending_send: bool,
     /// MCP 桥：Composer 工具胶囊与工具卡反查共用。
-    mcp_bridge: Option<Arc<McpBridge>>,
+    pub(super) mcp_bridge: Option<Arc<McpBridge>>,
     /// 右侧 Harness 管理面板是否展开。
-    harness_open: bool,
+    pub(super) harness_open: bool,
     /// 内嵌的 Agent 管理页：与设置页共用同一份配置与安装状态。
-    harness_page: Entity<AgentsPage>,
+    pub(super) harness_page: Entity<AgentsPage>,
     /// Composer 模型浮层是否展开（自定义浮层：几十个模型要过滤 + 滚动）。
-    model_menu_open: bool,
+    pub(super) model_menu_open: bool,
     /// 模型浮层的过滤输入。
-    model_filter: Entity<InputState>,
+    pub(super) model_filter: Entity<InputState>,
     /// 模型列表的滚动状态（换过滤词后回到顶部）。
-    model_menu_scroll: ScrollHandle,
+    pub(super) model_menu_scroll: ScrollHandle,
     /// 过滤输入订阅：输入变化要重绘候选列表。
     _model_filter_subscription: Subscription,
     /// `@` 上下文浮层：当前高亮项。
-    mention_highlight: usize,
+    pub(super) mention_highlight: usize,
     /// `@` 浮层是否可见。
-    mention_open: bool,
+    pub(super) mention_open: bool,
     /// 用户按 Esc 关闭时的查询串；查询变了才重新弹出。
-    mention_suppressed: Option<String>,
+    pub(super) mention_suppressed: Option<String>,
     /// 当前工作区文件索引缓存（按工作区根目录失效）。
-    mention_files: Option<(PathBuf, Vec<MentionFile>)>,
+    pub(super) mention_files: Option<(PathBuf, Vec<MentionFile>)>,
     /// 已附加到本条消息的文件芯片。
-    attached_files: Vec<AttachedFile>,
+    pub(super) attached_files: Vec<AttachedFile>,
     /// 已附加到本条消息的图片（发送时转 `PromptPart::Image`）。
-    attached_images: Vec<AttachedImage>,
+    pub(super) attached_images: Vec<AttachedImage>,
     /// `@` 工作区文件扫描是否在后台进行（按根目录去重）。
-    mention_scan: Option<PathBuf>,
+    pub(super) mention_scan: Option<PathBuf>,
     /// `@` 浮层里按下的 Enter：等下一次渲染拿到窗口再替换输入框内容。
-    pending_mention_accept: bool,
+    pub(super) pending_mention_accept: bool,
     /// 斜杠命令浮层：当前高亮项。
-    slash_highlight: usize,
+    pub(super) slash_highlight: usize,
     /// 斜杠命令浮层是否可见。
-    slash_open: bool,
+    pub(super) slash_open: bool,
     /// 用户按 Esc 关闭时的查询串；查询变了才重新弹出。
-    slash_suppressed: Option<String>,
+    pub(super) slash_suppressed: Option<String>,
     /// 斜杠命令浮层里按下的 Enter：等下一次渲染拿到窗口再替换输入框内容。
-    pending_slash_accept: bool,
+    pub(super) pending_slash_accept: bool,
     _composer_subscription: Subscription,
     /// 右栏上下文面板状态。
     pub(super) context_panel: ContextPanel,
     /// 右栏是否展开（持久化在 `WorkbenchSettings`）。
     pub(super) context_panel_open: bool,
     /// 右栏宽度拖拽起点（指针横坐标，起始宽度）。
-    context_panel_drag_origin: Option<(f32, f32)>,
+    pub(super) context_panel_drag_origin: Option<(f32, f32)>,
 }
 
 /// 一张委派卡片（子会话聊天记录不在这里）。
@@ -288,12 +292,56 @@ pub(super) struct AttachedFile {
 }
 
 #[derive(Clone)]
-enum MentionCandidate {
+pub(super) enum MentionCandidate {
     File(MentionFile),
     Tool(ExposedTool),
 }
 
 impl WorkbenchView {
+    /// 首页草稿与对话区共用一套输入、@、斜杠、Enter 发送逻辑。
+    pub(super) fn on_composer_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::PressEnter { shift: false, .. } => {
+                // `@` / `/` 浮层打开时 Enter 先选中候选项，不发送。
+                if self.slash_open {
+                    self.pending_slash_accept = true;
+                } else if self.mention_open {
+                    self.pending_mention_accept = true;
+                } else {
+                    self.pending_send = true;
+                }
+                cx.notify();
+            }
+            InputEvent::Change => {
+                self.refresh_mention_state(cx);
+                self.refresh_slash_state(cx);
+                cx.notify();
+            }
+            InputEvent::Focus => {
+                self.composer_focused = true;
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                self.composer_focused = false;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// 当前空会话的首条消息走首页输入框，已有对话走贴底 Composer。
+    pub(super) fn composer_state(&self, cx: &App) -> Entity<TextareaState> {
+        let home = self
+            .active_session
+            .as_deref()
+            .is_some_and(|id| self.is_new_conversation(id));
+        if home {
+            self.home_composer.clone()
+        } else {
+            self.composer.clone()
+        }
+    }
+
     /// 构造工作台：打开 SQLite、恢复上次选中项，并按需接入启动参数里的仓库。
     pub fn new(
         app_state: Entity<AppState>,
@@ -327,33 +375,17 @@ impl WorkbenchView {
                 .placeholder("给 Agent 一条指令，Enter 发送，Shift+Enter 换行")
                 .submit_on_enter(true)
         });
-        let composer_subscription =
-            cx.subscribe(&composer, |this, _, event: &InputEvent, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => {
-                    // `@` / `/` 浮层打开时 Enter 先选中候选项，不发送。
-                    if this.slash_open {
-                        this.pending_slash_accept = true;
-                    } else if this.mention_open {
-                        this.pending_mention_accept = true;
-                    } else {
-                        this.pending_send = true;
-                    }
-                    cx.notify();
-                }
-                InputEvent::Change => {
-                    this.refresh_mention_state(cx);
-                    this.refresh_slash_state(cx);
-                    cx.notify();
-                }
-                InputEvent::Focus => {
-                    this.composer_focused = true;
-                    cx.notify();
-                }
-                InputEvent::Blur => {
-                    this.composer_focused = false;
-                    cx.notify();
-                }
-                _ => {}
+        let home_composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("描述一个任务...")
+                .submit_on_enter(true)
+        });
+        let composer_subscription = cx.subscribe(&composer, |this, _, event: &InputEvent, cx| {
+            this.on_composer_event(event, cx);
+        });
+        let home_composer_subscription =
+            cx.subscribe(&home_composer, |this, _, event: &InputEvent, cx| {
+                this.on_composer_event(event, cx);
             });
         let engine = Rc::new(RefCell::new(None));
         if store.is_some() {
@@ -427,7 +459,9 @@ impl WorkbenchView {
             statuses: HashMap::new(),
             chats: HashMap::new(),
             window_active,
-            wordmark_anim_start: None,
+            home: HomeState::new(),
+            home_composer,
+            _home_composer_subscription: home_composer_subscription,
             _activation_subscription: activation_subscription,
             engine_error: None,
             history_requested: HashSet::new(),
@@ -721,7 +755,7 @@ impl WorkbenchView {
         }
     }
 
-    fn pick_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(guard) = PathPickGuard::acquire("workbench") else {
             return;
         };
@@ -748,7 +782,7 @@ impl WorkbenchView {
     }
 
     /// 新建对话页的「+」：从原生面板添加附件，走与拖放相同的分类路径。
-    fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(guard) = PathPickGuard::acquire("workbench-attach") else {
             return;
         };
@@ -1284,7 +1318,7 @@ impl WorkbenchView {
     }
 
     /// 当前 Composer 选中的 Agent：显式选择 > 设置里的默认 > 探测可用 > 第一个预设。
-    fn composer_agent_id(&self, cx: &App) -> String {
+    pub(super) fn composer_agent_id(&self, cx: &App) -> String {
         let selected = self
             .app_state
             .read(cx)
@@ -1377,7 +1411,7 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.composer.read(cx).value().trim().to_string();
+        let text = self.composer_state(cx).read(cx).value().trim().to_string();
         if text.is_empty() || self.engine.borrow().is_none() {
             return;
         }
@@ -1473,7 +1507,7 @@ impl WorkbenchView {
         }
         self.statuses
             .insert(child.id.clone(), SessionStatus::Running);
-        self.composer
+        self.composer_state(cx)
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.attached_files.clear();
         self.attached_images.clear();
@@ -1572,7 +1606,7 @@ impl WorkbenchView {
 
     fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_send = false;
-        let text = self.composer.read(cx).value().trim().to_string();
+        let text = self.composer_state(cx).read(cx).value().trim().to_string();
         if text.is_empty() || self.engine.borrow().is_none() {
             return;
         }
@@ -1633,7 +1667,7 @@ impl WorkbenchView {
         }
         self.attached_files.clear();
         self.attached_images.clear();
-        self.composer
+        self.composer_state(cx)
             .update(cx, |state, cx| state.set_value("", window, cx));
         let chat = self.chats.entry(session.id.clone()).or_default();
         chat.push_user(text);
@@ -1710,7 +1744,7 @@ impl WorkbenchView {
         }
     }
 
-    fn set_composer_pref(
+    pub(super) fn set_composer_pref(
         &mut self,
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut WorkbenchSettings),
@@ -1726,7 +1760,7 @@ impl WorkbenchView {
     ///
     /// 之前的失败结论作废（登录状态可能刚变过），下一帧 `ensure_agent_probe`
     /// 会重新探测。
-    fn choose_composer_agent(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn choose_composer_agent(&mut self, id: String, cx: &mut Context<Self>) {
         let current = self.composer_agent_id(cx);
         if current != id {
             // 真的换了 Agent 才推进代次：同一目标重复点击不重播动画。
@@ -1745,7 +1779,7 @@ impl WorkbenchView {
     ///
     /// 探测在引擎里跑（`ProbeAgent`），结果按 `agent_id` 缓存；用户在发第一条
     /// 消息前就能点开下拉，而不是等懒启动握手完才有列表。
-    fn ensure_agent_probe(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_agent_probe(&mut self, cx: &mut Context<Self>) {
         let agent_id = self.composer_agent_id(cx);
         self.probe_agent(agent_id, cx);
     }
@@ -1797,7 +1831,7 @@ impl WorkbenchView {
 
     /// 把用户的模型 / 模式 / 思考强度选择下发给引擎：已连上的会话立刻切，
     /// 未连上的等握手。
-    fn apply_session_option(
+    pub(super) fn apply_session_option(
         &mut self,
         cx: &mut Context<Self>,
         session_id: Option<String>,
@@ -2568,7 +2602,7 @@ impl WorkbenchView {
     }
 
     /// 顶栏 Harness 按钮：展开 / 收起右侧管理面板，并持久化。
-    fn toggle_harness_panel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_harness_panel(&mut self, cx: &mut Context<Self>) {
         self.harness_open = !self.harness_open;
         let next = self.harness_open;
         self.app_state.update(cx, |state, cx| {
@@ -2825,18 +2859,13 @@ impl WorkbenchView {
             self.ensure_context_panel_loaded(cx);
         }
         let new_conversation = self.is_new_conversation(&session_id);
-        if !new_conversation {
-            // 回到会话流：清掉起点，下次进入新建页重新从空白写起。
-            self.wordmark_anim_start = None;
-        }
         let chat = if new_conversation {
             probe(v_flex().id("wb-chat-new"), "wb-chat-new")
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .items_center()
-                .justify_center()
-                .child(self.render_new_conversation(
+                .w_full()
+                .child(self.render_home(
                     weak,
                     &session_id,
                     &workspace_id,
@@ -2901,7 +2930,7 @@ impl WorkbenchView {
     }
 
     /// 对话列的宽度上限：「默认」档 880px 居中，「全宽」档不设上限。
-    fn chat_max_width(&self, cx: &App) -> Option<Pixels> {
+    pub(super) fn chat_max_width(&self, cx: &App) -> Option<Pixels> {
         (!self.app_state.read(cx).chat_settings().full_width).then_some(px(CHAT_WIDTH_DEFAULT))
     }
 
@@ -2973,7 +3002,7 @@ impl WorkbenchView {
     /// 空会话的唯一判据：历史已到、没有消息 / 授权 / 错误，也不在运行。
     /// 刚新建的会话在 `create_session` 里直接置 `loaded = true`，避免等
     /// `LoadHistory` 那几帧先闪一次贴底 Composer。
-    fn is_new_conversation(&self, session_id: &str) -> bool {
+    pub(super) fn is_new_conversation(&self, session_id: &str) -> bool {
         self.chats.get(session_id).is_some_and(|chat| {
             chat.loaded
                 && chat.blocks.is_empty()
@@ -2981,320 +3010,6 @@ impl WorkbenchView {
                 && chat.error.is_none()
                 && !chat.is_running()
         })
-    }
-
-    /// 新建对话页：Agent 胶囊行 + 大输入框 + 工作区 / 分支一行。
-    fn render_new_conversation(
-        &mut self,
-        weak: &WeakEntity<Self>,
-        session_id: &str,
-        workspace_id: &str,
-        workspace_path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (border, surface, muted, foreground, mono_family) = {
-            let theme = cx.theme();
-            (
-                theme.border,
-                theme.muted,
-                theme.muted_foreground,
-                theme.foreground,
-                theme.mono_font_family.clone(),
-            )
-        };
-        let current_agent = self.composer_agent_id(cx);
-        // 不可用的 Agent 不占位置：装都没装，列出来只会制造噪音。
-        let agents: Vec<AgentSummary> = self
-            .agents
-            .iter()
-            .filter(|agent| agent.installed)
-            .cloned()
-            .collect();
-        let detected = !self.agents.is_empty();
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
-        let wordmark_animate = motion_enabled && self.window_active;
-        // 起点取「进入新建页且允许动效的第一帧」，不是进程启动时间。
-        // 失焦或减少动效时清掉，恢复后再从空白重新写。
-        let wordmark_epoch = if wordmark_animate {
-            Some(match &self.wordmark_anim_start {
-                // 同一个新建页（输入到一半切走再回来）延续同一轮节拍。
-                Some((id, start)) if id == session_id => *start,
-                _ => {
-                    let start = Instant::now();
-                    self.wordmark_anim_start = Some((session_id.to_owned(), start));
-                    start
-                }
-            })
-        } else {
-            self.wordmark_anim_start = None;
-            None
-        };
-        let switch_seq = self.agent_switch_seq;
-        let previous_agent = self.previous_agent_id.clone();
-        // 只有真的切换过（代次 > 0）才让胶囊做宽度动画；首帧直接落位。
-        let switching = switch_seq > 0;
-        let pills = if agents.is_empty() && !detected {
-            vec![div()
-                .h(px(30.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .rounded(px(999.))
-                .border_1()
-                .border_color(border.alpha(0.6))
-                .text_size(px(12.))
-                .text_color(muted)
-                .child("正在检测 Agent…")
-                .into_any_element()]
-        } else if agents.is_empty() {
-            vec![div()
-                .h(px(30.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .rounded(px(999.))
-                .border_1()
-                .border_color(border.alpha(0.6))
-                .text_size(px(12.))
-                .text_color(muted)
-                .child("没有可用的 Agent")
-                .into_any_element()]
-        } else {
-            agents
-                .iter()
-                .map(|agent| {
-                    let selected = agent.id == current_agent;
-                    let leaving = !selected && previous_agent.as_deref() == Some(agent.id.as_str());
-                    let animated = motion_enabled && switching && (selected || leaving);
-                    let weak = weak.clone();
-                    let id = agent.id.clone();
-                    // 展开宽度按真实文本量出来，胶囊才能从圆形滑出、再滑回去。
-                    let (from_w, to_w) = if animated {
-                        let full_w = agent_pill_full_width(window, cx, &agent.name);
-                        if selected {
-                            (px(30.), full_w)
-                        } else {
-                            (full_w, px(30.))
-                        }
-                    } else {
-                        (px(0.), px(0.))
-                    };
-                    let pill = div()
-                        .id(format!("wb-new-agent-{}", agent.id))
-                        .h(px(30.))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .rounded(px(999.))
-                        .cursor_pointer()
-                        .when(animated, |this| {
-                            this.relative().pl(px(6.)).overflow_hidden()
-                        })
-                        .when(!animated, |this| this.justify_center())
-                        .when(!animated && selected, |this| {
-                            this.pl(px(6.))
-                                .pr(px(12.))
-                                .bg(surface.alpha(0.85))
-                                .border_1()
-                                .border_color(border.alpha(0.9))
-                        })
-                        .when(!selected, |this| {
-                            this.hover(|this| this.bg(surface.alpha(0.5)))
-                        })
-                        .when(!animated && !selected, |this| this.w(px(30.)))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let id = id.clone();
-                            let _ = weak.update(cx, |view, cx| {
-                                view.choose_composer_agent(id, cx);
-                            });
-                        })
-                        .child(
-                            // 图标不许被 flex 压缩：胶囊收起时文字先让位，
-                            // 否则图标会被挤成 0px（GPUI 会刷 "can't render at a zero size"）。
-                            div()
-                                .id(format!("wb-new-agent-icon-{}", agent.id))
-                                .debug_selector({
-                                    let selector = format!("wb-new-agent-icon-{}", agent.id);
-                                    move || selector
-                                })
-                                .flex_shrink_0()
-                                .child(super::agent_icon::agent_icon(&agent.id, px(16.))),
-                        )
-                        .when(selected || leaving, |this| {
-                            let label = div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_size(px(13.))
-                                .child(agent.name.clone());
-                            if animated {
-                                // 绝对定位：文字不参与 flex，宽度动画期间不会被压缩或挤掉图标。
-                                // 同时随宽度淡入淡出，收起末尾不留文字残边。
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(28.))
-                                        .top(px(0.))
-                                        .h(px(30.))
-                                        .flex()
-                                        .items_center()
-                                        .child(label)
-                                        .with_animation(
-                                            crate::motion::transition_id(
-                                                "wb-agent-label",
-                                                &agent.id,
-                                                switch_seq,
-                                            ),
-                                            Animation::new(crate::motion::DURATION_STANDARD)
-                                                .with_easing(crate::motion::ease_out),
-                                            move |this, delta| {
-                                                this.opacity(if selected {
-                                                    delta
-                                                } else {
-                                                    1. - delta
-                                                })
-                                            },
-                                        ),
-                                )
-                            } else {
-                                this.child(label)
-                            }
-                        });
-                    if !animated {
-                        return pill.into_any_element();
-                    }
-                    // 宽度、内边距、底色、描边同步插值：选中展开、旧的收起。
-                    pill.with_animation(
-                        crate::motion::transition_id("wb-agent-pill", &agent.id, switch_seq),
-                        Animation::new(crate::motion::DURATION_STANDARD)
-                            .with_easing(crate::motion::ease_out),
-                        move |this, delta| {
-                            let tint = if selected { delta } else { 1. - delta };
-                            this.w(from_w + (to_w - from_w) * delta)
-                                .border_1()
-                                .border_color(border.alpha(0.9 * tint))
-                                .bg(surface.alpha(0.85 * tint))
-                        },
-                    )
-                    .into_any_element()
-                })
-                .collect()
-        };
-        let agent_row = probe(h_flex().id("wb-new-agents"), "wb-new-agents")
-            .items_center()
-            .gap(px(2.))
-            .p(px(4.))
-            .rounded(px(999.))
-            .border_1()
-            .border_color(border.alpha(0.7))
-            .bg(surface.alpha(0.28))
-            .children(pills);
-
-        let composer = self.render_composer_inner(weak, session_id, true, window, cx);
-
-        let workspaces: Vec<(String, String)> = self
-            .nodes
-            .iter()
-            .map(|node| {
-                let name = Path::new(&node.workspace.root_path)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(&node.workspace.root_path)
-                    .to_string();
-                (node.workspace.id.clone(), name)
-            })
-            .collect();
-        let workspace_label = Path::new(workspace_path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(workspace_path)
-            .to_string();
-        let active_workspace = workspace_id.to_string();
-        let weak_workspace = weak.clone();
-        let workspace_menu = Button::new("wb-new-workspace")
-            .ghost()
-            .small()
-            .icon(Icon::new(gpui_kit::assets::IconName::Folder).size_3())
-            .label(workspace_label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                let weak_add = weak_workspace.clone();
-                menu = menu
-                    .item(
-                        PopupMenuItem::new("添加本地仓库")
-                            .icon(Icon::new(gpui_kit::assets::IconName::Plus))
-                            .on_click(move |_, window, cx| {
-                                let _ =
-                                    weak_add.update(cx, |view, cx| view.pick_workspace(window, cx));
-                            }),
-                    )
-                    .separator();
-                for (id, name) in &workspaces {
-                    let weak = weak_workspace.clone();
-                    let id = id.clone();
-                    let mut item = PopupMenuItem::new(name.clone());
-                    if id == active_workspace {
-                        item = item.checked(true);
-                    }
-                    menu = menu.item(item.on_click(move |_, _, cx| {
-                        let id = id.clone();
-                        let _ = weak.update(cx, |view, cx| view.create_session(&id, cx));
-                    }));
-                }
-                menu
-            });
-
-        let branch = self
-            .context_panel
-            .git
-            .as_ref()
-            .filter(|_git| self.context_panel.git_root.as_deref() == Some(workspace_path))
-            .and_then(|git| git.branch.clone())
-            .filter(|branch| !branch.is_empty());
-        let weak_branch = weak.clone();
-        let branch_button = Button::new("wb-new-branch")
-            .ghost()
-            .small()
-            .icon(Icon::new(gpui_kit::assets::IconName::GitBranch).size_3())
-            .label(branch.unwrap_or_else(|| "分支".to_string()))
-            .on_click(move |_, _, cx| {
-                let _ = weak_branch.update(cx, |view, cx| {
-                    view.open_context_tab(ContextTab::Git, cx);
-                });
-            });
-
-        let page = v_flex()
-            .w_full()
-            .px(px(24.))
-            .items_center()
-            .gap(px(18.))
-            .child(
-                div()
-                    .relative()
-                    .w(px(super::ascii_wordmark::ASCII_WIDTH))
-                    .h(px(super::ascii_wordmark::ASCII_HEIGHT))
-                    .child(super::ascii_wordmark::AsciiWordmark::new(
-                        foreground.alpha(0.92),
-                        mono_family,
-                        wordmark_animate,
-                        wordmark_epoch,
-                    )),
-            )
-            .child(agent_row)
-            .child(composer)
-            .child(
-                probe(h_flex().id("wb-new-context"), "wb-new-context")
-                    .w_full()
-                    .px(px(6.))
-                    .items_center()
-                    .justify_between()
-                    .child(workspace_menu)
-                    .child(branch_button),
-            );
-        match self.chat_max_width(cx) {
-            Some(max_width) => page.max_w(max_width).mx_auto().into_any_element(),
-            None => page.into_any_element(),
-        }
     }
 
     /// 右栏左侧 4px 拖拽把手。
@@ -3583,8 +3298,8 @@ impl WorkbenchView {
     }
 
     /// 当前光标前的 `@` 查询。
-    fn mention_query(&self, cx: &App) -> Option<(String, usize)> {
-        let state = self.composer.read(cx);
+    pub(super) fn mention_query(&self, cx: &App) -> Option<(String, usize)> {
+        let state = self.composer_state(cx).read(cx);
         let text = state.value();
         let cursor = state.cursor().min(text.len());
         let before = &text[..cursor];
@@ -3596,14 +3311,14 @@ impl WorkbenchView {
     }
 
     /// 输入框里正在输入的斜杠命令查询（不含 `/`），以及 `/` 的字节下标。
-    fn slash_query(&self, cx: &App) -> Option<(String, usize)> {
-        let state = self.composer.read(cx);
+    pub(super) fn slash_query(&self, cx: &App) -> Option<(String, usize)> {
+        let state = self.composer_state(cx).read(cx);
         let text = state.value();
         let cursor = state.cursor().min(text.len());
         slash_trigger(&text[..cursor])
     }
 
-    fn slash_candidates(&self, cx: &App) -> Vec<CommandView> {
+    pub(super) fn slash_candidates(&self, cx: &App) -> Vec<CommandView> {
         let Some((query, _)) = self.slash_query(cx) else {
             return Vec::new();
         };
@@ -3616,7 +3331,7 @@ impl WorkbenchView {
         command_matches(&chat.commands, &query)
     }
 
-    fn refresh_slash_state(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_slash_state(&mut self, cx: &mut Context<Self>) {
         match self.slash_query(cx) {
             Some((query, _)) => {
                 if self.slash_suppressed.as_deref() == Some(query.as_str()) {
@@ -3636,7 +3351,7 @@ impl WorkbenchView {
         }
     }
 
-    fn refresh_mention_state(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_mention_state(&mut self, cx: &mut Context<Self>) {
         match self.mention_query(cx) {
             Some((query, _)) => {
                 if self.mention_suppressed.as_deref() == Some(query.as_str()) {
@@ -3656,7 +3371,7 @@ impl WorkbenchView {
         }
     }
 
-    fn mention_candidates(&mut self, cx: &mut Context<Self>) -> Vec<MentionCandidate> {
+    pub(super) fn mention_candidates(&mut self, cx: &mut Context<Self>) -> Vec<MentionCandidate> {
         let Some((query, _)) = self.mention_query(cx) else {
             return Vec::new();
         };
@@ -3722,7 +3437,7 @@ impl WorkbenchView {
         .detach();
     }
 
-    fn accept_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn accept_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, trigger_start)) = self.mention_query(cx) else {
             self.mention_open = false;
             return;
@@ -3750,7 +3465,7 @@ impl WorkbenchView {
                 format!("@{}·{} ", tool.plugin_name, tool.method)
             }
         };
-        let state = self.composer.read(cx);
+        let state = self.composer_state(cx).read(cx);
         let text = state.value().to_string();
         let cursor = state.cursor().min(text.len());
         self.replace_composer_token(trigger_start, cursor, &insert, window, cx);
@@ -3762,7 +3477,7 @@ impl WorkbenchView {
     }
 
     /// 斜杠命令浮层确认：把 `/query` 换成 `/name `，光标落在参数位。
-    fn accept_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn accept_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, trigger_start)) = self.slash_query(cx) else {
             self.slash_open = false;
             return;
@@ -3772,7 +3487,7 @@ impl WorkbenchView {
             return;
         };
         let insert = format!("/{} ", command.name);
-        let state = self.composer.read(cx);
+        let state = self.composer_state(cx).read(cx);
         let text = state.value().to_string();
         let cursor = state.cursor().min(text.len());
         self.replace_composer_token(trigger_start, cursor, &insert, window, cx);
@@ -3784,7 +3499,7 @@ impl WorkbenchView {
     }
 
     /// 用 `insert` 替换输入框 `[start, end)`，并把光标放到插入内容之后。
-    fn replace_composer_token(
+    pub(super) fn replace_composer_token(
         &mut self,
         start: usize,
         end: usize,
@@ -3792,7 +3507,7 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let state = self.composer.read(cx);
+        let state = self.composer_state(cx).read(cx);
         let text = state.value().to_string();
         let start = start.min(text.len());
         let end = end.min(text.len());
@@ -3807,7 +3522,7 @@ impl WorkbenchView {
             .map(|index| index + 1)
             .unwrap_or(0);
         let character = next[line_start..caret].chars().count() as u32;
-        self.composer.update(cx, |state, cx| {
+        self.composer_state(cx).update(cx, |state, cx| {
             state.set_value(next, window, cx);
             state.set_cursor_position(Position::new(line, character), window, cx);
         });
@@ -4156,7 +3871,7 @@ impl WorkbenchView {
                 |settings, value| settings.composer_mode = value,
             );
             // 空输入时发送键保持中性灰（和截图一致），有内容才点亮成主色。
-            let can_send = !self.composer.read(cx).value().trim().is_empty()
+            let can_send = !self.composer_state(cx).read(cx).value().trim().is_empty()
                 || !self.attached_files.is_empty()
                 || !self.attached_images.is_empty();
             let (send_bg, send_fg) = if can_send {
@@ -4213,235 +3928,25 @@ impl WorkbenchView {
             None
         };
 
-        let attachment_chips = if self.attached_files.is_empty() && self.attached_images.is_empty()
-        {
-            None
-        } else {
-            let mut chips =
-                Vec::with_capacity(self.attached_files.len() + self.attached_images.len());
-            for (index, file) in self.attached_files.iter().enumerate() {
-                let weak = weak.clone();
-                chips.push(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(border.alpha(0.55))
-                        .bg(hover)
-                        .px(px(6.))
-                        .py(px(2.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(subtitle)
-                                .child(format!("@{}", file.relative)),
-                        )
-                        .child(
-                            Button::new(format!("wb-attach-remove-{index}"))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(gpui_kit::assets::IconName::X).size_2())
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |view, cx| {
-                                        view.attached_files.remove(index);
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .into_any_element(),
-                );
-            }
-            for (index, image) in self.attached_images.iter().enumerate() {
-                let weak = weak.clone();
-                chips.push(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(border.alpha(0.55))
-                        .bg(hover)
-                        .px(px(6.))
-                        .py(px(2.))
-                        .child(Icon::new(gpui_kit::assets::IconName::Image).size_2())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(subtitle)
-                                .child(image.name.clone()),
-                        )
-                        .child(
-                            Button::new(format!("wb-attach-image-remove-{index}"))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(gpui_kit::assets::IconName::X).size_2())
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |view, cx| {
-                                        view.attached_images.remove(index);
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .into_any_element(),
-                );
-            }
-            Some(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .children(chips)
-                    .into_any_element(),
-            )
-        };
-
-        let mention_popover = if !mention_candidates.is_empty() {
-            let rows = mention_candidates
-                .iter()
-                .enumerate()
-                .map(|(index, candidate)| {
-                    let (title, meta) = match candidate {
-                        MentionCandidate::File(file) => {
-                            (format!("@{}", file.relative), "工作区文件".to_string())
-                        }
-                        MentionCandidate::Tool(tool) => (
-                            format!("{} · {}", tool.plugin_name, tool.method),
-                            tool.title.clone(),
-                        ),
-                    };
-                    let active = index == self.mention_highlight;
-                    let weak = weak.clone();
-                    h_flex()
-                        .id(format!("wb-mention-{index}"))
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .rounded(px(5.))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .when(active, |this| this.bg(accent.alpha(0.10)))
-                        .hover(move |this| this.bg(hover))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                view.accept_mention(index, window, cx);
-                            });
-                        })
-                        .child(div().flex_1().text_sm().truncate().child(title))
-                        .child(div().text_xs().text_color(subtitle).child(meta))
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>();
-            Some(
-                deferred(
-                    div()
-                        .id("wb-mention-popover")
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_full()
-                        .mb(px(6.))
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(border.alpha(0.7))
-                        .bg(panel_bg)
-                        .p_1()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .children(rows),
-                )
-                .into_any_element(),
-            )
-        } else {
-            None
-        };
-
-        let slash_popover = if !slash_candidates.is_empty() {
-            let rows = slash_candidates
-                .iter()
-                .enumerate()
-                .map(|(index, command)| {
-                    let active = index == self.slash_highlight;
-                    let weak = weak.clone();
-                    let hint = command
-                        .input_hint
-                        .as_deref()
-                        .filter(|hint| !hint.is_empty())
-                        .map(|hint| hint.to_string());
-                    let description = command.description.clone();
-                    h_flex()
-                        .id(SharedString::from(format!("wb-slash-{index}")))
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .rounded(px(5.))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .when(active, |this| this.bg(accent.alpha(0.10)))
-                        .hover(move |this| this.bg(hover))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                view.accept_slash(index, window, cx);
-                            });
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_sm()
-                                .child(format!("/{}", command.name)),
-                        )
-                        .when_some(hint, |this, hint| {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(subtitle.alpha(0.8))
-                                    .child(hint),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(subtitle)
-                                .child(description),
-                        )
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>();
-            Some(
-                deferred(probe(
-                    div()
-                        .id("wb-slash-popover")
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_full()
-                        .mb(px(6.))
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(border.alpha(0.7))
-                        .bg(panel_bg)
-                        .p_1()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .children(rows),
-                    "wb-slash-popover",
-                ))
-                .into_any_element(),
-            )
-        } else {
-            None
-        };
-
+        let attachment_chips = self.render_attachment_chips(weak, border, hover, subtitle);
+        let mention_popover = self.render_mention_popover(
+            weak,
+            &mention_candidates,
+            hover,
+            panel_bg,
+            border,
+            accent,
+            subtitle,
+        );
+        let slash_popover = self.render_slash_popover(
+            weak,
+            &slash_candidates,
+            hover,
+            panel_bg,
+            border,
+            accent,
+            subtitle,
+        );
         let weak_keys = weak.clone();
         let input = div()
             .relative()
@@ -4454,61 +3959,7 @@ impl WorkbenchView {
                     return;
                 }
                 let handled = weak_keys
-                    .update(cx, |view, cx| match event.keystroke.key.as_str() {
-                        "escape" => {
-                            if view.slash_open {
-                                let query = view.slash_query(cx).map(|(query, _)| query);
-                                view.slash_suppressed = query;
-                                view.slash_open = false;
-                                cx.notify();
-                                true
-                            } else if view.mention_open {
-                                let query = view.mention_query(cx).map(|(query, _)| query);
-                                view.mention_suppressed = query;
-                                view.mention_open = false;
-                                cx.notify();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        "up" => {
-                            if view.slash_open {
-                                view.slash_highlight = view.slash_highlight.saturating_sub(1);
-                                cx.notify();
-                                true
-                            } else if view.mention_open {
-                                view.mention_highlight = view.mention_highlight.saturating_sub(1);
-                                cx.notify();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        "down" => {
-                            if view.slash_open {
-                                let count = view.slash_candidates(cx).len();
-                                if count > 0 {
-                                    view.slash_highlight =
-                                        (view.slash_highlight + 1).min(count - 1);
-                                }
-                                cx.notify();
-                                true
-                            } else if view.mention_open {
-                                let count = view.mention_candidates(cx).len();
-                                if count > 0 {
-                                    view.mention_highlight =
-                                        (view.mention_highlight + 1).min(count - 1);
-                                }
-                                cx.notify();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        "enter" => false,
-                        _ => false,
-                    })
+                    .update(cx, |view, cx| view.handle_composer_key(event.keystroke.key.as_str(), cx))
                     .unwrap_or(false);
                 if handled {
                     cx.stop_propagation();
@@ -4516,7 +3967,7 @@ impl WorkbenchView {
                 }
             })
             .child(
-                Textarea::new(&self.composer)
+                Textarea::new(&self.composer_state(cx))
                     .h(if hero { px(92.) } else { px(52.) })
                     .bordered(false)
                     .appearance(false)
@@ -4630,7 +4081,7 @@ impl WorkbenchView {
     }
 
     /// 清空模型过滤框并回到列表顶部：重新打开或选完一项都从干净的列表开始。
-    fn clear_model_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn clear_model_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model_filter
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.model_menu_scroll.set_offset(point(px(0.), px(0.)));
@@ -4642,7 +4093,7 @@ impl WorkbenchView {
     /// 比翻页直接得多。滚动照搬 `PopupMenu` 的做法：外层 `relative()` 挂滚动条，
     /// 内层才是滚动容器——稳定 `id`、`max_h`、`overflow_y_scroll` 与
     /// `track_scroll`，缺一个滚轮就只滚外面。
-    fn render_model_menu(
+    pub(super) fn render_model_menu(
         &mut self,
         spec: ChoiceMenuSpec,
         weak: &WeakEntity<Self>,
@@ -5894,7 +5345,7 @@ fn diff_line(text: String, color: Hsla, mono: &SharedString) -> AnyElement {
 
 /// 一个会话的模型 / 模式 / 思考强度候选。
 #[derive(Clone, Default)]
-struct SessionOptions {
+pub(super) struct SessionOptions {
     models: Vec<SessionChoice>,
     modes: Vec<SessionChoice>,
     efforts: Vec<SessionChoice>,
@@ -5905,14 +5356,14 @@ struct SessionOptions {
 
 /// 选择器同步的是哪一种会话选项（决定回写给引擎的 `OptionChange` 落到哪个槽）。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OptionKind {
+pub(super) enum OptionKind {
     Model,
     Mode,
     Effort,
 }
 
 /// 选择器胶囊的数据源与状态。
-struct ChoiceMenuSpec {
+pub(super) struct ChoiceMenuSpec {
     /// 按钮上显示的文字（当前选中项的可读名，未选时是「默认模型 / 默认模式」）。
     label: String,
     /// Agent 自报的候选。
@@ -5931,7 +5382,7 @@ struct ChoiceMenuSpec {
 
 /// 当前选中的可读名：选中的 id 不在候选里（Agent 换过模型表）时退回 id。
 /// 用户显式选择 > 会话自报的当前值 > 探测时的当前值。
-fn choice_current<'a>(
+pub(super) fn choice_current<'a>(
     explicit: Option<&'a str>,
     session: Option<&'a str>,
     probed: Option<&'a str>,
@@ -5939,7 +5390,7 @@ fn choice_current<'a>(
     explicit.or(session).or(probed)
 }
 
-fn choice_label(choices: &[SessionChoice], current: Option<&str>, fallback: &str) -> String {
+pub(super) fn choice_label(choices: &[SessionChoice], current: Option<&str>, fallback: &str) -> String {
     match current {
         None => fallback.to_string(),
         Some(id) => choices
@@ -5991,7 +5442,7 @@ fn agent_menu_label(agent: &AgentSummary, probe_error: Option<&str>) -> String {
 }
 
 /// 菜单里的一行说明：只留第一行、限长，避免撑爆下拉宽度。
-fn menu_note(note: &str) -> String {
+pub(super) fn menu_note(note: &str) -> String {
     let line = note.lines().next().unwrap_or(note).trim();
     let mut text: String = line.chars().take(140).collect();
     if text.chars().count() < line.chars().count() {
@@ -6006,7 +5457,7 @@ fn menu_note(note: &str) -> String {
 /// 当前会话（会话还没握手时引擎会把它记在槽里，首轮握手后应用）。
 /// 空列表不是自说自话的空白下拉：正在探测就说「正在加载」，协议不暴露切换项
 /// 就说清「使用默认配置」，点开永远有反馈。
-fn choice_menu(
+pub(super) fn choice_menu(
     id: &'static str,
     spec: ChoiceMenuSpec,
     weak: WeakEntity<WorkbenchView>,
@@ -6097,14 +5548,14 @@ fn choice_menu(
 ///
 /// 浮层都锚在 Composer 按钮上方，而 Composer 贴着窗口底边，所以半屏是能给
 /// 出的空间；窗口很矮时继续缩，至少留 [`MENU_HEIGHT_MIN`] 能看几行。
-fn menu_max_height(window: &Window) -> Pixels {
+pub(super) fn menu_max_height(window: &Window) -> Pixels {
     (window.viewport_size().height * 0.5)
         .min(px(MENU_HEIGHT_MAX))
         .max(px(MENU_HEIGHT_MIN))
 }
 
 /// 按名称 / ID 大小写不敏感子串过滤候选；空查询原样返回全部。
-fn filter_choices<'a>(choices: &'a [SessionChoice], query: &str) -> Vec<&'a SessionChoice> {
+pub(super) fn filter_choices<'a>(choices: &'a [SessionChoice], query: &str) -> Vec<&'a SessionChoice> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return choices.iter().collect();
@@ -6119,7 +5570,7 @@ fn filter_choices<'a>(choices: &'a [SessionChoice], query: &str) -> Vec<&'a Sess
 }
 
 /// 模型浮层里的一行：左勾选、名称、灰色 ID。
-fn model_row(
+pub(super) fn model_row(
     id: impl Into<ElementId>,
     label: &str,
     meta: Option<&str>,
@@ -6160,7 +5611,7 @@ fn model_row(
 }
 
 /// 浮层里只有一行说明时的占位行。
-fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
+pub(super) fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
     div()
         .px(px(8.))
         .py(px(6.))
@@ -6169,6 +5620,329 @@ fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
         .child(text.to_string())
         .into_any_element()
 }
+
+    /// 已附加文件 / 图片芯片：首页与贴底 Composer 共用。
+    pub(super) fn render_attachment_chips(
+        &self,
+        weak: &WeakEntity<Self>,
+        border: Hsla,
+        hover: Hsla,
+        subtitle: Hsla,
+    ) -> Option<AnyElement> {
+        if self.attached_files.is_empty() && self.attached_images.is_empty() {
+            return None;
+        }
+
+        let mut chips =
+            Vec::with_capacity(self.attached_files.len() + self.attached_images.len());
+        for (index, file) in self.attached_files.iter().enumerate() {
+            let weak = weak.clone();
+            chips.push(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(border.alpha(0.55))
+                    .bg(hover)
+                    .px(px(6.))
+                    .py(px(2.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(subtitle)
+                            .child(format!("@{}", file.relative)),
+                    )
+                    .child(
+                        Button::new(format!("wb-attach-remove-{index}"))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(gpui_kit::assets::IconName::X).size_2())
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.attached_files.remove(index);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (index, image) in self.attached_images.iter().enumerate() {
+            let weak = weak.clone();
+            chips.push(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(border.alpha(0.55))
+                    .bg(hover)
+                    .px(px(6.))
+                    .py(px(2.))
+                    .child(Icon::new(gpui_kit::assets::IconName::Image).size_2())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(subtitle)
+                            .child(image.name.clone()),
+                    )
+                    .child(
+                        Button::new(format!("wb-attach-image-remove-{index}"))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(gpui_kit::assets::IconName::X).size_2())
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.attached_images.remove(index);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        Some(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .flex_wrap()
+                .children(chips)
+                .into_any_element(),
+        )
+
+    }
+
+    /// `@` 文件 / 工具浮层：首页与贴底 Composer 共用。
+    pub(super) fn render_mention_popover(
+        &self,
+        weak: &WeakEntity<Self>,
+        candidates: &[MentionCandidate],
+        hover: Hsla,
+        panel_bg: Hsla,
+        border: Hsla,
+        accent: Hsla,
+        subtitle: Hsla,
+    ) -> Option<AnyElement> {
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let rows = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let (title, meta) = match candidate {
+                    MentionCandidate::File(file) => {
+                        (format!("@{}", file.relative), "工作区文件".to_string())
+                    }
+                    MentionCandidate::Tool(tool) => (
+                        format!("{} · {}", tool.plugin_name, tool.method),
+                        tool.title.clone(),
+                    ),
+                };
+                let active = index == self.mention_highlight;
+                let weak = weak.clone();
+                h_flex()
+                    .id(format!("wb-mention-{index}"))
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(5.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .when(active, |this| this.bg(accent.alpha(0.10)))
+                    .hover(move |this| this.bg(hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.accept_mention(index, window, cx);
+                        });
+                    })
+                    .child(div().flex_1().text_sm().truncate().child(title))
+                    .child(div().text_xs().text_color(subtitle).child(meta))
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        Some(
+            deferred(
+                div()
+                    .id("wb-mention-popover")
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_full()
+                    .mb(px(6.))
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border.alpha(0.7))
+                    .bg(panel_bg)
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(rows),
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// `/` 斜杠命令浮层：首页与贴底 Composer 共用。
+    pub(super) fn render_slash_popover(
+        &self,
+        weak: &WeakEntity<Self>,
+        candidates: &[CommandView],
+        hover: Hsla,
+        panel_bg: Hsla,
+        border: Hsla,
+        accent: Hsla,
+        subtitle: Hsla,
+    ) -> Option<AnyElement> {
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let rows = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, command)| {
+                let active = index == self.slash_highlight;
+                let weak = weak.clone();
+                let hint = command
+                    .input_hint
+                    .as_deref()
+                    .filter(|hint| !hint.is_empty())
+                    .map(|hint| hint.to_string());
+                let description = command.description.clone();
+                h_flex()
+                    .id(SharedString::from(format!("wb-slash-{index}")))
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(5.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .when(active, |this| this.bg(accent.alpha(0.10)))
+                    .hover(move |this| this.bg(hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.accept_slash(index, window, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .child(format!("/{}", command.name)),
+                    )
+                    .when_some(hint, |this, hint| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(subtitle.alpha(0.8))
+                                .child(hint),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(subtitle)
+                            .child(description),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        Some(
+            deferred(probe(
+                div()
+                    .id("wb-slash-popover")
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_full()
+                    .mb(px(6.))
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border.alpha(0.7))
+                    .bg(panel_bg)
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(rows),
+                "wb-slash-popover",
+            ))
+            .into_any_element(),
+        )
+    }
+
+    /// `@` / `/` 浮层里的 Esc、上下选择与 Enter：两个 Composer 共用。
+    pub(super) fn handle_composer_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        match key {
+                    "escape" => {
+                        if self.slash_open {
+                            let query = self.slash_query(cx).map(|(query, _)| query);
+                            self.slash_suppressed = query;
+                            self.slash_open = false;
+                            cx.notify();
+                            true
+                        } else if self.mention_open {
+                            let query = self.mention_query(cx).map(|(query, _)| query);
+                            self.mention_suppressed = query;
+                            self.mention_open = false;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    "up" => {
+                        if self.slash_open {
+                            self.slash_highlight = self.slash_highlight.saturating_sub(1);
+                            cx.notify();
+                            true
+                        } else if self.mention_open {
+                            self.mention_highlight = self.mention_highlight.saturating_sub(1);
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    "down" => {
+                        if self.slash_open {
+                            let count = self.slash_candidates(cx).len();
+                            if count > 0 {
+                                self.slash_highlight =
+                                    (self.slash_highlight + 1).min(count - 1);
+                            }
+                            cx.notify();
+                            true
+                        } else if self.mention_open {
+                            let count = self.mention_candidates(cx).len();
+                            if count > 0 {
+                                self.mention_highlight =
+                                    (self.mention_highlight + 1).min(count - 1);
+                            }
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    "enter" => false,
+                    _ => false,
+                }
+        }
+    }
+
 
 impl Drop for WorkbenchView {
     fn drop(&mut self) {
@@ -6211,7 +5985,7 @@ impl Render for WorkbenchView {
 }
 
 /// 居中空态：标题 + 一句说明 + 可选主按钮。
-fn centered_empty(
+pub(super) fn centered_empty(
     title: &'static str,
     description: &'static str,
     action: Option<(
@@ -6453,23 +6227,6 @@ mod tests {
 ///
 /// 胶囊宽度是布局动画的终点，必须提前量出来；宽度由 `w()` 显式给定，
 /// 文本在动画过程中被 `overflow_hidden` 裁掉。
-fn agent_pill_full_width(window: &Window, cx: &App, name: &str) -> Pixels {
-    let theme = cx.theme();
-    let run = TextRun {
-        len: name.len(),
-        font: font(theme.font_family.clone()),
-        color: theme.foreground,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let text_width = window
-        .text_system()
-        .shape_line(name.to_string().into(), px(13.), &[run], None)
-        .width();
-    // 左 6 + 图标 16 + 间距 6 + 文字 + 右 12 + 边框 2
-    px(6.) + px(16.) + px(6.) + text_width + px(12.) + px(2.)
-}
 
 #[cfg(test)]
 mod layout_tests {
