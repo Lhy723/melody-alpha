@@ -294,16 +294,16 @@ pub enum SettingsEntry {
 impl SettingsEntry {
     /// 静态入口（不含插件动态子页；单测用来校验分组与标题的完整性）。
     ///
-    /// `Workflows` 与 `McpServers` 暂不列入这里：命令面板的
-    /// `catalog_covers_every_settings_page` 测试把 `ALL` 固定为 10 个带命令的
-    /// 设置页；这两个页面的侧栏入口与页面已落地，命令面板入口留待后续补齐
-    /// （见 M16 / M21 决策）。
+    /// 顺序与侧栏分组一致：应用分组 10 项 + 数据与隐私分组 2 项，共 12 个
+    /// 带命令面板入口的设置页。
     #[cfg(test)]
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::Appearance,
         Self::Chat,
         Self::Agents,
+        Self::McpServers,
+        Self::Workflows,
         Self::Notifications,
         Self::LayoutAndTabs,
         Self::Shortcuts,
@@ -542,12 +542,9 @@ mod tests {
         ]
     }
 
-    /// 全部静态设置页：`ALL` 的 10 个带命令面板入口的页面 + 工作流页 + MCP 服务器页。
+    /// 全部静态设置页（`ALL` 已包含工作流页与 MCP 服务器页）。
     fn all_static_entries() -> Vec<SettingsEntry> {
-        let mut entries = SettingsEntry::ALL.to_vec();
-        entries.push(SettingsEntry::Workflows);
-        entries.push(SettingsEntry::McpServers);
-        entries
+        SettingsEntry::ALL.to_vec()
     }
 
     #[test]

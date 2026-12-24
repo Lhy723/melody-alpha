@@ -98,6 +98,8 @@ pub enum CommandId {
     OpenSettingsChat,
     /// 打开「设置 → Agent」。
     OpenSettingsAgents,
+    /// 打开「设置 → MCP 服务器」。
+    OpenSettingsMcpServers,
     /// 打开「设置 → 工作流」。
     OpenSettingsWorkflows,
     /// 打开「设置 → 通知」。
@@ -195,7 +197,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 30] = [
+pub static COMMANDS: [CommandItem; 31] = [
     CommandItem {
         id: CommandId::OpenWorkbench,
         title: Cow::Borrowed("工作台"),
@@ -325,6 +327,25 @@ pub static COMMANDS: [CommandItem; 30] = [
         subtitle: Cow::Borrowed("默认 Agent、探测开关与自定义 Agent"),
         category: CommandCategory::Navigation,
         keywords: &["agent", "智能体", "默认", "自定义", "命令", "探测", "禁用"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsMcpServers,
+        title: Cow::Borrowed("设置：MCP 服务器"),
+        subtitle: Cow::Borrowed("配置注入会话的 stdio / http / sse MCP 服务器"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "mcp",
+            "mcp server",
+            "mcp 服务器",
+            "服务器",
+            "stdio",
+            "http",
+            "sse",
+            "工具",
+            "tool",
+            "模型上下文",
+        ],
         shortcut: None,
     },
     CommandItem {
@@ -1145,6 +1166,7 @@ mod tests {
             CommandId::OpenSettingsAppearance,
             CommandId::OpenSettingsChat,
             CommandId::OpenSettingsAgents,
+            CommandId::OpenSettingsMcpServers,
             CommandId::OpenSettingsWorkflows,
             CommandId::OpenSettingsNotifications,
             CommandId::OpenSettingsLayout,
@@ -1173,12 +1195,12 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 30);
+        assert_eq!(COMMANDS.len(), 31);
     }
 
     #[test]
     fn catalog_covers_every_settings_page() {
-        // `⌘K` / `Ctrl+K` 必须能直接跳到全部 10 个设置页（侧栏分组里的每一项）。
+        // `⌘K` / `Ctrl+K` 必须能直接跳到全部 12 个设置页（侧栏分组里的每一项）。
         // 期望值逐一列出、并与 `SettingsEntry::ALL` 对账：新增设置页而忘了
         // 补命令时，这里会先失败。
         let expected = [
@@ -1186,6 +1208,8 @@ mod tests {
             (SettingsEntry::Appearance, "设置：外观"),
             (SettingsEntry::Chat, "设置：对话"),
             (SettingsEntry::Agents, "设置：Agent"),
+            (SettingsEntry::McpServers, "设置：MCP 服务器"),
+            (SettingsEntry::Workflows, "设置：工作流"),
             (SettingsEntry::Notifications, "设置：通知"),
             (SettingsEntry::LayoutAndTabs, "设置：布局与标签页"),
             (SettingsEntry::Shortcuts, "设置：快捷键"),
@@ -1216,8 +1240,8 @@ mod tests {
                 entry.title()
             );
         }
-        // 工作流页不在 `SettingsEntry::ALL` 里（`ALL` 固定为 10 个带命令的设置页），
-        // 但命令面板同样必须能直达「设置：工作流」。
+        // 工作流页与 MCP 服务器页已列入 `SettingsEntry::ALL`，这里再核对
+        // 工作流命令的文案、关键词与搜索排序。
         let workflows = &COMMANDS[index_of(CommandId::OpenSettingsWorkflows)];
         assert_eq!(workflows.title, "设置：工作流");
         assert_eq!(workflows.subtitle, "内置模板、自定义步骤与当前工作流");
@@ -1234,6 +1258,26 @@ mod tests {
         );
         assert!(filter_commands("工作流", &COMMANDS)
             .contains(&index_of(CommandId::OpenSettingsWorkflows)));
+
+        // MCP 服务器命令：文案、关键词与搜索排序。
+        let mcp = &COMMANDS[index_of(CommandId::OpenSettingsMcpServers)];
+        assert_eq!(mcp.title, "设置：MCP 服务器");
+        assert_eq!(mcp.subtitle, "配置注入会话的 stdio / http / sse MCP 服务器");
+        assert_eq!(mcp.category, CommandCategory::Navigation);
+        for keyword in ["mcp", "mcp server", "stdio", "sse", "服务器"] {
+            assert!(
+                mcp.keywords.contains(&keyword),
+                "MCP 服务器设置命令缺少关键词：{keyword}"
+            );
+        }
+        assert_eq!(
+            filter_commands("设置：MCP 服务器", &COMMANDS)
+                .first()
+                .copied(),
+            Some(index_of(CommandId::OpenSettingsMcpServers))
+        );
+        assert!(filter_commands("mcp", &COMMANDS)
+            .contains(&index_of(CommandId::OpenSettingsMcpServers)));
 
         // 两条新增命令的 id 必须真的接通（执行逻辑在 `shell/mod.rs`）。
         assert_eq!(
@@ -1397,6 +1441,7 @@ mod tests {
             CommandId::OpenSettingsAppearance,
             CommandId::OpenSettingsChat,
             CommandId::OpenSettingsAgents,
+            CommandId::OpenSettingsMcpServers,
             CommandId::OpenSettingsWorkflows,
             CommandId::OpenSettingsNotifications,
             CommandId::OpenSettingsLayout,
@@ -1405,7 +1450,7 @@ mod tests {
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
         ];
-        // 前十一项按目录顺序就是十一个设置页（同分 → 稳定排序保持目录顺序）。
+        // 前十二项按目录顺序就是十二个设置页（同分 → 稳定排序保持目录顺序）。
         let expected: Vec<usize> = settings_ids.iter().map(|id| index_of(id.clone())).collect();
         assert_eq!(&matched[..expected.len()], expected.as_slice());
     }
@@ -1493,7 +1538,7 @@ mod tests {
         let matched: Vec<CommandItem> = COMMANDS.to_vec();
         // 目录从「导航」开始：第一行前有一条分类标题。
         assert_eq!(rendered_row_index(&matched, 0), 1);
-        // 导航段现在有 17 条（工作台 + 新建会话 + 5 个 Kettu 页面 + 11 个设置页
+        // 导航段现在有 20 条（工作台 + 新建会话 + 5 个 Kettu 页面 + 12 个设置页
         // + 插件中心）：外观与视图的第一条前再插一条标题。
         let appearance = index_of(CommandId::ToggleWorkbenchTerminal);
         assert_eq!(rendered_row_index(&matched, appearance), appearance + 2);
