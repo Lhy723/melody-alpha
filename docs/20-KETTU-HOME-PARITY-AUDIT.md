@@ -2,7 +2,7 @@
 
 > 基准：用户提供的截图（我方 Workbench 对话页 / Kettu 新建会话主页）与只读参考检出 `/tmp/kettu-ref`。
 > 目标：给出 Kettu 主页与侧栏的组件清单、全量动效参数、以及与我方 `melody-app` GPUI 实现的逐项映射。
-> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `aa9f517`，M2–M24），只记录已合入 `main` 的行为，并列出仍未落地的差距。
+> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `7dbb2f7`，M2–M25），只记录已合入 `main` 的行为，并列出仍未落地的差距。
 
 ## 0. 结论摘要
 
@@ -99,7 +99,7 @@
 
 ## 4. 与我方 GPUI 组件的映射
 
-> 本节行号为 M1 调研时的基线；M2–M24 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，外部会话导入在 `shell/workbench/import.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，MCP 服务器设置在 `settings/mcp_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
+> 本节行号为 M1 调研时的基线；M2–M25 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，外部会话导入在 `shell/workbench/import.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，MCP 服务器设置在 `settings/mcp_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
 
 ### 4.1 已存在、可直接复用（无需新建基础组件）
 
@@ -186,9 +186,9 @@
 4. GPUI 无原生 CSS `blur` / `clip-path` 插值，A8/A9 以 `opacity + translate + scale` 近似是否满足预期？
    - **决策**：接受近似；`motion.rs` 以 `animated_popover`（±4px + 淡入）等原语表达。
 
-## 7. 最终实现状态（`main` @ `aa9f517`）
+## 7. 最终实现状态（`main` @ `7dbb2f7`）
 
-本节只记录已合入 `main` 的行为与代码事实；M2–M24、侧栏导航行修复、只读数据库迁移竞态修复与引擎启动重试均已合入，§7.3 列出仍未落地的差距。
+本节只记录已合入 `main` 的行为与代码事实；M2–M25、侧栏导航行修复、只读数据库迁移竞态修复与引擎启动重试均已合入，§7.3 列出仍未落地的差距。
 
 ### 7.1 已合入提交
 
@@ -217,6 +217,7 @@
 | `1b7e72b`（合并 `9f45118`，含 `65480d8`、`dbf75d5`） | M24 引擎运行中插话与原生分叉 | `crates/melody-engine/src/engine.rs`、`types.rs`、`bin/fake_agent.rs`、`tests/engine_flow.rs` |
 | `aa9f517` | 工作台处理插话 / 分叉结果通知 | `crates/melody-app/src/shell/workbench/view.rs` |
 | `9022b62` | 引擎启动数据库打开 / 迁移重试 | `crates/melody-engine/src/runtime.rs`、`crates/melody-app/src/shell/workbench/view.rs` |
+| `12eff55`（合并 `7dbb2f7`） | M25 队列「立即引导」与顶栏「原生分叉」 | `crates/melody-app/src/shell/workbench/view.rs` |
 
 M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
@@ -291,14 +292,14 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 工作流编排（主页「工作流」档位） | 已合入 | 首页工作流发起卡（选择器 + 步骤蓝图 + 人工确认徽标 + 开始运行）+ 顺序执行状态机 + 人工确认闸门 + 对话区进度条（继续 / 停止 / 关闭）；定义保存在 `config.json`，M16 起可在「设置 → 工作流」创建 / 编辑 / 删除 / 恢复内置模板 / 设为当前（首页无内联步骤编辑器；M20 起命令面板提供「设置：工作流」入口）；步骤 `agent_preset` 仅首条提示词生效（M10 / M16 / M20，§7.2.9 / §7.2.14 / §7.2.18） |
 | MCP 服务器（设置页 + 引擎注入） | 已合入 | 「设置 → MCP 服务器」可增删改与启停 stdio / http / sse 服务器（最多 64 个，`melody` 保留给插件桥）；启用的条目经 `EngineCmd::SetMcpServers` 推给引擎，随 ACP `session/new` 与插件桥一起注入；无 OAuth 一键授权 / 连接测试 / 批量导入，改动只对新会话生效（M21 / M23，§7.2.19） |
 | 外部 Agent 会话导入 | 已合入 | 工作台顶栏 / 侧栏「导入会话」打开右侧 420px 面板，后台扫描本机 26 个解析器的历史（单次最多 200 文件、每条最多 2,000 条消息），按 Agent 筛选、单选导入到当前活动工作区并按 `external_path` 去重；无消息预览 / 编辑、多选或增量同步（M22，§7.2.20） |
-| 运行中插话 / 原生分叉 | 部分合入 | 引擎与 ACP 层已实现 `SteerPrompt` / `ForkSession` 及三级分叉降级（原生 `session/fork` → 复制 transcript + `session/load` → 新会话 + 摘要种子）与并发保护；工作台只处理 `SteerOutcome` / `ForkOutcome` 通知，尚无 UI 触发入口（现有「分叉」按钮仍是本地数据库历史复制）（M24 / `aa9f517`，§7.2.21） |
+| 运行中插话 / 原生分叉 | 已合入 | 引擎与 ACP 层实现 `SteerPrompt` / `ForkSession` 及三级分叉降级（原生 `session/fork` → 复制 transcript + `session/load` → 新会话 + 摘要种子）与并发保护；M25 起主顶栏提供「原生分叉」按钮（会话已保存、空闲、引擎可用且无在途分叉时可用，等待时显示「分叉中…」），排队卡片为运行中 / 等待审批、队列未暂停、不带附件的条目提供「立即引导」；结果以对话流中文通知如实回报：`Delivered` / `Queued` 摘掉本地排队项，`NotRunning` / 失败保留队列，分叉成功提示方法与新会话 id 但不自动打开新会话，失败提示可改用消息块「分叉」复制本地历史（M24 / `aa9f517` / M25 `12eff55`，§7.2.21 / §7.2.23） |
 
 #### 7.2.5 提示词队列与文件拖放（最终状态）
 
 - **界面侧提示词队列（`crates/melody-app/src/shell/workbench/view.rs`）**：
-  - 状态：`queued: HashMap<String, VecDeque<QueuedPrompt>>`（每条含自增 `id`、文本与入队时摘下的附件芯片）、`queued_paused: HashSet<String>`、`queue_seq`。队列按会话保存在内存中，重启不保留。
+  - 状态：`queued: HashMap<String, VecDeque<QueuedPrompt>>`（每条含自增 `id`、文本与入队时摘下的附件芯片）、`queued_paused: HashSet<String>`、`queue_seq`；M25 新增 `pending_steer: HashMap<String, u64>`（会话 → 在途插话的排队消息 id）。队列按会话保存在内存中，重启不保留。
   - 入队：`send_prompt` 在会话状态为 `Running` / `WaitingApproval` 时不再丢弃 Enter，而是把文本与当前附件入队、清空输入、不向对话流追加用户消息（不产生幻影用户消息）。
-  - 卡片：`render_queued_prompts` 在贴底 Composer 上方渲染 `wb-queue`——标题行 `排队 · N 条` + 提示（正常态「本轮结束后自动发送」；暂停态「已暂停 · 点「继续发送」接着跑」+「继续发送」按钮）+「清空」；每条卡片显示时钟图标、截断文本、附件数量与单条 `×` 删除。卡片入场走 `motion::animated_queue_card`（340ms `ease_out_quint`，10px 上浮 + 12px 内缩，90ms 错峰，仅前 4 张做动画）。
+  - 卡片：`render_queued_prompts` 在贴底 Composer 上方渲染 `wb-queue`——标题行 `排队 · N 条` + 提示（正常态「本轮结束后自动发送」；暂停态「已暂停 · 点「继续发送」接着跑」+「继续发送」按钮）+「清空」；每条卡片显示时钟图标、截断文本、附件数量（有附件时）与单条 `×` 删除，运行中 / 等待审批且队列未暂停、引擎可用、该会话无在途插话且该条不带附件时行尾还显示「立即引导」（`wb-queue-steer-<id>`，详见 §7.2.23）。卡片入场走 `motion::animated_queue_card`（340ms `ease_out_quint`，10px 上浮 + 12px 内缩，90ms 错峰，仅前 4 张做动画）。
   - 派发与暂停：正常回合结束的 `Status Idle` 触发 `dispatch_next_queued` 发送队首（`dispatch_prompt` 与直发共用同一份，附件随消息带走）；`Status Error` 或用户 Stop（`cancel_turn`）会暂停队列，等用户点「继续发送」（`resume_queued`）；派发失败（引擎 / 会话 / 工作区不在）把消息放回队首并重新暂停，不静默丢消息。
   - 没有 Kettu 的发送键长按 450ms「立即发送 / 排队」菜单。
 - **引擎侧握手队列（`crates/melody-engine/src/engine.rs`）**：每个会话槽仍持有 FIFO `pending_prompts: VecDeque<PendingPrompt>`。`send_prompt` / `send_prompt_with_resources` / `send_prompt_with_parts` 统一经 `queue_prompt` 入队：提示先入队再 `ensure_started` 懒启动 Agent；`pump` 在 Agent 就绪（`on_ready`）、回合结束（`on_prompt_done`）、回合失败恢复（`on_prompt_failed`）或补发选项完成（`OptionApplied`）后按队首顺序逐条派发，同一时刻只跑一个回合；启动失败（`fail`）清空队列。回合运行中若仍有入队请求，引擎回 `Notice`「当前回合仍在运行，请先停止或等待结束。」（界面侧队列在 Running 时已先拦截，不会走到这条）。
@@ -412,7 +413,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
 - **消息块携带数据库 id**：`Block::User` 与 `AssistantBlock` 新增 `message_id: Option<String>`（历史重建时填数据库消息 id，实时块为 `None`）；`ChatState::message_id_at` 取块对应消息 id，`live_fork_anchor` 返回「最后一个已落库历史消息 id + 锚点之后的实时消息数」（`ea0421f` 修复：不再用消息序号，避免长会话 / 未落库实时块少复制）。
 - **分叉（`fork_session_at_block` / `handoff::fork_session`）**：
-  - 入口：用户消息悬停显示分叉图标（`wb-fork-<index>`），助手消息悬停显示「分叉」文本；点击调用 `fork_session_at_block(index)`。
+  - 入口：用户消息悬停显示分叉图标（`wb-fork-<index>`），助手消息悬停显示「分叉」文本；点击调用 `fork_session_at_block(index)`。这是本地数据库历史复制；主顶栏另有 M25「原生分叉」按钮走 Agent `session/fork`，见 §7.2.23。
   - 截断点：历史块按 `ForkPoint::MessageId`（`MessageRepo::list_through`，最多 500 条）；实时块按 `ForkPoint::LiveAfter { anchor, live }`（锚点前历史 + 锚点后前 `live` 条实时消息；数据库不足 `live` 条说明被点实时块尚未落库，返回「这条消息尚未保存，稍后再分叉」，不建空壳会话）；长会话取最近 500 条历史而不是最老 500 条。
   - 新会话：同工作区、同 Agent，标题加「 · 分叉」（空标题为「分叉会话」），沿用 `model` / `reasoning_effort` / `mode`；不继承 `acp_session_id`，不写 `parent_session_id`（避免被当成委托子会话从侧栏消失）；复制消息保留正文 / 思考 / 工具卡 / 内联 diff / UI 渲染 / 输入输出与缓存 token / `created_at`，换新消息 id 与归属会话；消息复制失败时删除刚建的会话。
   - 错误：草稿会话提示「当前会话尚未保存，先发送一条消息再分叉」；存储不可用 / 找不到会话 / 对话流未加载 / 数据库打开失败都在当前对话流给出中文提示（`report_session_error`）。
@@ -496,13 +497,28 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - `fork`：先尝试 `session/fork`（成功为 `ForkMethod::Native`）；方法不存在时降级：有 `external_path` 且文件存在则复制 transcript 到新会话目录并 `session/load`（`LoadedCopy`），加载失败继续降级为 `session/new` + 摘要种子（`NewSessionWithSeed`，`auto_seed` 时立刻发送种子）。
 - **引擎结果类型（`melody-engine/src/types.rs`）**：`SteerResult::{Delivered { request_id }, Queued { position }, NotRunning}`；`ForkMethod::{Native, LoadedCopy, NewSessionWithSeed}`（`as_str` / `label`：原生 Fork / 复制历史后加载 / 新会话 + 摘要种子）；`ForkResult { session_id, method, seed_prompt }`。
 - **并发保护（`engine.rs`）**：槽位新增 `fork_pending`；分叉进行中暂缓 `pump` 与新 prompt（入队等待）、拒绝并发分叉与 `set_*` 选项修改（回 `OptionApplied` 错误「会话正在分叉，请稍候。」）、拒绝 `SteerPrompt`；`ForkDone` 成功后 `detach_client` 摘掉源会话客户端（撤销桥 token、停流、置空闲），下一次发消息按原 `acp_session_id` 重新续接，再 `resume_pending` 下发积压 prompt；失败时清 `fork_pending` 并回错误。
-- **工作台通知（`aa9f517`，`workbench/view.rs`）**：`EngineEvent::SteerOutcome` 在当前对话流给出中文通知——`Delivered`「已插话，Agent 会在当前回合处理」、`Queued { position }`「已排队（第 N 位），将在当前回合结束后处理」、`NotRunning` / `None`「当前没有运行中的回合，未发送插话」、错误「插话失败：…」；`ForkOutcome` 给出「已分叉会话（原生 Fork / 复制历史后加载 / 新会话 + 摘要种子）」「分叉失败：…」或「分叉未返回结果」。
-- **边界**：工作台尚无触发 `SteerPrompt` / `ForkSession` 的 UI 入口（现有消息块悬停「分叉」仍是本地数据库历史复制，见 §7.2.15）；分叉只在会话空闲时允许，运行中插话是否真正投递给模型取决于 Agent 是否支持并发 prompt（不支持时排队）。
+- **工作台通知（`aa9f517`，`workbench/view.rs`）**：`EngineEvent::SteerOutcome` 在当前对话流给出中文通知——`Delivered`「已插话，Agent 会在当前回合处理」、`Queued { position }`「已排队（第 N 位），将在当前回合结束后处理」、`NotRunning` / `None`「当前没有运行中的回合，未发送插话」、错误「插话失败：…」；`ForkOutcome` 给出「已分叉会话（原生 Fork / 复制历史后加载 / 新会话 + 摘要种子）」「分叉失败：…」或「分叉未返回结果」（M25 起成功通知追加新会话 id 与种子提示词未发送说明，失败通知指向消息块「分叉」本地历史回退，见 §7.2.23）。
+- **边界**：引擎与 ACP 层的并发保护与三级降级成立；工作台 UI 入口由 M25 接入（顶栏「原生分叉」与排队卡片「立即引导」，见 §7.2.23）。分叉只在会话空闲时允许；运行中插话是否真正投递给模型取决于 Agent 是否支持并发 prompt（不支持时由引擎排队）。
 
 #### 7.2.22 引擎启动数据库重试（`9022b62`，`melody-engine/src/runtime.rs`、`workbench/view.rs`）
 
 - **问题**：Release 启动时 UI 侧只读用量查询与引擎线程的 `open_db` / `migrate` 重叠，SQLite WAL / 迁移在极短时间窗内可能返回 busy，导致引擎线程因一次瞬时锁冲突直接退出、Agent 目录为空。
 - **修复**：`open_db` 对 `Db::open` + `migrate` 最多重试 5 次（每次失败间隔 100ms），全部失败才返回最后一次错误；工作台收到空 `session_id` 的 `EngineEvent::Error` 时额外 `tracing::warn!` 记录「引擎启动失败」。
+
+#### 7.2.23 M25 队列「立即引导」与顶栏「原生分叉」（`12eff55`，合并 `7dbb2f7`；`workbench/view.rs`）
+
+- **状态**：`WorkbenchView` 新增 `pending_steer: HashMap<String, u64>`（会话 → 在途插话的排队消息 id，同会话一次只允许一条在途）与 `pending_fork: HashSet<String>`（该会话原生分叉进行中）；测试构建另有 `sent_commands` 记录下发的 `EngineCmd`（`send_engine` 统一发送与记录）。
+- **顶栏「原生分叉」按钮（`wb-header-native-fork`）**：
+  - 位置：主顶栏「交接」下拉与「在新 Worktree 中新建会话」之间（首页态主顶栏隐藏，入口随主顶栏一起不显示）；Split 图标 + 标签「原生分叉」（在途时改「分叉中…」），Tooltip「原生分叉（Agent session/fork，不支持时由引擎降级并如实回报）」。
+  - 可用条件：活动会话存在且已保存（不是草稿）、引擎可用、当前会话没有 `Running` / `WaitingApproval` 回合（`session_is_running` 同时检查 `chats` 与 `statuses`）、且不在 `pending_fork` 中；不满足时按钮禁用。
+  - `fork_session_native` 守卫：无活动会话提示「没有可分叉的会话」；引擎不可用「引擎不可用，无法原生分叉」；草稿会话「当前会话尚未保存，先发送一条消息再分叉」；已在途直接忽略；回合运行中 / 等待审批「当前回合仍在运行，请先停止或等待结束后再分叉」。通过后记入 `pending_fork` 并下发 `EngineCmd::ForkSession { session_id, external_path: None, seed: None, auto_seed: false }`（固定不带外部 transcript 与 seed）。
+  - `ForkOutcome` 处理：先 `pending_fork.remove`；错误提示「分叉失败：{error}（可用消息上的「分叉」复制本地历史）」；成功提示「已分叉会话（{method.label()}）· 新会话 {result.session_id}」，`seed_prompt.is_some()` 时追加「；种子提示词未发送」；无结果无错误提示「分叉未返回结果」。只写入当前对话流的 Notice，不自动 `reload` / 切换 / 打开新会话。消息块悬停「分叉」（本地数据库历史复制，§7.2.15）保持可用作为回退。
+- **排队卡片「立即引导」（`wb-queue-steer-<id>`）**：
+  - 显示条件：`engine_ready && running && !paused && !pending_steer && row.attachments == 0`——引擎可用、会话正在运行或等待审批、队列未暂停、该会话当前没有在途插话、该条排队消息不带附件；显示为卡片行尾的「立即引导」文本操作（主色 11px 文字、悬停背景高亮、左键按下触发）。
+  - `steer_queued(session_id, id)`：该会话已有 `pending_steer`、找不到对应排队项、该条带文件或图片、引擎不可用时直接返回；否则记入 `pending_steer(session_id, id)` 并下发 `EngineCmd::SteerPrompt { session_id, text }`。
+  - `SteerOutcome` 处理：先取出 `pending_steer`；无错误且结果为 `Delivered` / `Queued` 时视为引擎已接管，按原中文提示（「已插话，Agent 会在当前回合处理」/「已排队（第 N 位），将在当前回合结束后处理」）并经 `remove_queued_entry` 从本地队列摘掉该条（队列空了顺带清掉暂停标记），避免回合结束被普通派发重复发送；`NotRunning` 时提示「当前没有运行中的回合，未发送插话」、保留排队项，若队列未暂停则立即 `dispatch_next_queued` 按原有排队行为派发；错误时提示「插话失败：{error}」并保留排队项；无结果且无错误时也提示「当前没有运行中的回合，未发送插话」但不触发立即派发。
+- **限制**：原生分叉只在会话已保存、空闲（非运行中 / 等待审批）、引擎可用且无在途分叉时可用，成功后只提示方法与新会话 id、不自动打开新分叉会话，入口不提供 `external_path` / `seed` / `auto_seed`；「立即引导」只在运行中 / 等待审批且队列未暂停时出现，带附件的排队消息没有该入口（`SteerPrompt` 只携带文本，避免静默丢附件），同会话一次一条在途；Composer 上仍没有独立的运行中插话按钮。
+- **测试**：`workbench/view.rs` 新增 `queued_prompt_steer_button_dispatches_and_handles_outcomes`（点击下发 `SteerPrompt`、在途标记、`Delivered` / `Queued` 摘队列、`NotRunning` / 失败保留队列与对应提示、带附件条目不显示「立即引导」）与 `native_fork_button_dispatches_and_surfaces_outcome`（点击下发 `ForkSession`、`pending_fork` 标记、原生 / 降级成功提示与种子未发送说明、失败提示含本地历史回退、运行中拒绝且不下发）。
 
 ### 7.3 仍未落地的差距（最终状态）
 
@@ -524,7 +540,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 命令面板工作流 / MCP 入口 | 已做（M20 / M23）；`SettingsEntry::ALL` 已扩为 12 项，命令面板 31 条内置命令覆盖 12 个设置子页与 5 个 Kettu 原生页面；没有用户自定义命令或最近使用列表 |
 | MCP 服务器 | 设置页可增删改与启停 stdio / http / sse 服务器（最多 64 个，`melody` 保留给插件桥），启用的条目随新会话注入 `session/new`；没有 OAuth 一键授权、连接测试 / 工具列表探测、JSON 批量导入或凭据管理；改动只对新会话生效 |
 | 外部 Agent 会话导入 | 右侧面板扫描本机 26 个解析器的历史（单次最多 200 个文件、每条最多 2,000 条消息），单选导入到当前活动工作区并按源文件路径去重；没有消息预览 / 编辑、多选或批量导入，不能重复导入或增量同步，也不写回源 Agent |
-| 运行中插话 / 原生分叉 | 引擎与 ACP 层已实现 `SteerPrompt` / `ForkSession` 及三级分叉降级与并发保护，工作台只处理 `SteerOutcome` / `ForkOutcome` 通知；尚无 UI 触发入口（现有「分叉」按钮仍是本地数据库历史复制）；分叉只在会话空闲时允许，运行中插话是否真正投递给模型取决于 Agent 是否支持并发 prompt（不支持时排队） |
+| 运行中插话 / 原生分叉 | 引擎与 ACP 层 + 工作台入口（M25）均已接入：主顶栏「原生分叉」按钮、排队卡片「立即引导」；仍未做：原生分叉成功后不自动打开新分叉会话、分叉入口固定不带 `external_path` / `seed` / `auto_seed`、Composer 无独立运行中插话按钮、带附件的排队消息不能「立即引导」、同会话一次只允许一条在途插话；分叉只在会话空闲时允许，运行中插话是否真正投递给模型取决于 Agent 是否支持并发 prompt（不支持时由引擎排队） |
 | 用量套餐额度 / 跨设备汇总 | 不展示；仅本地 `token_usage` 表（UTC 日桶）；侧栏徽标只显示累计 token 总量 |
 | 队列持久化 / 长按「立即发送 / 排队」 | 队列按会话保存在内存中，重启不保留；无长按菜单 |
 | 侧栏会话行 Undo / 退出淡出 / 拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲已做 |
@@ -535,7 +551,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
 ### 7.4 验收说明
 
-- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `aa9f517` 的实际代码（`command_palette.rs`、`settings/mcp_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`settings/workflows_page.rs`、`workbench/import.rs`、`workbench/store.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`agents-acp/src/history.rs`、`agents-acp/src/parsers/mod.rs`、`melody-engine/src/bin/fake_agent.rs`、`melody-engine/src/engine.rs`、`melody-engine/src/runtime.rs`、`melody-engine/src/types.rs`、`motion.rs`）核对。
+- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `7dbb2f7` 的实际代码（`command_palette.rs`、`settings/mcp_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`settings/workflows_page.rs`、`workbench/import.rs`、`workbench/store.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`agents-acp/src/history.rs`、`agents-acp/src/parsers/mod.rs`、`melody-engine/src/bin/fake_agent.rs`、`melody-engine/src/engine.rs`、`melody-engine/src/runtime.rs`、`melody-engine/src/types.rs`、`motion.rs`）核对。
 - 已合入代码自带的测试覆盖：
   - `workbench/workflow.rs`：`start_sends_first_step_and_advances_on_turn_finished`、`approval_gate_pauses_and_continue_resumes`、`approval_gate_on_last_step_completes_after_continue`、`cancel_marks_current_step_cancelled_and_reports_running_turn`、`fail_marks_current_step_failed_and_is_sticky`、`empty_workflow_does_not_start`、`agent_preset_is_carried_into_send_action`；
   - `workbench/view.rs`：`workflow_launch_card_starts_and_advances_through_approval_gate`、`workflow_stop_cancels_and_engine_error_marks_failed`、`full_access_modes_are_alert_and_skipped_by_shift_tab`、`home_leaving_transition_holds_home_then_switches_to_chat`、`header_exposes_harness_toggle_and_refresh`、`harness_button_opens_right_panel_and_composer_drops_agent_picker`、`harness_panel_opens_without_workspace`、`launch_session_with_agent_and_prompt_sets_preset_and_sends`、`launch_with_draft_in_bottom_composer_reports_sent_and_records_run`、`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`、`send_prompt_while_running_enqueues_instead_of_dropping`、`home_renders_with_motion_enabled_and_active_window`、`queued_prompt_dispatches_on_status_idle_and_pauses_on_error`、`home_hides_session_header_and_terminal_drawer_until_messages_exist`、`home_pickup_lists_real_sessions_and_folds_to_zero`、`home_drop_overlay_appears_on_drag_and_attaches_dropped_files`、`queued_prompt_card_renders_above_composer_and_removes`；
@@ -549,7 +565,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - `settings/mod.rs`：`every_entry_has_unique_title_and_key`、`workflows_entry_is_listed_and_searchable`、`no_entry_is_left_as_a_placeholder`；
   - `workbench/handoff.rs`：`fork_session_copies_messages_through_anchor`、`fork_session_live_after_copies_anchor_and_first_live_messages`、`fork_session_live_after_reports_unpersisted_live_block`、`fork_session_live_after_long_session_uses_recent_tail`、`fork_session_reports_missing_anchor_and_empty_source`、`handoff_prompt_keeps_recent_lines_and_truncates_long_text`、`handoff_title_handles_blank`、`next_worktree_target_skips_taken_branches_and_existing_paths`、`is_git_workspace_checks_dot_git`；
   - `workbench/chat.rs`：`history_records_message_ids_and_ordinals`；
-  - `workbench/view.rs`：`fork_session_at_message_copies_history_and_opens_new_session`、`fork_session_reports_unpersisted_live_block`、`fork_session_long_session_uses_recent_tail`、`fork_session_reports_error_when_store_unavailable`、`handoff_to_agent_creates_session_with_context_prompt`、`handoff_without_conversation_reports_error`、`new_session_in_new_worktree_rejects_non_git_workspace`、`worktree_result_waits_for_directory_and_clears_on_error`、`new_session_in_new_worktree_creates_worktree_and_session`；
+  - `workbench/view.rs`：`fork_session_at_message_copies_history_and_opens_new_session`、`fork_session_reports_unpersisted_live_block`、`fork_session_long_session_uses_recent_tail`、`fork_session_reports_error_when_store_unavailable`、`handoff_to_agent_creates_session_with_context_prompt`、`handoff_without_conversation_reports_error`、`new_session_in_new_worktree_rejects_non_git_workspace`、`worktree_result_waits_for_directory_and_clears_on_error`、`new_session_in_new_worktree_creates_worktree_and_session`、`queued_prompt_steer_button_dispatches_and_handles_outcomes`、`native_fork_button_dispatches_and_surfaces_outcome`；
   - `shell/artifacts_preview.rs`：`classification_covers_text_markdown_code_and_images`、`classification_reports_size_caps_per_kind`、`relative_paths_must_stay_inside_the_workspace`、`text_preview_reads_real_content`、`text_preview_truncates_at_cap_on_char_boundary`、`binary_and_unknown_files_are_reported_honestly`、`images_require_matching_signature`、`oversized_images_are_not_read`、`missing_and_unsafe_paths_return_errors`；
   - `shell/pages.rs`（M18 新增）：`session_board_maps_workspaces_statuses_and_order`、`session_board_is_capped_and_status_labels_are_chinese`、`board_session_is_plain_data`；
   - `shell/mod.rs`：`session_board_snapshot_reads_real_db_and_live_statuses`；
