@@ -2,7 +2,7 @@
 
 > 基准：用户提供的截图（我方 Workbench 对话页 / Kettu 新建会话主页）与只读参考检出 `/tmp/kettu-ref`。
 > 目标：给出 Kettu 主页与侧栏的组件清单、全量动效参数、以及与我方 `melody-app` GPUI 实现的逐项映射。
-> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `fdb8cee`），只记录已合入 `main` 的行为，并列出仍未落地的差距。
+> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `19e65cd`，M2–M14），只记录已合入 `main` 的行为，并列出仍未落地的差距。
 
 ## 0. 结论摘要
 
@@ -99,7 +99,7 @@
 
 ## 4. 与我方 GPUI 组件的映射
 
-> 本节行号为 M1 调研时的基线；M2–M7 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`）。
+> 本节行号为 M1 调研时的基线；M2–M14 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
 
 ### 4.1 已存在、可直接复用（无需新建基础组件）
 
@@ -186,9 +186,9 @@
 4. GPUI 无原生 CSS `blur` / `clip-path` 插值，A8/A9 以 `opacity + translate + scale` 近似是否满足预期？
    - **决策**：接受近似；`motion.rs` 以 `animated_popover`（±4px + 淡入）等原语表达。
 
-## 7. 最终实现状态（`main` @ `fdb8cee`）
+## 7. 最终实现状态（`main` @ `19e65cd`）
 
-本节只记录已合入 `main` 的行为与代码事实；M2–M7 与侧栏导航行修复均已合入，§7.3 列出仍未落地的差距。
+本节只记录已合入 `main` 的行为与代码事实；M2–M14 与侧栏导航行修复均已合入，§7.3 列出仍未落地的差距。
 
 ### 7.1 已合入提交
 
@@ -201,6 +201,11 @@
 | `7ad505a`（合并 `2ce32c2`，含 `fe3393d`） | M5 首页打磨 | `crates/melody-app/src/motion.rs`、`shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`、`workbench/view.rs` |
 | `3787c9c`（合并 `fdb8cee`，含 `37c6955`、`0fb8994`） | M6 侧栏动效 | `crates/melody-app/src/shell/sidebar.rs` |
 | `b2ee920`（合并 `8a70d9e`） | M7 用量 / Bot 真实数据 | `crates/melody-app/src/shell/pages.rs`、`shell/mod.rs`、`crates/melody-core/src/config.rs` |
+| `c62637f`（合并 `9160683`） | M10 工作流 | `crates/melody-app/src/shell/workbench/workflow.rs`、`home.rs`、`home_composer.rs`、`view.rs`、`crates/melody-core/src/config.rs` |
+| `f564bb7`（合并 `416729a`，含 `891799a`） | M11 产物 / 定时任务 / Bot | `crates/melody-app/src/shell/pages.rs`、`shell/mod.rs`、`crates/melody-core/src/routines.rs`、`lib.rs` |
+| `c02b806`（合并 `3b953e5`） | M12 启动横幅竞态修复 | `crates/agents-acp/src/client.rs`、`crates/melody-engine/src/bin/fake_agent.rs` |
+| `cecbeb6`（合并 `e6ecb1d`，含 `a8bbeff`） | M13 首页动效细节与顶栏 Harness | `crates/melody-app/src/shell/workbench/home.rs`、`home_composer.rs`、`view.rs` |
+| `28e0ca6`（合并 `19e65cd`，含 `6ca56e2`） | M14 Bot 开场提示词 / 定时调度 / 用量徽标 | `crates/melody-app/src/shell/routines_scheduler.rs`、`shell/mod.rs`、`shell/pages.rs`、`shell/sidebar.rs`、`workbench/view.rs`、`crates/melody-core/src/config.rs`、`routines.rs` |
 
 M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
@@ -249,20 +254,20 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - 居中列：`问候语`（`HOME_GREETING = "你好，我是 Melody"`，28px、`MEDIUM`）→ `Agent 胶囊行`（列出已安装 Agent 的圆形图标；选中项展开为「图标 + 名字」，切换时宽度、底色、描边 160ms 插值，`reduce_motion` 或窗口失焦时直切）→ `输入卡`（14px 圆角，聚焦时主色描边；首条入场 160ms 淡入，`HomeState::enter` 只在切换草稿会话时推进代次，普通重绘不重播）→ `底栏` → 可选工作流说明。
   - 输入卡：`Textarea`（84px 高）+ 附件芯片行 + `@` 提及 / `/` 命令浮层（复用工作台既有浮层与键盘处理）+ 工具行：`+` 附件（系统文件选择器 `pick_attachments`）、权限 / 模式菜单（Agent 自报 `mode` 候选）、可选思考强度菜单（仅 Agent 上报 `thought_level` 时出现）、模型菜单（长列表带过滤）、圆形 `↑` 发送（空输入灰、有内容点亮主色）。
   - 底栏：「本机」胶囊（静态）、工作区下拉按钮（显示当前工作区名，含「添加本地仓库」与各工作区切换项，切换即新建会话）、分支按钮（当前 `context_panel` Git 快照归属当前工作区且有分支时显示，点击打开 Git 上下文页）、右侧「对话 / 工作流」段控（两段各 74px 宽，滑块 160ms `ease_out` 从另一档滑来；`reduce_motion` 瞬切）。
-- **档位**：`HomeMode::Chat`（默认）与 `HomeMode::Workflow`；切到「工作流」只显示说明「工作流编排即将接入：首条消息仍按对话发起」，发送行为不变，未接工作流编排。
-- **M3 合入时未做的 Kettu 项**：时段 / 首次 / 回归问候语轮换、`max(56px, 22vh - 8px)` 固定起点（当前整列垂直居中）、红色「完全访问」警示态与 `Shift+Tab` 循环、发送键长按 450ms「立即发送 / 排队」、`@`/`/` 外的「选择项目」独立菜单、首页退出过渡。其中 Pickup「继续会话」、StarLine、首页拖放覆盖层、隐藏会话头与终端条、焦点脉冲、选项胶囊形态、模型菜单开合过渡与错峰入场已由 M5 补齐（§7.2.6）；其余仍未做（§7.3）。
+- **档位**：`HomeMode::Chat`（默认）与 `HomeMode::Workflow`；M3 时切到「工作流」只显示说明「工作流编排即将接入：首条消息仍按对话发起」，发送行为不变，未接工作流编排（M10 已接入真实发起卡与顺序执行，见 §7.2.9）。
+- **M3 合入时未做的 Kettu 项**：时段 / 首次 / 回归问候语轮换、`max(56px, 22vh - 8px)` 固定起点（当前整列垂直居中）、红色「完全访问」警示态与 `Shift+Tab` 循环、发送键长按 450ms「立即发送 / 排队」、`@`/`/` 外的「选择项目」独立菜单、首页退出过渡。其中 Pickup「继续会话」、StarLine、首页拖放覆盖层、隐藏会话头与终端条、焦点脉冲、选项胶囊形态、模型菜单开合过渡与错峰入场已由 M5 补齐（§7.2.6）；问候语轮换、`22vh` 固定起点、完全访问红色、`Shift+Tab` 与首页离开过渡已由 M13 补齐（§7.2.12）；长按发送菜单与独立「选择项目」菜单仍未做（§7.3）。
 - **ASCII 字标**：首页不再使用 `ascii_wordmark.rs`（`workbench/mod.rs` 仍声明该模块，首页无调用）。
 
 #### 7.2.4 §5 清单逐项状态
 
 | 清单项（§5） | 状态 | 说明 |
 | --- | --- | --- |
-| 侧栏顶部主导航 6 项 | 部分合入 | 已合入 7 行导航（新建会话 + 真实快捷键键帽 `⌘⇧N` / `Ctrl+Shift+N`、总览、产物、定时任务、市场、用量、Bot）与当前路由高亮淡入；「用量」行暂无数字后缀；顺序 / 显隐自定义未做 |
+| 侧栏顶部主导航 6 项 | 部分合入 | 已合入 7 行导航（新建会话 + 真实快捷键键帽 `⌘⇧N` / `Ctrl+Shift+N`、总览、产物、定时任务、市场、用量、Bot）与当前路由高亮淡入；「用量」行 M14 起显示累计 token 徽标（万 / 亿，零用量隐藏）；顺序 / 显隐自定义未做 |
 | `Bot` / `项目` 分组、空态、行尾工具 120ms | 已合入 | 两个折叠分组与各自空态 / 数据已合入；折叠走 `FoldTransition` 320ms 高度 + 180ms 内容透明度（首次展开自 0 滑入、收起 inert、`reduce_motion` 瞬切）；分组标签悬停 120ms 提亮、箭头方向切换 200ms 淡入；行尾工具（新建会话快捷键、Bot 移除按钮）悬停 150ms 渐显、离开立即收起、隐藏不可点（M6，§7.2.7） |
 | 更新提示卡与账户行 | 部分合入 | 更新卡仅反映应用自身更新器真实状态（`1 个更新` + `vX 已可安装`），关闭持久化，「全部更新」进「设置 → 关于」；无聚合、详情弹层、撤销与自动隐藏。账户行已合入（首字母头像 + 可配置展示名 + 设备 / 设置按钮），底部单行填充只淡入淡出；无主机切换与连接状态点 |
-| 主页问候语 28/34px + 文案轮换 + 22vh 起点 | 部分合入 | 居中问候语「你好，我是 Melody」28px `MEDIUM` 与右侧 StarLine 有限爆开（560/680/620ms，装饰性）已合入；无时段 / 首次 / 回归轮换，无 22vh 固定起点（整列垂直居中），首页不播 ASCII 字标 |
-| Composer 三行结构 | 部分合入 | 已合入文本域、`+`、权限 / 模式菜单、可选思考强度、模型菜单（带过滤与开合过渡）、圆形 `↑` 发送（空灰 / 有内容点亮）、底栏「本机」/ 工作区下拉 / 分支 / 「对话 · 工作流」段控；未做红色「完全访问」警示态与 `Shift+Tab` 循环、长按发送 / 排队菜单、独立「选择项目」菜单 |
-| 主页 → 对话 180ms 过渡；侧栏 180ms 滑行填充 | 部分合入 | 侧栏 180ms `ease_out_expo` 滑行填充已合入（首次落位淡入、行间空隙停留、离开容器淡出、激活行让位，M6）；首页 → 对话离场过渡未做（发首条消息直接切对话流） |
+| 主页问候语 28/34px + 文案轮换 + 22vh 起点 | 已合入 | 问候语 28px / 34px `MEDIUM` 与右侧 StarLine 有限爆开已合入；M13 补齐时段（5–11 早上 / 12–17 下午 / 18–22 晚上 / 其余深夜）、首次 / 回归（≥7 天）/ 周一早上 / 周五下午 / 周末轮换与同 key 不重复上一句，起始位置改为 `max(56px, 22vh - 8px)`（`padding-bottom: 32px`），首页不播 ASCII 字标（§7.2.12） |
+| Composer 三行结构 | 已合入 | 文本域、`+`、权限 / 模式菜单、可选思考强度、模型菜单（带过滤与开合过渡）、圆形 `↑` 发送（空灰 / 有内容点亮）、底栏「本机」/ 工作区下拉 / 分支 / 「对话 · 工作流」段控；M13 补齐完全访问警示红（按钮与菜单项）与 `Shift+Tab` 模式循环（跳过完全访问）；长按发送 / 排队菜单与独立「选择项目」菜单仍未做（§7.2.12） |
+| 主页 → 对话 180ms 过渡；侧栏 180ms 滑行填充 | 已合入 | 侧栏 180ms `ease_out_expo` 滑行填充已合入（M6）；首页 → 对话 180ms 离开过渡已合入（标题上移 8px 淡出、胶囊下移 8px 淡出，过渡结束后切对话流，`reduce_motion` 直接切走，M13，§7.2.12） |
 | 分组折叠 320ms `--ease-fold` + 180ms 内容淡出 | 已合入 | `FoldTransition` 320ms 高度 + 180ms 内容透明度，高度由 `on_children_prepainted` 实测；首次从收起态展开自 0 滑到实测高度，首帧即展开直接落位，完全展开且静止交还自然高度；收起期间 occlude + 捕获阶段截断鼠标按下 + 按钮禁用（M6，§7.2.7） |
 | Pickup「继续会话」列表 | 已合入 | 真实最近会话（跨工作区按 `updated_at` 倒序、排除当前、最多 5 条）+ Agent 图标 / 标题 / 真实状态 / 项目名 + 点击恢复；折叠 320ms 高度 + 180ms 内容透明度；入场 120ms 延迟 + 320ms `ease_standard` 自上方 6px 落位；无真实会话时不显示（M5，§7.2.6） |
 | Composer 菜单 morph / 菜单滑行填充 / 勾选 pop / 模型权限切换浮现 | 部分合入 | 模型菜单自定义开合（160ms `PresenceTransition` 淡入 + 6px 落位 + 宽度 94%→100%，关闭保留到渐出播完再卸载）与菜单项 18ms 错峰已合入；选项胶囊切换 200ms `ease_out_quint` 淡入 + 3px 上浮已合入（按模型 / 模式 / 思考强度独立代次）；模式 / 思考强度菜单仍用 gpui-component `PopupMenu`（开合 morph 由组件负责）；菜单内滑行填充与勾选 pop 未做 |
@@ -271,7 +276,8 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 侧栏顶栏工具与 `⌘K` | 已合入 | 折叠 / 展开、后退、前进、图钉、搜索（命令面板）、新建会话按钮与 Tooltip 键位均已合入 |
 | 连接中状态点闪烁 / 状态文字微光 | 未做（按约束） | 不做常驻循环以保空闲 CPU 0.0%；`pulse_opacity` / `animated_attention_pulse` 提供有限一轮替代；状态点本身未接 |
 | StarLine / onboarding 入场 / 排队消息扇出 | 部分合入 | StarLine 有限爆开已合入（星标 560ms / 粒子 680ms 按 18ms 错峰 / 光环 620ms，`reduce_motion` 静态，纯装饰）；排队消息卡片扇出已合入（340ms `ease_out_quint` + 90ms 错峰，前 4 张动画，M5）；onboarding 入场（A5/A6）未做 |
-| 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；用量页读本地 `token_usage` 表真实聚合（今日 / 最近 7 天 / 累计 + Top Agent / 模型，空表空态、错误态、刷新，M7）；Bot 可绑定 Agent 预设并启动会话（开场提示词未接，M7）；定时任务、产物仍为明确中文空状态；跨主机未做 |
+| 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；用量页读本地 `token_usage` 表真实聚合（今日 / 最近 7 天 / 累计 + Top Agent / 模型，空表空态、错误态、刷新，M7），侧栏用量行显示本地累计 token 徽标（M14）；产物页真实扫描活动工作区最近修改的文件（M11）；定时任务持久化到 `routines.json` 并由 30 秒低频调度器到期启动会话（M11 / M14）；Bot 可绑定 Agent 预设与开场提示词并启动会话（M7 / M14）；跨主机未做 |
+| 工作流编排（主页「工作流」档位） | 已合入 | 首页工作流发起卡（选择器 + 步骤蓝图 + 人工确认徽标 + 开始运行）+ 顺序执行状态机 + 人工确认闸门 + 对话区进度条（继续 / 停止 / 关闭）；定义保存在 `config.json`（无内联步骤编辑器），步骤 `agent_preset` 仅首条提示词生效（M10，§7.2.9） |
 
 #### 7.2.5 提示词队列与文件拖放（最终状态）
 
@@ -295,7 +301,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 - **模型菜单开合（`view.rs` `render_model_menu`）**：自定义 `Popover` + `PresenceTransition`（160ms）——打开时面板淡入、自上方 6px 落位、宽度由 94% 展开到 100%，菜单项按 18ms 错峰入场；关闭时保留到渐出播完再卸载；打开时清空过滤并聚焦过滤框（长列表）。首页与贴底 Composer 共用这一份。
 - **排队卡片**：见 §7.2.5。
 - **首页态隐藏会话头与终端条（`view.rs`）**：`home_view_active()` 等价于当前会话满足 `is_new_conversation`；`Render` 仅在非首页时渲染 `render_main_header` 与 `render_terminal_drawer`，会话有内容后自动恢复，不额外存开关状态。
-- **仍未做**：首页 → 对话离场过渡、问候语时段 / 首次 / 回归轮换、`22vh` 固定起点、红色「完全访问」警示态与 `Shift+Tab` 循环、发送键长按 450ms 菜单、独立「选择项目」菜单（见 §7.3）。
+- **仍未做（M5 时）**：首页 → 对话离场过渡、问候语时段 / 首次 / 回归轮换、`22vh` 固定起点、红色「完全访问」警示态与 `Shift+Tab` 循环、发送键长按 450ms 菜单、独立「选择项目」菜单（见 §7.3）。其中首页离开过渡、问候语轮换、`22vh` 固定起点、完全访问红色与 `Shift+Tab` 已由 M13 补齐（§7.2.12）；长按发送菜单与独立「选择项目」菜单仍未做（§7.3）。
 
 #### 7.2.7 M6 侧栏动效（`crates/melody-app/src/shell/sidebar.rs`）
 
@@ -315,28 +321,101 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - 展示：今日 / 最近 7 天 / 累计三张卡片（合计 + 输入 / 输出 / 记录数），明细表列出输入 / 输出 / 缓存读 / 缓存写 / 合计，最近 7 天按 Agent 与按模型的前 5 榜单（零 token 组丢弃，空 key 显示「未知 Agent」/「未知模型」）；数字用 `k` / `M` 紧凑格式。
   - 空态与错误态：空表显示「还没有 Token 用量记录」与「重新读取」；读取失败显示「无法读取本地用量库」与错误原因，不把读不到误报成没有用量。不展示估算数字、套餐额度或跨设备汇总。
 - **Bot 配置（`crates/melody-core/src/config.rs`）**：`SidebarNavSettings.bot_agent_presets: BTreeMap<String, String>`（`#[serde(default)]` 向后兼容），`DEFAULT_BOT_AGENT_PRESET = "claude-code"`；`sanitize` 为列表内每个 Bot 补齐默认预设、清掉空白 / 孤儿预设；`add_bot` 分配最小空闲序号并写入默认预设；`remove_bot` 连带清预设；`set_bot_agent_preset` 空白按默认、非列表 Bot 忽略。旧配置（只有 `bots` 名称列表）载入后自动补齐默认预设。
-- **Bot 页（`pages.rs` `BotPage` + `shell/mod.rs`）**：每行显示 Bot 名称、Agent 预设下拉（选项来自 `state.agent_catalog()`，目录为空时回退 `claude-code` / Claude Code）、「开始会话」与移除；`can_launch = active_workspace_id.is_some()`，没有活动工作区时按钮禁用并提示先添加工作区。`launch_bot` 把 `composer_agent_id` 设为该 Bot 的预设、导航到工作台并调用 `new_session_in_active_workspace` 新开草稿会话。副标题明确「开场提示词待工作台接口就绪后接入」——starter prompt 尚未接入；侧栏 Bot 分组仍只做名称增删（启动入口在 Bot 页）。
+- **Bot 页（`pages.rs` `BotPage` + `shell/mod.rs`）**：每行显示 Bot 名称、Agent 预设下拉（选项来自 `state.agent_catalog()`，目录为空时回退 `claude-code` / Claude Code）、「开始会话」与移除；`can_launch = active_workspace_id.is_some()`，没有活动工作区时按钮禁用并提示先添加工作区。`launch_bot` 把 `composer_agent_id` 设为该 Bot 的预设、导航到工作台并调用 `new_session_in_active_workspace` 新开草稿会话。M7 时副标题明确「开场提示词待工作台接口就绪后接入」——starter prompt 尚未接入（M14 已接入开场提示词并自动发送，见 §7.2.13）；侧栏 Bot 分组仍只做名称增删（启动入口在 Bot 页）。
+
+#### 7.2.9 M10 工作流（`workflow.rs`、`home*.rs`、`view.rs`、`config.rs`）
+
+- **定义与配置（`crates/melody-core/src/config.rs`）**：
+  - `WorkflowStepConfig { id, name, prompt, agent_preset: Option<String>, approval_gate: bool }`；`WorkflowDefinition { id, name, description, steps }`；`WorkflowSettings { definitions, selected_id }` 挂在 `AppConfig.workflows`（`#[serde(default)]`）。
+  - 内置模板 `builtin_workflows()` 三条：`builtin-plan-build-review`「方案 → 实现 → 审查」（需求拆解带人工确认 → 实现改动 → 审查验证）、`builtin-bugfix`「缺陷定位与修复」（复现定位 → 修复并验证带人工确认）、`builtin-docs-sync`「文档同步」（盘点差异 → 更新文档带人工确认）。
+  - 上限：名称 80 字符、描述 2,000、步骤名 80、步骤提示词 20,000、每流最多 30 步、最多 50 条定义。`sanitize` 去空白 / 去重 id、空步骤 id 补 `step-N`、跳过空提示词、补齐缺失的内置模板、校验 `selected_id`；`upsert` / `remove`（内置模板不可删除）/ `select` 为配置层 API，当前没有内联步骤编辑器，定义通过 `config.json` 编辑。
+- **首页发起卡（`workflow.rs` `render_workflow_card`）**：仅 `HomeMode::Workflow` 时渲染在输入卡上方（`home_composer.rs`）。内容：工作流选择器（`PopupMenu` 列出全部定义，当前项打勾，选中写回 `workflows.selected_id`）、描述、步骤蓝图（序号 / 状态圆标、步骤名、可选 Agent 预设胶囊、人工确认徽标、提示词摘要）、摘要「N 步 · M 个人工确认」与「开始运行」按钮（无步骤 / 引擎不可用 / 已有活动运行时禁用）。没有可用定义时提示「还没有可用的工作流，请在配置里添加步骤。」
+- **顺序执行状态机（`WorkflowRunner`，与 GPUI 解耦）**：
+  - 阶段 `WorkflowRunPhase::{Running, AwaitingApproval, Completed, Cancelled, Failed(String)}`；步骤状态 `Pending / Running / AwaitingApproval / Done / Failed / Cancelled`；动作 `SendStep { index, prompt, agent_preset } / AwaitApproval { index } / Completed / Cancelled`。
+  - `start_workflow_run` 先落库草稿会话，再建 runner 并派发第一步；每步经 `dispatch_prompt_with_agent` 发给当前会话（`agent_override` 取步骤的 `agent_preset`，不改 Composer 偏好），等 `TurnFinished` 后推进；带 `approval_gate` 的步骤在回合结束后暂停为 `AwaitingApproval`，用户点「继续」才进入下一步或完成；`stop_reason == "cancelled"` 或用户 Stop 会取消整条工作流（运行中还会发 `CancelTurn`）；引擎报错走 `on_workflow_error` 标记 `Failed`；同一时刻只允许一条活动运行（`workflow_run: Option<WorkflowRunner>`，保存在内存中，重启不保留）。
+  - 工作流刚发出下一步时，同一批里的 `Status Idle` 不会把状态覆盖回空闲（`effective_status` 保持 `Running`）；运行期间用户按 Enter 的消息照常入队，不插进步骤之间。
+- **运行进度条（`render_workflow_progress`）**：对话区顶部显示工作流名 + 进度摘要（`第 x/y 步 · 名称`、`等待确认 · 第 x/y 步 · 名称`、`全部步骤已完成`、`已停止`、`失败：原因`）+ 各步状态徽标；`Running` 显示「停止」，`AwaitingApproval` 显示「继续 / 停止」，结束态显示「关闭」（活动运行期间不能关闭）。
+- **限制**：工作流定义通过 `config.json` 编辑（无内联步骤编辑器）；步骤的 `agent_preset` 只在它是该会话的首条提示词（通常是第一步）时生效——引擎槽位在首条提示词时固定 `SessionKey`，后续步骤复用同一会话的 Agent；运行状态保存在内存中，重启不保留。
+
+#### 7.2.10 M11 产物真实扫描 / 定时任务持久化 / Bot 预设（`pages.rs`、`shell/mod.rs`、`routines.rs`）
+
+- **产物页（`pages.rs` `ArtifactsPage` / `ArtifactsData` / `scan_workspace_artifacts`）**：
+  - 数据源：`ShellView` 按活动工作区 id 从 `<config_root>/workbench/workbench.db` 的 `WorkspaceRepo` 取根目录，再调用 `scan_workspace_artifacts(root, ARTIFACTS_MAX_ENTRIES)`；进入路由、点「刷新」、后退 / 前进回到可见路由时重新扫描。
+  - 扫描规则：按修改时间倒序（同值按路径升序），最多 `ARTIFACTS_MAX_ENTRIES = 50` 条；跳过隐藏目录、`.git` / `.tower` / `node_modules` / `target` / `dist` / `build` 与符号链接；最大深度 8、最多访问 20,000 项，超限置 `truncated`；不可读子目录跳过，根目录本身不可读返回错误（`891799a`）。
+  - 展示：相对路径（`/` 分隔）/ 大小（B / KB / MB / GB）/ 相对时间（刚刚 / N 分钟前 / N 小时前 / N 天前）；标题「产物」，副标题「当前活动工作区里最近修改的文件（真实扫描，不伪造条目）」，徽标「N 个文件」，工作区名 · 路径与刷新按钮，截断时注明。
+  - 空态与错误态：无活动工作区「还没有工作区」；空目录 / 只有被跳过目录「工作区里还没有可展示的文件」；根目录不可读「无法读取工作区文件」+「重新扫描」；工作区记录缺失 / 读取失败给出中文错误状态。
+  - 这是活动工作区的最近文件列表，不是 Kettu 的产物存储；不提供打开 / 预览。
+- **定时任务模型（`crates/melody-core/src/routines.rs`）**：
+  - 持久化到 `<config_root>/routines.json`（原子写盘：`.tmp` + `fsync` + `rename`，与 `config.json` 分开）；`RoutineList { version: 1, routines }`，最多 200 条。
+  - `Routine { id: "r-" + 12 位十六进制, name, prompt, schedule, agent_preset, enabled, last_run_ms, created_at_ms, updated_at_ms }`；名称留空时从提示词首行派生（最多 60 字符），名称上限 120、提示词上限 100,000；`schedule` 为 `Every { minutes: 5–720（默认 60） }` 或 `Daily { time: "HH:MM"（UTC，默认 09:00） }`；`agent_preset` 默认 `claude-code`。
+  - `next_run_ms` / `is_due`：间隔任务从上次运行（从未运行则从创建时间）起算，满一个间隔即到期；每日任务按 UTC 墙钟，当天计划时间已过且上次运行早于该时间时到期，创建时间晚于该次计划时间时不补跑；停用任务永不到期。`format_utc_minute` 输出 `YYYY-MM-DD HH:MM UTC`。
+  - `RoutineList` 提供 `add / update / set_enabled / remove / record_run / due_routines` 与 `sanitize`；`RoutineStore` 提供 `load`（失败降级空列表）/ `read`（区分文件不存在、解析失败、读取失败）/ `save`。
+- **定时任务页（`pages.rs` `RoutinesPage`）**：表单（名称、提示词、按间隔 / 每日时间切换、间隔分钟数或 `HH:MM` 输入、Agent 预设下拉、清空 / 取消编辑、添加任务 / 保存修改、错误行）；列表行（启用开关、名称、计划标签「每 N 分钟」/「每日 HH:MM UTC」、编辑 / 删除、提示词摘要、Agent、下次运行 / 上次运行 / 已停用 / 尚未运行）；徽标「N 个」；空态「还没有定时任务」。M11 时执行调度明确标注为未接入，M14 已接入（§7.2.13）。
+- **Bot 页预设选择**：预设下拉始终列出当前绑定的预设（即使它不在本地 Agent 目录里），避免旧配置 / 已卸载 Agent 的 Bot 显示空白。
+
+#### 7.2.11 M12 启动横幅竞态修复（`crates/agents-acp/src/client.rs`、`fake_agent.rs`）
+
+- **问题**：pi-acp 0.0.35 / 0.0.36 在 `session/new` 响应里通过 `_meta.piAcp.startupInfo` 声明启动横幅原文，并用 `setTimeout(..., 0)` 在响应之后推送；引擎可能先发出首轮 prompt，此时 `turn_running()` 已为 true，仅靠「回合外过滤」会漏掉横幅。
+- **修复**：`Inner.startup_info: StdMutex<Option<String>>` 记住 `session/new` / `session/load` 响应声明的原文；`agent_message_chunk` 到达时若正文与声明原文完全一致则精确丢弃一次（`consume_startup_info`），不依赖到达时机，也不误伤后续回答；未声明原文的 Agent 保留「回合外正文块丢弃」兜底；空正文直接忽略。
+- **回归**：假 Agent 的 `session/new` 响应补上同样的 `_meta.piAcp.startupInfo`，`melody-engine` 的 `startup_banner_never_reaches_the_chat_or_history` 继续覆盖横幅在响应之后到达的竞态。
+
+#### 7.2.12 M13 问候语轮换 / 22vh / 完全访问 / Shift+Tab / 离开过渡 / 顶栏 Harness（`home.rs`、`home_composer.rs`、`view.rs`）
+
+- **问候语轮换（`home.rs`）**：
+  - 时段 `GreetingPeriod`：5–11 早上、12–17 下午、18–22 晚上、其余深夜；时刻 `GreetingMoment`：从未开过会话 `First`、超过 7 天没开新会话 `Back`、深夜 `Late`（优先于星期）、周一早上 `Monday`、周五下午 `Friday`、周末 `Weekend`，其余回落到时段。
+  - 文案：`First` →「你好，我是 Melody」；`Back` →「好久不见，Melody」；周一 / 周五 / 周末各 2 句；时段为「早上好 / 下午好 / 晚上好 / 夜深了，Melody」+ 2 句时段候选（共 3 句）。`pick_line_index` 避开上一次给同一 key 看过的句子；key 为 `period:moment`，同一 key 内保持稳定，换时段 / 时刻才重挑；随机种子来自系统时间（xorshift）。
+  - 本地时区：Unix 调 `date +%z`、Windows 调 PowerShell `[TimeZoneInfo]::Local.GetUtcOffset`，进程内缓存一次，失败回退 UTC；`last_started_at` 取全部工作区会话 `created_at` 最大值。离开过渡期间冻结标题。
+- **22vh 固定起点（`home_composer.rs`）**：`stage_top = (viewport_height * 0.22 - 8.0).max(56.0)`，页面 `justify_start` + `pt(stage_top)` + `pb(32px)`，对齐 Kettu `padding-top: max(56px, calc(22vh - 8px))`、`padding-bottom: 32px`；下方 Pickup / 工作流卡变化时标题与输入卡不跳动。
+- **完全访问警示红与 `Shift+Tab`（`view.rs`）**：`FULL_ACCESS_MODES` 7 个 id（`bypassPermissions`、`agent-full-access`、`danger-full-access`、`dangerously-skip-permissions`、`yolo`、`full-access`、`bypass_permissions`）加 `danger-full-access-ask`；`is_full_access_look` 判定；模式胶囊在首页与贴底 Composer 都用警示红（`ButtonCustomVariant` 前景红 + 淡红悬停 / 按下），模式菜单里对应项用红字 + 三角警告图标。`Shift+Tab` 调 `cycle_composer_mode`：按 Agent 顺序循环，跳过完全访问模式（当前就在完全访问时下一步离开它），只有一个可选模式时不切；同步更新 Composer 偏好、下发 `SetSessionOption` 并推进模式形态代次。
+- **首页离开过渡（`home.rs` / `home_composer.rs` / `view.rs`）**：首条消息发出时 `begin_leaving` 进入 180ms（`DURATION_BASE`、`ease_out`）过渡——标题上移 8px 淡出、Agent 胶囊下移 8px 淡出；过渡期间仍渲染首页（`show_home = new_conversation || leaving`，每帧 `request_animation_frame`），180ms 后 `finish_leaving` 切到对话流；`reduce_motion` 直接切走；`home_view_active` 把过渡期也算作首页，顶栏与终端条保持隐藏；换会话清掉旧过渡。
+- **顶栏 Harness 开关与刷新（`a8bbeff`）**：主顶栏（`render_main_header`）提供 `wb-harness-toggle`（Wrench 图标、选中态、Tooltip「Harness 管理」）与 `wb-refresh`；开关切换右侧 380px Harness 面板（当前 Harness 选择器 + 内嵌 Agent 管理页），并持久化 `workbench.harness_panel_open`；没有工作区时面板也能打开且不挤出窗口。
+
+#### 7.2.13 M14 Bot 开场提示词 / 30 秒定时调度 / 用量侧栏徽标（`routines_scheduler.rs`、`shell/mod.rs`、`pages.rs`、`sidebar.rs`、`config.rs`、`routines.rs`）
+
+- **Bot 开场提示词**：
+  - 配置：`SidebarNavSettings.bot_starter_prompts: BTreeMap<String, String>`（`#[serde(default)]`），上限 `BOT_STARTER_PROMPT_MAX_CHARS = 20_000`；`bot_starter_prompt` / `set_bot_starter_prompt`（去空白、截断、空白即清空、忽略不在列表里的 Bot）；`sanitize` 与 Bot 列表对齐，`remove_bot` 连带清掉提示词；旧配置无损升级。
+  - 界面：Bot 页每行下方一个 56px 开场提示词输入框（草稿由 `ShellView.bot_prompt_inputs` 持有，跨重绘保留；每次变化写回配置）。
+  - 启动：`launch_bot` 读取输入框（回退配置）→ 导航到工作台 → `WorkbenchView::launch_session_with_agent_and_prompt(preset, prompt)`：设置 `composer_agent_id`、在活动工作区新建草稿会话（成为当前活动会话）、把提示词填进 Composer 并 `send_prompt`；提示词为空时只开新会话；没有活动工作区或引擎不可用时不假装成功。`6ca56e2` 修复：发送后检查发送前捕获的 Composer 实体，避免贴底草稿让启动误判为未发送。
+- **30 秒低频调度器（`routines_scheduler.rs` + `shell/mod.rs`）**：
+  - 壳层启动时 `cx.spawn_in` 一个循环定时器，每 `ROUTINE_TICK_INTERVAL = 30s` 调一次 `tick_routines`；每次只做内存里的到期判断，无忙等，空闲 CPU 接近 0。
+  - `plan_tick(list, now_ms, tick)` 返回到期任务与是否刷新用量徽标（每 `USAGE_BADGE_REFRESH_TICKS = 4` 个 tick 约 2 分钟刷新一次）；`record_launched` 只在 `launch` 返回 `true`（提示词真的交给引擎）时记录 `last_run_ms`，启动失败不假装运行过。
+  - 到期任务经 `WorkbenchView::launch_session_with_agent_and_prompt(routine.agent_preset, routine.prompt)` 在活动工作区新开一个会话（该会话成为当前活动会话），按任务绑定的 Agent 发送提示词；成功后写回 `routines.json`，写盘失败保留内存里的 `last_run_ms` 避免下一个 tick 重复触发，并在表单下方显示错误；成功保存时清空 `routine_error`。
+  - 定时任务页文案更新为真实调度说明（每 30 秒检查、到期新开会话、记录上次运行时间）。
+- **用量侧栏徽标**：
+  - `format_usage_badge(total)`：`≤ 0` 返回 `None`；`< 10,000` 显示原数；按一位小数四舍五入后不足 10,000 万显示 `万`，否则显示 `亿`；去掉多余的 `.0`（如 `980`、`9999`、`1万`、`1.2万`、`120万`、`1亿`、`3.3亿`；`99,999,999` 四舍五入为 `1亿`）。
+  - `read_usage_badge` 读 `TokenUsageRepo::summary` 的累计总量（输入 + 输出 + 缓存读 + 缓存写），读取失败或零用量返回 `None`；侧栏「用量」行右侧以弱化文字显示，零用量隐藏；进入用量页 / 手动刷新 / 每 4 个调度 tick 刷新。
 
 ### 7.3 仍未落地的差距（最终状态）
 
 | 项 | 现状 |
 | --- | --- |
-| 工作流编排 | 段控切到「工作流」只显示说明，首条消息仍按对话发起 |
+| 工作流定义编辑 | 定义保存在 `config.json` 的 `workflows.definitions`（内置模板自动补齐、不可删除），没有内联步骤编辑器 |
+| 工作流步骤 Agent 预设 | 步骤的 `agent_preset` 只在它是该会话的首条提示词（通常第一步）时生效；后续步骤复用同一会话的 Agent |
+| 工作流运行状态 | 同一时刻只允许一条活动运行；运行状态保存在内存中，重启不保留；运行期间用户消息入队 |
 | 模式 / 思考强度菜单开合 morph | 仍用 gpui-component `PopupMenu`（`choice_menu`），开合 morph 由组件自身负责；模型菜单已做自定义开合过渡 |
 | 菜单内滑行填充 / 勾选 pop | 未做 |
-| 首页 → 对话离场过渡 | 未做（发首条消息直接切对话流） |
-| 问候语轮换 / `22vh` 固定起点 / 红色「完全访问」+ `Shift+Tab` / 长按发送菜单 / 独立「选择项目」菜单 | 未做 |
-| Bot 开场提示词 / 独立运行时 / 定时触发 | 未接；侧栏 Bot 分组仍只增删名称，启动入口在 Bot 页 |
-| 产物 / 定时任务 | 暂无独立数据源，只有说明性空状态与「打开工作台」入口 |
-| 用量套餐额度 / 跨设备汇总 | 不展示；仅本地 `token_usage` 表（UTC 日桶） |
+| 长按发送菜单 / 独立「选择项目」菜单 | 未做（发送键长按 450ms「立即发送 / 排队」与独立项目菜单未接） |
+| Bot 独立运行时 / 定时触发 | 未接；Bot 页可绑定 Agent 预设与开场提示词并启动会话，侧栏 Bot 分组仍只增删名称；定时触发由定时任务页承担 |
+| 定时任务时区 / 补跑 / 后台常驻 | 每日时间按 UTC 解释；调度器只在应用运行时每 30 秒检查一次，没有后台常驻或多次补跑；到期任务会新开并激活一个会话 |
+| 产物打开 / 预览 | 未做；产物页只是活动工作区最近修改的文件列表（最多 50 条），不是 Kettu 产物存储 |
+| 用量套餐额度 / 跨设备汇总 | 不展示；仅本地 `token_usage` 表（UTC 日桶）；侧栏徽标只显示累计 token 总量 |
 | 队列持久化 / 长按「立即发送 / 排队」 | 队列按会话保存在内存中，重启不保留；无长按菜单 |
-| 侧栏会话行 Undo / 退出 / 拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲已做 |
+| 侧栏会话行 Undo / 退出淡出 / 拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲已做 |
 | onboarding 入场（A5/A6）/ 连接状态点 / 状态文字微光 | 未做；循环类按空闲 CPU 0.0% 约束不做，仅保留有限脉冲原语 |
 | 多机 / 多插件更新聚合、详情弹层、撤销 | 未做（更新卡只反映应用自身更新器状态） |
-| 侧栏导航顺序 / 显隐自定义、用量行数字后缀 | 未做 |
+| 侧栏导航顺序 / 显隐自定义 | 未做；用量行已显示累计 token 徽标（万 / 亿，零用量隐藏） |
 | StarLine 星标操作 | 纯装饰，无 GitHub 星标存储或跳转 |
 
 ### 7.4 验收说明
 
-- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `fdb8cee` 的实际代码（`home*.rs`、`workbench/view.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`melody-core/src/config.rs`、`motion.rs`、`melody-engine/src/engine.rs`）核对。
-- 已合入代码自带的测试覆盖：`motion.rs`（Kettu 时长与缓动曲线、`popover_offset`、`pulse_opacity` 边界、`fold_height` / `fold_content_opacity` / `FoldTransition` 展开-中途反向-`reduce_motion`、StarLine 采样有限有界、排队扇出与菜单形态 token）、`sidebar.rs`（滑行填充 / 悬停工具 / 定位脉冲 / 折叠滑行 / `reduce_motion` / gpui 行网格）、`home.rs`（入场代次、档位切换、Pickup 折叠与 `reduce_motion`、焦点脉冲与选项形态代次）、`home_pickup.rs`（收集 / 排序 / 截断 / 高度 / 状态标签 / 可见性）、`home_starline.rs`（粒子表 / 偏移 / 零延迟帧）、`workbench/view.rs`（`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`、`send_prompt_while_running_enqueues_instead_of_dropping`、`home_renders_with_motion_enabled_and_active_window`、`queued_prompt_dispatches_on_status_idle_and_pauses_on_error`、`home_hides_session_header_and_terminal_drawer_until_messages_exist`、`home_pickup_lists_real_sessions_and_folds_to_zero`、`home_drop_overlay_appears_on_drag_and_attaches_dropped_files`、`queued_prompt_card_renders_above_composer_and_removes`）、`shell/pages.rs`（`overview_snapshot_is_plain_data`、`token_totals_sum_all_categories`、`usage_snapshot_reads_real_rows_and_windows`、`unknown_group_keys_get_honest_labels`、`empty_table_maps_to_empty_snapshot`、`top_entries_are_capped_and_sorted_by_tokens`、`tokens_are_formatted_compactly`）、`melody-core/src/config.rs`（`sidebar_nav_bots_migrate_agent_presets_backward_compatibly`）。
+- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `19e65cd` 的实际代码（`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`workbench/view.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`melody-engine/src/bin/fake_agent.rs`、`motion.rs`、`melody-engine/src/engine.rs`）核对。
+- 已合入代码自带的测试覆盖：
+  - `workbench/workflow.rs`：`start_sends_first_step_and_advances_on_turn_finished`、`approval_gate_pauses_and_continue_resumes`、`approval_gate_on_last_step_completes_after_continue`、`cancel_marks_current_step_cancelled_and_reports_running_turn`、`fail_marks_current_step_failed_and_is_sticky`、`empty_workflow_does_not_start`、`agent_preset_is_carried_into_send_action`；
+  - `workbench/view.rs`：`workflow_launch_card_starts_and_advances_through_approval_gate`、`workflow_stop_cancels_and_engine_error_marks_failed`、`full_access_modes_are_alert_and_skipped_by_shift_tab`、`home_leaving_transition_holds_home_then_switches_to_chat`、`header_exposes_harness_toggle_and_refresh`、`harness_button_opens_right_panel_and_composer_drops_agent_picker`、`harness_panel_opens_without_workspace`、`launch_session_with_agent_and_prompt_sets_preset_and_sends`、`launch_with_draft_in_bottom_composer_reports_sent_and_records_run`、`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`、`send_prompt_while_running_enqueues_instead_of_dropping`、`home_renders_with_motion_enabled_and_active_window`、`queued_prompt_dispatches_on_status_idle_and_pauses_on_error`、`home_hides_session_header_and_terminal_drawer_until_messages_exist`、`home_pickup_lists_real_sessions_and_folds_to_zero`、`home_drop_overlay_appears_on_drag_and_attaches_dropped_files`、`queued_prompt_card_renders_above_composer_and_removes`；
+  - `workbench/home.rs`：`greeting_period_matches_kettu_hours`、`greeting_moment_prefers_first_back_and_special_days`、`greeting_lines_keep_the_melody_name`、`pick_line_never_repeats_the_last_line`、`greeting_line_is_stable_within_a_moment_and_rotates_across_them`、`leaving_transition_is_finite_and_reduce_motion_gated`、`workflow_selection_reports_only_real_changes`、`utc_offset_parses_date_output`、入场代次、档位切换、Pickup 折叠与 `reduce_motion`、焦点脉冲与选项形态代次；
+  - `shell/pages.rs`：`usage_badge_formats_compact_chinese_units_and_hides_zero`、`artifact_entries_map_sorted_capped_and_filtered`、`scan_workspace_artifacts_lists_real_files_and_skips_build_dirs`、`scan_workspace_artifacts_caps_and_reports_truncation`、`scan_workspace_artifacts_rejects_missing_root`、`scan_workspace_artifacts_rejects_unreadable_root`、`artifact_sizes_and_relative_times_are_readable`、`overview_snapshot_is_plain_data`、`token_totals_sum_all_categories`、`usage_snapshot_reads_real_rows_and_windows`、`unknown_group_keys_get_honest_labels`、`empty_table_maps_to_empty_snapshot`、`top_entries_are_capped_and_sorted_by_tokens`、`tokens_are_formatted_compactly`；
+  - `shell/routines_scheduler.rs`：`plan_tick_forwards_due_routines_and_refreshes_usage_on_cadence`；
+  - `melody-core/src/routines.rs`：`routines_roundtrip_through_store`、`missing_file_loads_empty_list`、`corrupted_file_loads_empty_list`、`sanitize_trims_clamps_and_drops_invalid`、`sanitize_caps_interval_and_count`、`add_update_toggle_remove`、`next_run_for_every_uses_last_run_when_recent`、`next_run_for_daily_rolls_to_next_day`、`due_selection_respects_enabled_interval_and_daily`、`utc_minute_formatting_matches_known_instants`、`parse_daily_time_accepts_and_rejects`；
+  - `melody-core/src/config.rs`：`sidebar_nav_bots_migrate_agent_presets_backward_compatibly`、`sidebar_nav_bot_starter_prompts_migrate_and_sanitize`、`workflow_settings_default_to_builtin_templates`、`workflow_settings_sanitize_trims_dedupes_and_restores_builtins`、`workflow_settings_upsert_select_remove_and_persist`、`workflow_settings_truncate_overlong_text`；
+  - `melody-engine/tests/engine_flow.rs`：`startup_banner_never_reaches_the_chat_or_history`；
+  - `motion.rs`（Kettu 时长与缓动曲线、`popover_offset`、`pulse_opacity` 边界、`fold_height` / `fold_content_opacity` / `FoldTransition` 展开-中途反向-`reduce_motion`、StarLine 采样有限有界、排队扇出与菜单形态 token）、`sidebar.rs`（滑行填充 / 悬停工具 / 定位脉冲 / 折叠滑行 / `reduce_motion` / gpui 行网格）、`home_pickup.rs`（收集 / 排序 / 截断 / 高度 / 状态标签 / 可见性）、`home_starline.rs`（粒子表 / 偏移 / 零延迟帧）。
