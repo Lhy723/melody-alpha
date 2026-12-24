@@ -15,15 +15,14 @@ use gpui_kit::component::{
     h_flex,
     input::{Escape, Input, InputState},
     sidebar::{Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenuItem},
-    v_flex, ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
 use gpui_kit::*;
 
 use crate::motion::{
-    animated_fade, animated_fade_overlay, ease_out, enter_opacity, presence_offset,
-    presence_opacity, pulse_opacity, transition_id, GlideRect, GlideTransition,
-    InterruptibleTransition, DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL,
-    DURATION_XS,
+    animated_fade, animated_fade_overlay, ease_out, enter_opacity, pulse_opacity, transition_id,
+    FoldTransition, GlideRect, GlideTransition, InterruptibleTransition, DURATION_FAST,
+    DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS,
 };
 use crate::plugins::pages::PluginSummary;
 use crate::settings::{SettingsEntry, SettingsSection};
@@ -86,18 +85,26 @@ struct FoldSection {
     id: &'static str,
     /// 分组标题。
     title: &'static str,
+    /// 分组序号（对应 `SidebarMotionState::folds`）。
+    fold: usize,
     /// 分组内容是否已挂载（折叠显隐状态机）。
     mounted: bool,
-    /// 显隐进度（0..=1）。
-    progress: f32,
-    /// 是否展开（决定箭头方向）。
+    /// 是否展开（决定箭头方向与折叠目标）。
     expanded: bool,
+    /// A19 折叠高度（px）。
+    height: f32,
+    /// A19 内容透明度（0..=1）。
+    content_opacity: f32,
+    /// A19 高度滑行是否仍在播放（收起时 PresenceTransition 先卸载，这里兜住）。
+    running: bool,
     /// 指针悬停进度（0..=1），驱动 A26 的箭头渐显与标签提亮。
     hover: f32,
     /// 指针进出分组头时的回调。
     on_hover: Option<HoverHandler>,
     /// 点击分组头时的回调。
     on_toggle: Option<ClickHandler>,
+    /// 跨帧动效状态（回写量到的内容高度）。
+    motion: Entity<SidebarMotionState>,
     /// 分组内容。
     content: AnyElement,
 }
@@ -117,12 +124,17 @@ pub struct WorkbenchSidebarData {
     /// Bot 分组是否已挂载（折叠显隐状态机）。
     pub bots_mounted: bool,
     /// Bot 分组显隐进度（0..=1）。
+    ///
+    /// A19 折叠高度改由 `FoldTransition` 驱动后侧栏不再读取它；字段保留给
+    /// 壳层的数据契约（`shell/mod.rs` 仍在填充），后续清理壳层时可一并移除。
+    #[allow(dead_code)]
     pub bots_progress: f32,
     /// Bot 分组是否展开（决定箭头方向）。
     pub bots_expanded: bool,
     /// 项目 / 会话分组是否已挂载。
     pub projects_mounted: bool,
-    /// 项目 / 会话分组显隐进度（0..=1）。
+    /// 项目 / 会话分组显隐进度（0..=1）；同 [`Self::bots_progress`]，保留给壳层契约。
+    #[allow(dead_code)]
     pub projects_progress: f32,
     /// 项目 / 会话分组是否展开。
     pub projects_expanded: bool,
@@ -331,6 +343,89 @@ impl RevealPulse {
     }
 }
 
+/// 一个折叠分组的 A19 高度滑行状态（Kettu `fold-glide.ts`：320ms 高度 + 180ms 内容透明度）。
+///
+/// 展开高度来自 `on_children_prepainted` 量到的内容自然高度：内容高度变化且
+/// 当前静止时重建状态机，避免用旧高度把内容裁掉；`reduce_motion` 时瞬切。
+struct FoldGlide {
+    transition: FoldTransition,
+    /// 构建 `transition` 时使用的展开高度（px）。
+    height: f32,
+    /// 最近一次量到的内容自然高度（px）。
+    measured: f32,
+}
+
+impl FoldGlide {
+    fn new() -> Self {
+        Self {
+            transition: FoldTransition::new(0.0, true),
+            height: 0.0,
+            measured: 0.0,
+        }
+    }
+
+    /// 每帧推进：内容高度变化且当前静止时重建状态机，再按展开态切换目标。
+    fn sync(&mut self, expanded: bool, now: Instant, reduce_motion: bool) {
+        if !self.transition.is_running(now) && (self.measured - self.height).abs() > 0.5 {
+            // 展开态直接落位（首次量到高度 / 内容增删），收起态从 0 起跑。
+            self.transition = FoldTransition::new(self.measured, !expanded);
+            self.height = self.measured;
+        }
+        self.transition.set_collapsed(!expanded, now, reduce_motion);
+    }
+
+    fn height_at(&self, now: Instant) -> f32 {
+        self.transition.height_at(now)
+    }
+
+    fn content_opacity(&self, now: Instant) -> f32 {
+        self.transition.content_opacity(now)
+    }
+
+    fn is_running(&self, now: Instant) -> bool {
+        self.transition.is_running(now)
+    }
+}
+
+/// 一个折叠分组的状态：A26 悬停进度 + A19 高度滑行。
+struct FoldState {
+    hover: InterruptibleTransition,
+    glide: FoldGlide,
+}
+
+impl FoldState {
+    fn new() -> Self {
+        Self {
+            hover: InterruptibleTransition::new(0.0, DURATION_XS),
+            glide: FoldGlide::new(),
+        }
+    }
+}
+
+/// 一个折叠分组的一帧采样。
+#[derive(Clone, Copy, Debug)]
+struct FoldFrame {
+    /// A26 悬停进度（0..=1）。
+    hover: f32,
+    /// A19 折叠高度（px）。
+    height: f32,
+    /// A19 内容透明度（0..=1）。
+    content_opacity: f32,
+    /// A19 高度滑行是否仍在播放。
+    running: bool,
+}
+
+/// 每帧推进状态机所需的视图事实。
+#[derive(Clone, Copy)]
+struct MotionInput {
+    reduce_motion: bool,
+    nav_len: usize,
+    bots_len: usize,
+    active: WorkbenchNav,
+    /// 各折叠分组是否展开（收起时清掉残留的悬停标记）。
+    folds_open: [bool; FOLD_COUNT],
+}
+
 /// Kettu 侧栏动效的跨帧状态（每个窗口一份，由 `Window::use_keyed_state` 持有）。
 ///
 /// [`SidebarView`] 是 `RenderOnce`：每帧都会重建，滑行几何、悬停行与每行
@@ -346,18 +441,28 @@ struct SidebarMotionState {
     bots_over: bool,
     /// 指针是否在底栏上。
     footer_over: bool,
-    /// 指针最后停留的导航行。
+    /// 指针最后停留的导航行（决定填充几何，离开后保留用于淡出）。
     nav_row: Option<usize>,
+    /// 指针当前悬停的导航行（A25 工具；滑到行间空隙即清空）。
+    nav_hover: Option<usize>,
     /// 指针最后停留的 Bot 子行。
     bots_row: Option<usize>,
+    /// 指针当前悬停的 Bot 子行。
+    bots_hover: Option<usize>,
+    /// 导航填充是否已经就位（Kettu `shown`）：刚出现时瞬移就位，之后换行才滑行。
+    nav_shown: bool,
+    /// Bot 填充是否已经就位。
+    bots_shown: bool,
     /// 每行导航行尾工具（A25）的渐显进度。
     nav_tools: Vec<InterruptibleTransition>,
     /// 每个 Bot 子行移除按钮（A25）的渐显进度。
     bots_tools: Vec<InterruptibleTransition>,
-    /// 折叠分组标签（A26）的悬停进度。
-    folds: [InterruptibleTransition; FOLD_COUNT],
+    /// 折叠分组（A26 悬停 + A19 高度滑行）。
+    folds: [FoldState; FOLD_COUNT],
     /// 各折叠分组头是否被悬停。
     fold_over: [bool; FOLD_COUNT],
+    /// 上一帧各折叠分组的展开态（检测收起，清理悬停残留）。
+    folds_open: [bool; FOLD_COUNT],
     pulse: RevealPulse,
 }
 
@@ -371,11 +476,16 @@ impl SidebarMotionState {
             bots_over: false,
             footer_over: false,
             nav_row: None,
+            nav_hover: None,
             bots_row: None,
+            bots_hover: None,
+            nav_shown: false,
+            bots_shown: false,
             nav_tools: Vec::new(),
             bots_tools: Vec::new(),
-            folds: std::array::from_fn(|_| InterruptibleTransition::new(0.0, DURATION_XS)),
+            folds: std::array::from_fn(|_| FoldState::new()),
             fold_over: [false; FOLD_COUNT],
+            folds_open: [true; FOLD_COUNT],
             pulse: RevealPulse::default(),
         }
     }
@@ -384,56 +494,88 @@ impl SidebarMotionState {
     ///
     /// 填充的可见性由「指针在容器内 + 至少停留过一行」共同决定：指针从行滑到
     /// 2px 空隙里时几何停在最后一行继续显示，离开容器才淡出（Kettu `fadeOut`）。
-    fn sync(
-        &mut self,
-        now: Instant,
-        reduce_motion: bool,
-        nav_len: usize,
-        bots_len: usize,
-        active: WorkbenchNav,
-    ) {
+    /// 悬停到当前激活行时填充让位（Kettu `ownsFill`）：停在该行、透明度归零，
+    /// 之后移开仍从这一行滑出去。
+    fn sync(&mut self, now: Instant, input: &MotionInput) {
+        let MotionInput {
+            reduce_motion,
+            nav_len,
+            bots_len,
+            active,
+            folds_open,
+        } = *input;
         resize_tools(&mut self.nav_tools, nav_len);
         resize_tools(&mut self.bots_tools, bots_len);
-        // Bot 条目会被配置增删：行号超出当前行数时视作「已离开」，不把填充
-        // 留在已经不存在的行上。
-        let bots_row = self.bots_row.filter(|index| *index < bots_len);
+
+        // Bot 条目会被配置增删：行号超出当前行数时视作「已离开」，并把过滤后的
+        // 结果写回，避免列表再长回来时旧行号「复活」。
+        self.bots_row = self.bots_row.filter(|index| *index < bots_len);
+        self.bots_hover = self.bots_hover.filter(|index| *index < bots_len);
+
+        // 折叠收起时内容会卸载，清掉指向内容的悬停标记；分组头的悬停标记也一并
+        // 复位，避免收起瞬间残留高亮。
+        for index in 0..FOLD_COUNT {
+            if self.folds_open[index] && !folds_open[index] {
+                self.fold_over[index] = false;
+                if index == 0 {
+                    self.bots_over = false;
+                    self.bots_hover = None;
+                    self.bots_row = None;
+                    self.bots_shown = false;
+                }
+            }
+            self.folds_open[index] = folds_open[index];
+        }
+        let bots_row = self.bots_row;
+        let bots_hover = self.bots_hover;
+
+        // A25：工具只在「指针在容器内且正停在这一行」时显形，150ms 淡入
+        // （Kettu `--duration-fast`）；离开行的那一帧立刻消失（`transition: none`），
+        // 滑到行间空隙或离开容器同样如此。
         for (index, tools) in self.nav_tools.iter_mut().enumerate() {
-            tools.retarget(
-                hover_target(self.nav_row == Some(index)),
-                now,
-                reduce_motion,
-            );
+            let shown = self.nav_over && self.nav_hover == Some(index);
+            tools.retarget(hover_target(shown), now, reduce_motion || !shown);
         }
         for (index, tools) in self.bots_tools.iter_mut().enumerate() {
-            tools.retarget(hover_target(bots_row == Some(index)), now, reduce_motion);
-        }
-        for (index, fold) in self.folds.iter_mut().enumerate() {
-            fold.retarget(hover_target(self.fold_over[index]), now, reduce_motion);
+            let shown = self.bots_over && bots_hover == Some(index);
+            tools.retarget(hover_target(shown), now, reduce_motion || !shown);
         }
 
+        for index in 0..FOLD_COUNT {
+            let fold = &mut self.folds[index];
+            fold.hover
+                .retarget(hover_target(self.fold_over[index]), now, reduce_motion);
+            fold.glide.sync(folds_open[index], now, reduce_motion);
+        }
+
+        // A18：填充几何跟着「最后停留行」，可见性还要排除当前激活行（ownsFill）。
+        let active_index = workbench_nav_index(active);
+        let nav_placed = self.nav_over && self.nav_row.is_some();
+        let nav_visible = nav_placed && self.nav_row != Some(active_index);
         let nav_rect = match self.nav_row {
             Some(index) => nav_fill_rect(index),
             None => self.nav.rect_at(now),
         };
-        glide_fill_to(
-            &mut self.nav,
-            nav_rect,
-            self.nav_over && self.nav_row.is_some(),
-            now,
-            reduce_motion,
-        );
+        let nav_fresh = nav_placed && !self.nav_shown;
+        if nav_fresh && !reduce_motion && self.nav.opacity_at(now) <= 0.001 {
+            // 刚出现：先瞬移就位，随后只淡入透明度（Kettu data-glide=false）。
+            self.nav.retarget(nav_rect, false, now, true);
+        }
+        self.nav.retarget(nav_rect, nav_visible, now, reduce_motion);
+        self.nav_shown = nav_placed;
 
+        let bots_placed = self.bots_over && bots_row.is_some();
         let bots_rect = match bots_row {
             Some(index) => bot_fill_rect(index),
             None => self.bots.rect_at(now),
         };
-        glide_fill_to(
-            &mut self.bots,
-            bots_rect,
-            self.bots_over && bots_row.is_some(),
-            now,
-            reduce_motion,
-        );
+        let bots_fresh = bots_placed && !self.bots_shown;
+        if bots_fresh && !reduce_motion && self.bots.opacity_at(now) <= 0.001 {
+            self.bots.retarget(bots_rect, false, now, true);
+        }
+        self.bots
+            .retarget(bots_rect, bots_placed, now, reduce_motion);
+        self.bots_shown = bots_placed;
 
         self.footer
             .retarget(footer_fill_rect(), self.footer_over, now, reduce_motion);
@@ -465,7 +607,15 @@ impl SidebarMotionState {
                 .iter()
                 .map(|tools| tools.value_at(now))
                 .collect(),
-            folds: std::array::from_fn(|index| self.folds[index].value_at(now)),
+            folds: std::array::from_fn(|index| {
+                let fold = &self.folds[index];
+                FoldFrame {
+                    hover: fold.hover.value_at(now),
+                    height: fold.glide.height_at(now),
+                    content_opacity: fold.glide.content_opacity(now),
+                    running: fold.glide.is_running(now),
+                }
+            }),
             pulse: self.pulse.strength(now),
         }
     }
@@ -477,36 +627,69 @@ impl SidebarMotionState {
             || self.footer.is_running(now)
             || self.nav_tools.iter().any(|tools| tools.is_running(now))
             || self.bots_tools.iter().any(|tools| tools.is_running(now))
-            || self.folds.iter().any(|fold| fold.is_running(now))
+            || self
+                .folds
+                .iter()
+                .any(|fold| fold.hover.is_running(now) || fold.glide.is_running(now))
             || self.pulse.is_running(now)
     }
 
-    /// 记录指针进入的导航行；返回 `true` 表示状态确实变了（调用方据此重绘）。
-    fn set_nav_row(&mut self, index: usize) -> bool {
-        if self.nav_row == Some(index) {
-            return false;
-        }
+    /// 指针进入某一行导航：记录当前悬停行（A25 工具）与最后停留行（A18 几何）。
+    fn enter_nav_row(&mut self, index: usize) -> bool {
+        let hover_changed = self.nav_hover != Some(index);
+        let row_changed = self.nav_row != Some(index);
+        self.nav_hover = Some(index);
         self.nav_row = Some(index);
-        true
+        hover_changed || row_changed
     }
 
-    /// 记录指针进入的 Bot 子行。
-    fn set_bots_row(&mut self, index: usize) -> bool {
-        if self.bots_row == Some(index) {
-            return false;
+    /// 指针离开某一行导航：只清掉当前悬停行，最后停留行留给填充淡出。
+    ///
+    /// 从 A 行移到 B 行时 leave(A) 可能晚于 enter(B) 到达，因此只清自己。
+    fn leave_nav_row(&mut self, index: usize) -> bool {
+        if self.nav_hover == Some(index) {
+            self.nav_hover = None;
+            true
+        } else {
+            false
         }
+    }
+
+    /// 指针进入某个 Bot 子行。
+    fn enter_bots_row(&mut self, index: usize) -> bool {
+        let hover_changed = self.bots_hover != Some(index);
+        let row_changed = self.bots_row != Some(index);
+        self.bots_hover = Some(index);
         self.bots_row = Some(index);
-        true
+        hover_changed || row_changed
     }
 
-    /// 记录指针是否在导航容器内。
+    /// 指针离开某个 Bot 子行。
+    fn leave_bots_row(&mut self, index: usize) -> bool {
+        if self.bots_hover == Some(index) {
+            self.bots_hover = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 记录指针是否在导航容器内；离开容器时一并清掉当前悬停行。
     fn set_nav_over(&mut self, over: bool) -> bool {
-        std::mem::replace(&mut self.nav_over, over) != over
+        let mut changed = std::mem::replace(&mut self.nav_over, over) != over;
+        if !over && self.nav_hover.take().is_some() {
+            changed = true;
+        }
+        changed
     }
 
-    /// 记录指针是否在 Bot 列表容器内。
+    /// 记录指针是否在 Bot 列表容器内；离开容器时一并清掉当前悬停行。
     fn set_bots_over(&mut self, over: bool) -> bool {
-        std::mem::replace(&mut self.bots_over, over) != over
+        let mut changed = std::mem::replace(&mut self.bots_over, over) != over;
+        if !over && self.bots_hover.take().is_some() {
+            changed = true;
+        }
+        changed
     }
 
     /// 记录指针是否在底栏上。
@@ -521,6 +704,20 @@ impl SidebarMotionState {
             None => false,
         }
     }
+
+    /// 记录折叠内容的自然高度（来自 `on_children_prepainted`）；变化超过半像素才返回 true。
+    fn set_fold_height(&mut self, fold: usize, height: f32) -> bool {
+        match self.folds.get_mut(fold) {
+            Some(state) => {
+                let changed = (state.glide.measured - height).abs() > 0.5;
+                if changed {
+                    state.glide.measured = height;
+                }
+                changed
+            }
+            None => false,
+        }
+    }
 }
 
 /// 一帧的动效快照：视图层只读，不再触碰状态机。
@@ -530,7 +727,7 @@ struct SidebarMotionFrame {
     footer_fill: GlideLayer,
     nav_tools: Vec<f32>,
     bots_tools: Vec<f32>,
-    folds: [f32; FOLD_COUNT],
+    folds: [FoldFrame; FOLD_COUNT],
     pulse: f32,
 }
 
@@ -539,27 +736,20 @@ fn resize_tools(tools: &mut Vec<InterruptibleTransition>, len: usize) {
     if tools.len() == len {
         return;
     }
-    tools.resize_with(len, || InterruptibleTransition::new(0.0, DURATION_XS));
+    tools.resize_with(len, || InterruptibleTransition::new(0.0, DURATION_FAST));
 }
 
-/// 推进一条滑行填充；隐藏 → 显示时先就位、再淡入。
-///
-/// Kettu 的 `.kettu-glide-fill` 在 `data-glide="false"`（还没显示过、或减弱动效）
-/// 时只过渡 `opacity`，`transform` 直接落位：第一次悬停不该从列表顶部滑下来。
-/// 淡出途中重新进入则保留当前透明度继续滑行，避免闪一下再亮起。
-fn glide_fill_to(
-    fill: &mut GlideTransition,
-    rect: GlideRect,
-    visible: bool,
-    now: Instant,
-    reduce_motion: bool,
-) {
-    let hidden = fill.opacity_at(now) <= 0.001;
-    if visible && hidden && !reduce_motion {
-        // 不可见时的换行不参与几何插值：先瞬移到位，随后只淡入透明度。
-        fill.retarget(rect, false, now, true);
+/// 导航项在列表中的行号（与 `render_workbench` 的行序一致）。
+fn workbench_nav_index(nav: WorkbenchNav) -> usize {
+    match nav {
+        WorkbenchNav::NewSession => 0,
+        WorkbenchNav::Overview => 1,
+        WorkbenchNav::Artifacts => 2,
+        WorkbenchNav::Routines => 3,
+        WorkbenchNav::Marketplace => 4,
+        WorkbenchNav::Usage => 5,
+        WorkbenchNav::Bot => 6,
     }
-    fill.retarget(rect, visible, now, reduce_motion);
 }
 
 /// 悬停开关到插值目标的映射：`true → 1.0`（完全显形），`false → 0.0`。
@@ -1005,9 +1195,14 @@ impl SidebarView {
         // 每帧只推进一次状态机：目标没变时所有 `retarget` 都是空操作，
         // 全部播完后 `is_running` 返回 false，空闲时不再申请下一帧。
         let now = Instant::now();
-        motion.update(cx, |state, _| {
-            state.sync(now, reduce_motion, nav_len, wb.bots.len(), wb.active);
-        });
+        let input = MotionInput {
+            reduce_motion,
+            nav_len,
+            bots_len: wb.bots.len(),
+            active: wb.active,
+            folds_open: [wb.bots_expanded, wb.projects_expanded],
+        };
+        motion.update(cx, |state, _| state.sync(now, &input));
         let running = motion.read(cx).is_running(now);
         let frame = motion.read(cx).frame(now);
         if running {
@@ -1107,11 +1302,13 @@ impl SidebarView {
                         .px(px(8.))
                         .rounded(px(ROW_RADIUS))
                         .on_hover(move |hovered, _window, cx| {
-                            if !*hovered {
-                                return;
-                            }
                             row_motion.update(cx, |state, cx| {
-                                if state.set_bots_row(index) {
+                                let changed = if *hovered {
+                                    state.enter_bots_row(index)
+                                } else {
+                                    state.leave_bots_row(index)
+                                };
+                                if changed {
                                     cx.notify();
                                 }
                             });
@@ -1129,12 +1326,14 @@ impl SidebarView {
                                 .text_sm()
                                 .child(name.clone()),
                         )
-                        // A25：移除按钮占好位置，随悬停 120ms 渐显，避免行文字跳动。
+                        // A25：移除按钮占好位置，悬停时 150ms 渐显；隐藏期间不可点
+                        // （Kettu `pointer-events: none`），避免透明按钮被误触。
                         .child(
                             div().flex_shrink_0().opacity(tools_opacity).child(
                                 Button::new(remove_id)
                                     .ghost()
                                     .xsmall()
+                                    .disabled(tools_opacity <= 0.001)
                                     .icon(Icon::new(IconName::X).size_3())
                                     .tooltip("移除 Bot")
                                     .on_click(move |event, window, cx| {
@@ -1175,23 +1374,31 @@ impl SidebarView {
             .child(self.workbench_fold_section(FoldSection {
                 id: "kettu-bots-fold",
                 title: "Bot",
+                fold: 0,
                 mounted: wb.bots_mounted,
-                progress: wb.bots_progress,
                 expanded: wb.bots_expanded,
-                hover: frame.folds[0],
+                height: frame.folds[0].height,
+                content_opacity: frame.folds[0].content_opacity,
+                running: frame.folds[0].running,
+                hover: frame.folds[0].hover,
                 on_hover: Some(fold_hover_handler(motion.clone(), 0)),
                 on_toggle: Some(self.handler(SidebarAction::ToggleBots)),
+                motion: motion.clone(),
                 content: bots_body,
             }))
             .child(self.workbench_fold_section(FoldSection {
                 id: "kettu-projects-fold",
                 title: "项目",
+                fold: 1,
                 mounted: wb.projects_mounted,
-                progress: wb.projects_progress,
                 expanded: wb.projects_expanded,
-                hover: frame.folds[1],
+                height: frame.folds[1].height,
+                content_opacity: frame.folds[1].content_opacity,
+                running: frame.folds[1].running,
+                hover: frame.folds[1].hover,
                 on_hover: Some(fold_hover_handler(motion.clone(), 1)),
                 on_toggle: Some(self.handler(SidebarAction::ToggleProjects)),
+                motion: motion.clone(),
                 content: projects_body.into_any_element(),
             }));
 
@@ -1357,7 +1564,7 @@ impl SidebarView {
     }
 
     /// 一行 Kettu 导航：悬停填充由外层那条滑行层统一绘制，行内只放高亮、
-    /// 定位脉冲（A20）与随悬停 120ms 渐显的行尾工具（A25）。
+    /// 定位脉冲（A20）与随悬停 150ms 渐显的行尾工具（A25）。
     fn workbench_nav_row(
         &self,
         index: usize,
@@ -1389,13 +1596,16 @@ impl SidebarView {
                 .px(px(8.))
                 .rounded(px(ctx.radius))
                 .cursor_pointer()
-                // 只记录指针进入的行；离开由容器统一收尾，滑过 2px 空隙时填充不闪。
+                // 进入记录当前悬停行与最后停留行；离开只清当前悬停行，
+                // 填充几何留给容器收尾，滑过 2px 空隙时填充不闪、工具立刻收起。
                 .on_hover(move |hovered, _window, cx| {
-                    if !*hovered {
-                        return;
-                    }
                     hover_motion.update(cx, |state, cx| {
-                        if state.set_nav_row(index) {
+                        let changed = if *hovered {
+                            state.enter_nav_row(index)
+                        } else {
+                            state.leave_nav_row(index)
+                        };
+                        if changed {
                             cx.notify();
                         }
                     });
@@ -1448,7 +1658,8 @@ impl SidebarView {
         element.into_any_element()
     }
 
-    /// 可折叠分组（Bot / 项目）：显隐进度来自 `PresenceTransition`，位移与透明度都取 `crate::motion`。
+    /// 可折叠分组（Bot / 项目）：A19 高度滑行来自 `FoldTransition`（320ms 高度 +
+    /// 180ms 内容透明度），展开高度由 `on_children_prepainted` 量到的内容自然高度给出。
     ///
     /// A26：分组标签在悬停时提亮，箭头只在折叠态常驻、展开态随悬停渐显；
     /// 方向切换用 200ms 淡入代替 Kettu 的 90° 旋转（GPUI 没有通用旋转）。
@@ -1456,12 +1667,16 @@ impl SidebarView {
         let FoldSection {
             id,
             title,
+            fold,
             mounted,
-            progress,
             expanded,
+            height,
+            content_opacity,
+            running,
             hover,
             on_hover,
             on_toggle,
+            motion,
             content,
         } = section;
         let chevron = if expanded {
@@ -1506,16 +1721,35 @@ impl SidebarView {
             head = head.on_click(move |event, window, cx| on_toggle(event, window, cx));
         }
         let mut section = v_flex().w_full().gap(px(2.)).child(head);
-        if mounted {
-            section = section.child(
-                div()
-                    .id(body_id)
-                    .w_full()
-                    .opacity(presence_opacity(progress))
-                    .pt(presence_offset(progress))
-                    .overflow_hidden()
-                    .child(content),
-            );
+        // 收起时 PresenceTransition 先卸载（160ms），高度滑行要 320ms：两者取并集，
+        // 滑完才真正卸载（Kettu `SidebarFold` 的 `kept`）。
+        if mounted || expanded || running {
+            let measure = motion.clone();
+            let mut body = div()
+                .on_children_prepainted(move |bounds, _window, cx| {
+                    let Some(child) = bounds.first() else {
+                        return;
+                    };
+                    let height = child.size.height.as_f32();
+                    measure.update(cx, |state, cx| {
+                        if state.set_fold_height(fold, height) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .id(body_id)
+                .w_full()
+                .overflow_hidden()
+                .opacity(content_opacity);
+            // 完全展开且静止时交还自然高度（Kettu `releaseFold`），内容增删不被裁切。
+            if !(expanded && !running) {
+                body = body.h(px(height));
+            }
+            // 收起期间内容不可交互（Kettu `inert={!open}`）。
+            if !expanded {
+                body = body.occlude();
+            }
+            section = section.child(body.child(div().w_full().flex_shrink_0().child(content)));
         }
         section.into_any_element()
     }
@@ -1576,13 +1810,32 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        bot_fill_rect, footer_fill_rect, nav_fill_rect, SidebarMotionState, WorkbenchNav,
-        BOT_ROW_HEIGHT, DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS, FOOTER_FILL_HEIGHT,
-        NAV_ROW_HEIGHT, ROW_GAP,
+        bot_fill_rect, footer_fill_rect, nav_fill_rect, FoldGlide, MotionInput, SidebarMotionState,
+        WorkbenchNav, BOT_ROW_HEIGHT, DURATION_FAST, DURATION_GLIDE, DURATION_PULSE_REVEAL,
+        DURATION_XS, FOOTER_FILL_HEIGHT, NAV_ROW_HEIGHT, ROW_GAP,
     };
+    use crate::motion::{DURATION_BASE, DURATION_OPEN};
 
     fn step(millis: u64) -> Duration {
         Duration::from_millis(millis)
+    }
+
+    /// 默认输入：7 行导航、无 Bot、两个折叠分组都展开、动效开启。
+    fn input(active: WorkbenchNav) -> MotionInput {
+        MotionInput {
+            reduce_motion: false,
+            nav_len: 7,
+            bots_len: 0,
+            active,
+            folds_open: [true, true],
+        }
+    }
+
+    fn bots_input(active: WorkbenchNav, bots_len: usize) -> MotionInput {
+        MotionInput {
+            bots_len,
+            ..input(active)
+        }
     }
 
     #[test]
@@ -1607,7 +1860,7 @@ mod tests {
     fn first_hover_fades_in_at_the_row_without_sliding_from_the_top() {
         let start = Instant::now();
         let mut state = SidebarMotionState::new();
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        state.sync(start, &input(WorkbenchNav::NewSession));
         assert!(
             state.frame(start).nav_fill.opacity.abs() < f32::EPSILON,
             "静止时填充完全透明"
@@ -1616,8 +1869,8 @@ mod tests {
 
         // 第一次悬停第 3 行：几何直接落在该行，只有透明度淡入（Kettu data-glide=false）。
         state.set_nav_over(true);
-        state.set_nav_row(3);
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        state.enter_nav_row(3);
+        state.sync(start, &input(WorkbenchNav::NewSession));
         assert!(state.is_running(start));
 
         let target = nav_fill_rect(3);
@@ -1647,13 +1900,14 @@ mod tests {
         let start = Instant::now();
         let mut state = SidebarMotionState::new();
         state.set_nav_over(true);
-        state.set_nav_row(3);
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        state.enter_nav_row(3);
+        state.sync(start, &input(WorkbenchNav::NewSession));
         let switch = start + DURATION_GLIDE;
 
         // 指针移到下一行：几何从第 3 行滑向第 5 行，透明度保持 1。
-        state.set_nav_row(5);
-        state.sync(switch, false, 7, 0, WorkbenchNav::NewSession);
+        state.leave_nav_row(3);
+        state.enter_nav_row(5);
+        state.sync(switch, &input(WorkbenchNav::NewSession));
         let halfway = state.frame(switch + step(30)).nav_fill;
         assert!(
             halfway.rect.y > nav_fill_rect(3).y && halfway.rect.y < nav_fill_rect(5).y,
@@ -1677,18 +1931,85 @@ mod tests {
         // 指针只在容器内、还没进入任何一行：不显示填充（也不从第 0 行凭空淡入）。
         let mut state = SidebarMotionState::new();
         state.set_nav_over(true);
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        state.sync(start, &input(WorkbenchNav::NewSession));
         assert!(state.frame(start).nav_fill.opacity.abs() < f32::EPSILON);
 
-        // 停在第 1 行后又滑到 2px 行间空隙：行悬停不变、容器仍为 hover，填充留在原处。
-        state.set_nav_row(1);
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        // 停在第 1 行后又滑到 2px 行间空隙：行悬停清空、容器仍为 hover，
+        // 填充留在原处，但行尾工具立刻收起。
+        state.enter_nav_row(1);
+        state.sync(start, &input(WorkbenchNav::NewSession));
         let after = start + DURATION_GLIDE;
-        state.sync(after, false, 7, 0, WorkbenchNav::NewSession);
+        state.leave_nav_row(1);
+        state.sync(after, &input(WorkbenchNav::NewSession));
         let shown = state.frame(after);
         assert!((shown.nav_fill.opacity - 1.0).abs() < f32::EPSILON);
         assert_eq!(shown.nav_fill.rect, nav_fill_rect(1));
+        assert!(
+            shown.nav_tools[1].abs() < f32::EPSILON,
+            "滑到行间空隙时行尾工具必须收起"
+        );
         assert!(!state.is_running(after));
+    }
+
+    #[test]
+    fn hover_tools_hide_when_the_pointer_leaves_the_row_or_container() {
+        let start = Instant::now();
+        // 激活项是「总览」（第 1 行），悬停第 0 行时填充正常显形。
+        let active = WorkbenchNav::Overview;
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.set_bots_over(true);
+        state.enter_nav_row(0);
+        state.enter_bots_row(0);
+        state.sync(start, &bots_input(active, 2));
+
+        // 150ms 淡入（Kettu `--duration-fast`）。
+        let mid = state.frame(start + step(75));
+        assert!(mid.nav_tools[0] > 0.0 && mid.nav_tools[0] < 1.0);
+        assert!(mid.bots_tools[0] > 0.0 && mid.bots_tools[0] < 1.0);
+        let shown = state.frame(start + DURATION_FAST);
+        assert!((shown.nav_tools[0] - 1.0).abs() < f32::EPSILON);
+        assert!((shown.bots_tools[0] - 1.0).abs() < f32::EPSILON);
+
+        // 滑到行间空隙：工具立刻消失（Kettu `transition: none`），填充仍留在原行。
+        let gap = start + DURATION_GLIDE;
+        state.leave_nav_row(0);
+        state.leave_bots_row(0);
+        state.sync(gap, &bots_input(active, 2));
+        let in_gap = state.frame(gap);
+        assert!(
+            in_gap.nav_tools[0].abs() < f32::EPSILON,
+            "空隙里导航行工具必须收起"
+        );
+        assert!(in_gap.bots_tools[0].abs() < f32::EPSILON);
+        assert!(
+            (in_gap.nav_fill.opacity - 1.0).abs() < f32::EPSILON,
+            "填充仍留在原行"
+        );
+        assert!((in_gap.bots_fill.opacity - 1.0).abs() < f32::EPSILON);
+
+        // 回到行上再离开容器：容器离开同样清掉悬停行，工具保持隐藏、填充淡出。
+        state.enter_nav_row(2);
+        state.enter_bots_row(1);
+        state.sync(gap, &bots_input(active, 2));
+        assert!((state.frame(gap + DURATION_FAST).nav_tools[2] - 1.0).abs() < f32::EPSILON);
+        let leave = gap + DURATION_GLIDE;
+        state.set_nav_over(false);
+        state.set_bots_over(false);
+        state.sync(leave, &bots_input(active, 2));
+        let left = state.frame(leave);
+        assert!(
+            left.nav_tools[2].abs() < f32::EPSILON,
+            "离开容器后导航行工具必须收起"
+        );
+        assert!(left.bots_tools[1].abs() < f32::EPSILON);
+        let fading = state.frame(leave + step(60));
+        assert!(
+            fading.nav_fill.opacity > 0.0 && fading.nav_fill.opacity < 1.0,
+            "填充在最后一行淡出"
+        );
+        assert_eq!(fading.nav_fill.rect, nav_fill_rect(2));
+        assert!(!state.is_running(leave + DURATION_GLIDE));
     }
 
     #[test]
@@ -1696,13 +2017,13 @@ mod tests {
         let start = Instant::now();
         let mut state = SidebarMotionState::new();
         state.set_nav_over(true);
-        state.set_nav_row(2);
-        state.sync(start, false, 7, 0, WorkbenchNav::Overview);
+        state.enter_nav_row(2);
+        state.sync(start, &input(WorkbenchNav::Overview));
         let landed = start + DURATION_GLIDE;
 
         // 离开容器：只淡出透明度，几何停在最后一行（Kettu fadeOut 语义）。
         state.set_nav_over(false);
-        state.sync(landed, false, 7, 0, WorkbenchNav::Overview);
+        state.sync(landed, &input(WorkbenchNav::Overview));
         let fading = state.frame(landed + step(60)).nav_fill;
         assert_eq!(fading.rect, nav_fill_rect(2), "淡出时几何不得滑回顶部");
         assert!(fading.opacity > 0.0 && fading.opacity < 1.0);
@@ -1713,17 +2034,54 @@ mod tests {
     }
 
     #[test]
-    fn hover_tools_reveal_in_120ms_and_fade_back() {
+    fn hovering_the_active_row_hides_the_glide_fill_at_that_row() {
         let start = Instant::now();
+        // 「总览」是第 1 行，也是当前激活项。
+        let active = WorkbenchNav::Overview;
         let mut state = SidebarMotionState::new();
         state.set_nav_over(true);
-        state.set_nav_row(0);
-        state.set_bots_over(true);
-        state.set_bots_row(0);
-        state.sync(start, false, 7, 2, WorkbenchNav::NewSession);
+        state.enter_nav_row(1);
+        state.sync(start, &input(active));
 
-        // 120ms 内渐显：60ms 处半显，未悬停的行保持隐藏。
-        let mid = state.frame(start + step(60));
+        // 指针停在当前激活行：激活行自己的填充接管，滑行层让位（Kettu ownsFill），
+        // 几何停在该行。
+        let covered = state.frame(start + DURATION_GLIDE).nav_fill;
+        assert_eq!(covered.rect, nav_fill_rect(1));
+        assert!(
+            covered.opacity.abs() < f32::EPSILON,
+            "激活行自己的填充接管，滑行层让位"
+        );
+
+        // 移开后从激活行滑出去，而不是从别处起跑。
+        let leave_active = start + DURATION_GLIDE;
+        state.leave_nav_row(1);
+        state.enter_nav_row(3);
+        state.sync(leave_active, &input(active));
+        let sliding = state.frame(leave_active + step(30)).nav_fill;
+        assert!(
+            sliding.rect.y > nav_fill_rect(1).y && sliding.rect.y < nav_fill_rect(3).y,
+            "从激活行滑出：{}",
+            sliding.rect.y
+        );
+        assert!(sliding.opacity > 0.0);
+        let landed = state.frame(leave_active + DURATION_GLIDE).nav_fill;
+        assert_eq!(landed.rect, nav_fill_rect(3));
+        assert!((landed.opacity - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn hover_tools_reveal_in_150ms_and_switch_rows() {
+        let start = Instant::now();
+        let active = WorkbenchNav::Overview;
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.set_bots_over(true);
+        state.enter_nav_row(0);
+        state.enter_bots_row(0);
+        state.sync(start, &bots_input(active, 2));
+
+        // 150ms 内渐显：75ms 处半显，未悬停的行保持隐藏。
+        let mid = state.frame(start + step(75));
         assert!(mid.nav_tools[0] > 0.0 && mid.nav_tools[0] < 1.0);
         assert!(mid.bots_tools[0] > 0.0 && mid.bots_tools[0] < 1.0);
         assert!(
@@ -1732,44 +2090,44 @@ mod tests {
         );
         assert!(mid.bots_tools[1].abs() < f32::EPSILON);
 
-        let shown = state.frame(start + DURATION_XS);
+        let shown = state.frame(start + DURATION_FAST);
         assert!((shown.nav_tools[0] - 1.0).abs() < f32::EPSILON);
         assert!((shown.bots_tools[0] - 1.0).abs() < f32::EPSILON);
         assert!(
-            !state.is_running(start + step(500)),
+            !state.is_running(start + DURATION_GLIDE),
             "滑行与工具都应在 180ms 内播完，不留常驻帧"
         );
 
-        // 换行：旧行工具渐隐、新行渐显，互不干扰。
-        let leave = start + DURATION_XS;
-        state.set_nav_row(2);
-        state.set_bots_row(1);
-        state.sync(leave, false, 7, 2, WorkbenchNav::NewSession);
-        let leaving = state.frame(leave + step(60));
+        // 换行：旧行工具立刻收起，新行 150ms 渐显。
+        let switch = start + DURATION_FAST;
+        state.leave_nav_row(0);
+        state.enter_nav_row(2);
+        state.leave_bots_row(0);
+        state.enter_bots_row(1);
+        state.sync(switch, &bots_input(active, 2));
+        let switching = state.frame(switch);
         assert!(
-            leaving.nav_tools[0] > 0.0 && leaving.nav_tools[0] < 1.0,
-            "旧行工具渐隐"
+            switching.nav_tools[0].abs() < f32::EPSILON,
+            "旧行工具立刻收起"
         );
+        assert!(switching.bots_tools[0].abs() < f32::EPSILON);
+        let mid_switch = state.frame(switch + step(75));
         assert!(
-            leaving.nav_tools[2] > 0.0 && leaving.nav_tools[2] < 1.0,
+            mid_switch.nav_tools[2] > 0.0 && mid_switch.nav_tools[2] < 1.0,
             "新行工具渐显"
         );
-        assert!(leaving.bots_tools[0] > 0.0 && leaving.bots_tools[0] < 1.0);
-        assert!(leaving.bots_tools[1] > 0.0 && leaving.bots_tools[1] < 1.0);
-
-        let settled = state.frame(leave + DURATION_XS);
-        assert!(settled.nav_tools[0].abs() < f32::EPSILON);
+        assert!(mid_switch.bots_tools[1] > 0.0 && mid_switch.bots_tools[1] < 1.0);
+        let settled = state.frame(switch + DURATION_FAST);
         assert!((settled.nav_tools[2] - 1.0).abs() < f32::EPSILON);
-        assert!(settled.bots_tools[0].abs() < f32::EPSILON);
         assert!((settled.bots_tools[1] - 1.0).abs() < f32::EPSILON);
-        assert!(!state.is_running(leave + DURATION_GLIDE));
+        assert!(!state.is_running(switch + DURATION_GLIDE));
     }
 
     #[test]
     fn reveal_pulse_plays_once_per_active_change() {
         let start = Instant::now();
         let mut state = SidebarMotionState::new();
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
+        state.sync(start, &input(WorkbenchNav::NewSession));
         assert!(
             state.frame(start).pulse.abs() < f32::EPSILON,
             "首帧只记录激活项，不播脉冲"
@@ -1777,7 +2135,7 @@ mod tests {
 
         // 换到「总览」：起跑一轮 950ms 脉冲，18%（171ms）处到峰值。
         let switch = start + step(16);
-        state.sync(switch, false, 7, 0, WorkbenchNav::Overview);
+        state.sync(switch, &input(WorkbenchNav::Overview));
         assert!(
             state.frame(switch).pulse.abs() < f32::EPSILON,
             "脉冲从 0 起跑"
@@ -1787,7 +2145,7 @@ mod tests {
 
         // 同一激活项的普通重绘不重播。
         let sampled = state.frame(switch + step(300)).pulse;
-        state.sync(switch + step(300), false, 7, 0, WorkbenchNav::Overview);
+        state.sync(switch + step(300), &input(WorkbenchNav::Overview));
         let repeated = state.frame(switch + step(300)).pulse;
         assert!(
             (repeated - sampled).abs() < f32::EPSILON,
@@ -1800,65 +2158,123 @@ mod tests {
     }
 
     #[test]
-    fn re_entering_mid_fade_glides_back_without_a_blink() {
+    fn section_label_hover_fades_in_and_out() {
         let start = Instant::now();
         let mut state = SidebarMotionState::new();
-        state.set_nav_over(true);
-        state.set_nav_row(1);
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
-        let shown_at = start + DURATION_GLIDE;
+        state.sync(start, &input(WorkbenchNav::NewSession));
+        assert_eq!(state.frame(start).folds[0].hover, 0.0);
+        assert_eq!(state.frame(start).folds[1].hover, 0.0);
 
-        // 淡出到一半又重新进入另一行：保留当前透明度往回滑，不能先灭再亮。
-        state.set_nav_over(false);
-        state.sync(shown_at, false, 7, 0, WorkbenchNav::NewSession);
-        let fade_mid = shown_at + step(60);
-        let before = state.frame(fade_mid).nav_fill;
-        assert!(before.opacity > 0.0 && before.opacity < 1.0);
+        state.set_fold_over(0, true);
+        state.sync(start, &input(WorkbenchNav::NewSession));
+        let mid = state.frame(start + step(60));
+        assert!(mid.folds[0].hover > 0.0 && mid.folds[0].hover < 1.0);
+        assert!(
+            mid.folds[1].hover.abs() < f32::EPSILON,
+            "未悬停的分组头保持静默"
+        );
+        assert!((state.frame(start + DURATION_XS).folds[0].hover - 1.0).abs() < f32::EPSILON);
+        assert!(!state.is_running(start + DURATION_XS));
 
-        state.set_nav_over(true);
-        state.set_nav_row(4);
-        state.sync(fade_mid, false, 7, 0, WorkbenchNav::NewSession);
-        let reentered = state.frame(fade_mid).nav_fill;
+        state.set_fold_over(0, false);
+        state.sync(start + DURATION_XS, &input(WorkbenchNav::NewSession));
+        let leaving = state.frame(start + DURATION_XS + step(60)).folds[0].hover;
+        assert!(leaving > 0.0 && leaving < 1.0);
         assert!(
-            (reentered.opacity - before.opacity).abs() < f32::EPSILON,
-            "重新进入的瞬间不得闪断透明度"
-        );
-        assert_eq!(
-            reentered.rect,
-            nav_fill_rect(1),
-            "重新进入的瞬间几何还在原行，不会跳"
-        );
-        let sliding = state.frame(fade_mid + step(30)).nav_fill;
-        assert!(
-            sliding.rect.y > nav_fill_rect(1).y && sliding.rect.y < nav_fill_rect(4).y,
-            "淡出途中换行仍从当前位置滑过去：{}",
-            sliding.rect.y
-        );
-        assert!(
-            (state.frame(fade_mid + DURATION_GLIDE).nav_fill.opacity - 1.0).abs() < f32::EPSILON
+            state.frame(start + DURATION_XS + DURATION_XS).folds[0]
+                .hover
+                .abs()
+                < f32::EPSILON
         );
     }
 
     #[test]
-    fn section_label_hover_fades_in_and_out() {
+    fn fold_glide_animates_height_and_content_opacity() {
+        let start = Instant::now();
+        let mut glide = FoldGlide::new();
+        glide.measured = 120.0;
+
+        // 首次量到高度并展开：直接落位（启动时不该播展开动画）。
+        glide.sync(true, start, false);
+        assert!((glide.height_at(start) - 120.0).abs() < f32::EPSILON);
+        assert!(!glide.is_running(start));
+
+        // 收起：320ms 高度滑到 0，内容在后 180ms 淡出。
+        let collapse = start + step(16);
+        glide.sync(false, collapse, false);
+        assert!(glide.is_running(collapse));
+        let mid = glide.height_at(collapse + step(160));
+        assert!(mid > 0.0 && mid < 120.0, "中途高度越界：{mid}");
+        assert!(
+            (glide.content_opacity(collapse) - 1.0).abs() < f32::EPSILON,
+            "折叠起跑时内容仍完全可见"
+        );
+        let mid_opacity = glide.content_opacity(collapse + step(120));
+        assert!(
+            mid_opacity > 0.0 && mid_opacity < 1.0,
+            "折叠途中内容透明度越界：{mid_opacity}"
+        );
+        assert!(glide.height_at(collapse + DURATION_OPEN).abs() < f32::EPSILON);
+        assert!(glide.content_opacity(collapse + DURATION_OPEN).abs() < f32::EPSILON);
+        assert!(!glide.is_running(collapse + DURATION_OPEN));
+
+        // 展开：320ms 高度 0 → 120，内容在前 180ms 淡入。
+        let open = collapse + DURATION_OPEN;
+        glide.sync(true, open, false);
+        assert!(glide.is_running(open));
+        let mid_open = glide.height_at(open + step(160));
+        assert!(
+            mid_open > 0.0 && mid_open < 120.0,
+            "中途高度越界：{mid_open}"
+        );
+        assert!(glide.content_opacity(open + step(90)) > 0.0);
+        assert!(
+            (glide.content_opacity(open + DURATION_BASE) - 1.0).abs() < 1e-4,
+            "180ms 内容完全淡入"
+        );
+        assert!((glide.height_at(open + DURATION_OPEN) - 120.0).abs() < f32::EPSILON);
+        assert!(!glide.is_running(open + DURATION_OPEN));
+
+        // 展开态内容高度变化：静止时直接落到新高度，不裁切。
+        glide.measured = 160.0;
+        glide.sync(true, open + DURATION_OPEN, false);
+        assert!((glide.height_at(open + DURATION_OPEN) - 160.0).abs() < f32::EPSILON);
+        assert!(!glide.is_running(open + DURATION_OPEN));
+
+        // reduce_motion：瞬切并停止调度。
+        glide.sync(false, open + DURATION_OPEN, true);
+        assert!(glide.height_at(open + DURATION_OPEN).abs() < f32::EPSILON);
+        assert!(!glide.is_running(open + DURATION_OPEN));
+    }
+
+    #[test]
+    fn collapsing_a_fold_clears_stale_hover_flags() {
         let start = Instant::now();
         let mut state = SidebarMotionState::new();
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
-        assert_eq!(state.frame(start).folds, [0.0, 0.0]);
-
+        state.set_bots_over(true);
+        state.enter_bots_row(0);
         state.set_fold_over(0, true);
-        state.sync(start, false, 7, 0, WorkbenchNav::NewSession);
-        let mid = state.frame(start + step(60));
-        assert!(mid.folds[0] > 0.0 && mid.folds[0] < 1.0);
-        assert!(mid.folds[1].abs() < f32::EPSILON, "未悬停的分组头保持静默");
-        assert!((state.frame(start + DURATION_XS).folds[0] - 1.0).abs() < f32::EPSILON);
-        assert!(!state.is_running(start + DURATION_XS));
+        state.sync(start, &bots_input(WorkbenchNav::NewSession, 2));
+        assert!(state.frame(start + DURATION_FAST).bots_tools[0] > 0.9);
 
-        state.set_fold_over(0, false);
-        state.sync(start + DURATION_XS, false, 7, 0, WorkbenchNav::NewSession);
-        let leaving = state.frame(start + DURATION_XS + step(60)).folds[0];
-        assert!(leaving > 0.0 && leaving < 1.0);
-        assert!(state.frame(start + DURATION_XS + DURATION_XS).folds[0].abs() < f32::EPSILON);
+        // Bot 分组收起：指向内容的悬停标记与分组头悬停都要清掉。
+        let collapse = start + DURATION_FAST;
+        let mut collapsed = bots_input(WorkbenchNav::NewSession, 2);
+        collapsed.folds_open = [false, true];
+        state.sync(collapse, &collapsed);
+        let after = state.frame(collapse + DURATION_GLIDE);
+        assert!(
+            after.bots_tools[0].abs() < f32::EPSILON,
+            "收起后 Bot 工具必须收起"
+        );
+        assert!(
+            after.folds[0].hover.abs() < f32::EPSILON,
+            "收起后分组头悬停复位"
+        );
+        assert!(after.bots_fill.opacity.abs() < f32::EPSILON);
+        assert!(!state.bots_over);
+        assert_eq!(state.bots_row, None);
+        assert_eq!(state.bots_hover, None);
     }
 
     #[test]
@@ -1866,12 +2282,14 @@ mod tests {
         let now = Instant::now();
         let mut state = SidebarMotionState::new();
         state.set_nav_over(true);
-        state.set_nav_row(4);
+        state.enter_nav_row(4);
         state.set_bots_over(true);
-        state.set_bots_row(1);
+        state.enter_bots_row(1);
         state.set_footer_over(true);
         state.set_fold_over(0, true);
-        state.sync(now, true, 7, 3, WorkbenchNav::Usage);
+        let mut snapped = bots_input(WorkbenchNav::Usage, 3);
+        snapped.reduce_motion = true;
+        state.sync(now, &snapped);
 
         let frame = state.frame(now);
         assert_eq!(frame.nav_fill.rect, nav_fill_rect(4));
@@ -1884,7 +2302,7 @@ mod tests {
             "行尾工具瞬时到位"
         );
         assert!((frame.bots_tools[1] - 1.0).abs() < f32::EPSILON);
-        assert!((frame.folds[0] - 1.0).abs() < f32::EPSILON);
+        assert!((frame.folds[0].hover - 1.0).abs() < f32::EPSILON);
         assert!(frame.pulse.abs() < f32::EPSILON, "减弱动态效果不播定位脉冲");
         assert!(!state.is_running(now), "减弱动态效果不得申请重绘");
     }
@@ -1894,28 +2312,44 @@ mod tests {
         let start = Instant::now();
         let mut state = SidebarMotionState::new();
         state.set_bots_over(true);
-        state.set_bots_row(2);
-        state.sync(start, false, 7, 4, WorkbenchNav::NewSession);
+        state.enter_bots_row(2);
+        state.sync(start, &bots_input(WorkbenchNav::NewSession, 4));
         assert_eq!(
             state.frame(start + DURATION_GLIDE).bots_fill.rect,
             bot_fill_rect(2)
         );
 
-        // 删掉 Bot 后行数变少：状态机随行数收缩，帧快照不越界。
+        // 删掉 Bot 后行数变少：状态机随行数收缩，并把过滤后的行号写回。
         let shrink = start + DURATION_GLIDE;
-        state.sync(shrink, false, 7, 1, WorkbenchNav::NewSession);
+        state.sync(shrink, &bots_input(WorkbenchNav::NewSession, 1));
         let frame = state.frame(shrink);
         assert_eq!(frame.bots_tools.len(), 1);
         assert!(frame.bots_tools[0].abs() < f32::EPSILON, "悬停行已不存在");
+        assert_eq!(state.bots_row, None, "越界行号必须清掉");
+        assert_eq!(state.bots_hover, None);
+
+        // 列表再长回来：旧行号不得「复活」。
+        let grow = shrink + step(16);
+        state.sync(grow, &bots_input(WorkbenchNav::NewSession, 4));
+        let regrown = state.frame(grow + DURATION_GLIDE);
+        assert!(
+            regrown.bots_fill.opacity.abs() < f32::EPSILON,
+            "旧悬停不得复活"
+        );
+        assert!(regrown.bots_tools.iter().all(|t| t.abs() < f32::EPSILON));
     }
 
     #[test]
     fn hover_writers_report_only_real_changes() {
         let mut state = SidebarMotionState::new();
-        assert!(state.set_nav_row(3));
-        assert!(!state.set_nav_row(3));
-        assert!(state.set_bots_row(1));
-        assert!(!state.set_bots_row(1));
+        assert!(state.enter_nav_row(3));
+        assert!(!state.enter_nav_row(3));
+        assert!(state.leave_nav_row(3));
+        assert!(!state.leave_nav_row(3), "重复离开不得重复通知");
+        assert!(state.enter_bots_row(1));
+        assert!(!state.enter_bots_row(1));
+        assert!(state.leave_bots_row(1));
+        assert!(!state.leave_bots_row(1));
         assert!(state.set_nav_over(true));
         assert!(!state.set_nav_over(true));
         assert!(state.set_fold_over(1, true));
@@ -1935,8 +2369,12 @@ mod tests {
             "滑行几何与悬停行必须跨帧持有"
         );
         assert!(
-            source.contains("state.sync(now, reduce_motion"),
-            "必须把 reduce_motion 交给状态机"
+            source.contains("state.sync(now, &input)"),
+            "必须把 reduce_motion 与折叠状态交给状态机"
+        );
+        assert!(
+            source.contains("FoldTransition"),
+            "A19 折叠必须走共享的 FoldTransition 原语"
         );
         // 拼接字面量，避免守卫匹配到测试源码自己。
         let instant_hover = ["group_", "hover(id"].concat();
