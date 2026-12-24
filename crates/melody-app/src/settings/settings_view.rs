@@ -7,8 +7,8 @@
 //! - 全部静态入口均已落地：常规（[`super::general_page`]）、外观
 //!   （[`super::appearance_page`]）、对话（[`super::chat_page`]）、通知（[`super::notification_page`]）、
 //!   布局与标签页（[`super::layout_page`]）、快捷键（[`super::shortcuts_page`]）、
-//!   关于（[`super::about_page`]）、配置导入导出（[`super::config_io_page`]）、
-//!   重置与清理（[`super::reset_page`]）；
+//!   工作流（[`super::workflows_page`]）、关于（[`super::about_page`]）、
+//!   配置导入导出（[`super::config_io_page`]）、重置与清理（[`super::reset_page`]）；
 //! - 插件分组只剩「按 `SettingField` 自动生成的插件子页」：插件本身的启停与
 //!   市场浏览在独立的一级「插件中心」（[`crate::shell::ShellRoute::PluginHub`]）。
 
@@ -31,6 +31,7 @@ use crate::settings::layout_page::LayoutPage;
 use crate::settings::notification_page::NotificationPage;
 use crate::settings::reset_page::ResetPage;
 use crate::settings::shortcuts_page::ShortcutsPage;
+use crate::settings::workflows_page::WorkflowsPage;
 use crate::settings::{SettingsEntry, SidebarWidthHandler};
 
 /// 主卡片内的左右内边距。
@@ -52,6 +53,7 @@ pub struct SettingsView {
     notifications: Entity<NotificationPage>,
     layout: Entity<LayoutPage>,
     shortcuts: Entity<ShortcutsPage>,
+    workflows: Entity<WorkflowsPage>,
     about: Entity<AboutPage>,
     /// 按插件 id 缓存的设置子页（首次进入时创建）。
     plugin_settings: HashMap<String, Entity<PluginSettingsPage>>,
@@ -99,6 +101,10 @@ impl SettingsView {
             let app_state = app_state.clone();
             cx.new(|cx| ShortcutsPage::new(app_state, window, cx))
         };
+        let workflows = {
+            let app_state = app_state.clone();
+            cx.new(|cx| WorkflowsPage::new(app_state, cx))
+        };
         let about = {
             let app_state = app_state.clone();
             cx.new(|cx| AboutPage::new(app_state, cx))
@@ -122,6 +128,7 @@ impl SettingsView {
             notifications,
             layout,
             shortcuts,
+            workflows,
             about,
             plugin_settings: HashMap::new(),
             plugin_center,
@@ -171,6 +178,7 @@ impl SettingsView {
             SettingsEntry::Appearance => self.appearance.clone().into_any_element(),
             SettingsEntry::Chat => self.chat.clone().into_any_element(),
             SettingsEntry::Agents => self.agents.clone().into_any_element(),
+            SettingsEntry::Workflows => self.workflows.clone().into_any_element(),
             SettingsEntry::Notifications => self.notifications.clone().into_any_element(),
             SettingsEntry::LayoutAndTabs => self.layout.clone().into_any_element(),
             SettingsEntry::Shortcuts => self.shortcuts.clone().into_any_element(),
