@@ -59,6 +59,7 @@ use crate::plugins::pages::PathPickGuard;
 use crate::plugins::renderer::{palette_from_app, render_markdown_readonly, TokenPalette};
 use crate::services::AppServices;
 use crate::settings::agents_page::AgentsPage;
+use crate::shell::split_pane::SplitToggleHandler;
 use crate::terminal_surface::{
     TerminalHooks, TerminalInputHook, TerminalPane, TerminalSelection, TerminalSelectionEndHook,
     TerminalSurface,
@@ -320,6 +321,14 @@ pub(crate) struct WorkbenchView {
     /// 只在 `GitOutcome::Worktrees` 到达且目录已真实存在时才开会话，
     /// 避免把先到的 `ListWorktrees` 响应误当成创建完成。
     pending_worktree: Option<PathBuf>,
+    /// 紧凑窗格：分屏次窗格隐藏侧栏，不接管全局引擎命令与窗口焦点。
+    compact: bool,
+    /// 主窗格分屏按钮的选中态（由壳层同步）。
+    split_open: bool,
+    /// 主窗格顶栏的分屏开关回调。
+    split_toggle: Option<SplitToggleHandler>,
+    /// 紧凑窗格顶栏的关闭分屏回调。
+    split_close: Option<SplitToggleHandler>,
 }
 
 /// 一条排队消息：文本 + 发送时一起带走的附件芯片。
@@ -432,6 +441,27 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(app_state, mcp_bridge, window, cx, false)
+    }
+
+    /// 构造分屏里的紧凑工作台：隐藏侧栏、不接管全局引擎命令与窗口焦点，
+    /// 拥有独立的会话 / 引擎 / 终端状态。
+    pub fn new_compact(
+        app_state: Entity<AppState>,
+        mcp_bridge: Option<Arc<McpBridge>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(app_state, mcp_bridge, window, cx, true)
+    }
+
+    fn build(
+        app_state: Entity<AppState>,
+        mcp_bridge: Option<Arc<McpBridge>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        compact: bool,
+    ) -> Self {
         let (config_root, settings, agents_settings, mcp_servers) = {
             let state = app_state.read(cx);
             (
@@ -483,16 +513,20 @@ impl WorkbenchView {
             let handle = EngineRuntime::start(engine_config).into_handle();
             handle.send(EngineCmd::ListAgents);
             handle.send(EngineCmd::CheckAgentUpdates);
-            let commands = handle.command_sender();
-            app_state.update(cx, |state, _| {
-                state.set_engine_commands(Arc::new(move |command| {
-                    let _ = commands.send(command);
-                }));
-            });
+            if !compact {
+                let commands = handle.command_sender();
+                app_state.update(cx, |state, _| {
+                    state.set_engine_commands(Arc::new(move |command| {
+                        let _ = commands.send(command);
+                    }));
+                });
+            }
             *engine.borrow_mut() = Some(handle);
         }
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
+        if !compact {
+            window.focus(&focus_handle, cx);
+        }
         let window_active = window.is_window_active();
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
@@ -616,6 +650,10 @@ impl WorkbenchView {
             workflow_run: None,
             session_tools_hover: HashMap::new(),
             pending_worktree: None,
+            compact,
+            split_open: false,
+            split_toggle: None,
+            split_close: None,
         };
         view.adopt_startup_workspaces();
         if let Some(store) = view.store.as_ref() {
@@ -632,9 +670,29 @@ impl WorkbenchView {
         }
         view.reload(cx);
         view.restore_selection();
+        if compact {
+            // 次窗格从空会话开始：不复制主窗格的选中会话，避免两个引擎同时写同一会话。
+            view.active_session = None;
+            view.draft_session = None;
+        }
         view.ensure_engine_pump(cx);
         view.load_active_history(cx);
         view
+    }
+
+    /// 分屏开关回调由壳层注入；主窗格顶栏的按钮触发它。
+    pub fn set_split_toggle(&mut self, handler: SplitToggleHandler) {
+        self.split_toggle = Some(handler);
+    }
+
+    /// 关闭分屏回调由壳层注入；紧凑窗格顶栏的按钮触发它。
+    pub fn set_split_close(&mut self, handler: SplitToggleHandler) {
+        self.split_close = Some(handler);
+    }
+
+    /// 同步主窗格分屏按钮的选中态。
+    pub fn set_split_open(&mut self, open: bool) {
+        self.split_open = open;
     }
 
     /// 环境变量 / 启动参数里的仓库：`MELODY_WORKSPACE`、`--workspace <dir>`。
@@ -778,6 +836,10 @@ impl WorkbenchView {
 
     /// 把当前选中项 / 抽屉状态写回配置（内部防抖落盘）。
     fn persist(&self, cx: &mut Context<Self>) {
+        if self.compact {
+            // 次窗格不覆盖主窗格持久化的选中工作区 / 会话。
+            return;
+        }
         let settings = {
             let mut settings = self.app_state.read(cx).workbench().clone();
             settings.active_workspace_id = self.active_workspace.clone();
@@ -3245,6 +3307,10 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.compact {
+            // 紧凑窗格隐藏侧栏：分屏次窗格不渲染工作区 / 会话树。
+            return div().into_any_element();
+        }
         let muted = cx.theme().muted_foreground;
         let nodes = self.nodes.clone();
         let live_ids: HashSet<&str> = nodes
@@ -3594,6 +3660,7 @@ impl WorkbenchView {
                 "wb-harness-toggle",
             )
         };
+        let split_control = self.render_split_control(&weak);
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
@@ -3642,8 +3709,55 @@ impl WorkbenchView {
             .child(refresh)
             .child(harness)
             .child(context_toggle)
+            .child(split_control)
             .child(terminal)
             .into_any_element()
+    }
+
+    /// 顶栏分屏控制：主窗格是分屏开关，紧凑窗格是关闭分屏。
+    fn render_split_control(&self, weak: &WeakEntity<Self>) -> AnyElement {
+        if self.compact {
+            let weak = weak.clone();
+            let close = self.split_close.clone();
+            return probe(
+                Button::new("wb-header-split-close")
+                    .ghost()
+                    .small()
+                    .tooltip("关闭分屏")
+                    .icon(Icon::new(IconName::X).size_4())
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |_, cx| {
+                            if let Some(handler) = close.clone() {
+                                handler(window, cx);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                "wb-header-split-close",
+            )
+            .into_any_element();
+        }
+        let weak = weak.clone();
+        let open = self.split_open;
+        let toggle = self.split_toggle.clone();
+        probe(
+            Button::new("wb-header-split")
+                .ghost()
+                .small()
+                .selected(open)
+                .tooltip(if open { "关闭分屏" } else { "分屏" })
+                .icon(Icon::new(IconName::Split).size_4())
+                .on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |_, cx| {
+                        if let Some(handler) = toggle.clone() {
+                            handler(window, cx);
+                        }
+                        cx.notify();
+                    });
+                }),
+            "wb-header-split",
+        )
+        .into_any_element()
     }
 
     /// 顶栏 Harness 按钮：展开 / 收起右侧管理面板，并持久化。
@@ -7387,9 +7501,11 @@ impl Render for WorkbenchView {
         }
 
         // 首页（空会话草稿）不显示会话顶栏与终端条：Kettu 的起始页是一整块主区。
-        // 会话有内容后两者自动回来，不额外存开关状态。
+        // 会话有内容后两者自动回来，不额外存开关状态。紧凑窗格始终保留顶栏，
+        // 分屏打开时主窗格也保留顶栏，让关闭分屏按钮在新建对话页也可用。
         let home_active = self.home_view_active();
-        let header = (!home_active).then(|| self.render_main_header(cx));
+        let header =
+            (!home_active || self.compact || self.split_open).then(|| self.render_main_header(cx));
         let body = self.render_main_body(&weak, window, cx);
         let drawer = (!home_active).then(|| self.render_terminal_drawer(&weak, cx));
 
@@ -7657,7 +7773,7 @@ mod layout_tests {
 
     use super::{
         choice_current, is_full_access_look, next_mode, AttachedFile, QueuedPrompt, SessionOptions,
-        WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
+        WorkbenchSidebar, WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::routines_scheduler;
@@ -7677,7 +7793,9 @@ mod layout_tests {
         AgentAcpState, AgentDistribution, AgentSummary, EngineCmd, EngineEvent, GitOutcome, RpcId,
         SessionChoice,
     };
+    use std::cell::Cell;
     use std::path::Path;
+    use std::rc::Rc;
     use std::time::Instant;
 
     const WINDOW_W: f32 = 1450.0;
@@ -11771,6 +11889,78 @@ mod layout_tests {
         assert!(
             cx.debug_bounds("wb-import-confirm").is_some(),
             "面板底部应有导入按钮"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn primary_header_exposes_split_toggle_and_invokes_handler(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        let clicked = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&clicked);
+        view.update(cx, |view, _| {
+            view.set_split_toggle(Rc::new(move |_, _| flag.set(true)));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-header-split-close").is_none(),
+            "主窗格不应出现关闭分屏按钮"
+        );
+        let toggle = cx
+            .debug_bounds("wb-header-split")
+            .expect("主窗格顶栏应有分屏开关");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        assert!(clicked.get(), "点击分屏开关应触发壳层回调");
+    }
+
+    #[gpui_kit::test]
+    fn compact_workbench_hides_sidebar_and_closes_split(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, view_cx) = cx
+            .add_window_view(|window, cx| WorkbenchView::new_compact(app_state, None, window, cx));
+        view_cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        let closed = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&closed);
+        view.update(view_cx, |view, _| {
+            view.set_split_close(Rc::new(move |_, _| flag.set(true)));
+        });
+        view_cx.run_until_parked();
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view_cx.debug_bounds("wb-header-split").is_none(),
+            "紧凑窗格不应出现分屏开关"
+        );
+        let close = view_cx
+            .debug_bounds("wb-header-split-close")
+            .expect("紧凑窗格顶栏应有闭合分屏按钮");
+        view_cx.simulate_click(close.center(), Modifiers::default());
+        assert!(closed.get(), "点击关闭分屏应触发壳层回调");
+
+        // 紧凑窗格的侧栏体不渲染工作区 / 会话树。
+        let (_sidebar, sidebar_cx) =
+            cx.add_window_view(|_, cx| WorkbenchSidebar::new(view.clone(), cx));
+        sidebar_cx.simulate_resize(size(px(240.0), px(720.0)));
+        sidebar_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            sidebar_cx.debug_bounds("wb-sidebar").is_none(),
+            "紧凑窗格不应渲染侧栏"
         );
     }
 }

@@ -12,6 +12,7 @@ pub mod pages;
 pub mod rail_menu;
 mod routines_scheduler;
 pub mod sidebar;
+mod split_pane;
 pub mod titlebar;
 pub mod window_controls;
 pub mod workbench;
@@ -77,6 +78,7 @@ use pages::{
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
 };
+use split_pane::{SplitDividerDragHandle, SplitPaneState, SplitToggleHandler};
 use workbench::{WorkbenchSidebar, WorkbenchView};
 use workspace_shell::WorkspaceShell;
 
@@ -416,6 +418,12 @@ pub struct ShellView {
     plugin_hub_view: Entity<PluginHubView>,
     /// 原生第一方工作台（工作区 / 会话 / 贴底终端）。
     workbench_view: Entity<WorkbenchView>,
+    /// 工作台双栏分屏状态（开关、比例、拖拽起点）。
+    workbench_split: SplitPaneState,
+    /// 分屏次窗格：独立的工作台实体（自己的会话 / 引擎 / 终端），关闭分屏时释放。
+    workbench_secondary: Option<Entity<WorkbenchView>>,
+    /// 分屏容器最近一次布局宽度（拖拽换算比例用）。
+    split_extent: Rc<Cell<f32>>,
     /// 进程级 MCP 桥；退出时关闭监听。
     mcp_bridge: Option<Arc<McpBridge>>,
     /// 工作台侧栏：渲染进壳层毛玻璃槽位，与主卡片共享同一份工作台状态。
@@ -782,6 +790,9 @@ impl ShellView {
             settings_view,
             plugin_hub_view,
             workbench_view,
+            workbench_split: SplitPaneState::new(),
+            workbench_secondary: None,
+            split_extent: Rc::new(Cell::new(0.0)),
             workbench_sidebar,
             plugin_center,
             mcp_bridge,
@@ -825,6 +836,14 @@ impl ShellView {
             _plugin_observation: plugin_observation,
         };
         shell.sync_plugin_pages(cx);
+        // 主窗格顶栏的分屏开关：壳层持有分屏状态与次窗格实体。
+        let weak_shell = cx.weak_entity();
+        let split_toggle: SplitToggleHandler = Rc::new(move |window, cx| {
+            let _ = weak_shell.update(cx, |shell, cx| shell.toggle_workbench_split(window, cx));
+        });
+        shell.workbench_view.update(cx, |view, _| {
+            view.set_split_toggle(split_toggle);
+        });
         shell.refresh_overview_if_visible(cx);
         shell
     }
@@ -881,6 +900,80 @@ impl ShellView {
             view.shutdown_engine();
             view.shutdown_terminals();
         });
+        if let Some(secondary) = &self.workbench_secondary {
+            secondary.update(cx, |view, _| {
+                view.shutdown_engine();
+                view.shutdown_terminals();
+            });
+        }
+    }
+
+    /// 切换工作台双栏分屏：打开时按需创建紧凑次窗格，关闭时释放它。
+    fn toggle_workbench_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workbench_split.toggle() {
+            self.close_workbench_split(cx);
+            return;
+        }
+        if self.workbench_secondary.is_none() {
+            let app_state = self.app_state.clone();
+            let bridge = self.mcp_bridge.clone();
+            let weak_shell = cx.weak_entity();
+            let split_close: SplitToggleHandler = Rc::new(move |_window, cx| {
+                let _ = weak_shell.update(cx, |shell, cx| shell.close_workbench_split(cx));
+            });
+            let secondary = cx.new(|cx| {
+                let mut view = WorkbenchView::new_compact(app_state, bridge, window, cx);
+                view.set_split_close(split_close);
+                view
+            });
+            self.workbench_secondary = Some(secondary);
+        }
+        self.workbench_view.update(cx, |view, cx| {
+            view.set_split_open(true);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// 关闭分屏：释放次窗格（引擎与终端随实体析构回收），回到单窗格。
+    fn close_workbench_split(&mut self, cx: &mut Context<Self>) {
+        self.workbench_split.close();
+        self.workbench_secondary = None;
+        self.workbench_view.update(cx, |view, cx| {
+            view.set_split_open(false);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// 分屏分隔条按下：记录拖拽起点。
+    fn begin_split_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workbench_split.is_open() {
+            return;
+        }
+        self.workbench_split.begin_drag(event.position.x.as_f32());
+        cx.notify();
+    }
+
+    /// 分屏分隔条拖拽：按容器宽度换算比例。
+    fn drag_split_divider(
+        &mut self,
+        event: &DragMoveEvent<SplitDividerDragHandle>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let extent = self.split_extent.get();
+        if self
+            .workbench_split
+            .drag_to(event.event.position.x.as_f32(), extent)
+        {
+            cx.notify();
+        }
     }
 
     /// 已启用插件的快照（Icon Rail / 侧栏 / 命令面板共用一份顺序）。
@@ -2023,6 +2116,34 @@ impl ShellView {
         crate::settings::apply_appearance(&self.app_state, appearance, Some(window), cx);
     }
 
+    /// 工作台路由的主卡片：单窗格直接渲染主工作台；分屏时并排渲染主窗格与紧凑次窗格。
+    fn render_workbench_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.workbench_split.is_open() {
+            return self.workbench_view.clone().into_any_element();
+        }
+        let Some(secondary) = self.workbench_secondary.clone() else {
+            return self.workbench_view.clone().into_any_element();
+        };
+        let primary = self.workbench_view.clone().into_any_element();
+        let secondary = secondary.into_any_element();
+        let ratio = self.workbench_split.ratio();
+        let dragging = self.workbench_split.is_dragging();
+        let extent = Rc::clone(&self.split_extent);
+        let accent = cx.theme().primary;
+        let border = cx.theme().border;
+        let on_begin_drag = cx.listener(Self::begin_split_drag);
+        split_pane::render_split_pane(
+            primary,
+            secondary,
+            ratio,
+            dragging,
+            extent,
+            accent,
+            border,
+            on_begin_drag,
+        )
+    }
+
     /// 当前路由对应的主卡片内容。
     ///
     /// 入场动画 id 由「路由 key + 切换代次」拼成：同一路由内的普通重绘（输入
@@ -2036,7 +2157,7 @@ impl ShellView {
     ) -> AnyElement {
         let dispatch = sidebar_dispatch(cx.weak_entity());
         let content = match route {
-            ShellRoute::Workbench => self.workbench_view.clone().into_any_element(),
+            ShellRoute::Workbench => self.render_workbench_card(cx),
             ShellRoute::PluginHub => self.plugin_hub_view.clone().into_any_element(),
             ShellRoute::Settings => self.settings_view.clone().into_any_element(),
             ShellRoute::Overview => {
@@ -2193,6 +2314,9 @@ impl Render for ShellView {
         // 每帧一次、队列为空时是空操作，不引入定时器。
         self.plugin_center
             .update(cx, |center, cx| center.flush_closed_windows(cx));
+        if !cx.has_active_drag() {
+            self.workbench_split.end_drag();
+        }
         let (appearance, stored_collapsed, configured_width) = {
             let state = self.app_state.read(cx);
             (
@@ -2613,6 +2737,7 @@ impl Render for ShellView {
             .on_action(cx.listener(Self::on_toggle_workbench_context_panel_action))
             .on_action(cx.listener(Self::on_save_workbench_file_action))
             .on_drag_move(cx.listener(Self::drag_sidebar))
+            .on_drag_move(cx.listener(Self::drag_split_divider))
             // 插件图标拖拽排序：根容器先清空上一帧的插入位置，槽位监听再按
             // 命中重设（捕获阶段从根到叶，顺序有保证）。
             .on_drag_move(cx.listener(Self::on_rail_drag_move))
