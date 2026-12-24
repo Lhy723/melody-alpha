@@ -11,15 +11,16 @@
 ## 核心特性
 
 - **原生毛玻璃三段式壳层**：固定 `52px` Icon Rail + 可拖拽调宽/折叠的半透明毛玻璃侧边栏 + 不透明圆角主卡片；全窗统一单层蒙层合成，杜绝左右色差断层。
+- **Kettu 风格工作台（主页 · 侧栏 · 原生页面）**：草稿会话显示居中起始页（问候语「你好，我是 Melody」、Agent 胶囊行、输入卡、本机 / 工作区 / 分支底栏、「对话 / 工作流」段控）；工作台侧栏改为 Kettu 式主导航（新建会话 / 总览 / 产物 / 定时任务 / 市场 / 用量 / Bot）+ 顶栏工具 + `Bot` / `项目` 可折叠分组 + 真实更新卡与账户行；总览 / 产物 / 定时任务 / 用量 / Bot 为独立原生路由页，市场复用插件中心；首页输入卡与对话页底部输入框都支持文件拖放附件。详见下文「Kettu 风格工作台」与 [`docs/20-KETTU-HOME-PARITY-AUDIT.md`](./docs/20-KETTU-HOME-PARITY-AUDIT.md)。
 - **纯微内核插件宿主壳层**：Icon Rail 顶部只展示已启用插件（按 `navigation.order` 排序），底部固定保留「插件中心」与「设置」；启动时优先进入排序第一的已启用插件，没有插件（或当前插件被停用）时自动落到「插件中心」。
 - **全套中文设置中心（零占位）**：
-  - 8 个设置子页：常规、外观（跟随系统 / 浅色 / 深色 / 3 套预设 / 自定义 Hex / 字体 / 毛玻璃透明度 / 减弱动态效果）、通知、布局与标签页（侧栏宽度）、快捷键、关于、配置导入导出、重置与清理。
+  - 10 个设置子页：常规、外观（跟随系统 / 浅色 / 深色 / 3 套预设 / 自定义 Hex / 字体 / 毛玻璃透明度 / 减弱动态效果）、对话、Agent、通知、布局与标签页（侧栏宽度）、快捷键、关于、配置导入导出、重置与清理。
 - **原生桌面体验**：
-  - `⌘K` / `Ctrl+K` 全局命令面板（18 条高频命令，评分模糊搜索，覆盖全部 8 个设置页、插件中心与已启用插件的动态命令）；
-  - 10 条单一真源全局快捷键，同步驱动按键绑定、macOS 原生顶部菜单栏与快捷键设置页；
+  - `⌘K` / `Ctrl+K` 全局命令面板（24 条内置高频命令，评分模糊搜索，覆盖全部 10 个设置页、插件中心与已启用插件的动态命令）；
+  - 15 条单一真源快捷键（13 条带全局键位 + 2 条仅菜单栏），同步驱动按键绑定、macOS 原生顶部菜单栏与快捷键设置页；
   - 多屏安全窗口几何记忆（拔掉外接屏自动拉回主屏可见工作区）；
   - Windows 自绘右上角窗口控制栏（最小化 / 最大化·还原 / 关闭）与 Release 控制台隐藏。
-- **统一动效底座（`motion.rs`）**：时长阶梯（`100 / 160 / 210 ms`）、可打断插值状态机（连按 `⌘B` 无缝反向折返），支持一键「减弱动态效果」。
+- **统一动效底座（`motion.rs`）**：Kettu 对齐的时长 token（`100 / 120 / 150 / 160 / 180 / 200 / 210 / 220 / 260 / 280 / 300 / 320 ms` 等，另含 `650 / 950 ms` 有限脉冲）与缓动曲线（`ease_standard` / `ease_out_quart` / `ease_out_quint` / `ease_out_expo` / `ease_fold` / `ease_segment` / `ease_picker_glide`）、可打断插值状态机（连按 `⌘B` 无缝反向折返）与 `PresenceTransition` / `GlideTransition` / `FoldTransition` / `ScaleTransition` / 弹层 / 有限脉冲等原语（全部 oneshot 有限时长，播完不再调度），支持一键「减弱动态效果」瞬切。
 - **系统集成与极致轻量化**：
   - 系统托盘常驻（`gpui-tray`）、原生系统通知（macOS `UNUserNotificationCenter` / Windows WinRT Toast，未打包时优雅降级为应用内 Toast）、自动更新（`mock-updater` 离线演示 + 可选 `updater-velopack` 生产后端）；
   - Release Profile 深度瘦身（`opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `strip = "symbols"`）：macOS `.app` 实测约 **14.9 MB**（含 Wasmtime 微内核），空闲 CPU **0.0%**，冷启动约 **313 ms**。
@@ -33,6 +34,37 @@
   - 插件侧可用 `melody-plugin-sdk` 写纯 Rust WASM（`cargo build --target wasm32-unknown-unknown` 一份产物跨 macOS / Windows），或按 NDJSON v2 编写原生 Sidecar 伴生进程，完整教程见 [`docs/PLUGIN-DEVELOPER-GUIDE.md`](./docs/PLUGIN-DEVELOPER-GUIDE.md)；
   - `plugins/` 内含两份示范插件：**本地文档库**（`fs` 读写 + `markdown-preview` 预览 + `ViewNode::Canvas` 关联图，导出 `notes.list/search/create/read`）与**联动助手**（独立 Icon Rail + 设置项，通过 `host:bus` 动态发现并调用文档库的能力），`./scripts/build-example-plugins.sh` 一键构建并安装到 `<config_root>/plugins/`。
 - **严格工程纪律**：工作区强制 `unsafe_code = "forbid"`、`unwrap_used = "deny"`、`expect_used = "deny"`，配置写入采用 `.tmp + fsync + rename` 原子落盘，损坏配置自动备份为 `config.json.bak`。
+
+## Kettu 风格工作台（主页 · 侧栏 · 原生页面）
+
+工作台与壳层侧栏提供 Kettu 风格的新建会话主页、导航侧栏与原生页面；逐项对标审计与实现状态见 [`docs/20-KETTU-HOME-PARITY-AUDIT.md`](./docs/20-KETTU-HOME-PARITY-AUDIT.md)。
+
+### 新建会话主页
+
+- **触发条件**：当前会话是空草稿（已加载、无消息块、无待审批、无错误、未在运行）时，主区显示居中起始页而不是对话流；发出的首条消息仍走 `send_prompt` → ACP 引擎，发送那一刻才把草稿会话落库。
+- **布局**：居中列——问候语「你好，我是 Melody」（28px / MEDIUM）→ Agent 胶囊行（已安装 Agent 的圆形图标，选中项展开为「图标 + 名字」，切换时宽度 / 底色 / 描边 160ms 插值）→ 输入卡 → 底栏。
+- **输入卡**：84px 高输入框（`@` 提及、`/` 命令与 Enter 发送沿用工作台既有键盘处理）、附件芯片行、工具行：`+` 附件、权限 / 模式菜单（Agent 自报的 `mode` 候选）、可选思考强度菜单（仅 Agent 上报 `thought_level` 时出现）、模型菜单（长列表带过滤）、圆形 `↑` 发送（空输入灰色、有内容点亮主色）。
+- **底栏**：「本机」胶囊 + 工作区下拉（显示当前工作区，含「添加本地仓库」与工作区切换，切换即新建会话）+ 分支按钮（当前工作区有 Git 分支时显示，点击打开 Git 上下文页）+「对话 / 工作流」段控（滑块 160ms 过渡）。
+- **工作流档位**：段控可切到「工作流」，此时只多一行说明「工作流编排即将接入：首条消息仍按对话发起」；首条消息始终按对话交给 ACP 引擎，工作流编排未接入。
+- **文件拖放**：文件 / 图片可直接拖到首页输入卡或对话页底部输入框上（悬停高亮），与 `+` 文件选择器共用同一条附件路径——`png` / `jpg` / `jpeg` / `webp` / `gif` 图片（单张 ≤ 4 MiB）发送时内联为 `PromptPart::Image`，其余文件作为 `PromptPart::ResourceLink` 引用（在工作区内时用相对路径）；目录、超限图片或不可读文件会给出中文原因提示。附件以可移除芯片展示，随消息一起发送。
+
+### 侧栏导航与原生页面
+
+- **主导航**：新建会话（显示真实快捷键 `⌘⇧N` / `Ctrl+Shift+N`，打开当前工作区的新草稿会话）、总览、产物、定时任务、市场、用量、Bot；当前路由对应行高亮淡入；「市场」直接进入插件中心。
+- **分组**：`Bot` 与 `项目` 两个可折叠分组（展开 / 折叠为 160ms 淡入上浮，播完卸载，`reduce_motion` 瞬切）。`Bot` 分组管理本地 Bot 名称列表（默认 `Bot 1`、`Bot 2` …，删除后新增会复用最小未占用序号）；`项目` 分组复用工作台原生工作区 / 会话树（含其自带的真实空态）。
+- **顶栏工具**：折叠 / 展开（`⌘B` / `Ctrl+B`）、后退、前进、图钉（钉住后折叠按钮不收起已展开的侧栏）、搜索（打开 `⌘K` 命令面板）、新建会话。
+- **更新卡与账户行**：底部更新卡只在更新器真实处于「可安装 / 待重启」状态时出现，显示 `v<版本> 已可安装`，「全部更新」打开「设置 → 关于」，关闭状态持久化；账户行显示首字母头像、可配置展示名（默认「星音」）、设备 / 版本按钮（打开「设置 → 关于」）与设置按钮。
+- **原生页面**（与工作台共用同一条侧栏）：总览（已启用插件数、可用 Agent 数、工作区 / 活跃会话）、产物（空状态）、定时任务（空状态）、用量（本机配置事实）、Bot（本地 Bot 标签增删）。侧栏偏好（钉住、更新卡关闭、展示名、分组展开、Bot 列表）保存在 `config.json` 的 `sidebar_nav`。
+
+### 已知边界
+
+- **工作流**：未接入编排执行；切到「工作流」只显示说明，发送行为与「对话」一致。
+- **提示词队列**：引擎（`crates/melody-engine/src/engine.rs`）为每个会话维护真实的先进先出提示词队列——Agent 尚未就绪时提交的提示先入队，握手就绪后按顺序派发，每回合结束后自动取队首开下一回合，启动失败会清空队列；界面在回合运行中按 Enter 直接忽略（不吞输入、不产生幻影用户消息）。没有 Kettu 的排队消息扇出卡片或长按「立即发送 / 排队」菜单。
+- **Bot**：目前是 `config.json` → `sidebar_nav.bots` 里的本地配置标签，仅在侧栏 Bot 分组与 Bot 页增删同步，未关联 Agent 预设，也未接入真实 Bot 运行时。
+- **用量**：用量页只展示本机配置事实（已启用插件数、可用 Agent 数、侧栏宽度、外观模式、减弱动效开关），不展示 Token 消耗或套餐额度，也不读取本地 `token_usage` 表的数据（`agents-db` 已提供该表的聚合接口，用量页尚未接入）。
+- **产物 / 定时任务**：暂无独立数据源，只有说明性空状态与「打开工作台」入口。
+- **更新卡**：只反映应用自身更新器状态（单条 `v<版本> 已可安装`），没有多机 / 多插件聚合、详情弹层或撤销。
+- **动效接入范围**：`motion.rs` 已提供 Kettu 对齐的时长 / 缓动 token 与 `GlideTransition`、`FoldTransition`、`animated_popover`、`pulse_opacity` 等原语（全部有限时长、`reduce_motion` 瞬切、带单测）；目前界面接入的是首页淡入 / 段控滑块 / Agent 胶囊展开、侧栏高亮与更新卡淡入、分组折叠（160ms 近似）、页面入场。悬停滑行填充、定位 / 焦点脉冲、320ms 高度折叠（`FoldTransition`）、Pickup「继续会话」、StarLine、Composer 菜单 morph 与首页退出过渡尚未接入。
 
 ## 目录结构
 
@@ -137,6 +169,7 @@ iscc packaging\windows\melody-alpha.iss
 | 功能 | macOS | Windows |
 | :--- | :--- | :--- |
 | 全局命令面板 | `⌘K` | `Ctrl+K` |
+| 新建工作台会话 | `⌘⇧N` | `Ctrl+Shift+N` |
 | 折叠 / 展开侧边栏 | `⌘B` | `Ctrl+B` |
 | 打开设置 | `⌘,` | `Ctrl+,` |
 | 导航后退 / 前进 | `⌘[` / `⌘]` | `Ctrl+[` / `Ctrl+]` |
@@ -161,6 +194,7 @@ iscc packaging\windows\melody-alpha.iss
 - [17-ICON-RAIL-PIN-AND-REORDER-SPEC.md](./docs/17-ICON-RAIL-PIN-AND-REORDER-SPEC.md) — Icon Rail 插件固定 / `...` 溢出菜单 / 拖拽排序（PL-17）
 - [18-PLUGIN-UI-V2-SPEC.md](./docs/18-PLUGIN-UI-V2-SPEC.md) — 插件 UI 与动效协议 V2：布局原语 / gpui-kit 业务组件 / 声明式动效（PL-18）
 - [19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md](./docs/19-PLUGIN-SIDECAR-AND-UI-V3-SPEC.md) — 插件伴生进程（Sidecar）与 UI V3 规范：运行形态分级 / 信任模型 / 异步非阻塞 IPC / 能力总线桥接 / 动态授权 / 增量补丁 / UI V3 原语与原生槽 / 文件拖放 / 子窗口与独立浮窗（PL-19 / PL-20）
+- [20-KETTU-HOME-PARITY-AUDIT.md](./docs/20-KETTU-HOME-PARITY-AUDIT.md) — Kettu 新建会话主页 / 侧栏对标审计（M1 调研）与实现状态（已合入范围、仍未落地的差距）
 
 ## 开源协议
 
