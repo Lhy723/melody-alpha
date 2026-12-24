@@ -1040,8 +1040,9 @@ impl WorkbenchView {
 
     /// 在第 `block_index` 个消息块处分叉当前会话。
     ///
-    /// 历史块带数据库消息 id，按 id 精确截断；实时块还没落库 id，按
-    /// 「截至该块的消息序号」截断。新会话落在同一工作区并立即打开。
+    /// 历史块带数据库消息 id，按 id 精确截断；实时块按「最后一个已落库历史
+    /// 锚点 + 锚点后的实时消息数」截断，被点的实时块还没落库时给出明确提示。
+    /// 新会话落在同一工作区并立即打开。
     pub(super) fn fork_session_at_block(&mut self, block_index: usize, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session.clone() else {
             return;
@@ -1067,7 +1068,7 @@ impl WorkbenchView {
             return;
         };
         let message_id = chat.message_id_at(block_index).map(str::to_string);
-        let ordinal = chat.message_ordinal_through(block_index);
+        let (anchor, live) = chat.live_fork_anchor(block_index);
         let config_root = self.app_state.read(cx).config_root();
         let db = match handoff::open_workbench_db(&workbench_db_path(&config_root)) {
             Ok(db) => db,
@@ -1078,7 +1079,10 @@ impl WorkbenchView {
         };
         let point = match message_id.as_deref() {
             Some(id) => ForkPoint::MessageId(id),
-            None => ForkPoint::Ordinal(ordinal),
+            None => ForkPoint::LiveAfter {
+                anchor: anchor.as_deref(),
+                live,
+            },
         };
         match handoff::fork_session(&db, &source, point) {
             Ok(fork) => {
@@ -1090,12 +1094,17 @@ impl WorkbenchView {
     }
 
     /// 当前会话里可交给下一个 Agent 的发言（用户 / 助手正文）。
+    ///
+    /// 从尾部倒着取最近 [`handoff::HANDOFF_MAX_LINES`] 条，长会话里不必先
+    /// 克隆整段对话再丢弃。
     fn handoff_lines(&self, session_id: &str) -> Vec<HandoffLine> {
         let Some(chat) = self.chats.get(session_id) else {
             return Vec::new();
         };
-        chat.blocks
+        let mut lines: Vec<HandoffLine> = chat
+            .blocks
             .iter()
+            .rev()
             .filter_map(|block| match block {
                 Block::User { text, .. } if !text.trim().is_empty() => Some(HandoffLine {
                     user: true,
@@ -1109,7 +1118,10 @@ impl WorkbenchView {
                 }
                 _ => None,
             })
-            .collect()
+            .take(handoff::HANDOFF_MAX_LINES)
+            .collect();
+        lines.reverse();
+        lines
     }
 
     /// 把当前会话交接给另一个 Agent：新建会话、写入交接上下文并发送。
@@ -1163,6 +1175,14 @@ impl WorkbenchView {
         };
         if self.engine.borrow().is_none() {
             self.report_session_error("引擎不可用，无法创建 Worktree", cx);
+            return false;
+        }
+        if let Some(pending) = self.pending_worktree.as_ref() {
+            let name = pending
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| pending.display().to_string());
+            self.report_session_error(&format!("正在创建 Worktree {name}，请稍候"), cx);
             return false;
         }
         if !handoff::is_git_workspace(&root) {
@@ -10304,6 +10324,188 @@ mod layout_tests {
         assert_eq!(original.len(), 3, "原会话消息保持不变");
     }
 
+    /// 被点的实时块还没落库（流式中的助手回复）：给出「尚未保存」提示，
+    /// 不静默少复制消息，也不新建空壳会话。
+    #[gpui_kit::test]
+    fn fork_session_reports_unpersisted_live_block(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config_root = dir.path().join("config");
+        let config = ConfigStore::new(config_root.clone());
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let source = Session::new(&workspace.id, "claude-code", "原会话");
+        let db = handoff::open_workbench_db(&workbench_db_path(&config_root)).expect("打开数据库");
+        agents_db::SessionRepo::new(db.clone())
+            .insert(&source)
+            .expect("写入会话");
+        let mut first = Message::new(&source.id, MessageRole::User, "第一条");
+        first.created_at = 1;
+        let mut second = Message::new(&source.id, MessageRole::Assistant, "第二条");
+        second.created_at = 2;
+        MessageRepo::new(db.clone())
+            .insert_many(&[first.clone(), second.clone()])
+            .expect("写入消息");
+
+        let source_id = source.id.clone();
+        let workspace_id = workspace.id.clone();
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(source_id.clone());
+            view.draft_session = None;
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.blocks.push(Block::User {
+                text: "第一条".to_string(),
+                message_id: Some(first.id.clone()),
+            });
+            chat.blocks.push(Block::Assistant(AssistantBlock {
+                text: "第二条".to_string(),
+                thinking: String::new(),
+                thinking_open: false,
+                streaming: false,
+                usage: None,
+                duration_ms: 0,
+                message_id: Some(second.id.clone()),
+            }));
+            chat.blocks.push(Block::Assistant(AssistantBlock {
+                text: "流式中的回复".to_string(),
+                thinking: String::new(),
+                thinking_open: false,
+                streaming: true,
+                usage: None,
+                duration_ms: 0,
+                message_id: None,
+            }));
+            view.chats.insert(source_id.clone(), chat);
+            view.fork_session_at_block(2, cx);
+        });
+
+        assert_eq!(
+            view.read_with(cx, |view, _| view.active_session.clone()),
+            Some(source_id.clone()),
+            "未落库时不应切换会话"
+        );
+        let nodes = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")
+        });
+        assert_eq!(nodes[0].sessions.len(), 1, "失败时不能留下空壳会话");
+        view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&source_id).expect("会话");
+            assert!(
+                chat.blocks.iter().any(|block| matches!(
+                    block,
+                    Block::Notice { text } if text.contains("尚未保存")
+                )),
+                "应提示这条消息尚未保存"
+            );
+        });
+    }
+
+    /// 超过 500 条消息的会话：实时块分叉取最近 500 条历史 + 实时消息，
+    /// 不能退化成最老的 500 条。
+    #[gpui_kit::test]
+    fn fork_session_long_session_uses_recent_tail(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config_root = dir.path().join("config");
+        let config = ConfigStore::new(config_root.clone());
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let source = Session::new(&workspace.id, "claude-code", "超长会话");
+        let db = handoff::open_workbench_db(&workbench_db_path(&config_root)).expect("打开数据库");
+        agents_db::SessionRepo::new(db.clone())
+            .insert(&source)
+            .expect("写入会话");
+        let repo = MessageRepo::new(db.clone());
+        let mut seeded = Vec::with_capacity(601);
+        for index in 1..=600 {
+            let mut message = Message::new(
+                &source.id,
+                if index % 2 == 0 {
+                    MessageRole::Assistant
+                } else {
+                    MessageRole::User
+                },
+                format!("第 {index} 条"),
+            );
+            message.created_at = index;
+            seeded.push(message);
+        }
+        let mut live = Message::new(&source.id, MessageRole::User, "第 601 条");
+        live.created_at = 601;
+        seeded.push(live);
+        repo.insert_many(&seeded).expect("写入消息");
+
+        let source_id = source.id.clone();
+        let workspace_id = workspace.id.clone();
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(source_id.clone());
+            view.draft_session = None;
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            // 视图只加载最近 500 条历史（第 101..600 条），再追加一条实时块。
+            for message in &seeded[100..600] {
+                chat.blocks.push(Block::User {
+                    text: message.content_md.clone(),
+                    message_id: Some(message.id.clone()),
+                });
+            }
+            chat.blocks.push(Block::User {
+                text: "第 601 条".to_string(),
+                message_id: None,
+            });
+            view.chats.insert(source_id.clone(), chat);
+            view.fork_session_at_block(500, cx);
+        });
+
+        let fork_id = view
+            .read_with(cx, |view, _| view.active_session.clone())
+            .expect("分叉后应有活动会话");
+        assert_ne!(fork_id, source_id);
+        assert_eq!(
+            repo.count(&fork_id).expect("统计分叉消息"),
+            501,
+            "应复制最近 500 条历史 + 1 条实时消息"
+        );
+        let first_page = repo.list_page(&fork_id, 0, 500).expect("第一页");
+        assert_eq!(
+            first_page[0].content_md, "第 101 条",
+            "不能复制最老的 500 条"
+        );
+        assert_eq!(first_page[499].content_md, "第 600 条");
+        let last_page = repo.list_page(&fork_id, 500, 500).expect("第二页");
+        assert_eq!(last_page.len(), 1);
+        assert_eq!(last_page[0].content_md, "第 601 条");
+    }
+
     /// 存储不可用时，分叉给出明确提示而不是静默失败。
     #[gpui_kit::test]
     fn fork_session_reports_error_when_store_unavailable(cx: &mut TestAppContext) {
@@ -10622,6 +10824,15 @@ mod layout_tests {
             .read_with(cx, |view, _| view.pending_worktree.clone())
             .expect("应记录待创建的 Worktree 目录");
         assert_eq!(target, dir.path().join("repo-worktree-1"));
+        // 创建结果回来前重复点击：不重复发命令，保留原目标。
+        view.update(cx, |view, cx| {
+            assert!(!view.new_session_in_new_worktree(cx));
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.pending_worktree.clone()),
+            Some(target.clone()),
+            "重复点击不应改掉待创建目标"
+        );
 
         let mut created = false;
         for _ in 0..80 {

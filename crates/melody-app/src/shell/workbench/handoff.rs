@@ -10,7 +10,7 @@ use agents_db::{Db, DbResult, Message, MessageRepo, Session, SessionRepo};
 /// 一次分叉最多复制的消息数（与工作台列表的分页上限一致）。
 const MESSAGE_LIMIT: i64 = 500;
 /// 交接上下文最多带多少条发言（从最近往前取）。
-const HANDOFF_MAX_LINES: usize = 24;
+pub(super) const HANDOFF_MAX_LINES: usize = 24;
 /// 交接上下文里单条发言最多保留多少字符。
 const HANDOFF_MAX_CHARS: usize = 4000;
 
@@ -19,8 +19,17 @@ const HANDOFF_MAX_CHARS: usize = 4000;
 pub(super) enum ForkPoint<'a> {
     /// 截至指定消息（含）。
     MessageId(&'a str),
-    /// 截至第 N 条用户 / 助手消息（含，1 起）。
-    Ordinal(usize),
+    /// 实时块：从最后一个已落库历史锚点之后算起，截至第 `live` 条实时消息（含）。
+    ///
+    /// `anchor` 是对话流里最后一条已落库历史消息的 id（`None` = 没有历史块）；
+    /// `live` 是锚点之后到被点块为止的用户 / 助手块数。数据库里不足 `live`
+    /// 条时说明被点的实时块还没落库，返回明确的「尚未保存」错误。
+    LiveAfter {
+        /// 最后一个已落库历史块的消息 id。
+        anchor: Option<&'a str>,
+        /// 锚点之后的实时消息数（1 起）。
+        live: usize,
+    },
 }
 
 /// 交接上下文里的一条发言。
@@ -93,20 +102,68 @@ fn messages_through(
             }
             messages
         }
-        ForkPoint::Ordinal(count) => {
-            if count == 0 {
+        ForkPoint::LiveAfter { anchor, live } => {
+            if live == 0 {
                 return Err("这条消息没有可分叉的内容".to_string());
             }
-            let all = repo
-                .list_page(session_id, 0, MESSAGE_LIMIT)
-                .map_err(|error| format!("读取会话消息失败：{error}"))?;
-            all.into_iter().take(count).collect()
+            let mut messages = match anchor {
+                Some(anchor_id) => {
+                    let history = repo
+                        .list_through(session_id, anchor_id, MESSAGE_LIMIT)
+                        .map_err(|error| format!("读取会话消息失败：{error}"))?;
+                    if history.is_empty() {
+                        return Err("找不到要分叉的历史锚点，可能已被删除".to_string());
+                    }
+                    history
+                }
+                None => Vec::new(),
+            };
+            messages.extend(live_messages_after(&repo, session_id, anchor, live)?);
+            messages
         }
     };
     if messages.is_empty() {
         return Err("当前会话还没有可分叉的消息".to_string());
     }
     Ok(messages)
+}
+
+/// 锚点之后按落库顺序取前 `live` 条实时消息。
+///
+/// 锚点之后的实时消息一定在会话尾部，所以从最近的消息里定位锚点；数据库
+/// 不足 `live` 条说明被点的实时块还没保存（流式中的助手回复、刚发出的
+/// 用户消息），返回明确的错误而不是静默少复制。
+fn live_messages_after(
+    repo: &MessageRepo,
+    session_id: &str,
+    anchor: Option<&str>,
+    live: usize,
+) -> Result<Vec<Message>, String> {
+    match anchor {
+        Some(anchor_id) => {
+            let tail = repo
+                .list_recent(session_id, MESSAGE_LIMIT)
+                .map_err(|error| format!("读取会话消息失败：{error}"))?;
+            let Some(index) = tail.iter().position(|message| message.id == anchor_id) else {
+                return Err("会话消息过多，无法确定分叉位置".to_string());
+            };
+            let after = &tail[index + 1..];
+            if after.len() < live {
+                return Err("这条消息尚未保存，稍后再分叉".to_string());
+            }
+            Ok(after[..live].to_vec())
+        }
+        None => {
+            // 没有历史块：对话流从会话第一条消息开始，直接取开头的前 `live` 条。
+            let all = repo
+                .list_page(session_id, 0, MESSAGE_LIMIT)
+                .map_err(|error| format!("读取会话消息失败：{error}"))?;
+            if all.len() < live {
+                return Err("这条消息尚未保存，稍后再分叉".to_string());
+            }
+            Ok(all.into_iter().take(live).collect())
+        }
+    }
 }
 
 /// 复制一条消息到新会话：保留正文、思考、工具卡与用量，换新 id 与归属会话。
@@ -278,20 +335,132 @@ mod tests {
     }
 
     #[test]
-    fn fork_session_ordinal_copies_prefix() -> Result<(), String> {
+    fn fork_session_live_after_copies_anchor_and_first_live_messages() -> Result<(), String> {
         let (db, source) = seeded_db()?;
-        let fork = fork_session(&db, &source, ForkPoint::Ordinal(1))?;
+        let messages = MessageRepo::new(db.clone())
+            .list_page(&source.id, 0, 10)
+            .map_err(|error| error.to_string())?;
+        // 没有历史块：取开头前 1 条。
+        let first = fork_session(
+            &db,
+            &source,
+            ForkPoint::LiveAfter {
+                anchor: None,
+                live: 1,
+            },
+        )?;
         let copied = MessageRepo::new(db.clone())
-            .list_page(&fork.id, 0, 10)
+            .list_page(&first.id, 0, 10)
             .map_err(|error| error.to_string())?;
         assert_eq!(copied.len(), 1);
         assert_eq!(copied[0].content_md, "先看登录流程");
 
-        let whole = fork_session(&db, &source, ForkPoint::Ordinal(3))?;
+        // 锚点在第一条：历史 + 锚点后的第一条实时消息。
+        let anchored = fork_session(
+            &db,
+            &source,
+            ForkPoint::LiveAfter {
+                anchor: Some(&messages[0].id),
+                live: 1,
+            },
+        )?;
         let copied = MessageRepo::new(db.clone())
-            .list_page(&whole.id, 0, 10)
+            .list_page(&anchored.id, 0, 10)
             .map_err(|error| error.to_string())?;
-        assert_eq!(copied.len(), 3);
+        assert_eq!(copied.len(), 2);
+        assert_eq!(copied[0].content_md, "先看登录流程");
+        assert_eq!(copied[1].content_md, "登录走 OAuth");
+        Ok(())
+    }
+
+    #[test]
+    fn fork_session_live_after_reports_unpersisted_live_block() -> Result<(), String> {
+        let (db, source) = seeded_db()?;
+        let messages = MessageRepo::new(db.clone())
+            .list_page(&source.id, 0, 10)
+            .map_err(|error| error.to_string())?;
+        // 锚点之后数据库只有 1 条消息（第三条）；点到第 2 条实时消息（流式助手）
+        // 时不能静默少复制。
+        let error = fork_session(
+            &db,
+            &source,
+            ForkPoint::LiveAfter {
+                anchor: Some(&messages[1].id),
+                live: 2,
+            },
+        )
+        .expect_err("未落库的实时块应报错");
+        assert!(
+            error.contains("尚未保存"),
+            "错误应说明消息尚未保存：{error}"
+        );
+        let sessions = SessionRepo::new(db.clone())
+            .list_by_workspace(&source.workspace_id, 0, 10)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(sessions.len(), 1, "失败时不能留下空壳会话");
+        Ok(())
+    }
+
+    #[test]
+    fn fork_session_live_after_long_session_uses_recent_tail() -> Result<(), String> {
+        let db = Db::open_in_memory().map_err(|error| error.to_string())?;
+        db.migrate().map_err(|error| error.to_string())?;
+        let workspace = Workspace::new("repo", "/tmp/repo");
+        WorkspaceRepo::new(db.clone())
+            .insert(&workspace)
+            .map_err(|error| error.to_string())?;
+        let session = Session::new(&workspace.id, "claude-code", "超长会话");
+        SessionRepo::new(db.clone())
+            .insert(&session)
+            .map_err(|error| error.to_string())?;
+        let repo = MessageRepo::new(db.clone());
+        let mut seeded = Vec::with_capacity(600);
+        for index in 1..=600 {
+            let mut message = Message::new(
+                &session.id,
+                if index % 2 == 0 {
+                    MessageRole::Assistant
+                } else {
+                    MessageRole::User
+                },
+                format!("第 {index} 条"),
+            );
+            message.created_at = index;
+            seeded.push(message);
+        }
+        repo.insert_many(&seeded)
+            .map_err(|error| error.to_string())?;
+        let anchor = seeded[599].id.clone();
+        let mut live = Message::new(&session.id, MessageRole::User, "第 601 条");
+        live.created_at = 601;
+        repo.insert(&live).map_err(|error| error.to_string())?;
+
+        let fork = fork_session(
+            &db,
+            &session,
+            ForkPoint::LiveAfter {
+                anchor: Some(&anchor),
+                live: 1,
+            },
+        )?;
+        assert_eq!(
+            repo.count(&fork.id).map_err(|error| error.to_string())?,
+            501,
+            "应是最近 500 条历史 + 1 条实时消息"
+        );
+        let first_page = repo
+            .list_page(&fork.id, 0, 500)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            first_page[0].content_md, "第 101 条",
+            "不能复制最老的 500 条"
+        );
+        assert_eq!(first_page[499].content_md, "第 600 条");
+        let last_page = repo
+            .list_page(&fork.id, 500, 500)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(last_page.len(), 1);
+        assert_eq!(last_page[0].content_md, "第 601 条");
         Ok(())
     }
 
@@ -309,7 +478,15 @@ mod tests {
         SessionRepo::new(db.clone())
             .insert(&empty)
             .map_err(|error| error.to_string())?;
-        assert!(fork_session(&db, &empty, ForkPoint::Ordinal(1)).is_err());
+        assert!(fork_session(
+            &db,
+            &empty,
+            ForkPoint::LiveAfter {
+                anchor: None,
+                live: 1,
+            },
+        )
+        .is_err());
         Ok(())
     }
 

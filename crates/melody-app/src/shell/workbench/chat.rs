@@ -164,16 +164,36 @@ impl ChatState {
         }
     }
 
-    /// 截至第 `index` 个块（含）对应的用户 / 助手消息序号（1 起）。
+    /// 实时块的分叉锚点：`(最后一个已落库历史消息 id, 锚点之后的实时消息数)`。
     ///
-    /// 实时块还没有落库 id 时用它换算分叉点：历史重建与实时追加都按
-    /// 「一条用户 / 助手消息对应一个块」排列，工具卡不单独计数。
-    pub fn message_ordinal_through(&self, index: usize) -> usize {
-        self.blocks
-            .iter()
-            .take(index + 1)
-            .filter(|block| matches!(block, Block::User { .. } | Block::Assistant(_)))
-            .count()
+    /// 历史块带数据库消息 id，实时块（`None`）追加在历史之后；被点的实时块
+    /// 可能还没落库，调用方据此返回「尚未保存」而不是少复制消息。
+    pub fn live_fork_anchor(&self, index: usize) -> (Option<String>, usize) {
+        let mut anchor: Option<String> = None;
+        let mut live = 0usize;
+        for (position, block) in self.blocks.iter().enumerate() {
+            if position > index {
+                break;
+            }
+            match block {
+                Block::User { message_id, .. } => match message_id {
+                    Some(id) => {
+                        anchor = Some(id.clone());
+                        live = 0;
+                    }
+                    None => live += 1,
+                },
+                Block::Assistant(assistant) => match assistant.message_id.as_deref() {
+                    Some(id) => {
+                        anchor = Some(id.to_string());
+                        live = 0;
+                    }
+                    None => live += 1,
+                },
+                _ => {}
+            }
+        }
+        (anchor, live)
     }
 
     /// 流式增量。
@@ -489,11 +509,18 @@ mod tests {
         );
         assert_eq!(chat.message_id_at(0), Some("m1"));
         assert_eq!(chat.message_id_at(1), Some("m2"));
-        assert_eq!(chat.message_ordinal_through(0), 1);
-        assert_eq!(chat.message_ordinal_through(1), 2);
+        assert_eq!(chat.live_fork_anchor(0), (Some("m1".to_string()), 0));
+        assert_eq!(chat.live_fork_anchor(1), (Some("m2".to_string()), 0));
         chat.push_user("实时".to_string());
         assert_eq!(chat.message_id_at(2), None, "实时块还没有落库 id");
-        assert_eq!(chat.message_ordinal_through(2), 3);
+        assert_eq!(chat.live_fork_anchor(2), (Some("m2".to_string()), 1));
+        chat.delta(false, "流式回复");
+        assert_eq!(chat.message_id_at(3), None);
+        assert_eq!(
+            chat.live_fork_anchor(3),
+            (Some("m2".to_string()), 2),
+            "锚点之后连续两条实时块"
+        );
     }
 
     #[test]
