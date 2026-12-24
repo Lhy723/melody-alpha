@@ -1,0 +1,763 @@
+//! Kettu 风格首页：问候语 + Agent 胶囊行 + 居中输入卡 + 底栏。
+//!
+//! 布局参数对齐 Kettu 的 `new-session`：内容列居中、问候语 28px、卡片 14px 圆角，
+//! 工具行左侧「+ / 权限」，右侧「模型 / 发送」，底栏一行「本机 / 项目 / 分支」
+//! 与「对话 / 工作流」段控。动效只用 [`crate::motion`] 的时长与缓动，播完即停。
+
+use std::path::Path;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::Textarea,
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    v_flex, ActiveTheme as _, Icon, Sizable as _,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use melody_engine::AgentSummary;
+
+use super::agent_icon;
+use super::attachments;
+use super::context_panel::ContextTab;
+use super::home::{HomeMode, HOME_GREETING};
+use super::view::{
+    choice_current, choice_label, choice_menu, probe, probe_dynamic, ChoiceMenuSpec, OptionKind,
+    WorkbenchView,
+};
+
+/// 段控每一段的宽度（两个字的档位名刚好居中）。
+const MODE_SEGMENT_WIDTH: f32 = 74.0;
+/// 首页输入卡里文本域的高度。
+const HOME_FIELD_HEIGHT: f32 = 84.0;
+
+impl WorkbenchView {
+    /// 新建对话页：空会话（草稿、没有消息）时占据整个主区。
+    ///
+    /// 首条消息仍走 [`WorkbenchView::send_prompt`] 与 ACP 引擎，这里只换外观：
+    /// 有内容的会话照旧渲染 `wb-chat` 的对话流、审批、委派与终端抽屉。
+    pub(super) fn render_home(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        workspace_id: &str,
+        workspace_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_agent_probe(cx);
+        // 同一份草稿重复渲染不重播入场：代次只在真的换会话时自增。
+        self.home.enter(session_id);
+
+        // `@` / `/` 浮层里按下的 Enter：拿得到窗口的这一刻再替换输入。
+        if self.pending_slash_accept {
+            self.pending_slash_accept = false;
+            let index = self.slash_highlight;
+            self.accept_slash(index, window, cx);
+        }
+        if self.pending_mention_accept {
+            self.pending_mention_accept = false;
+            let index = self.mention_highlight;
+            self.accept_mention(index, window, cx);
+        }
+        if self.mention_open && self.mention_query(cx).is_none() {
+            self.mention_open = false;
+        }
+        let mention_candidates = if self.mention_open {
+            self.mention_candidates(cx)
+        } else {
+            Vec::new()
+        };
+        if self.slash_open && self.slash_query(cx).is_none() {
+            self.slash_open = false;
+        }
+        let slash_candidates = if self.slash_open {
+            self.slash_candidates(cx)
+        } else {
+            Vec::new()
+        };
+
+        let (border, surface, muted, panel_bg, accent, foreground, primary, primary_fg) = {
+            let theme = cx.theme();
+            (
+                theme.border,
+                theme.muted,
+                theme.muted_foreground,
+                theme.background,
+                theme.accent,
+                theme.foreground,
+                theme.primary,
+                theme.primary_foreground,
+            )
+        };
+        let hover = surface.alpha(0.45);
+        let subtitle = muted.alpha(0.72);
+
+        let settings = self.app_state.read(cx).workbench().clone();
+        let current_agent = self.composer_agent_id(cx);
+        let probed = self.agent_options.get(&current_agent).cloned();
+        let probing = self.probing_agents.contains(&current_agent);
+        let probe_note = self.agent_probe_errors.get(&current_agent).cloned();
+        // 会话自报的列表优先，还没有会话时用探测结果：发第一条消息前就能选。
+        let session_choices = self.options.get(session_id).cloned().unwrap_or_default();
+        let models = if session_choices.models.is_empty() {
+            probed
+                .as_ref()
+                .map(|options| options.models.clone())
+                .unwrap_or_default()
+        } else {
+            session_choices.models.clone()
+        };
+        let modes = if session_choices.modes.is_empty() {
+            probed
+                .as_ref()
+                .map(|options| options.modes.clone())
+                .unwrap_or_default()
+        } else {
+            session_choices.modes.clone()
+        };
+        let efforts = if session_choices.efforts.is_empty() {
+            probed
+                .as_ref()
+                .map(|options| options.efforts.clone())
+                .unwrap_or_default()
+        } else {
+            session_choices.efforts.clone()
+        };
+        let model_label = choice_label(&models, settings.composer_model.as_deref(), "默认模型");
+        let mode_current = choice_current(
+            settings.composer_mode.as_deref(),
+            session_choices.current_mode.as_deref(),
+            probed
+                .as_ref()
+                .and_then(|options| options.current_mode.as_deref()),
+        );
+        let effort_current = choice_current(
+            settings.composer_effort.as_deref(),
+            session_choices.current_effort.as_deref(),
+            probed
+                .as_ref()
+                .and_then(|options| options.current_effort.as_deref()),
+        );
+        let mode_label = choice_label(&modes, mode_current, "默认模式");
+        let effort_label = choice_label(&efforts, effort_current, "思考强度");
+
+        let pills_motion = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = pills_motion && self.window_active;
+        let generation = self.home.generation();
+
+        // 工具行右侧：模型浮层（长列表带过滤）。
+        let model_menu = self.render_model_menu(
+            ChoiceMenuSpec {
+                label: model_label,
+                choices: models,
+                current: settings.composer_model.clone(),
+                session_id: Some(session_id.to_string()),
+                kind: OptionKind::Model,
+                loading: probing,
+                note: probe_note.clone(),
+            },
+            weak,
+            window,
+            cx,
+        );
+        // 权限 / 模式胶囊：Agent 自报的 `mode` 候选。
+        let mode_chip = choice_menu(
+            "wb-composer-mode",
+            ChoiceMenuSpec {
+                label: mode_label,
+                choices: modes,
+                current: settings.composer_mode.clone(),
+                session_id: Some(session_id.to_string()),
+                kind: OptionKind::Mode,
+                loading: probing,
+                note: probe_note.clone(),
+            },
+            weak.clone(),
+            |settings, value| settings.composer_mode = value,
+        );
+        // 思考强度只有 Agent 报了 `thought_level` 才出现，否则整段不渲染。
+        let effort_chip = (!efforts.is_empty()).then(|| {
+            probe(
+                div().id("wb-composer-effort-slot").flex_shrink_0(),
+                "wb-composer-effort-slot",
+            )
+            .child(choice_menu(
+                "wb-composer-effort",
+                ChoiceMenuSpec {
+                    label: effort_label,
+                    choices: efforts,
+                    current: settings.composer_effort.clone(),
+                    session_id: Some(session_id.to_string()),
+                    kind: OptionKind::Effort,
+                    loading: probing,
+                    note: probe_note.clone(),
+                },
+                weak.clone(),
+                |settings, value| settings.composer_effort = value,
+            ))
+            .into_any_element()
+        });
+
+        // Agent 胶囊行：选中项展开成「图标 + 名字」，其余收成圆形图标。
+        let agents: Vec<AgentSummary> = self
+            .agents
+            .iter()
+            .filter(|agent| agent.installed)
+            .cloned()
+            .collect();
+        let detected = !self.agents.is_empty();
+        let switch_seq = self.agent_switch_seq;
+        let previous_agent = self.previous_agent_id.clone();
+        let switching = switch_seq > 0;
+        let mut pills: Vec<AnyElement> = Vec::with_capacity(agents.len().max(1));
+        if agents.is_empty() {
+            pills.push(
+                div()
+                    .h(px(30.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(border.alpha(0.6))
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(if detected {
+                        "没有可用的 Agent"
+                    } else {
+                        "正在检测 Agent…"
+                    })
+                    .into_any_element(),
+            );
+        }
+        for agent in &agents {
+            let selected = agent.id == current_agent;
+            let leaving = !selected && previous_agent.as_deref() == Some(agent.id.as_str());
+            let animated = pills_motion && switching && (selected || leaving);
+            let weak_pill = weak.clone();
+            let id = agent.id.clone();
+            // 展开宽度按真实文本量出来，胶囊才能从圆形滑出、再滑回去。
+            let (from_w, to_w) = if animated {
+                let full_w = agent_pill_full_width(window, cx, &agent.name);
+                if selected {
+                    (px(30.), full_w)
+                } else {
+                    (full_w, px(30.))
+                }
+            } else {
+                (px(0.), px(0.))
+            };
+            let selector = format!("wb-new-agent-icon-{}", agent.id);
+            // 图标不许被 flex 压缩：宽度动画期间文字让位，否则图标会被挤成 0px。
+            let icon = probe_dynamic(div().flex_shrink_0(), move || selector.clone())
+                .child(agent_icon::agent_icon(&agent.id, px(16.)));
+            let pill = div()
+                .id(SharedString::from(format!("wb-new-agent-{}", agent.id)))
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded(px(999.))
+                .cursor_pointer()
+                .when(animated, |this| {
+                    this.relative().pl(px(6.)).overflow_hidden()
+                })
+                .when(!animated, |this| this.justify_center())
+                .when(!animated && selected, |this| {
+                    this.pl(px(6.))
+                        .pr(px(12.))
+                        .bg(surface.alpha(0.85))
+                        .border_1()
+                        .border_color(border.alpha(0.9))
+                })
+                .when(!selected, |this| {
+                    this.hover(|this| this.bg(surface.alpha(0.5)))
+                })
+                .when(!animated && !selected, |this| this.w(px(30.)))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let id = id.clone();
+                    let _ = weak_pill.update(cx, |view, cx| {
+                        view.choose_composer_agent(id, cx);
+                    });
+                })
+                .child(icon)
+                .when(selected || leaving, |this| {
+                    let label = div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(13.))
+                        .child(agent.name.clone());
+                    if animated {
+                        // 绝对定位：文字不参与 flex，宽度动画期间不会被压缩或挤掉图标。
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(28.))
+                                .top(px(0.))
+                                .h(px(30.))
+                                .flex()
+                                .items_center()
+                                .child(label)
+                                .with_animation(
+                                    crate::motion::transition_id(
+                                        "wb-agent-label",
+                                        &agent.id,
+                                        switch_seq,
+                                    ),
+                                    Animation::new(crate::motion::DURATION_STANDARD)
+                                        .with_easing(crate::motion::ease_out),
+                                    move |this, delta| {
+                                        this.opacity(if selected { delta } else { 1. - delta })
+                                    },
+                                ),
+                        )
+                    } else {
+                        this.child(label)
+                    }
+                });
+            if !animated {
+                pills.push(pill.into_any_element());
+                continue;
+            }
+            // 宽度、底色、描边同步插值：选中展开、旧的收起。
+            pills.push(
+                pill.with_animation(
+                    crate::motion::transition_id("wb-agent-pill", &agent.id, switch_seq),
+                    Animation::new(crate::motion::DURATION_STANDARD)
+                        .with_easing(crate::motion::ease_out),
+                    move |this, delta| {
+                        let tint = if selected { delta } else { 1. - delta };
+                        this.w(from_w + (to_w - from_w) * delta)
+                            .border_1()
+                            .border_color(border.alpha(0.9 * tint))
+                            .bg(surface.alpha(0.85 * tint))
+                    },
+                )
+                .into_any_element(),
+            );
+        }
+        let agent_row = probe(h_flex().id("wb-new-agents"), "wb-new-agents")
+            .items_center()
+            .gap(px(2.))
+            .p(px(4.))
+            .rounded(px(999.))
+            .border_1()
+            .border_color(border.alpha(0.7))
+            .bg(surface.alpha(0.28))
+            .children(pills);
+
+        // 附件芯片、`@` 与 `/` 浮层与贴底 Composer 共用同一套渲染。
+        let attachment_chips = self.render_attachment_chips(weak, border, hover, subtitle);
+        let mention_popover = self.render_mention_popover(
+            weak,
+            &mention_candidates,
+            hover,
+            panel_bg,
+            border,
+            accent,
+            subtitle,
+        );
+        let slash_popover = self.render_slash_popover(
+            weak,
+            &slash_candidates,
+            hover,
+            panel_bg,
+            border,
+            accent,
+            subtitle,
+        );
+
+        let weak_keys = weak.clone();
+        let input = div()
+            .relative()
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if !matches!(
+                    event.keystroke.key.as_str(),
+                    "escape" | "up" | "down" | "enter"
+                ) || event.keystroke.modifiers.number_of_modifiers() != 0
+                {
+                    return;
+                }
+                let handled = weak_keys
+                    .update(cx, |view, cx| {
+                        view.handle_composer_key(event.keystroke.key.as_str(), cx)
+                    })
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            })
+            .child(
+                Textarea::new(&self.composer_state(cx))
+                    .h(px(HOME_FIELD_HEIGHT))
+                    .bordered(false)
+                    .appearance(false)
+                    .accessibility_id("wb-composer-input"),
+            )
+            .when_some(mention_popover, |this, popover| this.child(popover))
+            .when_some(slash_popover, |this, popover| this.child(popover));
+
+        // 工具行：左侧「+ / 权限 / 思考强度」，右侧「模型 / 发送」。
+        let weak_attach = weak.clone();
+        let attach = Button::new("wb-composer-attach")
+            .ghost()
+            .rounded(px(999.))
+            .tooltip("附加文件")
+            .icon(Icon::new(IconName::Plus).size_3())
+            .on_click(move |_, window, cx| {
+                let _ = weak_attach.update(cx, |view, cx| view.pick_attachments(window, cx));
+            });
+        let can_send = !self.composer_state(cx).read(cx).value().trim().is_empty()
+            || !self.attached_files.is_empty()
+            || !self.attached_images.is_empty();
+        // 空输入时发送键保持中性灰，有内容才点亮成主色。
+        let (send_bg, send_fg) = if can_send {
+            (primary, primary_fg)
+        } else {
+            (surface.alpha(0.9), muted)
+        };
+        let weak_send = weak.clone();
+        let send = div()
+            .id("wb-composer-send-round")
+            .size(px(30.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(999.))
+            .bg(send_bg)
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.9))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                let _ = weak_send.update(cx, |view, cx| view.send_prompt(window, cx));
+            })
+            .child(Icon::new(IconName::ArrowUp).size_3().text_color(send_fg));
+        let toolbar = h_flex()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .child(attach)
+            .child(mode_chip)
+            .when_some(effort_chip, |this, chip| this.child(chip))
+            .child(div().flex_1())
+            .child(model_menu)
+            .child(send);
+
+        let focused = self.composer_focused;
+        let weak_drop = weak.clone();
+        let card = probe(
+            v_flex()
+                .id("wb-composer")
+                .w_full()
+                .rounded(px(14.))
+                .border_1()
+                .border_color(if focused {
+                    primary.alpha(0.55)
+                } else {
+                    border.alpha(0.6)
+                })
+                .bg(surface.alpha(0.42))
+                .px(px(14.))
+                .py(px(12.))
+                .gap(px(6.))
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover.alpha(0.6)))
+                .on_drop::<ExternalPaths>(move |paths, _, cx| {
+                    let raw = paths.paths().to_vec();
+                    let _ = weak_drop.update(cx, |view, cx| {
+                        let root = view.workspace_cwd();
+                        let dropped = attachments::classify(
+                            root.as_deref(),
+                            crate::plugins::drop_target::normalize_dropped_paths(raw),
+                        );
+                        view.attached_files.extend(dropped.files);
+                        view.attached_images.extend(dropped.images);
+                        if let Some(reason) = dropped.rejected.first() {
+                            if let Some(session_id) = view.active_session.clone() {
+                                view.chats
+                                    .entry(session_id)
+                                    .or_default()
+                                    .notice(reason.clone());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .when_some(attachment_chips, |this, chips| this.child(chips))
+                .child(input)
+                .child(toolbar),
+            "wb-composer",
+        );
+
+        // 底栏：本机 / 项目 / 分支，右侧「对话 / 工作流」。
+        let workspaces: Vec<(String, String)> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let name = Path::new(&node.workspace.root_path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&node.workspace.root_path)
+                    .to_string();
+                (node.workspace.id.clone(), name)
+            })
+            .collect();
+        let workspace_label = Path::new(workspace_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(workspace_path)
+            .to_string();
+        let active_workspace = workspace_id.to_string();
+        let weak_workspace = weak.clone();
+        let workspace_menu = Button::new("wb-new-workspace")
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Folder).size_3())
+            .label(workspace_label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                let weak_add = weak_workspace.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new("添加本地仓库")
+                            .icon(Icon::new(IconName::Plus))
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    weak_add.update(cx, |view, cx| view.pick_workspace(window, cx));
+                            }),
+                    )
+                    .separator();
+                for (id, name) in &workspaces {
+                    let weak = weak_workspace.clone();
+                    let id = id.clone();
+                    let mut item = PopupMenuItem::new(name.clone());
+                    if id == active_workspace {
+                        item = item.checked(true);
+                    }
+                    menu = menu.item(item.on_click(move |_, _, cx| {
+                        let id = id.clone();
+                        let _ = weak.update(cx, |view, cx| view.create_session(&id, cx));
+                    }));
+                }
+                menu
+            });
+        let branch = self
+            .context_panel
+            .git
+            .as_ref()
+            .filter(|_git| self.context_panel.git_root.as_deref() == Some(workspace_path))
+            .and_then(|git| git.branch.clone())
+            .filter(|branch| !branch.is_empty());
+        let weak_branch = weak.clone();
+        let branch_button = branch.map(|branch| {
+            Button::new("wb-new-branch")
+                .ghost()
+                .small()
+                .icon(Icon::new(IconName::GitBranch).size_3())
+                .label(branch)
+                .on_click(move |_, _, cx| {
+                    let _ = weak_branch.update(cx, |view, cx| {
+                        view.open_context_tab(ContextTab::Git, cx);
+                    });
+                })
+                .into_any_element()
+        });
+        let host_chip = h_flex()
+            .id("wb-new-host")
+            .h(px(26.))
+            .flex_shrink_0()
+            .gap_1p5()
+            .items_center()
+            .rounded(px(999.))
+            .px(px(8.))
+            .child(
+                Icon::new(IconName::Monitor)
+                    .with_size(px(13.))
+                    .text_color(muted),
+            )
+            .child(div().text_size(px(12.)).text_color(muted).child("本机"));
+        let switch = mode_switch(
+            self.home.mode(),
+            motion_enabled,
+            border,
+            surface,
+            muted,
+            foreground,
+            panel_bg,
+            weak,
+        );
+        let context_row = probe(h_flex().id("wb-new-context"), "wb-new-context")
+            .w_full()
+            .px(px(6.))
+            .items_center()
+            .gap_1()
+            .child(host_chip)
+            .child(workspace_menu)
+            .when_some(branch_button, |this, button| this.child(button))
+            .child(div().flex_1())
+            .child(switch);
+
+        let workflow_note = (self.home.mode() == HomeMode::Workflow).then(|| {
+            div()
+                .text_size(px(11.))
+                .text_color(subtitle)
+                .child("工作流编排即将接入：首条消息仍按对话发起")
+                .into_any_element()
+        });
+
+        let mut column = v_flex()
+            .w_full()
+            .items_center()
+            .gap(px(18.))
+            .px(px(24.))
+            .py(px(24.))
+            .child(
+                div()
+                    .text_size(px(28.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(foreground)
+                    .child(HOME_GREETING),
+            )
+            .child(agent_row)
+            .child(card)
+            .child(context_row)
+            .when_some(workflow_note, |this, note| this.child(note));
+        if let Some(max_width) = self.chat_max_width(cx) {
+            column = column.max_w(max_width);
+        }
+
+        let page = v_flex()
+            .id("wb-home")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .child(column);
+        if motion_enabled {
+            // 只淡入：入场位移会把居中的列整体下推，测到的边界会抖。
+            page.with_animation(
+                crate::motion::transition_id("wb-home", session_id, generation),
+                Animation::new(crate::motion::DURATION_STANDARD)
+                    .with_easing(crate::motion::ease_out),
+                |this, delta| this.opacity(crate::motion::enter_opacity(delta)),
+            )
+            .into_any_element()
+        } else {
+            page.into_any_element()
+        }
+    }
+}
+
+/// 底栏右侧的「对话 / 工作流」段控：滑块按真实宽度滑动，换档时重放一次。
+fn mode_switch(
+    mode: HomeMode,
+    motion: bool,
+    border: Hsla,
+    surface: Hsla,
+    muted: Hsla,
+    foreground: Hsla,
+    panel: Hsla,
+    weak: &WeakEntity<WorkbenchView>,
+) -> AnyElement {
+    let total = MODE_SEGMENT_WIDTH * 2.0 + 4.0;
+    // 滑块静止位置：由档位下标决定。
+    let rest = match mode {
+        HomeMode::Chat => px(0.),
+        HomeMode::Workflow => px(MODE_SEGMENT_WIDTH),
+    };
+    // 动画起点：从另一档滑过来，而不是瞬移。
+    let from = match mode {
+        HomeMode::Chat => px(MODE_SEGMENT_WIDTH),
+        HomeMode::Workflow => px(0.),
+    };
+    let thumb: AnyElement = if motion {
+        div()
+            .absolute()
+            .top(px(2.))
+            .h(px(24.))
+            .w(px(MODE_SEGMENT_WIDTH))
+            .rounded(px(999.))
+            .bg(panel)
+            .border_1()
+            .border_color(border.alpha(0.5))
+            .with_animation(
+                crate::motion::transition_id("wb-home-mode-thumb", mode.label(), 0),
+                Animation::new(crate::motion::DURATION_STANDARD)
+                    .with_easing(crate::motion::ease_out),
+                move |this, delta| this.left(px(2.) + from + (rest - from) * delta),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .absolute()
+            .top(px(2.))
+            .left(px(2.) + rest)
+            .h(px(24.))
+            .w(px(MODE_SEGMENT_WIDTH))
+            .rounded(px(999.))
+            .bg(panel)
+            .border_1()
+            .border_color(border.alpha(0.5))
+            .into_any_element()
+    };
+    let segment = |value: HomeMode| -> AnyElement {
+        let weak = weak.clone();
+        let active = mode == value;
+        div()
+            .id(SharedString::from(format!(
+                "wb-home-mode-{}",
+                value.label()
+            )))
+            .w(px(MODE_SEGMENT_WIDTH))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(if active { foreground } else { muted })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.home.select(value) {
+                        cx.notify();
+                    }
+                });
+            })
+            .child(value.label())
+            .into_any_element()
+    };
+    h_flex()
+        .id("wb-home-mode")
+        .relative()
+        .h(px(28.))
+        .w(px(total))
+        .flex_shrink_0()
+        .p(px(2.))
+        .rounded(px(999.))
+        .bg(surface.alpha(0.35))
+        .child(thumb)
+        .child(segment(HomeMode::Chat))
+        .child(segment(HomeMode::Workflow))
+        .into_any_element()
+}
+
+/// 胶囊展开后的真实宽度：左内边距 + 图标 + 间距 + 文本 + 右内边距 + 边框。
+fn agent_pill_full_width(window: &Window, cx: &App, name: &str) -> Pixels {
+    let theme = cx.theme();
+    let run = TextRun {
+        len: name.len(),
+        font: font(theme.font_family.clone()),
+        color: theme.foreground,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let text_width = window
+        .text_system()
+        .shape_line(name.to_string().into(), px(13.), &[run], None)
+        .width();
+    px(6.) + px(16.) + px(6.) + text_width + px(12.) + px(2.)
+}

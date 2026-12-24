@@ -19,7 +19,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Position, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
@@ -42,8 +42,8 @@ use melody_pty::PtySession;
 
 use super::attachments::{self, AttachedImage};
 use super::chat::{Block, ChatDefaults, ChatState};
-use super::context_panel::{ContextPanel, ContextTab};
-use super::home::{HomeMode, HomeState};
+use super::context_panel::ContextPanel;
+use super::home::HomeState;
 use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use crate::app_state::AppState;
 use crate::plugins::mention_input::detect_mention;
@@ -86,23 +86,26 @@ const HARNESS_PANEL_WIDTH: f32 = 380.0;
 /// `debug_selector` 在 gpui 里只在 `test` / `test-support` 下存在，生产构建
 /// 直接原样返回，调用点不必写两套分支。
 #[cfg(test)]
-fn probe<E: InteractiveElement>(el: E, selector: &'static str) -> E {
+pub(super) fn probe<E: InteractiveElement>(el: E, selector: &'static str) -> E {
     el.debug_selector(move || selector.to_string())
 }
 
 #[cfg(not(test))]
-fn probe<E>(el: E, _selector: &'static str) -> E {
+pub(super) fn probe<E>(el: E, _selector: &'static str) -> E {
     el
 }
 
 /// 同 [`probe`]，但选择器在运行期生成（对话流里的块按下标编号）。
 #[cfg(test)]
-fn probe_dynamic<E: InteractiveElement>(el: E, selector: impl Fn() -> String + 'static) -> E {
+pub(super) fn probe_dynamic<E: InteractiveElement>(
+    el: E,
+    selector: impl Fn() -> String + 'static,
+) -> E {
     el.debug_selector(selector)
 }
 
 #[cfg(not(test))]
-fn probe_dynamic<E>(el: E, _selector: impl Fn() -> String + 'static) -> E {
+pub(super) fn probe_dynamic<E>(el: E, _selector: impl Fn() -> String + 'static) -> E {
     el
 }
 
@@ -330,7 +333,7 @@ impl WorkbenchView {
     }
 
     /// 当前空会话的首条消息走首页输入框，已有对话走贴底 Composer。
-    pub(super) fn composer_state(&self, cx: &App) -> Entity<TextareaState> {
+    pub(super) fn composer_state(&self, _cx: &App) -> Entity<TextareaState> {
         let home = self
             .active_session
             .as_deref()
@@ -406,7 +409,6 @@ impl WorkbenchView {
             });
             *engine.borrow_mut() = Some(handle);
         }
-        super::ascii_wordmark::warm();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let window_active = window.is_window_active();
@@ -1604,7 +1606,7 @@ impl WorkbenchView {
         self.select_session(&workspace_id, &child_id, cx);
     }
 
-    fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_send = false;
         let text = self.composer_state(cx).read(cx).value().trim().to_string();
         if text.is_empty() || self.engine.borrow().is_none() {
@@ -3437,7 +3439,12 @@ impl WorkbenchView {
         .detach();
     }
 
-    pub(super) fn accept_mention(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn accept_mention(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((_, trigger_start)) = self.mention_query(cx) else {
             self.mention_open = false;
             return;
@@ -3477,7 +3484,12 @@ impl WorkbenchView {
     }
 
     /// 斜杠命令浮层确认：把 `/query` 换成 `/name `，光标落在参数位。
-    pub(super) fn accept_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn accept_slash(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((_, trigger_start)) = self.slash_query(cx) else {
             self.slash_open = false;
             return;
@@ -3667,16 +3679,15 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_composer_inner(weak, session_id, false, window, cx)
+        self.render_composer_inner(weak, session_id, window, cx)
     }
 
-    /// `hero` = 新建对话页中央的大输入框；否则是对话底部的贴底输入框。
-    /// 两者共用同一个 `TextareaState`，账号、附件、@ 浮层与菜单逻辑只有一份。
+    /// 对话底部的贴底 Composer：输入、附件、`@` 浮层与菜单逻辑只有这一份；
+    /// 首页的居中输入卡另在 `home_composer.rs`，复用同一批渲染助手。
     fn render_composer_inner(
         &mut self,
         weak: &WeakEntity<Self>,
         session_id: &str,
-        hero: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3809,124 +3820,6 @@ impl WorkbenchView {
         };
 
         // 新建对话页底栏：附件、模型 / 模式、圆形发送。
-        let hero_footer = if hero {
-            let weak_attach = weak.clone();
-            let attach = Button::new("wb-composer-attach")
-                .ghost()
-                .rounded(px(999.))
-                .tooltip("附加文件")
-                .icon(Icon::new(gpui_kit::assets::IconName::Plus).size_3())
-                .on_click(move |_, window, cx| {
-                    let _ = weak_attach.update(cx, |view, cx| view.pick_attachments(window, cx));
-                });
-            let model = self.render_model_menu(
-                ChoiceMenuSpec {
-                    label: model_label.clone(),
-                    choices: models.clone(),
-                    current: settings.composer_model.clone(),
-                    session_id: Some(session_id.to_string()),
-                    kind: OptionKind::Model,
-                    loading: probing,
-                    note: probe_note.clone(),
-                },
-                weak,
-                window,
-                cx,
-            );
-            // 思考强度只有 Agent 在 `configOptions` 里报了 thought_level 才出现；
-            // 不支持就整段不渲染，别给用户一个永远空着的下拉。
-            let effort = (!efforts.is_empty()).then(|| {
-                probe(
-                    div().id("wb-composer-effort-slot").flex_shrink_0(),
-                    "wb-composer-effort-slot",
-                )
-                .child(choice_menu(
-                    "wb-composer-effort",
-                    ChoiceMenuSpec {
-                        label: effort_label.clone(),
-                        choices: efforts.clone(),
-                        current: settings.composer_effort.clone(),
-                        session_id: Some(session_id.to_string()),
-                        kind: OptionKind::Effort,
-                        loading: probing,
-                        note: probe_note.clone(),
-                    },
-                    weak.clone(),
-                    |settings, value| settings.composer_effort = value,
-                ))
-                .into_any_element()
-            });
-            let mode = choice_menu(
-                "wb-composer-mode",
-                ChoiceMenuSpec {
-                    label: mode_label.clone(),
-                    choices: modes.clone(),
-                    current: settings.composer_mode.clone(),
-                    session_id: Some(session_id.to_string()),
-                    kind: OptionKind::Mode,
-                    loading: probing,
-                    note: probe_note.clone(),
-                },
-                weak.clone(),
-                |settings, value| settings.composer_mode = value,
-            );
-            // 空输入时发送键保持中性灰（和截图一致），有内容才点亮成主色。
-            let can_send = !self.composer_state(cx).read(cx).value().trim().is_empty()
-                || !self.attached_files.is_empty()
-                || !self.attached_images.is_empty();
-            let (send_bg, send_fg) = if can_send {
-                (primary, cx.theme().primary_foreground)
-            } else {
-                (surface.alpha(0.9), cx.theme().muted_foreground)
-            };
-            let weak_send = weak.clone();
-            let send = div()
-                .id("wb-composer-send-round")
-                .size(px(30.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(999.))
-                .bg(send_bg)
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.9))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    let _ = weak_send.update(cx, |view, cx| view.send_prompt(window, cx));
-                })
-                .child(
-                    Icon::new(gpui_kit::assets::IconName::Send)
-                        .size_3()
-                        .text_color(send_fg),
-                );
-            Some(
-                h_flex()
-                    .w_full()
-                    .gap_1p5()
-                    .items_center()
-                    .child(attach)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .rounded(px(999.))
-                            .border_1()
-                            .border_color(border.alpha(0.6))
-                            .bg(surface.alpha(0.35))
-                            .px(px(4.))
-                            .child(model)
-                            .when_some(effort, |this, effort| {
-                                this.child(div().text_size(px(11.)).text_color(subtitle).child("/"))
-                                    .child(effort)
-                            })
-                            .child(div().text_size(px(11.)).text_color(subtitle).child("/"))
-                            .child(mode),
-                    )
-                    .child(div().flex_1())
-                    .child(send),
-            )
-        } else {
-            None
-        };
 
         let attachment_chips = self.render_attachment_chips(weak, border, hover, subtitle);
         let mention_popover = self.render_mention_popover(
@@ -3959,7 +3852,9 @@ impl WorkbenchView {
                     return;
                 }
                 let handled = weak_keys
-                    .update(cx, |view, cx| view.handle_composer_key(event.keystroke.key.as_str(), cx))
+                    .update(cx, |view, cx| {
+                        view.handle_composer_key(event.keystroke.key.as_str(), cx)
+                    })
                     .unwrap_or(false);
                 if handled {
                     cx.stop_propagation();
@@ -3968,7 +3863,7 @@ impl WorkbenchView {
             })
             .child(
                 Textarea::new(&self.composer_state(cx))
-                    .h(if hero { px(92.) } else { px(52.) })
+                    .h(px(52.))
                     .bordered(false)
                     .appearance(false)
                     .accessibility_id("wb-composer-input"),
@@ -3980,7 +3875,9 @@ impl WorkbenchView {
         probe(v_flex().id("wb-composer"), "wb-composer")
             .flex_shrink_0()
             .w_full()
-            .when(!hero, |this| this.px(px(18.)).pt(px(4.)).pb(px(12.)))
+            .px(px(18.))
+            .pt(px(4.))
+            .pb(px(12.))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover.alpha(0.6)))
             .on_drop::<ExternalPaths>(move |paths, _, cx| {
                 let raw = paths.paths().to_vec();
@@ -4006,18 +3903,16 @@ impl WorkbenchView {
             .child(
                 v_flex()
                     .w_full()
-                    .rounded(if hero { px(14.) } else { px(10.) })
+                    .rounded(px(10.))
                     .border_1()
                     .border_color(border_color)
-                    .bg(surface.alpha(if hero { 0.42 } else { 0.30 }))
-                    .px(if hero { px(14.) } else { px(10.) })
-                    .py(if hero { px(12.) } else { px(8.) })
+                    .bg(surface.alpha(0.30))
+                    .px(px(10.))
+                    .py(px(8.))
                     .gap_1()
                     .when_some(attachment_chips, |this, chips| this.child(chips))
                     .child(input)
-                    .child(if let Some(footer) = hero_footer {
-                        footer
-                    } else {
+                    .child({
                         let effort_menu = (!efforts.is_empty()).then(|| {
                             probe(
                                 div().id("wb-composer-effort-slot").flex_shrink_0(),
@@ -5346,12 +5241,12 @@ fn diff_line(text: String, color: Hsla, mono: &SharedString) -> AnyElement {
 /// 一个会话的模型 / 模式 / 思考强度候选。
 #[derive(Clone, Default)]
 pub(super) struct SessionOptions {
-    models: Vec<SessionChoice>,
-    modes: Vec<SessionChoice>,
-    efforts: Vec<SessionChoice>,
+    pub(super) models: Vec<SessionChoice>,
+    pub(super) modes: Vec<SessionChoice>,
+    pub(super) efforts: Vec<SessionChoice>,
     /// Agent 正在使用的模式 / 思考强度：用户没选时按钮上显示它。
-    current_mode: Option<String>,
-    current_effort: Option<String>,
+    pub(super) current_mode: Option<String>,
+    pub(super) current_effort: Option<String>,
 }
 
 /// 选择器同步的是哪一种会话选项（决定回写给引擎的 `OptionChange` 落到哪个槽）。
@@ -5365,19 +5260,19 @@ pub(super) enum OptionKind {
 /// 选择器胶囊的数据源与状态。
 pub(super) struct ChoiceMenuSpec {
     /// 按钮上显示的文字（当前选中项的可读名，未选时是「默认模型 / 默认模式」）。
-    label: String,
+    pub(super) label: String,
     /// Agent 自报的候选。
-    choices: Vec<SessionChoice>,
+    pub(super) choices: Vec<SessionChoice>,
     /// 当前设置里的选择（id）。
-    current: Option<String>,
+    pub(super) current: Option<String>,
     /// 需要同步切换的会话（没有会话时只落设置）。
-    session_id: Option<String>,
+    pub(super) session_id: Option<String>,
     /// 这是模型 / 模式 / 思考强度选择器。
-    kind: OptionKind,
+    pub(super) kind: OptionKind,
     /// 该 Agent 正在探测：下拉里如实说「正在加载」。
-    loading: bool,
+    pub(super) loading: bool,
     /// 探测失败原因：下拉里说清为什么没有可选项。
-    note: Option<String>,
+    pub(super) note: Option<String>,
 }
 
 /// 当前选中的可读名：选中的 id 不在候选里（Agent 换过模型表）时退回 id。
@@ -5390,7 +5285,11 @@ pub(super) fn choice_current<'a>(
     explicit.or(session).or(probed)
 }
 
-pub(super) fn choice_label(choices: &[SessionChoice], current: Option<&str>, fallback: &str) -> String {
+pub(super) fn choice_label(
+    choices: &[SessionChoice],
+    current: Option<&str>,
+    fallback: &str,
+) -> String {
     match current {
         None => fallback.to_string(),
         Some(id) => choices
@@ -5555,7 +5454,10 @@ pub(super) fn menu_max_height(window: &Window) -> Pixels {
 }
 
 /// 按名称 / ID 大小写不敏感子串过滤候选；空查询原样返回全部。
-pub(super) fn filter_choices<'a>(choices: &'a [SessionChoice], query: &str) -> Vec<&'a SessionChoice> {
+pub(super) fn filter_choices<'a>(
+    choices: &'a [SessionChoice],
+    query: &str,
+) -> Vec<&'a SessionChoice> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return choices.iter().collect();
@@ -5621,6 +5523,7 @@ pub(super) fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+impl WorkbenchView {
     /// 已附加文件 / 图片芯片：首页与贴底 Composer 共用。
     pub(super) fn render_attachment_chips(
         &self,
@@ -5633,8 +5536,7 @@ pub(super) fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
             return None;
         }
 
-        let mut chips =
-            Vec::with_capacity(self.attached_files.len() + self.attached_images.len());
+        let mut chips = Vec::with_capacity(self.attached_files.len() + self.attached_images.len());
         for (index, file) in self.attached_files.iter().enumerate() {
             let weak = weak.clone();
             chips.push(
@@ -5710,7 +5612,6 @@ pub(super) fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
                 .children(chips)
                 .into_any_element(),
         )
-
     }
 
     /// `@` 文件 / 工具浮层：首页与贴底 Composer 共用。
@@ -5886,63 +5787,60 @@ pub(super) fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
     /// `@` / `/` 浮层里的 Esc、上下选择与 Enter：两个 Composer 共用。
     pub(super) fn handle_composer_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         match key {
-                    "escape" => {
-                        if self.slash_open {
-                            let query = self.slash_query(cx).map(|(query, _)| query);
-                            self.slash_suppressed = query;
-                            self.slash_open = false;
-                            cx.notify();
-                            true
-                        } else if self.mention_open {
-                            let query = self.mention_query(cx).map(|(query, _)| query);
-                            self.mention_suppressed = query;
-                            self.mention_open = false;
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    "up" => {
-                        if self.slash_open {
-                            self.slash_highlight = self.slash_highlight.saturating_sub(1);
-                            cx.notify();
-                            true
-                        } else if self.mention_open {
-                            self.mention_highlight = self.mention_highlight.saturating_sub(1);
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    "down" => {
-                        if self.slash_open {
-                            let count = self.slash_candidates(cx).len();
-                            if count > 0 {
-                                self.slash_highlight =
-                                    (self.slash_highlight + 1).min(count - 1);
-                            }
-                            cx.notify();
-                            true
-                        } else if self.mention_open {
-                            let count = self.mention_candidates(cx).len();
-                            if count > 0 {
-                                self.mention_highlight =
-                                    (self.mention_highlight + 1).min(count - 1);
-                            }
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    "enter" => false,
-                    _ => false,
+            "escape" => {
+                if self.slash_open {
+                    let query = self.slash_query(cx).map(|(query, _)| query);
+                    self.slash_suppressed = query;
+                    self.slash_open = false;
+                    cx.notify();
+                    true
+                } else if self.mention_open {
+                    let query = self.mention_query(cx).map(|(query, _)| query);
+                    self.mention_suppressed = query;
+                    self.mention_open = false;
+                    cx.notify();
+                    true
+                } else {
+                    false
                 }
+            }
+            "up" => {
+                if self.slash_open {
+                    self.slash_highlight = self.slash_highlight.saturating_sub(1);
+                    cx.notify();
+                    true
+                } else if self.mention_open {
+                    self.mention_highlight = self.mention_highlight.saturating_sub(1);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+            "down" => {
+                if self.slash_open {
+                    let count = self.slash_candidates(cx).len();
+                    if count > 0 {
+                        self.slash_highlight = (self.slash_highlight + 1).min(count - 1);
+                    }
+                    cx.notify();
+                    true
+                } else if self.mention_open {
+                    let count = self.mention_candidates(cx).len();
+                    if count > 0 {
+                        self.mention_highlight = (self.mention_highlight + 1).min(count - 1);
+                    }
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+            "enter" => false,
+            _ => false,
         }
     }
-
+}
 
 impl Drop for WorkbenchView {
     fn drop(&mut self) {
