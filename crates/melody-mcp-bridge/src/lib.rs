@@ -129,7 +129,6 @@ impl McpBridge {
     pub fn start(bus: Arc<CapabilityBus>) -> Result<Self, BridgeError> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
         let endpoint = format!("127.0.0.1:{}", addr.port());
         let (tool_tx, tool_rx) = mpsc::channel::<ToolJob>();
         let tool_rx = Arc::new(Mutex::new(tool_rx));
@@ -327,9 +326,6 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
                 let _ = thread::Builder::new()
                     .name("melody-mcp-conn".to_string())
                     .spawn(move || handle_connection(stream, shared));
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
             }
             Err(error) => {
                 tracing::warn!(%error, "MCP 桥接 accept 失败");
