@@ -648,6 +648,30 @@ impl WorkflowSettings {
         self.sanitize();
     }
 
+    /// 把一条内置模板恢复为出厂内容；非内置 id 返回 `false`。
+    ///
+    /// 返回值表示内容是否真的发生变化（已被改过或缺失时为 `true`）。
+    pub fn restore_builtin(&mut self, id: &str) -> bool {
+        let Some(template) = builtin_workflows()
+            .into_iter()
+            .find(|definition| definition.id == id)
+        else {
+            return false;
+        };
+        let changed = self.definition(id) != Some(&template);
+        if let Some(existing) = self
+            .definitions
+            .iter_mut()
+            .find(|definition| definition.id == id)
+        {
+            *existing = template;
+        } else {
+            self.definitions.push(template);
+        }
+        self.sanitize();
+        changed
+    }
+
     /// 删除一条自定义工作流；内置模板不可删除。
     pub fn remove(&mut self, id: &str) -> bool {
         if is_builtin_workflow(id) {
@@ -1587,6 +1611,34 @@ mod tests {
         let legacy = store.read()?;
         assert_eq!(legacy.workflows, WorkflowSettings::default());
         Ok(())
+    }
+
+    #[test]
+    fn workflow_settings_restore_builtin_restores_template() {
+        let mut workflows = WorkflowSettings::default();
+        let Some(template) = builtin_workflows().into_iter().next() else {
+            panic!("至少有一个内置模板");
+        };
+        let mut edited = template.clone();
+        edited.name = "被改过的名字".to_string();
+        edited.steps[0].prompt = "被改过的提示词".to_string();
+        workflows.upsert(edited);
+        assert_ne!(workflows.definition(&template.id), Some(&template));
+        assert!(workflows.restore_builtin(&template.id));
+        assert_eq!(workflows.definition(&template.id), Some(&template));
+        assert!(
+            !workflows.restore_builtin(&template.id),
+            "已是默认内容时不变化"
+        );
+
+        // 缺失的内置模板也能恢复回来。
+        workflows.definitions.retain(|d| d.id != template.id);
+        assert!(workflows.restore_builtin(&template.id));
+        assert_eq!(workflows.definition(&template.id), Some(&template));
+
+        // 非内置 id 不受影响。
+        assert!(!workflows.restore_builtin("custom-flow"));
+        assert!(workflows.definition("custom-flow").is_none());
     }
 
     #[test]

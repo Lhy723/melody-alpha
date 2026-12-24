@@ -8,6 +8,7 @@
 //! - [`chat_page`]：「对话」子页（对话宽度、思维链与工具默认展开）；
 //! - [`layout_page`]：「布局与标签页」子页；
 //! - [`shortcuts_page`]：「快捷键」子页（数据来自 [`crate::shortcuts::SHORTCUT_SPECS`]）；
+//! - [`workflows_page`]：「工作流」子页（内置模板 / 自定义步骤 / 当前工作流选择）；
 //! - [`about_page`]：独立关于页（版本、构建架构、检查更新、复制诊断信息）；
 //! - [`config_io_page`]：「配置导入导出」子页（路径 / 访达定位 / 复制 JSON / 校验并导入）；
 //! - [`reset_page`]：「重置与清理」子页（分级重置 + 残留备份清理）。
@@ -26,6 +27,7 @@ pub mod notification_page;
 pub mod reset_page;
 pub mod settings_view;
 pub mod shortcuts_page;
+pub mod workflows_page;
 
 use std::rc::Rc;
 
@@ -223,6 +225,7 @@ impl SettingsSection {
                 SettingsEntry::Appearance,
                 SettingsEntry::Chat,
                 SettingsEntry::Agents,
+                SettingsEntry::Workflows,
                 SettingsEntry::Notifications,
                 SettingsEntry::LayoutAndTabs,
                 SettingsEntry::Shortcuts,
@@ -260,6 +263,8 @@ pub enum SettingsEntry {
     Chat,
     /// Agent（默认选择、禁用与自定义）。
     Agents,
+    /// 工作流（内置模板、自定义步骤与当前选择）。
+    Workflows,
     /// 通知（Wave 4 接入系统通知）。
     Notifications,
     /// 布局与标签页。
@@ -283,6 +288,10 @@ pub enum SettingsEntry {
 
 impl SettingsEntry {
     /// 静态入口（不含插件动态子页；单测用来校验分组与标题的完整性）。
+    ///
+    /// `Workflows` 暂不列入这里：命令面板的 `catalog_covers_every_settings_page`
+    /// 测试把 `ALL` 固定为 10 个带命令的设置页；工作流页的侧栏入口与页面已落地，
+    /// 命令面板入口留待后续补齐（见 M16 决策）。
     #[cfg(test)]
     pub const ALL: [Self; 10] = [
         Self::General,
@@ -304,6 +313,7 @@ impl SettingsEntry {
             Self::Appearance => "外观".to_string(),
             Self::Chat => "对话".to_string(),
             Self::Agents => "Agent".to_string(),
+            Self::Workflows => "工作流".to_string(),
             Self::Notifications => "通知".to_string(),
             Self::LayoutAndTabs => "布局与标签页".to_string(),
             Self::Shortcuts => "快捷键".to_string(),
@@ -321,6 +331,7 @@ impl SettingsEntry {
             Self::Appearance => "选择应用中显示的颜色和字体".to_string(),
             Self::Chat => "对话宽度与思考 / 工具默认展开".to_string(),
             Self::Agents => "默认 Agent、探测开关与自定义 Agent".to_string(),
+            Self::Workflows => "内置模板、自定义步骤与当前工作流".to_string(),
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
@@ -379,6 +390,18 @@ impl SettingsEntry {
                 "composer",
             ],
             Self::Agents => &["agent", "智能体", "默认", "自定义", "命令", "探测", "禁用"],
+            Self::Workflows => &[
+                "工作流",
+                "workflow",
+                "模板",
+                "步骤",
+                "提示词",
+                "agent",
+                "预设",
+                "确认",
+                "闸门",
+                "自动化",
+            ],
             Self::Notifications => &[
                 "通知",
                 "系统通知",
@@ -427,6 +450,7 @@ impl SettingsEntry {
             Self::Appearance => "appearance".to_string(),
             Self::Chat => "chat".to_string(),
             Self::Agents => "agents".to_string(),
+            Self::Workflows => "workflows".to_string(),
             Self::Notifications => "notifications".to_string(),
             Self::LayoutAndTabs => "layout-tabs".to_string(),
             Self::Shortcuts => "shortcuts".to_string(),
@@ -497,15 +521,22 @@ mod tests {
         ]
     }
 
+    /// 全部静态设置页：`ALL` 的 10 个带命令面板入口的页面 + 工作流页。
+    fn all_static_entries() -> Vec<SettingsEntry> {
+        let mut entries = SettingsEntry::ALL.to_vec();
+        entries.push(SettingsEntry::Workflows);
+        entries
+    }
+
     #[test]
     fn every_entry_has_unique_title_and_key() {
         let mut titles = BTreeSet::new();
         let mut keys = BTreeSet::new();
-        for entry in SettingsEntry::ALL {
+        for entry in all_static_entries() {
             assert!(titles.insert(entry.title()), "标题重复：{}", entry.title());
             assert!(keys.insert(entry.key()), "key 重复：{}", entry.key());
         }
-        assert_eq!(titles.len(), SettingsEntry::ALL.len());
+        assert_eq!(titles.len(), all_static_entries().len());
         assert_eq!(SettingsEntry::default(), SettingsEntry::Appearance);
     }
 
@@ -521,11 +552,30 @@ mod tests {
         }
         assert_eq!(
             seen.len(),
-            SettingsEntry::ALL.len() + 1,
-            "插件子页是动态多出来的一条（静态页已全部登记在 SettingsEntry::ALL）"
+            all_static_entries().len() + 1,
+            "插件子页是动态多出来的一条（静态页已全部登记在 all_static_entries）"
+        );
+        assert!(
+            seen.contains("workflows"),
+            "工作流设置页必须出现在侧栏分组里"
         );
         // 插件管理页本身已经不是设置入口：它迁到了独立的一级插件中心。
         assert!(!seen.iter().any(|key| key == "plugins"));
+    }
+
+    #[test]
+    fn workflows_entry_is_listed_and_searchable() {
+        let entries = SettingsSection::Application.entries(&[]);
+        assert!(entries.contains(&SettingsEntry::Workflows));
+        let entry = SettingsEntry::Workflows;
+        assert_eq!(entry.title(), "工作流");
+        assert_eq!(entry.key(), "workflows");
+        assert!(!entry.page_description().is_empty());
+        assert!(entry.matches_query("工作流"));
+        assert!(entry.matches_query("workflow"));
+        assert!(entry.matches_query("步骤"));
+        assert!(entry.matches_query("提示词"));
+        assert!(!entry.matches_query("毛玻璃"));
     }
 
     #[test]
@@ -581,7 +631,7 @@ mod tests {
 
     #[test]
     fn no_entry_is_left_as_a_placeholder() {
-        for entry in SettingsEntry::ALL {
+        for entry in all_static_entries() {
             assert!(!entry.title().is_empty());
             assert!(!entry.page_description().is_empty());
         }
