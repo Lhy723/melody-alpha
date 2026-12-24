@@ -19,7 +19,7 @@ use std::{
 use agents_db::{Delegation, Session, SessionStatus};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Position, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -293,6 +293,8 @@ pub(crate) struct WorkbenchView {
     model_menu_seq: u64,
     /// 当前工作流运行（顺序执行状态机）；同一时间只跑一条。
     pub(super) workflow_run: Option<WorkflowRunner>,
+    /// 会话行悬停工具（重命名 / 删除）的渐显状态机，按会话 id 分开。
+    session_tools_hover: HashMap<String, crate::motion::InterruptibleTransition>,
 }
 
 /// 一条排队消息：文本 + 发送时一起带走的附件芯片。
@@ -568,6 +570,7 @@ impl WorkbenchView {
             ),
             model_menu_seq: 0,
             workflow_run: None,
+            session_tools_hover: HashMap::new(),
         };
         view.adopt_startup_workspaces();
         if let Some(store) = view.store.as_ref() {
@@ -1837,6 +1840,13 @@ impl WorkbenchView {
         if self.engine.borrow().is_none() {
             return false;
         }
+        // 首页草稿的首条消息：先进入 180ms 离开过渡（标题上移淡出、胶囊下移淡出），
+        // 过渡结束后再切到对话流；减弱动态效果时直接切走。
+        if self.is_new_conversation(&session.id) {
+            let reduce_motion = self.app_state.read(cx).reduce_motion();
+            self.home
+                .begin_leaving(&session.id, Instant::now(), reduce_motion);
+        }
         let settings = self.app_state.read(cx).workbench().clone();
         let key = SessionKey {
             session_id: session.id.clone(),
@@ -2185,6 +2195,45 @@ impl WorkbenchView {
         cx.notify();
     }
 
+    /// Shift+Tab 在权限模式间循环（Kettu `onApprovalCycle`）：按 Agent 顺序切到下一个，
+    /// 跳过完全访问模式；当前就在完全访问时下一步会离开它。
+    pub(super) fn cycle_composer_mode(&mut self, cx: &mut Context<Self>) -> bool {
+        let session_id = self.active_session.clone();
+        let settings = self.app_state.read(cx).workbench().clone();
+        let selected = self.composer_agent_id(cx);
+        let probed = self.agent_options.get(&selected).cloned();
+        let session_choices = session_id
+            .as_deref()
+            .and_then(|id| self.options.get(id).cloned())
+            .unwrap_or_default();
+        let modes = if session_choices.modes.is_empty() {
+            probed
+                .as_ref()
+                .map(|options| options.modes.clone())
+                .unwrap_or_default()
+        } else {
+            session_choices.modes.clone()
+        };
+        let current = choice_current(
+            settings.composer_mode.as_deref(),
+            session_choices.current_mode.as_deref(),
+            probed
+                .as_ref()
+                .and_then(|options| options.current_mode.as_deref()),
+        )
+        .map(str::to_string);
+        let Some(next) = next_mode(&modes, current.as_deref()) else {
+            return false;
+        };
+        self.set_composer_pref(cx, |settings| {
+            settings.composer_mode = Some(next.clone());
+        });
+        self.apply_session_option(cx, session_id, OptionKind::Mode, OptionChange::Set(next));
+        self.home.bump_option_morph(OptionChip::Mode);
+        cx.notify();
+        true
+    }
+
     /// 退出时同步关闭全部 ACP 子进程（幂等：`main.rs` 的退出钩子也会调一次）。
     pub(crate) fn shutdown_engine(&self) {
         if let Some(handle) = self.engine.borrow_mut().take() {
@@ -2429,84 +2478,6 @@ impl WorkbenchView {
         self.set_composer_pref(cx, |settings| settings.context_panel_width = width);
     }
 
-    fn render_sidebar_header(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let new_chat = {
-            let weak = weak.clone();
-            icon_action(
-                ("wb-new-session", 0usize),
-                gpui_kit::assets::IconName::FilePlus,
-                muted,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
-                let _ = weak.update(cx, |view, cx| view.new_session_in_active_workspace(cx));
-            })
-        };
-        let add = {
-            let weak = weak.clone();
-            icon_action(
-                ("wb-add-repo", 0usize),
-                gpui_kit::assets::IconName::Plus,
-                muted,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                let _ = weak.update(cx, |view, cx| view.pick_workspace(window, cx));
-            })
-        };
-        let refresh = {
-            let weak = weak.clone();
-            icon_action(
-                ("wb-refresh", 0usize),
-                gpui_kit::assets::IconName::RefreshCw,
-                muted,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
-                let _ = weak.update(cx, |view, cx| {
-                    view.reload(cx);
-                    cx.notify();
-                });
-            })
-        };
-        let harness = {
-            let weak = weak.clone();
-            probe(
-                Button::new("wb-harness-toggle")
-                    .ghost()
-                    .small()
-                    .selected(self.harness_open)
-                    .tooltip("Harness 管理")
-                    .icon(Icon::new(IconName::Wrench).size_4())
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| view.toggle_harness_panel(cx));
-                    }),
-                "wb-harness-toggle",
-            )
-        };
-        h_flex()
-            .h(px(HEADER_HEIGHT))
-            .flex_shrink_0()
-            .px(px(14.))
-            .gap_2()
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
-                    .font_semibold()
-                    .child("工作台"),
-            )
-            .child(harness)
-            .child(new_chat)
-            .child(add)
-            .child(refresh)
-            .into_any_element()
-    }
-
     fn render_workspace_row(
         &self,
         weak: &WeakEntity<Self>,
@@ -2619,10 +2590,11 @@ impl WorkbenchView {
     }
 
     fn render_session_row(
-        &self,
+        &mut self,
         weak: &WeakEntity<Self>,
         workspace_id: &str,
         session: &Session,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
@@ -2641,6 +2613,23 @@ impl WorkbenchView {
         let renaming = self.renaming.as_deref() == Some(session.id.as_str());
         let session_id = session.id.clone();
         let workspace = workspace_id.to_string();
+        let now = Instant::now();
+        let motion_enabled = !self.app_state.read(cx).reduce_motion() && self.window_active;
+        let tools_opacity = {
+            let tools = self
+                .session_tools_hover
+                .entry(session.id.clone())
+                .or_insert_with(|| {
+                    crate::motion::InterruptibleTransition::new(0.0, crate::motion::DURATION_FAST)
+                });
+            let opacity = tools.value_at(now);
+            if tools.is_running(now) {
+                window.request_animation_frame();
+            }
+            opacity
+        };
+        let hover_weak = weak.clone();
+        let hover_id = session.id.clone();
 
         let rename = {
             let weak = weak.clone();
@@ -2689,9 +2678,8 @@ impl WorkbenchView {
                 .into_any_element()
         };
 
-        h_flex()
+        let row = h_flex()
             .id(SharedString::from(format!("wb-session-{}", session.id)))
-            .group("wb-session")
             .h(px(28.))
             .w_full()
             .flex_shrink_0()
@@ -2703,6 +2691,22 @@ impl WorkbenchView {
             .cursor_pointer()
             .when(selected, |element| element.bg(accent.alpha(0.10)))
             .hover(move |style| style.bg(hover))
+            .on_hover(move |hovered, _, cx| {
+                let hover_id = hover_id.clone();
+                let _ = hover_weak.update(cx, |view, cx| {
+                    let now = Instant::now();
+                    let reduce_motion = view.app_state.read(cx).reduce_motion();
+                    let transition =
+                        view.session_tools_hover.entry(hover_id).or_insert_with(|| {
+                            crate::motion::InterruptibleTransition::new(
+                                0.0,
+                                crate::motion::DURATION_FAST,
+                            )
+                        });
+                    transition.retarget(if *hovered { 1.0 } else { 0.0 }, now, reduce_motion);
+                    cx.notify();
+                });
+            })
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 let workspace = workspace.clone();
                 let session_id = session_id.clone();
@@ -2715,28 +2719,46 @@ impl WorkbenchView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .opacity(0.0)
-                    .group_hover("wb-session", |style| style.opacity(1.0))
+                    .opacity(tools_opacity)
                     .flex()
                     .items_center()
                     .gap_1()
                     .child(rename)
                     .child(delete),
+            );
+        if motion_enabled {
+            // 新会话行有限淡入：180ms 从下方 4px 落位，播完即停。
+            row.with_animation(
+                crate::motion::transition_id("wb-session-row-in", &session.id, 0),
+                Animation::new(crate::motion::DURATION_BASE).with_easing(crate::motion::ease_out),
+                |this, delta| this.opacity(delta).relative().top(px(4.0 * (1.0 - delta))),
             )
             .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
-    /// 侧栏主体：36px 紧凑栏 + 工作区 / 会话折叠树。
+    /// 侧栏主体：工作区 / 会话折叠树。
     ///
-    /// 外层毛玻璃槽位与宽度由壳层统一提供，这里只铺满它。
+    /// 外层毛玻璃槽位与宽度由壳层统一提供，这里只铺满它。Kettu 的「项目」分组
+    /// 只放项目与会话，不再叠一条「工作台」工具条（壳层顶栏已有新建 / 搜索）。
     pub(super) fn render_sidebar_body(
-        &self,
+        &mut self,
         weak: &WeakEntity<Self>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let nodes = self.nodes.clone();
+        let live_ids: HashSet<&str> = nodes
+            .iter()
+            .flat_map(|node| node.sessions.iter())
+            .map(|session| session.id.as_str())
+            .collect();
+        self.session_tools_hover
+            .retain(|id, _| live_ids.contains(id.as_str()));
 
-        let header = self.render_sidebar_header(weak, cx);
         let mut tree = v_flex()
             .id("wb-tree")
             .flex_1()
@@ -2746,16 +2768,22 @@ impl WorkbenchView {
             .pb_2()
             .gap(px(2.))
             .overflow_y_scroll();
-        for node in &self.nodes {
+        for node in &nodes {
             tree = tree.child(self.render_workspace_row(weak, node, cx));
             if self.collapsed.contains(&node.workspace.id) {
                 continue;
             }
             for session in &node.sessions {
-                tree = tree.child(self.render_session_row(weak, &node.workspace.id, session, cx));
+                tree = tree.child(self.render_session_row(
+                    weak,
+                    &node.workspace.id,
+                    session,
+                    window,
+                    cx,
+                ));
             }
         }
-        let tree = if self.nodes.is_empty() {
+        let tree = if nodes.is_empty() {
             let weak = weak.clone();
             div()
                 .flex_1()
@@ -2805,7 +2833,6 @@ impl WorkbenchView {
             .size_full()
             .min_h_0()
             .text_color(cx.theme().foreground)
-            .child(header)
             .child(tree)
             .into_any_element()
     }
@@ -2888,6 +2915,38 @@ impl WorkbenchView {
                     let _ = weak.update(cx, |view, cx| view.toggle_context_panel(cx));
                 })
         };
+        let refresh = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-refresh")
+                    .ghost()
+                    .small()
+                    .tooltip("刷新")
+                    .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw).size_4())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.reload(cx);
+                            cx.notify();
+                        });
+                    }),
+                "wb-refresh",
+            )
+        };
+        let harness = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-harness-toggle")
+                    .ghost()
+                    .small()
+                    .selected(self.harness_open)
+                    .tooltip("Harness 管理")
+                    .icon(Icon::new(gpui_kit::assets::IconName::Wrench).size_4())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.toggle_harness_panel(cx));
+                    }),
+                "wb-harness-toggle",
+            )
+        };
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
@@ -2929,6 +2988,8 @@ impl WorkbenchView {
                 ),
             )
             .child(new_session)
+            .child(refresh)
+            .child(harness)
             .child(context_toggle)
             .child(terminal)
             .into_any_element()
@@ -3191,8 +3252,18 @@ impl WorkbenchView {
             self.reset_context_panel(Path::new(&workspace_path), cx);
             self.ensure_context_panel_loaded(cx);
         }
+        let now = Instant::now();
+        let leaving = self.home.leaving_active_for(&session_id, now);
+        if self.home.has_leaving() && !leaving {
+            self.home.finish_leaving();
+        }
         let new_conversation = self.is_new_conversation(&session_id);
-        let chat = if new_conversation {
+        let show_home = new_conversation || leaving;
+        if leaving {
+            // 离开过渡按真实时间推进：每帧重绘一次，180ms 后切到对话流。
+            window.request_animation_frame();
+        }
+        let chat = if show_home {
             probe(v_flex().id("wb-chat-new"), "wb-chat-new")
                 .flex_1()
                 .min_w_0()
@@ -3339,9 +3410,10 @@ impl WorkbenchView {
     /// 顶栏与终端条据此隐藏；会话有内容后 [`Self::is_new_conversation`] 变假，两者
     /// 自动回来，不需要额外的开关状态。
     pub(super) fn home_view_active(&self) -> bool {
-        self.active_session
-            .as_deref()
-            .is_some_and(|session_id| self.is_new_conversation(session_id))
+        self.active_session.as_deref().is_some_and(|session_id| {
+            self.is_new_conversation(session_id)
+                || self.home.leaving_active_for(session_id, Instant::now())
+        })
     }
 
     /// 空会话的唯一判据：历史已到、没有消息 / 授权 / 错误，也不在运行。
@@ -4283,6 +4355,7 @@ impl WorkbenchView {
         );
         let mode_label = choice_label(&modes, current_mode, "默认模式");
         let effort_label = choice_label(&efforts, current_effort, "思考强度");
+        let mode_alert = current_mode.is_some_and(is_full_access_look);
 
         if self.pending_slash_accept {
             self.pending_slash_accept = false;
@@ -4354,16 +4427,23 @@ impl WorkbenchView {
         let input = div()
             .relative()
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if !matches!(
-                    event.keystroke.key.as_str(),
-                    "escape" | "up" | "down" | "enter"
-                ) || event.keystroke.modifiers.number_of_modifiers() != 0
+                let key = event.keystroke.key.as_str();
+                let modifiers = event.keystroke.modifiers;
+                let shift_tab =
+                    key == "tab" && modifiers.shift && modifiers.number_of_modifiers() == 1;
+                if !shift_tab
+                    && (!matches!(key, "escape" | "up" | "down" | "enter")
+                        || modifiers.number_of_modifiers() != 0)
                 {
                     return;
                 }
                 let handled = weak_keys
                     .update(cx, |view, cx| {
-                        view.handle_composer_key(event.keystroke.key.as_str(), cx)
+                        if shift_tab {
+                            view.cycle_composer_mode(cx)
+                        } else {
+                            view.handle_composer_key(key, cx)
+                        }
                     })
                     .unwrap_or(false);
                 if handled {
@@ -4438,9 +4518,11 @@ impl WorkbenchView {
                                     kind: OptionKind::Effort,
                                     loading: probing,
                                     note: probe_note.clone(),
+                                    alert: false,
                                 },
                                 weak.clone(),
                                 |settings, value| settings.composer_effort = value,
+                                cx,
                             ))
                             .into_any_element()
                         });
@@ -4453,6 +4535,7 @@ impl WorkbenchView {
                                 kind: OptionKind::Model,
                                 loading: probing,
                                 note: probe_note.clone(),
+                                alert: false,
                             },
                             weak,
                             window,
@@ -4474,9 +4557,11 @@ impl WorkbenchView {
                                     kind: OptionKind::Mode,
                                     loading: probing,
                                     note: probe_note,
+                                    alert: mode_alert,
                                 },
                                 weak.clone(),
                                 |settings, value| settings.composer_mode = value,
+                                cx,
                             ))
                             .child(div().flex_1())
                             .child(probe(div().flex_shrink_0(), "wb-composer-action").child(action))
@@ -5823,6 +5908,43 @@ pub(super) fn option_chip(kind: OptionKind) -> OptionChip {
     }
 }
 
+/// Kettu `FULL_ACCESS_MODES`：这些模式从不询问，按钮与菜单项用警示红。
+const FULL_ACCESS_MODES: [&str; 7] = [
+    "bypassPermissions",
+    "agent-full-access",
+    "danger-full-access",
+    "dangerously-skip-permissions",
+    "yolo",
+    "full-access",
+    "bypass_permissions",
+];
+
+/// 模式是否属于「完全访问」的警示外观（Kettu `modeLook === 'full'`）。
+///
+/// `danger-full-access-ask` 仍会询问，但同样放开沙箱，Kettu 也给它警示红。
+pub(super) fn is_full_access_look(value: &str) -> bool {
+    FULL_ACCESS_MODES.contains(&value) || value == "danger-full-access-ask"
+}
+
+/// Shift+Tab 切到的下一个模式：按 Agent 顺序循环，跳过完全访问模式
+/// （当前就在完全访问时保留它，下一步会离开它）。只有一个可选模式时不切。
+pub(super) fn next_mode(choices: &[SessionChoice], current: Option<&str>) -> Option<String> {
+    let enabled: Vec<&SessionChoice> = choices
+        .iter()
+        .filter(|choice| !is_full_access_look(&choice.id) || Some(choice.id.as_str()) == current)
+        .collect();
+    if enabled.len() <= 1 {
+        return None;
+    }
+    let at = current
+        .and_then(|value| enabled.iter().position(|choice| choice.id == value))
+        .map(|index| index as isize)
+        .unwrap_or(-1);
+    let next_index = (at + 1).rem_euclid(enabled.len() as isize) as usize;
+    let next = enabled.get(next_index)?.id.clone();
+    (Some(next.as_str()) != current).then_some(next)
+}
+
 /// 选择器胶囊的数据源与状态。
 pub(super) struct ChoiceMenuSpec {
     /// 按钮上显示的文字（当前选中项的可读名，未选时是「默认模型 / 默认模式」）。
@@ -5839,6 +5961,8 @@ pub(super) struct ChoiceMenuSpec {
     pub(super) loading: bool,
     /// 探测失败原因：下拉里说清为什么没有可选项。
     pub(super) note: Option<String>,
+    /// 当前模式是完全访问：按钮与对应菜单项用警示红（Kettu `tone: 'alert'`）。
+    pub(super) alert: bool,
 }
 
 /// 当前选中的可读名：选中的 id 不在候选里（Agent 换过模型表）时退回 id。
@@ -5927,17 +6051,29 @@ pub(super) fn choice_menu(
     spec: ChoiceMenuSpec,
     weak: WeakEntity<WorkbenchView>,
     apply: fn(&mut WorkbenchSettings, Option<String>),
+    cx: &App,
 ) -> AnyElement {
     let session = spec.session_id.clone();
     let kind = spec.kind;
+    let danger = cx.theme().danger;
     let loading_label = match kind {
         OptionKind::Model => "正在加载模型列表…",
         OptionKind::Mode => "正在加载模式列表…",
         OptionKind::Effort => "正在加载思考强度列表…",
     };
-    Button::new(id)
-        .ghost()
-        .small()
+    let button = Button::new(id).small();
+    let button = if spec.alert {
+        // 完全访问：按钮文字与图标用警示红，悬停铺一层淡红（Kettu `data-tone="alert"`）。
+        button.custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(danger)
+                .hover(danger.alpha(0.08))
+                .active(danger.alpha(0.14)),
+        )
+    } else {
+        button.ghost()
+    };
+    button
         // 底栏宽度有限：长模型 / 长模式名在按钮上截断，把位置留给发送键。
         .max_w(px(match kind {
             OptionKind::Model => 260.0,
@@ -5984,27 +6120,40 @@ pub(super) fn choice_menu(
                     let session = session.clone();
                     let value = choice.id.clone();
                     let checked = spec.current.as_deref() == Some(choice.id.as_str());
-                    menu.item(
+                    let item = if kind == OptionKind::Mode && is_full_access_look(&choice.id) {
+                        let name = choice.name.clone();
+                        PopupMenuItem::element(move |_, _| {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .text_color(danger)
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size_3()
+                                        .text_color(danger),
+                                )
+                                .child(name.clone())
+                        })
+                    } else {
                         PopupMenuItem::new(choice.name.clone())
-                            .checked(checked)
-                            .on_click(move |_, _, cx| {
-                                let value = value.clone();
-                                let session = session.clone();
-                                let _ = weak.update(cx, |view, cx| {
-                                    view.set_composer_pref(cx, |settings| {
-                                        apply(settings, Some(value.clone()))
-                                    });
-                                    view.apply_session_option(
-                                        cx,
-                                        session.clone(),
-                                        kind,
-                                        OptionChange::Set(value.clone()),
-                                    );
-                                    view.home.bump_option_morph(option_chip(kind));
-                                    cx.notify();
-                                });
-                            }),
-                    )
+                    };
+                    menu.item(item.checked(checked).on_click(move |_, _, cx| {
+                        let value = value.clone();
+                        let session = session.clone();
+                        let _ = weak.update(cx, |view, cx| {
+                            view.set_composer_pref(cx, |settings| {
+                                apply(settings, Some(value.clone()))
+                            });
+                            view.apply_session_option(
+                                cx,
+                                session.clone(),
+                                kind,
+                                OptionChange::Set(value.clone()),
+                            );
+                            view.home.bump_option_morph(option_chip(kind));
+                            cx.notify();
+                        });
+                    }))
                 })
             };
             // 限高 + 菜单自身滚动：模式列表再长也不会撑出窗口。
@@ -6621,11 +6770,11 @@ impl WorkbenchSidebar {
 }
 
 impl Render for WorkbenchSidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = self.workbench.downgrade();
         let mut body = None;
         self.workbench.update(cx, |view, cx| {
-            body = Some(view.render_sidebar_body(&weak, cx));
+            body = Some(view.render_sidebar_body(&weak, window, cx));
         });
         body.unwrap_or_else(|| div().into_any_element())
     }
@@ -6749,8 +6898,8 @@ mod layout_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::{
-        choice_current, QueuedPrompt, SessionOptions, WorkbenchView, HEADER_HEIGHT,
-        TERMINAL_BAR_HEIGHT,
+        choice_current, is_full_access_look, next_mode, QueuedPrompt, SessionOptions,
+        WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
@@ -6766,6 +6915,7 @@ mod layout_tests {
         AgentAcpState, AgentDistribution, AgentSummary, EngineEvent, SessionChoice,
     };
     use std::path::Path;
+    use std::time::Instant;
 
     const WINDOW_W: f32 = 1450.0;
     const WINDOW_H: f32 = 843.0;
@@ -7993,6 +8143,44 @@ mod layout_tests {
         assert!(
             (panel.right() - px(WINDOW_W)).abs() <= px(1.0),
             "没有工作区时 Harness 面板被挤出窗口：{panel:?}"
+        );
+    }
+
+    /// 顶栏重新提供 Harness 开关与刷新按钮：移除侧栏工具条后仍能从顶栏打开面板。
+    #[gpui_kit::test]
+    fn header_exposes_harness_toggle_and_refresh(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(
+            cx.debug_bounds("wb-refresh").is_some(),
+            "顶栏应有手动刷新按钮"
+        );
+        let harness = cx
+            .debug_bounds("wb-harness-toggle")
+            .expect("顶栏应有 Harness 开关");
+        cx.simulate_click(harness.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.harness_open),
+            "点击顶栏 Harness 开关应打开面板"
+        );
+        assert!(
+            cx.debug_bounds("wb-harness-panel").is_some(),
+            "点击顶栏 Harness 开关后应渲染面板"
         );
     }
 
@@ -9329,5 +9517,113 @@ mod layout_tests {
             cx.debug_bounds("wb-queue").is_none(),
             "队列空了后排队长不渲染"
         );
+    }
+
+    #[test]
+    fn full_access_modes_are_alert_and_skipped_by_shift_tab() {
+        let choice = |id: &str, name: &str| SessionChoice {
+            id: id.to_string(),
+            name: name.to_string(),
+        };
+        assert!(is_full_access_look("full-access"));
+        assert!(is_full_access_look("danger-full-access"));
+        assert!(is_full_access_look("bypassPermissions"));
+        assert!(is_full_access_look("danger-full-access-ask"));
+        assert!(!is_full_access_look("ask"));
+        assert!(!is_full_access_look("auto"));
+
+        let choices = vec![
+            choice("ask", "询问"),
+            choice("auto", "自动"),
+            choice("full-access", "完全访问"),
+        ];
+        assert_eq!(
+            next_mode(&choices, Some("ask")).as_deref(),
+            Some("auto"),
+            "从询问切到自动，跳过完全访问"
+        );
+        assert_eq!(
+            next_mode(&choices, Some("auto")).as_deref(),
+            Some("ask"),
+            "从自动回到询问，跳过完全访问"
+        );
+        assert_eq!(
+            next_mode(&choices, Some("full-access")).as_deref(),
+            Some("ask"),
+            "当前在完全访问时下一步离开它"
+        );
+        assert_eq!(
+            next_mode(&choices, None).as_deref(),
+            Some("ask"),
+            "未选模式时从第一个非完全访问开始"
+        );
+        assert_eq!(
+            next_mode(&[choice("ask", "询问")], Some("ask")),
+            None,
+            "只有一个可选模式时不循环"
+        );
+    }
+
+    /// 首页离开过渡：首条消息发出后的 180ms 内仍渲染首页（标题 / 胶囊淡出），
+    /// 过渡结束后切到对话流；减弱动态效果时不进入过渡。
+    #[gpui_kit::test]
+    fn home_leaving_transition_holds_home_then_switches_to_chat(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let (workspace, draft, _older, _newer, _sibling) = home_session_fixture(&dir);
+        let workspace_id = workspace.id.clone();
+        let session_id = draft.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![draft],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-home").is_some(), "先进入首页");
+
+        // 模拟首条消息已落到对话流，并开始离开过渡。
+        view.update(cx, |view, cx| {
+            let chat = view.chats.get_mut(&session_id).expect("会话已注入");
+            chat.push_user("你好".to_string());
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Running);
+            view.home.begin_leaving(&session_id, Instant::now(), false);
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-home").is_some(),
+            "离开过渡期间首页仍在，标题与胶囊淡出"
+        );
+        assert!(
+            cx.debug_bounds("wb-home-greeting").is_some(),
+            "离开过渡期间问候语仍挂载"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-home").is_none(), "180ms 后应切到对话流");
+        assert!(cx.debug_bounds("wb-chat").is_some(), "过渡结束后渲染对话流");
     }
 }

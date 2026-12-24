@@ -5,6 +5,7 @@
 //! 与「对话 / 工作流」段控。动效只用 [`crate::motion`] 的时长与缓动，播完即停。
 
 use std::path::Path;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -22,11 +23,11 @@ use crate::motion;
 
 use super::agent_icon;
 use super::context_panel::ContextTab;
-use super::home::{HomeMode, OptionChip, HOME_GREETING};
+use super::home::{last_started_at, local_hour_weekday, HomeMode, OptionChip, LEAVING_OFFSET};
 use super::home_starline;
 use super::view::{
-    choice_current, choice_label, choice_menu, probe, probe_dynamic, ChoiceMenuSpec, OptionKind,
-    Palette, WorkbenchView,
+    choice_current, choice_label, choice_menu, is_full_access_look, probe, probe_dynamic,
+    ChoiceMenuSpec, OptionKind, Palette, WorkbenchView,
 };
 
 /// 段控每一段的宽度（两个字的档位名刚好居中）。
@@ -141,10 +142,20 @@ impl WorkbenchView {
         );
         let mode_label = choice_label(&modes, mode_current, "默认模式");
         let effort_label = choice_label(&efforts, effort_current, "思考强度");
+        let mode_alert = mode_current.is_some_and(is_full_access_look);
 
         let pills_motion = !self.app_state.read(cx).reduce_motion();
         let motion_enabled = pills_motion && self.window_active;
         let generation = self.home.generation();
+        let now_ms = agents_db::now_ms();
+        let last_started = last_started_at(&self.nodes);
+        let (hour, weekday) = local_hour_weekday(now_ms);
+        let greeting_text = self
+            .home
+            .greeting_line(now_ms, last_started, hour, weekday)
+            .to_string();
+        let leaving = self.home.leaving_active_for(session_id, Instant::now());
+        let leaving_generation = self.home.leaving_generation();
         // 平台拖拽没有 leave 事件：拖拽已不在窗口里时复位覆盖层。
         if self.home.drop_hover() && !cx.has_active_drag() {
             self.home.set_drop_hover(false);
@@ -195,6 +206,7 @@ impl WorkbenchView {
                     kind: OptionKind::Model,
                     loading: probing,
                     note: probe_note.clone(),
+                    alert: false,
                 },
                 weak,
                 window,
@@ -216,9 +228,11 @@ impl WorkbenchView {
                     kind: OptionKind::Mode,
                     loading: probing,
                     note: probe_note.clone(),
+                    alert: mode_alert,
                 },
                 weak.clone(),
                 |settings, value| settings.composer_mode = value,
+                cx,
             ),
         );
         // 思考强度只有 Agent 报了 `thought_level` 才出现，否则整段不渲染。
@@ -241,9 +255,11 @@ impl WorkbenchView {
                         kind: OptionKind::Effort,
                         loading: probing,
                         note: probe_note.clone(),
+                        alert: false,
                     },
                     weak.clone(),
                     |settings, value| settings.composer_effort = value,
+                    cx,
                 ),
             ))
             .into_any_element()
@@ -406,16 +422,23 @@ impl WorkbenchView {
         let input = div()
             .relative()
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if !matches!(
-                    event.keystroke.key.as_str(),
-                    "escape" | "up" | "down" | "enter"
-                ) || event.keystroke.modifiers.number_of_modifiers() != 0
+                let key = event.keystroke.key.as_str();
+                let modifiers = event.keystroke.modifiers;
+                let shift_tab =
+                    key == "tab" && modifiers.shift && modifiers.number_of_modifiers() == 1;
+                if !shift_tab
+                    && (!matches!(key, "escape" | "up" | "down" | "enter")
+                        || modifiers.number_of_modifiers() != 0)
                 {
                     return;
                 }
                 let handled = weak_keys
                     .update(cx, |view, cx| {
-                        view.handle_composer_key(event.keystroke.key.as_str(), cx)
+                        if shift_tab {
+                            view.cycle_composer_mode(cx)
+                        } else {
+                            view.handle_composer_key(key, cx)
+                        }
                     })
                     .unwrap_or(false);
                 if handled {
@@ -635,9 +658,10 @@ impl WorkbenchView {
         let greeting = probe(
             div()
                 .text_size(px(28.))
+                .line_height(px(34.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(foreground)
-                .child(HOME_GREETING),
+                .child(greeting_text),
             "wb-home-greeting",
         );
         let greeting = div().relative().child(greeting).child(
@@ -645,6 +669,38 @@ impl WorkbenchView {
                 home_starline::render_home_starline(generation, motion_enabled, &palette),
             ),
         );
+        // 离开过渡（Kettu `data-phase="leaving"`）：标题上移淡出、胶囊下移淡出，
+        // 180ms 播完即切到对话流；减弱动态效果时根本不进入过渡。
+        let greeting: AnyElement = if leaving {
+            greeting
+                .with_animation(
+                    motion::transition_id("wb-home-leaving-title", "", leaving_generation),
+                    Animation::new(motion::DURATION_BASE).with_easing(motion::ease_out),
+                    move |this, delta| {
+                        this.opacity(1.0 - delta)
+                            .relative()
+                            .top(px(-LEAVING_OFFSET * delta))
+                    },
+                )
+                .into_any_element()
+        } else {
+            greeting.into_any_element()
+        };
+        let agent_row: AnyElement = if leaving {
+            agent_row
+                .with_animation(
+                    motion::transition_id("wb-home-leaving-chips", "", leaving_generation),
+                    Animation::new(motion::DURATION_BASE).with_easing(motion::ease_out),
+                    move |this, delta| {
+                        this.opacity(1.0 - delta)
+                            .relative()
+                            .top(px(LEAVING_OFFSET * delta))
+                    },
+                )
+                .into_any_element()
+        } else {
+            agent_row.into_any_element()
+        };
 
         // 标题 / 胶囊 / 输入卡 / 底栏错峰入场：只动 opacity 与绘制位移，播完即停。
         let mut column = v_flex()
@@ -652,7 +708,6 @@ impl WorkbenchView {
             .items_center()
             .gap(px(18.))
             .px(px(24.))
-            .py(px(24.))
             .child(motion::animated_stagger_item(
                 motion::transition_id("wb-home-greeting-in", "", generation),
                 0,
@@ -697,6 +752,10 @@ impl WorkbenchView {
 
         let weak_drag = weak.clone();
         let weak_drop_page = weak.clone();
+        // Kettu `.ui-as-start.kettu-start`：从固定高度挂下而不是垂直居中，
+        // 标题与输入卡在下方内容（Pickup / 工作流卡）变化时保持不动。
+        let viewport_height = window.viewport_size().height.as_f32();
+        let stage_top = (viewport_height * 0.22 - 8.0).max(56.0);
         let page = probe(
             v_flex()
                 .id("wb-home")
@@ -705,7 +764,9 @@ impl WorkbenchView {
                 .min_h_0()
                 .w_full()
                 .items_center()
-                .justify_center()
+                .justify_start()
+                .pt(px(stage_top))
+                .pb(px(32.))
                 .child(column)
                 .when_some(drop_overlay, |this, overlay| this.child(overlay))
                 .drag_over::<ExternalPaths>(move |style, _, _, cx| {
