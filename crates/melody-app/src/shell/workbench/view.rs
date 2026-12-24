@@ -9,7 +9,10 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -68,6 +71,9 @@ const TERMINAL_HANDLE_HEIGHT: f32 = 4.0;
 const PUMP_INTERVAL: Duration = Duration::from_millis(33);
 /// 引擎事件轮询间隔：16ms 一轮把流式增量合并成一次重绘。
 const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// 空闲时的引擎轮询间隔：没有运行中的回合就不必 60fps 空转，避免空闲 CPU 被
+/// 每 16ms 一次的唤醒抬高；有回合时仍回到 [`ENGINE_POLL_INTERVAL`] 保证流式延迟。
+const ENGINE_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// 工具卡片里入参 / 输出的可见行数（超出折叠，避免一张卡吃掉整屏）。
 const TOOL_PREVIEW_LINES: usize = 14;
 /// Composer 下拉浮层的高度上限（再高就顶到窗口边缘了）。
@@ -168,6 +174,8 @@ pub(crate) struct WorkbenchView {
     pub(super) engine: Rc<RefCell<Option<EngineHandle>>>,
     /// 事件消费循环（16ms 一轮，合并成一次重绘）。
     pub(super) engine_pump: Option<Task<()>>,
+    /// 是否有运行中 / 等待审批的回合：决定引擎事件泵用 16ms 还是空闲间隔。
+    engine_busy: Arc<AtomicBool>,
     /// 内置 Agent 预设与可用状态。
     pub(super) agents: Vec<AgentSummary>,
     /// 切换 Agent 的代次：只用于给胶囊的入场动画换 id。
@@ -497,6 +505,7 @@ impl WorkbenchView {
             _rename_subscription: rename_subscription,
             engine,
             engine_pump: None,
+            engine_busy: Arc::new(AtomicBool::new(false)),
             agents: Vec::new(),
             agent_switch_seq: 0,
             previous_agent_id: None,
@@ -1009,6 +1018,7 @@ impl WorkbenchView {
             return;
         }
         let engine = self.engine.clone();
+        let busy = Arc::clone(&self.engine_busy);
         self.engine_pump = Some(cx.spawn(async move |this, cx| loop {
             let batch = {
                 let mut guard = engine.borrow_mut();
@@ -1022,7 +1032,12 @@ impl WorkbenchView {
                 batch
             };
             if batch.is_empty() {
-                cx.background_executor().timer(ENGINE_POLL_INTERVAL).await;
+                let interval = if busy.load(Ordering::Relaxed) {
+                    ENGINE_POLL_INTERVAL
+                } else {
+                    ENGINE_IDLE_POLL_INTERVAL
+                };
+                cx.background_executor().timer(interval).await;
                 continue;
             }
             if this
@@ -1380,6 +1395,13 @@ impl WorkbenchView {
                 }
             }
         }
+        let busy = self.statuses.values().any(|status| {
+            matches!(
+                status,
+                SessionStatus::Running | SessionStatus::WaitingApproval
+            )
+        });
+        self.engine_busy.store(busy, Ordering::Relaxed);
         if reload {
             self.reload(cx);
         }
@@ -1806,6 +1828,7 @@ impl WorkbenchView {
         chat.status = SessionStatus::Running;
         self.statuses
             .insert(session.id.clone(), SessionStatus::Running);
+        self.engine_busy.store(true, Ordering::Relaxed);
         cx.notify();
         true
     }
