@@ -130,7 +130,7 @@ impl RenderOnce for SidebarTitleBar {
                 .ghost()
                 .small()
                 .icon(Icon::new(IconName::Search).size_4())
-                .tooltip("搜索（⌘K）")
+                .tooltip(shortcut_tooltip("搜索", "open-command-palette"))
                 .on_click(move |event, window, cx| handler(event, window, cx))
         });
         let new_button = self.on_new.map(|handler| {
@@ -138,7 +138,7 @@ impl RenderOnce for SidebarTitleBar {
                 .ghost()
                 .small()
                 .icon(Icon::new(IconName::SquarePen).size_4())
-                .tooltip("新建会话（⌘N）")
+                .tooltip(shortcut_tooltip("新建会话", "new-workbench-session"))
                 .on_click(move |event, window, cx| handler(event, window, cx))
         });
 
@@ -170,6 +170,21 @@ impl RenderOnce for SidebarTitleBar {
                     .h_full(),
             )
             .when_some(new_button, |this, button| this.child(button))
+    }
+}
+
+/// 按 `SHORTCUT_SPECS` 拼「动作（键位）」Tooltip；macOS 用符号、其他平台用
+/// 单词修饰键（Windows 显示 `Ctrl+K` / `Ctrl+Shift+N`），键位只有一份真源。
+fn shortcut_tooltip(label: &str, spec_id: &str) -> String {
+    let hint = crate::shortcuts::SHORTCUT_SPECS
+        .iter()
+        .find(|spec| spec.id == spec_id)
+        .map(|spec| crate::shortcuts::keycaps_text(&spec.keycaps(), spec.uses_mac_symbols()))
+        .unwrap_or_default();
+    if hint.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}（{hint}）")
     }
 }
 

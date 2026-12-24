@@ -168,11 +168,19 @@ fn stat_card(
         .into_any_element()
 }
 
-/// 统一空状态：图标 + 标题 + 说明 + 返回工作台。
+/// 空状态里的可选主操作（例如 Bot 页的「新增 Bot」）。
+struct EmptyPrimaryAction {
+    label: &'static str,
+    icon: IconName,
+    on_click: ClickHandler,
+}
+
+/// 统一空状态：图标 + 标题 + 说明 + 可选主操作 + 返回工作台。
 fn empty_state(
     icon: IconName,
     title: &str,
     body: &str,
+    primary: Option<EmptyPrimaryAction>,
     on_workbench: ClickHandler,
     palette: &ShellPalette,
 ) -> AnyElement {
@@ -192,6 +200,17 @@ fn empty_state(
                 .max_w(px(360.))
                 .child(body.to_string()),
         )
+        .when_some(primary, |this, action| {
+            let on_click = action.on_click;
+            this.child(
+                Button::new("kettu-page-primary-action")
+                    .primary()
+                    .small()
+                    .label(action.label)
+                    .icon(Icon::new(action.icon).size_4())
+                    .on_click(move |event, window, cx| on_click(event, window, cx)),
+            )
+        })
         .child(
             Button::new("kettu-page-open-workbench")
                 .ghost()
@@ -319,6 +338,7 @@ impl RenderOnce for ArtifactsPage {
                 IconName::Files,
                 "还没有产物",
                 "会话中生成的文件与交付物会汇总在这里。先在工作台开始一个会话吧。",
+                None,
                 self.actions.on_workbench,
                 &self.palette,
             ),
@@ -349,6 +369,7 @@ impl RenderOnce for RoutinesPage {
                 IconName::CalendarClock,
                 "还没有定时任务",
                 "安排定时或循环任务后，可以在这里查看运行记录与下一次执行时间。",
+                None,
                 self.actions.on_workbench,
                 &self.palette,
             ),
@@ -451,10 +472,16 @@ impl RenderOnce for BotPage {
         let palette = self.palette.clone();
         let selection = cx.theme().sidebar_accent;
         let body = if self.bots.is_empty() {
+            let on_add = self.actions.on_add.clone();
             empty_state(
                 IconName::Bot,
                 "还没有 Bot",
-                "创建一个本地 Bot 后，它会同时出现在这里和侧栏的 Bot 分组中。",
+                "新增的是本地配置里的 Bot 标签（尚未接入真实 Bot 运行时），它会同时出现在这里和侧栏的 Bot 分组中。",
+                Some(EmptyPrimaryAction {
+                    label: "新增 Bot",
+                    icon: IconName::Plus,
+                    on_click: Rc::new(move |event, window, cx| on_add(event, window, cx)),
+                }),
                 self.actions.on_workbench.clone(),
                 &palette,
             )
@@ -510,7 +537,7 @@ impl RenderOnce for BotPage {
         page_frame(
             "bot",
             "Bot",
-            "本机 Bot 列表",
+            "本地 Bot 配置标签（尚未接入真实 Bot 运行时）",
             Some(format!("{} 个", self.bots.len())),
             &palette,
             selection,

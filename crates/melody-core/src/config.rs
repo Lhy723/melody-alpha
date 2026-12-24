@@ -277,7 +277,8 @@ fn clamp_size(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidebarNavSettings {
-    /// 侧栏是否钉住（钉住后折叠按钮不会把它收起）。
+    /// 钉住后折叠按钮不会把已展开的侧栏收起（需先取消钉住）；仍允许展开
+    /// 已被折叠的侧栏，避免历史配置留下「钉住 + 折叠」时卡死。
     pub pinned: bool,
     /// 更新提示卡是否已关闭。
     pub update_card_dismissed: bool,

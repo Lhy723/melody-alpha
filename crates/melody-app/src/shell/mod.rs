@@ -208,17 +208,15 @@ impl ShellRoute {
     /// 插件中心没有侧栏（宽度恒为 0），这里沿用插件模式：侧栏内容为空，
     /// 动画也没必要为一次「本来就没有的东西」重新淡入。
     pub fn sidebar_mode(&self) -> SidebarMode {
-        match self {
-            Self::Settings => SidebarMode::Settings,
-            Self::Workbench
-            | Self::Overview
-            | Self::Artifacts
-            | Self::Routines
-            | Self::Usage
-            | Self::Bot => SidebarMode::Workbench,
-            // 插件路由的侧栏内容完全由插件自己提供；宿主只保留毛玻璃容器。
-            Self::PluginHub | Self::Plugin(_) => SidebarMode::Plugin,
+        if matches!(self, Self::PluginHub | Self::Plugin(_)) {
+            return SidebarMode::Plugin;
         }
+        if matches!(self, Self::Settings) {
+            return SidebarMode::Settings;
+        }
+        // 其余路由只允许是工作台本身或 KETTU_PAGES 里的五个原生导航页。
+        debug_assert!(self == &Self::Workbench || Self::KETTU_PAGES.contains(self));
+        SidebarMode::Workbench
     }
 }
 
@@ -231,16 +229,11 @@ pub fn route_has_sidebar(route: &ShellRoute, view: Option<&ViewNode>) -> bool {
     match route {
         ShellRoute::PluginHub => false,
         // 工作台与 Kettu 导航页常驻壳层毛玻璃侧栏，主卡片只留主工作区。
-        ShellRoute::Settings
-        | ShellRoute::Workbench
-        | ShellRoute::Overview
-        | ShellRoute::Artifacts
-        | ShellRoute::Routines
-        | ShellRoute::Usage
-        | ShellRoute::Bot => true,
+        ShellRoute::Settings | ShellRoute::Workbench => true,
         ShellRoute::Plugin(_) => view
             .map(|view| crate::plugins::pages::split_page(view).0.is_some())
             .unwrap_or(false),
+        other => ShellRoute::KETTU_PAGES.contains(other),
     }
 }
 
@@ -1073,9 +1066,17 @@ impl ShellView {
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        // 手动折叠时同步取消钉住：否则钉住态会让折叠按钮看起来空转。
-        if self.app_state.read(cx).config_snapshot().sidebar_nav.pinned {
-            self.update_sidebar_nav(cx, |nav| nav.pinned = false);
+        // 钉住契约：已展开且钉住的侧栏不会被折叠按钮收起；要收起先取消钉住。
+        // 若历史配置留下了「钉住 + 折叠」，仍允许展开，避免卡死。
+        let (pinned, collapsed) = {
+            let state = self.app_state.read(cx);
+            (
+                state.config_snapshot().sidebar_nav.pinned,
+                state.sidebar_collapsed(),
+            )
+        };
+        if pinned && !collapsed {
+            return;
         }
         self.app_state
             .update(cx, |state, cx| state.toggle_sidebar(cx));
@@ -1219,13 +1220,11 @@ impl ShellView {
             SidebarAction::OpenSettings => self.navigate_to(ShellRoute::Settings, cx),
             SidebarAction::TogglePin => {
                 let next_pinned = !self.app_state.read(cx).config_snapshot().sidebar_nav.pinned;
-                let mut config = self.app_state.read(cx).config_snapshot();
-                config.sidebar_nav.pinned = next_pinned;
+                self.update_sidebar_nav(cx, |nav| nav.pinned = next_pinned);
                 if next_pinned {
-                    config.layout.sidebar_collapsed = false;
+                    self.app_state
+                        .update(cx, |state, cx| state.set_sidebar_collapsed(false, cx));
                 }
-                self.app_state
-                    .update(cx, |state, cx| state.replace_config(config, cx));
             }
             SidebarAction::OpenSearch => self.toggle_command_palette(_window, cx),
             SidebarAction::DismissUpdates => {
@@ -1240,11 +1239,13 @@ impl ShellView {
             }
             SidebarAction::AddBot => {
                 self.update_sidebar_nav(cx, |nav| {
-                    let next = nav.bots.len() + 1;
-                    let name = format!("Bot {next}");
-                    if !nav.bots.contains(&name) {
-                        nav.bots.push(name);
+                    // 选第一个未被占用的序号：「删掉 Bot 2 再新增」仍能得到 Bot 2，
+                    // 而不是因为 `len + 1` 撞名而静默无操作。
+                    let mut ordinal = 1usize;
+                    while nav.bots.iter().any(|bot| bot == &format!("Bot {ordinal}")) {
+                        ordinal += 1;
                     }
+                    nav.bots.push(format!("Bot {ordinal}"));
                     nav.bots_expanded = true;
                 });
             }
@@ -1852,14 +1853,10 @@ impl Render for ShellView {
             }
             _ => (0, String::new()),
         };
-        // 「用量」行尾的计数只放本地可核对的事实（Agent 目录条目数）。
-        let agent_count = self.app_state.read(cx).agent_catalog().len();
-
         let workbench = (mode == SidebarMode::Workbench).then(|| WorkbenchSidebarData {
             active: workbench_nav_for(&self.route),
             pinned: nav_settings.pinned,
             display_name: nav_settings.display_name.clone(),
-            usage_badge: (agent_count > 0).then(|| format!("{agent_count} Agent")),
             bots: nav_settings.bots.clone(),
             bots_mounted: self.bots_presence.is_mounted(now),
             bots_progress: self.bots_presence.progress(now),

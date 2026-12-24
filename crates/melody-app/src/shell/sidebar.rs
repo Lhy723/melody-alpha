@@ -70,6 +70,27 @@ pub enum WorkbenchNav {
     Bot,
 }
 
+/// 可折叠分组（Bot / 项目）的渲染参数。
+///
+/// 收进一个结构体而不是继续堆参数：`workbench_fold_section` 已经要同时
+/// 描述身份、显隐状态机、展开态与内容，逐项平铺容易错位。
+struct FoldSection {
+    /// ElementId 前缀。
+    id: &'static str,
+    /// 分组标题。
+    title: &'static str,
+    /// 分组内容是否已挂载（折叠显隐状态机）。
+    mounted: bool,
+    /// 显隐进度（0..=1）。
+    progress: f32,
+    /// 是否展开（决定箭头方向）。
+    expanded: bool,
+    /// 点击分组头时的回调。
+    on_toggle: Option<ClickHandler>,
+    /// 分组内容。
+    content: AnyElement,
+}
+
 /// Kettu 工作台侧栏所需的视图数据。
 ///
 /// 全部由 `ShellView` 从真实配置 / 工作台状态组装；侧栏不自己维护第二份数据源。
@@ -80,8 +101,6 @@ pub struct WorkbenchSidebarData {
     pub pinned: bool,
     /// 底栏用户名。
     pub display_name: String,
-    /// 「用量」行尾的真实计数文案（例如 Agent 数量）。
-    pub usage_badge: Option<String>,
     /// Bot 分组列表。
     pub bots: Vec<String>,
     /// Bot 分组是否已挂载（折叠显隐状态机）。
@@ -561,13 +580,7 @@ impl SidebarView {
                 "用量",
                 IconName::ChartPie,
                 SidebarAction::OpenUsage,
-                wb.usage_badge.clone().map(|badge| {
-                    div()
-                        .text_xs()
-                        .text_color(palette.muted_text)
-                        .child(badge)
-                        .into_any_element()
-                }),
+                None,
             ),
             (
                 WorkbenchNav::Bot,
@@ -591,29 +604,32 @@ impl SidebarView {
         }
         let nav = nav.child(div().h(px(1.)).w_full().bg(hairline));
 
-        let bots_body = if wb.bots.is_empty() {
-            div()
-                .px(px(8.))
-                .py(px(4.))
-                .text_xs()
-                .text_color(palette.muted_text)
-                .child("还没有 Bot，点击下方新增。")
-                .into_any_element()
+        // Bot 行：空态与有内容都渲染「新增 Bot」按钮；Bot 目前只是本地配置
+        // 标签（尚无运行时后端），文案如实说明。
+        let mut bots_body = v_flex().w_full().gap(px(2.));
+        if wb.bots.is_empty() {
+            bots_body = bots_body.child(
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child("还没有 Bot。Bot 目前是本地配置标签，点下方新增。"),
+            );
         } else {
-            let mut list = v_flex().w_full().gap(px(2.));
             for name in &wb.bots {
                 let remove_name = name.clone();
                 let remove_id = ElementId::Name(SharedString::from(format!(
                     "kettu-bot-remove-{remove_name}"
                 )));
                 let on_remove = self.dispatch(SidebarAction::RemoveBot(name.clone()));
-                list = list.child(
+                bots_body = bots_body.child(
                     h_flex()
                         .gap(px(6.))
                         .px(px(8.))
                         .py(px(3.))
                         .rounded(px(6.))
-                        .group_hover("kettu-bot-row", |style| style.bg(hover_fill))
+                        .hover(move |style| style.bg(hover_fill))
                         .child(
                             Icon::new(IconName::Bot)
                                 .size_3p5()
@@ -637,16 +653,16 @@ impl SidebarView {
                         ),
                 );
             }
-            list.child(
-                Button::new("kettu-bot-add")
-                    .ghost()
-                    .xsmall()
-                    .label("新增 Bot")
-                    .icon(Icon::new(IconName::Plus).size_3())
-                    .on_click(self.dispatch(SidebarAction::AddBot)),
-            )
-            .into_any_element()
-        };
+        }
+        bots_body = bots_body.child(
+            Button::new("kettu-bot-add")
+                .ghost()
+                .xsmall()
+                .label("新增 Bot")
+                .icon(Icon::new(IconName::Plus).size_3())
+                .on_click(self.dispatch(SidebarAction::AddBot)),
+        );
+        let bots_body = bots_body.into_any_element();
 
         // 项目 / 会话列表直接复用工作台原生树：它自带「还没有工作区」的真实
         // 空状态，这里不再叠加第二层提示。
@@ -660,24 +676,24 @@ impl SidebarView {
             .overflow_y_scroll()
             .px(px(10.))
             .gap(px(8.))
-            .child(self.workbench_fold_section(
-                "kettu-bots-fold",
-                "Bot",
-                wb.bots_mounted,
-                wb.bots_progress,
-                wb.bots_expanded,
-                Some(self.handler(SidebarAction::ToggleBots)),
-                bots_body,
-            ))
-            .child(self.workbench_fold_section(
-                "kettu-projects-fold",
-                "项目",
-                wb.projects_mounted,
-                wb.projects_progress,
-                wb.projects_expanded,
-                Some(self.handler(SidebarAction::ToggleProjects)),
-                projects_body.into_any_element(),
-            ));
+            .child(self.workbench_fold_section(FoldSection {
+                id: "kettu-bots-fold",
+                title: "Bot",
+                mounted: wb.bots_mounted,
+                progress: wb.bots_progress,
+                expanded: wb.bots_expanded,
+                on_toggle: Some(self.handler(SidebarAction::ToggleBots)),
+                content: bots_body,
+            }))
+            .child(self.workbench_fold_section(FoldSection {
+                id: "kettu-projects-fold",
+                title: "项目",
+                mounted: wb.projects_mounted,
+                progress: wb.projects_progress,
+                expanded: wb.projects_expanded,
+                on_toggle: Some(self.handler(SidebarAction::ToggleProjects)),
+                content: projects_body.into_any_element(),
+            }));
 
         let mut column = v_flex()
             .id("melody-kettu-sidebar")
@@ -805,8 +821,8 @@ impl SidebarView {
                         .ghost()
                         .small()
                         .icon(Icon::new(IconName::MonitorSmartphone).size_4())
-                        .tooltip("本机设备")
-                        .on_click(self.dispatch(SidebarAction::OpenOverview)),
+                        .tooltip("本机信息与版本")
+                        .on_click(self.dispatch(SidebarAction::OpenUpdates)),
                 )
                 .child(
                     Button::new("kettu-footer-settings")
@@ -883,16 +899,16 @@ impl SidebarView {
     }
 
     /// 可折叠分组（Bot / 项目）：显隐进度来自 `PresenceTransition`，位移与透明度都取 `crate::motion`。
-    fn workbench_fold_section(
-        &self,
-        id: &'static str,
-        title: &str,
-        mounted: bool,
-        progress: f32,
-        expanded: bool,
-        on_toggle: Option<ClickHandler>,
-        content: AnyElement,
-    ) -> AnyElement {
+    fn workbench_fold_section(&self, section: FoldSection) -> AnyElement {
+        let FoldSection {
+            id,
+            title,
+            mounted,
+            progress,
+            expanded,
+            on_toggle,
+            content,
+        } = section;
         let chevron = if expanded {
             IconName::ChevronDown
         } else {
