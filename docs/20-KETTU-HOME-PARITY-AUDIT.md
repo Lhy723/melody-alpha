@@ -2,7 +2,7 @@
 
 > 基准：用户提供的截图（我方 Workbench 对话页 / Kettu 新建会话主页）与只读参考检出 `/tmp/kettu-ref`。
 > 目标：给出 Kettu 主页与侧栏的组件清单、全量动效参数、以及与我方 `melody-app` GPUI 实现的逐项映射。
-> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `7dbb2f7`，M2–M25），只记录已合入 `main` 的行为，并列出仍未落地的差距。
+> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `40c12e6`，M2–M28），只记录已合入 `main` 的行为，并列出仍未落地的差距。
 
 ## 0. 结论摘要
 
@@ -99,7 +99,7 @@
 
 ## 4. 与我方 GPUI 组件的映射
 
-> 本节行号为 M1 调研时的基线；M2–M25 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，外部会话导入在 `shell/workbench/import.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，MCP 服务器设置在 `settings/mcp_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
+> 本节行号为 M1 调研时的基线；M2–M28 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，外部会话导入在 `shell/workbench/import.rs`，工作台两栏分屏在 `shell/split_pane.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，MCP 服务器设置在 `settings/mcp_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
 
 ### 4.1 已存在、可直接复用（无需新建基础组件）
 
@@ -186,9 +186,9 @@
 4. GPUI 无原生 CSS `blur` / `clip-path` 插值，A8/A9 以 `opacity + translate + scale` 近似是否满足预期？
    - **决策**：接受近似；`motion.rs` 以 `animated_popover`（±4px + 淡入）等原语表达。
 
-## 7. 最终实现状态（`main` @ `7dbb2f7`）
+## 7. 最终实现状态（`main` @ `40c12e6`）
 
-本节只记录已合入 `main` 的行为与代码事实；M2–M25、侧栏导航行修复、只读数据库迁移竞态修复与引擎启动重试均已合入，§7.3 列出仍未落地的差距。
+本节只记录已合入 `main` 的行为与代码事实；M2–M28、侧栏导航行修复、只读数据库迁移竞态修复与引擎启动重试均已合入，§7.3 列出仍未落地的差距。
 
 ### 7.1 已合入提交
 
@@ -218,6 +218,7 @@
 | `aa9f517` | 工作台处理插话 / 分叉结果通知 | `crates/melody-app/src/shell/workbench/view.rs` |
 | `9022b62` | 引擎启动数据库打开 / 迁移重试 | `crates/melody-engine/src/runtime.rs`、`crates/melody-app/src/shell/workbench/view.rs` |
 | `12eff55`（合并 `7dbb2f7`） | M25 队列「立即引导」与顶栏「原生分叉」 | `crates/melody-app/src/shell/workbench/view.rs` |
+| `40c12e6`（合并 `b8acf37`、`c4e10a5`） | M28 工作台两栏分屏 | `crates/melody-app/src/shell/split_pane.rs`、`shell/mod.rs`、`shell/workbench/view.rs` |
 
 M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
@@ -293,6 +294,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | MCP 服务器（设置页 + 引擎注入） | 已合入 | 「设置 → MCP 服务器」可增删改与启停 stdio / http / sse 服务器（最多 64 个，`melody` 保留给插件桥）；启用的条目经 `EngineCmd::SetMcpServers` 推给引擎，随 ACP `session/new` 与插件桥一起注入；无 OAuth 一键授权 / 连接测试 / 批量导入，改动只对新会话生效（M21 / M23，§7.2.19） |
 | 外部 Agent 会话导入 | 已合入 | 工作台顶栏 / 侧栏「导入会话」打开右侧 420px 面板，后台扫描本机 26 个解析器的历史（单次最多 200 文件、每条最多 2,000 条消息），按 Agent 筛选、单选导入到当前活动工作区并按 `external_path` 去重；无消息预览 / 编辑、多选或增量同步（M22，§7.2.20） |
 | 运行中插话 / 原生分叉 | 已合入 | 引擎与 ACP 层实现 `SteerPrompt` / `ForkSession` 及三级分叉降级（原生 `session/fork` → 复制 transcript + `session/load` → 新会话 + 摘要种子）与并发保护；M25 起主顶栏提供「原生分叉」按钮（会话已保存、空闲、引擎可用且无在途分叉时可用，等待时显示「分叉中…」），排队卡片为运行中 / 等待审批、队列未暂停、不带附件的条目提供「立即引导」；结果以对话流中文通知如实回报：`Delivered` / `Queued` 摘掉本地排队项，`NotRunning` / 失败保留队列，分叉成功提示方法与新会话 id 但不自动打开新会话，失败提示可改用消息块「分叉」复制本地历史（M24 / `aa9f517` / M25 `12eff55`，§7.2.21 / §7.2.23） |
+| 两栏分屏（M28） | 已合入 | 主顶栏 `wb-header-split` 开关 + 紧凑次窗格顶栏 `wb-header-split-close` 关闭；主窗格按比例占宽（默认 `0.5`，`0.25..=0.75`，容器够宽时两栏各 ≥ 240px），6px 分隔条可拖动无动画；次窗格是独立工作台实体（空会话起点、隐藏侧栏、独立引擎 / 终端、不写回持久化选中项）；只支持两栏、开关与比例不持久化（M28 `40c12e6`，§7.2.24） |
 
 #### 7.2.5 提示词队列与文件拖放（最终状态）
 
@@ -520,6 +522,16 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 - **限制**：原生分叉只在会话已保存、空闲（非运行中 / 等待审批）、引擎可用且无在途分叉时可用，成功后只提示方法与新会话 id、不自动打开新分叉会话，入口不提供 `external_path` / `seed` / `auto_seed`；「立即引导」只在运行中 / 等待审批且队列未暂停时出现，带附件的排队消息没有该入口（`SteerPrompt` 只携带文本，避免静默丢附件），同会话一次一条在途；Composer 上仍没有独立的运行中插话按钮。
 - **测试**：`workbench/view.rs` 新增 `queued_prompt_steer_button_dispatches_and_handles_outcomes`（点击下发 `SteerPrompt`、在途标记、`Delivered` / `Queued` 摘队列、`NotRunning` / 失败保留队列与对应提示、带附件条目不显示「立即引导」）与 `native_fork_button_dispatches_and_surfaces_outcome`（点击下发 `ForkSession`、`pending_fork` 标记、原生 / 降级成功提示与种子未发送说明、失败提示含本地历史回退、运行中拒绝且不下发）。
 
+#### 7.2.24 M28 工作台两栏分屏（`40c12e6`，合并 `b8acf37`、`c4e10a5`；`shell/split_pane.rs`、`shell/mod.rs`、`shell/workbench/view.rs`）
+
+- **状态与纯函数（`split_pane.rs`）**：常量 `SPLIT_RATIO_DEFAULT = 0.5`、`SPLIT_RATIO_MIN = 0.25`、`SPLIT_RATIO_MAX = 0.75`、`SPLIT_DIVIDER_WIDTH = 6.0`、`SPLIT_MIN_PANE_WIDTH = 240.0`；`clamp_ratio` 夹到 `0.25..=0.75` 且非有限值回退 `0.5`；`ratio_for_drag(start_ratio, delta_x, extent)` 按 `start_ratio + delta_x / extent` 换算，`extent <= 0` 或非有限时保持原比例；`ratio_for_extent(ratio, extent)` 在容器够宽时进一步保证两栏都不窄于 240px，容器太窄、两个下限冲突时退回 `0.25..=0.75`。`SplitPaneState` 持有 `open`、`ratio`、拖拽起点 `drag_origin: Option<(f32, f32)>` 与 `drag_started`（区分「按下未越过阈值」与「拖拽结束但松手丢失」），提供 `open` / `close` / `toggle` / `begin_drag` / `drag_to`（同一像素内比例变化小于 `1e-4` 不触发重绘）/ `end_drag`；`close` 清掉拖拽起点；状态只在内存里，不写配置、不引入动画。
+- **渲染（`render_split_pane`）**：`h_flex` 根容器（`wb-split-root`）：主窗格（`wb-split-primary`）按 `ratio_for_extent(ratio, extent)` 的 `relative` 宽度占宽；6px 分隔条（`wb-split-divider`，`cursor_col_resize`，悬停 / 拖拽主色高亮）；次窗格（`wb-split-secondary`）`flex_1` 占剩余宽度并裁切溢出。容器上覆盖一层透明 `canvas` 把实测宽度回填给 `Rc<Cell<f32>>` 并在宽度变化时请求下一帧重绘，供拖拽换算比例。
+- **壳层接线（`shell/mod.rs`）**：`ShellView` 新增 `workbench_split: SplitPaneState`、`workbench_secondary: Option<Entity<WorkbenchView>>`、`split_extent: Rc<Cell<f32>>`。`render_workbench_card` 在分屏打开且次窗格存在时并排渲染主窗格与次窗格，否则单窗格渲染主工作台（仅 `ShellRoute::Workbench` 路由使用）。`toggle_workbench_split`：打开时按需以 `WorkbenchView::new_compact` 创建次窗格实体并注入关闭回调，同步主窗格 `set_split_open(true)`；关闭时 `close_workbench_split` 释放 `workbench_secondary` 并把主窗格 `split_open` 置 `false`（次窗格引擎与终端随实体析构回收，`shutdown_workbench_terminals` 也会关闭次窗格）。拖拽接线：分隔条按下调用 `begin_split_drag`（记录按下指针 X 与当前比例，不 `cx.notify()`，避免按下后阈值前重绘清掉起点）；根容器 `on_drag_move` 走 `drag_split_divider`（按 `split_extent` 换算，比例真变化才 `cx.notify()`）；`on_mouse_up` / `on_mouse_up_out` 走 `end_split_drag`；`Render` 每帧兜底：`drag_started && !cx.has_active_drag()` 时结束拖拽。
+- **顶栏分屏控制（`workbench/view.rs`）**：`WorkbenchView` 新增 `compact`、`split_open`、`split_toggle`、`split_close`，以及 `new_compact` / `set_split_toggle` / `set_split_close` / `set_split_open`。`render_split_control`：主窗格渲染 `wb-header-split`（Split 图标，`selected(split_open)`，Tooltip 随状态为「分屏」/「关闭分屏」，位于上下文面板开关与终端按钮之间），紧凑窗格渲染 `wb-header-split-close`（X 图标，Tooltip「关闭分屏」）；回调直接以 `&mut App` 调用壳层处理器，不包 `weak.update`，避免处理器更新同一 `WorkbenchView` 时嵌套租借 panic（`c4e10a5`）。主顶栏在首页 / 草稿态原本隐藏，M28 起 `compact || split_open` 时主窗格也保留主顶栏，紧凑窗格始终保留顶栏，保证分屏开关与关闭按钮在新建对话页可达。
+- **紧凑次窗格语义（`workbench/view.rs`）**：`new_compact` 经 `build(..., compact = true)` 启动独立引擎句柄（自己的会话 / 引擎 / 终端状态，沿用同一 `app_state` 与数据库路径）；不向 `AppState` 安装全局引擎命令（主窗格保留）、不调用 `window.focus` 抢焦点；初始化后清空 `active_session` 与 `draft_session`（从空会话开始，不复制主窗格选中会话，避免两个引擎同时写同一会话）；`persist` 在紧凑模式下直接返回（不覆盖主窗格持久化的选中工作区 / 会话）；侧栏体在紧凑模式下返回空元素（隐藏工作区 / 会话树）。
+- **边界**：只支持两栏（主窗格 + 紧凑次窗格），不支持 3 栏以上或嵌套分屏（紧凑窗格顶栏只有关闭按钮，无分屏开关）；分屏开关与比例只保存在 `ShellView` 内存中，不写配置、重启回到关闭与默认 `0.5`，拖拽不引入动画；比例受 `0.25..=0.75` 与容器够宽时两栏 ≥ 240px 约束；切到非工作台路由时分屏状态与次窗格实体保留在内存中（不销毁），回到工作台仍按原比例显示；没有快捷键或命令面板入口；`c4e10a5` 修复了点击分隔条 / 切换分屏时的 panic（回调嵌套租借）与拖拽起点被按下后重绘清掉的问题。
+- **测试**：`split_pane.rs` 新增 `toggle_open_close_round_trips`、`ratio_is_clamped_and_non_finite_falls_back`、`drag_maps_pointer_delta_to_ratio_and_clamps`、`extent_clamp_keeps_both_panes_usable`、`drag_requires_begin_and_uses_its_own_start_point`、`drag_origin_survives_until_drag_move_or_end`、`close_clears_drag_origin`、`split_pane_renders_two_panes_with_divider_at_ratio`、`divider_drag_survives_mouse_down_repaint_and_resizes`、`split_pane_clicking_divider_does_not_panic`；`workbench/view.rs` 新增 `primary_header_exposes_split_toggle_and_invokes_handler`、`primary_split_toggle_handler_can_update_the_same_view`、`compact_workbench_hides_sidebar_and_closes_split`。
+
 ### 7.3 仍未落地的差距（最终状态）
 
 | 项 | 现状 |
@@ -541,6 +553,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | MCP 服务器 | 设置页可增删改与启停 stdio / http / sse 服务器（最多 64 个，`melody` 保留给插件桥），启用的条目随新会话注入 `session/new`；没有 OAuth 一键授权、连接测试 / 工具列表探测、JSON 批量导入或凭据管理；改动只对新会话生效 |
 | 外部 Agent 会话导入 | 右侧面板扫描本机 26 个解析器的历史（单次最多 200 个文件、每条最多 2,000 条消息），单选导入到当前活动工作区并按源文件路径去重；没有消息预览 / 编辑、多选或批量导入，不能重复导入或增量同步，也不写回源 Agent |
 | 运行中插话 / 原生分叉 | 引擎与 ACP 层 + 工作台入口（M25）均已接入：主顶栏「原生分叉」按钮、排队卡片「立即引导」；仍未做：原生分叉成功后不自动打开新分叉会话、分叉入口固定不带 `external_path` / `seed` / `auto_seed`、Composer 无独立运行中插话按钮、带附件的排队消息不能「立即引导」、同会话一次只允许一条在途插话；分叉只在会话空闲时允许，运行中插话是否真正投递给模型取决于 Agent 是否支持并发 prompt（不支持时由引擎排队） |
+| 两栏分屏 | M28（`40c12e6`）已接入主顶栏 `wb-header-split` 开关、紧凑次窗格 `wb-header-split-close` 关闭与 6px 分隔条拖拽；只支持主窗格 + 紧凑次窗格两栏，不支持 3 栏以上或嵌套分屏；分屏开关与比例（默认 `0.5`，范围 `0.25..=0.75`，容器够宽时两栏各 ≥ 240px）只保存在内存中，不写配置、重启不保留，拖拽无动画；紧凑次窗格从空会话开始、隐藏侧栏、不写回持久化的选中工作区 / 会话、不接管全局引擎命令与窗口焦点，关闭分屏即释放次窗格及其引擎 / 终端；切到非工作台路由时保留分屏状态；没有快捷键或命令面板入口 |
 | 用量套餐额度 / 跨设备汇总 | 不展示；仅本地 `token_usage` 表（UTC 日桶）；侧栏徽标只显示累计 token 总量 |
 | 队列持久化 / 长按「立即发送 / 排队」 | 队列按会话保存在内存中，重启不保留；无长按菜单 |
 | 侧栏会话行 Undo / 退出淡出 / 拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲已做 |
@@ -551,7 +564,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
 ### 7.4 验收说明
 
-- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `7dbb2f7` 的实际代码（`command_palette.rs`、`settings/mcp_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`settings/workflows_page.rs`、`workbench/import.rs`、`workbench/store.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`agents-acp/src/history.rs`、`agents-acp/src/parsers/mod.rs`、`melody-engine/src/bin/fake_agent.rs`、`melody-engine/src/engine.rs`、`melody-engine/src/runtime.rs`、`melody-engine/src/types.rs`、`motion.rs`）核对。
+- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `40c12e6` 的实际代码（`command_palette.rs`、`settings/mcp_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`settings/workflows_page.rs`、`workbench/import.rs`、`workbench/store.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/split_pane.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`agents-acp/src/history.rs`、`agents-acp/src/parsers/mod.rs`、`melody-engine/src/bin/fake_agent.rs`、`melody-engine/src/engine.rs`、`melody-engine/src/runtime.rs`、`melody-engine/src/types.rs`、`motion.rs`）核对。
 - 已合入代码自带的测试覆盖：
   - `workbench/workflow.rs`：`start_sends_first_step_and_advances_on_turn_finished`、`approval_gate_pauses_and_continue_resumes`、`approval_gate_on_last_step_completes_after_continue`、`cancel_marks_current_step_cancelled_and_reports_running_turn`、`fail_marks_current_step_failed_and_is_sticky`、`empty_workflow_does_not_start`、`agent_preset_is_carried_into_send_action`；
   - `workbench/view.rs`：`workflow_launch_card_starts_and_advances_through_approval_gate`、`workflow_stop_cancels_and_engine_error_marks_failed`、`full_access_modes_are_alert_and_skipped_by_shift_tab`、`home_leaving_transition_holds_home_then_switches_to_chat`、`header_exposes_harness_toggle_and_refresh`、`harness_button_opens_right_panel_and_composer_drops_agent_picker`、`harness_panel_opens_without_workspace`、`launch_session_with_agent_and_prompt_sets_preset_and_sends`、`launch_with_draft_in_bottom_composer_reports_sent_and_records_run`、`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`、`send_prompt_while_running_enqueues_instead_of_dropping`、`home_renders_with_motion_enabled_and_active_window`、`queued_prompt_dispatches_on_status_idle_and_pauses_on_error`、`home_hides_session_header_and_terminal_drawer_until_messages_exist`、`home_pickup_lists_real_sessions_and_folds_to_zero`、`home_drop_overlay_appears_on_drag_and_attaches_dropped_files`、`queued_prompt_card_renders_above_composer_and_removes`；
@@ -565,7 +578,8 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - `settings/mod.rs`：`every_entry_has_unique_title_and_key`、`workflows_entry_is_listed_and_searchable`、`no_entry_is_left_as_a_placeholder`；
   - `workbench/handoff.rs`：`fork_session_copies_messages_through_anchor`、`fork_session_live_after_copies_anchor_and_first_live_messages`、`fork_session_live_after_reports_unpersisted_live_block`、`fork_session_live_after_long_session_uses_recent_tail`、`fork_session_reports_missing_anchor_and_empty_source`、`handoff_prompt_keeps_recent_lines_and_truncates_long_text`、`handoff_title_handles_blank`、`next_worktree_target_skips_taken_branches_and_existing_paths`、`is_git_workspace_checks_dot_git`；
   - `workbench/chat.rs`：`history_records_message_ids_and_ordinals`；
-  - `workbench/view.rs`：`fork_session_at_message_copies_history_and_opens_new_session`、`fork_session_reports_unpersisted_live_block`、`fork_session_long_session_uses_recent_tail`、`fork_session_reports_error_when_store_unavailable`、`handoff_to_agent_creates_session_with_context_prompt`、`handoff_without_conversation_reports_error`、`new_session_in_new_worktree_rejects_non_git_workspace`、`worktree_result_waits_for_directory_and_clears_on_error`、`new_session_in_new_worktree_creates_worktree_and_session`、`queued_prompt_steer_button_dispatches_and_handles_outcomes`、`native_fork_button_dispatches_and_surfaces_outcome`；
+  - `workbench/view.rs`：`fork_session_at_message_copies_history_and_opens_new_session`、`fork_session_reports_unpersisted_live_block`、`fork_session_long_session_uses_recent_tail`、`fork_session_reports_error_when_store_unavailable`、`handoff_to_agent_creates_session_with_context_prompt`、`handoff_without_conversation_reports_error`、`new_session_in_new_worktree_rejects_non_git_workspace`、`worktree_result_waits_for_directory_and_clears_on_error`、`new_session_in_new_worktree_creates_worktree_and_session`、`queued_prompt_steer_button_dispatches_and_handles_outcomes`、`native_fork_button_dispatches_and_surfaces_outcome`（M28 新增：`primary_header_exposes_split_toggle_and_invokes_handler`、`primary_split_toggle_handler_can_update_the_same_view`、`compact_workbench_hides_sidebar_and_closes_split`，见 §7.2.24）；
+  - `shell/split_pane.rs`（M28 新增）：`toggle_open_close_round_trips`、`ratio_is_clamped_and_non_finite_falls_back`、`drag_maps_pointer_delta_to_ratio_and_clamps`、`extent_clamp_keeps_both_panes_usable`、`drag_requires_begin_and_uses_its_own_start_point`、`drag_origin_survives_until_drag_move_or_end`、`close_clears_drag_origin`、`split_pane_renders_two_panes_with_divider_at_ratio`、`divider_drag_survives_mouse_down_repaint_and_resizes`、`split_pane_clicking_divider_does_not_panic`；
   - `shell/artifacts_preview.rs`：`classification_covers_text_markdown_code_and_images`、`classification_reports_size_caps_per_kind`、`relative_paths_must_stay_inside_the_workspace`、`text_preview_reads_real_content`、`text_preview_truncates_at_cap_on_char_boundary`、`binary_and_unknown_files_are_reported_honestly`、`images_require_matching_signature`、`oversized_images_are_not_read`、`missing_and_unsafe_paths_return_errors`；
   - `shell/pages.rs`（M18 新增）：`session_board_maps_workspaces_statuses_and_order`、`session_board_is_capped_and_status_labels_are_chinese`、`board_session_is_plain_data`；
   - `shell/mod.rs`：`session_board_snapshot_reads_real_db_and_live_statuses`；
