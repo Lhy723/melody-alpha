@@ -29,9 +29,9 @@ use crate::{
     git, store,
     types::{
         apply_tool_update, permission_view, tool_view, AgentAcpState, AgentDistribution,
-        AgentSummary, AgentUpdate, CommandView, EngineCmd, EngineEvent, OptionChange,
-        PlanEntryView, PromptResource, SessionChoice, SessionKey, StoredMessage, ToolCallView,
-        TurnUsage, WorkspaceCmd,
+        AgentSummary, AgentUpdate, CommandView, EngineCmd, EngineEvent, ForkResult, OptionChange,
+        PlanEntryView, PromptResource, SessionChoice, SessionKey, SteerResult, StoredMessage,
+        ToolCallView, TurnUsage, WorkspaceCmd,
     },
     workspace,
 };
@@ -122,6 +122,16 @@ pub(crate) enum SlotEvent {
     OptionApplied {
         session_id: String,
         error: Option<String>,
+    },
+    /// 运行中插话的结果。
+    SteerDone {
+        session_id: String,
+        outcome: Result<SteerResult, String>,
+    },
+    /// 分叉会话的结果。
+    ForkDone {
+        session_id: String,
+        outcome: Result<ForkResult, String>,
     },
 }
 
@@ -250,6 +260,13 @@ impl Engine {
             EngineCmd::Workspace(command) => self.spawn_workspace(command),
             EngineCmd::Git(command) => self.spawn_git(command),
             EngineCmd::CancelTurn { session_id } => self.cancel_turn(&session_id),
+            EngineCmd::SteerPrompt { session_id, text } => self.steer_prompt(&session_id, text),
+            EngineCmd::ForkSession {
+                session_id,
+                external_path,
+                seed,
+                auto_seed,
+            } => self.fork_session(&session_id, external_path, seed, auto_seed),
             EngineCmd::CloseSession { session_id } => self.close_session(&session_id),
             EngineCmd::RespondPermission {
                 session_id,
@@ -557,6 +574,14 @@ impl Engine {
             });
             return;
         };
+        // 分叉进行中不向同一个客户端并发下发 set_*：等用户分叉结束后再改。
+        if slot.fork_pending {
+            let _ = self.events.send(EngineEvent::OptionApplied {
+                session_id: session_id.to_string(),
+                error: Some("会话正在分叉，请稍候。".to_string()),
+            });
+            return;
+        }
         let mut set_model = None;
         match model {
             Some(OptionChange::Set(id)) => {
@@ -661,6 +686,10 @@ impl Engine {
             resources,
             parts,
         });
+        // 分叉进行中不启动新回合，也不下发新 prompt；等 ForkDone 后再泵出去。
+        if slot.fork_pending {
+            return;
+        }
         self.ensure_started(&session_id);
         self.pump(&session_id);
     }
@@ -713,6 +742,161 @@ impl Engine {
         });
     }
 
+    /// 运行中插话：后台调用 ACP 的 `steer`，结果回到 `slot_tx`。
+    fn steer_prompt(&mut self, session_id: &str, text: String) {
+        if text.trim().is_empty() {
+            let _ = self.events.send(EngineEvent::SteerOutcome {
+                session_id: session_id.to_string(),
+                outcome: None,
+                error: Some("插话文本不能为空".to_string()),
+            });
+            return;
+        }
+        if self
+            .slots
+            .get(session_id)
+            .is_some_and(|slot| slot.fork_pending)
+        {
+            let _ = self.events.send(EngineEvent::SteerOutcome {
+                session_id: session_id.to_string(),
+                outcome: None,
+                error: Some("会话正在分叉，请稍候。".to_string()),
+            });
+            return;
+        }
+        let Some(client) = self
+            .slots
+            .get(session_id)
+            .and_then(|slot| slot.client.clone())
+        else {
+            let _ = self.events.send(EngineEvent::SteerOutcome {
+                session_id: session_id.to_string(),
+                outcome: Some(SteerResult::NotRunning),
+                error: None,
+            });
+            return;
+        };
+        let tx = self.slot_tx.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            let outcome = client
+                .steer(text)
+                .await
+                .map(SteerResult::from)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(SlotEvent::SteerDone {
+                session_id: sid,
+                outcome,
+            });
+        });
+    }
+
+    /// 分叉会话：后台调用 ACP 的 `fork`，结果回到 `slot_tx`。
+    ///
+    /// 只在会话空闲且已连上 ACP 时允许：分叉会改写客户端的会话 id，运行中
+    /// 分叉会把当前回合的流式事件混到新会话上。
+    fn fork_session(
+        &mut self,
+        session_id: &str,
+        external_path: Option<PathBuf>,
+        seed: Option<String>,
+        auto_seed: bool,
+    ) {
+        let Some(slot) = self.slots.get(session_id) else {
+            self.emit_fork_error(session_id, "会话尚未启动，无法分叉。".to_string());
+            return;
+        };
+        if slot.fork_pending {
+            self.emit_fork_error(session_id, "会话正在分叉，请稍候。".to_string());
+            return;
+        }
+        if slot.starting {
+            self.emit_fork_error(session_id, "会话仍在启动中，请稍后再分叉。".to_string());
+            return;
+        }
+        if slot.turn.is_some() {
+            self.emit_fork_error(
+                session_id,
+                "当前回合仍在运行，请先停止或等待结束后再分叉。".to_string(),
+            );
+            return;
+        }
+        let Some(client) = slot.client.clone() else {
+            self.emit_fork_error(session_id, "会话尚未启动，无法分叉。".to_string());
+            return;
+        };
+        // 先占位再 spawn：await 期间槽仍可被其它命令看到，没有这个标记
+        // prompt 会和 session/fork 并发，第二次 ForkSession 也会插进来。
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            slot.fork_pending = true;
+        }
+        let options = agents_acp::ForkOptions {
+            external_path,
+            seed,
+            auto_seed,
+        };
+        let tx = self.slot_tx.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            let outcome = client
+                .fork(&options)
+                .await
+                .map(ForkResult::from)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(SlotEvent::ForkDone {
+                session_id: sid,
+                outcome,
+            });
+        });
+    }
+
+    fn emit_fork_error(&self, session_id: &str, message: String) {
+        let _ = self.events.send(EngineEvent::ForkOutcome {
+            session_id: session_id.to_string(),
+            outcome: None,
+            error: Some(message),
+        });
+    }
+
+    /// 摘掉槽里的 ACP 客户端（分叉后源会话用）。
+    ///
+    /// `AcpClient::fork` 会把客户端切到新会话；源会话必须丢掉这个客户端，
+    /// 下一次发消息时按槽里原来的 `acp_session_id` 重新 `session/load`。
+    fn detach_client(&mut self, session_id: &str) {
+        if let Some(bridge) = &self.mcp_bridge {
+            bridge.revoke_session_token(session_id);
+        }
+        let Some(slot) = self.slots.get_mut(session_id) else {
+            return;
+        };
+        if let Some(stream) = slot.stream_task.take() {
+            stream.abort();
+        }
+        slot.flush = None;
+        slot.starting = false;
+        slot.options_pending = false;
+        slot.fork_pending = false;
+        slot.status = SessionStatus::Idle;
+        if let Some(client) = slot.client.take() {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(SHUTDOWN_GRACE, client.shutdown()).await;
+            });
+        }
+    }
+
+    /// 分叉结束后再处理分叉期间积压的 prompt。
+    fn resume_pending(&mut self, session_id: &str) {
+        let ready = self
+            .slots
+            .get(session_id)
+            .is_some_and(|slot| !slot.fork_pending && !slot.pending_prompts.is_empty());
+        if !ready {
+            return;
+        }
+        self.ensure_started(session_id);
+        self.pump(session_id);
+    }
+
     /// 关闭并丢弃一个会话槽。
     ///
     /// 先摘槽再收尾：之后到达的槽事件因为找不到槽会被丢弃，被删会话不会再
@@ -722,9 +906,10 @@ impl Engine {
         if let Some(bridge) = &self.mcp_bridge {
             bridge.revoke_session_token(session_id);
         }
-        let Some(slot) = self.slots.remove(session_id) else {
+        let Some(mut slot) = self.slots.remove(session_id) else {
             return;
         };
+        slot.fork_pending = false;
         if let Some(stream) = slot.stream_task {
             stream.abort();
         }
@@ -972,6 +1157,13 @@ impl Engine {
     // ── 回合 ──────────────────────────────────────────────────────────────
 
     fn pump(&mut self, session_id: &str) {
+        if self
+            .slots
+            .get(session_id)
+            .is_some_and(|slot| slot.fork_pending)
+        {
+            return;
+        }
         let mut out = Vec::new();
         let mut user_text = None;
         if let Some(slot) = self.slots.get_mut(session_id) {
@@ -1479,6 +1671,49 @@ impl Engine {
                 // 补发期间积压的 prompt 在这里才真正下发。
                 self.pump(&session_id);
             }
+            SlotEvent::SteerDone {
+                session_id,
+                outcome,
+            } => {
+                let (outcome, error) = match outcome {
+                    Ok(outcome) => (Some(outcome), None),
+                    Err(error) => (None, Some(error)),
+                };
+                let _ = self.events.send(EngineEvent::SteerOutcome {
+                    session_id,
+                    outcome,
+                    error,
+                });
+            }
+            SlotEvent::ForkDone {
+                session_id,
+                outcome,
+            } => {
+                if let Some(slot) = self.slots.get_mut(&session_id) {
+                    slot.fork_pending = false;
+                }
+                match outcome {
+                    Ok(result) => {
+                        // 源会话的客户端已被切到分叉会话，摘掉它，下一次发消息
+                        // 按原 acp_session_id 重新续接。
+                        self.detach_client(&session_id);
+                        let _ = self.events.send(EngineEvent::ForkOutcome {
+                            session_id: session_id.clone(),
+                            outcome: Some(result),
+                            error: None,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = self.events.send(EngineEvent::ForkOutcome {
+                            session_id: session_id.clone(),
+                            outcome: None,
+                            error: Some(error),
+                        });
+                    }
+                }
+                // 分叉期间积压的消息现在才真正下发。
+                self.resume_pending(&session_id);
+            }
         }
     }
 
@@ -1751,6 +1986,8 @@ struct Slot {
     permissions: VecDeque<crate::types::PermissionView>,
     /// 握手完成前积压的用户输入（通常只有一条）。
     pending_prompts: VecDeque<PendingPrompt>,
+    /// 分叉请求已发出但还没收到结果：期间不允许并发分叉、新 prompt 或 steer。
+    fork_pending: bool,
     stream_task: Option<JoinHandle<()>>,
     /// 事件泵的冲刷请求：回合结束时先让它把已到达的通知转发完，再发 `TurnFinished`。
     flush: Option<UnboundedSender<oneshot::Sender<()>>>,
@@ -1772,6 +2009,7 @@ impl Slot {
             turn: None,
             permissions: VecDeque::new(),
             pending_prompts: VecDeque::new(),
+            fork_pending: false,
             stream_task: None,
             flush: None,
             options_pending: false,

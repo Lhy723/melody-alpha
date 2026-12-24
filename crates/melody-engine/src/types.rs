@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 
 use agents_acp::{
-    AgentPreset, PermissionOption, PermissionOptionKind, PermissionRequest, PromptPart, RpcId,
+    AgentPreset, ForkMethod as AcpForkMethod, ForkOutcome as AcpForkOutcome, PermissionOption,
+    PermissionOptionKind, PermissionRequest, PromptPart, RpcId, SteerOutcome as AcpSteerOutcome,
     ToolCall, ToolCallContent, ToolCallUpdate, Usage,
 };
 pub use agents_acp::{McpServerConfig, McpTransport};
@@ -809,6 +810,100 @@ pub enum GitOutcome {
     },
 }
 
+// ── 运行中插话与分叉 ───────────────────────────────────────────────────────
+
+/// 运行中插话的结果（对应 [`EngineCmd::SteerPrompt`]）。
+///
+/// 与 ACP 层一致：Agent 不支持并发 prompt 时返回 [`SteerResult::Queued`]，
+/// 空闲时返回 [`SteerResult::NotRunning`]，调用方据此决定是否改走普通发送。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SteerResult {
+    /// 已作为并发 prompt 投递给运行中的 Agent。
+    Delivered {
+        /// 该请求的 JSON-RPC id。
+        request_id: RpcId,
+    },
+    /// Agent 不支持并发 prompt，已排队等当前回合结束后自动发送。
+    Queued {
+        /// 队列位置（1 = 下一个发送）。
+        position: usize,
+    },
+    /// 当前没有运行中的回合，调用方应改用普通发送。
+    NotRunning,
+}
+
+impl From<AcpSteerOutcome> for SteerResult {
+    fn from(outcome: AcpSteerOutcome) -> Self {
+        match outcome {
+            AcpSteerOutcome::Delivered { request_id } => Self::Delivered { request_id },
+            AcpSteerOutcome::Queued { position } => Self::Queued { position },
+            AcpSteerOutcome::NotRunning => Self::NotRunning,
+        }
+    }
+}
+
+/// Fork 实际走的路径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkMethod {
+    /// Agent 原生支持 `session/fork`。
+    Native,
+    /// 复制外部 transcript 后用 `session/load` 恢复。
+    LoadedCopy,
+    /// 新建会话 + 历史摘要种子（降级）。
+    NewSessionWithSeed,
+}
+
+impl ForkMethod {
+    /// 稳定字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::LoadedCopy => "loaded_copy",
+            Self::NewSessionWithSeed => "new_session_with_seed",
+        }
+    }
+
+    /// 中文展示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "原生 Fork",
+            Self::LoadedCopy => "复制历史后加载",
+            Self::NewSessionWithSeed => "新会话 + 摘要种子",
+        }
+    }
+}
+
+impl From<AcpForkMethod> for ForkMethod {
+    fn from(method: AcpForkMethod) -> Self {
+        match method {
+            AcpForkMethod::Native => Self::Native,
+            AcpForkMethod::LoadedCopy => Self::LoadedCopy,
+            AcpForkMethod::NewSessionWithSeed => Self::NewSessionWithSeed,
+        }
+    }
+}
+
+/// 分叉结果（对应 [`EngineCmd::ForkSession`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkResult {
+    /// 新会话 id（Agent 侧）。
+    pub session_id: String,
+    /// 实际走的路径。
+    pub method: ForkMethod,
+    /// 降级路径产出的种子提示词（`LoadedCopy` / `Native` 为 `None`）。
+    pub seed_prompt: Option<String>,
+}
+
+impl From<AcpForkOutcome> for ForkResult {
+    fn from(outcome: AcpForkOutcome) -> Self {
+        Self {
+            session_id: outcome.session_id,
+            method: ForkMethod::from(outcome.method),
+            seed_prompt: outcome.seed_prompt,
+        }
+    }
+}
+
 /// GPUI 侧发给引擎的命令。
 #[derive(Clone, Debug)]
 pub enum EngineCmd {
@@ -882,6 +977,31 @@ pub enum EngineCmd {
     CancelTurn {
         /// 会话 id。
         session_id: String,
+    },
+    /// 运行中插话：把一句话送进正在跑的回合。
+    ///
+    /// 后台调用 ACP 的 `steer`，结果通过 [`EngineEvent::SteerOutcome`] 回传，
+    /// 不阻塞命令循环。
+    SteerPrompt {
+        /// 会话 id。
+        session_id: String,
+        /// 插话文本。
+        text: String,
+    },
+    /// 分叉会话：优先 Agent 原生 `session/fork`，不支持则降级。
+    ///
+    /// 后台调用 ACP 的 `fork`，结果通过 [`EngineEvent::ForkOutcome`] 回传。
+    /// 源会话的槽会在分叉后摘掉客户端，下一次发消息按原 `acp_session_id`
+    /// 重新续接，不会悄悄跑到分叉出来的会话上。
+    ForkSession {
+        /// 会话 id。
+        session_id: String,
+        /// 外部 transcript 路径（降级路径要复制的源文件）。
+        external_path: Option<PathBuf>,
+        /// 新会话的种子提示词（降级路径用）。
+        seed: Option<String>,
+        /// 是否立刻把种子发出去。
+        auto_seed: bool,
     },
     /// 彻底关闭一个会话：停回合、杀子进程、丢弃槽。
     ///
@@ -1070,6 +1190,24 @@ pub enum EngineEvent {
         session_id: String,
         /// 命令列表。
         commands: Vec<CommandView>,
+    },
+    /// 运行中插话的结果。
+    SteerOutcome {
+        /// 会话 id。
+        session_id: String,
+        /// 投递结果（失败时为 `None`）。
+        outcome: Option<SteerResult>,
+        /// 失败原因。
+        error: Option<String>,
+    },
+    /// 分叉会话的结果。
+    ForkOutcome {
+        /// 原会话 id。
+        session_id: String,
+        /// 分叉结果（失败时为 `None`）。
+        outcome: Option<ForkResult>,
+        /// 失败原因。
+        error: Option<String>,
     },
     /// 回合结束（消息已落库）。
     TurnFinished {

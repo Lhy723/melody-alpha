@@ -62,6 +62,17 @@ fn main() {
     // 之前推一条「启动环境清单」正文（`pi v1.8.0` + 已加载 SKILL.md 路径）。
     // 引擎必须把它丢掉，不能铺到聊天屏或写进消息历史。
     let send_banner = std::env::var("FAKE_AGENT_STARTUP_BANNER").as_deref() == Ok("1");
+    // `FAKE_AGENT_EXTENSIONS=1`：声明并实现 `session/fork` 与并发 prompt（steer）。
+    // 也可以用 `FAKE_AGENT_FORK=1` / `FAKE_AGENT_STEER=1` 单独打开。
+    let extensions = std::env::var("FAKE_AGENT_EXTENSIONS").as_deref() == Ok("1");
+    let fork_enabled = extensions || std::env::var("FAKE_AGENT_FORK").as_deref() == Ok("1");
+    let steer_enabled = extensions || std::env::var("FAKE_AGENT_STEER").as_deref() == Ok("1");
+    // `FAKE_AGENT_REJECT_EXTERNAL_LOAD=1`：拒绝带 `_meta.externalPath` 的
+    // `session/load`，用来验证 fork 的最后一档降级（新会话 + 种子）。
+    let reject_external_load =
+        std::env::var("FAKE_AGENT_REJECT_EXTERNAL_LOAD").as_deref() == Ok("1");
+    let mut session_seq = 1u32;
+    let mut fork_seq = 0u32;
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -115,6 +126,8 @@ fn main() {
                     "protocolVersion": 1,
                     "agentCapabilities": {
                         "loadSession": true,
+                        "fork": fork_enabled,
+                        "steer": steer_enabled,
                         "promptCapabilities": {
                             "image": false,
                             "audio": false,
@@ -126,9 +139,16 @@ fn main() {
             ),
             "session/new" => {
                 dump_mcp(&frame);
+                dump_option(&frame);
                 if let Some(delay) = handshake_delay {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
+                // 第一次保持 `fake-session`（既有测试依赖）；后续 `session/new`
+                // （例如 fork 降级）给出新 id，便于断言确实新建了会话。
+                if session_seq > 1 {
+                    session_id = format!("fake-session-{session_seq}");
+                }
+                session_seq += 1;
                 let mut payload = session_payload(&session_id, config_options, efforts);
                 if send_banner {
                     // 与真实 pi-acp 一致：响应里声明启动横幅原文，横幅本身在响应之后推送。
@@ -141,8 +161,20 @@ fn main() {
             }
             "session/load" => {
                 dump_mcp(&frame);
+                dump_option(&frame);
                 if let Some(delay) = handshake_delay {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                if reject_external_load && frame.pointer("/params/_meta/externalPath").is_some() {
+                    send(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "不支持外部 transcript" },
+                        }),
+                    );
+                    continue;
                 }
                 if let Some(sid) = frame.pointer("/params/sessionId").and_then(Value::as_str) {
                     session_id = sid.to_string();
@@ -152,6 +184,26 @@ fn main() {
                     id,
                     session_payload(&session_id, config_options, efforts),
                 );
+            }
+            "session/fork" => {
+                dump_option(&frame);
+                if let Some(delay) = handshake_delay {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                if fork_enabled {
+                    fork_seq += 1;
+                    session_id = format!("fake-fork-{fork_seq}");
+                    reply(&mut stdout, id, json!({ "sessionId": session_id }));
+                } else {
+                    send(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "Method not found" },
+                        }),
+                    );
+                }
             }
             "session/set_model" | "session/set_mode" => {
                 dump_option(&frame);
@@ -186,6 +238,16 @@ fn main() {
             "session/prompt" => {
                 // 也记进 option dump：测试靠行序断言补发的 set_* 先于 prompt。
                 dump_option(&frame);
+                // 并发 prompt（steer）：立刻单独回，不打断正在跑的回合。
+                let is_steer = frame
+                    .pointer("/params/_meta/steer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_steer {
+                    text(&mut stdout, &session_id, "（已插话）");
+                    reply(&mut stdout, id, json!({ "stopReason": "end_turn" }));
+                    continue;
+                }
                 prompt_id = id;
                 thought(&mut stdout, &session_id, "先读一下现有实现。");
                 text(&mut stdout, &session_id, "你好，");
