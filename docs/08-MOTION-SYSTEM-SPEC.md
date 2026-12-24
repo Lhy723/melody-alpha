@@ -1,6 +1,6 @@
 # Melody Alpha 全界面动效系统设计规范（Motion System）
 
-> **同步状态**：`staggered_enter` 已在 `motion.rs` 落地；本文第 3.5 节补齐 Kettu（`kettu-ref`）动效审计与 parity 原语对照表。时长阶梯、缓动曲线与可打断插值仍为当前实现。
+> **同步状态**：第 3.5 节的六类 Kettu parity 原语（淡入上浮、缩放 / 按压、列表错峰、滑行 / 共享填充、双向显隐、方向性入场）以及弹层、有限脉冲、分组折叠原语均已在 `motion.rs` 落地并带单测；本文第 3.5 节给出完整审计与对照表。
 
 > **定位**：继 [01-ARCHITECTURE-AND-DESIGN-SPEC.md](./01-ARCHITECTURE-AND-DESIGN-SPEC.md) 的视觉与配色体系之后，补齐 Melody Alpha 的统一动效底座（`motion.rs`）与全界面交互过渡规范。
 > **原则**：像 `theme_bridge.rs` 统一管理颜色一样，所有时长、缓动曲线、可打断状态机与入场原语集中收口到 `crates/melody-app/src/motion.rs`，禁止在业务视图中散落硬编码时长与临时补间逻辑。
@@ -109,6 +109,16 @@ GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `t
 | **双向显隐** | `new-session.css` `.kettu-pickup`（`grid-template-rows: 1fr ↔ 0fr` + `opacity` + `visibility` 延迟）、弹层渐出 | `PresenceTransition` + `presence_opacity` / `presence_offset` + `animated_presence(progress, content)` | `DURATION_STANDARD` 160ms / `ease_out` | 打开即挂载、渐出播完（`<= PRESENCE_EPSILON`）再卸载；用透明度 + 6px 位移代替 CSS 高度折叠动画，避免每帧 Taffy 重排 |
 | **方向性入场** | `kettu-peek-in`（自左 -8px）、`kp-glide-overlay-in`（自右 +16px）、`kettu-arrive-side`（自左 -14px） | `MotionDirection { Up, Forward, Backward, Left, Right }`、`animated_enter_directional`、`directional_offset` | `DURATION_STANDARD` 160ms / `ease_out_cubic` | `Forward` +12px、`Backward` -12px、`Left` -8px（`PEEK_OFFSET`）、`Right` +16px（`OVERLAY_OFFSET`）；水平位移用 `relative + left` |
 
+**扩展时长与缓动 token**（同一 `motion.rs`）：`DURATION_XS` 120ms、`DURATION_FAST` 150ms、`DURATION_BASE` 180ms、`DURATION_FRAME_RISE` 200ms、`DURATION_LG` 260ms、`DURATION_THUMB` 280ms、`DURATION_OPEN` 320ms、`DURATION_PULSE_ATTENTION` 650ms、`DURATION_PULSE_REVEAL` 950ms；缓动 `ease_standard`、`ease_out_quart`、`ease_fold`、`ease_segment`、`ease_picker_glide`。
+
+**补充 parity 原语**（同一审计来源，归入既有家族）：
+
+| 动效家族 | Kettu 参照 | Melody `motion.rs` 原语 | 时长 / 缓动 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **弹层 / 菜单** | `ui-as-popover`（`scale(0.96)` + `translateY(±4px)`） | `animated_popover(id, enabled, from_y, content)` + `popover_offset(from_y, delta)` | `DURATION_RISE` 220ms / `ease_out_quint` | GPUI 无通用缩放，用 `relative + top` 的 ±4px 落位 + 淡入近似；包装层不施加尺寸约束 |
+| **有限脉冲** | `kettu-reveal-pulse`（950ms）、`kettu-composer-attention`（650ms） | `animated_attention_pulse(id, enabled, duration, content)` + `pulse_opacity(delta)` | `DURATION_PULSE_REVEAL` / `DURATION_PULSE_ATTENTION` | 只播一轮：`0 → 1 (18%) → 0.9 (42%) → 0`，播完停在 0 并停止调度；状态指示仍用静态样式 |
+| **分组折叠** | `glideFold`（几何 320ms `--ease-fold`、内容 180ms） | `FoldTransition` + `fold_height(from, to, delta)` + `fold_content_opacity(opening, delta)` | `DURATION_OPEN` 320ms / `ease_fold` | 可打断高度状态机：展开时内容前 180ms 淡入、折叠时后 180ms 淡出；连点箭头从当前采样高度折返；`reduce_motion` 瞬切且 `is_running == false` |
+
 **统一约束**：所有新原语只使用 `gpui` 原生 `AnimationExt` / `with_animations` 与 `gpui_kit::component::animation` 缓动函数，零新增 crate；动画均为 oneshot 有限时长，播完零重绘调度；`reduce_motion == true` 时包装函数直接返回原元素，状态机（`ScaleTransition` / `GlideTransition`）瞬间落位且 `is_running == false`；`ElementId` 统一经 `transition_id` 绑定「目标键 + 代次」，同一页面内普通重绘不重播。
 
 ## 4. 全界面动效落地规划（拆分为 2 张看板卡）
@@ -141,7 +151,7 @@ GPUI 是每帧重建元素树的即时风格框架，没有 Web/CSS 的隐式 `t
   - `InterruptibleTransition` 覆盖：初始静止态、正向展开、反向收起、途中打断反向无缝衔接、超时自动收敛且 `is_running == false`、`reduce_motion == true` 瞬间到位。
   - `PresenceTransition` 覆盖：初始开 / 关静止态、打开 `0 → 1`、关闭保持挂载直到渐出播完、播完 `is_mounted == false` 且 `is_running == false`、途中反向无缝折返、重复目标不重播、`reduce_motion == true` 瞬切并立即卸载。
   - `MotionDirection` 覆盖：`Up` 无水平位移、`Forward` 从 `+12px` 推入归零、`Backward` 从 `-12px` 回退归零、`Left` -8px、`Right` +16px、越界输入夹紧。
-  - Kettu parity 原语覆盖：新增时长与缓动 token、`fade_slide_offset`、`press_scale` / `ScaleTransition`、`pop_scale`、`stagger_delay` 预算、`glide_rect` / `glide_opacity` / `GlideTransition`（行间折返、淡出保几何、`reduce_motion` 瞬切）。
+  - Kettu parity 原语覆盖：新增时长与缓动 token、`fade_slide_offset`、`press_scale` / `ScaleTransition`、`pop_scale`、`stagger_delay` 预算、`glide_rect` / `glide_opacity` / `GlideTransition`（行间折返、淡出保几何、`reduce_motion` 瞬切）、`popover_offset`、`pulse_opacity` 有限一轮边界、`fold_height` / `fold_content_opacity` / `FoldTransition`（展开折叠、途中反向、`reduce_motion` 瞬切）。
   - `AppearanceSettings::reduce_motion` 覆盖：默认值、旧配置缺字段反序列化兼容、`reset()` 恢复。
 - **行为回归**：
   - 连续快速按 `Cmd+B` 10 次后，侧边栏准确回到原宽度，配置文件 `sidebar_width` 未被中间值覆盖。

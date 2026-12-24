@@ -121,12 +121,12 @@ pub fn ease_out(delta: f32) -> f32 {
 
 /// Kettu `--ease-standard`（`cubic-bezier(0.2, 0.8, 0.2, 1)`），通用过渡。
 pub fn ease_standard(delta: f32) -> f32 {
-    cubic_bezier(0.2, 0.8, 0.2, 1)(delta)
+    cubic_bezier(0.2, 0.8, 0.2, 1.0)(delta)
 }
 
 /// Kettu `--ease-out-quart`（`cubic-bezier(0.165, 0.84, 0.44, 1)`）。
 pub fn ease_out_quart(delta: f32) -> f32 {
-    cubic_bezier(0.165, 0.84, 0.44, 1)(delta)
+    cubic_bezier(0.165, 0.84, 0.44, 1.0)(delta)
 }
 
 /// Kettu `--ease-out-quint`（`cubic-bezier(0.22, 1, 0.36, 1)`），用于淡入上浮。
@@ -146,7 +146,7 @@ pub fn ease_fold(delta: f32) -> f32 {
 
 /// Kettu `--ui-segc-ease`（`cubic-bezier(0.25, 0.9, 0.3, 1)`），分段控件滑块。
 pub fn ease_segment(delta: f32) -> f32 {
-    cubic_bezier(0.25, 0.9, 0.3, 1)(delta)
+    cubic_bezier(0.25, 0.9, 0.3, 1.0)(delta)
 }
 
 /// Kettu `--kettu-picker-glide`（`cubic-bezier(0.25, 1, 0.3, 1)`），菜单填充与选中轨。
@@ -803,7 +803,7 @@ pub fn glide_opacity(from: f32, to: f32, delta: f32) -> f32 {
 /// 指针中途移到另一行时以当前采样几何为新起点，不闪跳。消失时只淡出透明度、
 /// 几何停在最后位置（与 Kettu 的 `fadeOut` 行为一致）。播完 [`Self::is_running`]
 /// 返回 `false`，`reduce_motion == true` 时直接落位。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct GlideTransition {
     from: GlideRect,
     to: GlideRect,
@@ -812,6 +812,17 @@ pub struct GlideTransition {
     started_at: Option<Instant>,
     duration: Duration,
     easing: fn(f32) -> f32,
+}
+
+impl PartialEq for GlideTransition {
+    fn eq(&self, other: &Self) -> bool {
+        self.from == other.from
+            && self.to == other.to
+            && self.from_opacity == other.from_opacity
+            && self.to_opacity == other.to_opacity
+            && self.started_at == other.started_at
+            && self.duration == other.duration
+    }
 }
 
 impl GlideTransition {
@@ -1042,7 +1053,11 @@ pub struct FoldTransition {
 
 impl FoldTransition {
     pub fn new(expanded_height: f32, initially_collapsed: bool) -> Self {
-        let height = if initially_collapsed { 0.0 } else { expanded_height };
+        let height = if initially_collapsed {
+            0.0
+        } else {
+            expanded_height
+        };
         Self {
             from_height: height,
             to_height: height,
@@ -1114,14 +1129,18 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        directional_offset, ease_fold, ease_out, ease_out_expo, ease_out_quint, enter_offset,
-        enter_opacity, fade_slide_offset, glide_opacity, glide_rect, glide_slide_offset, pop_scale,
-        presence_offset, presence_opacity, press_scale, stagger_delay, transition_id, GlideRect,
+        directional_offset, ease_fold, ease_out, ease_out_expo, ease_out_quart, ease_out_quint,
+        ease_picker_glide, ease_segment, ease_standard, enter_offset, enter_opacity,
+        fade_slide_offset, fold_content_opacity, fold_height, glide_opacity, glide_rect,
+        glide_slide_offset, pop_scale, popover_offset, presence_offset, presence_opacity,
+        press_scale, pulse_opacity, stagger_delay, transition_id, FoldTransition, GlideRect,
         GlideTransition, InterruptibleTransition, MotionDirection, PresenceTransition,
-        ScaleTransition, DIRECTION_OFFSET, DURATION_GLIDE, DURATION_MICRO, DURATION_POP,
-        DURATION_PRESS, DURATION_RISE, DURATION_SPATIAL, DURATION_STANDARD, ENTER_OFFSET,
-        OVERLAY_OFFSET, PEEK_OFFSET, POP_OVERSHOOT_AT, POP_SCALE_FROM, POP_SCALE_OVERSHOOT,
-        PRESENCE_OFFSET, PRESS_SCALE, RISE_OFFSET, STAGGER_LIMIT, STAGGER_STEP,
+        ScaleTransition, DIRECTION_OFFSET, DURATION_BASE, DURATION_FAST, DURATION_FRAME_RISE,
+        DURATION_GLIDE, DURATION_LG, DURATION_MICRO, DURATION_OPEN, DURATION_POP, DURATION_PRESS,
+        DURATION_PULSE_ATTENTION, DURATION_PULSE_REVEAL, DURATION_RISE, DURATION_SPATIAL,
+        DURATION_STANDARD, DURATION_THUMB, DURATION_XS, ENTER_OFFSET, OVERLAY_OFFSET, PEEK_OFFSET,
+        POP_OVERSHOOT_AT, POP_SCALE_FROM, POP_SCALE_OVERSHOOT, PRESENCE_OFFSET, PRESS_SCALE,
+        RISE_OFFSET, STAGGER_LIMIT, STAGGER_STEP,
     };
 
     /// 采样步长（16ms ≈ 60fps）。
@@ -1832,5 +1851,117 @@ mod tests {
         assert_eq!(glide.rect_at(interrupt_at + DURATION_GLIDE), row_b);
         assert!((glide.opacity_at(interrupt_at + DURATION_GLIDE) - 1.0).abs() < f32::EPSILON);
         assert!(!glide.is_running(interrupt_at + DURATION_GLIDE));
+    }
+
+    #[test]
+    fn kettu_extended_duration_tokens_and_easing_curves_match_the_reference() {
+        assert_eq!(DURATION_XS, Duration::from_millis(120));
+        assert_eq!(DURATION_FAST, Duration::from_millis(150));
+        assert_eq!(DURATION_BASE, Duration::from_millis(180));
+        assert_eq!(DURATION_FRAME_RISE, Duration::from_millis(200));
+        assert_eq!(DURATION_LG, Duration::from_millis(260));
+        assert_eq!(DURATION_THUMB, Duration::from_millis(280));
+        assert_eq!(DURATION_OPEN, Duration::from_millis(320));
+        assert_eq!(DURATION_PULSE_ATTENTION, Duration::from_millis(650));
+        assert_eq!(DURATION_PULSE_REVEAL, Duration::from_millis(950));
+        assert!(DURATION_XS < DURATION_FAST);
+        assert!(DURATION_FAST < DURATION_BASE);
+        assert!(DURATION_BASE < DURATION_FRAME_RISE);
+        assert!(DURATION_LG < DURATION_THUMB);
+        assert!(DURATION_THUMB < DURATION_OPEN);
+
+        for curve in [
+            ease_standard,
+            ease_out_quart,
+            ease_out_quint,
+            ease_out_expo,
+            ease_fold,
+            ease_segment,
+            ease_picker_glide,
+        ] {
+            assert!(curve(0.0).abs() < 1e-4);
+            assert!((curve(1.0) - 1.0).abs() < 1e-4);
+            assert!(curve(0.5) > 0.5, "Kettu 缓动必须先快后慢");
+            assert!(curve(-1.0).abs() < 1e-4);
+            assert!((curve(3.0) - 1.0).abs() < 1e-4);
+        }
+        // 更陡的曲线在同一进度上走得更远。
+        assert!(ease_out_expo(0.3) > ease_standard(0.3));
+    }
+
+    #[test]
+    fn popover_offset_and_pulse_opacity_are_bounded() {
+        assert_eq!(popover_offset(4.0, 0.0).as_f32(), 4.0);
+        assert_eq!(popover_offset(4.0, 0.5).as_f32(), 2.0);
+        assert_eq!(popover_offset(4.0, 1.0).as_f32(), 0.0);
+        assert_eq!(popover_offset(4.0, -1.0).as_f32(), 4.0);
+        assert_eq!(popover_offset(4.0, 3.0).as_f32(), 0.0);
+
+        // Kettu `kettu-reveal-pulse`：0 → 1（18%）→ 0.9（42%）→ 0。
+        assert!(pulse_opacity(0.0).abs() < f32::EPSILON);
+        assert!((pulse_opacity(0.18) - 1.0).abs() < 1e-4);
+        assert!((pulse_opacity(0.42) - 0.9).abs() < 1e-4);
+        assert!(pulse_opacity(1.0).abs() < f32::EPSILON);
+        assert!(pulse_opacity(-1.0).abs() < f32::EPSILON);
+        assert!(pulse_opacity(2.0).abs() < f32::EPSILON);
+        assert!(pulse_opacity(0.1) > 0.0 && pulse_opacity(0.1) <= 1.0);
+        assert!(pulse_opacity(0.7) > 0.0 && pulse_opacity(0.7) < 0.9);
+        // 有限一轮：结尾收敛到 0，不残留可见度。
+        assert!(pulse_opacity(0.99) < 0.01);
+    }
+
+    #[test]
+    fn fold_helpers_and_transition_interpolate_and_reverse() {
+        assert_eq!(fold_height(0.0, 120.0, 0.0), 0.0);
+        assert_eq!(fold_height(0.0, 120.0, 0.5), 60.0);
+        assert_eq!(fold_height(0.0, 120.0, 1.0), 120.0);
+        assert_eq!(fold_height(0.0, 120.0, 2.0), 120.0);
+
+        // 展开时内容在前 180ms 淡入，折叠时内容在后 180ms 淡出。
+        assert!(fold_content_opacity(true, 0.0).abs() < f32::EPSILON);
+        let ratio = DURATION_BASE.as_secs_f32() / DURATION_OPEN.as_secs_f32();
+        assert!((fold_content_opacity(true, ratio) - 1.0).abs() < 1e-4);
+        assert!((fold_content_opacity(false, 0.0) - 1.0).abs() < 1e-4);
+        assert!((fold_content_opacity(false, 1.0 - ratio) - 1.0).abs() < 1e-4);
+        assert!(fold_content_opacity(false, 1.0).abs() < 1e-4);
+
+        let start = Instant::now();
+        let mut fold = FoldTransition::new(120.0, true);
+        assert!((fold.height_at(start) - 0.0).abs() < f32::EPSILON);
+        assert!(!fold.is_running(start));
+
+        fold.set_collapsed(false, start, false);
+        assert!(fold.is_running(start));
+        let mid = fold.height_at(start + step(160));
+        assert!(mid > 0.0 && mid < 120.0, "中途高度越界：{mid}");
+        assert!(fold.content_opacity(start + step(160)) > 0.0);
+        assert!((fold.height_at(start + DURATION_OPEN) - 120.0).abs() < f32::EPSILON);
+        assert!((fold.content_opacity(start + DURATION_OPEN) - 1.0).abs() < f32::EPSILON);
+        assert!(!fold.is_running(start + DURATION_OPEN));
+
+        // 重复目标不重播。
+        fold.set_collapsed(false, start + DURATION_OPEN, false);
+        assert!(!fold.is_running(start + DURATION_OPEN));
+
+        // 折叠途中反向：从当前高度折返，播完回到展开高度。
+        fold.set_collapsed(true, start + DURATION_OPEN, false);
+        let interrupt = start + DURATION_OPEN + step(80);
+        let sampled = fold.height_at(interrupt);
+        assert!(sampled > 0.0 && sampled < 120.0);
+        fold.set_collapsed(false, interrupt, false);
+        assert!((fold.height_at(interrupt) - sampled).abs() < f32::EPSILON);
+        assert!((fold.height_at(interrupt + DURATION_OPEN) - 120.0).abs() < f32::EPSILON);
+
+        // 完整折叠到 0 后内容透明度收敛到 0。
+        fold.set_collapsed(true, interrupt + DURATION_OPEN, false);
+        let done = interrupt + DURATION_OPEN + DURATION_OPEN;
+        assert!(fold.height_at(done).abs() < f32::EPSILON);
+        assert!(fold.content_opacity(done).abs() < f32::EPSILON);
+        assert!(!fold.is_running(done));
+
+        // reduce_motion：瞬切并停止调度。
+        fold.set_collapsed(false, done, true);
+        assert!((fold.height_at(done) - 120.0).abs() < f32::EPSILON);
+        assert!(!fold.is_running(done));
     }
 }
