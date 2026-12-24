@@ -98,6 +98,8 @@ pub enum CommandId {
     OpenSettingsChat,
     /// 打开「设置 → Agent」。
     OpenSettingsAgents,
+    /// 打开「设置 → 工作流」。
+    OpenSettingsWorkflows,
     /// 打开「设置 → 通知」。
     OpenSettingsNotifications,
     /// 打开「设置 → 布局与标签页」。
@@ -114,6 +116,16 @@ pub enum CommandId {
     OpenWorkbench,
     /// 在当前工作区新建一个工作台会话。
     NewWorkbenchSession,
+    /// 打开「总览」页。
+    OpenOverview,
+    /// 打开「产物」页。
+    OpenArtifacts,
+    /// 打开「定时任务」页。
+    OpenRoutines,
+    /// 打开「用量」页。
+    OpenUsage,
+    /// 打开「Bot」页。
+    OpenBot,
     /// 展开 / 收起工作台贴底终端。
     ToggleWorkbenchTerminal,
     /// 开关工作台右侧上下文面板。
@@ -183,7 +195,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 24] = [
+pub static COMMANDS: [CommandItem; 30] = [
     CommandItem {
         id: CommandId::OpenWorkbench,
         title: Cow::Borrowed("工作台"),
@@ -206,6 +218,82 @@ pub static COMMANDS: [CommandItem; 24] = [
         category: CommandCategory::Navigation,
         keywords: &["workbench", "session", "工作台", "会话", "新建"],
         shortcut: Some("new-workbench-session"),
+    },
+    CommandItem {
+        id: CommandId::OpenOverview,
+        title: Cow::Borrowed("总览"),
+        subtitle: Cow::Borrowed("本机工作台与扩展的运行状态"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "overview",
+            "dashboard",
+            "总览",
+            "概览",
+            "状态",
+            "看板",
+            "会话",
+        ],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenArtifacts,
+        title: Cow::Borrowed("产物"),
+        subtitle: Cow::Borrowed("当前活动工作区里最近修改的文件"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "artifacts",
+            "files",
+            "产物",
+            "文件",
+            "工作区",
+            "最近修改",
+            "预览",
+        ],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenRoutines,
+        title: Cow::Borrowed("定时任务"),
+        subtitle: Cow::Borrowed("本地保存的循环 / 每日任务与到期自动执行"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "routines",
+            "schedule",
+            "scheduled",
+            "定时任务",
+            "定时",
+            "循环",
+            "每日",
+            "自动化",
+            "计划",
+        ],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenUsage,
+        title: Cow::Borrowed("用量"),
+        subtitle: Cow::Borrowed("本地 token 用量统计与模型榜单"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "usage", "tokens", "token", "用量", "统计", "模型", "榜单", "消耗",
+        ],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenBot,
+        title: Cow::Borrowed("Bot 快捷启动"),
+        subtitle: Cow::Borrowed("绑定 Agent 与开场提示词的快捷启动器"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "bot",
+            "bots",
+            "机器人",
+            "快捷启动",
+            "预设",
+            "提示词",
+            "会话",
+        ],
+        shortcut: None,
     },
     CommandItem {
         id: CommandId::OpenSettingsGeneral,
@@ -237,6 +325,23 @@ pub static COMMANDS: [CommandItem; 24] = [
         subtitle: Cow::Borrowed("默认 Agent、探测开关与自定义 Agent"),
         category: CommandCategory::Navigation,
         keywords: &["agent", "智能体", "默认", "自定义", "命令", "探测", "禁用"],
+        shortcut: None,
+    },
+    CommandItem {
+        id: CommandId::OpenSettingsWorkflows,
+        title: Cow::Borrowed("设置：工作流"),
+        subtitle: Cow::Borrowed("内置模板、自定义步骤与当前工作流"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "workflow",
+            "workflows",
+            "工作流",
+            "模板",
+            "步骤",
+            "提示词",
+            "预设",
+            "自动化",
+        ],
         shortcut: None,
     },
     CommandItem {
@@ -980,6 +1085,7 @@ mod tests {
     #[test]
     fn catalog_is_grouped_and_has_no_duplicate_ids() {
         let mut ids = BTreeSet::new();
+        let mut titles = BTreeSet::new();
         let mut previous: Option<CommandCategory> = None;
         let mut seen_categories = BTreeSet::new();
 
@@ -988,6 +1094,11 @@ mod tests {
                 ids.insert(command.id.clone()),
                 "命令 id 重复：{:?}",
                 command.id
+            );
+            assert!(
+                titles.insert(command.title.clone()),
+                "命令标题重复：{}",
+                command.title
             );
             assert!(!command.title.trim().is_empty());
             assert!(
@@ -1034,6 +1145,7 @@ mod tests {
             CommandId::OpenSettingsAppearance,
             CommandId::OpenSettingsChat,
             CommandId::OpenSettingsAgents,
+            CommandId::OpenSettingsWorkflows,
             CommandId::OpenSettingsNotifications,
             CommandId::OpenSettingsLayout,
             CommandId::OpenSettingsShortcuts,
@@ -1043,6 +1155,11 @@ mod tests {
             CommandId::OpenPluginHub,
             CommandId::OpenWorkbench,
             CommandId::NewWorkbenchSession,
+            CommandId::OpenOverview,
+            CommandId::OpenArtifacts,
+            CommandId::OpenRoutines,
+            CommandId::OpenUsage,
+            CommandId::OpenBot,
             CommandId::ToggleWorkbenchTerminal,
             CommandId::ToggleSidebar,
             CommandId::ThemeLight,
@@ -1056,7 +1173,7 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 24);
+        assert_eq!(COMMANDS.len(), 30);
     }
 
     #[test]
@@ -1099,6 +1216,25 @@ mod tests {
                 entry.title()
             );
         }
+        // 工作流页不在 `SettingsEntry::ALL` 里（`ALL` 固定为 10 个带命令的设置页），
+        // 但命令面板同样必须能直达「设置：工作流」。
+        let workflows = &COMMANDS[index_of(CommandId::OpenSettingsWorkflows)];
+        assert_eq!(workflows.title, "设置：工作流");
+        assert_eq!(workflows.subtitle, "内置模板、自定义步骤与当前工作流");
+        assert_eq!(workflows.category, CommandCategory::Navigation);
+        for keyword in ["workflow", "工作流", "模板", "步骤"] {
+            assert!(
+                workflows.keywords.contains(&keyword),
+                "工作流设置命令缺少关键词：{keyword}"
+            );
+        }
+        assert_eq!(
+            filter_commands("设置：工作流", &COMMANDS).first().copied(),
+            Some(index_of(CommandId::OpenSettingsWorkflows))
+        );
+        assert!(filter_commands("工作流", &COMMANDS)
+            .contains(&index_of(CommandId::OpenSettingsWorkflows)));
+
         // 两条新增命令的 id 必须真的接通（执行逻辑在 `shell/mod.rs`）。
         assert_eq!(
             COMMANDS[index_of(CommandId::OpenSettingsConfigIo)].title,
@@ -1119,6 +1255,53 @@ mod tests {
             );
         }
         assert!(filter_commands("市场", &COMMANDS).contains(&index_of(CommandId::OpenPluginHub)));
+    }
+
+    #[test]
+    fn catalog_covers_every_kettu_page() {
+        let expected = [
+            (CommandId::OpenOverview, "总览"),
+            (CommandId::OpenArtifacts, "产物"),
+            (CommandId::OpenRoutines, "定时任务"),
+            (CommandId::OpenUsage, "用量"),
+            (CommandId::OpenBot, "Bot 快捷启动"),
+        ];
+        for (id, title) in expected {
+            let command = &COMMANDS[index_of(id.clone())];
+            assert_eq!(command.title, title);
+            assert_eq!(command.category, CommandCategory::Navigation);
+            assert!(!command.title.is_ascii(), "{title} 的标题必须含中文");
+            assert!(!command.subtitle.is_ascii(), "{title} 的副标题必须含中文");
+            assert!(!command.keywords.is_empty(), "{title} 缺少搜索别名");
+            assert_eq!(
+                filter_commands(title, &COMMANDS).first().copied(),
+                Some(index_of(id)),
+                "按标题「{title}」搜索必须把该页面排在第一位"
+            );
+        }
+        // 英文别名与中文关键词都能命中对应页面。
+        assert_eq!(
+            filter_commands("overview", &COMMANDS).first().copied(),
+            Some(index_of(CommandId::OpenOverview))
+        );
+        assert_eq!(
+            filter_commands("artifacts", &COMMANDS).first().copied(),
+            Some(index_of(CommandId::OpenArtifacts))
+        );
+        assert_eq!(
+            filter_commands("routines", &COMMANDS).first().copied(),
+            Some(index_of(CommandId::OpenRoutines))
+        );
+        assert_eq!(
+            filter_commands("usage", &COMMANDS).first().copied(),
+            Some(index_of(CommandId::OpenUsage))
+        );
+        assert_eq!(
+            filter_commands("bot", &COMMANDS).first().copied(),
+            Some(index_of(CommandId::OpenBot))
+        );
+        assert!(filter_commands("定时任务", &COMMANDS).contains(&index_of(CommandId::OpenRoutines)));
+        assert!(filter_commands("用量", &COMMANDS).contains(&index_of(CommandId::OpenUsage)));
     }
 
     #[test]
@@ -1214,6 +1397,7 @@ mod tests {
             CommandId::OpenSettingsAppearance,
             CommandId::OpenSettingsChat,
             CommandId::OpenSettingsAgents,
+            CommandId::OpenSettingsWorkflows,
             CommandId::OpenSettingsNotifications,
             CommandId::OpenSettingsLayout,
             CommandId::OpenSettingsShortcuts,
@@ -1221,7 +1405,7 @@ mod tests {
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
         ];
-        // 前九位按目录顺序就是九个设置页（同分 → 稳定排序保持目录顺序）。
+        // 前十一项按目录顺序就是十一个设置页（同分 → 稳定排序保持目录顺序）。
         let expected: Vec<usize> = settings_ids.iter().map(|id| index_of(id.clone())).collect();
         assert_eq!(&matched[..expected.len()], expected.as_slice());
     }
@@ -1309,8 +1493,8 @@ mod tests {
         let matched: Vec<CommandItem> = COMMANDS.to_vec();
         // 目录从「导航」开始：第一行前有一条分类标题。
         assert_eq!(rendered_row_index(&matched, 0), 1);
-        // 导航段现在有 11 条（8 个设置页 + 插件中心 + 工作台 + 新建会话）：
-        // 外观与视图的第一条前再插一条标题。
+        // 导航段现在有 17 条（工作台 + 新建会话 + 5 个 Kettu 页面 + 11 个设置页
+        // + 插件中心）：外观与视图的第一条前再插一条标题。
         let appearance = index_of(CommandId::ToggleWorkbenchTerminal);
         assert_eq!(rendered_row_index(&matched, appearance), appearance + 2);
         assert_eq!(rendered_row_index(&matched, appearance + 1), appearance + 3);
