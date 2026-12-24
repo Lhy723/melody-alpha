@@ -270,6 +270,56 @@ fn clamp_size(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Kettu 风格工作台侧栏的导航偏好。
+///
+/// 只存纯界面状态（钉住、折叠区块、更新卡关闭、用户展示名与 Bot 列表）；
+/// 工作区 / 会话实体仍归 SQLite 工作台 store，不在这里复制一份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarNavSettings {
+    /// 侧栏是否钉住（钉住后折叠按钮不会把它收起）。
+    pub pinned: bool,
+    /// 更新提示卡是否已关闭。
+    pub update_card_dismissed: bool,
+    /// 侧栏底栏显示的本地用户名。
+    pub display_name: String,
+    /// Bot 分组是否展开。
+    pub bots_expanded: bool,
+    /// 项目 / 会话分组是否展开。
+    pub projects_expanded: bool,
+    /// 侧栏里展示的 Bot 名称列表。
+    pub bots: Vec<String>,
+}
+
+impl Default for SidebarNavSettings {
+    fn default() -> Self {
+        Self {
+            pinned: false,
+            update_card_dismissed: false,
+            display_name: "星音".to_string(),
+            bots_expanded: true,
+            projects_expanded: true,
+            bots: Vec::new(),
+        }
+    }
+}
+
+impl SidebarNavSettings {
+    /// 修正空白与重复项，保证展示名与 Bot 列表始终可读。
+    pub fn sanitize(&mut self) {
+        self.display_name = self.display_name.trim().to_string();
+        if self.display_name.is_empty() {
+            self.display_name = "星音".to_string();
+        }
+        self.bots.retain_mut(|name| {
+            *name = name.trim().to_string();
+            !name.is_empty()
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        self.bots.retain(|name| seen.insert(name.clone()));
+    }
+}
+
 /// 应用全部配置的聚合根。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -300,6 +350,9 @@ pub struct AppConfig {
     /// 原生工作台的界面形态（选中项 / 终端抽屉 / 上下文面板）。
     #[serde(default)]
     pub workbench: WorkbenchSettings,
+    /// Kettu 风格工作台侧栏的导航偏好（钉住 / 折叠 / 更新卡 / Bot 列表）。
+    #[serde(default)]
+    pub sidebar_nav: SidebarNavSettings,
     /// 不通过 MCP 暴露给 Agent 的插件 id；空表示已启用插件全部自动暴露。
     #[serde(default)]
     pub mcp_disabled_plugins: Vec<String>,
@@ -318,6 +371,7 @@ impl Default for AppConfig {
             tray: TraySettings::default(),
             plugins: PluginsSettings::default(),
             workbench: WorkbenchSettings::default(),
+            sidebar_nav: SidebarNavSettings::default(),
             mcp_disabled_plugins: Vec::new(),
         }
     }
@@ -334,6 +388,7 @@ impl AppConfig {
         self.plugins.normalize();
         self.agents.sanitize();
         self.workbench.sanitize();
+        self.sidebar_nav.sanitize();
         self.mcp_disabled_plugins
             .retain(|plugin_id| !plugin_id.trim().is_empty());
         self.mcp_disabled_plugins.sort();
