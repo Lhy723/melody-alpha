@@ -1633,6 +1633,7 @@ impl WorkbenchView {
                     message,
                 } => {
                     if session_id.is_empty() {
+                        tracing::warn!(%message, "引擎启动失败");
                         self.engine_error = Some(message);
                     } else {
                         self.on_workflow_error(&session_id, &message, cx);

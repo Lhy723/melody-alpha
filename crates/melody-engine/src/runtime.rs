@@ -192,9 +192,25 @@ async fn open_db(path: &std::path::Path) -> Result<agents_db::Db, String> {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("无法创建数据目录 `{}`：{error}", parent.display()))?;
         }
-        let db = agents_db::Db::open(&path).map_err(|error| error.to_string())?;
-        db.migrate().map_err(|error| error.to_string())?;
-        Ok(db)
+        // 启动期 UI 侧可能同时打开同一个 workbench.db 做只读查询；SQLite 的
+        // WAL/迁移在极短时间窗内可能返回 busy。短暂重试几次，避免引擎线程
+        // 因一次瞬时锁冲突直接退出、导致 Agent 目录为空。
+        let mut last_error = String::new();
+        for attempt in 0..5 {
+            match agents_db::Db::open(&path).and_then(|db| {
+                db.migrate()?;
+                Ok(db)
+            }) {
+                Ok(db) => return Ok(db),
+                Err(error) => {
+                    last_error = error.to_string();
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+        Err(last_error)
     })
     .await
     .map_err(|error| format!("数据库初始化失败：{error}"))?
