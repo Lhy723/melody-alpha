@@ -19,8 +19,7 @@ pub(super) enum HomeMode {
     /// 普通对话：首条消息直接交给 ACP 引擎。
     #[default]
     Chat,
-    /// 工作流：Kettu 里是任务编排入口；本仓库引擎侧还没接，切过去只显示说明，
-    /// 首条消息仍按对话发起。
+    /// 工作流：Kettu 里是任务编排入口；首页显示工作流发起卡，按步骤顺序执行。
     Workflow,
 }
 
@@ -75,6 +74,8 @@ pub(super) struct HomeState {
     option_morph: [u64; 3],
     /// 文件拖到首页上方：覆盖层可见（拖拽事件驱动，离开或落下即复位）。
     drop_hover: bool,
+    /// 首页工作流发起卡里选中的工作流 id（`None` 跟随配置里的上次选择）。
+    workflow_selected: Option<SharedString>,
 }
 
 impl HomeState {
@@ -89,6 +90,7 @@ impl HomeState {
             focus_pulse_seq: 0,
             option_morph: [0; 3],
             drop_hover: false,
+            workflow_selected: None,
         }
     }
 
@@ -189,6 +191,20 @@ impl HomeState {
             return false;
         }
         self.drop_hover = hover;
+        true
+    }
+
+    /// 首页工作流发起卡当前选中的工作流 id。
+    pub(super) fn workflow_selected(&self) -> Option<&str> {
+        self.workflow_selected.as_deref()
+    }
+
+    /// 选中一条工作流；真的变化时返回 `true`。
+    pub(super) fn select_workflow(&mut self, id: &str) -> bool {
+        if self.workflow_selected.as_deref() == Some(id) {
+            return false;
+        }
+        self.workflow_selected = Some(SharedString::from(id.to_string()));
         true
     }
 }
@@ -311,5 +327,19 @@ mod tests {
         assert!(!home.set_drop_hover(true), "重复设置同一状态不重绘");
         assert!(home.drop_hover());
         assert!(home.set_drop_hover(false));
+    }
+
+    #[test]
+    fn workflow_selection_reports_only_real_changes() {
+        let mut home = HomeState::new();
+        assert_eq!(home.workflow_selected(), None);
+        assert!(home.select_workflow("builtin-bugfix"));
+        assert!(
+            !home.select_workflow("builtin-bugfix"),
+            "重复选同一条不重绘"
+        );
+        assert_eq!(home.workflow_selected(), Some("builtin-bugfix"));
+        assert!(home.select_workflow("custom"));
+        assert_eq!(home.workflow_selected(), Some("custom"));
     }
 }

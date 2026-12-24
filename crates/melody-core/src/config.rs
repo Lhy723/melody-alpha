@@ -401,6 +401,316 @@ impl SidebarNavSettings {
     }
 }
 
+/// 工作流名称最大字符数。
+pub const WORKFLOW_NAME_MAX_CHARS: usize = 80;
+/// 工作流描述最大字符数。
+pub const WORKFLOW_DESCRIPTION_MAX_CHARS: usize = 2_000;
+/// 单个步骤名称最大字符数。
+pub const WORKFLOW_STEP_NAME_MAX_CHARS: usize = 80;
+/// 单个步骤提示词最大字符数。
+pub const WORKFLOW_STEP_PROMPT_MAX_CHARS: usize = 20_000;
+/// 一个工作流最多包含的步骤数。
+pub const MAX_WORKFLOW_STEPS: usize = 30;
+/// 配置里最多保存的工作流定义数。
+pub const MAX_WORKFLOW_DEFINITIONS: usize = 50;
+
+/// 工作流里的一个步骤：提示词 + 可选 Agent 预设 + 可选人工确认闸门。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowStepConfig {
+    /// 工作流内唯一 id。
+    pub id: String,
+    /// 步骤展示名。
+    pub name: String,
+    /// 发给 Agent 的提示词。
+    pub prompt: String,
+    /// 可选 Agent 预设 id；`None` 表示跟随 Composer 当前选择。
+    pub agent_preset: Option<String>,
+    /// 该步回合结束后是否暂停，等用户确认再继续下一步。
+    pub approval_gate: bool,
+}
+
+/// 一条持久化的工作流定义。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowDefinition {
+    /// 稳定 id。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+    /// 一句话说明。
+    pub description: String,
+    /// 按执行顺序排列的步骤。
+    pub steps: Vec<WorkflowStepConfig>,
+}
+
+impl WorkflowDefinition {
+    /// 步骤数。
+    pub fn step_count(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// 带人工确认闸门的步骤数。
+    pub fn approval_gate_count(&self) -> usize {
+        self.steps.iter().filter(|step| step.approval_gate).count()
+    }
+}
+
+/// 内置工作流模板：首次启动或配置缺失时自动补齐。
+pub fn builtin_workflows() -> Vec<WorkflowDefinition> {
+    vec![
+        WorkflowDefinition {
+            id: "builtin-plan-build-review".to_string(),
+            name: "方案 → 实现 → 审查".to_string(),
+            description: "先拆解需求并确认方案，再实现改动，最后审查与验证。".to_string(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "plan".to_string(),
+                    name: "需求拆解".to_string(),
+                    prompt: "阅读当前项目，把需求拆解成可执行的任务清单，列出涉及的文件、改动点与风险。先不要修改代码。".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                },
+                WorkflowStepConfig {
+                    id: "implement".to_string(),
+                    name: "实现改动".to_string(),
+                    prompt: "按上一步的任务清单实现改动，保持现有代码风格与结构，完成后说明修改了哪些文件。".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "review".to_string(),
+                    name: "审查验证".to_string(),
+                    prompt: "审查刚才的改动，检查边界条件与潜在回归，运行相关测试并汇报结果。".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+            ],
+        },
+        WorkflowDefinition {
+            id: "builtin-bugfix".to_string(),
+            name: "缺陷定位与修复".to_string(),
+            description: "复现并定位问题，修复后等待确认再验证。".to_string(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "reproduce".to_string(),
+                    name: "复现定位".to_string(),
+                    prompt: "复现问题并定位根因，说明触发条件与相关代码位置。先不要修改代码。".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "fix".to_string(),
+                    name: "修复并验证".to_string(),
+                    prompt: "根据定位结果修复缺陷，补充或更新测试，并运行相关测试确认通过。".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                },
+            ],
+        },
+        WorkflowDefinition {
+            id: "builtin-docs-sync".to_string(),
+            name: "文档同步".to_string(),
+            description: "盘点实现与文档的差异，确认后更新文档。".to_string(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "audit".to_string(),
+                    name: "盘点差异".to_string(),
+                    prompt: "对照当前实现盘点文档中过时或缺失的内容，列出需要更新的位置与建议。先不要修改文件。".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "update".to_string(),
+                    name: "更新文档".to_string(),
+                    prompt: "按盘点结果更新相关文档，保持原有语气与格式，完成后列出修改的文件。".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                },
+            ],
+        },
+    ]
+}
+
+/// 工作流设置：持久化的定义列表与上次选中的工作流。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowSettings {
+    /// 用户可编辑的工作流定义（内置模板会自动补齐）。
+    pub definitions: Vec<WorkflowDefinition>,
+    /// 上次选中的工作流 id。
+    pub selected_id: Option<String>,
+}
+
+impl Default for WorkflowSettings {
+    fn default() -> Self {
+        let definitions = builtin_workflows();
+        let selected_id = definitions.first().map(|definition| definition.id.clone());
+        Self {
+            definitions,
+            selected_id,
+        }
+    }
+}
+
+impl WorkflowSettings {
+    /// 按 id 查找工作流定义。
+    pub fn definition(&self, id: &str) -> Option<&WorkflowDefinition> {
+        self.definitions
+            .iter()
+            .find(|definition| definition.id == id)
+    }
+
+    /// 当前选中的工作流；选中项失效时回退到第一条。
+    pub fn selected(&self) -> Option<&WorkflowDefinition> {
+        self.selected_id
+            .as_deref()
+            .and_then(|id| self.definition(id))
+            .or_else(|| self.definitions.first())
+    }
+
+    /// 选中一条存在的工作流；真的变化时返回 `true`。
+    pub fn select(&mut self, id: &str) -> bool {
+        if !self
+            .definitions
+            .iter()
+            .any(|definition| definition.id == id)
+        {
+            return false;
+        }
+        if self.selected_id.as_deref() == Some(id) {
+            return false;
+        }
+        self.selected_id = Some(id.to_string());
+        true
+    }
+
+    /// 新增或覆盖一条工作流定义（按 id 匹配），随后重新 sanitize。
+    pub fn upsert(&mut self, definition: WorkflowDefinition) {
+        if let Some(existing) = self
+            .definitions
+            .iter_mut()
+            .find(|item| item.id == definition.id)
+        {
+            *existing = definition;
+        } else {
+            self.definitions.push(definition);
+        }
+        self.sanitize();
+    }
+
+    /// 删除一条自定义工作流；内置模板不可删除。
+    pub fn remove(&mut self, id: &str) -> bool {
+        if is_builtin_workflow(id) {
+            return false;
+        }
+        let before = self.definitions.len();
+        self.definitions.retain(|definition| definition.id != id);
+        let removed = self.definitions.len() != before;
+        if removed {
+            self.sanitize();
+        }
+        removed
+    }
+
+    /// 修正空白、重复项与越界长度，并补齐缺失的内置模板。
+    pub fn sanitize(&mut self) {
+        let mut cleaned: Vec<WorkflowDefinition> = Vec::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for definition in std::mem::take(&mut self.definitions) {
+            let mut definition = definition;
+            definition.id = definition.id.trim().to_string();
+            definition.name = truncate_chars(definition.name.trim(), WORKFLOW_NAME_MAX_CHARS);
+            definition.description = truncate_chars(
+                definition.description.trim(),
+                WORKFLOW_DESCRIPTION_MAX_CHARS,
+            );
+            if definition.id.is_empty() || definition.name.is_empty() {
+                continue;
+            }
+            if !seen_ids.insert(definition.id.clone()) {
+                continue;
+            }
+            let mut seen_steps = std::collections::BTreeSet::new();
+            let mut steps = Vec::new();
+            for (index, step) in definition.steps.into_iter().enumerate() {
+                let mut step = step;
+                step.id = step.id.trim().to_string();
+                if step.id.is_empty() {
+                    step.id = format!("step-{}", index + 1);
+                }
+                if !seen_steps.insert(step.id.clone()) {
+                    let mut suffix = 2usize;
+                    while !seen_steps.insert(format!("{}-{suffix}", step.id)) {
+                        suffix += 1;
+                    }
+                    step.id = format!("{}-{suffix}", step.id);
+                }
+                step.name = truncate_chars(step.name.trim(), WORKFLOW_STEP_NAME_MAX_CHARS);
+                if step.name.is_empty() {
+                    step.name = format!("步骤 {}", index + 1);
+                }
+                step.prompt = truncate_chars(step.prompt.trim(), WORKFLOW_STEP_PROMPT_MAX_CHARS);
+                if step.prompt.is_empty() {
+                    continue;
+                }
+                step.agent_preset = step
+                    .agent_preset
+                    .take()
+                    .map(|preset| preset.trim().to_string())
+                    .filter(|preset| !preset.is_empty());
+                steps.push(step);
+                if steps.len() >= MAX_WORKFLOW_STEPS {
+                    break;
+                }
+            }
+            if steps.is_empty() {
+                continue;
+            }
+            definition.steps = steps;
+            cleaned.push(definition);
+            if cleaned.len() >= MAX_WORKFLOW_DEFINITIONS {
+                break;
+            }
+        }
+        for builtin in builtin_workflows() {
+            if cleaned.len() >= MAX_WORKFLOW_DEFINITIONS {
+                break;
+            }
+            if !cleaned.iter().any(|definition| definition.id == builtin.id) {
+                cleaned.push(builtin);
+            }
+        }
+        self.definitions = cleaned;
+        let selected_valid = self.selected_id.as_deref().is_some_and(|id| {
+            self.definitions
+                .iter()
+                .any(|definition| definition.id == id)
+        });
+        if !selected_valid {
+            self.selected_id = self
+                .definitions
+                .first()
+                .map(|definition| definition.id.clone());
+        }
+    }
+}
+
+/// 是否是内置工作流模板 id。
+pub fn is_builtin_workflow(id: &str) -> bool {
+    builtin_workflows()
+        .iter()
+        .any(|definition| definition.id == id)
+}
+
+/// 按字符数截断，避免切到多字节字符中间。
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    value.chars().take(max_chars).collect()
+}
+
 /// 应用全部配置的聚合根。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -437,6 +747,9 @@ pub struct AppConfig {
     /// 不通过 MCP 暴露给 Agent 的插件 id；空表示已启用插件全部自动暴露。
     #[serde(default)]
     pub mcp_disabled_plugins: Vec<String>,
+    /// 工作流定义与上次选中项（内置模板 + 用户可编辑步骤）。
+    #[serde(default)]
+    pub workflows: WorkflowSettings,
 }
 
 impl Default for AppConfig {
@@ -454,6 +767,7 @@ impl Default for AppConfig {
             workbench: WorkbenchSettings::default(),
             sidebar_nav: SidebarNavSettings::default(),
             mcp_disabled_plugins: Vec::new(),
+            workflows: WorkflowSettings::default(),
         }
     }
 }
@@ -470,6 +784,7 @@ impl AppConfig {
         self.agents.sanitize();
         self.workbench.sanitize();
         self.sidebar_nav.sanitize();
+        self.workflows.sanitize();
         self.mcp_disabled_plugins
             .retain(|plugin_id| !plugin_id.trim().is_empty());
         self.mcp_disabled_plugins.sort();
@@ -1009,5 +1324,195 @@ mod tests {
         assert_eq!(loaded.sidebar_nav.bots, vec!["Bot 1".to_string()]);
         assert_eq!(loaded.sidebar_nav.bot_agent_preset("Bot 1"), "codex");
         Ok(())
+    }
+
+    #[test]
+    fn workflow_settings_default_to_builtin_templates() {
+        let workflows = WorkflowSettings::default();
+        assert_eq!(workflows.definitions, builtin_workflows());
+        assert!(!workflows.definitions.is_empty());
+        assert_eq!(
+            workflows.selected_id.as_deref(),
+            workflows.definitions.first().map(|d| d.id.as_str())
+        );
+        let Some(selected) = workflows.selected() else {
+            panic!("默认选中第一条内置模板");
+        };
+        assert!(selected.step_count() >= 2);
+        assert!(selected.approval_gate_count() >= 1);
+        assert!(selected.steps.iter().all(|step| !step.prompt.is_empty()));
+    }
+
+    #[test]
+    fn workflow_settings_sanitize_trims_dedupes_and_restores_builtins() -> TestResult {
+        let mut workflows = WorkflowSettings {
+            definitions: vec![
+                WorkflowDefinition {
+                    id: "  custom  ".to_string(),
+                    name: "  自定义流程  ".to_string(),
+                    description: "  说明  ".to_string(),
+                    steps: vec![
+                        WorkflowStepConfig {
+                            id: "  ".to_string(),
+                            name: "  ".to_string(),
+                            prompt: "  第一步  ".to_string(),
+                            agent_preset: Some("  codex  ".to_string()),
+                            approval_gate: true,
+                        },
+                        WorkflowStepConfig {
+                            id: "step-1".to_string(),
+                            name: "重复 id".to_string(),
+                            prompt: "第二步".to_string(),
+                            agent_preset: Some("   ".to_string()),
+                            approval_gate: false,
+                        },
+                        WorkflowStepConfig {
+                            id: "empty".to_string(),
+                            name: "空提示".to_string(),
+                            prompt: "   ".to_string(),
+                            agent_preset: None,
+                            approval_gate: false,
+                        },
+                    ],
+                },
+                WorkflowDefinition {
+                    id: "custom".to_string(),
+                    name: "重复定义".to_string(),
+                    description: String::new(),
+                    steps: vec![WorkflowStepConfig {
+                        id: "a".to_string(),
+                        name: "A".to_string(),
+                        prompt: "A".to_string(),
+                        agent_preset: None,
+                        approval_gate: false,
+                    }],
+                },
+                WorkflowDefinition {
+                    id: "no-steps".to_string(),
+                    name: "没有步骤".to_string(),
+                    description: String::new(),
+                    steps: Vec::new(),
+                },
+            ],
+            selected_id: Some("missing".to_string()),
+        };
+        workflows.sanitize();
+
+        let Some(custom) = workflows.definition("custom") else {
+            panic!("自定义流程保留");
+        };
+        assert_eq!(custom.name, "自定义流程");
+        assert_eq!(custom.description, "说明");
+        assert_eq!(custom.steps.len(), 2, "空提示步骤应被丢弃");
+        assert_eq!(custom.steps[0].id, "step-1");
+        assert_eq!(custom.steps[0].name, "步骤 1");
+        assert_eq!(custom.steps[0].agent_preset.as_deref(), Some("codex"));
+        assert!(custom.steps[0].approval_gate);
+        assert_ne!(custom.steps[1].id, "step-1", "重复步骤 id 应去重");
+        assert_eq!(custom.steps[1].agent_preset, None);
+        assert!(workflows.definition("no-steps").is_none());
+        assert_eq!(
+            workflows
+                .definitions
+                .iter()
+                .filter(|d| d.id == "custom")
+                .count(),
+            1
+        );
+        for builtin in builtin_workflows() {
+            assert!(
+                workflows.definition(&builtin.id).is_some(),
+                "缺失的内置模板 {} 应自动补齐",
+                builtin.id
+            );
+        }
+        assert_eq!(
+            workflows.selected_id.as_deref(),
+            workflows.definitions.first().map(|d| d.id.as_str()),
+            "失效的选中项回退到第一条"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_settings_upsert_select_remove_and_persist() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let mut config = AppConfig::default();
+        let builtin_id = config.workflows.definitions[0].id.clone();
+        let second_builtin = config.workflows.definitions[1].id.clone();
+        assert!(!config.workflows.remove(&builtin_id), "内置模板不可删除");
+        assert!(config.workflows.select(&second_builtin));
+        assert!(
+            !config.workflows.select(&second_builtin),
+            "重复选同一条不变化"
+        );
+
+        let custom = WorkflowDefinition {
+            id: "custom-flow".to_string(),
+            name: "自定义".to_string(),
+            description: "测试".to_string(),
+            steps: vec![WorkflowStepConfig {
+                id: "only".to_string(),
+                name: "唯一一步".to_string(),
+                prompt: "做一件事".to_string(),
+                agent_preset: Some("claude-code".to_string()),
+                approval_gate: true,
+            }],
+        };
+        config.workflows.upsert(custom.clone());
+        assert!(config.workflows.select("custom-flow"));
+        assert!(!config.workflows.select("missing"));
+        store.save(&config)?;
+
+        let loaded = store.read()?;
+        let Some(saved) = loaded.workflows.definition("custom-flow") else {
+            panic!("自定义工作流应持久化");
+        };
+        assert_eq!(saved, &custom);
+        assert_eq!(loaded.workflows.selected_id.as_deref(), Some("custom-flow"));
+        assert!(loaded.workflows.definition(&builtin_id).is_some());
+
+        // 旧配置没有 workflows 字段：回退到内置模板。
+        fs::write(store.config_path(), br#"{"layout":{"sidebar_width":240}}"#)?;
+        let legacy = store.read()?;
+        assert_eq!(legacy.workflows, WorkflowSettings::default());
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_settings_truncate_overlong_text() {
+        let mut workflows = WorkflowSettings {
+            definitions: vec![WorkflowDefinition {
+                id: "long".to_string(),
+                name: "名".repeat(WORKFLOW_NAME_MAX_CHARS + 10),
+                description: "描".repeat(WORKFLOW_DESCRIPTION_MAX_CHARS + 10),
+                steps: vec![WorkflowStepConfig {
+                    id: "s".to_string(),
+                    name: "步".repeat(WORKFLOW_STEP_NAME_MAX_CHARS + 10),
+                    prompt: "提".repeat(WORKFLOW_STEP_PROMPT_MAX_CHARS + 10),
+                    agent_preset: None,
+                    approval_gate: false,
+                }],
+            }],
+            selected_id: None,
+        };
+        workflows.sanitize();
+        let Some(definition) = workflows.definition("long") else {
+            panic!("定义保留");
+        };
+        assert_eq!(definition.name.chars().count(), WORKFLOW_NAME_MAX_CHARS);
+        assert_eq!(
+            definition.description.chars().count(),
+            WORKFLOW_DESCRIPTION_MAX_CHARS
+        );
+        assert_eq!(
+            definition.steps[0].name.chars().count(),
+            WORKFLOW_STEP_NAME_MAX_CHARS
+        );
+        assert_eq!(
+            definition.steps[0].prompt.chars().count(),
+            WORKFLOW_STEP_PROMPT_MAX_CHARS
+        );
     }
 }
