@@ -1896,6 +1896,9 @@ impl ShellView {
             CommandId::OpenSettingsAgents => {
                 self.open_settings_entry(SettingsEntry::Agents, cx);
             }
+            CommandId::OpenSettingsMcpServers => {
+                self.open_settings_entry(SettingsEntry::McpServers, cx);
+            }
             CommandId::OpenSettingsWorkflows => {
                 self.open_settings_entry(SettingsEntry::Workflows, cx);
             }
