@@ -83,6 +83,9 @@ pub struct SplitPaneState {
     ratio: f32,
     /// `(按下时的指针 X, 按下时的比例)`，窗口坐标。
     drag_origin: Option<(f32, f32)>,
+    /// 是否已经越过拖拽阈值并收到过 `drag_to`：用于区分「按下后尚未开始拖拽」
+    /// 与「拖拽已结束但松手事件丢失」，避免按下后的重绘清掉拖拽起点。
+    drag_started: bool,
 }
 
 impl Default for SplitPaneState {
@@ -97,6 +100,7 @@ impl SplitPaneState {
             open: false,
             ratio: SPLIT_RATIO_DEFAULT,
             drag_origin: None,
+            drag_started: false,
         }
     }
 
@@ -112,6 +116,11 @@ impl SplitPaneState {
         self.drag_origin.is_some()
     }
 
+    /// 拖拽是否已经真正开始（收到过 `drag_to`）。
+    pub fn drag_started(&self) -> bool {
+        self.drag_started
+    }
+
     pub fn open(&mut self) {
         self.open = true;
     }
@@ -119,6 +128,7 @@ impl SplitPaneState {
     pub fn close(&mut self) {
         self.open = false;
         self.drag_origin = None;
+        self.drag_started = false;
     }
 
     /// 切换开关，返回切换后的状态。
@@ -134,6 +144,7 @@ impl SplitPaneState {
     /// 分隔条按下：记录拖拽起点。
     pub fn begin_drag(&mut self, pointer_x: f32) {
         self.drag_origin = Some((pointer_x, self.ratio));
+        self.drag_started = false;
     }
 
     /// 分隔条拖拽：按容器宽度换算新比例，返回比例是否真的变了。
@@ -141,6 +152,7 @@ impl SplitPaneState {
         let Some((start_x, start_ratio)) = self.drag_origin else {
             return false;
         };
+        self.drag_started = true;
         let next = ratio_for_extent(
             ratio_for_drag(start_ratio, pointer_x - start_x, extent),
             extent,
@@ -154,6 +166,7 @@ impl SplitPaneState {
 
     pub fn end_drag(&mut self) {
         self.drag_origin = None;
+        self.drag_started = false;
     }
 }
 
@@ -187,10 +200,12 @@ pub fn render_split_pane(
     let measure_extent = Rc::clone(&extent);
     let measure = div().absolute().top_0().left_0().size_full().child(canvas(
         move |bounds: Bounds<Pixels>, _window, _cx| bounds,
-        move |_bounds: Bounds<Pixels>, bounds, _window, _cx| {
+        move |_bounds: Bounds<Pixels>, bounds, window, _cx| {
             let width = f32::from(bounds.size.width);
             if (measure_extent.get() - width).abs() > 0.5 {
                 measure_extent.set(width);
+                // 测量值变了：请求下一帧重绘，让 ratio_for_extent 的钳制跟上新宽度。
+                window.request_animation_frame();
             }
         },
     ));
@@ -258,19 +273,19 @@ pub fn render_split_pane(
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::{
-        div, px, size, Context, InteractiveElement as _, IntoElement, Modifiers, Render,
-        TestAppContext, Window,
+        div, point, px, size, Context, DragMoveEvent, InteractiveElement as _, IntoElement,
+        Modifiers, MouseButton, ParentElement as _, Render, Styled as _, TestAppContext, Window,
     };
 
     use super::{
-        clamp_ratio, ratio_for_drag, ratio_for_extent, render_split_pane, SplitPaneState,
-        SPLIT_DIVIDER_WIDTH, SPLIT_MIN_PANE_WIDTH, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX,
-        SPLIT_RATIO_MIN,
+        clamp_ratio, ratio_for_drag, ratio_for_extent, render_split_pane, SplitDividerDragHandle,
+        SplitPaneState, SPLIT_DIVIDER_WIDTH, SPLIT_MIN_PANE_WIDTH, SPLIT_RATIO_DEFAULT,
+        SPLIT_RATIO_MAX, SPLIT_RATIO_MIN,
     };
 
     #[test]
@@ -335,13 +350,33 @@ mod tests {
         assert!(!state.drag_to(400.0, 1000.0), "未按下时拖拽应被忽略");
         state.begin_drag(200.0);
         assert!(state.is_dragging());
+        assert!(!state.drag_started(), "按下后尚未越过拖拽阈值");
         assert!(state.drag_to(300.0, 1000.0));
+        assert!(state.drag_started());
         assert!((state.ratio() - 0.6).abs() < 1e-5);
         // 同一像素内的重复移动不触发重绘。
         assert!(!state.drag_to(300.0, 1000.0));
         state.end_drag();
         assert!(!state.is_dragging());
+        assert!(!state.drag_started());
         assert!(!state.drag_to(400.0, 1000.0));
+    }
+
+    #[test]
+    fn drag_origin_survives_until_drag_move_or_end() {
+        let mut state = SplitPaneState::new();
+        state.open();
+        state.begin_drag(100.0);
+        // 按下后、越过阈值前的重绘不能清掉起点：drag_started 仍为 false。
+        assert!(state.is_dragging());
+        assert!(!state.drag_started());
+        // 真正开始拖拽后才标记 drag_started，供渲染期兜底清理使用。
+        assert!(state.drag_to(150.0, 1000.0));
+        assert!(state.drag_started());
+        assert!((state.ratio() - 0.55).abs() < 1e-5);
+        state.end_drag();
+        assert!(!state.is_dragging());
+        assert!(!state.drag_started());
     }
 
     #[test]
@@ -353,6 +388,7 @@ mod tests {
         state.close();
         assert!(!state.is_open());
         assert!(!state.is_dragging());
+        assert!(!state.drag_started());
     }
 
     struct SplitHarness {
@@ -411,6 +447,131 @@ mod tests {
             "extent {}",
             extent.get()
         );
+        // 首次测量宽度变化应请求下一帧重绘，让 ratio_for_extent 的钳制跟上新宽度。
+        let scheduled = cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert!(scheduled >= 1, "首次测量宽度变化应请求重绘");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let scheduled_again = cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert_eq!(scheduled_again, 0, "宽度未变不应重复请求重绘");
+    }
+
+    struct SplitDragHarness {
+        state: Rc<RefCell<SplitPaneState>>,
+        extent: Rc<Cell<f32>>,
+    }
+
+    impl Render for SplitDragHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let accent = cx.theme().primary;
+            let border = cx.theme().border;
+            let (ratio, dragging) = {
+                let state = self.state.borrow();
+                (state.ratio(), state.is_dragging())
+            };
+            let begin_state = Rc::clone(&self.state);
+            let move_state = Rc::clone(&self.state);
+            let move_extent = Rc::clone(&self.extent);
+            let up_state = Rc::clone(&self.state);
+            let out_state = Rc::clone(&self.state);
+            let extent = Rc::clone(&self.extent);
+            div()
+                .size_full()
+                .on_drag_move(
+                    move |event: &DragMoveEvent<SplitDividerDragHandle>, window, _cx| {
+                        let changed = move_state
+                            .borrow_mut()
+                            .drag_to(event.event.position.x.as_f32(), move_extent.get());
+                        if changed {
+                            window.refresh();
+                        }
+                    },
+                )
+                .on_mouse_up(MouseButton::Left, move |_, window, _| {
+                    up_state.borrow_mut().end_drag();
+                    window.refresh();
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+                    out_state.borrow_mut().end_drag();
+                    window.refresh();
+                })
+                .child(render_split_pane(
+                    div().id("test-primary").into_any_element(),
+                    div().id("test-secondary").into_any_element(),
+                    ratio,
+                    dragging,
+                    extent,
+                    accent,
+                    border,
+                    move |event, _window, _cx| {
+                        begin_state
+                            .borrow_mut()
+                            .begin_drag(event.position.x.as_f32());
+                    },
+                ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn divider_drag_survives_mouse_down_repaint_and_resizes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let state = Rc::new(RefCell::new(SplitPaneState::new()));
+        state.borrow_mut().open();
+        let extent = Rc::new(Cell::new(0.0));
+        let (_harness, cx) = cx.add_window_view(|_window, _cx| SplitDragHarness {
+            state: Rc::clone(&state),
+            extent: Rc::clone(&extent),
+        });
+        cx.simulate_resize(size(px(1000.0), px(600.0)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let divider = cx.debug_bounds("wb-split-divider").expect("分隔条");
+        let start = divider.center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        // 按下后的重绘：旧实现会在 !has_active_drag() 时清掉拖拽起点。
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(state.borrow().is_dragging(), "按下后重绘不应清掉拖拽起点");
+        // 第一次移动越过 2px 阈值启动拖拽，第二次移动触发 on_drag_move。
+        cx.simulate_mouse_move(
+            start + point(px(10.0), px(0.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_mouse_move(
+            start + point(px(100.0), px(0.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let ratio = state.borrow().ratio();
+        assert!(
+            (ratio - 0.6).abs() < 0.02,
+            "拖拽后比例应约为 0.6，实际 {ratio}"
+        );
+        let primary = cx.debug_bounds("wb-split-primary").expect("主窗格");
+        assert!(
+            (primary.size.width - px(600.0)).abs() <= px(2.0),
+            "主窗格宽度应跟随比例：{:?}",
+            primary
+        );
+        cx.simulate_mouse_up(
+            start + point(px(100.0), px(0.0)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!state.borrow().is_dragging(), "松手后应结束拖拽");
     }
 
     #[gpui_kit::test]

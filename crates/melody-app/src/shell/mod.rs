@@ -947,17 +947,19 @@ impl ShellView {
     }
 
     /// 分屏分隔条按下：记录拖拽起点。
+    ///
+    /// 这里不调用 `cx.notify()`：GPUI 要等指针移动超过 2px 才把拖拽标记为 active，
+    /// 按下后的重绘若在阈值前发生，不能把刚记下的起点清掉。
     fn begin_split_drag(
         &mut self,
         event: &MouseDownEvent,
         _window: &mut Window,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         if !self.workbench_split.is_open() {
             return;
         }
         self.workbench_split.begin_drag(event.position.x.as_f32());
-        cx.notify();
     }
 
     /// 分屏分隔条拖拽：按容器宽度换算比例。
@@ -972,6 +974,19 @@ impl ShellView {
             .workbench_split
             .drag_to(event.event.position.x.as_f32(), extent)
         {
+            cx.notify();
+        }
+    }
+
+    /// 松手（含在窗口外松手）：结束分屏拖拽，清掉起点与高亮。
+    fn end_split_drag(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workbench_split.is_dragging() {
+            self.workbench_split.end_drag();
             cx.notify();
         }
     }
@@ -2314,7 +2329,7 @@ impl Render for ShellView {
         // 每帧一次、队列为空时是空操作，不引入定时器。
         self.plugin_center
             .update(cx, |center, cx| center.flush_closed_windows(cx));
-        if !cx.has_active_drag() {
+        if self.workbench_split.drag_started() && !cx.has_active_drag() {
             self.workbench_split.end_drag();
         }
         let (appearance, stored_collapsed, configured_width) = {
@@ -2738,6 +2753,8 @@ impl Render for ShellView {
             .on_action(cx.listener(Self::on_save_workbench_file_action))
             .on_drag_move(cx.listener(Self::drag_sidebar))
             .on_drag_move(cx.listener(Self::drag_split_divider))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_split_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_split_drag))
             // 插件图标拖拽排序：根容器先清空上一帧的插入位置，槽位监听再按
             // 命中重设（捕获阶段从根到叶，顺序有保证）。
             .on_drag_move(cx.listener(Self::on_rail_drag_move))

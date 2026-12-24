@@ -3660,7 +3660,7 @@ impl WorkbenchView {
                 "wb-harness-toggle",
             )
         };
-        let split_control = self.render_split_control(&weak);
+        let split_control = self.render_split_control();
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
@@ -3715,9 +3715,11 @@ impl WorkbenchView {
     }
 
     /// 顶栏分屏控制：主窗格是分屏开关，紧凑窗格是关闭分屏。
-    fn render_split_control(&self, weak: &WeakEntity<Self>) -> AnyElement {
+    ///
+    /// 回调直接以 `&mut App` 调用，不再包一层 `weak.update`：壳层的处理器会
+    /// 更新同一个 `WorkbenchView`（同步分屏选中态 / 释放次窗格），嵌套租借会 panic。
+    fn render_split_control(&self) -> AnyElement {
         if self.compact {
-            let weak = weak.clone();
             let close = self.split_close.clone();
             return probe(
                 Button::new("wb-header-split-close")
@@ -3726,18 +3728,14 @@ impl WorkbenchView {
                     .tooltip("关闭分屏")
                     .icon(Icon::new(IconName::X).size_4())
                     .on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |_, cx| {
-                            if let Some(handler) = close.clone() {
-                                handler(window, cx);
-                            }
-                            cx.notify();
-                        });
+                        if let Some(handler) = close.clone() {
+                            handler(window, cx);
+                        }
                     }),
                 "wb-header-split-close",
             )
             .into_any_element();
         }
-        let weak = weak.clone();
         let open = self.split_open;
         let toggle = self.split_toggle.clone();
         probe(
@@ -3748,12 +3746,9 @@ impl WorkbenchView {
                 .tooltip(if open { "关闭分屏" } else { "分屏" })
                 .icon(Icon::new(IconName::Split).size_4())
                 .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |_, cx| {
-                        if let Some(handler) = toggle.clone() {
-                            handler(window, cx);
-                        }
-                        cx.notify();
-                    });
+                    if let Some(handler) = toggle.clone() {
+                        handler(window, cx);
+                    }
                 }),
             "wb-header-split",
         )
@@ -11922,6 +11917,41 @@ mod layout_tests {
         assert!(clicked.get(), "点击分屏开关应触发壳层回调");
     }
 
+    /// 回归：壳层处理器会更新同一个 `WorkbenchView`（同步分屏选中态）。
+    /// 按钮的 `on_click` 不能再包一层 `weak.update`，否则嵌套租借会 panic。
+    #[gpui_kit::test]
+    fn primary_split_toggle_handler_can_update_the_same_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        let target = view.clone();
+        view.update(cx, |view, _| {
+            view.set_split_toggle(Rc::new(move |_window, cx| {
+                target.update(cx, |view, cx| {
+                    view.set_split_open(true);
+                    cx.notify();
+                });
+            }));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let toggle = cx
+            .debug_bounds("wb-header-split")
+            .expect("主窗格顶栏应有分屏开关");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        assert!(
+            view.read_with(cx, |view, _| view.split_open),
+            "分屏开关回调应能更新同一个 WorkbenchView"
+        );
+    }
+
     #[gpui_kit::test]
     fn compact_workbench_hides_sidebar_and_closes_split(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -11932,10 +11962,14 @@ mod layout_tests {
         let (view, view_cx) = cx
             .add_window_view(|window, cx| WorkbenchView::new_compact(app_state, None, window, cx));
         view_cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
-        let closed = Rc::new(Cell::new(false));
-        let flag = Rc::clone(&closed);
+        let target = view.clone();
         view.update(view_cx, |view, _| {
-            view.set_split_close(Rc::new(move |_, _| flag.set(true)));
+            view.set_split_close(Rc::new(move |_window, cx| {
+                target.update(cx, |view, cx| {
+                    view.set_split_open(true);
+                    cx.notify();
+                });
+            }));
         });
         view_cx.run_until_parked();
         view_cx.update(|window, cx| {
@@ -11949,7 +11983,10 @@ mod layout_tests {
             .debug_bounds("wb-header-split-close")
             .expect("紧凑窗格顶栏应有闭合分屏按钮");
         view_cx.simulate_click(close.center(), Modifiers::default());
-        assert!(closed.get(), "点击关闭分屏应触发壳层回调");
+        assert!(
+            view.read_with(view_cx, |view, _| view.split_open),
+            "关闭分屏回调应能更新同一个 WorkbenchView"
+        );
 
         // 紧凑窗格的侧栏体不渲染工作区 / 会话树。
         let (_sidebar, sidebar_cx) =
