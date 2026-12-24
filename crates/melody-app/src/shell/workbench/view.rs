@@ -970,6 +970,52 @@ impl WorkbenchView {
         self.create_session(&workspace_id, cx);
     }
 
+    /// 当前是否有一个真实存在的活动工作区（可以新开会话）。
+    pub(crate) fn has_active_workspace(&self) -> bool {
+        self.active_node().is_some()
+    }
+
+    /// 当前能否真正启动会话：有活动工作区且引擎已接上。
+    pub(crate) fn can_launch_session(&self) -> bool {
+        self.has_active_workspace() && self.engine.borrow().is_some()
+    }
+
+    /// 用指定 Agent 预设新建草稿会话，把提示词填进 Composer 并通过 `send_prompt` 发送。
+    ///
+    /// 返回 `true` 表示提示词已交给引擎（或提示词为空、只开了新会话）；
+    /// 没有活动工作区或引擎不可用时返回 `false`，不假装发送成功。
+    pub(crate) fn launch_session_with_agent_and_prompt(
+        &mut self,
+        agent_preset: &str,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.has_active_workspace() || self.engine.borrow().is_none() {
+            return false;
+        }
+        let mut settings = self.app_state.read(cx).workbench().clone();
+        settings.composer_agent_id = Some(agent_preset.to_string());
+        self.app_state
+            .update(cx, |state, cx| state.set_workbench(settings, cx));
+        self.new_session_in_active_workspace(cx);
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            cx.notify();
+            return true;
+        }
+        let composer = self.composer_state(cx);
+        composer.update(cx, |state, cx| {
+            state.set_value(prompt.to_string(), window, cx)
+        });
+        self.send_prompt(window, cx);
+        let sent = self.composer_state(cx).read(cx).value().is_empty();
+        if !sent {
+            cx.notify();
+        }
+        sent
+    }
+
     fn start_rename(
         &mut self,
         session_id: &str,
@@ -7654,6 +7700,86 @@ mod layout_tests {
             assert!(view.active_session.is_some(), "点新建后应有当前会话");
             assert!(view.draft_session.is_some(), "当前会话应是草稿");
         });
+    }
+
+    /// Bot / 定时任务共用的启动入口：设置 Agent 预设、新建草稿、填 Composer 并发送。
+    #[gpui_kit::test]
+    fn launch_session_with_agent_and_prompt_sets_preset_and_sends(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) = cx
+            .add_window_view(|window, cx| WorkbenchView::new(app_state.clone(), None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        // 没有活动工作区：不创建会话，也不假装发送成功。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(!view.launch_session_with_agent_and_prompt(
+                    "bot-test-agent",
+                    "开场提示词",
+                    window,
+                    cx,
+                ));
+                assert!(view.active_session.is_none());
+            });
+        });
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.select_workspace(workspace.id.clone(), cx);
+        });
+
+        let launched = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.launch_session_with_agent_and_prompt(
+                    "bot-test-agent",
+                    "  整理今天的改动  ",
+                    window,
+                    cx,
+                )
+            })
+        });
+        assert!(launched, "有工作区时应成功启动并发送");
+
+        let session_id = view
+            .read_with(cx, |view, _| view.active_session.clone())
+            .expect("启动后应有活动会话");
+        view.read_with(cx, |view, cx| {
+            let chat = view.chats.get(&session_id).expect("会话已入表");
+            assert!(
+                chat.blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::User { text } if text == "整理今天的改动")),
+                "开场提示词应进入对话流"
+            );
+            assert_eq!(chat.status, SessionStatus::Running);
+            assert!(
+                view.composer_state(cx).read(cx).value().is_empty(),
+                "发送后 Composer 应清空"
+            );
+        });
+        assert_eq!(
+            app_state.read_with(cx, |state, _| {
+                state.workbench().composer_agent_id.clone()
+            }),
+            Some("bot-test-agent".to_string()),
+            "应把 Bot 的 Agent 预设写进 Composer 偏好"
+        );
+        let node = view.update(cx, |view, _| {
+            view.store.as_ref().expect("store").list().expect("列表")[0].clone()
+        });
+        assert_eq!(node.sessions.len(), 1, "发送后草稿会话应落库");
     }
 
     /// 重启后配置里记着的草稿 id 不在库里：按原 id 重建草稿，页面保持

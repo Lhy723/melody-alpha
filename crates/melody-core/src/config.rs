@@ -276,6 +276,9 @@ fn clamp_size(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 /// Agent 时同样回退到它），因此即使本机还没装这个 Agent，配置也保持可读。
 pub const DEFAULT_BOT_AGENT_PRESET: &str = "claude-code";
 
+/// Bot 开场提示词最大字符数。
+pub const BOT_STARTER_PROMPT_MAX_CHARS: usize = 20_000;
+
 /// Kettu 风格工作台侧栏的导航偏好。
 ///
 /// 只存纯界面状态（钉住、折叠区块、更新卡关闭、用户展示名与 Bot 列表）；
@@ -302,6 +305,12 @@ pub struct SidebarNavSettings {
     /// [`Self::sanitize`] 再按名称列表补齐默认预设，因此历史配置可以无损升级。
     #[serde(default)]
     pub bot_agent_presets: BTreeMap<String, String>,
+    /// Bot 名称 → 开始会话时自动发送的开场提示词。
+    ///
+    /// 旧版 `config.json` 没有这个字段：`serde(default)` 先给出空表，
+    /// 历史配置可以无损升级；空提示词不落盘。
+    #[serde(default)]
+    pub bot_starter_prompts: BTreeMap<String, String>,
 }
 
 impl Default for SidebarNavSettings {
@@ -314,6 +323,7 @@ impl Default for SidebarNavSettings {
             projects_expanded: true,
             bots: Vec::new(),
             bot_agent_presets: BTreeMap::new(),
+            bot_starter_prompts: BTreeMap::new(),
         }
     }
 }
@@ -332,6 +342,7 @@ impl SidebarNavSettings {
         let mut seen = std::collections::BTreeSet::new();
         self.bots.retain(|name| seen.insert(name.clone()));
         self.sanitize_bot_presets();
+        self.sanitize_bot_prompts();
     }
 
     /// 某个 Bot 的 Agent 预设；缺失（旧配置 / 刚新建）时回退到默认预设。
@@ -340,6 +351,29 @@ impl SidebarNavSettings {
             .get(name)
             .map(String::as_str)
             .unwrap_or(DEFAULT_BOT_AGENT_PRESET)
+    }
+
+    /// 某个 Bot 的开场提示词；未设置时返回空串。
+    pub fn bot_starter_prompt(&self, name: &str) -> &str {
+        self.bot_starter_prompts
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// 记录某个 Bot 的开场提示词；空白值表示清空。
+    ///
+    /// 不在名称列表里的 Bot 不会留下孤儿提示词；超长内容按字符截断。
+    pub fn set_bot_starter_prompt(&mut self, name: &str, prompt: &str) {
+        if !self.bots.iter().any(|bot| bot == name) {
+            return;
+        }
+        let prompt = truncate_chars(prompt.trim(), BOT_STARTER_PROMPT_MAX_CHARS);
+        if prompt.is_empty() {
+            self.bot_starter_prompts.remove(name);
+        } else {
+            self.bot_starter_prompts.insert(name.to_string(), prompt);
+        }
     }
 
     /// 记录某个 Bot 的 Agent 预设。
@@ -375,10 +409,11 @@ impl SidebarNavSettings {
         name
     }
 
-    /// 删除一个 Bot 及其 Agent 预设。
+    /// 删除一个 Bot 及其 Agent 预设与开场提示词。
     pub fn remove_bot(&mut self, name: &str) {
         self.bots.retain(|bot| bot != name);
         self.bot_agent_presets.remove(name);
+        self.bot_starter_prompts.remove(name);
     }
 
     /// 预设表与名称列表双向对齐：空白项丢弃、孤儿项清掉、缺省项补默认预设。
@@ -398,6 +433,20 @@ impl SidebarNavSettings {
                 .or_insert_with(|| DEFAULT_BOT_AGENT_PRESET.to_string());
         }
         self.bot_agent_presets = presets;
+    }
+
+    /// 开场提示词表与名称列表对齐：空白项丢弃、孤儿项清掉、超长截断。
+    fn sanitize_bot_prompts(&mut self) {
+        let mut prompts = BTreeMap::new();
+        for (name, prompt) in std::mem::take(&mut self.bot_starter_prompts) {
+            let name = name.trim().to_string();
+            let prompt = truncate_chars(prompt.trim(), BOT_STARTER_PROMPT_MAX_CHARS);
+            if !name.is_empty() && !prompt.is_empty() {
+                prompts.insert(name, prompt);
+            }
+        }
+        prompts.retain(|name, _| self.bots.iter().any(|bot| bot == name));
+        self.bot_starter_prompts = prompts;
     }
 }
 
@@ -1323,6 +1372,66 @@ mod tests {
         let loaded = store.read()?;
         assert_eq!(loaded.sidebar_nav.bots, vec!["Bot 1".to_string()]);
         assert_eq!(loaded.sidebar_nav.bot_agent_preset("Bot 1"), "codex");
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_nav_bot_starter_prompts_migrate_and_sanitize() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+
+        // 旧版只写 Bot 名称列表：没有开场提示词字段也必须能载入，默认空串。
+        fs::write(
+            store.config_path(),
+            br#"{"sidebar_nav":{"bots":["Bot 1","Bot 2"]}}"#,
+        )?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.sidebar_nav.bot_starter_prompt("Bot 1"), "");
+        assert!(loaded.sidebar_nav.bot_starter_prompts.is_empty());
+
+        // 脏数据：首尾空白、孤儿 Bot、空提示词、超长内容都要被清理。
+        let long = "长".repeat(BOT_STARTER_PROMPT_MAX_CHARS + 10);
+        fs::write(
+            store.config_path(),
+            format!(
+                r#"{{"sidebar_nav":{{"bots":["Bot 1"],"bot_starter_prompts":{{" Bot 1 ":"{long}","Ghost":"幽灵","Bot 2":"   "}}}}}}"#
+            ),
+        )?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.sidebar_nav.bot_starter_prompts.len(), 1);
+        assert_eq!(
+            loaded
+                .sidebar_nav
+                .bot_starter_prompt("Bot 1")
+                .chars()
+                .count(),
+            BOT_STARTER_PROMPT_MAX_CHARS
+        );
+
+        // 写入 / 清空 / 孤儿忽略 / 删除 Bot 连带清理。
+        let mut nav = SidebarNavSettings::default();
+        nav.add_bot();
+        nav.set_bot_starter_prompt("Bot 1", "  先读 README 再总结  ");
+        assert_eq!(nav.bot_starter_prompt("Bot 1"), "先读 README 再总结");
+        nav.set_bot_starter_prompt("Ghost", "不该留下");
+        assert!(!nav.bot_starter_prompts.contains_key("Ghost"));
+        nav.set_bot_starter_prompt("Bot 1", "   ");
+        assert_eq!(nav.bot_starter_prompt("Bot 1"), "");
+        assert!(nav.bot_starter_prompts.is_empty());
+
+        nav.set_bot_starter_prompt("Bot 1", "开场白");
+        nav.remove_bot("Bot 1");
+        assert!(nav.bot_starter_prompts.is_empty());
+
+        // 保存后再读回：开场提示词随配置一起持久化。
+        let mut config = AppConfig::default();
+        config.sidebar_nav.bots = vec!["Bot 1".to_string()];
+        config
+            .sidebar_nav
+            .set_bot_starter_prompt("Bot 1", "总结今天");
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.sidebar_nav.bot_starter_prompt("Bot 1"), "总结今天");
         Ok(())
     }
 

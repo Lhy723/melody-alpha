@@ -2,8 +2,8 @@
 //!
 //! 数据只落在配置根目录下的 `routines.json`（原子写盘：`.tmp` + `fsync` +
 //! `rename`），与 `config.json` 分开存放，避免把用户配置和任务列表耦合在
-//! 同一个文件里。调度执行尚未接入：这里只负责模型、校验、下一次运行时间
-//! 的纯计算与读写，不启动任何后台定时器。
+//! 同一个文件里。这里只负责模型、校验、下一次运行时间与到期判断的纯计算
+//! 以及读写；真正的低频调度器在 `melody-app` 壳层里。
 
 use std::{
     collections::BTreeSet,
@@ -217,6 +217,44 @@ impl Routine {
             }
         }
     }
+
+    /// 在 `now_ms` 是否到期。
+    ///
+    /// - 停用任务永不到期；
+    /// - 间隔任务从上次运行（从未运行过则从创建时间）起算，满一个间隔即到期；
+    /// - 每日任务在当天（UTC）的计划时间已过、且上次运行早于该时间时到期；
+    ///   创建时间晚于该次计划时间时不补跑。
+    pub fn is_due(&self, now_ms: i64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let now_ms = now_ms.max(0);
+        match &self.schedule {
+            RoutineSchedule::Every { minutes } => {
+                let interval = i64::from(*minutes) * 60_000;
+                let baseline = self.last_run_ms.unwrap_or(self.created_at_ms).max(0);
+                now_ms >= baseline.saturating_add(interval)
+            }
+            RoutineSchedule::Daily { time } => {
+                let (hour, minute) = parse_daily_time(time)
+                    .and_then(|normalized| {
+                        let (h, m) = normalized.split_once(':')?;
+                        Some((h.parse::<i64>().ok()?, m.parse::<i64>().ok()?))
+                    })
+                    .unwrap_or((9, 0));
+                let target_tod = (hour * 60 + minute) * 60_000;
+                let day = now_ms.div_euclid(DAY_MS);
+                let tod = now_ms.rem_euclid(DAY_MS);
+                let latest = if tod >= target_tod {
+                    day * DAY_MS + target_tod
+                } else {
+                    (day - 1) * DAY_MS + target_tod
+                };
+                latest > self.created_at_ms.max(0)
+                    && self.last_run_ms.is_none_or(|last| last < latest)
+            }
+        }
+    }
 }
 
 /// 新建 / 编辑定时任务时的表单草稿。
@@ -407,6 +445,15 @@ impl RoutineList {
         routine.last_run_ms = Some(at_ms);
         routine.updated_at_ms = at_ms;
         true
+    }
+
+    /// 在 `now_ms` 到期的启用任务（按列表顺序）。
+    pub fn due_routines(&self, now_ms: i64) -> Vec<Routine> {
+        self.routines
+            .iter()
+            .filter(|routine| routine.is_due(now_ms))
+            .cloned()
+            .collect()
     }
 }
 
@@ -902,6 +949,87 @@ mod tests {
 
         routine.enabled = false;
         assert_eq!(routine.next_run_ms(JAN_1_2026_10_00), None);
+    }
+
+    #[test]
+    fn due_selection_respects_enabled_interval_and_daily() {
+        let every = Routine {
+            id: "r-every".to_string(),
+            name: "间隔".to_string(),
+            prompt: "提示词".to_string(),
+            schedule: RoutineSchedule::Every { minutes: 30 },
+            enabled: true,
+            last_run_ms: None,
+            created_at_ms: JAN_1_2026_10_00,
+            updated_at_ms: JAN_1_2026_10_00,
+            ..Routine::default()
+        };
+        // 刚创建：未满一个间隔不到期。
+        assert!(!every.is_due(JAN_1_2026_10_00));
+        assert!(!every.is_due(JAN_1_2026_10_00 + 29 * 60_000));
+        // 满 30 分钟到期；记录运行后重新计时。
+        assert!(every.is_due(JAN_1_2026_10_00 + 30 * 60_000));
+        let mut ran = every.clone();
+        ran.last_run_ms = Some(JAN_1_2026_10_00 + 30 * 60_000);
+        assert!(!ran.is_due(JAN_1_2026_10_00 + 59 * 60_000));
+        assert!(ran.is_due(JAN_1_2026_10_00 + 60 * 60_000));
+
+        // 停用任务永不到期。
+        let mut disabled = every.clone();
+        disabled.enabled = false;
+        assert!(!disabled.is_due(JAN_1_2026_10_00 + 24 * 3_600_000));
+
+        // 每日 09:00 UTC：创建于 08:00，09:00 到期；创建于 10:00 则当天不补跑。
+        let daily = Routine {
+            id: "r-daily".to_string(),
+            name: "每日".to_string(),
+            prompt: "提示词".to_string(),
+            schedule: RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+            },
+            enabled: true,
+            last_run_ms: None,
+            created_at_ms: JAN_1_2026 + 8 * 3_600_000,
+            updated_at_ms: JAN_1_2026 + 8 * 3_600_000,
+            ..Routine::default()
+        };
+        assert!(!daily.is_due(JAN_1_2026 + 8 * 3_600_000));
+        assert!(daily.is_due(JAN_1_2026 + 9 * 3_600_000));
+        let mut daily_ran = daily.clone();
+        daily_ran.last_run_ms = Some(JAN_1_2026 + 9 * 3_600_000);
+        assert!(!daily_ran.is_due(JAN_1_2026 + 23 * 3_600_000));
+        assert!(daily_ran.is_due(JAN_1_2026 + DAY_MS + 9 * 3_600_000));
+
+        let mut created_late = daily.clone();
+        created_late.created_at_ms = JAN_1_2026 + 10 * 3_600_000;
+        assert!(
+            !created_late.is_due(JAN_1_2026 + 10 * 3_600_000),
+            "创建时间晚于当天计划时间时不补跑"
+        );
+        assert!(created_late.is_due(JAN_1_2026 + DAY_MS + 9 * 3_600_000));
+
+        // 列表筛选只返回到期的启用任务，并保持原顺序。
+        let list = RoutineList {
+            routines: vec![
+                every.clone(),
+                disabled.clone(),
+                daily.clone(),
+                Routine {
+                    id: "r-future".to_string(),
+                    created_at_ms: JAN_1_2026_10_00 + 10 * 60_000,
+                    ..every.clone()
+                },
+            ],
+            ..RoutineList::default()
+        };
+        let due = list.due_routines(JAN_1_2026_10_00 + 30 * 60_000);
+        assert_eq!(
+            due.iter()
+                .map(|routine| routine.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r-every", "r-daily"],
+            "停用与未到期任务不进入调度"
+        );
     }
 
     #[test]
