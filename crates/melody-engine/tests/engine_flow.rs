@@ -1289,6 +1289,33 @@ fn steer_delivers_while_running_and_reports_not_running_when_idle() {
         preset_with_env(&fixture, &[("FAKE_AGENT_EXTENSIONS", "1")]),
     );
 
+    // 空白文本直接拒绝，不碰 ACP。
+    engine.send(EngineCmd::SteerPrompt {
+        session_id: fixture.session_id.clone(),
+        text: "   ".to_string(),
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::SteerOutcome { .. }))
+        },
+    );
+    let (outcome, error) = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::SteerOutcome { outcome, error, .. } => {
+                Some((outcome.clone(), error.clone()))
+            }
+            _ => None,
+        })
+        .expect("应收到插话结果");
+    assert!(outcome.is_none());
+    assert_eq!(error.as_deref(), Some("插话文本不能为空"));
+
     // 还没有任何回合：直接回 NotRunning。
     engine.send(EngineCmd::SteerPrompt {
         session_id: fixture.session_id.clone(),
@@ -1759,5 +1786,206 @@ fn fork_reports_errors_without_live_idle_session() {
         option_id: "allow-once".to_string(),
     });
     drive(&mut engine, DEADLINE, |_, _| {}, saw_turn_finished);
+    engine.shutdown_all();
+}
+
+#[test]
+fn prompt_and_second_fork_are_held_while_fork_is_in_flight() {
+    let fixture = fixture();
+    let mut engine = start_with(
+        &fixture,
+        preset_with_env(
+            &fixture,
+            &[
+                ("FAKE_AGENT_EXTENSIONS", "1"),
+                ("FAKE_AGENT_HANDSHAKE_DELAY_MS", "800"),
+            ],
+        ),
+    );
+    run_turn(&mut engine, &fixture, "先聊一轮");
+
+    // 分叉请求还在等 Agent 响应时，立刻再发一次分叉和一条新消息。
+    engine.send(EngineCmd::ForkSession {
+        session_id: fixture.session_id.clone(),
+        external_path: None,
+        seed: None,
+        auto_seed: false,
+    });
+    engine.send(EngineCmd::ForkSession {
+        session_id: fixture.session_id.clone(),
+        external_path: None,
+        seed: None,
+        auto_seed: false,
+    });
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "分叉时发的".to_string(),
+    });
+
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .filter(|event| matches!(event, EngineEvent::ForkOutcome { .. }))
+                .count()
+                >= 2
+        },
+    );
+    let forked: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::ForkOutcome { outcome, error, .. } => {
+                Some((outcome.clone(), error.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(forked.len(), 2, "应有两次分叉结果：{forked:#?}");
+    assert!(forked[0].0.is_none());
+    assert!(
+        forked[0]
+            .1
+            .as_deref()
+            .unwrap_or_default()
+            .contains("正在分叉"),
+        "分叉进行中应拒绝第二次分叉：{forked:#?}"
+    );
+    assert_eq!(
+        forked[1].0,
+        Some(ForkResult {
+            session_id: "fake-fork-1".to_string(),
+            method: ForkMethod::Native,
+            seed_prompt: None,
+        })
+    );
+    assert!(forked[1].1.is_none());
+
+    // ForkOutcome 到达时，分叉期间发的消息还没有下发给 Agent。
+    let dump = std::fs::read_to_string(&fixture.option_dump).unwrap_or_default();
+    assert!(
+        !dump.contains("分叉时发的"),
+        "分叉尚未收尾就下发了新 prompt：{dump}"
+    );
+
+    // 分叉结束后，积压的消息才真正跑起来（源会话按原 acp_session_id 续接）。
+    let finished = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        saw_turn_finished,
+    );
+    let dump = wait_for_file_contains(&fixture.option_dump, "分叉时发的");
+    assert!(
+        dump.contains("分叉时发的"),
+        "分叉结束后积压的消息没有下发：{dump}"
+    );
+    assert!(
+        finished.iter().any(|event| matches!(
+            event,
+            EngineEvent::Ready {
+                resumed: true,
+                acp_session_id,
+                ..
+            } if acp_session_id == "fake-session"
+        )),
+        "分叉后的新回合应继续原会话：{finished:#?}"
+    );
+    engine.shutdown_all();
+}
+
+#[test]
+fn fork_is_rejected_while_session_is_starting() {
+    let fixture = fixture();
+    let mut engine = start_with(
+        &fixture,
+        preset_with_env(
+            &fixture,
+            &[
+                ("FAKE_AGENT_EXTENSIONS", "1"),
+                ("FAKE_AGENT_HANDSHAKE_DELAY_MS", "1200"),
+            ],
+        ),
+    );
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "你好".to_string(),
+    });
+    // 握手还在拖：确认还没收到 Ready。
+    let mut early = Vec::new();
+    while let Some(event) = engine.poll() {
+        early.push(event);
+    }
+    assert!(
+        !early
+            .iter()
+            .any(|event| matches!(event, EngineEvent::Ready { .. })),
+        "握手已经完成，测不到 starting 窗口：{early:#?}"
+    );
+
+    engine.send(EngineCmd::ForkSession {
+        session_id: fixture.session_id.clone(),
+        external_path: None,
+        seed: None,
+        auto_seed: false,
+    });
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::ForkOutcome { .. }))
+        },
+    );
+    let (outcome, error) = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::ForkOutcome { outcome, error, .. } => {
+                Some((outcome.clone(), error.clone()))
+            }
+            _ => None,
+        })
+        .expect("应收到分叉结果");
+    assert!(outcome.is_none());
+    assert!(
+        error.as_deref().unwrap_or_default().contains("启动中"),
+        "启动中分叉应明确拒绝：{error:?}"
+    );
+
+    // 让这一轮正常收尾，避免残留握手任务。
+    drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        saw_turn_finished,
+    );
     engine.shutdown_all();
 }

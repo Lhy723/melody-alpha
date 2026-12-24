@@ -187,6 +187,9 @@ fn main() {
             }
             "session/fork" => {
                 dump_option(&frame);
+                if let Some(delay) = handshake_delay {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
                 if fork_enabled {
                     fork_seq += 1;
                     session_id = format!("fake-fork-{fork_seq}");
