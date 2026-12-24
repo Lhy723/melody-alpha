@@ -4,12 +4,16 @@
 //! 复用 `agents-db` 的 `workspaces` / `sessions` 两张表与仓储。界面偏好
 //! （选中项、抽屉高度）留在 `config.json`，这里不重复保存。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use agents_acp::ImportedTranscript;
 use agents_db::{
     Db, DbResult, Delegation, DelegationRepo, MessageRepo, Session, SessionRepo, Workspace,
     WorkspaceRepo,
 };
+
+use super::import;
 
 /// 工作台数据库在配置根目录下的相对路径。
 const WORKBENCH_DIR: &str = "workbench";
@@ -143,6 +147,68 @@ impl WorkbenchStore {
         self.sessions.insert(session)
     }
 
+    /// 已导入会话的外部历史路径集合（导入面板标记「已导入」用）。
+    pub fn imported_external_paths(&self) -> DbResult<HashSet<String>> {
+        let mut paths = HashSet::new();
+        let mut offset = 0;
+        loop {
+            let page = self.sessions.list_external(offset, PAGE_LIMIT)?;
+            let count = page.len() as i64;
+            for session in page {
+                if let Some(path) = session.external_path {
+                    if !path.is_empty() {
+                        paths.insert(path);
+                    }
+                }
+            }
+            if count < PAGE_LIMIT {
+                break;
+            }
+            offset += PAGE_LIMIT;
+        }
+        Ok(paths)
+    }
+
+    /// 按外部历史路径查找已导入的会话（去重）。
+    pub fn find_imported_session(&self, external_path: &str) -> DbResult<Option<Session>> {
+        self.sessions.get_by_external_path(external_path)
+    }
+
+    /// 导入一个外部历史会话：写入会话与消息，消息整批在一个事务里落库。
+    ///
+    /// 同一 `external_path` 只允许导入一次；消息写入失败时删掉刚建的会话行，
+    /// 不留一个没有消息的空壳。
+    pub fn import_transcript_session(
+        &self,
+        workspace_id: &str,
+        transcript: &ImportedTranscript,
+    ) -> Result<Session, String> {
+        let workspace = self
+            .workspaces
+            .get(workspace_id)
+            .map_err(|error| format!("读取工作区失败：{error}"))?;
+        if workspace.is_none() {
+            return Err("当前工作区不存在，无法导入会话".to_string());
+        }
+        let external_path = import::external_path_key(transcript);
+        if let Some(existing) = self
+            .sessions
+            .get_by_external_path(&external_path)
+            .map_err(|error| format!("检查已导入会话失败：{error}"))?
+        {
+            return Err(format!("该会话已导入（{}）", existing.title));
+        }
+        let (session, messages) = import::build_import(workspace_id, transcript);
+        self.sessions
+            .insert(&session)
+            .map_err(|error| format!("写入导入会话失败：{error}"))?;
+        if let Err(error) = self.messages.insert_many(&messages) {
+            let _ = self.sessions.delete(&session.id);
+            return Err(format!("写入导入消息失败：{error}"));
+        }
+        Ok(session)
+    }
+
     /// 重命名会话；空白标题视为无操作。
     pub fn rename_session(&self, id: &str, title: &str) -> DbResult<bool> {
         let title = title.trim();
@@ -260,6 +326,110 @@ mod tests {
         assert!(!ids.contains(&empty.id), "空的新会话应被清理");
         assert!(ids.contains(&titled.id), "改过名的会话应保留");
         assert!(ids.contains(&used.id), "发过消息的会话应保留");
+        Ok(())
+    }
+
+    fn imported_transcript(path: &str) -> agents_acp::ImportedTranscript {
+        use agents_acp::{TranscriptMessage, TranscriptRole};
+        agents_acp::ImportedTranscript {
+            agent_id: "claude-code".to_string(),
+            source_path: std::path::PathBuf::from(path),
+            title: "外部会话".to_string(),
+            updated_at: Some(1_000),
+            messages: vec![
+                TranscriptMessage {
+                    role: TranscriptRole::User,
+                    content: "先看登录流程".to_string(),
+                    thinking: String::new(),
+                    tool_calls: Vec::new(),
+                    created_at: Some(100),
+                },
+                TranscriptMessage {
+                    role: TranscriptRole::Assistant,
+                    content: "登录走 OAuth".to_string(),
+                    thinking: "先读 auth.rs".to_string(),
+                    tool_calls: Vec::new(),
+                    created_at: Some(200),
+                },
+            ],
+            native_session_id: None,
+        }
+    }
+
+    #[test]
+    fn import_transcript_session_writes_session_and_messages(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkbenchStore::open_in_memory()?;
+        let workspace = store.add_workspace(Path::new("/tmp/melody-import"))?;
+        let transcript = imported_transcript("/tmp/external/session.jsonl");
+
+        let session = store
+            .import_transcript_session(&workspace.id, &transcript)
+            .map_err(|error| format!("导入失败：{error}"))?;
+        assert_eq!(session.workspace_id, workspace.id);
+        assert_eq!(session.agent_id, "claude-code");
+        assert_eq!(session.title, "外部会话");
+        assert_eq!(
+            session.external_path.as_deref(),
+            Some("/tmp/external/session.jsonl")
+        );
+        assert_eq!(session.created_at, 100);
+        assert_eq!(session.updated_at, 1_000);
+
+        let messages = store.messages.list_page(&session.id, 0, 10)?;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content_md, "先看登录流程");
+        assert_eq!(messages[1].content_md, "登录走 OAuth");
+        assert_eq!(messages[1].thinking_md.as_deref(), Some("先读 auth.rs"));
+
+        assert!(store
+            .imported_external_paths()?
+            .contains("/tmp/external/session.jsonl"));
+        assert_eq!(
+            store
+                .find_imported_session("/tmp/external/session.jsonl")?
+                .map(|found| found.id),
+            Some(session.id.clone())
+        );
+        let nodes = store.list()?;
+        assert_eq!(nodes[0].sessions.len(), 1);
+        assert_eq!(nodes[0].sessions[0].id, session.id);
+        Ok(())
+    }
+
+    #[test]
+    fn import_transcript_session_rejects_duplicate_external_path(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkbenchStore::open_in_memory()?;
+        let workspace = store.add_workspace(Path::new("/tmp/melody-import-dedupe"))?;
+        let transcript = imported_transcript("/tmp/external/same.jsonl");
+        store
+            .import_transcript_session(&workspace.id, &transcript)
+            .map_err(|error| format!("首次导入失败：{error}"))?;
+
+        let error = store
+            .import_transcript_session(&workspace.id, &transcript)
+            .err()
+            .ok_or("重复导入必须报错")?;
+        assert!(error.contains("已导入"), "{error}");
+        let nodes = store.list()?;
+        assert_eq!(nodes[0].sessions.len(), 1, "重复导入不能多出一行会话");
+        let messages = store.messages.list_page(&nodes[0].sessions[0].id, 0, 10)?;
+        assert_eq!(messages.len(), 2, "重复导入不能重复写消息");
+        Ok(())
+    }
+
+    #[test]
+    fn import_transcript_session_rejects_missing_workspace(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkbenchStore::open_in_memory()?;
+        let transcript = imported_transcript("/tmp/external/orphan.jsonl");
+        let error = store
+            .import_transcript_session("no-such-workspace", &transcript)
+            .err()
+            .ok_or("缺少工作区必须报错")?;
+        assert!(error.contains("工作区不存在"), "{error}");
+        assert!(store.list()?.is_empty());
         Ok(())
     }
 }

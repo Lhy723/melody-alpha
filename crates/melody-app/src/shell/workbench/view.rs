@@ -50,6 +50,7 @@ use super::chat::{Block, ChatDefaults, ChatState};
 use super::context_panel::ContextPanel;
 use super::handoff::{self, ForkPoint, HandoffLine};
 use super::home::{HomeState, OptionChip};
+use super::import::ImportState;
 use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
 use super::workflow::WorkflowRunner;
 use crate::app_state::AppState;
@@ -245,6 +246,10 @@ pub(crate) struct WorkbenchView {
     pub(super) mcp_bridge: Option<Arc<McpBridge>>,
     /// 右侧 Harness 管理面板是否展开。
     pub(super) harness_open: bool,
+    /// 右侧「导入会话」面板是否展开。
+    pub(super) import_open: bool,
+    /// 外部 Agent 会话扫描 / 导入状态。
+    pub(super) import_state: ImportState,
     /// 内嵌的 Agent 管理页：与设置页共用同一份配置与安装状态。
     pub(super) harness_page: Entity<AgentsPage>,
     /// Composer 模型浮层是否展开（自定义浮层：几十个模型要过滤 + 滚动）。
@@ -564,6 +569,8 @@ impl WorkbenchView {
             pending_send: false,
             mcp_bridge,
             harness_open: settings.harness_panel_open,
+            import_open: false,
+            import_state: ImportState::default(),
             harness_page,
             model_menu_open: false,
             model_filter,
@@ -3129,11 +3136,39 @@ impl WorkbenchView {
             tree.into_any_element()
         };
 
+        let import_button = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-sidebar-import-sessions")
+                    .ghost()
+                    .small()
+                    .selected(self.import_open)
+                    .tooltip("导入外部 Agent 会话")
+                    .label("导入会话")
+                    .icon(Icon::new(IconName::Import).size_3())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.toggle_import_panel(cx));
+                    }),
+                "wb-sidebar-import-sessions",
+            )
+        };
+        let sidebar_head = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .px(px(8.))
+            .pt(px(6.))
+            .pb(px(4.))
+            .child(div().text_size(px(11.)).text_color(muted).child("会话"))
+            .child(import_button);
+
         v_flex()
             .id("wb-sidebar")
             .size_full()
             .min_h_0()
             .text_color(cx.theme().foreground)
+            .child(sidebar_head)
             .child(tree)
             .into_any_element()
     }
@@ -3182,6 +3217,22 @@ impl WorkbenchView {
                 .child(div().text_size(px(10.)).text_color(muted).child(branch))
                 .into_any_element()
         });
+        let import_sessions = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-header-import-sessions")
+                    .ghost()
+                    .small()
+                    .selected(self.import_open)
+                    .tooltip("导入外部 Agent 会话")
+                    .label("导入")
+                    .icon(Icon::new(IconName::Import).size_4())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.toggle_import_panel(cx));
+                    }),
+                "wb-header-import-sessions",
+            )
+        };
         let new_session = {
             let weak = weak.clone();
             Button::new("wb-header-new-session")
@@ -3361,6 +3412,7 @@ impl WorkbenchView {
             )
             .child(handoff)
             .child(worktree_session)
+            .child(import_sessions)
             .child(new_session)
             .child(refresh)
             .child(harness)
@@ -3541,7 +3593,7 @@ impl WorkbenchView {
     ) -> AnyElement {
         // Harness 面板占右侧固定宽度：内容列显式限宽，`size_full()` 的空状态
         // 才不会把面板挤出窗口。
-        let content = if self.harness_open {
+        let content = if self.harness_open || self.import_open {
             v_flex()
                 .flex_1()
                 .min_w_0()
@@ -3558,6 +3610,9 @@ impl WorkbenchView {
             .child(content);
         if self.harness_open {
             row = row.child(self.render_harness_panel(weak, cx));
+        }
+        if self.import_open {
+            row = row.child(self.render_import_panel(weak, cx));
         }
         row.into_any_element()
     }
@@ -3705,6 +3760,9 @@ impl WorkbenchView {
         }
         if self.harness_open {
             row = row.child(self.render_harness_panel(weak, cx));
+        }
+        if self.import_open {
+            row = row.child(self.render_import_panel(weak, cx));
         }
         row.into_any_element()
     }
@@ -10991,6 +11049,75 @@ mod layout_tests {
         assert_eq!(
             configs[1].url.as_deref(),
             Some("https://docs.example.com/mcp")
+        );
+    }
+
+    /// 顶栏「导入会话」入口打开右侧面板；扫描结果渲染成列表行与导入按钮。
+    #[gpui_kit::test]
+    fn import_panel_opens_from_header_and_lists_transcripts(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let header_button = cx
+            .debug_bounds("wb-header-import-sessions")
+            .expect("顶栏应有导入会话入口");
+        // 预置 scanning，避免测试真的扫描本机 home。
+        view.update(cx, |view, _| view.import_state.scanning = true);
+        cx.simulate_click(header_button.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.import_open),
+            "点击导入会话应打开面板"
+        );
+        let panel = cx.debug_bounds("wb-import-panel").expect("导入面板未打开");
+        assert!(
+            (panel.right() - px(WINDOW_W)).abs() <= px(1.0),
+            "导入面板被挤出窗口：{panel:?}"
+        );
+
+        view.update(cx, |view, cx| {
+            view.import_state.scanning = false;
+            view.import_state.loaded = true;
+            view.import_state.transcripts = vec![agents_acp::ImportedTranscript {
+                agent_id: "claude-code".to_string(),
+                source_path: std::path::PathBuf::from("/tmp/external/session.jsonl"),
+                title: "外部会话".to_string(),
+                updated_at: Some(agents_db::now_ms()),
+                messages: vec![agents_acp::TranscriptMessage::text(
+                    agents_acp::TranscriptRole::User,
+                    "你好",
+                )],
+                native_session_id: None,
+            }];
+            view.import_state
+                .agent_names
+                .insert("claude-code".to_string(), "Claude Code".to_string());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-import-row-0").is_some(),
+            "扫描结果应渲染成列表行"
+        );
+        assert!(
+            cx.debug_bounds("wb-import-confirm").is_some(),
+            "面板底部应有导入按钮"
         );
     }
 }

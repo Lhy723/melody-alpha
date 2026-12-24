@@ -4557,6 +4557,7 @@ dependencies = [
 name = "melody-app"
 version = "0.1.0"
 dependencies = [
+ "agents-acp",
  "agents-db",
  "alacritty_terminal",
  "cosmic-text",
