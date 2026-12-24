@@ -1653,6 +1653,46 @@ impl WorkbenchView {
                         chat.notice(message);
                     }
                 }
+                EngineEvent::SteerOutcome {
+                    session_id,
+                    outcome,
+                    error,
+                } => {
+                    let message = if let Some(error) = error {
+                        format!("插话失败：{error}")
+                    } else {
+                        match outcome {
+                            Some(melody_engine::types::SteerResult::Delivered { .. }) => {
+                                "已插话，Agent 会在当前回合处理".to_string()
+                            }
+                            Some(melody_engine::types::SteerResult::Queued { position }) => {
+                                format!("已排队（第 {position} 位），将在当前回合结束后处理")
+                            }
+                            Some(melody_engine::types::SteerResult::NotRunning) | None => {
+                                "当前没有运行中的回合，未发送插话".to_string()
+                            }
+                        }
+                    };
+                    if let Some(chat) = self.chats.get_mut(&session_id) {
+                        chat.notice(message);
+                    }
+                }
+                EngineEvent::ForkOutcome {
+                    session_id,
+                    outcome,
+                    error,
+                } => {
+                    let message = if let Some(error) = error {
+                        format!("分叉失败：{error}")
+                    } else if let Some(result) = outcome {
+                        format!("已分叉会话（{}）", result.method.label())
+                    } else {
+                        "分叉未返回结果".to_string()
+                    };
+                    if let Some(chat) = self.chats.get_mut(&session_id) {
+                        chat.notice(message);
+                    }
+                }
                 EngineEvent::Error {
                     session_id,
                     message,
