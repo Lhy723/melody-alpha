@@ -1,9 +1,10 @@
 //! Kettu 工作台导航对应的原生页面：总览 / 产物 / 定时任务 / 用量 / Bot。
 //!
 //! 用量页的数字全部来自本地 SQLite 的 `token_usage` 表（经 [`agents_db::TokenUsageRepo`]
-//! 聚合），空表时给出明确的中文空状态，不塞假统计。Bot 是「绑定 Agent 的快捷
-//! 启动器」：选定 Agent 后在工作台开一个新会话。
+//! 聚合），空表时给出明确的中文空状态，不塞假统计。Bot 是「绑定 Agent 与开场
+//! 提示词的快捷启动器」：选定 Agent 后在工作台开一个新会话并发送提示词。
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
@@ -200,13 +201,15 @@ pub type BotPresetHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String
 /// 用某个 Bot 的配置开始会话（额外携带 Bot 名称）。
 pub type BotLaunchHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String)>;
 
-/// Bot 页的一行：名称 + 该 Bot 绑定的 Agent 预设。
+/// Bot 页的一行：名称 + 该 Bot 绑定的 Agent 预设 + 开场提示词。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BotEntry {
     /// Bot 名称（与侧栏 Bot 分组共用同一份列表）。
     pub name: String,
     /// 启动会话时使用的 Agent 预设 id。
     pub agent_preset: String,
+    /// 开始会话时自动发送的开场提示词（空串表示只开新会话）。
+    pub starter_prompt: String,
 }
 
 /// Bot 页可选的 Agent 预设。
@@ -852,7 +855,7 @@ pub struct RoutinesPageActions {
     pub on_workbench: ClickHandler,
 }
 
-/// 定时任务页：本地持久化的循环 / 每日任务（调度执行尚未接入）。
+/// 定时任务页：本地持久化的循环 / 每日任务，由壳层的低频调度器自动执行。
 #[derive(IntoElement)]
 pub struct RoutinesPage {
     pub routines: Vec<Routine>,
@@ -1044,13 +1047,13 @@ impl RenderOnce for RoutinesPage {
                 div()
                     .text_xs()
                     .text_color(palette.muted_text)
-                    .child("定时任务保存在本机配置目录的 routines.json。调度执行尚未接入：任务不会自动运行，下一次运行时间只是按计划推算的预览。"),
+                    .child("定时任务保存在本机配置目录的 routines.json。壳层每 30 秒检查一次到期任务：启用且到期的任务会在工作台新开一个会话，按任务绑定的 Agent 发送提示词，并记录上次运行时间。"),
             );
         if self.routines.is_empty() {
             body = body.child(empty_state(
                 IconName::CalendarClock,
                 "还没有定时任务",
-                "在上方添加一个定时任务后，它会保存在本机配置目录；调度执行接入前不会自动运行。",
+                "在上方添加一个定时任务后，它会保存在本机配置目录，并在到期时自动在工作台启动会话。",
                 None,
                 self.actions.on_workbench.clone(),
                 &palette,
@@ -1079,7 +1082,7 @@ impl RenderOnce for RoutinesPage {
         page_frame(
             "routines",
             "定时任务",
-            "本地保存的循环 / 每日任务（调度执行尚未接入）",
+            "本地保存的循环 / 每日任务（到期自动在工作台启动会话）",
             badge,
             &palette,
             selection,
@@ -1391,6 +1394,34 @@ fn format_tokens(value: i64) -> String {
     }
 }
 
+/// 侧栏「用量」行的紧凑徽标：零用量不显示，万位以上用中文「万 / 亿」。
+///
+/// 与用量页的 [`format_tokens`] 不同，这里按中文界面习惯展示（例如 `1.2万`、
+/// `3.3亿`），避免长数字撑破侧栏行宽；零或负数返回 `None`，不显示假徽标。
+pub fn format_usage_badge(total: i64) -> Option<String> {
+    if total <= 0 {
+        return None;
+    }
+    if total < 10_000 {
+        return Some(total.to_string());
+    }
+    let wan = (total as f64 / 10_000.0 * 10.0).round() / 10.0;
+    if wan < 10_000.0 {
+        return Some(format!("{}万", trim_one_decimal(wan)));
+    }
+    let yi = (total as f64 / 100_000_000.0 * 10.0).round() / 10.0;
+    Some(format!("{}亿", trim_one_decimal(yi)))
+}
+
+/// 保留一位小数并去掉多余的 `.0`。
+fn trim_one_decimal(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-9 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    }
+}
+
 /// 「范围 × 输入 / 输出 / 缓存 / 合计」的一行统计。
 fn usage_totals_row(
     label: &str,
@@ -1523,12 +1554,14 @@ fn usage_rank_section(
         .into_any_element()
 }
 
-/// Bot 页：把侧栏的 Bot 名称列表变成「绑定 Agent 的快捷启动器」。
+/// Bot 页：把侧栏的 Bot 名称列表变成「绑定 Agent 与开场提示词的快捷启动器」。
 #[derive(IntoElement)]
 pub struct BotPage {
     pub bots: Vec<BotEntry>,
     /// 可选 Agent 预设（来自本地 Agent 目录）。
     pub presets: Vec<AgentPresetChoice>,
+    /// 每个 Bot 的开场提示词输入框（由壳层持有，跨重绘保留草稿）。
+    pub prompt_inputs: BTreeMap<String, Entity<TextareaState>>,
     /// 当前是否有可用的活动工作区；没有时「开始会话」禁用并给出说明。
     pub can_launch: bool,
     pub actions: BotPageActions,
@@ -1543,7 +1576,7 @@ impl RenderOnce for BotPage {
         let body = if self.bots.is_empty() {
             let on_add = self.actions.on_add.clone();
             let empty_hint = format!(
-                "新增 Bot 时会自动分配默认 Agent（{DEFAULT_BOT_AGENT_PRESET}）。之后可以给它换 Agent，并用「开始会话」在工作台新开一个对话。"
+                "新增 Bot 时会自动分配默认 Agent（{DEFAULT_BOT_AGENT_PRESET}）。之后可以给它换 Agent、写开场提示词，并用「开始会话」在工作台新开一个对话。"
             );
             empty_state(
                 IconName::Bot,
@@ -1562,6 +1595,7 @@ impl RenderOnce for BotPage {
             for bot in &self.bots {
                 list = list.child(bot_row(
                     bot,
+                    self.prompt_inputs.get(&bot.name),
                     &self.presets,
                     self.can_launch,
                     &self.actions,
@@ -1596,7 +1630,7 @@ impl RenderOnce for BotPage {
         page_frame(
             "bot",
             "Bot",
-            "绑定 Agent 的快捷启动器：选定 Agent 后在工作台新开一个会话（开场提示词待工作台接口就绪后接入）",
+            "绑定 Agent 与开场提示词的快捷启动器：开始会话时在工作台新开一个对话并自动发送提示词",
             Some(format!("{} 个", self.bots.len())),
             &palette,
             selection,
@@ -1606,9 +1640,10 @@ impl RenderOnce for BotPage {
     }
 }
 
-/// 一行 Bot：名称 + Agent 预设下拉 + 开始会话 + 移除。
+/// 一行 Bot：名称 + Agent 预设下拉 + 开始会话 + 移除，下方是该 Bot 的开场提示词。
 fn bot_row(
     bot: &BotEntry,
+    prompt_input: Option<&Entity<TextareaState>>,
     presets: &[AgentPresetChoice],
     can_launch: bool,
     actions: &BotPageActions,
@@ -1676,36 +1711,46 @@ fn bot_row(
 
     let remove = actions.on_remove.clone();
     let remove_name = bot.name.clone();
-    h_flex()
+    let mut card = v_flex()
         .w_full()
-        .items_center()
-        .gap(px(8.))
+        .gap(px(6.))
         .p(px(10.))
         .rounded(px(8.))
         .bg(selection.alpha(0.55))
-        .child(Icon::new(IconName::Bot).size_4())
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .child(bot.name.clone()),
-        )
-        .child(preset_button)
-        .child(launch)
-        .child(
-            Button::new(ElementId::Name(SharedString::from(format!(
-                "kettu-bot-remove-{}",
-                bot.name
-            ))))
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(IconName::X).size_3())
-            .tooltip("移除 Bot")
-            .on_click(move |event, window, cx| remove(event, window, cx, remove_name.clone())),
-        )
-        .into_any_element()
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(Icon::new(IconName::Bot).size_4())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(bot.name.clone()),
+                )
+                .child(preset_button)
+                .child(launch)
+                .child(
+                    Button::new(ElementId::Name(SharedString::from(format!(
+                        "kettu-bot-remove-{}",
+                        bot.name
+                    ))))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::X).size_3())
+                    .tooltip("移除 Bot")
+                    .on_click(move |event, window, cx| {
+                        remove(event, window, cx, remove_name.clone())
+                    }),
+                ),
+        );
+    if let Some(input) = prompt_input {
+        card = card.child(Textarea::new(input).h(px(56.)).w_full().text_sm());
+    }
+    card.into_any_element()
 }
 
 #[cfg(test)]
@@ -1713,7 +1758,7 @@ mod tests {
     use agents_db::{day_start_ms, Db, TokenUsage, TokenUsageRepo, DAY_MS};
 
     use super::{
-        format_bytes, format_relative_time, format_tokens, load_usage_snapshot,
+        format_bytes, format_relative_time, format_tokens, format_usage_badge, load_usage_snapshot,
         map_artifact_entries, scan_workspace_artifacts, ArtifactEntry, OverviewData, TokenTotals,
     };
 
@@ -1737,6 +1782,19 @@ mod tests {
         assert_eq!(overview.agents, 3);
         assert_eq!(overview.workspace.as_deref(), Some("melody"));
         assert!(overview.session.is_none());
+    }
+
+    #[test]
+    fn usage_badge_formats_compact_chinese_units_and_hides_zero() {
+        assert_eq!(format_usage_badge(0), None);
+        assert_eq!(format_usage_badge(-5), None);
+        assert_eq!(format_usage_badge(980).as_deref(), Some("980"));
+        assert_eq!(format_usage_badge(9_999).as_deref(), Some("9999"));
+        assert_eq!(format_usage_badge(10_000).as_deref(), Some("1万"));
+        assert_eq!(format_usage_badge(12_345).as_deref(), Some("1.2万"));
+        assert_eq!(format_usage_badge(1_200_000).as_deref(), Some("120万"));
+        assert_eq!(format_usage_badge(99_999_999).as_deref(), Some("1亿"));
+        assert_eq!(format_usage_badge(330_000_000).as_deref(), Some("3.3亿"));
     }
 
     #[test]

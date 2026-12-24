@@ -9,6 +9,7 @@
 pub mod icon_rail;
 pub mod pages;
 pub mod rail_menu;
+mod routines_scheduler;
 pub mod sidebar;
 pub mod titlebar;
 pub mod window_controls;
@@ -16,7 +17,13 @@ pub mod workbench;
 mod workspace_shell;
 
 use std::{
-    borrow::Cow, cell::Cell, collections::HashMap, path::Path, rc::Rc, sync::Arc, time::Instant,
+    borrow::Cow,
+    cell::Cell,
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
 };
 
 use gpui_kit::component::{
@@ -58,10 +65,11 @@ use melody_plugin_api::{UiEvent, ViewNode};
 
 use icon_rail::IconRail;
 use pages::{
-    AgentPresetChoice, ArtifactsData, ArtifactsPage, BotEntry, BotLaunchHandler, BotPage,
-    BotPageActions, BotPresetHandler, BotRemoveHandler, OverviewData, OverviewPage, PageActions,
-    RoutineIdHandler, RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler,
-    RoutinesPage, RoutinesPageActions, UsageData, UsagePage, ARTIFACTS_MAX_ENTRIES,
+    format_usage_badge, AgentPresetChoice, ArtifactsData, ArtifactsPage, BotEntry,
+    BotLaunchHandler, BotPage, BotPageActions, BotPresetHandler, BotRemoveHandler, OverviewData,
+    OverviewPage, PageActions, RoutineIdHandler, RoutinePresetHandler, RoutineScheduleKindHandler,
+    RoutineToggleHandler, RoutinesPage, RoutinesPageActions, UsageData, UsagePage,
+    ARTIFACTS_MAX_ENTRIES,
 };
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
@@ -423,12 +431,22 @@ pub struct ShellView {
     ///
     /// 只在进入用量页 / 点「刷新」时重建：渲染路径不读 SQLite。
     usage: UsageData,
+    /// 侧栏「用量」行的紧凑 token 徽标（来自 `TokenUsageRepo::summary`）。
+    ///
+    /// 零用量或读取失败时为 `None`，不显示假徽标。
+    usage_badge: Option<String>,
     /// 产物页最近一次扫描活动工作区得到的结果。
     ///
     /// 只在进入产物页 / 点「刷新」时重建：渲染路径不读文件系统。
     artifacts: ArtifactsData,
     /// 定时任务页的本地持久化列表（`<config_root>/routines.json`）。
     routines: RoutineList,
+    /// 低频调度器的 tick 计数（决定何时顺带刷新用量徽标）。
+    routine_tick: u32,
+    /// 低频调度器任务：每 30 秒检查一次到期任务，空闲时只等待定时器。
+    _routine_task: Task<()>,
+    /// 每个 Bot 的开场提示词输入框（由壳层持有，跨重绘保留草稿）。
+    bot_prompt_inputs: BTreeMap<String, (Entity<TextareaState>, Subscription)>,
     /// 定时任务表单：名称。
     routine_name_input: Entity<InputState>,
     /// 定时任务表单：提示词。
@@ -504,10 +522,11 @@ impl ShellView {
             },
             DURATION_SPATIAL,
         );
-        let initial_nav = {
-            let nav = &app_state.read(cx).config_snapshot().sidebar_nav;
-            (nav.bots_expanded, nav.projects_expanded)
-        };
+        let initial_sidebar_nav = app_state.read(cx).config_snapshot().sidebar_nav;
+        let initial_nav = (
+            initial_sidebar_nav.bots_expanded,
+            initial_sidebar_nav.projects_expanded,
+        );
         let bots_presence = PresenceTransition::new(initial_nav.0, DURATION_STANDARD);
         let projects_presence = PresenceTransition::new(initial_nav.1, DURATION_STANDARD);
 
@@ -582,6 +601,28 @@ impl ShellView {
             let config_root = app_state.read(cx).config_root();
             RoutineStore::new(config_root).load()
         };
+        let bot_prompt_inputs = initial_sidebar_nav
+            .bots
+            .iter()
+            .map(|name| {
+                let initial = initial_sidebar_nav.bot_starter_prompt(name).to_string();
+                (
+                    name.clone(),
+                    make_bot_prompt_input(name.clone(), initial, window, cx),
+                )
+            })
+            .collect();
+        let routine_task = cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(routines_scheduler::ROUTINE_TICK_INTERVAL)
+                .await;
+            let alive = this.update_in(cx, |shell, window, cx| {
+                shell.tick_routines(window, cx);
+            });
+            if alive.is_err() {
+                break;
+            }
+        });
 
         // 「跟随系统」时系统外观一变就要重建整套主题：不限外观页，否则停留在
         // 其他页面时侧栏 / 主卡片会继续用旧的一套明暗色板。
@@ -680,6 +721,11 @@ impl ShellView {
             let workbench = workbench_view.clone();
             cx.new(|cx| WorkbenchSidebar::new(workbench, cx))
         };
+        // 工作台视图已打开（或创建）工作台数据库，此时读累计用量才有意义。
+        let usage_badge = {
+            let config_root = app_state.read(cx).config_root();
+            read_usage_badge(&config_root)
+        };
 
         // 命令面板只负责「显示 / 搜索 / 高亮」，执行与收尾都交回壳层：
         // 面板因此不依赖路由、托盘与服务层，单测也不需要启动窗口。
@@ -741,8 +787,12 @@ impl ShellView {
             projects_presence,
             generations: MotionGenerations::default(),
             usage: UsageData::default(),
+            usage_badge,
             artifacts: ArtifactsData::default(),
             routines,
+            routine_tick: 1,
+            _routine_task: routine_task,
+            bot_prompt_inputs,
             routine_name_input,
             routine_prompt_input,
             routine_interval_input,
@@ -1271,7 +1321,77 @@ impl ShellView {
     fn refresh_usage(&mut self, cx: &mut Context<Self>) {
         let config_root = self.app_state.read(cx).config_root();
         self.usage = read_usage_snapshot(&config_root);
+        if self.usage.error.is_none() {
+            self.usage_badge = format_usage_badge(self.usage.all_time.total());
+        }
         cx.notify();
+    }
+
+    /// 重新读取本地用量库的累计 token，只更新侧栏徽标。
+    fn refresh_usage_badge(&mut self, cx: &mut Context<Self>) {
+        let config_root = self.app_state.read(cx).config_root();
+        self.usage_badge = read_usage_badge(&config_root);
+        cx.notify();
+    }
+
+    /// 低频调度器的一次检查：启动到期任务并记录 `last_run_ms`。
+    ///
+    /// 同一 tick 内先记录再落盘；即使写盘失败也保留内存里的运行时间，
+    /// 避免下一个 tick 重复启动同一个任务。
+    fn tick_routines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now_ms = agents_db::now_ms();
+        let plan = routines_scheduler::plan_tick(&self.routines, now_ms, self.routine_tick);
+        self.routine_tick = self.routine_tick.wrapping_add(1);
+        if plan.refresh_usage_badge {
+            self.refresh_usage_badge(cx);
+        }
+        if plan.due.is_empty() {
+            return;
+        }
+        let mut next = self.routines.clone();
+        let recorded =
+            routines_scheduler::record_launched(&mut next, &plan.due, now_ms, |routine| {
+                self.workbench_view.update(cx, |view, cx| {
+                    view.launch_session_with_agent_and_prompt(
+                        &routine.agent_preset,
+                        &routine.prompt,
+                        window,
+                        cx,
+                    )
+                })
+            });
+        if recorded {
+            let config_root = self.app_state.read(cx).config_root();
+            match RoutineStore::new(config_root).save(&next) {
+                Ok(()) => self.routine_error = None,
+                Err(error) => {
+                    tracing::warn!(%error, "定时任务运行记录写盘失败");
+                    self.routine_error = Some(format!("保存定时任务失败：{error}"));
+                }
+            }
+            self.routines = next;
+            cx.notify();
+        }
+    }
+
+    /// 确保某个 Bot 有开场提示词输入框（新增 Bot / 配置导入后按需创建）。
+    fn ensure_bot_prompt_input(
+        &mut self,
+        name: &str,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bot_prompt_inputs.contains_key(name) {
+            return;
+        }
+        let input = make_bot_prompt_input(name.to_string(), initial.to_string(), window, cx);
+        self.bot_prompt_inputs.insert(name.to_string(), input);
+    }
+
+    /// 记录某个 Bot 的开场提示词（输入框每次变化时写回配置）。
+    fn set_bot_starter_prompt(&mut self, name: &str, prompt: &str, cx: &mut Context<Self>) {
+        self.update_sidebar_nav(cx, |nav| nav.set_bot_starter_prompt(name, prompt));
     }
 
     /// 重新扫描活动工作区并刷新产物页快照。
@@ -1449,22 +1569,26 @@ impl ShellView {
 
     /// 用一个 Bot 的配置开一个新会话。
     ///
-    /// 工作台视图是会话的唯一真源：这里只切换 Composer 的 Agent 偏好，再走既有的
-    /// 「在活动工作区新建会话」入口。没有活动工作区时留在 Bot 页（页面上的说明
-    /// 已经告诉用户先添加工作区），不假装启动成功。
-    fn launch_bot(&mut self, name: &str, cx: &mut Context<Self>) {
-        let config = self.app_state.read(cx).config_snapshot();
-        if config.workbench.active_workspace_id.is_none() {
+    /// 工作台视图是会话的唯一真源：这里把 Bot 的 Agent 预设与开场提示词交给
+    /// [`WorkbenchView::launch_session_with_agent_and_prompt`]，由它新建草稿会话、
+    /// 填进 Composer 并发送。没有活动工作区时留在 Bot 页（页面上的说明已经告诉
+    /// 用户先添加工作区），不假装启动成功。
+    fn launch_bot(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workbench_view.read(cx).can_launch_session() {
             cx.notify();
             return;
         }
-        let mut settings = config.workbench;
-        settings.composer_agent_id = Some(config.sidebar_nav.bot_agent_preset(name).to_string());
-        self.app_state
-            .update(cx, |state, cx| state.set_workbench(settings, cx));
+        let config = self.app_state.read(cx).config_snapshot();
+        let preset = config.sidebar_nav.bot_agent_preset(name).to_string();
+        let prompt = self
+            .bot_prompt_inputs
+            .get(name)
+            .map(|(input, _)| input.read(cx).value().to_string())
+            .unwrap_or_else(|| config.sidebar_nav.bot_starter_prompt(name).to_string());
         self.navigate_to(ShellRoute::Workbench, cx);
-        self.workbench_view
-            .update(cx, |view, cx| view.new_session_in_active_workspace(cx));
+        self.workbench_view.update(cx, |view, cx| {
+            view.launch_session_with_agent_and_prompt(&preset, &prompt, window, cx);
+        });
     }
 
     fn can_go_back(&self) -> bool {
@@ -1504,7 +1628,7 @@ impl ShellView {
     fn handle_sidebar_action(
         &mut self,
         action: SidebarAction,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
@@ -1535,7 +1659,7 @@ impl ShellView {
                         .update(cx, |state, cx| state.set_sidebar_collapsed(false, cx));
                 }
             }
-            SidebarAction::OpenSearch => self.toggle_command_palette(_window, cx),
+            SidebarAction::OpenSearch => self.toggle_command_palette(window, cx),
             SidebarAction::DismissUpdates => {
                 self.update_sidebar_nav(cx, |nav| nav.update_card_dismissed = true);
             }
@@ -1547,14 +1671,19 @@ impl ShellView {
                 self.update_sidebar_nav(cx, |nav| nav.projects_expanded = !nav.projects_expanded);
             }
             SidebarAction::AddBot => {
+                let mut added = None;
                 self.update_sidebar_nav(cx, |nav| {
                     // 新 Bot 自动带默认 Agent 预设；名称序号复用空出来的位置。
-                    nav.add_bot();
+                    added = Some(nav.add_bot());
                     nav.bots_expanded = true;
                 });
+                if let Some(name) = added {
+                    self.ensure_bot_prompt_input(&name, "", window, cx);
+                }
             }
             SidebarAction::RemoveBot(name) => {
                 self.update_sidebar_nav(cx, |nav| nav.remove_bot(&name));
+                self.bot_prompt_inputs.remove(&name);
             }
         }
     }
@@ -1794,9 +1923,10 @@ impl ShellView {
     /// 入场动画 id 由「路由 key + 切换代次」拼成：同一路由内的普通重绘（输入
     /// 搜索词、勾选列表项、窗口失焦）拿到的 id 不变，动画不会重播。
     fn render_card(
-        &self,
+        &mut self,
         route: &ShellRoute,
         motion_enabled: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dispatch = sidebar_dispatch(cx.weak_entity());
@@ -1871,21 +2001,41 @@ impl ShellView {
                 .into_any_element()
             }
             ShellRoute::Bot => {
-                let state = self.app_state.read(cx);
-                let config = state.config_snapshot();
-                let bots = config
-                    .sidebar_nav
-                    .bots
+                let (config, presets, appearance) = {
+                    let state = self.app_state.read(cx);
+                    (
+                        state.config_snapshot(),
+                        bot_preset_choices(state),
+                        state.appearance().clone(),
+                    )
+                };
+                let names = config.sidebar_nav.bots.clone();
+                // 配置导入 / 外部修改后补齐输入框，并清掉已删除 Bot 的旧输入框。
+                self.bot_prompt_inputs
+                    .retain(|name, _| names.iter().any(|bot| bot == name));
+                for name in &names {
+                    let initial = config.sidebar_nav.bot_starter_prompt(name).to_string();
+                    self.ensure_bot_prompt_input(name, &initial, window, cx);
+                }
+                let bots = names
                     .iter()
                     .map(|name| BotEntry {
                         name: name.clone(),
                         agent_preset: config.sidebar_nav.bot_agent_preset(name).to_string(),
+                        starter_prompt: config.sidebar_nav.bot_starter_prompt(name).to_string(),
                     })
                     .collect();
+                let prompt_inputs = self
+                    .bot_prompt_inputs
+                    .iter()
+                    .map(|(name, (input, _))| (name.clone(), input.clone()))
+                    .collect();
+                let can_launch = self.workbench_view.read(cx).has_active_workspace();
                 BotPage {
                     bots,
-                    presets: bot_preset_choices(state),
-                    can_launch: config.workbench.active_workspace_id.is_some(),
+                    presets,
+                    prompt_inputs,
+                    can_launch,
                     actions: BotPageActions {
                         on_add: sidebar_click(&dispatch, SidebarAction::AddBot),
                         on_remove: bot_remove_handler(&dispatch),
@@ -1893,7 +2043,7 @@ impl ShellView {
                         on_launch: bot_launch_handler(cx.weak_entity()),
                         on_workbench: sidebar_click(&dispatch, SidebarAction::OpenWorkbench),
                     },
-                    palette: ShellPalette::new(cx, state.appearance()),
+                    palette: ShellPalette::new(cx, &appearance),
                     motion_enabled,
                 }
                 .into_any_element()
@@ -2201,6 +2351,7 @@ impl Render for ShellView {
             update_count,
             update_detail,
             update_card_dismissed: nav_settings.update_card_dismissed,
+            usage_badge: self.usage_badge.clone(),
             // 项目 / 会话列表复用工作台原生树（含它自己的真实空状态）。
             workbench_tree: self.workbench_sidebar.clone().into_any_element(),
         });
@@ -2319,7 +2470,8 @@ impl Render for ShellView {
             })
         };
 
-        let card = self.render_card(&self.route, motion_enabled, cx);
+        let route = self.route.clone();
+        let card = self.render_card(&route, motion_enabled, window, cx);
         // 命令面板是窗口最上层的覆盖层：只有可见时才挂进来（关闭后不留隐形
         // 输入框，空闲时不会因为光标闪烁请求重绘）。
         let command_palette = self
@@ -2509,11 +2661,46 @@ fn bot_preset_handler(shell: gpui_kit::WeakEntity<ShellView>) -> BotPresetHandle
     })
 }
 
-/// Bot 页的「开始会话」：切到工作台并用 Bot 的 Agent 预设新开会话。
+/// Bot 页的「开始会话」：切到工作台并用 Bot 的 Agent 预设与开场提示词新开会话。
 fn bot_launch_handler(shell: gpui_kit::WeakEntity<ShellView>) -> BotLaunchHandler {
-    Rc::new(move |_event, _window, cx, name| {
-        let _ = shell.update(cx, |view, cx| view.launch_bot(&name, cx));
+    Rc::new(move |_event, window, cx, name| {
+        let _ = shell.update(cx, |view, cx| view.launch_bot(&name, window, cx));
     })
+}
+
+/// 为一个 Bot 创建开场提示词输入框，并把每次变化写回配置。
+fn make_bot_prompt_input(
+    name: String,
+    initial: String,
+    window: &mut Window,
+    cx: &mut Context<ShellView>,
+) -> (Entity<TextareaState>, Subscription) {
+    let input = cx.new(|cx| {
+        let mut state =
+            TextareaState::new(window, cx).placeholder("开场提示词（可选）：开始会话时自动发送");
+        if !initial.is_empty() {
+            state.set_value(initial, window, cx);
+        }
+        state
+    });
+    let subscription = cx.subscribe(&input, move |shell, input, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            let value = input.read(cx).value().to_string();
+            shell.set_bot_starter_prompt(&name, &value, cx);
+        }
+    });
+    (input, subscription)
+}
+
+/// 读取本地 `token_usage` 表的累计 token，格式化成侧栏徽标。
+///
+/// 读取失败或零用量返回 `None`，不显示假徽标。
+fn read_usage_badge(config_root: &Path) -> Option<String> {
+    let repo = open_usage_repo(config_root).ok()?;
+    let summary = repo.summary().ok()?;
+    let total =
+        summary.input_tokens + summary.output_tokens + summary.cache_read + summary.cache_write;
+    format_usage_badge(total)
 }
 
 /// Bot 页可选的 Agent 预设：本地 Agent 目录；目录还没回来时至少给出默认预设。

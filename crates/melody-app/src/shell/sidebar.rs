@@ -144,6 +144,8 @@ pub struct WorkbenchSidebarData {
     pub update_detail: String,
     /// 更新卡是否已被用户关闭。
     pub update_card_dismissed: bool,
+    /// 「用量」导航行尾部的紧凑 token 徽标；`None` 表示零用量或读取失败，不显示。
+    pub usage_badge: Option<String>,
     /// 工作台原生的项目 / 会话树（由 `WorkbenchSidebar` 提供）。
     pub workbench_tree: AnyElement,
 }
@@ -798,6 +800,8 @@ struct NavRow {
     action: SidebarAction,
     active: bool,
     end: Option<AnyElement>,
+    /// 常驻行尾标记（如用量徽标），不随悬停渐显。
+    badge: Option<AnyElement>,
 }
 
 /// 导航行共用的样式与动效句柄（每帧构造一次，避免逐行重复克隆）。
@@ -1161,6 +1165,7 @@ impl SidebarView {
                     .child(new_shortcut)
                     .into_any_element(),
             ),
+            badge: None,
         });
         let items: [(WorkbenchNav, &str, IconName, SidebarAction); 6] = [
             (
@@ -1200,13 +1205,26 @@ impl SidebarView {
                 SidebarAction::OpenBot,
             ),
         ];
-        rows.extend(items.into_iter().map(|(nav, label, icon, action)| NavRow {
-            nav,
-            label,
-            icon,
-            action,
-            active: wb.active == nav,
-            end: None,
+        rows.extend(items.into_iter().map(|(nav, label, icon, action)| {
+            NavRow {
+                nav,
+                label,
+                icon,
+                action,
+                active: wb.active == nav,
+                end: None,
+                badge: (nav == WorkbenchNav::Usage)
+                    .then(|| {
+                        wb.usage_badge.as_ref().map(|badge| {
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted_text)
+                                .child(badge.clone())
+                                .into_any_element()
+                        })
+                    })
+                    .flatten(),
+            }
         }));
         let nav_len = rows.len();
 
@@ -1607,6 +1625,7 @@ impl SidebarView {
             action,
             active,
             end,
+            badge,
         } = row;
         let id = workbench_nav_id(nav);
         let on_click = self.handler(action);
@@ -1678,6 +1697,9 @@ impl SidebarView {
                     .text_sm()
                     .child(label.to_string()),
             );
+        if let Some(badge) = badge {
+            element = element.child(div().flex_shrink_0().child(badge));
+        }
         if let Some(end) = end {
             // 空间先占好，只动透明度：渐显不会让标题长度跳变。
             element = element.child(div().flex_shrink_0().opacity(tools_opacity).child(end));
@@ -2561,6 +2583,7 @@ mod render_tests {
                     update_count: 0,
                     update_detail: String::new(),
                     update_card_dismissed: true,
+                    usage_badge: None,
                     workbench_tree: div().into_any_element(),
                 }),
                 motion_enabled: true,
