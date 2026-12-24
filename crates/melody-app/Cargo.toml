@@ -23,6 +23,7 @@ gpui-tray = { version = "0.3", default-features = false, features = [
 ] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+agents-acp = { workspace = true }
 agents-db = { path = "../agents-db" }
 melody-core = { path = "../melody-core" }
 melody-engine = { path = "../melody-engine" }
