@@ -129,11 +129,12 @@ fn main() {
                 if let Some(delay) = handshake_delay {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
-                reply(
-                    &mut stdout,
-                    id,
-                    session_payload(&session_id, config_options, efforts),
-                );
+                let mut payload = session_payload(&session_id, config_options, efforts);
+                if send_banner {
+                    // 与真实 pi-acp 一致：响应里声明启动横幅原文，横幅本身在响应之后推送。
+                    payload["_meta"] = json!({ "piAcp": { "startupInfo": STARTUP_BANNER } });
+                }
+                reply(&mut stdout, id, payload);
                 if send_banner {
                     send_startup_banner(&mut stdout, &session_id);
                 }
@@ -309,12 +310,10 @@ fn text(out: &mut impl Write, session_id: &str, chunk: &str) {
 }
 
 /// pi-acp 在建会话后、首轮 prompt 前推的启动横幅（真实报文约 5KB，这里取同形）。
+const STARTUP_BANNER: &str = "pi v1.8.0\n---\n\n## Skills\n- /tmp/skills/lark-task/SKILL.md\n- /tmp/skills/lark-slides/SKILL.md\n\n## Extensions\n- /tmp/extensions/alma-live.ts\n";
+
 fn send_startup_banner(out: &mut impl Write, session_id: &str) {
-    text(
-        out,
-        session_id,
-        "pi v1.8.0\n---\n\n## Skills\n- /tmp/skills/lark-task/SKILL.md\n- /tmp/skills/lark-slides/SKILL.md\n\n## Extensions\n- /tmp/extensions/alma-live.ts\n",
-    );
+    text(out, session_id, STARTUP_BANNER);
 }
 
 fn thought(out: &mut impl Write, session_id: &str, chunk: &str) {
