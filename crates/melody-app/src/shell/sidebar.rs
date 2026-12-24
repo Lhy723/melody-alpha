@@ -850,7 +850,7 @@ impl SidebarView {
         end: Option<AnyElement>,
         on_click: ClickHandler,
     ) -> AnyElement {
-        let mut row = div()
+        let mut row = h_flex()
             .id(id)
             .group(id)
             .relative()
