@@ -456,6 +456,10 @@ struct Inner {
     session_modes: StdRwLock<Option<SessionModes>>,
     /// 同上，可选思考强度。
     session_efforts: StdRwLock<Option<SessionEfforts>>,
+    /// pi-acp 在 `session/new` / `session/load` 响应里声明的启动横幅原文
+    /// （`_meta.piAcp.startupInfo`）。横幅由 pi-acp 用 `setTimeout(..., 0)` 在响应
+    /// 之后推送，可能在首轮 prompt 发出后才到达；按原文精确丢弃一次。
+    startup_info: StdMutex<Option<String>>,
     events: mpsc::Sender<SessionEvent>,
     authorized: AuthorizedDirs,
     terminals: TerminalManager,
@@ -635,6 +639,7 @@ impl AcpClient {
             session_models: StdRwLock::new(None),
             session_modes: StdRwLock::new(None),
             session_efforts: StdRwLock::new(None),
+            startup_info: StdMutex::new(None),
             events: events_tx,
             authorized: config.authorized_dirs.clone(),
             terminals: TerminalManager::new(terminal_timeout),
@@ -773,6 +778,7 @@ impl AcpClient {
                 Some(self.inner.config.handshake_timeout),
             )
             .await?;
+        self.inner.remember_startup_info(&value);
         SessionInfo::from_value(&value)
     }
 
@@ -796,6 +802,7 @@ impl AcpClient {
                 Some(self.inner.config.handshake_timeout),
             )
             .await?;
+        self.inner.remember_startup_info(&value);
         SessionInfo::from_value(&value)
     }
 
@@ -1226,6 +1233,7 @@ impl AcpClient {
                 Some(self.inner.config.handshake_timeout),
             )
             .await?;
+        self.inner.remember_startup_info(&value);
         let session = SessionInfo::from_value(&value)?;
         *write(&self.inner.session_id) = session.session_id.clone();
         let seed = options.seed.clone();
@@ -1504,6 +1512,26 @@ impl Inner {
         lock(&self.turn).running
     }
 
+    /// 记住 pi-acp 在 `session/new` / `session/load` 响应里声明的启动横幅原文。
+    fn remember_startup_info(&self, response: &Value) {
+        let info = response
+            .pointer("/_meta/piAcp/startupInfo")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        *lock(&self.startup_info) = info;
+    }
+
+    /// 正文块与已声明的启动横幅原文完全一致时丢弃一次（只丢一次，避免误伤后续回答）。
+    fn consume_startup_info(&self, text: &str) -> bool {
+        let mut startup = lock(&self.startup_info);
+        if startup.as_deref() == Some(text) {
+            *startup = None;
+            return true;
+        }
+        false
+    }
+
     fn current_turn_epoch(&self) -> AcpResult<u64> {
         let turn = lock(&self.turn);
         if !turn.running {
@@ -1590,19 +1618,27 @@ impl Inner {
         let update = params.get("update").cloned().unwrap_or(Value::Null);
         match crate::protocol::SessionUpdate::from_value(&update) {
             crate::protocol::SessionUpdate::AgentMessageChunk { content } => {
-                // 正式回答只可能落在回合内。pi-acp 0.0.35 在 `session/new`
-                // 之后、任何 `session/prompt` 之前会推一条约 5KB 的启动横幅
-                // （`pi v1.8.0` + `## Skills` / `## Extensions` 的绝对路径清单），
-                // 帧类型仍是 `agent_message_chunk`。它不是回答：这里直接丢弃，
-                // 否则会被当成助手正文铺满聊天屏并混进首轮回答。
+                let text = content.text().unwrap_or_default().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                // pi-acp 在 `session/new` 响应里声明了启动横幅原文
+                // （`_meta.piAcp.startupInfo`），并用 `setTimeout(..., 0)` 在响应
+                // 之后推送。首轮 prompt 可能先于横幅帧发出，此时 `turn_running()`
+                // 已为 true；按原文精确丢弃一次，不依赖到达时机。
+                if self.consume_startup_info(&text) {
+                    return;
+                }
+                // 没有声明原文的 Agent：正式回答只可能落在回合内。pi-acp 0.0.35
+                // 在 `session/new` 之后、任何 `session/prompt` 之前会推一条约 5KB
+                // 的启动横幅（`pi v1.8.0` + `## Skills` / `## Extensions` 的绝对
+                // 路径清单），帧类型仍是 `agent_message_chunk`。它不是回答：这里
+                // 直接丢弃，否则会被当成助手正文铺满聊天屏并混进首轮回答。
                 if !self.turn_running() {
                     return;
                 }
-                let text = content.text().unwrap_or_default().to_string();
-                if !text.is_empty() {
-                    self.emit(SessionEvent::ContentDelta { text, raw: content })
-                        .await;
-                }
+                self.emit(SessionEvent::ContentDelta { text, raw: content })
+                    .await;
             }
             crate::protocol::SessionUpdate::AgentThoughtChunk { content } => {
                 // 同上：回合外的思考块只是启动期输出，不进聊天流。
