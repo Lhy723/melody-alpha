@@ -25,7 +25,8 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+    StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -2914,6 +2915,38 @@ impl WorkbenchView {
                     let _ = weak.update(cx, |view, cx| view.toggle_context_panel(cx));
                 })
         };
+        let refresh = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-refresh")
+                    .ghost()
+                    .small()
+                    .tooltip("刷新")
+                    .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw).size_4())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.reload(cx);
+                            cx.notify();
+                        });
+                    }),
+                "wb-refresh",
+            )
+        };
+        let harness = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-harness-toggle")
+                    .ghost()
+                    .small()
+                    .selected(self.harness_open)
+                    .tooltip("Harness 管理")
+                    .icon(Icon::new(gpui_kit::assets::IconName::Wrench).size_4())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.toggle_harness_panel(cx));
+                    }),
+                "wb-harness-toggle",
+            )
+        };
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
@@ -2955,6 +2988,8 @@ impl WorkbenchView {
                 ),
             )
             .child(new_session)
+            .child(refresh)
+            .child(harness)
             .child(context_toggle)
             .child(terminal)
             .into_any_element()
@@ -6087,18 +6122,18 @@ pub(super) fn choice_menu(
                     let checked = spec.current.as_deref() == Some(choice.id.as_str());
                     let item = if kind == OptionKind::Mode && is_full_access_look(&choice.id) {
                         let name = choice.name.clone();
-                        let item = PopupMenuItem::element(move |_, _| {
-                            div().text_color(danger).child(name.clone())
-                        });
-                        if checked {
-                            item
-                        } else {
-                            item.icon(
-                                Icon::new(IconName::TriangleAlert)
-                                    .size_3()
-                                    .text_color(danger),
-                            )
-                        }
+                        PopupMenuItem::element(move |_, _| {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .text_color(danger)
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size_3()
+                                        .text_color(danger),
+                                )
+                                .child(name.clone())
+                        })
                     } else {
                         PopupMenuItem::new(choice.name.clone())
                     };
@@ -8108,6 +8143,44 @@ mod layout_tests {
         assert!(
             (panel.right() - px(WINDOW_W)).abs() <= px(1.0),
             "没有工作区时 Harness 面板被挤出窗口：{panel:?}"
+        );
+    }
+
+    /// 顶栏重新提供 Harness 开关与刷新按钮：移除侧栏工具条后仍能从顶栏打开面板。
+    #[gpui_kit::test]
+    fn header_exposes_harness_toggle_and_refresh(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(
+            cx.debug_bounds("wb-refresh").is_some(),
+            "顶栏应有手动刷新按钮"
+        );
+        let harness = cx
+            .debug_bounds("wb-harness-toggle")
+            .expect("顶栏应有 Harness 开关");
+        cx.simulate_click(harness.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.harness_open),
+            "点击顶栏 Harness 开关应打开面板"
+        );
+        assert!(
+            cx.debug_bounds("wb-harness-panel").is_some(),
+            "点击顶栏 Harness 开关后应渲染面板"
         );
     }
 
