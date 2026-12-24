@@ -31,6 +31,25 @@ pub fn plan_tick(list: &RoutineList, now_ms: i64, tick: u32) -> RoutineTickPlan 
     }
 }
 
+/// 把一次 tick 里成功启动的到期任务记入 `last_run_ms`；返回是否有记录变化。
+///
+/// 只有 `launch` 返回 `true`（提示词真的交给引擎）才记录，避免启动失败时
+/// 假装已经运行过；记录后同一任务在下一个间隔前不会再次到期。
+pub fn record_launched(
+    list: &mut RoutineList,
+    due: &[Routine],
+    now_ms: i64,
+    mut launch: impl FnMut(&Routine) -> bool,
+) -> bool {
+    let mut recorded = false;
+    for routine in due {
+        if launch(routine) && list.record_run(&routine.id, now_ms) {
+            recorded = true;
+        }
+    }
+    recorded
+}
+
 #[cfg(test)]
 mod tests {
     use melody_core::routines::{Routine, RoutineList, RoutineSchedule};

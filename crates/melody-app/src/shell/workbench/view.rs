@@ -1009,7 +1009,9 @@ impl WorkbenchView {
             state.set_value(prompt.to_string(), window, cx)
         });
         self.send_prompt(window, cx);
-        let sent = self.composer_state(cx).read(cx).value().is_empty();
+        // 发送后草稿会话已变成 Running，`composer_state` 会切到贴底 Composer；
+        // 必须检查发送前捕获的那个输入框，否则贴底草稿会让这里误判为未发送。
+        let sent = composer.read(cx).value().is_empty();
         if !sent {
             cx.notify();
         }
@@ -6948,6 +6950,7 @@ mod layout_tests {
         WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
+    use crate::shell::routines_scheduler;
     use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
     use crate::shell::workbench::home::{HomeMode, HOME_GREETING};
     use crate::shell::workbench::store::WorkspaceNode;
@@ -6956,6 +6959,7 @@ mod layout_tests {
         point, px, size, AppContext as _, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent,
         ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
     };
+    use melody_core::routines::{Routine, RoutineList, RoutineSchedule};
     use melody_core::{AppConfig, ConfigStore, CustomAgentConfig};
     use melody_engine::{
         AgentAcpState, AgentDistribution, AgentSummary, EngineEvent, SessionChoice,
@@ -7780,6 +7784,100 @@ mod layout_tests {
             view.store.as_ref().expect("store").list().expect("列表")[0].clone()
         });
         assert_eq!(node.sessions.len(), 1, "发送后草稿会话应落库");
+    }
+
+    /// 回归：贴底 Composer 里已有未发送草稿时，启动 Bot / 定时任务提示词仍应
+    /// 判定为已发送，并让调度器记录 `last_run_ms`（否则任务每 30 秒重复触发）。
+    #[gpui_kit::test]
+    fn launch_with_draft_in_bottom_composer_reports_sent_and_records_run(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.select_workspace(workspace.id.clone(), cx);
+        });
+
+        // 贴底 Composer 里留一段未发送草稿：旧实现发送后重新取 composer_state
+        // 会拿到它，误判为「提示词没发出去」。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("未发送的草稿".to_string(), window, cx);
+                });
+            });
+        });
+
+        let now_ms = 1_767_225_600_000;
+        let routine = Routine {
+            id: "r-regression".to_string(),
+            name: "回归".to_string(),
+            prompt: "整理今天的改动".to_string(),
+            schedule: RoutineSchedule::Every { minutes: 5 },
+            enabled: true,
+            last_run_ms: None,
+            created_at_ms: now_ms - 10 * 60_000,
+            updated_at_ms: now_ms - 10 * 60_000,
+            ..Routine::default()
+        };
+        let mut list = RoutineList {
+            routines: vec![routine],
+            ..RoutineList::default()
+        };
+        let due = list.due_routines(now_ms);
+        assert_eq!(due.len(), 1, "回归任务应到期");
+
+        let recorded = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                routines_scheduler::record_launched(&mut list, &due, now_ms, |routine| {
+                    view.launch_session_with_agent_and_prompt(
+                        &routine.agent_preset,
+                        &routine.prompt,
+                        window,
+                        cx,
+                    )
+                })
+            })
+        });
+        assert!(recorded, "提示词已发送时应记录 last_run_ms");
+        assert_eq!(
+            list.get("r-regression")
+                .and_then(|routine| routine.last_run_ms),
+            Some(now_ms),
+            "成功启动后应写入 last_run_ms，避免 30 秒后重复触发"
+        );
+
+        let session_id = view
+            .read_with(cx, |view, _| view.active_session.clone())
+            .expect("启动后应有活动会话");
+        view.read_with(cx, |view, cx| {
+            let chat = view.chats.get(&session_id).expect("会话已入表");
+            assert!(
+                chat.blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::User { text } if text == "整理今天的改动")),
+                "定时任务提示词应进入对话流"
+            );
+            assert_eq!(
+                view.composer.read(cx).value().to_string(),
+                "未发送的草稿",
+                "贴底 Composer 的草稿不应被定时任务清掉"
+            );
+        });
     }
 
     /// 重启后配置里记着的草稿 id 不在库里：按原 id 重建草稿，页面保持

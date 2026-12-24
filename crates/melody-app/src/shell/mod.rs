@@ -1349,25 +1349,25 @@ impl ShellView {
             return;
         }
         let mut next = self.routines.clone();
-        let mut recorded = false;
-        for routine in plan.due {
-            let launched = self.workbench_view.update(cx, |view, cx| {
-                view.launch_session_with_agent_and_prompt(
-                    &routine.agent_preset,
-                    &routine.prompt,
-                    window,
-                    cx,
-                )
+        let recorded =
+            routines_scheduler::record_launched(&mut next, &plan.due, now_ms, |routine| {
+                self.workbench_view.update(cx, |view, cx| {
+                    view.launch_session_with_agent_and_prompt(
+                        &routine.agent_preset,
+                        &routine.prompt,
+                        window,
+                        cx,
+                    )
+                })
             });
-            if launched && next.record_run(&routine.id, now_ms) {
-                recorded = true;
-            }
-        }
         if recorded {
             let config_root = self.app_state.read(cx).config_root();
-            if let Err(error) = RoutineStore::new(config_root).save(&next) {
-                tracing::warn!(%error, "定时任务运行记录写盘失败");
-                self.routine_error = Some(format!("保存定时任务失败：{error}"));
+            match RoutineStore::new(config_root).save(&next) {
+                Ok(()) => self.routine_error = None,
+                Err(error) => {
+                    tracing::warn!(%error, "定时任务运行记录写盘失败");
+                    self.routine_error = Some(format!("保存定时任务失败：{error}"));
+                }
             }
             self.routines = next;
             cx.notify();
