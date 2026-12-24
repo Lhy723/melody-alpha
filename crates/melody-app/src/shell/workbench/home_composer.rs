@@ -623,16 +623,10 @@ impl WorkbenchView {
             .child(div().flex_1())
             .child(switch);
 
-        let workflow_note = (self.home.mode() == HomeMode::Workflow).then(|| {
-            probe(
-                div()
-                    .text_size(px(11.))
-                    .text_color(subtitle)
-                    .child("工作流编排即将接入：首条消息仍按对话发起"),
-                "wb-home-workflow-note",
-            )
-            .into_any_element()
-        });
+        // 工作流档位：首页显示真实发起卡（选择器 + 步骤蓝图 + 开始按钮），
+        // 对话档位保持原样。
+        let workflow_card = (self.home.mode() == HomeMode::Workflow)
+            .then(|| self.render_workflow_card(weak, session_id, cx));
 
         let pickup = self.render_home_pickup(weak, window, cx);
         let drop_overlay = self.render_home_drop_overlay(motion_enabled, &palette);
@@ -671,9 +665,19 @@ impl WorkbenchView {
                 motion_enabled,
                 agent_row,
             ))
+            .when_some(workflow_card, |this, card| {
+                this.child(motion::animated_stagger_scale_rise(
+                    motion::transition_id("wb-home-workflow-in", "", generation),
+                    2,
+                    motion_enabled,
+                    motion::RISE_OFFSET,
+                    motion::CARD_ENTER_INSET,
+                    card,
+                ))
+            })
             .child(motion::animated_stagger_scale_rise(
                 motion::transition_id("wb-home-card-in", "", generation),
-                2,
+                3,
                 motion_enabled,
                 motion::RISE_OFFSET,
                 motion::CARD_ENTER_INSET,
@@ -681,13 +685,12 @@ impl WorkbenchView {
             ))
             .child(motion::animated_stagger_rise(
                 motion::transition_id("wb-home-tray-in", "", generation),
-                3,
+                4,
                 motion_enabled,
                 motion::PRESENCE_OFFSET,
                 context_row,
             ))
-            .when_some(pickup, |this, pickup| this.child(pickup))
-            .when_some(workflow_note, |this, note| this.child(note));
+            .when_some(pickup, |this, pickup| this.child(pickup));
         if let Some(max_width) = self.chat_max_width(cx) {
             column = column.max_w(max_width);
         }

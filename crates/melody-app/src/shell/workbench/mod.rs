@@ -13,5 +13,6 @@ mod home_pickup;
 mod home_starline;
 mod store;
 mod view;
+mod workflow;
 
 pub(crate) use view::{WorkbenchSidebar, WorkbenchView};
