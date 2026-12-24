@@ -1989,3 +1989,118 @@ fn fork_is_rejected_while_session_is_starting() {
     );
     engine.shutdown_all();
 }
+
+#[test]
+fn option_change_during_fork_is_rejected_and_prompt_stays_deferred() {
+    let fixture = fixture();
+    let mut engine = start_with(
+        &fixture,
+        preset_with_env(
+            &fixture,
+            &[
+                ("FAKE_AGENT_EXTENSIONS", "1"),
+                ("FAKE_AGENT_HANDSHAKE_DELAY_MS", "800"),
+            ],
+        ),
+    );
+    run_turn(&mut engine, &fixture, "先聊一轮");
+
+    // 分叉、切选项、发消息背靠背：分叉期间选项切换应被拒绝，prompt 应积压。
+    engine.send(EngineCmd::ForkSession {
+        session_id: fixture.session_id.clone(),
+        external_path: None,
+        seed: None,
+        auto_seed: false,
+    });
+    engine.send(EngineCmd::SetSessionOption {
+        session_id: fixture.session_id.clone(),
+        model: Some(OptionChange::Set("late-model".to_string())),
+        mode: None,
+        effort: None,
+    });
+    engine.send(EngineCmd::SendPrompt {
+        session: key(&fixture),
+        text: "分叉时发的".to_string(),
+    });
+
+    let events = drive(
+        &mut engine,
+        DEADLINE,
+        |_, _| {},
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::ForkOutcome { .. }))
+        },
+    );
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::OptionApplied { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("分叉期间切换选项应得到明确结果");
+    assert!(
+        error.as_deref().unwrap_or_default().contains("正在分叉"),
+        "分叉期间应拒绝选项切换：{error:?}"
+    );
+    let fork = events
+        .iter()
+        .find_map(|event| match event {
+            EngineEvent::ForkOutcome { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .expect("应收到分叉结果");
+    assert_eq!(
+        fork,
+        Some(ForkResult {
+            session_id: "fake-fork-1".to_string(),
+            method: ForkMethod::Native,
+            seed_prompt: None,
+        })
+    );
+
+    // ForkOutcome 到达时，prompt 还没下发，选项 RPC 也没有插进分叉。
+    let dump = std::fs::read_to_string(&fixture.option_dump).unwrap_or_default();
+    assert!(
+        !dump.contains("分叉时发的"),
+        "分叉尚未收尾就下发了新 prompt：{dump}"
+    );
+    assert!(
+        !dump.contains("\"modelId\":\"late-model\""),
+        "分叉期间不应下发 session/set_model：{dump}"
+    );
+
+    // 分叉结束后积压的 prompt 才真正跑起来。
+    let finished = drive(
+        &mut engine,
+        DEADLINE,
+        |event, engine| {
+            if let EngineEvent::Permission { permission, .. } = event {
+                engine.send(EngineCmd::RespondPermission {
+                    session_id: fixture.session_id.clone(),
+                    request_id: permission.request_id.clone(),
+                    option_id: "allow-once".to_string(),
+                });
+            }
+        },
+        saw_turn_finished,
+    );
+    let dump = wait_for_file_contains(&fixture.option_dump, "分叉时发的");
+    assert!(
+        dump.contains("分叉时发的"),
+        "分叉结束后积压的消息没有下发：{dump}"
+    );
+    assert!(
+        finished.iter().any(|event| matches!(
+            event,
+            EngineEvent::Ready {
+                resumed: true,
+                acp_session_id,
+                ..
+            } if acp_session_id == "fake-session"
+        )),
+        "分叉后的新回合应继续原会话：{finished:#?}"
+    );
+    engine.shutdown_all();
+}

@@ -574,6 +574,14 @@ impl Engine {
             });
             return;
         };
+        // 分叉进行中不向同一个客户端并发下发 set_*：等用户分叉结束后再改。
+        if slot.fork_pending {
+            let _ = self.events.send(EngineEvent::OptionApplied {
+                session_id: session_id.to_string(),
+                error: Some("会话正在分叉，请稍候。".to_string()),
+            });
+            return;
+        }
         let mut set_model = None;
         match model {
             Some(OptionChange::Set(id)) => {
@@ -1149,6 +1157,13 @@ impl Engine {
     // ── 回合 ──────────────────────────────────────────────────────────────
 
     fn pump(&mut self, session_id: &str) {
+        if self
+            .slots
+            .get(session_id)
+            .is_some_and(|slot| slot.fork_pending)
+        {
+            return;
+        }
         let mut out = Vec::new();
         let mut user_text = None;
         if let Some(slot) = self.slots.get_mut(session_id) {
