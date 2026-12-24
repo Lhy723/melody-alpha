@@ -197,6 +197,8 @@ pub struct WorkbenchSettings {
     pub terminal_height: f32,
     /// 右侧上下文面板是否展开（M1b 起接线）。
     pub context_panel_open: bool,
+    /// 右侧 Harness 管理面板是否展开。
+    pub harness_panel_open: bool,
     /// 上下文面板宽度，约束在
     /// [`WORKBENCH_CONTEXT_WIDTH_MIN`]..=[`WORKBENCH_CONTEXT_WIDTH_MAX`]。
     pub context_panel_width: f32,
@@ -231,6 +233,7 @@ impl Default for WorkbenchSettings {
             terminal_open: false,
             terminal_height: WORKBENCH_TERMINAL_HEIGHT_DEFAULT,
             context_panel_open: false,
+            harness_panel_open: false,
             context_panel_width: WORKBENCH_CONTEXT_WIDTH_DEFAULT,
             composer_agent_id: None,
             composer_model: None,
@@ -719,6 +722,7 @@ mod tests {
         assert_eq!(defaults.context_panel_width, 320.0);
         assert!(!defaults.terminal_open);
         assert!(!defaults.context_panel_open);
+        assert!(!defaults.harness_panel_open);
 
         let dir = TempDir::new()?;
         let store = ConfigStore::new(dir.path());

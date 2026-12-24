@@ -419,6 +419,8 @@ pub struct CommandView {
     pub name: String,
     /// 描述。
     pub description: String,
+    /// 参数提示（Agent 可选提供）。
+    pub input_hint: Option<String>,
 }
 
 // ── 持久化消息 ─────────────────────────────────────────────────────────────

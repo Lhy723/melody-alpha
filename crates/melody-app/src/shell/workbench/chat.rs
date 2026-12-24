@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 
 use agents_db::SessionStatus;
 use gpui_kit::ScrollHandle;
-use melody_engine::{PermissionView, RpcId, StoredMessage, ToolCallView, TurnUsage};
+use melody_engine::{
+    CommandView, PermissionView, PlanEntryView, RpcId, StoredMessage, ToolCallView, TurnUsage,
+};
 
 /// 折叠默认值：来自设置页「对话」，只影响新建块，不改已展开的块。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,6 +91,12 @@ pub(super) struct ChatState {
     pub error: Option<String>,
     /// 会话模式（Agent 通过 `ModeChanged` 报告）。
     pub mode: Option<String>,
+    /// Agent 最近一次上报的任务计划（空 = 没有计划）。
+    pub plan: Vec<PlanEntryView>,
+    /// 计划面板是否展开。
+    pub plan_open: bool,
+    /// Agent 自报的斜杠命令（`available_commands_update`）。
+    pub commands: Vec<CommandView>,
     /// 是否自动贴底：用户向上滚动后暂停，滚回底部恢复。
     pub stick: bool,
     /// 是否已经从数据库取过历史。
@@ -116,6 +124,9 @@ impl ChatState {
             status: SessionStatus::Idle,
             error: None,
             mode: None,
+            plan: Vec::new(),
+            plan_open: true,
+            commands: Vec::new(),
             stick: true,
             loaded: false,
             last_offset: 0.0,
@@ -182,6 +193,38 @@ impl ChatState {
     pub fn permission_resolved(&mut self, request_id: &RpcId) {
         self.permissions
             .retain(|pending| &pending.request_id != request_id);
+    }
+
+    /// Agent 上报了新的计划：整体替换（ACP 每次发的都是全量列表）。
+    pub fn set_plan(&mut self, entries: Vec<PlanEntryView>) {
+        self.plan = entries;
+        if self.plan.is_empty() {
+            self.plan_open = true;
+        }
+    }
+
+    /// 计划面板折叠 / 展开。
+    pub fn toggle_plan(&mut self) {
+        if self.plan.is_empty() {
+            return;
+        }
+        self.plan_open = !self.plan_open;
+    }
+
+    /// 计划完成度：`(已完成, 总数)`。
+    pub fn plan_progress(&self) -> (usize, usize) {
+        (
+            self.plan
+                .iter()
+                .filter(|entry| entry.status == "completed")
+                .count(),
+            self.plan.len(),
+        )
+    }
+
+    /// Agent 上报了新的斜杠命令列表。
+    pub fn set_commands(&mut self, commands: Vec<CommandView>) {
+        self.commands = commands;
     }
 
     /// 回合结束：收尾正文、记用量、按默认值折叠 / 保留思考。
@@ -380,5 +423,33 @@ mod tests {
             text: "收尾".to_string(),
         });
         assert_eq!(chat.last_assistant_text().as_deref(), Some("最终答案"));
+    }
+
+    #[test]
+    fn plan_progress_counts_completed_entries() {
+        let mut chat = ChatState::new();
+        chat.set_plan(vec![
+            PlanEntryView {
+                content: "读代码".to_string(),
+                status: "completed".to_string(),
+            },
+            PlanEntryView {
+                content: "改代码".to_string(),
+                status: "in_progress".to_string(),
+            },
+            PlanEntryView {
+                content: "跑测试".to_string(),
+                status: "pending".to_string(),
+            },
+        ]);
+        assert_eq!(chat.plan_progress(), (1, 3));
+        assert!(chat.plan_open, "新计划默认展开");
+        chat.toggle_plan();
+        assert!(!chat.plan_open);
+        // 空计划不画面板，也不接受折叠切换。
+        chat.set_plan(Vec::new());
+        assert_eq!(chat.plan_progress(), (0, 0));
+        chat.toggle_plan();
+        assert!(chat.plan_open);
     }
 }

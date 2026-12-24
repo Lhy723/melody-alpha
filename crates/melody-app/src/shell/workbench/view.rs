@@ -14,6 +14,7 @@ use std::{
 };
 
 use agents_db::{Delegation, Session, SessionStatus};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -21,10 +22,9 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
-    switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+    StyledExt as _,
 };
-
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::{
@@ -33,8 +33,8 @@ use melody_core::{
     WORKBENCH_TERMINAL_HEIGHT_MIN,
 };
 use melody_engine::{
-    AgentAcpState, AgentSummary, CustomAgentSpec, EngineCmd, EngineConfig, EngineEvent,
-    EngineHandle, EngineRuntime, OptionChange, PermissionView, PromptResource, RpcId,
+    AgentAcpState, AgentSummary, CommandView, CustomAgentSpec, EngineCmd, EngineConfig,
+    EngineEvent, EngineHandle, EngineRuntime, OptionChange, PermissionView, PromptResource, RpcId,
     SessionChoice, SessionKey,
 };
 use melody_mcp_bridge::{ExposedTool, McpBridge};
@@ -49,6 +49,7 @@ use crate::plugins::mention_input::detect_mention;
 use crate::plugins::pages::PathPickGuard;
 use crate::plugins::renderer::{palette_from_app, render_markdown_readonly, TokenPalette};
 use crate::services::AppServices;
+use crate::settings::agents_page::AgentsPage;
 use crate::terminal_surface::{
     TerminalHooks, TerminalInputHook, TerminalPane, TerminalSelection, TerminalSelectionEndHook,
     TerminalSurface,
@@ -76,6 +77,8 @@ const MENU_HEIGHT_MIN: f32 = 160.0;
 const MODEL_FILTER_THRESHOLD: usize = 8;
 /// 模型浮层里过滤框占的高度（含与列表的间距），算列表上限时扣掉。
 const MODEL_FILTER_HEIGHT: f32 = 34.0;
+/// 右侧 Harness 管理面板宽度。
+const HARNESS_PANEL_WIDTH: f32 = 380.0;
 
 /// 给布局探针挂上 `debug_selector`（仅测试构建记录边界）。
 ///
@@ -100,13 +103,6 @@ fn probe_dynamic<E: InteractiveElement>(el: E, selector: impl Fn() -> String + '
 #[cfg(not(test))]
 fn probe_dynamic<E>(el: E, _selector: impl Fn() -> String + 'static) -> E {
     el
-}
-
-/// 工作台要壳层替它做的事（工作台不持有路由）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkbenchEvent {
-    /// 打开插件中心（插件工具面板空态里的入口）。
-    OpenPluginHub,
 }
 
 /// 终端抽屉改高 / 右栏改宽的拖拽载荷。
@@ -225,10 +221,10 @@ pub(crate) struct WorkbenchView {
     pending_send: bool,
     /// MCP 桥：Composer 工具胶囊与工具卡反查共用。
     mcp_bridge: Option<Arc<McpBridge>>,
-    /// Composer 插件工具面板是否展开。
-    plugin_tools_open: bool,
-    /// 插件工具面板的滚动状态：工具多时要有滚动条，也要能回到顶部。
-    plugin_tools_scroll: ScrollHandle,
+    /// 右侧 Harness 管理面板是否展开。
+    harness_open: bool,
+    /// 内嵌的 Agent 管理页：与设置页共用同一份配置与安装状态。
+    harness_page: Entity<AgentsPage>,
     /// Composer 模型浮层是否展开（自定义浮层：几十个模型要过滤 + 滚动）。
     model_menu_open: bool,
     /// 模型浮层的过滤输入。
@@ -251,10 +247,16 @@ pub(crate) struct WorkbenchView {
     attached_images: Vec<AttachedImage>,
     /// `@` 工作区文件扫描是否在后台进行（按根目录去重）。
     mention_scan: Option<PathBuf>,
-    /// `exposed_tools` 的按代缓存：引擎每帧问一次太贵。
-    tools_cache: Option<(u64, Arc<Vec<ExposedTool>>)>,
     /// `@` 浮层里按下的 Enter：等下一次渲染拿到窗口再替换输入框内容。
     pending_mention_accept: bool,
+    /// 斜杠命令浮层：当前高亮项。
+    slash_highlight: usize,
+    /// 斜杠命令浮层是否可见。
+    slash_open: bool,
+    /// 用户按 Esc 关闭时的查询串；查询变了才重新弹出。
+    slash_suppressed: Option<String>,
+    /// 斜杠命令浮层里按下的 Enter：等下一次渲染拿到窗口再替换输入框内容。
+    pending_slash_accept: bool,
     _composer_subscription: Subscription,
     /// 右栏上下文面板状态。
     pub(super) context_panel: ContextPanel,
@@ -328,8 +330,10 @@ impl WorkbenchView {
         let composer_subscription =
             cx.subscribe(&composer, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => {
-                    // `@` 浮层打开时 Enter 先选中候选项，不发送。
-                    if this.mention_open {
+                    // `@` / `/` 浮层打开时 Enter 先选中候选项，不发送。
+                    if this.slash_open {
+                        this.pending_slash_accept = true;
+                    } else if this.mention_open {
                         this.pending_mention_accept = true;
                     } else {
                         this.pending_send = true;
@@ -338,6 +342,7 @@ impl WorkbenchView {
                 }
                 InputEvent::Change => {
                     this.refresh_mention_state(cx);
+                    this.refresh_slash_state(cx);
                     cx.notify();
                 }
                 InputEvent::Focus => {
@@ -396,6 +401,7 @@ impl WorkbenchView {
             this.apply_agent_settings(cx);
         });
         let context_panel = ContextPanel::new(window, cx);
+        let harness_page = cx.new(|cx| AgentsPage::new(app_state.clone(), window, cx));
         let mut view = Self {
             app_state,
             store,
@@ -441,8 +447,8 @@ impl WorkbenchView {
             composer_focused: false,
             pending_send: false,
             mcp_bridge,
-            plugin_tools_open: false,
-            plugin_tools_scroll: ScrollHandle::new(),
+            harness_open: settings.harness_panel_open,
+            harness_page,
             model_menu_open: false,
             model_filter,
             model_menu_scroll: ScrollHandle::new(),
@@ -454,8 +460,11 @@ impl WorkbenchView {
             attached_files: Vec::new(),
             attached_images: Vec::new(),
             mention_scan: None,
-            tools_cache: None,
             pending_mention_accept: false,
+            slash_highlight: 0,
+            slash_open: false,
+            slash_suppressed: None,
+            pending_slash_accept: false,
             _composer_subscription: composer_subscription,
             context_panel,
             context_panel_open: settings.context_panel_open,
@@ -1226,13 +1235,28 @@ impl WorkbenchView {
                         }
                     }
                 }
+                EngineEvent::Plan {
+                    session_id,
+                    entries,
+                } => {
+                    self.chats.entry(session_id).or_default().set_plan(entries);
+                }
+                EngineEvent::Commands {
+                    session_id,
+                    commands,
+                } => {
+                    self.chats
+                        .entry(session_id)
+                        .or_default()
+                        .set_commands(commands);
+                    // 命令列表可能是在用户已经敲了 `/` 之后才到的。
+                    self.refresh_slash_state(cx);
+                }
                 EngineEvent::Fs(outcome) => self.apply_fs_outcome(outcome, cx),
                 EngineEvent::Git(outcome) => self.apply_git_outcome(outcome, cx),
                 EngineEvent::WorkspaceError { action, message } => {
                     self.apply_workspace_error(&action, &message);
                 }
-                // 计划与斜杠命令暂不进对话流（Agent 侧已把它们体现在工具卡里）。
-                EngineEvent::Plan { .. } | EngineEvent::Commands { .. } => {}
             }
         }
         if reload {
@@ -2079,6 +2103,21 @@ impl WorkbenchView {
                 });
             })
         };
+        let harness = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-harness-toggle")
+                    .ghost()
+                    .small()
+                    .selected(self.harness_open)
+                    .tooltip("Harness 管理")
+                    .icon(Icon::new(IconName::Wrench).size_4())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.toggle_harness_panel(cx));
+                    }),
+                "wb-harness-toggle",
+            )
+        };
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
@@ -2094,6 +2133,7 @@ impl WorkbenchView {
                     .font_semibold()
                     .child("工作台"),
             )
+            .child(harness)
             .child(new_chat)
             .child(add)
             .child(refresh)
@@ -2527,6 +2567,199 @@ impl WorkbenchView {
             .into_any_element()
     }
 
+    /// 顶栏 Harness 按钮：展开 / 收起右侧管理面板，并持久化。
+    fn toggle_harness_panel(&mut self, cx: &mut Context<Self>) {
+        self.harness_open = !self.harness_open;
+        let next = self.harness_open;
+        self.app_state.update(cx, |state, cx| {
+            let mut settings = state.workbench().clone();
+            settings.harness_panel_open = next;
+            state.set_workbench(settings, cx);
+        });
+        cx.notify();
+    }
+
+    /// 右侧 Harness 管理面板：当前 Harness 选择器 + 内嵌 Agent 管理页。
+    fn render_harness_panel(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let close = {
+            let weak = weak.clone();
+            icon_action("wb-harness-close", IconName::PanelRight, muted).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| view.toggle_harness_panel(cx));
+                },
+            )
+        };
+        let head = h_flex()
+            .h(px(32.))
+            .w_full()
+            .flex_shrink_0()
+            .gap_2()
+            .items_center()
+            .px(px(12.))
+            .border_b_1()
+            .border_color(border.alpha(0.4))
+            .child(Icon::new(IconName::Wrench).size_4().text_color(muted))
+            .child(div().text_sm().font_semibold().child("Harness"))
+            .child(div().flex_1())
+            .child(close);
+        let selector = self.render_harness_selector(weak, cx);
+        let page = self.harness_page.clone().into_any_element();
+        probe(
+            v_flex()
+                .id("wb-harness-panel")
+                .h_full()
+                .w(px(HARNESS_PANEL_WIDTH))
+                .flex_shrink_0()
+                .min_w_0()
+                .bg(cx.theme().background)
+                .border_l_1()
+                .border_color(border.alpha(0.35))
+                .child(head)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(border.alpha(0.3))
+                        .child(div().text_xs().text_color(muted).child("当前 Harness"))
+                        .child(div().flex_1())
+                        .child(selector),
+                )
+                .child(
+                    div()
+                        .id("wb-harness-body")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .px(px(12.))
+                        .py(px(12.))
+                        .child(page),
+                ),
+            "wb-harness-panel",
+        )
+        .into_any_element()
+    }
+
+    /// 面板顶部的 Harness 选择器：切换后立刻落配置并重新探测。
+    fn render_harness_selector(
+        &self,
+        weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let agents = self.agents.clone();
+        let selected = self.composer_agent_id(cx);
+        let explicit = self
+            .app_state
+            .read(cx)
+            .workbench()
+            .composer_agent_id
+            .clone();
+        let agent_label = agents
+            .iter()
+            .find(|agent| agent.id == selected)
+            .map(|agent| agent.name.clone())
+            .unwrap_or_else(|| "自动选择".to_string());
+        let probe_errors = self.agent_probe_errors.clone();
+        let disabled: HashSet<String> = self.agents_settings.disabled.iter().cloned().collect();
+        let weak_menu = weak.clone();
+        Button::new("wb-harness-select")
+            .ghost()
+            .small()
+            .max_w(px(240.))
+            .label(agent_label)
+            .icon(Icon::new(gpui_kit::assets::IconName::Sparkles).size_3())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, window, _| {
+                let auto = weak_menu.clone();
+                let explicit_now = explicit.clone();
+                let menu = menu.item(
+                    PopupMenuItem::new("自动选择")
+                        .checked(explicit_now.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = auto.update(cx, |view, cx| {
+                                view.set_composer_pref(cx, |settings| {
+                                    settings.composer_agent_id = None
+                                });
+                                view.ensure_agent_probe(cx);
+                            });
+                        }),
+                );
+                let menu = agents.iter().fold(menu, |menu, agent| {
+                    let weak = weak_menu.clone();
+                    let id = agent.id.clone();
+                    let checked = agent.id == selected;
+                    let label =
+                        agent_menu_label(agent, probe_errors.get(&agent.id).map(String::as_str));
+                    menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(checked)
+                            .disabled(!agent.installed || disabled.contains(&agent.id))
+                            .on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.choose_composer_agent(id, cx);
+                                });
+                            }),
+                    )
+                });
+                let note = probe_errors.get(&selected).map(String::as_str).or_else(|| {
+                    agents
+                        .iter()
+                        .find(|agent| agent.id == selected)
+                        .and_then(|agent| agent.acp_note.as_deref())
+                });
+                let menu = match note {
+                    Some(note) => menu.separator().item(PopupMenuItem::label(menu_note(note))),
+                    None => menu,
+                };
+                menu.scrollable(true).max_h(menu_max_height(window))
+            })
+            .into_any_element()
+    }
+
+    /// 主区内容 + 可选的右侧 Harness 面板。
+    fn wrap_main(
+        &mut self,
+        content: AnyElement,
+        weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Harness 面板占右侧固定宽度：内容列显式限宽，`size_full()` 的空状态
+        // 才不会把面板挤出窗口。
+        let content = if self.harness_open {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(content)
+                .into_any_element()
+        } else {
+            content
+        };
+        let mut row = h_flex()
+            .size_full()
+            .min_h_0()
+            .items_stretch()
+            .child(content);
+        if self.harness_open {
+            row = row.child(self.render_harness_panel(weak, cx));
+        }
+        row.into_any_element()
+    }
+
     fn render_main_body(
         &mut self,
         weak: &WeakEntity<Self>,
@@ -2541,7 +2774,7 @@ impl WorkbenchView {
         }
         let Some(node) = self.active_node() else {
             let weak = weak.clone();
-            return centered_empty(
+            let empty = centered_empty(
                 "工作台",
                 "先添加一个本地仓库，工作区与会话都会出现在左侧。",
                 Some((
@@ -2557,13 +2790,14 @@ impl WorkbenchView {
                 )),
                 cx,
             );
+            return self.wrap_main(empty, &weak, cx);
         };
         let workspace_path = node.workspace.root_path.clone();
         let workspace_id = node.workspace.id.clone();
         let Some(session_id) = self.active_session.clone() else {
             let weak = weak.clone();
             let workspace_id = node.workspace.id.clone();
-            return centered_empty(
+            let empty = centered_empty(
                 "还没有会话",
                 "为这个工作区新建一个会话，交给本地 Agent 执行。",
                 Some((
@@ -2581,6 +2815,7 @@ impl WorkbenchView {
                 )),
                 cx,
             );
+            return self.wrap_main(empty, &weak, cx);
         };
 
         self.load_active_history(cx);
@@ -2612,6 +2847,7 @@ impl WorkbenchView {
         } else {
             let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
             let approvals = self.render_approvals(weak, &session_id, cx);
+            let plan = self.render_plan(&session_id, cx);
             let composer = self.render_composer(weak, &session_id, window, cx);
             // 对话区必须撑满主区：横排行默认 `items_center`，`flex_1` 只作用于主轴
             // （宽度），交叉轴高度会退化成内容高度。100 行 Markdown 表格因此把
@@ -2623,6 +2859,7 @@ impl WorkbenchView {
                 .min_h_0()
                 .child(transcript)
                 .child(approvals)
+                .when_some(plan, |this, plan| this.child(plan))
                 .child(composer);
             let column = match self.chat_max_width(cx) {
                 Some(max_width) => column.max_w(max_width).mx_auto(),
@@ -2643,10 +2880,22 @@ impl WorkbenchView {
             .size_full()
             .min_h_0()
             .items_stretch()
-            .child(chat);
+            .child(if self.harness_open {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(chat)
+                    .into_any_element()
+            } else {
+                chat
+            });
         if self.context_panel_open() {
             row = row.child(self.render_context_panel_handle(weak, cx));
             row = row.child(self.render_context_panel(weak, window, cx));
+        }
+        if self.harness_open {
+            row = row.child(self.render_harness_panel(weak, cx));
         }
         row.into_any_element()
     }
@@ -3339,7 +3588,52 @@ impl WorkbenchView {
         let text = state.value();
         let cursor = state.cursor().min(text.len());
         let before = &text[..cursor];
-        detect_mention(before).map(|trigger| (trigger.query, trigger.start))
+        // 同一个识别器也认 `/`（斜杠命令），这里只要 `@`，否则输入 `/`
+        // 会弹出文件候选。
+        detect_mention(before)
+            .filter(|trigger| trigger.trigger == "@")
+            .map(|trigger| (trigger.query, trigger.start))
+    }
+
+    /// 输入框里正在输入的斜杠命令查询（不含 `/`），以及 `/` 的字节下标。
+    fn slash_query(&self, cx: &App) -> Option<(String, usize)> {
+        let state = self.composer.read(cx);
+        let text = state.value();
+        let cursor = state.cursor().min(text.len());
+        slash_trigger(&text[..cursor])
+    }
+
+    fn slash_candidates(&self, cx: &App) -> Vec<CommandView> {
+        let Some((query, _)) = self.slash_query(cx) else {
+            return Vec::new();
+        };
+        let Some(session_id) = self.active_session.as_deref() else {
+            return Vec::new();
+        };
+        let Some(chat) = self.chats.get(session_id) else {
+            return Vec::new();
+        };
+        command_matches(&chat.commands, &query)
+    }
+
+    fn refresh_slash_state(&mut self, cx: &mut Context<Self>) {
+        match self.slash_query(cx) {
+            Some((query, _)) => {
+                if self.slash_suppressed.as_deref() == Some(query.as_str()) {
+                    self.slash_open = false;
+                    return;
+                }
+                let count = self.slash_candidates(cx).len();
+                self.slash_open = count > 0;
+                self.slash_suppressed = None;
+                self.slash_highlight = self.slash_highlight.min(count.saturating_sub(1));
+            }
+            None => {
+                self.slash_open = false;
+                self.slash_suppressed = None;
+                self.slash_highlight = 0;
+            }
+        }
     }
 
     fn refresh_mention_state(&mut self, cx: &mut Context<Self>) {
@@ -3459,11 +3753,54 @@ impl WorkbenchView {
         let state = self.composer.read(cx);
         let text = state.value().to_string();
         let cursor = state.cursor().min(text.len());
+        self.replace_composer_token(trigger_start, cursor, &insert, window, cx);
+        self.mention_open = false;
+        self.mention_suppressed = None;
+        self.mention_highlight = 0;
+        self.composer_focused = true;
+        cx.notify();
+    }
+
+    /// 斜杠命令浮层确认：把 `/query` 换成 `/name `，光标落在参数位。
+    fn accept_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, trigger_start)) = self.slash_query(cx) else {
+            self.slash_open = false;
+            return;
+        };
+        let candidates = self.slash_candidates(cx);
+        let Some(command) = candidates.get(index).cloned() else {
+            return;
+        };
+        let insert = format!("/{} ", command.name);
+        let state = self.composer.read(cx);
+        let text = state.value().to_string();
+        let cursor = state.cursor().min(text.len());
+        self.replace_composer_token(trigger_start, cursor, &insert, window, cx);
+        self.slash_open = false;
+        self.slash_suppressed = None;
+        self.slash_highlight = 0;
+        self.composer_focused = true;
+        cx.notify();
+    }
+
+    /// 用 `insert` 替换输入框 `[start, end)`，并把光标放到插入内容之后。
+    fn replace_composer_token(
+        &mut self,
+        start: usize,
+        end: usize,
+        insert: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.composer.read(cx);
+        let text = state.value().to_string();
+        let start = start.min(text.len());
+        let end = end.min(text.len());
         let mut next = String::with_capacity(text.len() + insert.len());
-        next.push_str(&text[..trigger_start]);
-        next.push_str(&insert);
-        next.push_str(&text[cursor..]);
-        let caret = trigger_start + insert.len();
+        next.push_str(&text[..start]);
+        next.push_str(insert);
+        next.push_str(&text[end..]);
+        let caret = start + insert.len();
         let line = next[..caret].matches('\n').count() as u32;
         let line_start = next[..caret]
             .rfind('\n')
@@ -3474,11 +3811,137 @@ impl WorkbenchView {
             state.set_value(next, window, cx);
             state.set_cursor_position(Position::new(line, character), window, cx);
         });
-        self.mention_open = false;
-        self.mention_suppressed = None;
-        self.mention_highlight = 0;
-        self.composer_focused = true;
-        cx.notify();
+    }
+
+    /// Agent 上报的任务计划：贴在 Composer 上方的一张小卡，可折叠。
+    ///
+    /// 只消费 `EngineEvent::Plan` 的最新快照；会话切走再回来时列表仍在
+    /// `ChatState` 里，不会因为重绘丢掉。
+    fn render_plan(&self, session_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chat = self.chats.get(session_id)?;
+        if chat.plan.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let accent = theme.accent;
+        let success = theme.success;
+        let border = theme.border;
+        let surface = theme.muted;
+        let (done, total) = chat.plan_progress();
+        let open = chat.plan_open;
+        let entries = chat.plan.clone();
+        let session_id = session_id.to_string();
+
+        let weak = cx.entity().downgrade();
+        let caret = if open {
+            gpui_kit::assets::IconName::ChevronDown
+        } else {
+            gpui_kit::assets::IconName::ChevronRight
+        };
+        let mut panel = v_flex()
+            .w_full()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(border.alpha(0.55))
+            .bg(surface.alpha(0.28))
+            .px(px(10.))
+            .py(px(6.))
+            .gap_1();
+        panel = panel.child(
+            h_flex()
+                .id("wb-plan-header")
+                .w_full()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::Check)
+                        .size_3()
+                        .text_color(accent),
+                )
+                .child(div().text_size(px(11.)).text_color(muted).child("任务计划"))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(muted.alpha(0.75))
+                        .child(format!("{done}/{total}")),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("wb-plan-toggle")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(caret).size_2())
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                if let Some(chat) = view.chats.get_mut(&session_id) {
+                                    chat.toggle_plan();
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                ),
+        );
+        if open {
+            let rows = entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let (icon, color, checked, filled) = match entry.status.as_str() {
+                        "completed" => (
+                            Some(gpui_kit::assets::IconName::Check),
+                            success,
+                            true,
+                            false,
+                        ),
+                        "in_progress" => (None, accent, false, true),
+                        _ => (None, muted.alpha(0.6), false, false),
+                    };
+                    let mut row = h_flex().w_full().gap_2().items_center();
+                    row = match icon {
+                        Some(icon) => row.child(Icon::new(icon).size_2().text_color(color)),
+                        None => row.child(
+                            div()
+                                .size(px(6.))
+                                .rounded(px(999.))
+                                .border_1()
+                                .border_color(color)
+                                .when(filled, |style| style.bg(color)),
+                        ),
+                    };
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(if checked { muted.alpha(0.7) } else { muted })
+                            .when(checked, |this| this.line_through())
+                            .child(entry.content.clone()),
+                    );
+                    probe_dynamic(row, move || format!("wb-plan-row-{index}")).into_any_element()
+                })
+                .collect::<Vec<_>>();
+            panel = panel.child(
+                v_flex()
+                    .id("wb-plan-rows")
+                    .w_full()
+                    .gap_0p5()
+                    .max_h(px(148.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            );
+        }
+        Some(
+            probe(v_flex().id("wb-plan-slot"), "wb-plan-slot")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(18.))
+                .pt(px(2.))
+                .pb(px(4.))
+                .child(probe(panel, "wb-plan"))
+                .into_any_element(),
+        )
     }
 
     /// 沉底一体化 Composer：多行输入 + 紧凑控制条。
@@ -3515,14 +3978,8 @@ impl WorkbenchView {
             .chats
             .get(session_id)
             .is_some_and(|chat| chat.is_running());
-        let agents = self.agents.clone();
         let selected = self.composer_agent_id(cx);
         let settings = self.app_state.read(cx).workbench().clone();
-        let agent_label = agents
-            .iter()
-            .find(|agent| agent.id == selected)
-            .map(|agent| agent.name.clone())
-            .unwrap_or_else(|| "选择 Agent".to_string());
         // 会话自报的列表优先（已经在用的是真实生效的那份）；还没有会话时用
         // 选中 Agent 的探测结果，用户发第一条消息前就能选。
         let probed = self.agent_options.get(&selected).cloned();
@@ -3573,6 +4030,11 @@ impl WorkbenchView {
         let mode_label = choice_label(&modes, current_mode, "默认模式");
         let effort_label = choice_label(&efforts, current_effort, "思考强度");
 
+        if self.pending_slash_accept {
+            self.pending_slash_accept = false;
+            let index = self.slash_highlight;
+            self.accept_slash(index, window, cx);
+        }
         if self.pending_mention_accept {
             self.pending_mention_accept = false;
             let index = self.mention_highlight;
@@ -3589,88 +4051,23 @@ impl WorkbenchView {
         } else {
             Vec::new()
         };
-        let tools_generation = self
-            .mcp_bridge
-            .as_ref()
-            .map(|bridge| bridge.tools_generation())
-            .unwrap_or(0);
-        let cache_stale =
-            !matches!(&self.tools_cache, Some((generation, _)) if *generation == tools_generation);
-        if cache_stale {
-            let tools = self
-                .mcp_bridge
-                .as_ref()
-                .map(|bridge| bridge.exposed_tools())
-                .unwrap_or_default();
-            self.tools_cache = Some((tools_generation, Arc::new(tools)));
+        if self.slash_open {
+            match self.slash_query(cx) {
+                Some(_) => {}
+                None => self.slash_open = false,
+            }
         }
-        let exposed_tools = self
-            .tools_cache
-            .as_ref()
-            .map(|(_, tools)| Arc::clone(tools))
-            .unwrap_or_default();
-        let tool_count = exposed_tools.len();
+        let slash_candidates = if self.slash_open {
+            self.slash_candidates(cx)
+        } else {
+            Vec::new()
+        };
         let subtitle = cx.theme().muted_foreground.alpha(0.72);
         let hover = cx.theme().muted.alpha(0.45);
         let panel_bg = cx.theme().background;
         let accent = cx.theme().accent;
 
         self.ensure_agent_probe(cx);
-
-        let weak_agent = weak.clone();
-        let selected_id = selected.clone();
-        // 探测过的启动失败原因（缺登录 / 缺配置）比「已安装」更接近真相：
-        // 混进 Agent 列表，用户一眼看到该选谁、为什么不能用。
-        let probe_errors = self.agent_probe_errors.clone();
-        let disabled_agents: HashSet<String> =
-            self.agents_settings.disabled.iter().cloned().collect();
-        let disabled_for_menu = disabled_agents.clone();
-        // 「委派」不切换当前会话，只把这段需求交给选中的 Agent 另起一个子会话。
-        // 两个底栏（新建页 / 会话内）各要一个按钮，菜单数据各自持有。
-        let agent_button = Button::new("wb-composer-agent")
-            .ghost()
-            .small()
-            .max_w(px(160.))
-            .label(agent_label)
-            .icon(Icon::new(gpui_kit::assets::IconName::Sparkles).size_3())
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, window, _| {
-                let menu = agents.iter().fold(menu, |menu, agent| {
-                    let weak = weak_agent.clone();
-                    let id = agent.id.clone();
-                    let checked = agent.id == selected_id;
-                    let label =
-                        agent_menu_label(agent, probe_errors.get(&agent.id).map(String::as_str));
-                    menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(checked)
-                            .disabled(!agent.installed || disabled_for_menu.contains(&agent.id))
-                            .on_click(move |_, _, cx| {
-                                let id = id.clone();
-                                let _ = weak.update(cx, |view, cx| {
-                                    view.choose_composer_agent(id, cx);
-                                });
-                            }),
-                    )
-                });
-                // 选中项不可用时，把第一手原因摆在列表下面：用户不用猜。
-                // 真跑过一次的失败原因（登录 / 配置）优先于静态的安装提示。
-                let note = probe_errors
-                    .get(&selected_id)
-                    .map(String::as_str)
-                    .or_else(|| {
-                        agents
-                            .iter()
-                            .find(|agent| agent.id == selected_id)
-                            .and_then(|agent| agent.acp_note.as_deref())
-                    });
-                let menu = match note {
-                    Some(note) => menu.separator().item(PopupMenuItem::label(menu_note(note))),
-                    None => menu,
-                };
-                // 菜单自己限高并开启滚动：Agent 一多不能把窗口撑到底再被裁掉。
-                menu.scrollable(true).max_h(menu_max_height(window))
-            });
 
         let action = if running {
             let weak = weak.clone();
@@ -3696,48 +4093,7 @@ impl WorkbenchView {
                 .into_any_element()
         };
 
-        let weak_capsule = weak.clone();
-        // 底栏一行要塞模型、模式、强度与发送键；插件入口只留图标，
-        // 数量放进 tooltip，别用文字胶囊把发送键挤出去。
-        let capsule_tooltip = if tool_count == 0 {
-            "插件提供的工具（输入 @ 引用）".to_string()
-        } else {
-            format!("{tool_count} 个插件工具（输入 @ 引用）")
-        };
-        let plugin_panel = if self.plugin_tools_open {
-            Some(self.render_plugin_tools_panel(weak, window, cx))
-        } else {
-            None
-        };
-        let capsule = {
-            let weak_open = weak_capsule.clone();
-            let trigger = Button::new("wb-composer-mcp-trigger")
-                .ghost()
-                .small()
-                .tooltip(capsule_tooltip)
-                .icon(Icon::new(gpui_kit::assets::IconName::Puzzle).size_3());
-            // 独立浮层：锚在按钮上方，点外部 / Esc 由 Popover 自己关；输入框里
-            // 再也不塞工具清单。
-            let mut popover = Popover::new("wb-composer-mcp")
-                .anchor(Anchor::BottomLeft)
-                .offset(px(6.))
-                .open(self.plugin_tools_open)
-                .on_open_change(move |open, _, cx| {
-                    let open = *open;
-                    let _ = weak_open.update(cx, |view, cx| {
-                        view.plugin_tools_open = open;
-                        cx.notify();
-                    });
-                })
-                .trigger(trigger);
-            if let Some(panel) = plugin_panel {
-                popover = popover.child(panel);
-            }
-            popover.into_any_element()
-        };
-
-        // 新建对话页底栏：附件、模型 / 模式、圆形发送。插件入口留给会话内的
-        // 贴底 Composer，这里不重复摆一个胶囊。
+        // 新建对话页底栏：附件、模型 / 模式、圆形发送。
         let hero_footer = if hero {
             let weak_attach = weak.clone();
             let attach = Button::new("wb-composer-attach")
@@ -4003,6 +4359,89 @@ impl WorkbenchView {
             None
         };
 
+        let slash_popover = if !slash_candidates.is_empty() {
+            let rows = slash_candidates
+                .iter()
+                .enumerate()
+                .map(|(index, command)| {
+                    let active = index == self.slash_highlight;
+                    let weak = weak.clone();
+                    let hint = command
+                        .input_hint
+                        .as_deref()
+                        .filter(|hint| !hint.is_empty())
+                        .map(|hint| hint.to_string());
+                    let description = command.description.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("wb-slash-{index}")))
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(5.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .when(active, |this| this.bg(accent.alpha(0.10)))
+                        .hover(move |this| this.bg(hover))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.accept_slash(index, window, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_sm()
+                                .child(format!("/{}", command.name)),
+                        )
+                        .when_some(hint, |this, hint| {
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(subtitle.alpha(0.8))
+                                    .child(hint),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(subtitle)
+                                .child(description),
+                        )
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            Some(
+                deferred(probe(
+                    div()
+                        .id("wb-slash-popover")
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_full()
+                        .mb(px(6.))
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border.alpha(0.7))
+                        .bg(panel_bg)
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .children(rows),
+                    "wb-slash-popover",
+                ))
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         let weak_keys = weak.clone();
         let input = div()
             .relative()
@@ -4017,7 +4456,13 @@ impl WorkbenchView {
                 let handled = weak_keys
                     .update(cx, |view, cx| match event.keystroke.key.as_str() {
                         "escape" => {
-                            if view.mention_open {
+                            if view.slash_open {
+                                let query = view.slash_query(cx).map(|(query, _)| query);
+                                view.slash_suppressed = query;
+                                view.slash_open = false;
+                                cx.notify();
+                                true
+                            } else if view.mention_open {
                                 let query = view.mention_query(cx).map(|(query, _)| query);
                                 view.mention_suppressed = query;
                                 view.mention_open = false;
@@ -4028,7 +4473,11 @@ impl WorkbenchView {
                             }
                         }
                         "up" => {
-                            if view.mention_open {
+                            if view.slash_open {
+                                view.slash_highlight = view.slash_highlight.saturating_sub(1);
+                                cx.notify();
+                                true
+                            } else if view.mention_open {
                                 view.mention_highlight = view.mention_highlight.saturating_sub(1);
                                 cx.notify();
                                 true
@@ -4037,7 +4486,15 @@ impl WorkbenchView {
                             }
                         }
                         "down" => {
-                            if view.mention_open {
+                            if view.slash_open {
+                                let count = view.slash_candidates(cx).len();
+                                if count > 0 {
+                                    view.slash_highlight =
+                                        (view.slash_highlight + 1).min(count - 1);
+                                }
+                                cx.notify();
+                                true
+                            } else if view.mention_open {
                                 let count = view.mention_candidates(cx).len();
                                 if count > 0 {
                                     view.mention_highlight =
@@ -4065,7 +4522,8 @@ impl WorkbenchView {
                     .appearance(false)
                     .accessibility_id("wb-composer-input"),
             )
-            .when_some(mention_popover, |this, popover| this.child(popover));
+            .when_some(mention_popover, |this, popover| this.child(popover))
+            .when_some(slash_popover, |this, popover| this.child(popover));
 
         let weak_drop = weak.clone();
         probe(v_flex().id("wb-composer"), "wb-composer")
@@ -4148,8 +4606,6 @@ impl WorkbenchView {
                             .w_full()
                             .gap_1()
                             .items_center()
-                            .child(capsule)
-                            .child(agent_button)
                             .child(model_menu)
                             .when_some(effort_menu, |this, effort| this.child(effort))
                             .child(choice_menu(
@@ -4364,226 +4820,6 @@ impl WorkbenchView {
         }
         popover.into_any_element()
     }
-
-    /// 插件工具面板（Popover 内容）：按插件分组，带「允许 Agent 使用」开关。
-    ///
-    /// 数据来自 MCP 桥的完整目录（含被关掉的插件），所以拨回去的开关一直
-    /// 在列表里；开关即时落盘并立刻广播 `notifications/tools/list_changed`。
-    fn render_plugin_tools_panel(
-        &self,
-        weak: &WeakEntity<Self>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let hover = cx.theme().muted.alpha(0.45);
-        let disabled: HashSet<String> = self
-            .app_state
-            .read(cx)
-            .mcp_disabled_plugins()
-            .iter()
-            .cloned()
-            .collect();
-        let all = self
-            .mcp_bridge
-            .as_ref()
-            .map(|bridge| bridge.all_tools())
-            .unwrap_or_default();
-        let enabled_count = all
-            .iter()
-            .filter(|tool| !disabled.contains(&tool.plugin_id))
-            .count();
-        let mut by_plugin: Vec<(&str, &str, Vec<&ExposedTool>)> = Vec::new();
-        for tool in &all {
-            match by_plugin
-                .iter_mut()
-                .find(|(id, _, _)| *id == tool.plugin_id.as_str())
-            {
-                Some((_, _, tools)) => tools.push(tool),
-                None => by_plugin.push((
-                    tool.plugin_id.as_str(),
-                    tool.plugin_name.as_str(),
-                    vec![tool],
-                )),
-            }
-        }
-
-        // 内容先拼好，最后套限高可滚动的外壳：滚动条挂在不动的那层上，
-        // 否则它会跟着内容一起滚走。
-        let mut panel = v_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().text_sm().font_semibold().child("插件工具（MCP）"))
-                    .child(
-                        div().rounded_full().bg(hover).px(px(6.)).py(px(1.)).child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("已启用 {enabled_count} / 共 {}", all.len())),
-                        ),
-                    ),
-            )
-            .child(div().text_xs().text_color(muted).child(
-                "已启用的插件能力会自动暴露给本地 Agent；关掉后 Agent 的工具列表会立即更新。",
-            ));
-
-        // 至少半屏可用：工具再多也只能在面板里滚，不越过窗口边缘。
-        let max_h = (window.viewport_size().height * 0.6)
-            .min(px(380.))
-            .max(px(200.));
-
-        if by_plugin.is_empty() {
-            let weak = weak.clone();
-            panel = panel.child(
-                v_flex()
-                    .gap_2()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border.alpha(0.5))
-                    .p_3()
-                    .child(div().text_sm().child("还没有任何插件把能力暴露给 Agent"))
-                    .child(div().text_xs().text_color(muted).child(
-                        "启用一个带 Agent 能力的插件（例如多智能体工作台），工具会出现在这里。",
-                    ))
-                    .child(
-                        Button::new("wb-plugin-tools-hub")
-                            .small()
-                            .label("前往插件中心")
-                            .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |view, cx| {
-                                    view.plugin_tools_open = false;
-                                    cx.emit(WorkbenchEvent::OpenPluginHub);
-                                });
-                            }),
-                    ),
-            );
-            return self.plugin_tools_shell(panel.into_any_element(), max_h);
-        }
-
-        for (plugin_id, plugin_name, tools) in by_plugin {
-            let enabled = !disabled.contains(plugin_id);
-            let exposed = if enabled { tools.len() } else { 0 };
-            let weak_toggle = weak.clone();
-            let plugin_for_toggle = plugin_id.to_string();
-            let rows = tools.iter().map(|tool| {
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_start()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .rounded(px(4.))
-                            .bg(hover)
-                            .px(px(5.))
-                            .py(px(1.))
-                            .child(div().text_xs().text_color(muted).child(tool.method.clone())),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_xs().child(if tool.title.is_empty() {
-                                tool.method.clone()
-                            } else {
-                                tool.title.clone()
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(tool.description.clone()),
-                            ),
-                    )
-                    .into_any_element()
-            });
-            panel = panel.child(
-                v_flex()
-                    .gap_2()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border.alpha(0.5))
-                    .p_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Icon::new(crate::plugins::renderer::icon_for_name(plugin_name))
-                                    .with_size(px(14.))
-                                    .text_color(muted),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(plugin_name.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("{exposed}/{} 已启用", tools.len())),
-                            )
-                            .child(
-                                Switch::new(format!("wb-mcp-toggle-{plugin_id}"))
-                                    .small()
-                                    .checked(enabled)
-                                    .on_click(move |checked, _, cx| {
-                                        let exposed = *checked;
-                                        let plugin_id = plugin_for_toggle.clone();
-                                        let _ = weak_toggle.update(cx, |view, cx| {
-                                            view.app_state.update(cx, |state, cx| {
-                                                state.set_plugin_mcp_exposed(
-                                                    &plugin_id, exposed, cx,
-                                                );
-                                            });
-                                            if let Some(bridge) = &view.mcp_bridge {
-                                                bridge.set_disabled_plugins(
-                                                    view.app_state
-                                                        .read(cx)
-                                                        .mcp_disabled_plugins()
-                                                        .to_vec(),
-                                                );
-                                            }
-                                            view.tools_cache = None;
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                    )
-                    .children(rows),
-            );
-        }
-        self.plugin_tools_shell(panel.into_any_element(), max_h)
-    }
-
-    /// 插件工具面板的限高滚动外壳：内容自己拼，滚动与滚动条都在这里统一处理。
-    fn plugin_tools_shell(&self, content: AnyElement, max_h: Pixels) -> AnyElement {
-        v_flex()
-            .id("wb-plugin-tools")
-            .relative()
-            .w(px(420.))
-            .vertical_scrollbar(&self.plugin_tools_scroll)
-            .child(
-                v_flex()
-                    .id("wb-plugin-tools-list")
-                    .w_full()
-                    .max_h(max_h)
-                    .overflow_y_scroll()
-                    .track_scroll(&self.plugin_tools_scroll)
-                    .child(content),
-            )
-            .into_any_element()
-    }
-
     fn render_terminal_drawer(
         &self,
         weak: &WeakEntity<Self>,
@@ -5394,6 +5630,32 @@ fn render_delegation_card(
 }
 
 /// 按字符截断（中文按 1 个字符算），过长补省略号。
+/// 光标前文本里的斜杠命令触发：`/query`，返回查询串与 `/` 的字节下标。
+fn slash_trigger(text_before_cursor: &str) -> Option<(String, usize)> {
+    detect_mention(text_before_cursor)
+        .filter(|trigger| trigger.trigger == "/")
+        .map(|trigger| (trigger.query, trigger.start))
+}
+
+/// 按输入查询过滤 Agent 自报的斜杠命令：前缀优先，无前缀命中再退到包含。
+fn command_matches(commands: &[CommandView], query: &str) -> Vec<CommandView> {
+    let query = query.to_ascii_lowercase();
+    let mut matches = commands
+        .iter()
+        .filter(|command| command.name.to_ascii_lowercase().starts_with(&query))
+        .cloned()
+        .collect::<Vec<_>>();
+    if matches.is_empty() && !query.is_empty() {
+        matches = commands
+            .iter()
+            .filter(|command| command.name.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect();
+    }
+    matches.truncate(8);
+    matches
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -5908,8 +6170,6 @@ fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-impl EventEmitter<WorkbenchEvent> for WorkbenchView {}
-
 impl Drop for WorkbenchView {
     fn drop(&mut self) {
         // 视图先走一步时也要把 Agent 子进程收干净，不留孤儿。
@@ -6078,7 +6338,7 @@ impl Render for WorkbenchSidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_choices, selection_text};
+    use super::{command_matches, filter_choices, selection_text, slash_trigger};
     use melody_core::NotificationSettings;
 
     fn choice(id: &str, name: &str) -> melody_engine::SessionChoice {
@@ -6142,6 +6402,50 @@ mod tests {
         assert_eq!(selection_text(&lines, (1, 2), (1, 10)), "cond");
         // 反向拖拽（右下 → 左上）与正向一致。
         assert_eq!(selection_text(&lines, (1, 10), (1, 2)), "cond");
+    }
+
+    #[test]
+    fn slash_trigger_only_fires_for_command_position() {
+        assert_eq!(slash_trigger("/rev"), Some(("rev".to_string(), 0)));
+        assert_eq!(slash_trigger("请跑 /rev"), Some(("rev".to_string(), 7)));
+        assert_eq!(slash_trigger("/"), Some((String::new(), 0)));
+        // 命令后已输入参数：候选收起，不再抢 Enter。
+        assert_eq!(slash_trigger("/rev src/lib.rs"), None);
+        assert_eq!(slash_trigger("a/rev"), None);
+        assert_eq!(slash_trigger("@rev"), None);
+        assert_eq!(slash_trigger("第一行\n/rev"), Some(("rev".to_string(), 10)));
+    }
+
+    #[test]
+    fn command_matches_prefers_prefix_then_contains() {
+        let command = |name: &str| melody_engine::CommandView {
+            name: name.to_string(),
+            description: String::new(),
+            input_hint: None,
+        };
+        let commands = vec![
+            command("review"),
+            command("init"),
+            command("code-review"),
+            command("help"),
+        ];
+        assert_eq!(command_matches(&commands, "").len(), 4);
+        assert_eq!(
+            command_matches(&commands, "REV")
+                .iter()
+                .map(|command| command.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["review"]
+        );
+        // 前缀没有命中时才退到包含匹配。
+        assert_eq!(
+            command_matches(&commands, "view")
+                .iter()
+                .map(|command| command.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["review", "code-review"]
+        );
+        assert!(command_matches(&commands, "missing").is_empty());
     }
 }
 
@@ -7210,6 +7514,211 @@ mod layout_tests {
         let catalog = cx.update(|_, cx| app_state.read(cx).agent_catalog().to_vec());
         assert_eq!(catalog[0].acp, AgentAcpState::Unavailable);
         assert_eq!(catalog[0].acp_note.as_deref(), Some("握手超时"));
+    }
+
+    #[gpui_kit::test]
+    fn plan_panel_and_slash_commands_render_and_accept(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let workspace = Workspace::new("tst", root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user("你好".to_string());
+        chat.set_plan(vec![
+            melody_engine::PlanEntryView {
+                content: "读代码".to_string(),
+                status: "completed".to_string(),
+            },
+            melody_engine::PlanEntryView {
+                content: "改代码".to_string(),
+                status: "in_progress".to_string(),
+            },
+        ]);
+        chat.set_commands(vec![
+            melody_engine::CommandView {
+                name: "review".to_string(),
+                description: "审查当前改动".to_string(),
+                input_hint: Some("[paths]".to_string()),
+            },
+            melody_engine::CommandView {
+                name: "init".to_string(),
+                description: "初始化项目".to_string(),
+                input_hint: None,
+            },
+        ]);
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        // 输入 `/re`：命令浮层应出现。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("/re".to_string(), window, cx);
+                    state.set_cursor_position(
+                        gpui_kit::component::input::Position::new(0, 3),
+                        window,
+                        cx,
+                    );
+                });
+                view.refresh_slash_state(cx);
+                assert!(view.slash_open, "查询 `/re` 后浮层状态未打开");
+                assert_eq!(view.slash_candidates(cx).len(), 1, "命令候选数量不对");
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(cx.debug_bounds("wb-plan-slot").is_some(), "计划面板未渲染");
+        assert!(cx.debug_bounds("wb-plan-row-0").is_some(), "计划条目未渲染");
+        assert!(
+            cx.debug_bounds("wb-slash-popover").is_some(),
+            "斜杠命令浮层未渲染"
+        );
+
+        // 回车确认第一项：输入框换成 `/review `。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.accept_slash(0, window, cx));
+        });
+        let value = view.update(cx, |view, cx| view.composer.read(cx).value().to_string());
+        assert_eq!(value, "/review ");
+        let slash_open = cx.update(|_, cx| view.read(cx).slash_open);
+        assert!(!slash_open);
+
+        // 折叠计划：条目从布局里消失，标题仍在。
+        view.update(cx, |view, cx| {
+            if let Some(chat) = view.chats.get_mut(&session_id) {
+                chat.toggle_plan();
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-plan").is_some(), "折叠后标题应保留");
+        assert!(
+            cx.debug_bounds("wb-plan-row-0").is_none(),
+            "折叠后不应再布局计划条目"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn harness_button_opens_right_panel_and_composer_drops_agent_picker(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let workspace = Workspace::new("tst", root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user("你好".to_string());
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id, chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 左下角的插件入口与 Agent 选择器已经移除。
+        assert!(cx.debug_bounds("wb-composer-mcp-trigger").is_none());
+        assert!(cx.debug_bounds("wb-composer-agent").is_none());
+
+        view.update(cx, |view, cx| view.toggle_harness_panel(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let panel = cx
+            .debug_bounds("wb-harness-panel")
+            .expect("Harness 面板未打开");
+        assert!(
+            (panel.size.width - px(380.0)).abs() <= px(1.0),
+            "Harness 面板宽度 {} 不是 380",
+            panel.size.width
+        );
+        assert!(
+            (panel.right() - px(WINDOW_W)).abs() <= px(1.0),
+            "Harness 面板没有贴住右边缘：{panel:?}"
+        );
+        assert!(
+            cx.debug_bounds("agents-page").is_some(),
+            "Harness 面板里没有 Agent 管理页"
+        );
+        let composer = cx.debug_bounds("wb-composer").expect("Composer 应保留");
+        assert!(
+            composer.right() <= panel.left() + px(1.0),
+            "Composer 与 Harness 面板重叠：composer {composer:?} panel {panel:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn harness_panel_opens_without_workspace(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        view.update(cx, |view, cx| view.toggle_harness_panel(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let panel = cx
+            .debug_bounds("wb-harness-panel")
+            .expect("Harness 面板未打开");
+        assert!(
+            (panel.right() - px(WINDOW_W)).abs() <= px(1.0),
+            "没有工作区时 Harness 面板被挤出窗口：{panel:?}"
+        );
     }
 
     #[gpui_kit::test]

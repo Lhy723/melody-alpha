@@ -1214,6 +1214,7 @@ impl Engine {
                             .map(|command| CommandView {
                                 name: command.name.clone(),
                                 description: command.description.clone(),
+                                input_hint: command.input_hint.clone(),
                             })
                             .collect(),
                     });

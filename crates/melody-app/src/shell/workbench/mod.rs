@@ -8,4 +8,4 @@ mod context_panel;
 mod store;
 mod view;
 
-pub(crate) use view::{WorkbenchEvent, WorkbenchSidebar, WorkbenchView};
+pub(crate) use view::{WorkbenchSidebar, WorkbenchView};
