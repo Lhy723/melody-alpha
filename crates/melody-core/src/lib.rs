@@ -9,6 +9,7 @@ pub mod layout;
 pub mod marketplace_install;
 pub mod notification;
 pub mod plugin;
+pub mod routines;
 pub mod updater;
 
 pub use appearance::{
@@ -58,6 +59,13 @@ pub use plugin::{
     MAX_AUTHORIZED_PATH_LEN, MAX_CALL_DEPTH, MAX_MARKETPLACE_INDEX_BYTES, MAX_PLUGIN_ENTRY_BYTES,
     MAX_PLUGIN_SETTINGS_BYTES, MAX_README_BYTES, PLUGINS_DIR_NAME, PLUGIN_MANIFEST_FILE_NAME,
     PLUGIN_SETTINGS_FILE_NAME, PLUGIN_SETTINGS_TMP_FILE_NAME,
+};
+pub use routines::{
+    format_utc_minute, parse_daily_time, Routine, RoutineDraft, RoutineError, RoutineList,
+    RoutineSchedule, RoutineScheduleKind, RoutineStore, ROUTINES_FILE_NAME, ROUTINES_TMP_FILE_NAME,
+    ROUTINES_VERSION, ROUTINE_DAILY_DEFAULT_TIME, ROUTINE_INTERVAL_DEFAULT_MINUTES,
+    ROUTINE_INTERVAL_MAX_MINUTES, ROUTINE_INTERVAL_MIN_MINUTES, ROUTINE_MAX_COUNT,
+    ROUTINE_NAME_FROM_PROMPT, ROUTINE_NAME_MAX_CHARS, ROUTINE_PROMPT_MAX_CHARS,
 };
 pub use updater::{
     bootstrap_velopack, create_updater, is_newer_version, PlaceholderUpdater, ReleaseInfo,

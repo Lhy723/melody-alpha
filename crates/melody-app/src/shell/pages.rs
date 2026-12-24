@@ -4,7 +4,9 @@
 //! 聚合），空表时给出明确的中文空状态，不塞假统计。Bot 是「绑定 Agent 的快捷
 //! 启动器」：选定 Agent 后在工作台开一个新会话。
 
+use std::path::Path;
 use std::rc::Rc;
+use std::time::UNIX_EPOCH;
 
 use agents_db::{
     day_start_ms, DbResult, TokenFilter, TokenSummary, TokenUsageRepo, UsageBucket, DAY_MS,
@@ -13,12 +15,15 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    switch::Switch,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
+use melody_core::routines::{format_utc_minute, Routine, RoutineSchedule, RoutineScheduleKind};
 
 use crate::motion::{animated_enter, transition_id};
 use crate::shell::ClickHandler;
@@ -484,66 +489,749 @@ impl RenderOnce for OverviewPage {
     }
 }
 
-/// 产物页：当前宿主没有独立的产物索引，给出明确空状态。
+/// 产物页最多展示的最近修改文件数。
+pub const ARTIFACTS_MAX_ENTRIES: usize = 50;
+/// 扫描时最多检查的文件 / 目录条目数，避免超大仓库卡住界面。
+const ARTIFACTS_SCAN_LIMIT: usize = 20_000;
+/// 扫描时最多进入的目录层数。
+const ARTIFACTS_MAX_DEPTH: usize = 8;
+/// 扫描时跳过的目录名（版本库元数据、依赖与构建产物）。
+const ARTIFACTS_SKIPPED_DIRS: [&str; 6] =
+    [".git", ".tower", "node_modules", "target", "dist", "build"];
+
+/// 产物页的一行：工作区里的一个普通文件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactEntry {
+    /// 相对工作区根目录的路径（统一用 `/` 分隔）。
+    pub relative_path: String,
+    /// 文件大小（字节）。
+    pub size_bytes: u64,
+    /// 最后修改时间（Unix 毫秒）。
+    pub modified_ms: i64,
+}
+
+/// 产物页的真实数据快照（由 `ShellView` 扫描活动工作区得到）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArtifactsData {
+    /// 活动工作区名称。
+    pub workspace_name: Option<String>,
+    /// 活动工作区根目录。
+    pub workspace_path: Option<String>,
+    /// 最近修改的文件（按修改时间倒序，最多 [`ARTIFACTS_MAX_ENTRIES`] 条）。
+    pub entries: Vec<ArtifactEntry>,
+    /// 扫描是否因为条数 / 深度 / 目录上限而截断。
+    pub truncated: bool,
+    /// 扫描时间（用于相对时间展示）。
+    pub scanned_at_ms: i64,
+    /// 扫描失败的原因（`None` 表示扫描成功）。
+    pub error: Option<String>,
+}
+
+/// 把扫描到的原始文件信息映射成页面列表。
+///
+/// 只保留相对路径非空的条目，按修改时间降序（同值按路径升序），并截断到 `cap`。
+pub fn map_artifact_entries(mut raw: Vec<ArtifactEntry>, cap: usize) -> Vec<ArtifactEntry> {
+    raw.retain(|entry| !entry.relative_path.trim().is_empty());
+    raw.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+    raw.truncate(cap);
+    raw
+}
+
+/// 扫描工作区目录，返回最近修改的普通文件（最多 `cap` 条）与是否截断。
+///
+/// 不跟随符号链接，跳过隐藏目录与常见构建 / 依赖目录；读取失败的子目录直接跳过，
+/// 只有根目录本身不可读时才返回错误。
+pub fn scan_workspace_artifacts(
+    root: &Path,
+    cap: usize,
+) -> Result<(Vec<ArtifactEntry>, bool), String> {
+    let metadata =
+        std::fs::metadata(root).map_err(|error| format!("无法读取工作区目录：{error}"))?;
+    if !metadata.is_dir() {
+        return Err("工作区路径不是目录".to_string());
+    }
+    let mut raw = Vec::new();
+    let mut visited = 0usize;
+    let mut truncated = false;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= ARTIFACTS_SCAN_LIMIT {
+            truncated = true;
+            break;
+        }
+        let read = match std::fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(error) if depth == 0 => {
+                return Err(format!("无法读取工作区目录：{error}"));
+            }
+            Err(_) => continue,
+        };
+        for entry in read {
+            if visited >= ARTIFACTS_SCAN_LIMIT {
+                truncated = true;
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            visited += 1;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || ARTIFACTS_SKIPPED_DIRS.contains(&name.as_ref()) {
+                    continue;
+                }
+                if depth < ARTIFACTS_MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                } else {
+                    truncated = true;
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let modified_ms = modified
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0);
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let relative_path = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            raw.push(ArtifactEntry {
+                relative_path,
+                size_bytes: meta.len(),
+                modified_ms,
+            });
+        }
+    }
+    if raw.len() > cap {
+        truncated = true;
+    }
+    Ok((map_artifact_entries(raw, cap), truncated))
+}
+
+/// 文件大小的紧凑展示。
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 相对时间展示（基于扫描时刻，避免渲染时再读系统时钟）。
+fn format_relative_time(modified_ms: i64, now_ms: i64) -> String {
+    let delta = now_ms.saturating_sub(modified_ms);
+    if delta < 60_000 {
+        "刚刚".to_string()
+    } else if delta < 3_600_000 {
+        format!("{} 分钟前", delta / 60_000)
+    } else if delta < 86_400_000 {
+        format!("{} 小时前", delta / 3_600_000)
+    } else {
+        format!("{} 天前", delta / 86_400_000)
+    }
+}
+
+/// 产物页：扫描当前活动工作区里最近修改的文件。
 #[derive(IntoElement)]
 pub struct ArtifactsPage {
+    pub data: ArtifactsData,
     pub actions: PageActions,
+    /// 重新扫描活动工作区。
+    pub on_refresh: ClickHandler,
     pub palette: ShellPalette,
     pub motion_enabled: bool,
 }
 
 impl RenderOnce for ArtifactsPage {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = self.palette.clone();
         let selection = cx.theme().sidebar_accent;
+        let on_refresh = self.on_refresh.clone();
+        let refresh_button = Button::new("kettu-artifacts-refresh")
+            .ghost()
+            .small()
+            .label("刷新")
+            .icon(Icon::new(IconName::RefreshCw).size_4())
+            .tooltip("重新扫描活动工作区里最近修改的文件")
+            .on_click(move |event, window, cx| on_refresh(event, window, cx));
+
+        let badge = if self.data.error.is_some() || self.data.entries.is_empty() {
+            None
+        } else {
+            Some(format!("{} 个文件", self.data.entries.len()))
+        };
+
+        let body = if let Some(error) = self.data.error.as_deref() {
+            let on_retry = self.on_refresh.clone();
+            empty_state(
+                IconName::TriangleAlert,
+                "无法读取工作区文件",
+                error,
+                Some(EmptyPrimaryAction {
+                    label: "重新扫描",
+                    icon: IconName::RefreshCw,
+                    on_click: on_retry,
+                }),
+                self.actions.on_workbench.clone(),
+                &palette,
+            )
+        } else if self.data.workspace_path.is_none() {
+            empty_state(
+                IconName::Files,
+                "还没有工作区",
+                "产物页会扫描当前活动工作区里最近修改的文件。先到「工作台」添加并选中一个工作区。",
+                None,
+                self.actions.on_workbench.clone(),
+                &palette,
+            )
+        } else if self.data.entries.is_empty() {
+            let on_retry = self.on_refresh.clone();
+            empty_state(
+                IconName::Files,
+                "工作区里还没有可展示的文件",
+                "当前工作区目录为空，或只包含被跳过的隐藏 / 构建目录。",
+                Some(EmptyPrimaryAction {
+                    label: "重新扫描",
+                    icon: IconName::RefreshCw,
+                    on_click: on_retry,
+                }),
+                self.actions.on_workbench.clone(),
+                &palette,
+            )
+        } else {
+            let workspace_label = match (&self.data.workspace_name, &self.data.workspace_path) {
+                (Some(name), Some(path)) => format!("{name} · {path}"),
+                (None, Some(path)) => path.clone(),
+                _ => String::new(),
+            };
+            let note = if self.data.truncated {
+                format!(
+                    "按修改时间倒序，最多展示 {} 条；工作区文件较多，列表已截断。",
+                    ARTIFACTS_MAX_ENTRIES
+                )
+            } else {
+                format!("按修改时间倒序，最多展示 {} 条。", ARTIFACTS_MAX_ENTRIES)
+            };
+            let mut list = v_flex()
+                .w_full()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(palette.muted_text.alpha(0.14));
+            for entry in &self.data.entries {
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(7.))
+                        .border_b_1()
+                        .border_color(palette.muted_text.alpha(0.08))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(entry.relative_path.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(84.))
+                                .text_right()
+                                .text_xs()
+                                .text_color(palette.muted_text)
+                                .child(format_bytes(entry.size_bytes)),
+                        )
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .text_right()
+                                .text_xs()
+                                .text_color(palette.muted_text)
+                                .child(format_relative_time(
+                                    entry.modified_ms,
+                                    self.data.scanned_at_ms,
+                                )),
+                        ),
+                );
+            }
+            v_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.muted_text)
+                                .child(workspace_label),
+                        )
+                        .child(refresh_button),
+                )
+                .child(div().text_xs().text_color(palette.muted_text).child(note))
+                .child(list)
+                .into_any_element()
+        };
+
         page_frame(
             "artifacts",
             "产物",
-            "会话生成的文件与交付物",
-            None,
-            &self.palette,
+            "当前活动工作区里最近修改的文件（真实扫描，不伪造条目）",
+            badge,
+            &palette,
             selection,
             self.motion_enabled,
-            empty_state(
-                IconName::Files,
-                "还没有产物",
-                "会话中生成的文件与交付物会汇总在这里。先在工作台开始一个会话吧。",
-                None,
-                self.actions.on_workbench,
-                &self.palette,
-            ),
+            body,
         )
     }
 }
 
-/// 定时任务页：暂未接入调度器，给出明确空状态。
+/// 定时任务页的按 id 回调（编辑 / 删除）。
+pub type RoutineIdHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String)>;
+/// 定时任务页的启用开关回调。
+pub type RoutineToggleHandler = Rc<dyn Fn(&bool, &mut Window, &mut App, String)>;
+/// 定时任务表单的 Agent 预设选择回调。
+pub type RoutinePresetHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String)>;
+/// 定时任务表单的触发方式切换回调。
+pub type RoutineScheduleKindHandler =
+    Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, RoutineScheduleKind)>;
+
+/// 定时任务页所需的交互回调。
+pub struct RoutinesPageActions {
+    /// 保存表单（新增或更新）。
+    pub on_save: ClickHandler,
+    /// 取消编辑 / 清空表单。
+    pub on_cancel: ClickHandler,
+    /// 编辑指定任务。
+    pub on_edit: RoutineIdHandler,
+    /// 删除指定任务。
+    pub on_delete: RoutineIdHandler,
+    /// 启用 / 停用指定任务。
+    pub on_toggle: RoutineToggleHandler,
+    /// 选择表单的 Agent 预设。
+    pub on_select_preset: RoutinePresetHandler,
+    /// 切换表单的触发方式。
+    pub on_select_schedule_kind: RoutineScheduleKindHandler,
+    /// 返回工作台。
+    pub on_workbench: ClickHandler,
+}
+
+/// 定时任务页：本地持久化的循环 / 每日任务（调度执行尚未接入）。
 #[derive(IntoElement)]
 pub struct RoutinesPage {
-    pub actions: PageActions,
+    pub routines: Vec<Routine>,
+    /// 可选 Agent 预设（来自本地 Agent 目录）。
+    pub presets: Vec<AgentPresetChoice>,
+    /// 当前时间（用于推算下一次运行时间）。
+    pub now_ms: i64,
+    /// 正在编辑的任务 id（`None` 表示新增）。
+    pub editing: Option<String>,
+    pub form_name: Entity<InputState>,
+    pub form_prompt: Entity<TextareaState>,
+    pub form_schedule_kind: RoutineScheduleKind,
+    pub form_interval: Entity<InputState>,
+    pub form_time: Entity<InputState>,
+    pub form_preset: String,
+    pub form_error: Option<String>,
+    pub actions: RoutinesPageActions,
     pub palette: ShellPalette,
     pub motion_enabled: bool,
 }
 
 impl RenderOnce for RoutinesPage {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = self.palette.clone();
         let selection = cx.theme().sidebar_accent;
+        let editing = self.editing.is_some();
+
+        let mut preset_choices = self.presets.clone();
+        if !preset_choices
+            .iter()
+            .any(|choice| choice.id == self.form_preset)
+        {
+            preset_choices.insert(
+                0,
+                AgentPresetChoice {
+                    id: self.form_preset.clone(),
+                    label: self.form_preset.clone(),
+                },
+            );
+        }
+        let preset_label = preset_choices
+            .iter()
+            .find(|choice| choice.id == self.form_preset)
+            .map(|choice| choice.label.clone())
+            .unwrap_or_else(|| self.form_preset.clone());
+        let current_preset = self.form_preset.clone();
+        let on_select_preset = self.actions.on_select_preset.clone();
+        let preset_button = Button::new("kettu-routine-form-preset")
+            .ghost()
+            .small()
+            .label(format!("Agent：{preset_label}"))
+            .icon(Icon::new(IconName::Cpu).size_4())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                preset_choices.iter().fold(menu, |menu, choice| {
+                    let on_select = on_select_preset.clone();
+                    let preset = choice.id.clone();
+                    menu.item(
+                        PopupMenuItem::new(choice.label.clone())
+                            .checked(choice.id == current_preset)
+                            .on_click(move |event, window, cx| {
+                                on_select(event, window, cx, preset.clone());
+                            }),
+                    )
+                })
+            });
+
+        let on_kind = self.actions.on_select_schedule_kind.clone();
+        let every_button = Button::new("kettu-routine-schedule-every")
+            .small()
+            .when(
+                self.form_schedule_kind == RoutineScheduleKind::Every,
+                |button| button.primary(),
+            )
+            .when(
+                self.form_schedule_kind != RoutineScheduleKind::Every,
+                |button| button.ghost(),
+            )
+            .label("按间隔")
+            .on_click(move |event, window, cx| {
+                on_kind(event, window, cx, RoutineScheduleKind::Every);
+            });
+        let on_kind = self.actions.on_select_schedule_kind.clone();
+        let daily_button = Button::new("kettu-routine-schedule-daily")
+            .small()
+            .when(
+                self.form_schedule_kind == RoutineScheduleKind::Daily,
+                |button| button.primary(),
+            )
+            .when(
+                self.form_schedule_kind != RoutineScheduleKind::Daily,
+                |button| button.ghost(),
+            )
+            .label("每日时间")
+            .on_click(move |event, window, cx| {
+                on_kind(event, window, cx, RoutineScheduleKind::Daily);
+            });
+
+        let schedule_input = match self.form_schedule_kind {
+            RoutineScheduleKind::Every => {
+                Input::new(&self.form_interval).small().into_any_element()
+            }
+            RoutineScheduleKind::Daily => Input::new(&self.form_time).small().into_any_element(),
+        };
+        let schedule_hint = match self.form_schedule_kind {
+            RoutineScheduleKind::Every => "间隔分钟数（5–720）",
+            RoutineScheduleKind::Daily => "每日时间 HH:MM（UTC）",
+        };
+
+        let on_save = self.actions.on_save.clone();
+        let save_button = Button::new("kettu-routine-save")
+            .primary()
+            .small()
+            .label(if editing {
+                "保存修改"
+            } else {
+                "添加任务"
+            })
+            .icon(Icon::new(IconName::Check).size_4())
+            .on_click(move |event, window, cx| on_save(event, window, cx));
+        let on_cancel = self.actions.on_cancel.clone();
+        let cancel_button = Button::new("kettu-routine-cancel")
+            .ghost()
+            .small()
+            .label(if editing { "取消编辑" } else { "清空" })
+            .on_click(move |event, window, cx| on_cancel(event, window, cx));
+
+        let mut form = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .p(px(14.))
+            .rounded(px(10.))
+            .bg(selection.alpha(0.45))
+            .border_1()
+            .border_color(palette.muted_text.alpha(0.14))
+            .child(div().text_sm().font_semibold().child(if editing {
+                "编辑定时任务"
+            } else {
+                "新增定时任务"
+            }))
+            .child(div().w_full().child(Input::new(&self.form_name).small()))
+            .child(
+                div().w_full().child(
+                    Textarea::new(&self.form_prompt)
+                        .h(px(72.))
+                        .w_full()
+                        .text_sm(),
+                ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(every_button)
+                    .child(daily_button)
+                    .child(div().flex_1().min_w_0().child(schedule_input)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child(schedule_hint),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(preset_button)
+                    .child(div().flex_1())
+                    .child(cancel_button)
+                    .child(save_button),
+            );
+        if let Some(error) = self.form_error.as_deref() {
+            form = form.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child(format!("无法保存：{error}")),
+            );
+        }
+
+        let mut body = v_flex()
+            .w_full()
+            .gap(px(16.))
+            .child(form)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child("定时任务保存在本机配置目录的 routines.json。调度执行尚未接入：任务不会自动运行，下一次运行时间只是按计划推算的预览。"),
+            );
+        if self.routines.is_empty() {
+            body = body.child(empty_state(
+                IconName::CalendarClock,
+                "还没有定时任务",
+                "在上方添加一个定时任务后，它会保存在本机配置目录；调度执行接入前不会自动运行。",
+                None,
+                self.actions.on_workbench.clone(),
+                &palette,
+            ));
+        } else {
+            let mut list = v_flex().w_full().gap(px(6.));
+            for routine in &self.routines {
+                list = list.child(routine_row(
+                    routine,
+                    &self.presets,
+                    self.now_ms,
+                    &self.actions,
+                    &palette,
+                    selection,
+                ));
+            }
+            body = body.child(list);
+        }
+
+        let badge = if self.routines.is_empty() {
+            None
+        } else {
+            Some(format!("{} 个", self.routines.len()))
+        };
+
         page_frame(
             "routines",
             "定时任务",
-            "循环与预约运行的任务",
-            None,
-            &self.palette,
+            "本地保存的循环 / 每日任务（调度执行尚未接入）",
+            badge,
+            &palette,
             selection,
             self.motion_enabled,
-            empty_state(
-                IconName::CalendarClock,
-                "还没有定时任务",
-                "安排定时或循环任务后，可以在这里查看运行记录与下一次执行时间。",
-                None,
-                self.actions.on_workbench,
-                &self.palette,
-            ),
+            body.into_any_element(),
         )
     }
+}
+
+/// 触发方式的中文展示。
+fn routine_schedule_label(schedule: &RoutineSchedule) -> String {
+    match schedule {
+        RoutineSchedule::Every { minutes } => format!("每 {minutes} 分钟"),
+        RoutineSchedule::Daily { time } => format!("每日 {time} UTC"),
+    }
+}
+
+/// 一行定时任务：开关 + 名称 + 计划 + 下次运行 + 编辑 / 删除。
+fn routine_row(
+    routine: &Routine,
+    presets: &[AgentPresetChoice],
+    now_ms: i64,
+    actions: &RoutinesPageActions,
+    palette: &ShellPalette,
+    selection: Hsla,
+) -> AnyElement {
+    let on_toggle = actions.on_toggle.clone();
+    let toggle_id = routine.id.clone();
+    let switch = Switch::new(SharedString::from(format!(
+        "kettu-routine-toggle-{}",
+        routine.id
+    )))
+    .checked(routine.enabled)
+    .tooltip(if routine.enabled {
+        "停用这个定时任务"
+    } else {
+        "启用这个定时任务"
+    })
+    .on_change(move |checked, window, cx| {
+        on_toggle(checked, window, cx, toggle_id.clone());
+    });
+
+    let preset_label = presets
+        .iter()
+        .find(|choice| choice.id == routine.agent_preset)
+        .map(|choice| choice.label.clone())
+        .unwrap_or_else(|| routine.agent_preset.clone());
+    let prompt_preview: String = routine
+        .prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect();
+    let next_run = match routine.next_run_ms(now_ms) {
+        Some(ms) => format!("下次运行：{}", format_utc_minute(ms)),
+        None => "已停用".to_string(),
+    };
+    let last_run = match routine.last_run_ms {
+        Some(ms) => format!("上次运行：{}", format_utc_minute(ms)),
+        None => "尚未运行".to_string(),
+    };
+
+    let on_edit = actions.on_edit.clone();
+    let edit_id = routine.id.clone();
+    let edit_button = Button::new(SharedString::from(format!(
+        "kettu-routine-edit-{}",
+        routine.id
+    )))
+    .ghost()
+    .xsmall()
+    .icon(Icon::new(IconName::SquarePen).size_3())
+    .tooltip("编辑定时任务")
+    .on_click(move |event, window, cx| on_edit(event, window, cx, edit_id.clone()));
+
+    let on_delete = actions.on_delete.clone();
+    let delete_id = routine.id.clone();
+    let delete_button = Button::new(SharedString::from(format!(
+        "kettu-routine-delete-{}",
+        routine.id
+    )))
+    .ghost()
+    .xsmall()
+    .icon(Icon::new(IconName::X).size_3())
+    .tooltip("删除定时任务")
+    .on_click(move |event, window, cx| on_delete(event, window, cx, delete_id.clone()));
+
+    v_flex()
+        .w_full()
+        .gap(px(6.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(selection.alpha(0.55))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(switch)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_semibold()
+                        .child(routine.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted_text)
+                        .child(routine_schedule_label(&routine.schedule)),
+                )
+                .child(edit_button)
+                .child(delete_button),
+        )
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_xs()
+                .text_color(palette.muted_text)
+                .child(prompt_preview),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted_text)
+                        .child(format!("Agent：{preset_label}")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted_text)
+                        .child(next_run),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted_text)
+                        .child(last_run),
+                ),
+        )
+        .into_any_element()
 }
 
 /// 用量页：本地 `token_usage` 表的真实统计（累计 / 今天 / 最近 7 天 + 榜单）。
@@ -931,7 +1619,16 @@ fn bot_row(
         .find(|choice| choice.id == bot.agent_preset)
         .map(|choice| choice.label.clone())
         .unwrap_or_else(|| bot.agent_preset.clone());
-    let choices = presets.to_vec();
+    let mut choices = presets.to_vec();
+    if !choices.iter().any(|choice| choice.id == bot.agent_preset) {
+        choices.insert(
+            0,
+            AgentPresetChoice {
+                id: bot.agent_preset.clone(),
+                label: bot.agent_preset.clone(),
+            },
+        );
+    }
     let current = bot.agent_preset.clone();
     let on_select = actions.on_select_preset.clone();
     let select_name = bot.name.clone();
@@ -1015,7 +1712,10 @@ fn bot_row(
 mod tests {
     use agents_db::{day_start_ms, Db, TokenUsage, TokenUsageRepo, DAY_MS};
 
-    use super::{format_tokens, load_usage_snapshot, OverviewData, TokenTotals};
+    use super::{
+        format_bytes, format_relative_time, format_tokens, load_usage_snapshot,
+        map_artifact_entries, scan_workspace_artifacts, ArtifactEntry, OverviewData, TokenTotals,
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1174,5 +1874,137 @@ mod tests {
         assert_eq!(format_tokens(10_000), "10.0k");
         assert_eq!(format_tokens(12_340), "12.3k");
         assert_eq!(format_tokens(2_500_000), "2.5M");
+    }
+
+    #[test]
+    fn artifact_entries_map_sorted_capped_and_filtered() {
+        let raw = vec![
+            ArtifactEntry {
+                relative_path: "b.txt".to_string(),
+                size_bytes: 2,
+                modified_ms: 100,
+            },
+            ArtifactEntry {
+                relative_path: "   ".to_string(),
+                size_bytes: 1,
+                modified_ms: 999,
+            },
+            ArtifactEntry {
+                relative_path: "a.txt".to_string(),
+                size_bytes: 3,
+                modified_ms: 100,
+            },
+            ArtifactEntry {
+                relative_path: "newest.txt".to_string(),
+                size_bytes: 4,
+                modified_ms: 300,
+            },
+            ArtifactEntry {
+                relative_path: "older.txt".to_string(),
+                size_bytes: 5,
+                modified_ms: 50,
+            },
+        ];
+        let mapped = map_artifact_entries(raw, 3);
+        assert_eq!(mapped.len(), 3, "截断到上限");
+        assert_eq!(mapped[0].relative_path, "newest.txt");
+        assert_eq!(mapped[1].relative_path, "a.txt", "同 mtime 按路径升序");
+        assert_eq!(mapped[2].relative_path, "b.txt");
+        assert!(mapped
+            .iter()
+            .all(|entry| !entry.relative_path.trim().is_empty()));
+    }
+
+    #[test]
+    fn scan_workspace_artifacts_lists_real_files_and_skips_build_dirs() -> TestResult {
+        let dir = tempfile::TempDir::new()?;
+        std::fs::create_dir_all(dir.path().join("src"))?;
+        std::fs::create_dir_all(dir.path().join("target"))?;
+        std::fs::create_dir_all(dir.path().join(".git"))?;
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}")?;
+        std::fs::write(dir.path().join("README.md"), "hello")?;
+        std::fs::write(dir.path().join("target/ignored.bin"), "x")?;
+        std::fs::write(dir.path().join(".git/config"), "x")?;
+
+        let (entries, truncated) =
+            scan_workspace_artifacts(dir.path(), 50).map_err(std::io::Error::other)?;
+        assert!(!truncated);
+        let paths: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.relative_path.as_str())
+            .collect();
+        assert!(paths.contains(&"src/main.rs"));
+        assert!(paths.contains(&"README.md"));
+        assert!(!paths.iter().any(|path| path.starts_with("target/")));
+        assert!(!paths.iter().any(|path| path.starts_with(".git/")));
+
+        let main = entries
+            .iter()
+            .find(|entry| entry.relative_path == "src/main.rs")
+            .ok_or("应扫描到 src/main.rs")?;
+        assert_eq!(main.size_bytes, "fn main() {}".len() as u64);
+        assert!(main.modified_ms > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_workspace_artifacts_caps_and_reports_truncation() -> TestResult {
+        let dir = tempfile::TempDir::new()?;
+        for index in 0..5 {
+            std::fs::write(dir.path().join(format!("f{index}.txt")), "x")?;
+        }
+        let (entries, truncated) =
+            scan_workspace_artifacts(dir.path(), 2).map_err(std::io::Error::other)?;
+        assert_eq!(entries.len(), 2);
+        assert!(truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_workspace_artifacts_rejects_missing_root() -> TestResult {
+        let dir = tempfile::TempDir::new()?;
+        let missing = dir.path().join("does-not-exist");
+        assert!(scan_workspace_artifacts(&missing, 10).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_workspace_artifacts_rejects_unreadable_root() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new()?;
+        let root = dir.path().join("locked");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("secret.txt"), "x")?;
+        let mut permissions = std::fs::metadata(&root)?.permissions();
+        permissions.set_mode(0o000);
+        std::fs::set_permissions(&root, permissions)?;
+
+        // 以 root 运行时 mode 000 仍可读，无法构造不可读目录，此时跳过断言。
+        let readable = std::fs::read_dir(&root).is_ok();
+        let result = scan_workspace_artifacts(&root, 10);
+
+        let mut restore = std::fs::metadata(&root)?.permissions();
+        restore.set_mode(0o755);
+        std::fs::set_permissions(&root, restore)?;
+
+        if readable {
+            return Ok(());
+        }
+        assert!(result.is_err(), "根目录不可读时必须返回错误状态");
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_sizes_and_relative_times_are_readable() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(format_relative_time(1_000, 1_000), "刚刚");
+        assert_eq!(format_relative_time(0, 5 * 60_000), "5 分钟前");
+        assert_eq!(format_relative_time(0, 3 * 3_600_000), "3 小时前");
+        assert_eq!(format_relative_time(0, 2 * 86_400_000), "2 天前");
     }
 }

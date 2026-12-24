@@ -20,12 +20,16 @@ use std::{
 };
 
 use gpui_kit::component::{
-    input::{InputEvent, InputState},
+    input::{InputEvent, InputState, TextareaState},
     v_flex, ActiveTheme as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
+use melody_core::routines::{
+    parse_daily_time, RoutineDraft, RoutineList, RoutineSchedule, RoutineScheduleKind,
+    RoutineStore, ROUTINE_INTERVAL_MAX_MINUTES, ROUTINE_INTERVAL_MIN_MINUTES,
+};
 use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode, UpdateState};
 use melody_mcp_bridge::McpBridge;
 
@@ -54,9 +58,10 @@ use melody_plugin_api::{UiEvent, ViewNode};
 
 use icon_rail::IconRail;
 use pages::{
-    AgentPresetChoice, ArtifactsPage, BotEntry, BotLaunchHandler, BotPage, BotPageActions,
-    BotPresetHandler, BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutinesPage,
-    UsageData, UsagePage,
+    AgentPresetChoice, ArtifactsData, ArtifactsPage, BotEntry, BotLaunchHandler, BotPage,
+    BotPageActions, BotPresetHandler, BotRemoveHandler, OverviewData, OverviewPage, PageActions,
+    RoutineIdHandler, RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler,
+    RoutinesPage, RoutinesPageActions, UsageData, UsagePage, ARTIFACTS_MAX_ENTRIES,
 };
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
@@ -418,6 +423,30 @@ pub struct ShellView {
     ///
     /// 只在进入用量页 / 点「刷新」时重建：渲染路径不读 SQLite。
     usage: UsageData,
+    /// 产物页最近一次扫描活动工作区得到的结果。
+    ///
+    /// 只在进入产物页 / 点「刷新」时重建：渲染路径不读文件系统。
+    artifacts: ArtifactsData,
+    /// 定时任务页的本地持久化列表（`<config_root>/routines.json`）。
+    routines: RoutineList,
+    /// 定时任务表单：名称。
+    routine_name_input: Entity<InputState>,
+    /// 定时任务表单：提示词。
+    routine_prompt_input: Entity<TextareaState>,
+    /// 定时任务表单：间隔分钟数。
+    routine_interval_input: Entity<InputState>,
+    /// 定时任务表单：每日时间（`HH:MM`，UTC）。
+    routine_time_input: Entity<InputState>,
+    /// 正在编辑的定时任务 id（`None` 表示新增）。
+    routine_editing: Option<String>,
+    /// 定时任务表单当前选择的触发方式。
+    routine_schedule_kind: RoutineScheduleKind,
+    /// 定时任务表单当前选择的 Agent 预设。
+    routine_preset: String,
+    /// 定时任务表单 / 持久化的错误提示。
+    routine_error: Option<String>,
+    /// 定时任务输入框的订阅（保活，输入时触发重绘）。
+    _routine_input_subscriptions: Vec<Subscription>,
     /// 分割条拖拽的起点：`(按下属标 X, 按下时的侧栏宽度)`，都是窗口坐标。
     ///
     /// 宽度必须在这里记一份：拖拽过程中 `AppState` 会不断被写成本次拖拽的
@@ -516,6 +545,43 @@ impl ShellView {
         let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置项"));
         let settings_search_observation =
             cx.subscribe(&settings_search, |_, _, _: &InputEvent, cx| cx.notify());
+
+        // 定时任务表单输入：实体挂在壳层上，跨路由切换保留未提交的草稿。
+        let routine_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("名称（留空时取提示词首行）"));
+        let routine_prompt_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("运行时发送的提示词"));
+        let routine_interval_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("60（5–720 分钟）"));
+        let routine_time_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("09:00（UTC）"));
+        let mut routine_input_subscriptions = Vec::new();
+        for input in [
+            &routine_name_input,
+            &routine_interval_input,
+            &routine_time_input,
+        ] {
+            routine_input_subscriptions.push(cx.subscribe(
+                input,
+                |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        routine_input_subscriptions.push(cx.subscribe(
+            &routine_prompt_input,
+            |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        let routines = {
+            let config_root = app_state.read(cx).config_root();
+            RoutineStore::new(config_root).load()
+        };
 
         // 「跟随系统」时系统外观一变就要重建整套主题：不限外观页，否则停留在
         // 其他页面时侧栏 / 主卡片会继续用旧的一套明暗色板。
@@ -675,6 +741,17 @@ impl ShellView {
             projects_presence,
             generations: MotionGenerations::default(),
             usage: UsageData::default(),
+            artifacts: ArtifactsData::default(),
+            routines,
+            routine_name_input,
+            routine_prompt_input,
+            routine_interval_input,
+            routine_time_input,
+            routine_editing: None,
+            routine_schedule_kind: RoutineScheduleKind::Every,
+            routine_preset: DEFAULT_BOT_AGENT_PRESET.to_string(),
+            routine_error: None,
+            _routine_input_subscriptions: routine_input_subscriptions,
             sidebar_drag_origin: None,
             sidebar_route_width: SidebarRouteWidth::default(),
             drag_state: Rc::new(Cell::new(false)),
@@ -1169,6 +1246,7 @@ impl ShellView {
         self.route = route;
         self.enter_route(previous);
         self.refresh_usage_if_visible(cx);
+        self.refresh_artifacts_if_visible(cx);
         cx.notify();
     }
 
@@ -1179,6 +1257,13 @@ impl ShellView {
         }
     }
 
+    /// 进入产物页时重新扫描一次活动工作区；其他路由不做文件系统扫描。
+    fn refresh_artifacts_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.route == ShellRoute::Artifacts {
+            self.refresh_artifacts(cx);
+        }
+    }
+
     /// 重新读取本地用量库并刷新页面快照。
     ///
     /// 读取失败时页面显示错误状态而不是「没有用量」；任何一次读取都不会生成
@@ -1186,6 +1271,174 @@ impl ShellView {
     fn refresh_usage(&mut self, cx: &mut Context<Self>) {
         let config_root = self.app_state.read(cx).config_root();
         self.usage = read_usage_snapshot(&config_root);
+        cx.notify();
+    }
+
+    /// 重新扫描活动工作区并刷新产物页快照。
+    fn refresh_artifacts(&mut self, cx: &mut Context<Self>) {
+        let (config_root, active_workspace_id) = {
+            let state = self.app_state.read(cx);
+            (
+                state.config_root(),
+                state.config_snapshot().workbench.active_workspace_id,
+            )
+        };
+        self.artifacts = read_artifacts_snapshot(&config_root, active_workspace_id.as_deref());
+        cx.notify();
+    }
+
+    /// 把定时任务列表写回 `<config_root>/routines.json`。
+    ///
+    /// 写盘失败时保留旧列表并在表单下方显示错误，不假装保存成功。
+    fn persist_routines(&mut self, next: RoutineList, cx: &mut Context<Self>) -> bool {
+        let config_root = self.app_state.read(cx).config_root();
+        match RoutineStore::new(config_root).save(&next) {
+            Ok(()) => {
+                self.routines = next;
+                self.routine_error = None;
+                true
+            }
+            Err(error) => {
+                self.routine_error = Some(format!("保存定时任务失败：{error}"));
+                false
+            }
+        }
+    }
+
+    /// 清空定时任务表单并退出编辑态。
+    fn reset_routine_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.routine_editing = None;
+        self.routine_schedule_kind = RoutineScheduleKind::Every;
+        self.routine_preset = DEFAULT_BOT_AGENT_PRESET.to_string();
+        self.routine_error = None;
+        self.routine_name_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.routine_prompt_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.routine_interval_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.routine_time_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// 保存定时任务表单（新增或更新）。
+    fn save_routine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.routine_name_input.read(cx).value().to_string();
+        let prompt = self.routine_prompt_input.read(cx).value().to_string();
+        if prompt.trim().is_empty() {
+            self.routine_error = Some("提示词不能为空".to_string());
+            cx.notify();
+            return;
+        }
+        let schedule = match self.routine_schedule_kind {
+            RoutineScheduleKind::Every => {
+                let raw = self.routine_interval_input.read(cx).value().to_string();
+                let minutes = match raw.trim().parse::<u32>() {
+                    Ok(minutes)
+                        if (ROUTINE_INTERVAL_MIN_MINUTES..=ROUTINE_INTERVAL_MAX_MINUTES)
+                            .contains(&minutes) =>
+                    {
+                        minutes
+                    }
+                    _ => {
+                        self.routine_error = Some(format!(
+                            "间隔需要是 {ROUTINE_INTERVAL_MIN_MINUTES}–{ROUTINE_INTERVAL_MAX_MINUTES} 之间的整数分钟"
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                };
+                RoutineSchedule::Every { minutes }
+            }
+            RoutineScheduleKind::Daily => {
+                let raw = self.routine_time_input.read(cx).value().to_string();
+                match parse_daily_time(&raw) {
+                    Some(time) => RoutineSchedule::Daily { time },
+                    None => {
+                        self.routine_error =
+                            Some("每日时间格式应为 HH:MM（00:00–23:59，UTC）".to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        };
+        let draft = RoutineDraft {
+            name,
+            prompt,
+            schedule,
+            agent_preset: self.routine_preset.clone(),
+        };
+        let now_ms = agents_db::now_ms();
+        let mut next = self.routines.clone();
+        let saved = match self.routine_editing.clone() {
+            Some(id) => next.update(&id, draft, now_ms),
+            None => next.add(draft, now_ms).is_some(),
+        };
+        if !saved {
+            self.routine_error = Some("无法保存：请检查提示词与名称".to_string());
+            cx.notify();
+            return;
+        }
+        if self.persist_routines(next, cx) {
+            self.reset_routine_form(window, cx);
+        }
+    }
+
+    /// 把某个定时任务回填到表单进入编辑态。
+    fn edit_routine(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(routine) = self.routines.get(id).cloned() else {
+            return;
+        };
+        self.routine_editing = Some(routine.id.clone());
+        self.routine_schedule_kind = routine.schedule.kind();
+        self.routine_preset = routine.agent_preset.clone();
+        self.routine_error = None;
+        self.routine_name_input.update(cx, |input, cx| {
+            input.set_value(routine.name.clone(), window, cx)
+        });
+        self.routine_prompt_input.update(cx, |input, cx| {
+            input.set_value(routine.prompt.clone(), window, cx)
+        });
+        match &routine.schedule {
+            RoutineSchedule::Every { minutes } => {
+                self.routine_interval_input.update(cx, |input, cx| {
+                    input.set_value(minutes.to_string(), window, cx)
+                });
+                self.routine_time_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            RoutineSchedule::Daily { time } => {
+                self.routine_time_input
+                    .update(cx, |input, cx| input.set_value(time.clone(), window, cx));
+                self.routine_interval_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 删除一个定时任务并落盘。
+    fn delete_routine(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.routines.clone();
+        if !next.remove(id) {
+            return;
+        }
+        let was_editing = self.routine_editing.as_deref() == Some(id);
+        if self.persist_routines(next, cx) && was_editing {
+            self.reset_routine_form(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 启用 / 停用一个定时任务并落盘。
+    fn toggle_routine(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        let mut next = self.routines.clone();
+        if !next.set_enabled(id, enabled, agents_db::now_ms()) {
+            return;
+        }
+        self.persist_routines(next, cx);
         cx.notify();
     }
 
@@ -1231,6 +1484,7 @@ impl ShellView {
         self.route = self.history[self.history_index].clone();
         self.enter_route(previous);
         self.refresh_usage_if_visible(cx);
+        self.refresh_artifacts_if_visible(cx);
         cx.notify();
     }
 
@@ -1243,6 +1497,7 @@ impl ShellView {
         self.route = self.history[self.history_index].clone();
         self.enter_route(previous);
         self.refresh_usage_if_visible(cx);
+        self.refresh_artifacts_if_visible(cx);
         cx.notify();
     }
 
@@ -1567,17 +1822,43 @@ impl ShellView {
                 .into_any_element()
             }
             ShellRoute::Artifacts => ArtifactsPage {
+                data: self.artifacts.clone(),
                 actions: page_actions_from(&dispatch),
+                on_refresh: artifacts_refresh_handler(cx.weak_entity()),
                 palette: ShellPalette::new(cx, self.app_state.read(cx).appearance()),
                 motion_enabled,
             }
             .into_any_element(),
-            ShellRoute::Routines => RoutinesPage {
-                actions: page_actions_from(&dispatch),
-                palette: ShellPalette::new(cx, self.app_state.read(cx).appearance()),
-                motion_enabled,
+            ShellRoute::Routines => {
+                let state = self.app_state.read(cx);
+                let weak = cx.weak_entity();
+                RoutinesPage {
+                    routines: self.routines.routines.clone(),
+                    presets: bot_preset_choices(state),
+                    now_ms: agents_db::now_ms(),
+                    editing: self.routine_editing.clone(),
+                    form_name: self.routine_name_input.clone(),
+                    form_prompt: self.routine_prompt_input.clone(),
+                    form_schedule_kind: self.routine_schedule_kind,
+                    form_interval: self.routine_interval_input.clone(),
+                    form_time: self.routine_time_input.clone(),
+                    form_preset: self.routine_preset.clone(),
+                    form_error: self.routine_error.clone(),
+                    actions: RoutinesPageActions {
+                        on_save: routine_save_handler(weak.clone()),
+                        on_cancel: routine_cancel_handler(weak.clone()),
+                        on_edit: routine_edit_handler(weak.clone()),
+                        on_delete: routine_delete_handler(weak.clone()),
+                        on_toggle: routine_toggle_handler(weak.clone()),
+                        on_select_preset: routine_preset_handler(weak.clone()),
+                        on_select_schedule_kind: routine_schedule_kind_handler(weak.clone()),
+                        on_workbench: sidebar_click(&dispatch, SidebarAction::OpenWorkbench),
+                    },
+                    palette: ShellPalette::new(cx, state.appearance()),
+                    motion_enabled,
+                }
+                .into_any_element()
             }
-            .into_any_element(),
             ShellRoute::Usage => {
                 let state = self.app_state.read(cx);
                 UsagePage {
@@ -2155,6 +2436,70 @@ fn usage_refresh_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler
     })
 }
 
+/// 产物页的「刷新」：重新扫描一次活动工作区。
+fn artifacts_refresh_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, _window, cx| {
+        let _ = shell.update(cx, |view, cx| view.refresh_artifacts(cx));
+    })
+}
+
+/// 定时任务表单的「保存」。
+fn routine_save_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, window, cx| {
+        let _ = shell.update(cx, |view, cx| view.save_routine(window, cx));
+    })
+}
+
+/// 定时任务表单的「取消 / 清空」。
+fn routine_cancel_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, window, cx| {
+        let _ = shell.update(cx, |view, cx| view.reset_routine_form(window, cx));
+    })
+}
+
+/// 定时任务行的「编辑」。
+fn routine_edit_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutineIdHandler {
+    Rc::new(move |_event, window, cx, id| {
+        let _ = shell.update(cx, |view, cx| view.edit_routine(&id, window, cx));
+    })
+}
+
+/// 定时任务行的「删除」。
+fn routine_delete_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutineIdHandler {
+    Rc::new(move |_event, window, cx, id| {
+        let _ = shell.update(cx, |view, cx| view.delete_routine(&id, window, cx));
+    })
+}
+
+/// 定时任务行的启用开关。
+fn routine_toggle_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutineToggleHandler {
+    Rc::new(move |checked, _window, cx, id| {
+        let _ = shell.update(cx, |view, cx| view.toggle_routine(&id, *checked, cx));
+    })
+}
+
+/// 定时任务表单的 Agent 预设下拉。
+fn routine_preset_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutinePresetHandler {
+    Rc::new(move |_event, _window, cx, preset| {
+        let _ = shell.update(cx, |view, cx| {
+            view.routine_preset = preset;
+            cx.notify();
+        });
+    })
+}
+
+/// 定时任务表单的触发方式切换。
+fn routine_schedule_kind_handler(
+    shell: gpui_kit::WeakEntity<ShellView>,
+) -> RoutineScheduleKindHandler {
+    Rc::new(move |_event, _window, cx, kind| {
+        let _ = shell.update(cx, |view, cx| {
+            view.routine_schedule_kind = kind;
+            cx.notify();
+        });
+    })
+}
+
 /// Bot 页的 Agent 预设下拉：把选择写回 `SidebarNavSettings`。
 fn bot_preset_handler(shell: gpui_kit::WeakEntity<ShellView>) -> BotPresetHandler {
     Rc::new(move |_event, _window, cx, name, preset| {
@@ -2212,6 +2557,65 @@ fn read_usage_snapshot(config_root: &Path) -> UsageData {
             UsageData {
                 error: Some(format!("读取本地用量库失败：{error}")),
                 ..UsageData::default()
+            }
+        }
+    }
+}
+
+/// 扫描活动工作区，生成产物页快照。
+///
+/// 没有活动工作区时返回空快照（页面显示「还没有工作区」）；工作区记录读不到
+/// 或目录不可读时返回中文错误状态，不伪造文件条目。
+fn read_artifacts_snapshot(config_root: &Path, active_workspace_id: Option<&str>) -> ArtifactsData {
+    let Some(workspace_id) = active_workspace_id else {
+        return ArtifactsData::default();
+    };
+    let path = config_root.join("workbench").join("workbench.db");
+    if !path.exists() {
+        return ArtifactsData {
+            error: Some("找不到活动工作区记录，请到「工作台」重新选择工作区。".to_string()),
+            ..ArtifactsData::default()
+        };
+    }
+    let workspace = (|| -> agents_db::DbResult<Option<agents_db::Workspace>> {
+        let db = agents_db::Db::open(&path)?;
+        db.migrate()?;
+        agents_db::WorkspaceRepo::new(db).get(workspace_id)
+    })();
+    let workspace = match workspace {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => {
+            return ArtifactsData {
+                error: Some("找不到活动工作区记录，请到「工作台」重新选择工作区。".to_string()),
+                ..ArtifactsData::default()
+            };
+        }
+        Err(error) => {
+            tracing::warn!(%error, "读取工作区记录失败，产物页显示错误状态");
+            return ArtifactsData {
+                error: Some(format!("无法读取工作区记录：{error}")),
+                ..ArtifactsData::default()
+            };
+        }
+    };
+    let scanned_at_ms = agents_db::now_ms();
+    match pages::scan_workspace_artifacts(Path::new(&workspace.root_path), ARTIFACTS_MAX_ENTRIES) {
+        Ok((entries, truncated)) => ArtifactsData {
+            workspace_name: Some(workspace.name),
+            workspace_path: Some(workspace.root_path),
+            entries,
+            truncated,
+            scanned_at_ms,
+            error: None,
+        },
+        Err(error) => {
+            tracing::warn!(%error, "扫描工作区文件失败，产物页显示错误状态");
+            ArtifactsData {
+                workspace_name: Some(workspace.name),
+                workspace_path: Some(workspace.root_path),
+                scanned_at_ms,
+                error: Some(error),
+                ..ArtifactsData::default()
             }
         }
     }
