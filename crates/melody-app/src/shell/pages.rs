@@ -27,7 +27,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::config::{DEFAULT_BOT_AGENT_PRESET, MONTHLY_TOKEN_BUDGET_MAX};
 use melody_core::routines::{
-    format_utc_minute, Routine, RoutineRunStatus, RoutineSchedule, RoutineScheduleKind,
+    format_minute_in_offset, format_timezone_offset, format_utc_minute,
+    local_timezone_offset_minutes, Routine, RoutineRunStatus, RoutineRunTrigger, RoutineSchedule,
+    RoutineScheduleKind,
 };
 
 use crate::motion::{animated_enter, transition_id};
@@ -1453,6 +1455,8 @@ pub struct RoutinesPage {
     pub form_schedule_kind: RoutineScheduleKind,
     pub form_interval: Entity<InputState>,
     pub form_time: Entity<InputState>,
+    /// 每日时区输入（留空 = 本地，或 `UTC` / `UTC+08:00`）。
+    pub form_timezone: Entity<InputState>,
     pub form_at: Entity<InputState>,
     pub form_preset: String,
     pub form_error: Option<String>,
@@ -1560,10 +1564,15 @@ impl RenderOnce for RoutinesPage {
             RoutineScheduleKind::Daily => Input::new(&self.form_time).small().into_any_element(),
             RoutineScheduleKind::At => Input::new(&self.form_at).small().into_any_element(),
         };
+        let local_zone = format_timezone_offset(Some(local_timezone_offset_minutes()));
         let schedule_hint = match self.form_schedule_kind {
-            RoutineScheduleKind::Every => "间隔分钟数（5–720）",
-            RoutineScheduleKind::Daily => "每日时间 HH:MM（UTC）",
-            RoutineScheduleKind::At => "一次性时间 YYYY-MM-DD HH:MM（UTC），到点运行一次后自动停用",
+            RoutineScheduleKind::Every => "间隔分钟数（5–720）".to_string(),
+            RoutineScheduleKind::Daily => format!(
+                "每日时间 HH:MM；时区留空 = 本地（{local_zone}），也可填 UTC 或 UTC+08:00（固定偏移，不随夏令时变化）"
+            ),
+            RoutineScheduleKind::At => {
+                "一次性时间 YYYY-MM-DD HH:MM（UTC），到点运行一次后自动停用".to_string()
+            }
         };
 
         let on_save = self.actions.on_save.clone();
@@ -1606,16 +1615,24 @@ impl RenderOnce for RoutinesPage {
                         .text_sm(),
                 ),
             )
-            .child(
-                h_flex()
+            .child({
+                let mut row = h_flex()
                     .w_full()
                     .items_center()
                     .gap(px(8.))
                     .child(every_button)
                     .child(daily_button)
                     .child(at_button)
-                    .child(div().flex_1().min_w_0().child(schedule_input)),
-            )
+                    .child(div().flex_1().min_w_0().child(schedule_input));
+                if self.form_schedule_kind == RoutineScheduleKind::Daily {
+                    row = row.child(
+                        div()
+                            .w(px(190.))
+                            .child(Input::new(&self.form_timezone).small()),
+                    );
+                }
+                row
+            })
             .child(
                 div()
                     .text_xs()
@@ -1649,7 +1666,7 @@ impl RenderOnce for RoutinesPage {
                 div()
                     .text_xs()
                     .text_color(palette.muted_text)
-                    .child("定时任务保存在本机配置目录的 routines.json。壳层每 30 秒检查一次到期任务：启用且未暂停的任务会在工作台新开一个会话，按任务绑定的 Agent 发送提示词，并记录上次运行时间与最近运行历史（成功 / 失败）。暂停与启用相互独立；一次性任务运行一次后自动停用。"),
+                    .child("定时任务保存在本机配置目录的 routines.json。壳层每 30 秒检查一次到期任务：启用且未暂停的任务会在工作台新开一个会话，按任务绑定的 Agent 发送提示词，并记录上次运行时间与最近运行历史（成功 / 失败 / 定时 / 补跑）。暂停与启用相互独立；一次性任务运行一次后自动停用。每日任务按所选时区偏移的墙钟时间运行；应用关闭期间错过多次计划时，重新打开后只补跑一次并记为「补跑」，下一次运行从当前时间重新计算。"),
             );
         if self.routines.is_empty() {
             body = body.child(empty_state(
@@ -1694,11 +1711,28 @@ impl RenderOnce for RoutinesPage {
     }
 }
 
-/// 触发方式的中文展示。
+/// 每日任务按自身时区偏移展示时间；其他触发方式保持 UTC。
+fn routine_display_offset(schedule: &RoutineSchedule) -> Option<i32> {
+    match schedule {
+        RoutineSchedule::Daily {
+            timezone_offset_minutes,
+            ..
+        } => *timezone_offset_minutes,
+        RoutineSchedule::Every { .. } | RoutineSchedule::At { .. } => None,
+    }
+}
+
+/// 触发方式的中文展示（每日任务附带时区偏移，缺省 UTC）。
 fn routine_schedule_label(schedule: &RoutineSchedule) -> String {
     match schedule {
         RoutineSchedule::Every { minutes } => format!("每 {minutes} 分钟"),
-        RoutineSchedule::Daily { time } => format!("每日 {time} UTC"),
+        RoutineSchedule::Daily {
+            time,
+            timezone_offset_minutes,
+        } => format!(
+            "每日 {time} {}",
+            format_timezone_offset(*timezone_offset_minutes)
+        ),
         RoutineSchedule::At { at_ms } => format!("一次性 {}", format_utc_minute(*at_ms)),
     }
 }
@@ -1726,6 +1760,14 @@ pub(crate) fn routine_run_status_label(status: RoutineRunStatus) -> &'static str
     }
 }
 
+/// 运行历史的触发方式标签（定时 / 补跑）。
+pub(crate) fn routine_run_trigger_label(trigger: RoutineRunTrigger) -> &'static str {
+    match trigger {
+        RoutineRunTrigger::Scheduled => "定时",
+        RoutineRunTrigger::CatchUp => "补跑",
+    }
+}
+
 /// 任务行里的运行历史：最近 5 条，注明总数与调度层语义。
 fn routine_runs_section(routine: &Routine, palette: &ShellPalette) -> AnyElement {
     const VISIBLE_RUNS: usize = 5;
@@ -1746,11 +1788,13 @@ fn routine_runs_section(routine: &Routine, palette: &ShellPalette) -> AnyElement
         format!("运行记录（共 {total} 条，仅记录调度启动结果）")
     };
     section = section.child(div().text_xs().text_color(palette.muted_text).child(header));
+    let display_offset = routine_display_offset(&routine.schedule);
     for run in routine.runs.iter().rev().take(VISIBLE_RUNS) {
         let mut line = format!(
-            "{} · {}",
+            "{} · {} · {}",
             routine_run_status_label(run.status),
-            format_utc_minute(run.started_at_ms)
+            routine_run_trigger_label(run.trigger),
+            format_minute_in_offset(run.started_at_ms, display_offset)
         );
         if let Some(session_id) = run.session_id.as_deref() {
             line.push_str(&format!(" · 会话 {session_id}"));
@@ -1810,13 +1854,16 @@ fn routine_row(
         .chars()
         .take(80)
         .collect();
+    let display_offset = routine_display_offset(&routine.schedule);
     let next_run = match routine.next_run_ms(now_ms) {
-        Some(ms) if ms <= now_ms => format!("已到期：{}", format_utc_minute(ms)),
-        Some(ms) => format!("下次运行：{}", format_utc_minute(ms)),
+        Some(ms) if ms <= now_ms => {
+            format!("已到期：{}", format_minute_in_offset(ms, display_offset))
+        }
+        Some(ms) => format!("下次运行：{}", format_minute_in_offset(ms, display_offset)),
         None => routine_state_label(routine).to_string(),
     };
     let last_run = match routine.last_run_ms {
-        Some(ms) => format!("上次运行：{}", format_utc_minute(ms)),
+        Some(ms) => format!("上次运行：{}", format_minute_in_offset(ms, display_offset)),
         None => "尚未运行".to_string(),
     };
     let state_label = routine_state_label(routine);
@@ -3220,9 +3267,14 @@ mod tests {
 
     #[test]
     fn routine_state_and_run_labels_are_honest() {
-        use melody_core::routines::{Routine, RoutineRunStatus, RoutineSchedule};
+        use melody_core::routines::{
+            Routine, RoutineRunStatus, RoutineRunTrigger, RoutineSchedule,
+        };
 
-        use super::{routine_run_status_label, routine_schedule_label, routine_state_label};
+        use super::{
+            routine_run_status_label, routine_run_trigger_label, routine_schedule_label,
+            routine_state_label,
+        };
 
         let mut routine = Routine {
             enabled: true,
@@ -3258,6 +3310,35 @@ mod tests {
             "成功"
         );
         assert_eq!(routine_run_status_label(RoutineRunStatus::Failed), "失败");
+        assert_eq!(
+            routine_run_trigger_label(RoutineRunTrigger::Scheduled),
+            "定时"
+        );
+        assert_eq!(
+            routine_run_trigger_label(RoutineRunTrigger::CatchUp),
+            "补跑"
+        );
+        assert_eq!(
+            routine_schedule_label(&RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: None,
+            }),
+            "每日 09:00 UTC"
+        );
+        assert_eq!(
+            routine_schedule_label(&RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: Some(480),
+            }),
+            "每日 09:00 UTC+08:00"
+        );
+        assert_eq!(
+            routine_schedule_label(&RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: Some(-330),
+            }),
+            "每日 09:00 UTC-05:30"
+        );
     }
 
     #[test]

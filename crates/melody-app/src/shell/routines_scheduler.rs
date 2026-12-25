@@ -43,6 +43,10 @@ pub fn plan_tick(list: &RoutineList, now_ms: i64, tick: u32) -> RoutineTickPlan 
 /// 只有 `launch` 返回 `true`（提示词真的交给引擎）才更新 `last_run_ms` 并记录成功；
 /// 一次性任务成功后会停用，不会在下一个 tick 重复触发。`launch` 返回 `false` 时
 /// 追加一条失败记录（保留启用状态，便于下一次重试）。
+///
+/// 错过 2 次及以上计划的到期任务只补跑一次，历史里记为 `catch-up`；成功或失败都会
+/// 用本次 `now_ms` 作为起点，下一次运行时间随 `now_ms` 重新计算（每个任务每 tick
+/// 最多一次补跑）。
 pub fn record_launched(
     list: &mut RoutineList,
     due: &[Routine],
@@ -51,11 +55,17 @@ pub fn record_launched(
 ) -> bool {
     let mut recorded = false;
     for routine in due {
+        let trigger = routine.due_trigger(now_ms);
         if launch(routine) {
-            if list.record_success(&routine.id, now_ms, None) {
+            if list.record_success_with_trigger(&routine.id, now_ms, None, trigger) {
                 recorded = true;
             }
-        } else if list.record_failure(&routine.id, now_ms, ROUTINE_LAUNCH_FAILED_ERROR) {
+        } else if list.record_failure_with_trigger(
+            &routine.id,
+            now_ms,
+            ROUTINE_LAUNCH_FAILED_ERROR,
+            trigger,
+        ) {
             recorded = true;
         }
     }
@@ -67,7 +77,8 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use melody_core::routines::{
-        Routine, RoutineList, RoutineRunStatus, RoutineSchedule, ROUTINE_RUN_HISTORY_MAX,
+        Routine, RoutineList, RoutineRunStatus, RoutineRunTrigger, RoutineSchedule,
+        ROUTINE_RUN_HISTORY_MAX,
     };
 
     use super::{
@@ -259,5 +270,140 @@ mod tests {
         let due = plan_tick(&list, now + 30_000, 1).due;
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, id);
+    }
+
+    #[test]
+    fn scheduled_on_time_run_is_marked_scheduled() {
+        let now = 1_767_225_600_000;
+        let mut list = RoutineList::default();
+        let id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "间隔".to_string(),
+                    prompt: "提示词".to_string(),
+                    schedule: RoutineSchedule::Every { minutes: 5 },
+                    agent_preset: "codex".to_string(),
+                },
+                now - 5 * 60_000,
+            )
+            .expect("新增成功");
+        let due = list.due_routines(now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].missed_occurrences(now), 1, "只错过本次计划");
+        assert!(record_launched(&mut list, &due, now, |_| true));
+        let routine = list.get(&id).expect("仍在");
+        assert_eq!(routine.runs.len(), 1);
+        assert_eq!(routine.runs[0].trigger, RoutineRunTrigger::Scheduled);
+        assert_eq!(routine.next_run_ms(now), Some(now + 5 * 60_000));
+    }
+
+    #[test]
+    fn catch_up_runs_once_per_tick_and_advances_next_run_from_now() {
+        use std::cell::Cell;
+
+        let now = 1_767_225_600_000;
+        let mut list = RoutineList::default();
+        let every_id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "间隔".to_string(),
+                    prompt: "每 15 分钟".to_string(),
+                    schedule: RoutineSchedule::Every { minutes: 15 },
+                    agent_preset: "codex".to_string(),
+                },
+                now - 5 * 3_600_000,
+            )
+            .expect("新增间隔任务");
+        let daily_id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "每日".to_string(),
+                    prompt: "每天九点".to_string(),
+                    schedule: RoutineSchedule::Daily {
+                        time: "09:00".to_string(),
+                        timezone_offset_minutes: Some(480),
+                    },
+                    agent_preset: "codex".to_string(),
+                },
+                now - 3 * 86_400_000,
+            )
+            .expect("新增每日任务");
+
+        let due = plan_tick(&list, now, 1).due;
+        assert_eq!(due.len(), 2);
+        assert!(due
+            .iter()
+            .all(|routine| routine.due_trigger(now) == RoutineRunTrigger::CatchUp));
+
+        let launches = Cell::new(0);
+        let recorded = record_launched(&mut list, &due, now, |_| {
+            launches.set(launches.get() + 1);
+            true
+        });
+        assert!(recorded);
+        assert_eq!(launches.get(), 2, "每个任务每 tick 只补跑一次");
+
+        let every = list.get(&every_id).expect("间隔任务仍在");
+        assert_eq!(every.runs.len(), 1, "多次错过只记一条补跑历史");
+        assert_eq!(every.runs[0].trigger, RoutineRunTrigger::CatchUp);
+        assert_eq!(every.last_run_ms, Some(now));
+        assert_eq!(
+            every.next_run_ms(now),
+            Some(now + 15 * 60_000),
+            "补跑后下一次从当前时间重新计算"
+        );
+        assert!(!every.is_due(now + 14 * 60_000));
+
+        let daily = list.get(&daily_id).expect("每日任务仍在");
+        assert_eq!(daily.runs.len(), 1, "每日任务同样只补跑一次");
+        assert_eq!(daily.runs[0].trigger, RoutineRunTrigger::CatchUp);
+        assert_eq!(daily.last_run_ms, Some(now));
+        let next = daily.next_run_ms(now).expect("仍有下一次运行");
+        assert!(next > now, "补跑后的下一次运行必须晚于当前时间");
+        assert!(!daily.is_due(now));
+
+        assert!(
+            plan_tick(&list, now + 30_000, 2).due.is_empty(),
+            "下一个 tick 不会重复补跑"
+        );
+    }
+
+    #[test]
+    fn catch_up_failure_keeps_catch_up_trigger_and_retries_next_tick() {
+        let now = 1_767_225_600_000;
+        let mut list = RoutineList::default();
+        let id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "间隔".to_string(),
+                    prompt: "提示词".to_string(),
+                    schedule: RoutineSchedule::Every { minutes: 10 },
+                    agent_preset: "codex".to_string(),
+                },
+                now - 3 * 3_600_000,
+            )
+            .expect("新增成功");
+        let due = plan_tick(&list, now, 1).due;
+        assert!(record_launched(&mut list, &due, now, |_| false));
+        let routine = list.get(&id).expect("仍在");
+        assert_eq!(routine.runs.len(), 1);
+        assert_eq!(routine.runs[0].status, RoutineRunStatus::Failed);
+        assert_eq!(routine.runs[0].trigger, RoutineRunTrigger::CatchUp);
+        assert_eq!(routine.last_run_ms, None, "失败不推进 last_run_ms");
+        assert!(routine.is_due(now + 30_000));
+
+        let due = plan_tick(&list, now + 30_000, 2).due;
+        assert_eq!(due.len(), 1);
+        assert!(record_launched(&mut list, &due, now + 30_000, |_| true));
+        let routine = list.get(&id).expect("仍在");
+        assert_eq!(routine.runs.len(), 2);
+        assert_eq!(routine.runs[1].trigger, RoutineRunTrigger::CatchUp);
+        assert_eq!(routine.runs[1].status, RoutineRunStatus::Succeeded);
+        assert_eq!(routine.last_run_ms, Some(now + 30_000));
+        assert_eq!(
+            routine.next_run_ms(now + 30_000),
+            Some(now + 30_000 + 10 * 60_000)
+        );
+        assert!(plan_tick(&list, now + 60_000, 3).due.is_empty());
     }
 }
