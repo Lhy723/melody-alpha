@@ -38,6 +38,7 @@ use crate::plugins::widgets::code_view::{
     highlight_line, keyword_set, token_color, HighlightState,
 };
 use crate::plugins::widgets::mono_font;
+use crate::settings::config_io_page::{explorer_select_arg, REVEAL_LABEL};
 use crate::shell::pages::{
     format_bytes, scan_workspace_artifacts, session_status_label, ArtifactEntry,
     ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
@@ -838,6 +839,9 @@ fn sort_tree_entries(
 }
 
 /// 「在系统中显示」要启动的程序与参数（按平台选择）。
+///
+/// Windows 复用 `config_io_page::explorer_select_arg`：`/select,` 与路径之间不能有空格，
+/// 路径一律加双引号，带空格的路径才不会被 explorer 拆成多个参数。
 fn reveal_command(path: &Path) -> (&'static str, Vec<OsString>) {
     if cfg!(target_os = "macos") {
         (
@@ -845,10 +849,7 @@ fn reveal_command(path: &Path) -> (&'static str, Vec<OsString>) {
             vec![OsString::from("-R"), path.as_os_str().to_os_string()],
         )
     } else if cfg!(target_os = "windows") {
-        (
-            "explorer",
-            vec![OsString::from(format!("/select,{}", path.display()))],
-        )
+        ("explorer", vec![OsString::from(explorer_select_arg(path))])
     } else {
         let parent = path
             .parent()
@@ -858,13 +859,38 @@ fn reveal_command(path: &Path) -> (&'static str, Vec<OsString>) {
     }
 }
 
-/// 在系统文件管理器里显示该路径；失败时如实返回原因（由调用方弹错误 Toast）。
-fn reveal_in_system(path: &Path) -> Result<(), String> {
+/// 在系统文件管理器里显示该路径（阻塞调用，调用方必须放到后台线程）。
+///
+/// `explorer.exe` 成功时也常以 1 退出，所以 Windows 只把「进程拉不起来」当失败；
+/// macOS 的 `open -R` / Linux 的 `xdg-open` 会阻塞到子进程退出，在后台执行后按退出码报告。
+fn run_reveal(path: &Path) -> Result<(), String> {
     let (program, args) = reveal_command(path);
-    match Command::new(program).args(&args).status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("文件管理器退出码 {status}")),
-        Err(error) => Err(format!("无法启动 {program}：{error}")),
+    if cfg!(target_os = "windows") {
+        Command::new(program)
+            .args(&args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法调用 {program}：{error}"))
+    } else {
+        match Command::new(program).args(&args).status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("{REVEAL_LABEL} 调用失败（退出码 {status}）")),
+            Err(error) => Err(format!("无法调用 {program}：{error}")),
+        }
+    }
+}
+
+/// 在当前活动窗口弹「在系统中显示失败」Toast（后台任务没有 Window 句柄）。
+fn push_reveal_failed_toast(message: &str, cx: &mut App) {
+    let Some(handle) = cx.active_window() else {
+        tracing::info!(message, "当前没有活动窗口，无法在系统中显示的提示写入日志");
+        return;
+    };
+    let message = message.to_string();
+    if let Err(error) = handle.update(cx, |_, window, cx| {
+        notify_reveal_failed(window, cx, &message);
+    }) {
+        tracing::warn!(%error, "「在系统中显示」失败 Toast 推送失败");
     }
 }
 
@@ -885,7 +911,7 @@ fn notify_reveal_failed(window: &mut Window, cx: &mut App, message: &str) {
     window.push_notification(
         Notification::new()
             .with_type(NotificationType::Error)
-            .title("无法在系统中显示")
+            .title(format!("{REVEAL_LABEL}失败"))
             .message(message.to_string())
             .autohide(true),
         cx,
@@ -1030,6 +1056,20 @@ impl WorkbenchView {
             }
         }
         cx.notify();
+    }
+
+    /// 在系统文件管理器中显示路径：阻塞调用放到后台线程，只有失败才弹错误 Toast。
+    fn reveal_in_system(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { run_reveal(&path) })
+                .await;
+            if let Err(message) = result {
+                let _ = this.update(cx, |_, cx| push_reveal_failed_toast(&message, cx));
+            }
+        })
+        .detach();
     }
 
     /// 清空当前列表的搜索框并推进入场动画代次。
@@ -1215,6 +1255,7 @@ impl WorkbenchView {
             }
             FsOutcome::FileSaved { path } => {
                 let saved = PathBuf::from(&path);
+                self.context_panel.entry_meta.remove(&path);
                 self.context_panel
                     .dirty_buffers
                     .remove_matching_path(&saved);
@@ -2704,6 +2745,7 @@ impl WorkbenchView {
                             .items_center()
                             .flex_shrink_0()
                             .rounded(px(4.))
+                            .cursor_pointer()
                             .hover(|style| style.bg(palette.muted.alpha(0.18)))
                             .child(Icon::new(IconName::File).size_3().text_color(palette.muted))
                             .child(
@@ -2712,13 +2754,6 @@ impl WorkbenchView {
                                     .min_w_0()
                                     .gap(px(6.))
                                     .items_center()
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        let path = path.clone();
-                                        let _ = weak_row.update(cx, |view, cx| {
-                                            view.open_file_in_panel(path.clone(), cx);
-                                        });
-                                    })
                                     .child(
                                         v_flex()
                                             .flex_1()
@@ -2749,7 +2784,13 @@ impl WorkbenchView {
                                             .child(size),
                                     ),
                             )
-                            .child(artifact_row_actions(root, &relative, weak)),
+                            .child(artifact_row_actions(root, &relative, weak))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let path = path.clone();
+                                let _ = weak_row.update(cx, |view, cx| {
+                                    view.open_file_in_panel(path.clone(), cx);
+                                });
+                            }),
                         move || format!("wb-context-artifact-{index}"),
                     )
                     .into_any_element()
@@ -3402,6 +3443,7 @@ fn row_actions(
     let path_owned = path.to_string();
     let relative = clipboard_relative_path(root, Path::new(path));
     let weak_rename = weak.clone();
+    let weak_reveal = weak.clone();
     let weak_refresh = weak.clone();
     let weak_delete = weak.clone();
     div()
@@ -3438,11 +3480,11 @@ fn row_actions(
                         })
                     };
                     let reveal = {
+                        let weak = weak_reveal.clone();
                         let path = path_owned.clone();
-                        PopupMenuItem::new("在系统中显示").on_click(move |_, window, cx| {
-                            if let Err(error) = reveal_in_system(Path::new(&path)) {
-                                notify_reveal_failed(window, cx, &error);
-                            }
+                        PopupMenuItem::new("在系统中显示").on_click(move |_, _, cx| {
+                            let path = PathBuf::from(&path);
+                            let _ = weak.update(cx, |view, cx| view.reveal_in_system(path, cx));
                         })
                     };
                     let refresh = {
@@ -3484,11 +3526,13 @@ fn artifact_row_actions(
 ) -> AnyElement {
     let root = root.to_path_buf();
     let relative = relative.to_string();
+    let weak_reveal = weak.clone();
     let weak_refresh = weak.clone();
     div()
         .flex_shrink_0()
         .opacity(0.0)
         .group_hover("wb-artifact-row", |style| style.opacity(1.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             Button::new(SharedString::from(format!("wb-artifact-more-{relative}")))
                 .ghost()
@@ -3503,12 +3547,12 @@ fn artifact_row_actions(
                         })
                     };
                     let reveal = {
+                        let weak = weak_reveal.clone();
                         let root = root.clone();
                         let relative = relative.clone();
-                        PopupMenuItem::new("在系统中显示").on_click(move |_, window, cx| {
-                            if let Err(error) = reveal_in_system(&root.join(&relative)) {
-                                notify_reveal_failed(window, cx, &error);
-                            }
+                        PopupMenuItem::new("在系统中显示").on_click(move |_, _, cx| {
+                            let path = root.join(&relative);
+                            let _ = weak.update(cx, |view, cx| view.reveal_in_system(path, cx));
                         })
                     };
                     let refresh = {
@@ -4201,7 +4245,7 @@ mod tests {
             assert_eq!(
                 args,
                 vec![std::ffi::OsString::from(
-                    "/select,/tmp/workspace/src/main.rs"
+                    "/select,\"/tmp/workspace/src/main.rs\""
                 )]
             );
         } else {
