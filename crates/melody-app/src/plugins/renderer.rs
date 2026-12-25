@@ -19,6 +19,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     rc::Rc,
     sync::{LazyLock, Mutex},
     time::Instant,
@@ -836,6 +837,7 @@ pub enum MarkdownBlock {
 
 /// 行内片段。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct InlineSpan {
     /// 文本。
     pub text: String,
@@ -847,32 +849,287 @@ pub struct InlineSpan {
     pub italic: bool,
 }
 
+/// 源文本行及其在原文中的字节范围（与 `str::lines()` 的换行语义一致）。
+#[derive(Clone, Copy, Debug)]
+struct SourceLine<'a> {
+    /// 不含行终止符的行文本。
+    text: &'a str,
+    /// 行首在原文中的字节偏移。
+    start: usize,
+    /// 下一行行首（含行终止符）的字节偏移。
+    next: usize,
+}
+
+impl SourceLine<'_> {
+    fn range(&self) -> Range<usize> {
+        self.start..(self.start + self.text.len())
+    }
+
+    /// 行终止符里 `\n` 的字节偏移（没有换行时落在行尾）。
+    fn break_offset(&self) -> usize {
+        let end = self.start + self.text.len();
+        if self.next > end {
+            self.next - 1
+        } else {
+            end
+        }
+    }
+}
+
+fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
+    let mut lines = Vec::new();
+    let bytes = source.as_bytes();
+    let mut cursor = 0usize;
+    for line in source.lines() {
+        let start = cursor;
+        let end = start + line.len();
+        let next = if bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n') {
+            end + 2
+        } else if bytes.get(end) == Some(&b'\n') {
+            end + 1
+        } else {
+            end
+        };
+        lines.push(SourceLine {
+            text: line,
+            start,
+            next,
+        });
+        cursor = next;
+    }
+    lines
+}
+
+fn trim_end_range(source: &str, range: Range<usize>) -> Range<usize> {
+    let len = source[range.clone()].trim_end().len();
+    range.start..(range.start + len)
+}
+
+fn trim_start_range(source: &str, range: Range<usize>) -> Range<usize> {
+    let slice = &source[range.clone()];
+    let start = range.start + (slice.len() - slice.trim_start().len());
+    start..range.end
+}
+
+fn trim_range(source: &str, range: Range<usize>) -> Range<usize> {
+    let slice = &source[range.clone()];
+    let trimmed = slice.trim();
+    let start = range.start + (slice.len() - slice.trim_start().len());
+    start..(start + trimmed.len())
+}
+
+fn strip_prefix_range(source: &str, range: Range<usize>, prefix: &str) -> Option<Range<usize>> {
+    let slice = &source[range.clone()];
+    let rest = slice.strip_prefix(prefix)?;
+    Some((range.start + (slice.len() - rest.len()))..range.end)
+}
+
+/// 一段渲染文本及其每个字节对应的源 Markdown 字节偏移。
+///
+/// Markdown 渲染会剥掉标题井号、强调标记、引用前缀等不可见语法；这个映射让
+/// 查找命中（按源文本字节偏移给出）能够落到渲染后的可见文本片段上。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MappedText {
+    text: String,
+    offsets: Vec<usize>,
+}
+
+impl MappedText {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn from_slice(source: &str, range: Range<usize>) -> Self {
+        let mut mapped = Self::new();
+        mapped.push_slice(source, range);
+        mapped
+    }
+
+    fn push_slice(&mut self, source: &str, range: Range<usize>) {
+        let start = range.start.min(source.len());
+        let end = range.end.min(source.len()).max(start);
+        let mut start = start;
+        while start < source.len() && !source.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = end.max(start);
+        while end < source.len() && !source.is_char_boundary(end) {
+            end += 1;
+        }
+        self.text.push_str(&source[start..end]);
+        self.offsets.extend(start..end);
+    }
+
+    fn push_char(&mut self, ch: char, source_offset: usize) {
+        self.text.push(ch);
+        self.offsets
+            .extend(std::iter::repeat_n(source_offset, ch.len_utf8()));
+    }
+
+    fn push_mapped(&mut self, other: &MappedText) {
+        self.text.push_str(&other.text);
+        self.offsets.extend_from_slice(&other.offsets);
+    }
+
+    fn slice(&self, range: Range<usize>) -> MappedText {
+        let start = range.start.min(self.text.len());
+        let end = range.end.min(self.text.len()).max(start);
+        let mut start = start;
+        while start < self.text.len() && !self.text.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = end.max(start);
+        while end < self.text.len() && !self.text.is_char_boundary(end) {
+            end += 1;
+        }
+        MappedText {
+            text: self.text[start..end].to_string(),
+            offsets: self.offsets[start..end].to_vec(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn trimmed(&self) -> MappedText {
+        let trimmed = self.text.trim();
+        if trimmed.len() == self.text.len() {
+            return self.clone();
+        }
+        let start = self.text.len() - self.text.trim_start().len();
+        self.slice(start..(start + trimmed.len()))
+    }
+
+    fn strip_prefix(&self, prefix: &str) -> Option<MappedText> {
+        let rest = self.text.strip_prefix(prefix)?;
+        let start = self.text.len() - rest.len();
+        Some(self.slice(start..self.text.len()))
+    }
+}
+
+/// 带源偏移映射的 Markdown 块。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MappedBlock {
+    Heading {
+        level: u8,
+        text: MappedText,
+    },
+    Paragraph(MappedText),
+    Bullet(MappedText),
+    Ordered {
+        number: u64,
+        text: MappedText,
+    },
+    Quote(Vec<MappedText>),
+    Summary(MappedText),
+    CodeFence {
+        language: Option<String>,
+        code: MappedText,
+    },
+    Table {
+        header: Vec<MappedText>,
+        align: Vec<Align>,
+        rows: Vec<Vec<MappedText>>,
+    },
+    Rule,
+}
+
+impl MappedBlock {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn into_block(self) -> MarkdownBlock {
+        match self {
+            Self::Heading { level, text } => MarkdownBlock::Heading {
+                level,
+                text: text.text,
+            },
+            Self::Paragraph(text) => MarkdownBlock::Paragraph(text.text),
+            Self::Bullet(text) => MarkdownBlock::Bullet(text.text),
+            Self::Ordered { number, text } => MarkdownBlock::Ordered {
+                number,
+                text: text.text,
+            },
+            Self::Quote(lines) => {
+                MarkdownBlock::Quote(lines.into_iter().map(|line| line.text).collect())
+            }
+            Self::Summary(text) => MarkdownBlock::Summary(text.text),
+            Self::CodeFence { language, code } => MarkdownBlock::CodeFence {
+                language,
+                code: code.text,
+            },
+            Self::Table {
+                header,
+                align,
+                rows,
+            } => MarkdownBlock::Table {
+                header: header.into_iter().map(|cell| cell.text).collect(),
+                align,
+                rows: rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(|cell| cell.text).collect())
+                    .collect(),
+            },
+            Self::Rule => MarkdownBlock::Rule,
+        }
+    }
+}
+
+/// 带源偏移映射的行内片段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MappedInlineSpan {
+    text: MappedText,
+    code: bool,
+    bold: bool,
+    italic: bool,
+}
+
 /// 把 Markdown 源文本解析成块序列。
 ///
 /// 只支持插件界面真正需要的子集（标题、段落、列表、引用、围栏代码、表格、
 /// 分隔线），不做 HTML 与链接跳转：插件无法通过 Markdown 注入任意样式或导航。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
+    parse_markdown_mapped(source)
+        .into_iter()
+        .map(MappedBlock::into_block)
+        .collect()
+}
+
+fn parse_markdown_mapped(source: &str) -> Vec<MappedBlock> {
+    let lines = source_lines(source);
     let mut blocks = Vec::new();
-    let mut paragraph: Vec<String> = Vec::new();
+    let mut paragraph: Vec<(MappedText, usize)> = Vec::new();
     // 连续的 `>` 行先攒在这里，遇到别的块再一次性收成一个引用块。
-    let mut quote: Vec<String> = Vec::new();
+    let mut quote: Vec<MappedText> = Vec::new();
     let mut in_fence = false;
     let mut fence_language: Option<String> = None;
-    let mut fence_lines: Vec<String> = Vec::new();
+    let mut fence_lines: Vec<(MappedText, usize)> = Vec::new();
 
-    let mut lines = source.lines().peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim_end();
+    let mut line_index = 0usize;
+    while line_index < lines.len() {
+        let line = lines[line_index];
+        line_index += 1;
+        let line_range = line.range();
+        let trimmed_range = trim_end_range(source, line_range.clone());
+        let trimmed = &source[trimmed_range.clone()];
+
         if in_fence {
             if trimmed.trim_start().starts_with("```") {
-                blocks.push(MarkdownBlock::CodeFence {
+                blocks.push(MappedBlock::CodeFence {
                     language: fence_language.take(),
-                    code: fence_lines.join("\n"),
+                    code: join_mapped_lines(&fence_lines, '\n'),
                 });
                 fence_lines.clear();
                 in_fence = false;
             } else {
-                fence_lines.push(line.to_string());
+                fence_lines.push((
+                    MappedText::from_slice(source, line_range),
+                    line.break_offset(),
+                ));
             }
             if blocks.len() >= MAX_MARKDOWN_BLOCKS {
                 break;
@@ -899,10 +1156,13 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
         // 分隔线 / 段落之前判断；只有「下一行确实是分隔行」才起表格，普通段落
         // 里以 `|` 开头的行照旧按段落处理。
         if trimmed.trim_start().starts_with('|') {
-            if let Some(table) = take_markdown_table(trimmed, &mut lines) {
+            if let Some((table, next_index)) =
+                take_markdown_table_mapped(source, &lines, line_index - 1)
+            {
                 flush_paragraph(&mut paragraph, &mut blocks);
                 flush_quote(&mut quote, &mut blocks);
                 blocks.push(table);
+                line_index = next_index;
                 if blocks.len() >= MAX_MARKDOWN_BLOCKS {
                     break;
                 }
@@ -913,9 +1173,12 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
         if let Some(level) = heading_level(trimmed) {
             flush_paragraph(&mut paragraph, &mut blocks);
             flush_quote(&mut quote, &mut blocks);
-            blocks.push(MarkdownBlock::Heading {
+            blocks.push(MappedBlock::Heading {
                 level,
-                text: trimmed.trim_start_matches('#').trim().to_string(),
+                text: MappedText::from_slice(
+                    source,
+                    heading_text_range(source, trimmed_range.clone()),
+                ),
             });
             continue;
         }
@@ -923,79 +1186,78 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
         if trimmed.trim() == "---" || trimmed.trim() == "***" {
             flush_paragraph(&mut paragraph, &mut blocks);
             flush_quote(&mut quote, &mut blocks);
-            blocks.push(MarkdownBlock::Rule);
+            blocks.push(MappedBlock::Rule);
             continue;
         }
 
-        let stripped = trimmed.trim_start();
+        let stripped_range = trim_start_range(source, trimmed_range.clone());
 
         // 引用行先剥掉 `>` 标记，再按正文规则做 HTML 降级；连续的引用行
         // 累积到同一个块里，渲染时才会是一条连续竖线而不是断线。
-        if let Some(rest) = stripped.strip_prefix('>') {
+        if let Some(rest_range) = strip_prefix_range(source, stripped_range.clone(), ">") {
             flush_paragraph(&mut paragraph, &mut blocks);
-            let rest = rest.trim_start();
-            if let Some(summary) = summary_text(rest) {
+            let rest_range = trim_start_range(source, rest_range);
+            if let Some(summary) = summary_text_mapped(source, rest_range.clone()) {
                 flush_quote(&mut quote, &mut blocks);
-                blocks.push(MarkdownBlock::Summary(summary));
+                blocks.push(MappedBlock::Summary(summary));
             } else {
-                match strip_embedded_html(rest) {
+                match strip_embedded_html_mapped(source, rest_range.clone()) {
                     Some(cleaned) if cleaned.is_empty() => {} // 纯 `<details>` 之类的容器标签行
                     Some(cleaned) => quote.push(cleaned),
-                    None => quote.push(rest.to_string()),
+                    None => quote.push(MappedText::from_slice(source, rest_range)),
                 }
             }
             continue;
         }
 
-        if let Some(summary) = summary_text(stripped) {
+        if let Some(summary) = summary_text_mapped(source, stripped_range.clone()) {
             flush_paragraph(&mut paragraph, &mut blocks);
             flush_quote(&mut quote, &mut blocks);
-            blocks.push(MarkdownBlock::Summary(summary));
+            blocks.push(MappedBlock::Summary(summary));
             continue;
         }
 
         // `<details>` / `<summary>` 等 Markdown 里嵌 HTML 的写法：保留内部文字、
         // 丢掉裸标签，避免把尖括号原文拍在正文上。
-        let stripped: String = match strip_embedded_html(stripped) {
+        let stripped_mapped = match strip_embedded_html_mapped(source, stripped_range.clone()) {
             Some(cleaned) if cleaned.is_empty() => {
                 flush_paragraph(&mut paragraph, &mut blocks);
                 flush_quote(&mut quote, &mut blocks);
                 continue;
             }
             Some(cleaned) => cleaned,
-            None => stripped.to_string(),
+            None => MappedText::from_slice(source, stripped_range),
         };
-        let stripped = stripped.as_str();
 
-        if let Some(rest) = stripped
+        if let Some(rest) = stripped_mapped
             .strip_prefix("- ")
-            .or_else(|| stripped.strip_prefix("* "))
-            .or_else(|| stripped.strip_prefix("+ "))
+            .or_else(|| stripped_mapped.strip_prefix("* "))
+            .or_else(|| stripped_mapped.strip_prefix("+ "))
         {
             flush_paragraph(&mut paragraph, &mut blocks);
             flush_quote(&mut quote, &mut blocks);
-            blocks.push(MarkdownBlock::Bullet(rest.trim().to_string()));
+            blocks.push(MappedBlock::Bullet(rest.trimmed()));
             continue;
         }
 
-        if let Some((number, rest)) = ordered_item(stripped) {
+        if let Some((number, rest)) = ordered_item_mapped(&stripped_mapped) {
             flush_paragraph(&mut paragraph, &mut blocks);
             flush_quote(&mut quote, &mut blocks);
-            blocks.push(MarkdownBlock::Ordered { number, text: rest });
+            blocks.push(MappedBlock::Ordered { number, text: rest });
             continue;
         }
 
         flush_quote(&mut quote, &mut blocks);
-        paragraph.push(stripped.to_string());
+        paragraph.push((stripped_mapped, line.break_offset()));
         if blocks.len() >= MAX_MARKDOWN_BLOCKS {
             break;
         }
     }
 
     if in_fence {
-        blocks.push(MarkdownBlock::CodeFence {
+        blocks.push(MappedBlock::CodeFence {
             language: fence_language,
-            code: fence_lines.join("\n"),
+            code: join_mapped_lines(&fence_lines, '\n'),
         });
     }
     flush_paragraph(&mut paragraph, &mut blocks);
@@ -1004,46 +1266,63 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
     blocks
 }
 
-fn flush_quote(quote: &mut Vec<String>, blocks: &mut Vec<MarkdownBlock>) {
+fn join_mapped_lines(lines: &[(MappedText, usize)], separator: char) -> MappedText {
+    let mut out = MappedText::new();
+    for (index, (line, _)) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push_char(separator, lines[index - 1].1);
+        }
+        out.push_mapped(line);
+    }
+    out
+}
+
+fn flush_quote(quote: &mut Vec<MappedText>, blocks: &mut Vec<MappedBlock>) {
     if quote.is_empty() {
         return;
     }
-    blocks.push(MarkdownBlock::Quote(std::mem::take(quote)));
+    blocks.push(MappedBlock::Quote(std::mem::take(quote)));
 }
 
-/// 尝试从 `header_line` 起吃掉一整张 GFM 表格。
+/// 尝试从 `header_index` 起吃掉一整张 GFM 表格（返回表格块与下一行下标）。
 ///
-/// 返回 `None` 表示「下一行不是合法分隔行」，调用方继续按段落等普通块处理，
-/// 迭代器不会前进；返回 `Some` 时分隔行与全部数据行都已被消费。单元格数量
-/// 不足的补齐空串、多余的丢弃，渲染时列数恒定。
-fn take_markdown_table<'a>(
-    header_line: &str,
-    lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
-) -> Option<MarkdownBlock> {
-    let header = split_table_row(header_line);
-    let separator = split_table_row(lines.peek()?.trim_end());
+/// 返回 `None` 表示「下一行不是合法分隔行」，调用方继续按段落等普通块处理；
+/// 返回 `Some` 时分隔行与全部数据行都已被消费。单元格数量不足的补齐空串、
+/// 多余的丢弃，渲染时列数恒定。
+fn take_markdown_table_mapped(
+    source: &str,
+    lines: &[SourceLine<'_>],
+    header_index: usize,
+) -> Option<(MappedBlock, usize)> {
+    let header_line = lines.get(header_index)?;
+    let header = split_table_row_mapped(source, header_line.range());
+    let separator_line = lines.get(header_index + 1)?;
+    let separator = split_table_row(separator_line.text.trim_end());
     if separator.len() != header.len() || !separator.iter().all(|cell| is_table_separator(cell)) {
         return None;
     }
     let align = separator.iter().map(|cell| table_align(cell)).collect();
-    lines.next();
     let mut rows = Vec::new();
-    while let Some(next) = lines.peek() {
-        let next = next.trim_end();
-        if !next.trim_start().starts_with('|') {
+    let mut next_index = header_index + 2;
+    while let Some(next) = lines.get(next_index) {
+        let next_trimmed = next.text.trim_end();
+        if !next_trimmed.trim_start().starts_with('|') {
             break;
         }
-        let mut cells = split_table_row(next);
+        let mut cells = split_table_row_mapped(source, next.range());
         cells.truncate(header.len());
-        cells.resize(header.len(), String::new());
+        cells.resize_with(header.len(), MappedText::new);
         rows.push(cells);
-        lines.next();
+        next_index += 1;
     }
-    Some(MarkdownBlock::Table {
-        header,
-        align,
-        rows,
-    })
+    Some((
+        MappedBlock::Table {
+            header,
+            align,
+            rows,
+        },
+        next_index,
+    ))
 }
 
 /// 把 `| a | b |` 切成单元格：去首尾竖线，两侧空白裁掉。
@@ -1055,6 +1334,43 @@ fn split_table_row(line: &str) -> Vec<String> {
         .split('|')
         .map(|cell| cell.trim().to_string())
         .collect()
+}
+
+/// 与 [`split_table_row`] 相同的切片规则，同时保留每个单元格的源偏移映射。
+fn split_table_row_mapped(source: &str, range: Range<usize>) -> Vec<MappedText> {
+    let trimmed = trim_range(source, range);
+    let inner = strip_prefix_range(source, trimmed.clone(), "|").unwrap_or(trimmed);
+    let inner = if inner.end > inner.start && source[inner.clone()].ends_with('|') {
+        inner.start..(inner.end - 1)
+    } else {
+        inner
+    };
+    let inner_slice = &source[inner.clone()];
+    let mut cells = Vec::new();
+    let mut start = 0usize;
+    loop {
+        let rest = &inner_slice[start..];
+        match rest.find('|') {
+            Some(offset) => {
+                cells.push(MappedText::from_slice(
+                    source,
+                    trim_range(
+                        source,
+                        (inner.start + start)..(inner.start + start + offset),
+                    ),
+                ));
+                start += offset + 1;
+            }
+            None => {
+                cells.push(MappedText::from_slice(
+                    source,
+                    trim_range(source, (inner.start + start)..inner.end),
+                ));
+                break;
+            }
+        }
+    }
+    cells
 }
 
 /// 分隔行单元格：只含 `-`、`:` 与空格，且至少有一个 `-`。
@@ -1092,26 +1408,70 @@ fn embedded_html_tag(tag: &str) -> Option<&str> {
         .copied()
 }
 
+fn heading_text_range(source: &str, trimmed_range: Range<usize>) -> Range<usize> {
+    let slice = &source[trimmed_range.clone()];
+    let after_hashes = slice.trim_start_matches('#');
+    let hash_len = slice.len() - after_hashes.len();
+    let trimmed = after_hashes.trim();
+    let lead = after_hashes.len() - after_hashes.trim_start().len();
+    let start = trimmed_range.start + hash_len + lead;
+    start..(start + trimmed.len())
+}
+
 /// `<summary>标题</summary>` → `标题`（作为柔和的次级小标题）。
-fn summary_text(line: &str) -> Option<String> {
-    let rest = line.trim().strip_prefix('<')?;
-    let rest = rest.strip_prefix('/').unwrap_or(rest);
+fn summary_text_mapped(source: &str, range: Range<usize>) -> Option<MappedText> {
+    let slice = &source[range.clone()];
+    let leading = slice.len() - slice.trim_start().len();
+    let trimmed = slice.trim();
+    let mut offset = range.start + leading;
+    let rest = trimmed;
+
+    let rest = rest.strip_prefix('<')?;
+    offset += 1;
+    let rest = match rest.strip_prefix('/') {
+        Some(stripped) => {
+            offset += 1;
+            stripped
+        }
+        None => rest,
+    };
     let rest = rest.strip_prefix("summary")?;
-    let rest = rest.trim_start().strip_prefix('>')?;
-    let text = rest.split("</summary>").next().unwrap_or(rest).trim();
-    (!text.is_empty()).then(|| text.trim_matches('<').trim().to_string())
+    offset += "summary".len();
+    let trimmed_start = rest.trim_start();
+    offset += rest.len() - trimmed_start.len();
+    let rest = trimmed_start.strip_prefix('>')?;
+    offset += 1;
+    let before_closing = rest.split("</summary>").next().unwrap_or(rest);
+    let text_lead = before_closing.len() - before_closing.trim_start().len();
+    let text = before_closing.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let text_start = offset + text_lead;
+    let after_open = text.trim_start_matches('<');
+    let open_trailing = text.len() - after_open.len();
+    let without_closing = after_open.trim_end_matches('<');
+    let trimmed_text = without_closing.trim();
+    let trim_lead = without_closing.len() - without_closing.trim_start().len();
+    let start = text_start + open_trailing + trim_lead;
+    Some(MappedText::from_slice(
+        source,
+        start..(start + trimmed_text.len()),
+    ))
 }
 
 /// 剥掉可降级的嵌入 HTML 标签，保留内部文字。
 ///
-/// 返回 `None` 表示这一行根本没有嵌入标签（调用方原样使用）；返回 `Some("")`
-/// 表示整行只有一个容器标签（如 `<details>`），渲染时直接跳过。
-fn strip_embedded_html(line: &str) -> Option<String> {
-    if !line.contains('<') {
+/// 返回 `None` 表示这一行根本没有嵌入标签（调用方原样使用）；返回 `Some` 且
+/// 内容为空表示整行只有一个容器标签（如 `<details>`），渲染时直接跳过。
+fn strip_embedded_html_mapped(source: &str, range: Range<usize>) -> Option<MappedText> {
+    let slice = &source[range.clone()];
+    if !slice.contains('<') {
         return None;
     }
-    let mut output = String::new();
-    let mut rest = line;
+    let mut output = MappedText::new();
+    let mut rest = slice;
+    let mut rest_offset = range.start;
     let mut stripped = false;
     while let Some(start) = rest.find('<') {
         let Some(offset) = rest[start..].find('>') else {
@@ -1119,26 +1479,27 @@ fn strip_embedded_html(line: &str) -> Option<String> {
         };
         let tag = &rest[start + 1..start + offset];
         if embedded_html_tag(tag).is_some() {
-            output.push_str(&rest[..start]);
+            output.push_slice(source, rest_offset..(rest_offset + start));
             stripped = true;
         } else {
             // 不认识的标签原样保留（可能本来就是文档正文要展示的代码片段）。
-            output.push_str(&rest[..start + offset + 1]);
+            output.push_slice(source, rest_offset..(rest_offset + start + offset + 1));
         }
         rest = &rest[start + offset + 1..];
+        rest_offset += start + offset + 1;
     }
-    output.push_str(rest);
-    stripped.then(|| output.trim().to_string())
+    output.push_slice(source, rest_offset..(rest_offset + rest.len()));
+    stripped.then(|| output.trimmed())
 }
 
-fn flush_paragraph(paragraph: &mut Vec<String>, blocks: &mut Vec<MarkdownBlock>) {
+fn flush_paragraph(paragraph: &mut Vec<(MappedText, usize)>, blocks: &mut Vec<MappedBlock>) {
     if paragraph.is_empty() {
         return;
     }
-    let text = paragraph.join(" ");
+    let text = join_mapped_lines(paragraph, ' ');
     paragraph.clear();
-    if !text.trim().is_empty() {
-        blocks.push(MarkdownBlock::Paragraph(text));
+    if !text.as_str().trim().is_empty() {
+        blocks.push(MappedBlock::Paragraph(text));
     }
 }
 
@@ -1155,118 +1516,143 @@ fn heading_level(line: &str) -> Option<u8> {
     Some(count as u8)
 }
 
-fn ordered_item(line: &str) -> Option<(u64, String)> {
+fn ordered_item_mapped(text: &MappedText) -> Option<(u64, MappedText)> {
+    let line = text.as_str();
     let digits: String = line.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() || digits.len() > 6 {
         return None;
     }
     let rest = line[digits.len()..].strip_prefix(". ")?;
     let number = digits.parse::<u64>().ok()?;
-    Some((number, rest.trim().to_string()))
+    let text_start = digits.len() + 2;
+    let rest = text.slice(text_start..(text_start + rest.len())).trimmed();
+    Some((number, rest))
 }
 
-/// 把一行 Markdown 文本切分成带样式的行内片段。
-///
-/// 支持 `**加粗**`、`*斜体*`、`` `代码` `` 三种标记；未闭合的标记按普通文本处理。
+/// 带源偏移映射的行内解析：与 [`parse_inline`] 同一套 `**加粗**` / `*斜体*` /
+/// `` `代码` `` 规则，只是每个可见字符都保留它在源文本里的字节偏移。
 // 这里必须在迭代中 `peek()` 判断 `**` 是否闭合，`for ... in chars.by_ref()`
 // 会同时持有可变借用，因此保留 `while let`。
 #[allow(clippy::while_let_on_iterator)]
-pub fn parse_inline(text: &str) -> Vec<InlineSpan> {
+fn parse_inline_mapped(text: &MappedText) -> Vec<MappedInlineSpan> {
     let mut spans = Vec::new();
-    let mut buffer = String::new();
-    let mut chars = text.chars().peekable();
+    let mut buffer = MappedText::new();
+    let mut chars = text.text.char_indices().peekable();
 
-    while let Some(ch) = chars.next() {
+    while let Some((index, ch)) = chars.next() {
+        let source_offset = text.offsets.get(index).copied().unwrap_or(0);
         match ch {
             '`' => {
-                push_plain(&mut spans, &mut buffer);
-                let mut code = String::new();
+                push_plain_mapped(&mut spans, &mut buffer);
+                let mut code = MappedText::new();
                 let mut closed = false;
-                for next in chars.by_ref() {
+                for (next_index, next) in chars.by_ref() {
                     if next == '`' {
                         closed = true;
                         break;
                     }
-                    code.push(next);
+                    let offset = text.offsets.get(next_index).copied().unwrap_or(0);
+                    code.push_char(next, offset);
                 }
                 if closed {
-                    spans.push(InlineSpan {
+                    spans.push(MappedInlineSpan {
                         text: code,
                         code: true,
                         bold: false,
                         italic: false,
                     });
                 } else {
-                    buffer.push('`');
-                    buffer.push_str(&code);
+                    buffer.push_char('`', source_offset);
+                    buffer.push_mapped(&code);
                 }
             }
             '*' => {
-                if chars.peek() == Some(&'*') {
-                    chars.next();
-                    push_plain(&mut spans, &mut buffer);
-                    let mut bold = String::new();
+                if chars.peek().is_some_and(|(_, next)| *next == '*') {
+                    let second_index = chars.next().map_or(index, |(at, _)| at);
+                    let second_source = text.offsets.get(second_index).copied().unwrap_or(0);
+                    push_plain_mapped(&mut spans, &mut buffer);
+                    let mut bold = MappedText::new();
                     let mut closed = false;
-                    while let Some(next) = chars.next() {
-                        if next == '*' && chars.peek() == Some(&'*') {
+                    while let Some((next_index, next)) = chars.next() {
+                        if next == '*' && chars.peek().is_some_and(|(_, after)| *after == '*') {
                             chars.next();
                             closed = true;
                             break;
                         }
-                        bold.push(next);
+                        let offset = text.offsets.get(next_index).copied().unwrap_or(0);
+                        bold.push_char(next, offset);
                     }
                     if closed {
-                        spans.push(InlineSpan {
+                        spans.push(MappedInlineSpan {
                             text: bold,
                             code: false,
                             bold: true,
                             italic: false,
                         });
                     } else {
-                        buffer.push_str("**");
-                        buffer.push_str(&bold);
+                        buffer.push_char('*', source_offset);
+                        buffer.push_char('*', second_source);
+                        buffer.push_mapped(&bold);
                     }
                 } else {
-                    push_plain(&mut spans, &mut buffer);
-                    let mut italic = String::new();
+                    push_plain_mapped(&mut spans, &mut buffer);
+                    let mut italic = MappedText::new();
                     let mut closed = false;
-                    while let Some(next) = chars.next() {
+                    while let Some((next_index, next)) = chars.next() {
                         if next == '*' {
                             closed = true;
                             break;
                         }
-                        italic.push(next);
+                        let offset = text.offsets.get(next_index).copied().unwrap_or(0);
+                        italic.push_char(next, offset);
                     }
                     if closed {
-                        spans.push(InlineSpan {
+                        spans.push(MappedInlineSpan {
                             text: italic,
                             code: false,
                             bold: false,
                             italic: true,
                         });
                     } else {
-                        buffer.push('*');
-                        buffer.push_str(&italic);
+                        buffer.push_char('*', source_offset);
+                        buffer.push_mapped(&italic);
                     }
                 }
             }
-            other => buffer.push(other),
+            other => buffer.push_char(other, source_offset),
         }
     }
-    push_plain(&mut spans, &mut buffer);
+    push_plain_mapped(&mut spans, &mut buffer);
     spans
 }
 
-fn push_plain(spans: &mut Vec<InlineSpan>, buffer: &mut String) {
+fn push_plain_mapped(spans: &mut Vec<MappedInlineSpan>, buffer: &mut MappedText) {
     if buffer.is_empty() {
         return;
     }
-    spans.push(InlineSpan {
+    spans.push(MappedInlineSpan {
         text: std::mem::take(buffer),
         code: false,
         bold: false,
         italic: false,
     });
+}
+
+/// 把一行 Markdown 文本切分成带样式的行内片段。
+///
+/// 支持 `**加粗**`、`*斜体*`、`` `代码` `` 三种标记；未闭合的标记按普通文本处理。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_inline(text: &str) -> Vec<InlineSpan> {
+    let mapped = MappedText::from_slice(text, 0..text.len());
+    parse_inline_mapped(&mapped)
+        .into_iter()
+        .map(|span| InlineSpan {
+            text: span.text.text,
+            code: span.code,
+            bold: span.bold,
+            italic: span.italic,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3982,8 +4368,123 @@ pub fn render_widget_placeholder(message: String, palette: &TokenPalette) -> Any
 /// 三个新槽共用的跨帧运行时句柄（页面缓存 ↔ 渲染器共享）。
 pub type WidgetRuntimeHandle = Rc<RefCell<crate::plugins::widgets::WidgetRuntime>>;
 
+/// Markdown 查找高亮的两档底色（由调用方按当前主题传入）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MarkdownHighlightStyle {
+    /// 普通命中的底色。
+    pub inactive_bg: Hsla,
+    /// 当前激活命中的底色。
+    pub active_bg: Hsla,
+}
+
+/// 传给只读 Markdown 渲染器的查找高亮参数。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MarkdownFindHighlight<'a> {
+    /// 源 Markdown 文本中的命中字节范围（按文档顺序、互不重叠）。
+    pub ranges: &'a [Range<usize>],
+    /// 当前激活命中在 `ranges` 中的下标。
+    pub active: Option<usize>,
+    /// 两档底色。
+    pub style: MarkdownHighlightStyle,
+}
+
+/// 渲染文本上的命中类别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkdownMatchKind {
+    /// 普通命中。
+    Inactive,
+    /// 当前激活命中。
+    Active,
+}
+
+fn match_kind_at(
+    source_offset: usize,
+    ranges: &[Range<usize>],
+    active: Option<usize>,
+) -> Option<MarkdownMatchKind> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let index = ranges.partition_point(|range| range.start <= source_offset);
+    let candidate = index.checked_sub(1)?;
+    let range = &ranges[candidate];
+    if source_offset < range.start || source_offset >= range.end {
+        return None;
+    }
+    Some(if Some(candidate) == active {
+        MarkdownMatchKind::Active
+    } else {
+        MarkdownMatchKind::Inactive
+    })
+}
+
+/// 按源命中范围把映射文本切成首尾相接的显示字节片段（覆盖整段文本）。
+fn highlight_segments_mapped(
+    text: &MappedText,
+    ranges: &[Range<usize>],
+    active: Option<usize>,
+) -> Vec<(Range<usize>, Option<MarkdownMatchKind>)> {
+    let mut segments: Vec<(Range<usize>, Option<MarkdownMatchKind>)> = Vec::new();
+    let mut cursor = 0usize;
+    for ch in text.text.chars() {
+        let start = cursor;
+        cursor += ch.len_utf8();
+        let source_offset = text.offsets.get(start).copied().unwrap_or(usize::MAX);
+        let kind = match_kind_at(source_offset, ranges, active);
+        if let Some((last_range, last_kind)) = segments.last_mut() {
+            if *last_kind == kind && last_range.end == start {
+                last_range.end = cursor;
+                continue;
+            }
+        }
+        segments.push((start..cursor, kind));
+    }
+    segments
+}
+
+/// 把映射文本的命中片段转成 `StyledText` 的高亮 run（按源偏移映射到显示字节）。
+fn highlight_styles(
+    text: &MappedText,
+    highlight: &MarkdownFindHighlight<'_>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    highlight_segments_mapped(text, highlight.ranges, highlight.active)
+        .into_iter()
+        .filter_map(|(range, kind)| {
+            let kind = kind?;
+            let background = match kind {
+                MarkdownMatchKind::Active => highlight.style.active_bg,
+                MarkdownMatchKind::Inactive => highlight.style.inactive_bg,
+            };
+            Some((
+                range,
+                HighlightStyle {
+                    background_color: Some(background),
+                    ..Default::default()
+                },
+            ))
+        })
+        .collect()
+}
+
+/// 渲染一段纯文本（标题 / 摘要 / 代码围栏 / 行内片段）：有命中时走
+/// `StyledText` 高亮 run，否则保持原样直接把字符串交给父容器。
+fn highlighted_plain_text(
+    text: &MappedText,
+    highlight: Option<&MarkdownFindHighlight<'_>>,
+) -> AnyElement {
+    if let Some(highlight) = highlight {
+        let styles = highlight_styles(text, highlight);
+        if !styles.is_empty() {
+            return StyledText::new(text.as_str().to_string())
+                .with_highlights(styles)
+                .into_any_element();
+        }
+    }
+    text.as_str().to_string().into_any_element()
+}
+
 fn render_markdown(markdown: &str, wrap: bool, ctx: &ViewRenderContext<'_>) -> AnyElement {
-    render_markdown_blocks(markdown, wrap, &ctx.palette)
+    render_markdown_blocks(markdown, wrap, &ctx.palette, None)
 }
 
 /// 只读 Markdown 的轻量入口（插件详情页渲染 README）。
@@ -3991,11 +4492,26 @@ fn render_markdown(markdown: &str, wrap: bool, ctx: &ViewRenderContext<'_>) -> A
 /// 复用 [`render_markdown`] 的同一套排版，只是不需要构造完整的
 /// [`ViewRenderContext`]（README 是宿主自己拉取的纯文本，没有插件 UI 事件）。
 pub(crate) fn render_markdown_readonly(markdown: &str, palette: &TokenPalette) -> AnyElement {
-    render_markdown_blocks(markdown, true, palette)
+    render_markdown_blocks(markdown, true, palette, None)
 }
 
-fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) -> AnyElement {
-    let blocks = parse_markdown(markdown);
+/// 带查找高亮的只读 Markdown（产物预览用）：把源文本字节范围的命中映射到
+/// 渲染后的行内片段，普通命中与当前命中用两档底色区分。
+pub(crate) fn render_markdown_readonly_highlighted(
+    markdown: &str,
+    palette: &TokenPalette,
+    highlight: Option<&MarkdownFindHighlight<'_>>,
+) -> AnyElement {
+    render_markdown_blocks(markdown, true, palette, highlight)
+}
+
+fn render_markdown_blocks(
+    markdown: &str,
+    wrap: bool,
+    palette: &TokenPalette,
+    highlight: Option<&MarkdownFindHighlight<'_>>,
+) -> AnyElement {
+    let blocks = parse_markdown_mapped(markdown);
     if blocks.is_empty() {
         return div()
             .text_size(px(TextSize::Sm.value()))
@@ -4006,7 +4522,7 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
     let mut children: Vec<AnyElement> = Vec::with_capacity(blocks.len());
     for block in blocks {
         children.push(match block {
-            MarkdownBlock::Heading { level, text } => {
+            MappedBlock::Heading { level, text } => {
                 // 标题拉出上下呼吸间距：H1 居首收紧，H2/H3 靠上留白与前文分层。
                 let (size, padding_top, padding_bottom) = match level {
                     1 => (24.0, 4.0, 4.0),
@@ -4022,10 +4538,10 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
                     .text_color(palette.foreground)
                     .pt(px(padding_top))
                     .pb(px(padding_bottom))
-                    .child(text)
+                    .child(highlighted_plain_text(&text, highlight))
                     .into_any_element()
             }
-            MarkdownBlock::Summary(text) => div()
+            MappedBlock::Summary(text) => div()
                 .w_full()
                 .text_size(px(13.))
                 .line_height(relative(1.4))
@@ -4033,10 +4549,10 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
                 .text_color(palette.muted)
                 .pt(px(4.))
                 .pb(px(2.))
-                .child(text)
+                .child(highlighted_plain_text(&text, highlight))
                 .into_any_element(),
-            MarkdownBlock::Paragraph(text) => inline_line(&text, palette),
-            MarkdownBlock::Bullet(text) => h_flex()
+            MappedBlock::Paragraph(text) => inline_line_aligned(&text, palette, None, highlight),
+            MappedBlock::Bullet(text) => h_flex()
                 .w_full()
                 .items_start()
                 .gap(px(8.))
@@ -4048,9 +4564,14 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
                         .text_color(palette.muted)
                         .child("•"),
                 )
-                .child(div().flex_1().min_w_0().child(inline_line(&text, palette)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(inline_line_aligned(&text, palette, None, highlight)),
+                )
                 .into_any_element(),
-            MarkdownBlock::Ordered { number, text } => h_flex()
+            MappedBlock::Ordered { number, text } => h_flex()
                 .w_full()
                 .items_start()
                 .gap(px(8.))
@@ -4063,10 +4584,15 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
                         .text_color(palette.muted)
                         .child(format!("{number}.")),
                 )
-                .child(div().flex_1().min_w_0().child(inline_line(&text, palette)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(inline_line_aligned(&text, palette, None, highlight)),
+                )
                 .into_any_element(),
             // 一整条连续引用块：左侧一条不断开的竖线 + 整块浅底，不再每行一根断竖线。
-            MarkdownBlock::Quote(lines) => h_flex()
+            MappedBlock::Quote(lines) => h_flex()
                 .w_full()
                 .items_stretch()
                 .gap(px(10.))
@@ -4089,22 +4615,22 @@ fn render_markdown_blocks(markdown: &str, wrap: bool, palette: &TokenPalette) ->
                             .children(
                                 lines
                                     .iter()
-                                    .map(|line| inline_line(line, palette))
+                                    .map(|line| inline_line_aligned(line, palette, None, highlight))
                                     .collect::<Vec<_>>(),
                             ),
                     ),
                 )
                 .into_any_element(),
-            MarkdownBlock::CodeFence { language, code } => {
-                let code = truncate_lines(&code, MAX_MARKDOWN_CODE_LINES);
-                render_code_body(&code, language.as_deref(), palette, None)
+            MappedBlock::CodeFence { language, code } => {
+                let code = truncate_mapped_lines(&code, MAX_MARKDOWN_CODE_LINES);
+                render_code_body(&code, language.as_deref(), palette, None, highlight)
             }
-            MarkdownBlock::Table {
+            MappedBlock::Table {
                 header,
                 align,
                 rows,
-            } => render_markdown_table(&header, &align, &rows, palette),
-            MarkdownBlock::Rule => div()
+            } => render_markdown_table(&header, &align, &rows, palette, highlight),
+            MappedBlock::Rule => div()
                 .w_full()
                 .h(px(1.))
                 .bg(palette.border)
@@ -4149,25 +4675,32 @@ const TABLE_HEADER_ALPHA: f32 = 0.04;
 /// 单元格一律 `flex_1` + `min_w_0`：长文本在格内折行，不会把整张表撑出阅读
 /// 列；对齐只作用于格内文本，列宽仍然均分。颜色全部来自 [`TokenPalette`]。
 fn render_markdown_table(
-    header: &[String],
+    header: &[MappedText],
     align: &[Align],
-    rows: &[Vec<String>],
+    rows: &[Vec<MappedText>],
     palette: &TokenPalette,
+    highlight: Option<&MarkdownFindHighlight<'_>>,
 ) -> AnyElement {
     let columns = header.len();
     // 一行单元格：格内文本走行内解析，`**加粗**` / `` `代码` `` 照样生效。
-    let row_cells = |cells: &[String], is_header: bool| {
+    let row_cells = |cells: &[MappedText], is_header: bool| {
         h_flex()
             .w_full()
             .items_stretch()
             .children((0..columns).map(move |column| {
-                let text = cells.get(column).map(String::as_str).unwrap_or_default();
+                let empty = MappedText::new();
+                let text = cells.get(column).unwrap_or(&empty);
                 let mut cell = v_flex()
                     .flex_1()
                     .min_w_0()
                     .px(TABLE_CELL_PADDING_X)
                     .py(TABLE_CELL_PADDING_Y)
-                    .child(inline_line_aligned(text, palette, align.get(column)));
+                    .child(inline_line_aligned(
+                        text,
+                        palette,
+                        align.get(column),
+                        highlight,
+                    ));
                 if is_header {
                     cell = cell.font_weight(FontWeight::SEMIBOLD);
                 }
@@ -4200,13 +4733,15 @@ fn render_markdown_table(
         .into_any_element()
 }
 
-fn inline_line(text: &str, palette: &TokenPalette) -> AnyElement {
-    inline_line_aligned(text, palette, None)
-}
-
-/// 与 [`inline_line`] 同一条行内解析，额外允许指定横向对齐（表格单元格用）。
-fn inline_line_aligned(text: &str, palette: &TokenPalette, align: Option<&Align>) -> AnyElement {
-    let spans = parse_inline(text);
+/// 与 [`parse_inline`] 同一条行内解析，额外允许指定横向对齐（表格单元格用）
+/// 与查找高亮。
+fn inline_line_aligned(
+    text: &MappedText,
+    palette: &TokenPalette,
+    align: Option<&Align>,
+    highlight: Option<&MarkdownFindHighlight<'_>>,
+) -> AnyElement {
+    let spans = parse_inline_mapped(text);
     let mono = "monospace";
     let mut row = h_flex().w_full().flex_wrap().items_center().gap(px(1.));
     row = match align {
@@ -4218,8 +4753,7 @@ fn inline_line_aligned(text: &str, palette: &TokenPalette, align: Option<&Align>
         let mut element = div()
             .text_size(px(MARKDOWN_BODY_SIZE))
             .line_height(relative(MARKDOWN_LINE_HEIGHT))
-            .text_color(palette.foreground)
-            .child(span.text);
+            .text_color(palette.foreground);
         if span.bold {
             element = element.font_weight(FontWeight::SEMIBOLD);
         }
@@ -4233,7 +4767,9 @@ fn inline_line_aligned(text: &str, palette: &TokenPalette, align: Option<&Align>
                 .bg(palette.surface)
                 .font_family(mono);
         }
-        element.into_any_element()
+        element
+            .child(highlighted_plain_text(&span.text, highlight))
+            .into_any_element()
     }))
     .into_any_element()
 }
@@ -4249,6 +4785,44 @@ fn truncate_lines(code: &str, max_lines: usize) -> String {
         output.push_str("\n…（已截断）");
     }
     output
+}
+
+/// 与 [`truncate_lines`] 同语义，同时保留每个可见字节的源偏移映射。
+fn truncate_mapped_lines(code: &MappedText, max_lines: usize) -> MappedText {
+    if code.text.lines().count() <= max_lines {
+        return code.clone();
+    }
+    let mut out = MappedText::new();
+    let mut display_start = 0usize;
+    for (taken, raw_line) in code.text.split_inclusive('\n').enumerate() {
+        if taken >= max_lines {
+            break;
+        }
+        let line_body = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            stripped
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            stripped
+        } else {
+            raw_line
+        };
+        if taken > 0 {
+            out.push_char(
+                '\n',
+                code.offsets
+                    .get(display_start.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        out.push_mapped(&code.slice(display_start..(display_start + line_body.len())));
+        display_start += raw_line.len();
+    }
+    let marker_offset = code.offsets.last().copied().unwrap_or(0);
+    out.push_char('\n', marker_offset);
+    for ch in "…（已截断）".chars() {
+        out.push_char(ch, usize::MAX);
+    }
+    out
 }
 
 fn render_code_block(
@@ -4326,10 +4900,11 @@ fn render_code_block(
 }
 
 fn render_code_body(
-    code: &str,
+    code: &MappedText,
     language: Option<&str>,
     palette: &TokenPalette,
     title: Option<&str>,
+    highlight: Option<&MarkdownFindHighlight<'_>>,
 ) -> AnyElement {
     let mut body = v_flex().w_full().gap(px(2.)).p(px(Spacing::Sm.value()));
     if let Some(label) = title.or(language) {
@@ -4348,7 +4923,7 @@ fn render_code_body(
             .font_family("monospace")
             .text_size(px(12.))
             .text_color(palette.foreground)
-            .child(code.to_string()),
+            .child(highlighted_plain_text(code, highlight)),
     )
     .rounded(px(6.))
     .bg(palette.surface.mix(palette.border, 0.85))
@@ -4549,10 +5124,13 @@ pub fn palette_from_app(cx: &App) -> TokenPalette {
 #[cfg(test)]
 mod tests {
     use super::{
-        alert_variant, button_size_for, grid_slots, hit_test, icon_for_name, kebab_case,
-        motion_direction, parse_inline, parse_markdown, parse_widget_props, token_color,
-        topmost_open_modal, Align, InlineSpan, MarkdownBlock, ModalLayer, PluginViewState,
-        SplitDrag, TokenPalette, WidgetError, WidgetKind, WidgetProps, WidgetRegistry,
+        alert_variant, button_size_for, grid_slots, highlight_segments_mapped, highlight_styles,
+        hit_test, icon_for_name, kebab_case, motion_direction, parse_inline, parse_inline_mapped,
+        parse_markdown, parse_markdown_mapped, parse_widget_props, token_color, topmost_open_modal,
+        truncate_mapped_lines, Align, InlineSpan, MappedBlock, MappedText, MarkdownBlock,
+        MarkdownFindHighlight, MarkdownHighlightStyle, MarkdownMatchKind, ModalLayer,
+        PluginViewState, SplitDrag, TokenPalette, WidgetError, WidgetKind, WidgetProps,
+        WidgetRegistry, MAX_MARKDOWN_CODE_LINES,
     };
     use gpui_kit::assets::IconName;
     use gpui_kit::component::alert::AlertVariant;
@@ -4561,6 +5139,7 @@ mod tests {
         AccordionItem, ColorToken, ControlSize, DrawCmd, Point, SplitDirection, TransitionKind,
         ViewNode,
     };
+    use std::ops::Range;
     use std::time::{Duration, Instant};
 
     use crate::motion::MotionDirection;
@@ -5694,5 +6273,255 @@ mod tests {
             button_arm.contains(".with_size(kit_size)"),
             "Button 渲染必须应用映射表给出的尺寸档"
         );
+    }
+
+    fn visible_mapped_texts(block: &MappedBlock) -> Vec<MappedText> {
+        let mut out = Vec::new();
+        let mut push_inline = |text: &MappedText| {
+            for span in parse_inline_mapped(text) {
+                out.push(span.text);
+            }
+        };
+        match block {
+            MappedBlock::Heading { text, .. } | MappedBlock::Summary(text) => {
+                out.push(text.clone());
+            }
+            MappedBlock::Paragraph(text) | MappedBlock::Bullet(text) => push_inline(text),
+            MappedBlock::Ordered { text, .. } => push_inline(text),
+            MappedBlock::Quote(lines) => {
+                for line in lines {
+                    push_inline(line);
+                }
+            }
+            MappedBlock::CodeFence { code, .. } => {
+                out.push(truncate_mapped_lines(code, MAX_MARKDOWN_CODE_LINES));
+            }
+            MappedBlock::Table { header, rows, .. } => {
+                for cell in header {
+                    push_inline(cell);
+                }
+                for row in rows {
+                    for cell in row {
+                        push_inline(cell);
+                    }
+                }
+            }
+            MappedBlock::Rule => {}
+        }
+        out
+    }
+
+    fn highlighted_markdown_segments(
+        markdown: &str,
+        ranges: &[Range<usize>],
+        active: Option<usize>,
+    ) -> Vec<(String, Option<MarkdownMatchKind>)> {
+        let mut segments = Vec::new();
+        for block in parse_markdown_mapped(markdown) {
+            for text in visible_mapped_texts(&block) {
+                for (range, kind) in highlight_segments_mapped(&text, ranges, active) {
+                    segments.push((text.text[range].to_string(), kind));
+                }
+            }
+        }
+        segments
+    }
+
+    fn range_of(source: &str, needle: &str) -> Range<usize> {
+        let start = source
+            .find(needle)
+            .unwrap_or_else(|| panic!("测试文本必须包含命中词：{needle}"));
+        start..(start + needle.len())
+    }
+
+    #[test]
+    fn markdown_highlight_maps_plain_text_matches_active_and_normal() {
+        let source = "hello world";
+        let range = range_of(source, "world");
+        assert_eq!(
+            highlighted_markdown_segments(source, std::slice::from_ref(&range), Some(0)),
+            vec![
+                ("hello ".to_string(), None),
+                ("world".to_string(), Some(MarkdownMatchKind::Active)),
+            ]
+        );
+        assert_eq!(
+            highlighted_markdown_segments(source, std::slice::from_ref(&range), None),
+            vec![
+                ("hello ".to_string(), None),
+                ("world".to_string(), Some(MarkdownMatchKind::Inactive)),
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_highlight_maps_heading_emphasis_and_multiline_offsets() {
+        let source = "# Title here\n\nSome **bold** text\nand next line";
+        let title = range_of(source, "Title");
+        assert_eq!(
+            highlighted_markdown_segments(source, &[title], Some(0)),
+            vec![
+                ("Title".to_string(), Some(MarkdownMatchKind::Active)),
+                (" here".to_string(), None),
+                ("Some ".to_string(), None),
+                ("bold".to_string(), None),
+                (" text and next line".to_string(), None),
+            ]
+        );
+
+        // 强调标记不显示也不高亮；命中 `bold` 或连标记一起命中都只高亮可见文字。
+        let bold = range_of(source, "bold");
+        let expected_bold = vec![
+            ("Title here".to_string(), None),
+            ("Some ".to_string(), None),
+            ("bold".to_string(), Some(MarkdownMatchKind::Active)),
+            (" text and next line".to_string(), None),
+        ];
+        assert_eq!(
+            highlighted_markdown_segments(source, &[bold], Some(0)),
+            expected_bold
+        );
+        let with_markers = range_of(source, "**bold**");
+        assert_eq!(
+            highlighted_markdown_segments(source, &[with_markers], Some(0)),
+            expected_bold
+        );
+
+        // 跨行命中：段落合并时插入的空格映射到原文换行字节，仍落在高亮里。
+        let text_start = source
+            .find("text")
+            .unwrap_or_else(|| panic!("测试文本必须包含 text"));
+        let next_start = source
+            .find("next")
+            .unwrap_or_else(|| panic!("测试文本必须包含 next"));
+        let multiline = text_start..(next_start + 4);
+        assert_eq!(
+            highlighted_markdown_segments(source, &[multiline], Some(0)),
+            vec![
+                ("Title here".to_string(), None),
+                ("Some ".to_string(), None),
+                ("bold".to_string(), None),
+                (" ".to_string(), None),
+                ("text and next".to_string(), Some(MarkdownMatchKind::Active)),
+                (" line".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_highlight_distinguishes_active_and_normal_styles() {
+        let source = "alpha beta alpha";
+        let ranges = vec![range_of(source, "alpha"), {
+            let start = source
+                .rfind("alpha")
+                .unwrap_or_else(|| panic!("测试文本必须包含第二个 alpha"));
+            start..(start + 5)
+        }];
+        assert_eq!(
+            highlighted_markdown_segments(source, &ranges, Some(1)),
+            vec![
+                ("alpha".to_string(), Some(MarkdownMatchKind::Inactive)),
+                (" beta ".to_string(), None),
+                ("alpha".to_string(), Some(MarkdownMatchKind::Active)),
+            ]
+        );
+
+        let inactive_bg = gpui_kit::hsla(0.15, 0.8, 0.5, 0.4);
+        let active_bg = gpui_kit::hsla(0.05, 0.9, 0.5, 0.6);
+        let mapped = MappedText::from_slice(source, 0..source.len());
+        let highlight = MarkdownFindHighlight {
+            ranges: &ranges,
+            active: Some(1),
+            style: MarkdownHighlightStyle {
+                inactive_bg,
+                active_bg,
+            },
+        };
+        let styles = highlight_styles(&mapped, &highlight);
+        assert_eq!(styles.len(), 2);
+        assert_eq!(styles[0].0, ranges[0]);
+        assert_eq!(styles[0].1.background_color, Some(inactive_bg));
+        assert_eq!(styles[1].0, ranges[1]);
+        assert_eq!(styles[1].1.background_color, Some(active_bg));
+    }
+
+    #[test]
+    fn markdown_highlight_without_matches_keeps_plain_rendering() {
+        let source = "plain **bold** and *italic* and `code`";
+        assert_eq!(
+            highlighted_markdown_segments(source, &[], None),
+            vec![
+                ("plain ".to_string(), None),
+                ("bold".to_string(), None),
+                (" and ".to_string(), None),
+                ("italic".to_string(), None),
+                (" and ".to_string(), None),
+                ("code".to_string(), None),
+            ]
+        );
+        let mapped = MappedText::from_slice(source, 0..source.len());
+        let highlight = MarkdownFindHighlight {
+            ranges: &[],
+            active: None,
+            style: MarkdownHighlightStyle {
+                inactive_bg: gpui_kit::hsla(0.15, 0.8, 0.5, 0.4),
+                active_bg: gpui_kit::hsla(0.05, 0.9, 0.5, 0.6),
+            },
+        };
+        assert!(highlight_styles(&mapped, &highlight).is_empty());
+        // 纯解析路径输出保持不变（映射解析转换回 MarkdownBlock 与旧测试一致）。
+        assert_eq!(
+            parse_markdown("前 **粗** 后"),
+            vec![MarkdownBlock::Paragraph("前 **粗** 后".to_string())]
+        );
+    }
+
+    #[test]
+    fn markdown_highlight_ignores_out_of_range_ranges() {
+        let source = "中文 test";
+        let beyond = source.len() + 10;
+        let empty = 3..3;
+        assert_eq!(
+            highlighted_markdown_segments(source, &[empty, beyond..(beyond + 10)], Some(0),),
+            vec![(source.to_string(), None)]
+        );
+        // 落在多字节字符中间的范围不切开字符、不产生高亮。
+        let mid_char = 1..2;
+        assert_eq!(
+            highlighted_markdown_segments(source, std::slice::from_ref(&mid_char), Some(0)),
+            vec![(source.to_string(), None)]
+        );
+        let test = range_of(source, "test");
+        assert_eq!(
+            highlighted_markdown_segments(source, std::slice::from_ref(&test), Some(0)),
+            vec![
+                ("中文 ".to_string(), None),
+                ("test".to_string(), Some(MarkdownMatchKind::Active)),
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_highlight_maps_quotes_lists_tables_and_code_fences() {
+        let source = "> quote hit\n\n- list hit\n\n1. ordered hit\n\n| A | B |\n| --- | --- |\n| row hit | end |\n\n```rust\nlet hit = 1;\n```";
+        let quote = range_of(source, "quote hit");
+        let segments = highlighted_markdown_segments(source, &[quote], Some(0));
+        assert!(segments.contains(&("quote hit".to_string(), Some(MarkdownMatchKind::Active))));
+
+        let list = range_of(source, "list hit");
+        let segments = highlighted_markdown_segments(source, &[list], Some(0));
+        assert!(segments.contains(&("list hit".to_string(), Some(MarkdownMatchKind::Active))));
+
+        let ordered = range_of(source, "ordered hit");
+        let segments = highlighted_markdown_segments(source, &[ordered], Some(0));
+        assert!(segments.contains(&("ordered hit".to_string(), Some(MarkdownMatchKind::Active))));
+
+        let row = range_of(source, "row hit");
+        let segments = highlighted_markdown_segments(source, &[row], Some(0));
+        assert!(segments.contains(&("row hit".to_string(), Some(MarkdownMatchKind::Active))));
+
+        let code = range_of(source, "hit = 1");
+        let segments = highlighted_markdown_segments(source, &[code], Some(0));
+        assert!(segments.contains(&("hit = 1".to_string(), Some(MarkdownMatchKind::Active))));
     }
 }

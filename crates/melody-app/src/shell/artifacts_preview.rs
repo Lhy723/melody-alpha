@@ -29,7 +29,10 @@ use crate::motion::{
     ease_out, presence_offset, presence_opacity, PresenceTransition, DURATION_FAST,
     DURATION_STANDARD,
 };
-use crate::plugins::renderer::{palette_from_app, render_markdown_readonly};
+use crate::plugins::renderer::{
+    palette_from_app, render_markdown_readonly_highlighted, MarkdownFindHighlight,
+    MarkdownHighlightStyle,
+};
 use crate::theme_bridge::ShellPalette;
 
 use super::pages::format_bytes;
@@ -77,8 +80,6 @@ pub const MAX_FIND_MATCHES: usize = 2_000;
 const LINE_NUMBER_GUTTER_WIDTH: f32 = 44.0;
 /// 代码 / 文本预览一次最多渲染的行数；长文件只渲染一段真实行号并如实说明。
 const PREVIEW_MAX_RENDERED_LINES: usize = 1_200;
-/// Markdown 查找结果面板最多列出的匹配行数（避免长文档一次渲染上千行）。
-const FIND_MATCH_LINES_MAX: usize = 60;
 /// 查找条高度（px）。
 const FIND_BAR_HEIGHT: f32 = 34.0;
 
@@ -286,6 +287,7 @@ pub struct MarkdownHeading {
 
 /// Markdown 文档分段：每个标题开始一个新分段，用于滚动跳转。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct MarkdownSection {
     /// 起始行（含，0 起）。
     pub start_line: usize,
@@ -748,6 +750,7 @@ pub fn extract_markdown_headings(text: &str) -> Vec<MarkdownHeading> {
 
 /// 按标题把 Markdown 切成可独立渲染的分段：首个标题前的非空正文单独成段，
 /// 之后每个标题开始一个新分段。空文档返回空分段。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn split_markdown_sections(text: &str, headings: &[MarkdownHeading]) -> Vec<MarkdownSection> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
@@ -786,14 +789,6 @@ pub fn split_markdown_sections(text: &str, headings: &[MarkdownHeading]) -> Vec<
         }
     }
     sections
-}
-
-fn markdown_slice(text: &str, section: MarkdownSection) -> String {
-    text.lines()
-        .skip(section.start_line)
-        .take(section.end_line.saturating_sub(section.start_line))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// 把图片缩放值钳制到 [`MIN_ZOOM`, `MAX_ZOOM`]；非有限值回退到 100%。
@@ -1392,6 +1387,7 @@ pub fn line_index_for_offset(lines: &[NumberedLine<'_>], offset: usize) -> Optio
 
 /// 一次遍历把按偏移递增的命中映射到所在行下标（与 `matches` 一一对应）。
 /// 遇到乱序输入时退回二分查找，保证结果仍正确。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn match_line_indices(lines: &[NumberedLine<'_>], matches: &[FindMatch]) -> Vec<usize> {
     if lines.is_empty() {
         return Vec::new();
@@ -1414,9 +1410,10 @@ pub fn match_line_indices(lines: &[NumberedLine<'_>], matches: &[FindMatch]) -> 
     out
 }
 
-/// 匹配行面板实际展示的唯一行列表：默认前 `cap` 行；当前命中行在更后面时，
+/// 匹配行映射实际展示的唯一行列表：默认前 `cap` 行；当前命中行在更后面时，
 /// 用当前命中行替换最后一行，保证当前命中始终出现在面板里并可被滚进视野。
 /// 返回 `(展示行, 是否用当前命中行替换了末尾)`。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn visible_match_lines(
     matched: &[usize],
     active_line: Option<usize>,
@@ -1556,7 +1553,6 @@ struct ArtifactsPreviewState {
     zoom: ImageZoom,
     zoom_generation: u64,
     markdown_scroll: ScrollHandle,
-    markdown_match_scroll: ScrollHandle,
     text_scroll: ScrollHandle,
     image_stage: ScrollHandle,
     find_open: bool,
@@ -1575,7 +1571,6 @@ impl Default for ArtifactsPreviewState {
             zoom: ImageZoom::Fit,
             zoom_generation: 0,
             markdown_scroll: ScrollHandle::new(),
-            markdown_match_scroll: ScrollHandle::new(),
             text_scroll: ScrollHandle::new(),
             image_stage: ScrollHandle::new(),
             find_open: false,
@@ -1595,7 +1590,6 @@ struct PreviewStateSnapshot {
     zoom: ImageZoom,
     zoom_generation: u64,
     markdown_scroll: ScrollHandle,
-    markdown_match_scroll: ScrollHandle,
     text_scroll: ScrollHandle,
     image_stage: ScrollHandle,
     find_open: bool,
@@ -1617,9 +1611,6 @@ fn preview_state(cx: &mut App, relative_path: &str, motion_enabled: bool) -> Pre
         state.zoom = ImageZoom::Fit;
         state.zoom_generation = state.zoom_generation.wrapping_add(1);
         state.markdown_scroll.set_offset(point(px(0.), px(0.)));
-        state
-            .markdown_match_scroll
-            .set_offset(point(px(0.), px(0.)));
         state.text_scroll.set_offset(point(px(0.), px(0.)));
         state.image_stage.set_offset(point(px(0.), px(0.)));
         state.find_open = false;
@@ -1641,7 +1632,6 @@ fn preview_state(cx: &mut App, relative_path: &str, motion_enabled: bool) -> Pre
         zoom: state.zoom,
         zoom_generation: state.zoom_generation,
         markdown_scroll: state.markdown_scroll.clone(),
-        markdown_match_scroll: state.markdown_match_scroll.clone(),
         text_scroll: state.text_scroll.clone(),
         image_stage: state.image_stage.clone(),
         find_open: state.find_open,
@@ -2248,163 +2238,117 @@ fn render_numbered_text_preview(
         .into_any_element()
 }
 
-/// Markdown 查找结果：列出命中所在的源文本行并把命中的片段高亮（当前命中用更醒目的底色）。
-/// 匹配行用一遍扫描映射到行号；当前命中行始终包含在列表内，并在命中变化时滚进面板视野。
-#[allow(clippy::too_many_arguments)]
-fn render_markdown_match_lines(
-    relative_path: &str,
-    overlay: &FindOverlay,
-    lines: &[NumberedLine<'_>],
-    mono: SharedString,
-    snapshot: &PreviewStateSnapshot,
-    palette: &ShellPalette,
-    selection: Hsla,
-    scroll_to_active: bool,
-    cx: &mut App,
-) -> Option<AnyElement> {
-    if overlay.results.is_empty() || lines.is_empty() {
-        return None;
-    }
-    let mut matched: Vec<usize> = Vec::new();
-    for index in match_line_indices(lines, &overlay.results.matches) {
-        if matched.last() != Some(&index) {
-            matched.push(index);
+/// Markdown 渲染分块：按空行切分，围栏代码块内的空行不切断。
+/// 每块是原文字节范围；各块单独渲染并作为滚动容器的子项，便于把当前命中滚进视野。
+pub fn split_markdown_chunks(text: &str) -> Vec<Range<usize>> {
+    let mut chunks = Vec::new();
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    let mut in_fence = false;
+    let mut chunk_start: Option<usize> = None;
+    let mut chunk_end = 0usize;
+    for line in text.lines() {
+        let start = cursor;
+        let end = start + line.len();
+        let next = if bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n') {
+            end + 2
+        } else if bytes.get(end) == Some(&b'\n') {
+            end + 1
+        } else {
+            end
+        };
+        cursor = next;
+        let trimmed = line.trim_end();
+        let is_fence = trimmed.trim_start().starts_with("```");
+        if !in_fence && trimmed.trim().is_empty() {
+            if let Some(chunk_start) = chunk_start.take() {
+                chunks.push(chunk_start..chunk_end);
+            }
+            continue;
+        }
+        // 标题单独起块（即使前一行的正文没空行分隔），大纲跳转才能落在标题上。
+        if !in_fence && parse_atx_heading(trimmed).is_some() {
+            if let Some(chunk_start) = chunk_start.take() {
+                chunks.push(chunk_start..chunk_end);
+            }
+        }
+        if chunk_start.is_none() {
+            chunk_start = Some(start);
+        }
+        chunk_end = end;
+        if is_fence {
+            in_fence = !in_fence;
         }
     }
-    if matched.is_empty() {
+    if let Some(chunk_start) = chunk_start {
+        chunks.push(chunk_start..chunk_end);
+    }
+    if chunks.is_empty() && !text.is_empty() {
+        chunks.push(0..text.len());
+    }
+    chunks
+}
+
+/// 每行行首（与 `str::lines()` 同一套换行语义）在原文里的字节偏移，末尾附原文长度。
+pub fn markdown_line_offsets(text: &str) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    for line in text.lines() {
+        offsets.push(cursor);
+        let end = cursor + line.len();
+        cursor = if bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n') {
+            end + 2
+        } else if bytes.get(end) == Some(&b'\n') {
+            end + 1
+        } else {
+            end
+        };
+    }
+    offsets.push(cursor.min(text.len()));
+    offsets
+}
+
+/// 命中偏移所在的渲染分块下标：落在空白间隔时取后面最近的块，超出末尾取最后一块。
+pub fn chunk_index_for_offset(chunks: &[Range<usize>], offset: usize) -> Option<usize> {
+    if chunks.is_empty() {
         return None;
     }
-    let total_matched_lines = matched.len();
-    let active_line = active_match_line(lines, &overlay.results.matches, overlay.active);
-    let (shown_lines, active_replaced) =
-        visible_match_lines(&matched, active_line, FIND_MATCH_LINES_MAX);
-    let active_row =
-        active_line.and_then(|line| shown_lines.iter().position(|&shown| shown == line));
-    if scroll_to_active {
-        if let Some(row) = active_row {
-            snapshot.markdown_match_scroll.scroll_to_item(row);
+    if let Some(index) = chunks
+        .iter()
+        .position(|range| range.start <= offset && offset < range.end)
+    {
+        return Some(index);
+    }
+    chunks
+        .iter()
+        .position(|range| range.end > offset)
+        .or(Some(chunks.len() - 1))
+}
+
+/// 把整篇文档的命中裁剪到 `range` 内并平移成该范围内的局部字节范围；
+/// 当前命中落在范围内时把下标重映射到裁剪后的列表。
+pub fn localize_find_ranges(
+    range: Range<usize>,
+    matches: &[FindMatch],
+    active: Option<usize>,
+) -> (Vec<Range<usize>>, Option<usize>) {
+    let mut ranges = Vec::new();
+    let mut local_active = None;
+    for (index, found) in matches.iter().enumerate() {
+        if found.end <= range.start || found.start >= range.end {
+            continue;
+        }
+        let start = found.start.max(range.start) - range.start;
+        let end = found.end.min(range.end) - range.start;
+        if start < end {
+            if Some(index) == active {
+                local_active = Some(ranges.len());
+            }
+            ranges.push(start..end);
         }
     }
-    let inactive_bg = selection.alpha(0.7);
-    let active_bg = cx.theme().warning.alpha(0.55);
-    let run_font = font(mono.clone());
-    let mut list = v_flex()
-        .id(SharedString::from(format!(
-            "artifact-markdown-find-lines-{relative_path}"
-        )))
-        .w_full()
-        .max_h(px(180.))
-        .overflow_scroll()
-        .track_scroll(&snapshot.markdown_match_scroll)
-        .items_start();
-    for &line_index in &shown_lines {
-        let line = &lines[line_index];
-        let line_end = line.start + line.text.len();
-        let highlights = line_highlights(
-            line.start,
-            line_end,
-            &overlay.results.matches,
-            overlay.active,
-        );
-        let row_is_active = active_line == Some(line_index) && highlights.active.is_some();
-        let content: AnyElement = if highlights.ranges.is_empty() {
-            line.text.to_string().into_any_element()
-        } else {
-            let runs: Vec<TextRun> =
-                highlight_segments(line.text, &highlights.ranges, highlights.active)
-                    .into_iter()
-                    .map(|segment| TextRun {
-                        len: segment.text.len(),
-                        font: run_font.clone(),
-                        color: palette.text,
-                        background_color: match segment.kind {
-                            Some(FindHighlightKind::Active) => Some(active_bg),
-                            Some(FindHighlightKind::Inactive) => Some(inactive_bg),
-                            None => None,
-                        },
-                        underline: None,
-                        strikethrough: None,
-                    })
-                    .collect();
-            StyledText::new(line.text.to_string())
-                .with_runs(runs)
-                .into_any_element()
-        };
-        list = list.child(
-            h_flex()
-                .flex_none()
-                .items_start()
-                .h(px(18.))
-                .pl(px(4.))
-                .pr(px(8.))
-                .when(row_is_active, |this| this.bg(selection.alpha(0.35)))
-                .child(
-                    div()
-                        .w(px(36.))
-                        .flex_shrink_0()
-                        .pr(px(8.))
-                        .text_right()
-                        .text_size(px(11.))
-                        .font_family(mono.clone())
-                        .line_height(px(18.))
-                        .text_color(if row_is_active {
-                            palette.text
-                        } else {
-                            palette.muted_text
-                        })
-                        .child(format!("{}", line.number)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .font_family(mono.clone())
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(palette.text)
-                        .child(content),
-                ),
-        );
-    }
-    let mut heading = h_flex()
-        .w_full()
-        .items_center()
-        .gap(px(6.))
-        .child(div().text_xs().font_semibold().child("匹配行"))
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.muted_text)
-                .child(format!(
-                    "{} 个命中 · {} 行",
-                    overlay.results.total(),
-                    total_matched_lines
-                )),
-        );
-    if total_matched_lines > shown_lines.len() {
-        let note = if active_replaced {
-            format!(
-                "仅列出前 {} 行与当前命中行",
-                shown_lines.len().saturating_sub(1)
-            )
-        } else {
-            format!("仅列出前 {} 行", shown_lines.len())
-        };
-        heading = heading.child(div().text_xs().text_color(palette.muted_text).child(note));
-    }
-    Some(
-        v_flex()
-            .w_full()
-            .gap(px(6.))
-            .p(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(palette.muted_text.alpha(0.14))
-            .bg(selection.alpha(0.22))
-            .child(heading)
-            .child(list)
-            .into_any_element(),
-    )
+    (ranges, local_active)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2419,46 +2363,25 @@ fn render_markdown_preview(
 ) -> AnyElement {
     let headings = extract_markdown_headings(text);
     let token_palette = palette_from_app(cx);
-    let lines = overlay.map(|_| numbered_lines(text));
-    let active_line = overlay.zip(lines.as_deref()).and_then(|(overlay, lines)| {
-        active_match_line(lines, &overlay.results.matches, overlay.active)
-    });
+    let chunks = split_markdown_chunks(text);
+    let highlight_style = MarkdownHighlightStyle {
+        inactive_bg: selection.alpha(0.7),
+        active_bg: cx.theme().warning.alpha(0.55),
+    };
     let scroll_to_active =
         take_find_scroll_toggle(cx, &current_find_scroll_key(relative_path, overlay));
-    let match_panel = overlay.zip(lines.as_deref()).and_then(|(overlay, lines)| {
-        let mono = cx.theme().mono_font_family.clone();
-        render_markdown_match_lines(
-            relative_path,
-            overlay,
-            lines,
-            mono,
-            snapshot,
-            palette,
-            selection,
-            scroll_to_active,
-            cx,
-        )
-    });
-    if headings.is_empty() {
-        return v_flex()
-            .w_full()
-            .gap(px(8.))
-            .when_some(match_panel, |this, panel| this.child(panel))
-            .child(render_markdown_readonly(text, &token_palette))
-            .into_any_element();
-    }
-    let sections = split_markdown_sections(text, &headings);
     let scroll = snapshot.markdown_scroll.clone();
-    if scroll_to_active && !sections.is_empty() {
-        if let Some(active_line) = active_line {
-            let section_index = sections
-                .iter()
-                .position(|section| {
-                    active_line >= section.start_line && active_line < section.end_line
-                })
-                .unwrap_or(0)
-                .min(sections.len().saturating_sub(1));
-            scroll.scroll_to_item(section_index);
+    if scroll_to_active {
+        let active_offset = overlay.and_then(|overlay| {
+            overlay
+                .active
+                .and_then(|index| overlay.results.matches.get(index))
+                .map(|found| found.start)
+        });
+        if let Some(offset) = active_offset {
+            if let Some(chunk_index) = chunk_index_for_offset(&chunks, offset) {
+                scroll.scroll_to_item(chunk_index);
+            }
         }
     }
     let mut document = v_flex()
@@ -2471,14 +2394,35 @@ fn render_markdown_preview(
         .overflow_y_scroll()
         .track_scroll(&scroll)
         .gap(px(10.));
-    for section in &sections {
-        let section_text = markdown_slice(text, *section);
-        document = document.child(
-            div()
-                .w_full()
-                .child(render_markdown_readonly(&section_text, &token_palette)),
-        );
+    for chunk in &chunks {
+        let chunk_text = &text[chunk.clone()];
+        let localized = overlay.map(|overlay| {
+            localize_find_ranges(chunk.clone(), &overlay.results.matches, overlay.active)
+        });
+        let highlight = localized.as_ref().and_then(|(ranges, active)| {
+            (!ranges.is_empty()).then(|| MarkdownFindHighlight {
+                ranges,
+                active: *active,
+                style: highlight_style,
+            })
+        });
+        document = document.child(div().w_full().child(render_markdown_readonly_highlighted(
+            chunk_text,
+            &token_palette,
+            highlight.as_ref(),
+        )));
     }
+    if headings.is_empty() {
+        return document.into_any_element();
+    }
+    let line_offsets = markdown_line_offsets(text);
+    let heading_chunks: Vec<usize> = headings
+        .iter()
+        .map(|heading| {
+            let offset = line_offsets.get(heading.line).copied().unwrap_or(0);
+            chunk_index_for_offset(&chunks, offset).unwrap_or(0)
+        })
+        .collect();
     let mut outline = v_flex()
         .w(px(232.))
         .flex_shrink_0()
@@ -2504,7 +2448,7 @@ fn render_markdown_preview(
         );
     for (index, heading) in headings.iter().enumerate() {
         let scroll = scroll.clone();
-        let section_index = heading.section_index.min(sections.len().saturating_sub(1));
+        let chunk_index = heading_chunks.get(index).copied().unwrap_or(0);
         let outline_id =
             SharedString::from(format!("artifact-markdown-outline-{relative_path}-{index}"));
         let indent = (heading.level.saturating_sub(1) as f32) * 10.0;
@@ -2521,7 +2465,7 @@ fn render_markdown_preview(
                 .cursor_pointer()
                 .hover(move |style| style.bg(selection.alpha(0.4)))
                 .on_click(move |_, window, cx| {
-                    scroll.scroll_to_top_of_item(section_index);
+                    scroll.scroll_to_top_of_item(chunk_index);
                     window.refresh();
                     cx.refresh_windows();
                 })
@@ -2542,17 +2486,12 @@ fn render_markdown_preview(
                 ),
         );
     }
-    let mut right = v_flex().flex_1().min_w_0().gap(px(8.));
-    if let Some(panel) = match_panel {
-        right = right.child(panel);
-    }
-    right = right.child(document);
     h_flex()
         .w_full()
         .items_start()
         .gap(px(14.))
         .child(outline)
-        .child(right)
+        .child(document)
         .into_any_element()
 }
 
@@ -3003,15 +2942,17 @@ fn preview_note(icon: IconName, title: &str, body: &str, palette: &ShellPalette)
 #[cfg(test)]
 mod tests {
     use super::{
-        active_match_line, build_copy_payload, clamp_find_cursor, clamp_zoom, classify_preview,
-        copy_text_for, extract_markdown_headings, fit_scale_for, highlight_segments,
-        image_dimensions, is_safe_relative_path, line_highlights, line_index_for_offset,
-        load_preview, match_line_indices, next_zoom, numbered_lines, parse_csv_table,
-        parse_delimited_rows, rendered_line_window, sanitize_html_source, split_markdown_sections,
+        active_match_line, build_copy_payload, chunk_index_for_offset, clamp_find_cursor,
+        clamp_zoom, classify_preview, copy_text_for, extract_markdown_headings, fit_scale_for,
+        highlight_segments, image_dimensions, is_safe_relative_path, line_highlights,
+        line_index_for_offset, load_preview, localize_find_ranges, markdown_line_offsets,
+        match_line_indices, next_zoom, numbered_lines, parse_csv_table, parse_delimited_rows,
+        rendered_line_window, sanitize_html_source, split_markdown_chunks, split_markdown_sections,
         step_find_cursor, step_zoom, visible_match_lines, zoom_percent, FindHighlightKind,
-        FindHighlightSegment, FindResults, ImagePreviewKind, ImageZoom, PreviewClassification,
-        PreviewContent, TextPreviewKind, ZoomAction, MAX_FIND_MATCHES, MAX_ZOOM, MIN_ZOOM,
-        PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TABLE_MAX_COLUMNS, PREVIEW_TEXT_MAX_BYTES,
+        FindHighlightSegment, FindMatch, FindResults, ImagePreviewKind, ImageZoom,
+        PreviewClassification, PreviewContent, TextPreviewKind, ZoomAction, MAX_FIND_MATCHES,
+        MAX_ZOOM, MIN_ZOOM, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TABLE_MAX_COLUMNS,
+        PREVIEW_TEXT_MAX_BYTES,
     };
     use crate::shell::pages::format_bytes;
 
@@ -4051,5 +3992,72 @@ mod tests {
         assert!(replaced);
         // 上限为 0 时不展示任何行。
         assert!(visible_match_lines(&matched, Some(79), 0).0.is_empty());
+    }
+
+    #[test]
+    fn markdown_chunks_split_on_blank_lines_and_keep_fences_intact() {
+        let source = "first **block**\nline 2\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\nlast";
+        let chunks = split_markdown_chunks(source);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(&source[chunks[0].clone()], "first **block**\nline 2");
+        assert_eq!(
+            &source[chunks[1].clone()],
+            "```rust\nfn a() {}\n\nfn b() {}\n```"
+        );
+        assert_eq!(&source[chunks[2].clone()], "last");
+
+        // 标题即使紧跟正文（没有空行）也单独起块，便于大纲与命中定位。
+        let headed = "intro\n# Next\nbody";
+        let heading_chunks = split_markdown_chunks(headed);
+        assert_eq!(heading_chunks.len(), 2);
+        assert_eq!(&headed[heading_chunks[0].clone()], "intro");
+        assert_eq!(&headed[heading_chunks[1].clone()], "# Next\nbody");
+
+        assert!(split_markdown_chunks("").is_empty());
+        // 只有空白：保留整篇作为一块，避免渲染路径丢内容。
+        assert_eq!(split_markdown_chunks("  \n\n"), vec![0..4]);
+        // CRLF 换行下块范围仍对应真实字节偏移。
+        assert_eq!(split_markdown_chunks("a\r\n\r\nb"), vec![0..1, 5..6]);
+    }
+
+    #[test]
+    fn markdown_line_offsets_and_chunk_lookup_follow_source_offsets() {
+        let text = "# A\nbody\n## B\n";
+        assert_eq!(markdown_line_offsets(text), vec![0, 4, 9, 14]);
+        assert_eq!(markdown_line_offsets("a\r\nb"), vec![0, 3, 4]);
+        assert_eq!(markdown_line_offsets(""), vec![0]);
+
+        let chunks = vec![0..4, 6..10];
+        assert_eq!(chunk_index_for_offset(&chunks, 0), Some(0));
+        assert_eq!(chunk_index_for_offset(&chunks, 3), Some(0));
+        // 落在块间空行上时滚到后面最近的块。
+        assert_eq!(chunk_index_for_offset(&chunks, 5), Some(1));
+        assert_eq!(chunk_index_for_offset(&chunks, 99), Some(1));
+        assert_eq!(chunk_index_for_offset(&[], 0), None);
+    }
+
+    #[test]
+    fn localize_find_ranges_clips_to_chunk_and_remaps_active_match() {
+        let matches = vec![
+            FindMatch { start: 2, end: 3 },
+            FindMatch { start: 4, end: 8 },
+            FindMatch { start: 12, end: 13 },
+        ];
+        let (ranges, active) = localize_find_ranges(4..9, &matches, Some(1));
+        assert_eq!(ranges, vec![0..4]);
+        assert_eq!(active, Some(0));
+        // 当前命中不在本块时全部按普通命中处理。
+        let (ranges, active) = localize_find_ranges(4..9, &matches, Some(2));
+        assert_eq!(ranges, vec![0..4]);
+        assert_eq!(active, None);
+        // 跨越块边界的命中被裁剪到块范围内。
+        let (ranges, active) = localize_find_ranges(2..6, &matches, Some(0));
+        assert_eq!(ranges, vec![0..1, 2..4]);
+        assert_eq!(active, Some(0));
+        // 没有命中落在范围内时返回空列表。
+        assert_eq!(
+            localize_find_ranges(9..12, &matches, Some(0)),
+            (Vec::new(), None)
+        );
     }
 }
