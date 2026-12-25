@@ -13,6 +13,19 @@ use melody_engine::{
     CommandView, PermissionView, PlanEntryView, RpcId, StoredMessage, ToolCallView, TurnUsage,
 };
 
+use crate::motion::{PresenceTransition, DURATION_STANDARD};
+
+/// 离底超过这个像素距离才显示「跳到最新」按钮，避免轻微滚动就闪烁。
+pub(super) const JUMP_VISIBLE_THRESHOLD: f32 = 24.0;
+
+/// 对话流当前是否滚离底部（`offset` 与 `max_offset` 都是 GPUI 的负向偏移）。
+///
+/// 贴底时 `max + offset ≈ 0`；向上滚后 `max + offset` 是距离底部的像素数。
+/// 没有滚动行程（`max == 0`）时始终贴底，不显示按钮。
+pub(super) fn scrolled_away_from_bottom(offset: f32, max: f32) -> bool {
+    max > 0.0 && max + offset > JUMP_VISIBLE_THRESHOLD
+}
+
 /// 折叠默认值：来自设置页「对话」，只影响新建块，不改已展开的块。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ChatDefaults {
@@ -104,6 +117,10 @@ pub(super) struct ChatState {
     pub commands: Vec<CommandView>,
     /// 是否自动贴底：用户向上滚动后暂停，滚回底部恢复。
     pub stick: bool,
+    /// 用户滚离底部期间是否来了新内容（「跳到最新」按钮上的新消息指示）。
+    pub unseen: bool,
+    /// 「跳到最新」按钮的显隐过渡（有限淡入 / 上浮，`reduce_motion` 瞬切）。
+    pub jump_presence: PresenceTransition,
     /// 是否已经从数据库取过历史。
     pub loaded: bool,
     /// 上一帧的滚动偏移（贴底判定用：内容变高不算用户上滚）。
@@ -133,6 +150,8 @@ impl ChatState {
             plan_open: true,
             commands: Vec::new(),
             stick: true,
+            unseen: false,
+            jump_presence: PresenceTransition::new(false, DURATION_STANDARD),
             loaded: false,
             last_offset: 0.0,
             scroll: ScrollHandle::new(),
@@ -204,6 +223,7 @@ impl ChatState {
             self.blocks
                 .push(Block::Assistant(AssistantBlock::streaming()));
         }
+        self.mark_new_content();
         let Some(Block::Assistant(assistant)) = self.blocks.last_mut() else {
             return;
         };
@@ -217,6 +237,18 @@ impl ChatState {
         }
     }
 
+    /// 滚离底部时来了新内容：记下「有新消息」，贴底时保持静默。
+    fn mark_new_content(&mut self) {
+        if !self.stick {
+            self.unseen = true;
+        }
+    }
+
+    /// 用户回到对话流底部（点「跳到最新」或滚回底）后清掉新消息指示。
+    pub fn acknowledge_latest(&mut self) {
+        self.unseen = false;
+    }
+
     /// 工具卡片新增或更新（同一个 id 只保留一张卡）。
     pub fn tool(&mut self, view: ToolCallView, defaults: ChatDefaults) {
         for block in self.blocks.iter_mut() {
@@ -227,6 +259,7 @@ impl ChatState {
                 }
             }
         }
+        self.mark_new_content();
         self.blocks.push(Block::Tool {
             view,
             expanded: defaults.tool_expanded,
@@ -279,6 +312,7 @@ impl ChatState {
     /// 回合结束：收尾正文、记用量、按默认值折叠 / 保留思考。
     pub fn finished(&mut self, usage: TurnUsage, duration_ms: u64, defaults: ChatDefaults) {
         self.status = SessionStatus::Idle;
+        self.mark_new_content();
         if let Some(Block::Assistant(assistant)) = self.blocks.last_mut() {
             assistant.streaming = false;
             assistant.thinking_open = defaults.thinking_expanded;
@@ -336,6 +370,7 @@ impl ChatState {
         }
         self.loaded = true;
         self.stick = true;
+        self.unseen = false;
     }
 
     /// 追加一张委派卡片（已存在则忽略）。
@@ -344,6 +379,7 @@ impl ChatState {
             return;
         }
         self.finish_streaming();
+        self.mark_new_content();
         self.blocks.push(Block::Delegation { id });
         self.stick = true;
     }
@@ -367,6 +403,7 @@ impl ChatState {
 
     /// 引擎提示：续接降级、回合被拒之类，作为一条轻量通知块插进流里。
     pub fn notice(&mut self, text: String) {
+        self.mark_new_content();
         self.blocks.push(Block::Notice { text });
     }
 
@@ -521,6 +558,65 @@ mod tests {
             (Some("m2".to_string()), 2),
             "锚点之后连续两条实时块"
         );
+    }
+
+    #[test]
+    fn jump_visibility_threshold_holds_only_when_scrolled_away() {
+        use super::{scrolled_away_from_bottom, JUMP_VISIBLE_THRESHOLD};
+        // 贴底：offset = -max。
+        assert!(!scrolled_away_from_bottom(-1000.0, 1000.0));
+        // 没有滚动行程（内容不足一屏）。
+        assert!(!scrolled_away_from_bottom(0.0, 0.0));
+        // 轻微滚动在阈值内不显示，避免闪烁。
+        assert!(!scrolled_away_from_bottom(
+            -1000.0 + JUMP_VISIBLE_THRESHOLD,
+            1000.0
+        ));
+        assert!(scrolled_away_from_bottom(
+            -1000.0 + JUMP_VISIBLE_THRESHOLD + 1.0,
+            1000.0
+        ));
+        // 向上滚到顶部。
+        assert!(scrolled_away_from_bottom(0.0, 1000.0));
+        // 回弹越界（低于底部）仍算贴底。
+        assert!(!scrolled_away_from_bottom(-1020.0, 1000.0));
+    }
+
+    #[test]
+    fn new_content_marks_unseen_only_while_scrolled_away() {
+        let mut chat = ChatState::new();
+        chat.delta(false, "跟随输出");
+        assert!(!chat.unseen, "贴底时新内容不显示未读指示");
+
+        chat.stick = false;
+        chat.delta(false, "滚走后的增量");
+        assert!(chat.unseen, "滚离底部时新内容应标记未读");
+        chat.acknowledge_latest();
+        assert!(!chat.unseen);
+
+        chat.notice("引擎提示".to_string());
+        assert!(chat.unseen, "通知块也算新内容");
+        chat.acknowledge_latest();
+
+        chat.finished(TurnUsage::default(), 10, ChatDefaults::default());
+        assert!(chat.unseen, "回合结束时仍在底部之外应保留新消息指示");
+
+        chat.stick = true;
+        chat.acknowledge_latest();
+        chat.delta(false, "贴底继续");
+        assert!(!chat.unseen);
+    }
+
+    #[test]
+    fn jump_presence_starts_hidden_and_reduce_motion_snaps() {
+        let mut chat = ChatState::new();
+        let now = std::time::Instant::now();
+        assert!(!chat.jump_presence.is_mounted(now));
+        chat.jump_presence.set_open(true, now, true);
+        assert!(chat.jump_presence.is_mounted(now));
+        assert!(!chat.jump_presence.is_running(now));
+        chat.jump_presence.set_open(false, now, true);
+        assert!(!chat.jump_presence.is_mounted(now));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -19,6 +19,7 @@ use std::{
 use agents_db::{Delegation, Session, SessionStatus};
 use gpui::{StyledText, TextRun};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{SelectableText, TextSelection, TextView, TextViewStyle};
 use gpui_kit::component::{
     box_shadow,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -48,7 +49,7 @@ use melody_mcp_bridge::{ExposedTool, McpBridge};
 use melody_pty::PtySession;
 
 use super::attachments::{self, AttachedImage};
-use super::chat::{Block, ChatDefaults, ChatState};
+use super::chat::{scrolled_away_from_bottom, Block, ChatDefaults, ChatState};
 use super::context_panel::ContextPanel;
 use super::export;
 use super::find::{self, FindDirection, FindField, FindOverlay, FindResults};
@@ -60,7 +61,7 @@ use super::workflow::WorkflowRunner;
 use crate::app_state::AppState;
 use crate::plugins::mention_input::detect_mention;
 use crate::plugins::pages::PathPickGuard;
-use crate::plugins::renderer::{palette_from_app, render_markdown_readonly, TokenPalette};
+use crate::plugins::renderer::{palette_from_app, TokenPalette};
 use crate::services::AppServices;
 use crate::settings::agents_page::AgentsPage;
 use crate::shell::split_pane::SplitToggleHandler;
@@ -71,6 +72,13 @@ use crate::terminal_surface::{
 
 #[path = "approval.rs"]
 mod approval;
+#[path = "selection_quote.rs"]
+mod selection_quote;
+
+use selection_quote::{
+    quote_for_session, remove_quote_for_session, take_quote_for_session, LinkConfirmState,
+    MessageRole, QuoteChip,
+};
 
 /// 顶部紧凑栏高度。
 const HEADER_HEIGHT: f32 = 36.0;
@@ -390,6 +398,22 @@ pub(crate) struct WorkbenchView {
     split_toggle: Option<SplitToggleHandler>,
     /// 紧凑窗格顶栏的关闭分屏回调。
     split_close: Option<SplitToggleHandler>,
+    /// 对话流里刚选中的消息文本，等待用户点「引用到输入框」。
+    pending_quote_selection: Option<PendingQuoteSelection>,
+    /// 待发送的引用芯片（会话 id, 芯片）；发送成功后清空。
+    composer_quote: Option<(String, QuoteChip)>,
+    /// 「打开外部链接？」确认框状态：确认前链接不会打开。
+    link_confirm: Option<LinkConfirmState>,
+    /// TextView 链接点击队列：`on_link_click` 回调要求 `Send + Sync`，不能直接
+    /// 持有实体弱引用，先入队再由下一次渲染消费成确认框。
+    link_clicks: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+/// 一段刚选中的消息文本（带来源会话与角色）。
+struct PendingQuoteSelection {
+    session_id: String,
+    role: MessageRole,
+    text: String,
 }
 
 /// 撤销窗口内待删除的会话快照（行已隐藏，库里暂留）。
@@ -631,6 +655,18 @@ impl WorkbenchView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         if key == "escape" && modifiers.number_of_modifiers() == 0 {
+            if self.link_confirm.is_some() {
+                self.link_confirm = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.pending_quote_selection.take().is_some() {
+                TextSelection::clear(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.find_open {
                 self.close_find(window, cx);
                 cx.stop_propagation();
@@ -1256,6 +1292,10 @@ impl WorkbenchView {
             split_open: false,
             split_toggle: None,
             split_close: None,
+            pending_quote_selection: None,
+            composer_quote: None,
+            link_confirm: None,
+            link_clicks: Arc::new(Mutex::new(Vec::new())),
         };
         view.adopt_startup_workspaces();
         if let Some(store) = view.store.as_ref() {
@@ -1551,6 +1591,8 @@ impl WorkbenchView {
             return;
         }
         self.reset_find_state(cx);
+        self.pending_quote_selection = None;
+        self.link_confirm = None;
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session_id.to_string());
         self.draft_session = None;
@@ -3104,13 +3146,83 @@ impl WorkbenchView {
         self.select_session(&workspace_id, &child_id, cx);
     }
 
+    /// 暂存一段真实选区文本（空选不覆盖已有暂存）。
+    fn set_pending_quote_selection(&mut self, session_id: &str, role: MessageRole, text: &str) {
+        let Some(chip) = QuoteChip::new(text, role) else {
+            return;
+        };
+        self.pending_quote_selection = Some(PendingQuoteSelection {
+            session_id: session_id.to_string(),
+            role,
+            text: chip.text().to_string(),
+        });
+    }
+
+    /// 点击空白 / 取消选区后撤掉待引用条。
+    fn clear_pending_quote_selection(&mut self, session_id: &str) {
+        if self
+            .pending_quote_selection
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == session_id)
+        {
+            self.pending_quote_selection = None;
+        }
+    }
+
+    /// 把暂存的选区收成 Composer 引用芯片，并清掉窗口选区。
+    fn quote_pending_selection(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_quote_selection.take() else {
+            return;
+        };
+        if pending.session_id != session_id {
+            return;
+        }
+        let Some(chip) = QuoteChip::new(&pending.text, pending.role) else {
+            return;
+        };
+        self.composer_quote = Some((session_id.to_string(), chip));
+        TextSelection::clear(window, cx);
+        cx.notify();
+    }
+
+    /// 关闭待引用条并清掉选区。
+    fn dismiss_pending_quote_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_quote_selection = None;
+        TextSelection::clear(window, cx);
+        cx.notify();
+    }
+
+    /// 移除 Composer 的引用芯片（Esc / 关闭按钮），返回是否确实移除了。
+    fn clear_composer_quote(&mut self, session_id: &str) -> bool {
+        remove_quote_for_session(&mut self.composer_quote, session_id)
+    }
+
+    /// 消费 TextView 链接点击队列：下一次渲染时弹出确认框。
+    fn drain_link_clicks(&mut self) {
+        let clicks = {
+            let mut queue = self
+                .link_clicks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        for (_, url) in clicks {
+            self.link_confirm = Some(LinkConfirmState::new(&url));
+        }
+    }
+
     pub(super) fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_send = false;
         // 先记住本条消息来自哪个输入框：草稿会话发出首条消息后 `composer_state`
         // 会切到贴底 Composer，晚了就清错输入框。
         let composer = self.composer_state(cx);
-        let text = composer.read(cx).value().trim().to_string();
-        if text.is_empty() || self.engine.borrow().is_none() {
+        let raw_text = composer.read(cx).value().trim().to_string();
+        if raw_text.is_empty() || self.engine.borrow().is_none() {
             return;
         }
         // 第一条消息这一刻才把草稿会话写进库：左栏此时才需要它。
@@ -3119,6 +3231,12 @@ impl WorkbenchView {
             (self.active_session().cloned(), self.workspace_cwd())
         else {
             return;
+        };
+        // 引用芯片随本条消息一起发送：作为带来源的 Markdown 引用块拼进提示词。
+        let pending_quote = take_quote_for_session(&mut self.composer_quote, &session.id);
+        let text = match &pending_quote {
+            Some(chip) => chip.prompt_text(&raw_text),
+            None => raw_text,
         };
         // 运行中按 Enter 不再丢弃：与 Kettu 一样入队（排队卡片扇出，本轮结束后
         // 自动发送），附件芯片跟着这条消息一起排队，不会被下一条消息串走。
@@ -3153,9 +3271,12 @@ impl WorkbenchView {
         let files = std::mem::take(&mut self.attached_files);
         let images = std::mem::take(&mut self.attached_images);
         if !self.dispatch_prompt(&session, workspace, text, &files, &images, cx) {
-            // 引擎没接上：保持原行为，不吞输入也不丢附件。
+            // 引擎没接上：保持原行为，不吞输入也不丢附件 / 引用芯片。
             self.attached_files = files;
             self.attached_images = images;
+            if let Some(chip) = pending_quote {
+                self.composer_quote = Some((session.id.clone(), chip));
+            }
             return;
         }
         composer.update(cx, |state, cx| state.set_value("", window, cx));
@@ -5143,6 +5264,208 @@ impl WorkbenchView {
         Some(banner)
     }
 
+    /// 「打开外部链接？」确认框：展示真实 URL（截断，悬停显示完整），确认后才打开。
+    fn render_link_confirm(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = self.link_confirm.clone()?;
+        let theme = cx.theme();
+        let background = theme.background;
+        let border = theme.border;
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let danger = theme.danger;
+        let success = theme.success;
+        let openable = state.is_openable();
+        let hover_full = state.hover_full();
+        let display = state.display().to_string();
+        let raw = state.raw().to_string();
+        let open_url = state.url().map(str::to_string);
+        let feedback = state.feedback();
+        let weak_url = weak.clone();
+        let url_row = div()
+            .id("wb-link-confirm-url")
+            .w_full()
+            .min_w_0()
+            .truncate()
+            .rounded(px(7.))
+            .bg(theme.muted.alpha(0.35))
+            .px(px(10.))
+            .py(px(7.))
+            .text_size(px(12.))
+            .text_color(if openable { foreground } else { danger })
+            .on_hover(move |hovered, _, cx| {
+                let hovered = *hovered;
+                let _ = weak_url.update(cx, |view, cx| {
+                    if let Some(state) = view.link_confirm.as_mut() {
+                        if state.hover_full() != hovered {
+                            state.set_hover_full(hovered);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .child(display);
+        let hover_block = hover_full.then(|| {
+            let mut broken = String::with_capacity(raw.len() + 16);
+            for ch in raw.chars() {
+                broken.push(ch);
+                if matches!(ch, '/' | '?' | '&' | '=' | '#' | '_' | '-' | '.') {
+                    broken.push('\u{200B}');
+                }
+            }
+            probe(
+                div()
+                    .id("wb-link-confirm-full")
+                    .w_full()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(theme.muted.alpha(0.25))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .text_size(px(11.))
+                    .text_color(foreground)
+                    .child(broken),
+                "wb-link-confirm-full",
+            )
+        });
+        let weak_copy = weak.clone();
+        let copy_raw = raw.clone();
+        let copy = probe(
+            Button::new("wb-link-confirm-copy")
+                .ghost()
+                .small()
+                .label("复制链接")
+                .disabled(!openable)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_raw.clone()));
+                    let _ = weak_copy.update(cx, |view, cx| {
+                        if let Some(state) = view.link_confirm.as_mut() {
+                            state.mark_copied();
+                            cx.notify();
+                        }
+                    });
+                }),
+            "wb-link-confirm-copy",
+        );
+        let weak_cancel = weak.clone();
+        let cancel = probe(
+            Button::new("wb-link-confirm-cancel")
+                .ghost()
+                .small()
+                .label("取消")
+                .on_click(move |_, _, cx| {
+                    let _ = weak_cancel.update(cx, |view, cx| {
+                        view.link_confirm = None;
+                        cx.notify();
+                    });
+                }),
+            "wb-link-confirm-cancel",
+        );
+        let weak_open = weak.clone();
+        let open = open_url.map(|url| {
+            probe(
+                Button::new("wb-link-confirm-open")
+                    .primary()
+                    .small()
+                    .label("打开")
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                        let _ = weak_open.update(cx, |view, cx| {
+                            view.link_confirm = None;
+                            cx.notify();
+                        });
+                    }),
+                "wb-link-confirm-open",
+            )
+        });
+        let mut card = v_flex()
+            .id("wb-link-confirm")
+            .occlude()
+            .w(px(440.))
+            .max_w(px(520.))
+            .gap(px(10.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(border)
+            .bg(background)
+            .p(px(16.))
+            .shadow(vec![box_shadow(0., 12., 32., 0., black().opacity(0.22))])
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_semibold()
+                    .text_color(foreground)
+                    .child("打开外部链接？"),
+            )
+            .child(url_row);
+        if let Some(hover_block) = hover_block {
+            card = card.child(hover_block);
+        }
+        if !openable {
+            card = card.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(danger)
+                    .child("仅支持打开 http / https 链接，已阻止该地址。"),
+            );
+        } else if let Some(feedback) = feedback {
+            card = card.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(success)
+                    .child(feedback.to_string()),
+            );
+        } else {
+            card = card.child(div().text_size(px(11.)).text_color(muted).child(
+                if state.is_truncated() {
+                    "将在系统默认浏览器中打开。悬停地址可查看完整链接。"
+                } else {
+                    "将在系统默认浏览器中打开。"
+                },
+            ));
+        }
+        let mut actions = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(copy)
+            .child(div().flex_1());
+        actions = match open {
+            Some(open) => actions.child(cancel).child(open),
+            None => actions.child(cancel),
+        };
+        card = card.child(actions);
+        let card = probe(card, "wb-link-confirm");
+        let weak_scrim = weak.clone();
+        Some(
+            div()
+                .id("wb-link-confirm-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(black().opacity(0.28))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_scrim.update(cx, |view, cx| {
+                        view.link_confirm = None;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(card),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_main_body(
         &mut self,
         weak: &WeakEntity<Self>,
@@ -5237,7 +5560,7 @@ impl WorkbenchView {
                 ))
         } else {
             self.sync_find_results(cx);
-            let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
+            let transcript = self.render_transcript(weak, &session_id, &workspace_path, window, cx);
             let approvals = self.render_approvals(weak, &session_id, cx);
             let plan = self.render_plan(&session_id, cx);
             let find_bar = self.render_find_bar(weak, window, cx);
@@ -5415,11 +5738,13 @@ impl WorkbenchView {
     }
 
     /// 对话流：贴底滚动 + 用户消息 / 助手正文 / 工具卡 / 提示。
+    #[allow(clippy::too_many_arguments)]
     fn render_transcript(
         &mut self,
         weak: &WeakEntity<Self>,
         session_id: &str,
         workspace_path: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = palette_from_app(cx);
@@ -5462,6 +5787,13 @@ impl WorkbenchView {
             results: &self.find_results,
             cursor: self.find_cursor,
         });
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let now = Instant::now();
+        let pending_pill = self.pending_quote_selection.as_ref().and_then(|pending| {
+            (pending.session_id == session_id)
+                .then(|| QuoteChip::new(&pending.text, pending.role))
+                .flatten()
+        });
         let Some(chat) = self.chats.get_mut(session_id) else {
             return div().flex_1().min_h_0().into_any_element();
         };
@@ -5480,24 +5812,180 @@ impl WorkbenchView {
         } else {
             chat.last_offset = offset;
         }
+        if at_bottom {
+            chat.acknowledge_latest();
+        }
+        // 「跳到最新」：滚离底部超过阈值时出现，贴底时收起；有限淡入 / 上浮，
+        // reduce_motion 下瞬切且不再调度帧。
+        let away = !chat.stick && scrolled_away_from_bottom(offset, max);
+        chat.jump_presence.set_open(away, now, reduce_motion);
+        if chat.jump_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let jump_visible = chat.jump_presence.is_mounted(now);
+        let jump_progress = chat.jump_presence.progress(now);
+        let unseen = chat.unseen;
 
         let mut rows: Vec<AnyElement> = Vec::with_capacity(chat.blocks.len());
         for (index, block) in chat.blocks.iter().enumerate() {
             rows.push(render_block(
                 weak,
+                session_id,
                 index,
                 block,
                 &palette,
                 &self.delegations,
+                &self.link_clicks,
                 find_overlay.as_ref(),
                 cx,
             ));
         }
+        let scroll = chat.scroll.clone();
+        let theme = cx.theme();
+        let theme_border = theme.border;
+        let theme_background = theme.background;
+        let theme_foreground = theme.foreground;
+        let theme_primary = theme.primary;
+        let theme_muted = theme.muted;
+        let jump_button = jump_visible.then(|| {
+            let weak_jump = weak.clone();
+            let session = session_id.to_string();
+            let opacity = crate::motion::presence_opacity(jump_progress);
+            let rise = crate::motion::presence_offset(jump_progress);
+            probe(
+                div()
+                    .id("wb-jump-latest")
+                    .absolute()
+                    .bottom(px(14.) - rise)
+                    .right(px(22.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(theme_border.alpha(0.7))
+                    .bg(theme_background.alpha(0.94))
+                    .px(px(11.))
+                    .py(px(5.))
+                    .cursor_pointer()
+                    .opacity(opacity)
+                    .hover(move |style| style.bg(theme_muted.alpha(0.9)))
+                    .on_click(move |_, _, cx| {
+                        let session = session.clone();
+                        let _ = weak_jump.update(cx, |view, cx| {
+                            if let Some(chat) = view.chats.get_mut(&session) {
+                                chat.stick = true;
+                                chat.unseen = false;
+                                chat.scroll.scroll_to_bottom();
+                                chat.last_offset = -f32::from(chat.scroll.max_offset().y);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        Icon::new(IconName::ArrowDown)
+                            .with_size(px(12.))
+                            .text_color(theme_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme_foreground)
+                            .child("跳到最新"),
+                    )
+                    .when(unseen, move |this| {
+                        this.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(div().size(px(6.)).rounded_full().bg(theme_primary))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(theme_primary)
+                                        .child("新消息"),
+                                ),
+                        )
+                    }),
+                "wb-jump-latest",
+            )
+            .into_any_element()
+        });
+        let selection_pill = pending_pill.map(|chip| {
+            let label = format!("引用 · {}", chip.source().label());
+            let preview = chip.preview(72);
+            let weak_apply = weak.clone();
+            let weak_cancel = weak.clone();
+            let session = session_id.to_string();
+            probe(
+                div()
+                    .absolute()
+                    .top(px(10.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        h_flex()
+                            .id("wb-quote-selection")
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(999.))
+                            .border_1()
+                            .border_color(theme_border.alpha(0.7))
+                            .bg(theme_background.alpha(0.96))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .child(
+                                Icon::new(IconName::MessageCircleReply)
+                                    .with_size(px(12.))
+                                    .text_color(theme_primary),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(320.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme_foreground)
+                                    .child(format!("{label} · {preview}")),
+                            )
+                            .child(probe(
+                                Button::new("wb-quote-selection-apply")
+                                    .primary()
+                                    .xsmall()
+                                    .label("引用到输入框")
+                                    .on_click(move |_, window, cx| {
+                                        let session = session.clone();
+                                        let _ = weak_apply.update(cx, |view, cx| {
+                                            view.quote_pending_selection(&session, window, cx);
+                                        });
+                                    }),
+                                "wb-quote-selection-apply",
+                            ))
+                            .child(probe(
+                                Button::new("wb-quote-selection-cancel")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("取消")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_cancel.update(cx, |view, cx| {
+                                            view.dismiss_pending_quote_selection(window, cx);
+                                        });
+                                    }),
+                                "wb-quote-selection-cancel",
+                            )),
+                    ),
+                "wb-quote-selection",
+            )
+            .into_any_element()
+        });
+        let weak_clear = weak.clone();
+        let session_clear = session_id.to_string();
+
         // 双层结构：外层是硬边界（固定剩余高度、裁切一切溢出、挂滚动条），
         // 内层才是滚动流。`relative` + 外层 `overflow_hidden`/`min_h_0` 是硬
         // 约束；内层 `absolute().inset_0()` 让它只跟随视口、不再参与父级内容
         // 测量，`overflow_y_scroll` 才有真实的滚动行程。
-        let scroll = chat.scroll.clone();
         probe(
             v_flex().id(SharedString::from(format!(
                 "wb-transcript-shell-{session_id}"
@@ -5526,8 +6014,30 @@ impl WorkbenchView {
             .gap(px(10.))
             .overflow_y_scroll()
             .track_scroll(&scroll)
+            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                let weak = weak_clear.clone();
+                let session = session_clear.clone();
+                window.defer(cx, move |window, cx| {
+                    let selected = TextSelection::selected_text(window, cx);
+                    if !selected.trim().is_empty() {
+                        return;
+                    }
+                    let _ = weak.update(cx, |view, cx| {
+                        if view
+                            .pending_quote_selection
+                            .as_ref()
+                            .is_some_and(|pending| pending.session_id == session)
+                        {
+                            view.clear_pending_quote_selection(&session);
+                            cx.notify();
+                        }
+                    });
+                });
+            })
             .children(rows),
         )
+        .when_some(jump_button, |this, button| this.child(button))
+        .when_some(selection_pill, |this, pill| this.child(pill))
         .into_any_element()
     }
 
@@ -6490,6 +7000,69 @@ impl WorkbenchView {
         // 新建对话页底栏：附件、模型 / 模式、圆形发送。
 
         let attachment_chips = self.render_attachment_chips(weak, border, hover, subtitle);
+        let quote_chip = quote_for_session(&self.composer_quote, session_id).map(|chip| {
+            let label = format!("引用 · {}", chip.source().label());
+            let preview = chip.preview(96);
+            let weak_remove = weak.clone();
+            let session = session_id.to_string();
+            probe(
+                h_flex()
+                    .id("wb-composer-quote")
+                    .w_full()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded(px(6.))
+                    .border_l_2()
+                    .border_color(primary.alpha(0.75))
+                    .bg(primary.alpha(0.07))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.))
+                            .text_color(primary)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(subtitle)
+                            .child(preview),
+                    )
+                    .child(probe(
+                        div()
+                            .id("wb-composer-quote-remove")
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .on_click(move |_, _, cx| {
+                                let session = session.clone();
+                                let _ = weak_remove.update(cx, |view, cx| {
+                                    if view.clear_composer_quote(&session) {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .child(
+                                Icon::new(IconName::X)
+                                    .with_size(px(10.))
+                                    .text_color(subtitle),
+                            ),
+                        "wb-composer-quote-remove",
+                    )),
+                "wb-composer-quote",
+            )
+            .into_any_element()
+        });
         let mention_popover = self.render_mention_popover(weak, &mention_candidates, &palette);
         let slash_popover = self.render_slash_popover(weak, &slash_candidates, &palette);
         let weak_keys = weak.clone();
@@ -6570,6 +7143,7 @@ impl WorkbenchView {
                     .py(px(8.))
                     .gap_1()
                     .when_some(attachment_chips, |this, chips| this.child(chips))
+                    .when_some(quote_chip, |this, chip| this.child(chip))
                     .child(input)
                     .child({
                         let effort_menu = (!efforts.is_empty()).then(|| {
@@ -7200,39 +7774,50 @@ fn should_notify_turn_finished(
 ///
 /// 折叠状态留在 [`ChatState`] 里（按块下标），这里只负责画和把点击转成一次
 /// `update`，所以流式重绘不会丢掉用户展开的那几张卡。
+#[allow(clippy::too_many_arguments)]
 fn render_block(
     weak: &WeakEntity<WorkbenchView>,
+    session_id: &str,
     index: usize,
     block: &Block,
     palette: &TokenPalette,
     delegations: &HashMap<String, DelegationCard>,
+    link_clicks: &Arc<Mutex<Vec<(String, String)>>>,
     find: Option<&FindOverlay<'_>>,
     cx: &mut Context<WorkbenchView>,
 ) -> AnyElement {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let mono = theme.mono_font_family.clone();
-    match block {
+    let element: AnyElement = match block {
         Block::User { text, .. } => {
             let copy_text = text.clone();
             let highlight = find.and_then(|overlay| overlay.highlight(index, FindField::UserText));
-            let body =
-                match highlight {
-                    Some(highlight) => div().text_size(px(13.)).line_height(px(20.)).child(
-                        highlighted_styled_text(
+            let body = match highlight {
+                Some(highlight) => {
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .child(highlighted_styled_text(
                             text,
                             &highlight,
                             theme.font_family.clone(),
                             theme.foreground,
                             theme.warning.alpha(0.30),
                             theme.warning.alpha(0.75),
-                        ),
-                    ),
-                    None => div()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .child(text.clone()),
-                };
+                        ))
+                }
+                None => div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .child(SelectableText::new(
+                        SharedString::from(format!(
+                            "wb-user-sel-{}-{session_id}-{index}",
+                            weak.entity_id().as_u64()
+                        )),
+                        text.clone(),
+                    )),
+            };
             let bubble = probe_dynamic(
                 v_flex()
                     .max_w(px(600.))
@@ -7375,10 +7960,43 @@ fn render_block(
                     .bg(theme.warning.alpha(tint));
             }
             if !assistant.text.is_empty() {
+                // 助手正文走 GPUI 的 TextView：Markdown 链接真实可点（经
+                // `on_link_click` 进确认框，绝不直接打开），正文与用户消息一样
+                // 参与窗口级文本选区，供「引用到输入框」读取真实选中文本。
+                let markdown_style = TextViewStyle::default()
+                    .with_foreground(palette.foreground)
+                    .with_muted_foreground(palette.muted)
+                    .with_link(palette.primary)
+                    .with_selection(palette.primary.alpha(0.26))
+                    .with_border(palette.border)
+                    .with_code_background(palette.surface.alpha(0.45))
+                    .with_dark(theme.mode.is_dark());
+                let clicks = link_clicks.clone();
+                let session = session_id.to_string();
                 column = column.child(
                     div()
                         .w_full()
-                        .child(render_markdown_readonly(&assistant.text, palette)),
+                        .text_size(px(14.))
+                        .line_height(relative(1.65))
+                        .child(
+                            TextView::markdown(
+                                SharedString::from(format!(
+                                    "wb-md-{}-{session_id}-{index}",
+                                    weak.entity_id().as_u64()
+                                )),
+                                assistant.text.clone(),
+                            )
+                            .w_full()
+                            .style(markdown_style)
+                            .selectable(true)
+                            .on_link_click(move |url, _, _, cx| {
+                                let url = url.to_string();
+                                if let Ok(mut queue) = clicks.lock() {
+                                    queue.push((session.clone(), url));
+                                }
+                                cx.refresh_windows();
+                            }),
+                        ),
                 );
             }
             if let Some(usage) = assistant.usage.as_ref() {
@@ -7595,7 +8213,54 @@ fn render_block(
                     .child(text.clone()),
             )
             .into_any_element(),
+    };
+    let role = match block {
+        Block::User { .. } => Some(MessageRole::User),
+        Block::Assistant(_) => Some(MessageRole::Assistant),
+        _ => None,
+    };
+    match role {
+        Some(role) => with_selection_capture(element, weak, session_id, index, role),
+        None => element,
     }
+}
+
+/// 给消息块挂上鼠标松开捕获：下一帧读取窗口级选区，暂存为待引用文本。
+///
+/// `window.defer` 让回调在本次鼠标派发结束后运行，确保 TextView / SelectableText
+/// 已经写完选区快照；空选区（普通点击、打开链接）不覆盖已有暂存。
+fn with_selection_capture(
+    element: AnyElement,
+    weak: &WeakEntity<WorkbenchView>,
+    session_id: &str,
+    index: usize,
+    role: MessageRole,
+) -> AnyElement {
+    let weak = weak.clone();
+    let session = session_id.to_string();
+    div()
+        .id(SharedString::from(format!(
+            "wb-select-{}-{session_id}-{index}",
+            weak.entity_id().as_u64()
+        )))
+        .w_full()
+        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+            let weak = weak.clone();
+            let session = session.clone();
+            window.defer(cx, move |window, cx| {
+                let text = TextSelection::selected_text(window, cx);
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                let _ = weak.update(cx, |view, cx| {
+                    view.set_pending_quote_selection(&session, role, &text);
+                    cx.notify();
+                });
+            });
+        })
+        .child(element)
+        .into_any_element()
 }
 
 /// 把一段文本按查找命中切成 `StyledText` 的高亮 run（未命中部分保持原样式）。
@@ -8830,7 +9495,16 @@ impl WorkbenchView {
                     cx.notify();
                     true
                 } else {
-                    false
+                    let session = self.active_session.clone();
+                    if session
+                        .as_deref()
+                        .is_some_and(|session| self.clear_composer_quote(session))
+                    {
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
             "up" => {
@@ -8889,6 +9563,7 @@ impl Render for WorkbenchView {
             self.terminal_drag_origin = None;
             self.context_panel_drag_origin = None;
         }
+        self.drain_link_clicks();
 
         // 首页（空会话草稿）不显示会话顶栏与终端条：Kettu 的起始页是一整块主区。
         // 会话有内容后两者自动回来，不额外存开关状态。紧凑窗格始终保留顶栏，
@@ -8899,6 +9574,7 @@ impl Render for WorkbenchView {
         let body = self.render_main_body(&weak, window, cx);
         let drawer = (!home_active).then(|| self.render_terminal_drawer(&weak, cx));
         let undo_banner = self.render_undo_banner(cx);
+        let link_confirm = self.render_link_confirm(&weak, cx);
 
         probe(v_flex().id("wb-root"), "wb-root")
             .relative()
@@ -8919,6 +9595,7 @@ impl Render for WorkbenchView {
             )
             .when_some(drawer, |this, drawer| this.child(drawer))
             .when_some(undo_banner, |this, banner| this.child(banner))
+            .when_some(link_confirm, |this, dialog| this.child(dialog))
     }
 }
 
@@ -9228,6 +9905,7 @@ mod tests {
 mod layout_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+    use super::selection_quote::MessageRole as QuoteRole;
     use super::{
         choice_current, is_full_access_look, next_mode, AttachedFile, QueuedPrompt, SessionOptions,
         TerminalTab, WorkbenchSidebar, WorkbenchView, DELETE_UNDO_WINDOW, HEADER_HEIGHT,
@@ -14649,6 +15327,318 @@ mod layout_tests {
         assert!(
             cx.debug_bounds("wb-find-marker-1").is_none(),
             "关闭后助手块查找标记一并移除"
+        );
+    }
+
+    /// 构造一个静态会话（blocked store，不碰数据库与引擎），供交互 UI 测试使用。
+    fn static_session_view<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &tempfile::TempDir,
+        title: &str,
+        chat: ChatState,
+    ) -> (Entity<WorkbenchView>, &'a mut VisualTestContext, String) {
+        cx.update(gpui_kit::init);
+        let mut config = AppConfig::default();
+        config.appearance.reduce_motion = true;
+        let app_state =
+            cx.update(|cx| cx.new(|_| AppState::new(blocked_config_store(dir.path()), config)));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        let workspace_root = dir.path().join("interaction-workspace");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("interaction", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", title);
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (view, cx, session_id)
+    }
+
+    #[gpui_kit::test]
+    fn jump_to_latest_floats_when_scrolled_away_and_returns_to_bottom(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut chat = ChatState::new();
+        for index in 0..40 {
+            chat.blocks.push(Block::User {
+                text: format!("第 {index} 条消息"),
+                message_id: None,
+            });
+        }
+        chat.loaded = true;
+        let (view, cx, session_id) = static_session_view(cx, &dir, "跳转测试", chat);
+        let transcript = cx.debug_bounds("wb-transcript").expect("wb-transcript");
+        assert!(
+            cx.debug_bounds("wb-jump-latest").is_none(),
+            "贴底时不显示跳到最新"
+        );
+
+        cx.simulate_event(ScrollEvent {
+            position: point(transcript.center().x, transcript.center().y),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(240.0))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let jump = cx
+            .debug_bounds("wb-jump-latest")
+            .expect("滚离底部后应显示跳到最新按钮");
+        assert!(
+            !view.read_with(cx, |view, _| view.chats[&session_id].stick),
+            "向上滚动应暂停贴底"
+        );
+
+        view.update(cx, |view, cx| {
+            view.chats
+                .get_mut(&session_id)
+                .expect("会话")
+                .delta(false, "滚走后的新消息");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.chats[&session_id].unseen),
+            "滚离底部时新内容应标记新消息"
+        );
+        assert!(
+            cx.debug_bounds("wb-jump-latest").is_some(),
+            "新消息到达后按钮仍在"
+        );
+
+        cx.simulate_click(jump.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (offset, max) = scroll_state(cx, &view, &session_id);
+        assert!(
+            max > px(0.0) && (max + offset).abs() <= px(4.0),
+            "点击跳到最新后应回到底部：offset {offset} / max {max}"
+        );
+        view.read_with(cx, |view, _| {
+            let chat = &view.chats[&session_id];
+            assert!(chat.stick, "点击后恢复贴底");
+            assert!(!chat.unseen, "点击后清掉新消息指示");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn selection_quote_pill_adds_chip_and_esc_removes_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut chat = ChatState::new();
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: "这是助手回复里的真实原文".to_string(),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+            message_id: None,
+        }));
+        chat.loaded = true;
+        let (view, cx, session_id) = static_session_view(cx, &dir, "引用测试", chat);
+
+        view.update(cx, |view, cx| {
+            view.set_pending_quote_selection(
+                &session_id,
+                QuoteRole::Assistant,
+                "  这是助手回复里的真实原文  ",
+            );
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds("wb-quote-selection")
+            .expect("选中消息文本后应出现待引用条");
+        let apply = cx
+            .debug_bounds("wb-quote-selection-apply")
+            .expect("待引用条应有引用按钮");
+        cx.simulate_click(apply.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let chip = view
+            .read_with(cx, |view, _| view.composer_quote.clone())
+            .expect("点击引用后应生成芯片");
+        assert_eq!(chip.0, session_id);
+        assert_eq!(chip.1.text(), "这是助手回复里的真实原文");
+        assert!(
+            cx.debug_bounds("wb-quote-selection").is_none(),
+            "引用后待引用条应收起"
+        );
+        assert!(
+            cx.debug_bounds("wb-composer-quote").is_some(),
+            "Composer 输入框上方应显示可移除的引用芯片"
+        );
+
+        let cleared = view.update(cx, |view, cx| view.handle_composer_key("escape", cx));
+        assert!(cleared, "Esc 应清除引用芯片");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(cx, |view, _| view.composer_quote.is_none()));
+        assert!(cx.debug_bounds("wb-composer-quote").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn sending_with_quote_chip_injects_context_and_clears_chip(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("quote-send");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("quote-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+
+        // 第一条让会话进入 Running；第二条走排队路径，验证真实引用上下文随消息发送。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.home_composer.update(cx, |state, cx| {
+                    state.set_value("第一条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer_quote = Some((
+                    session_id.clone(),
+                    super::selection_quote::QuoteChip::new("助手原话", QuoteRole::Assistant)
+                        .expect("芯片"),
+                ));
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("请解释这段".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        let (queued, chip) = view.read_with(cx, |view, _| {
+            (
+                view.queued
+                    .get(&session_id)
+                    .and_then(|queue| queue.front())
+                    .map(|prompt| prompt.text.clone()),
+                view.composer_quote.clone(),
+            )
+        });
+        let queued = queued.expect("引用消息应入队");
+        assert!(
+            queued.contains("> 引用自助手消息："),
+            "应带来源标注：{queued}"
+        );
+        assert!(queued.contains("> 助手原话"));
+        assert!(queued.ends_with("\n\n请解释这段"));
+        assert!(chip.is_none(), "发送成功后应清空引用芯片");
+    }
+
+    #[gpui_kit::test]
+    fn link_click_opens_confirm_dialog_and_esc_cancels(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut chat = ChatState::new();
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: "参考 [示例](https://example.com/path)".to_string(),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+            message_id: None,
+        }));
+        chat.loaded = true;
+        let (view, cx, session_id) = static_session_view(cx, &dir, "链接测试", chat);
+
+        let long_url = format!("https://example.com/{}", "a".repeat(120));
+        view.update(cx, |view, cx| {
+            view.link_clicks
+                .lock()
+                .expect("链接队列")
+                .push((session_id.clone(), long_url.clone()));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds("wb-link-confirm")
+            .expect("点击链接后应弹出确认框");
+        cx.debug_bounds("wb-link-confirm-open")
+            .expect("http(s) 链接应提供打开按钮");
+        cx.debug_bounds("wb-link-confirm-copy")
+            .expect("确认框应提供复制链接");
+        assert!(view.read_with(cx, |view, _| {
+            view.link_confirm
+                .as_ref()
+                .is_some_and(|state| state.url() == Some(long_url.as_str()) && state.is_truncated())
+        }));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.link_confirm.is_none()),
+            "Esc 应关闭确认框"
+        );
+        assert!(cx.debug_bounds("wb-link-confirm").is_none());
+
+        view.update(cx, |view, cx| {
+            view.link_clicks
+                .lock()
+                .expect("链接队列")
+                .push((session_id.clone(), "javascript:alert(1)".to_string()));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.debug_bounds("wb-link-confirm")
+            .expect("不支持的协议也给出说明");
+        assert!(
+            cx.debug_bounds("wb-link-confirm-open").is_none(),
+            "不支持的协议不提供打开按钮"
         );
     }
 }
