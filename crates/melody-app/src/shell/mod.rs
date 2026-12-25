@@ -4338,7 +4338,8 @@ fn read_artifacts_snapshot(config_root: &Path, active_workspace_id: Option<&str>
 /// 读取工作台 SQLite 的会话看板快照。
 ///
 /// 只读查询（不跑 migrate）；工作台数据库还没创建时返回空看板，读取失败时
-/// 返回中文错误状态，不伪造会话。状态优先取工作台内存里的实时状态。
+/// 返回中文错误状态，不伪造会话。已归档会话不进看板（与侧栏活动树同一口径），
+/// 状态优先取工作台内存里的实时状态。
 fn read_session_board_snapshot(
     config_root: &Path,
     live_statuses: &HashMap<String, agents_db::SessionStatus>,
@@ -4358,8 +4359,14 @@ fn read_session_board_snapshot(
             // migrate 会和引擎线程的 open_db 并发抢写锁。
             let db = agents_db::Db::open(&path)?;
             let workspaces = agents_db::WorkspaceRepo::new(db.clone()).list(0, 500)?;
-            let sessions = agents_db::SessionRepo::new(db).list(0, 500)?;
-            Ok((workspaces, sessions))
+            // 与侧栏活动树同一口径：按工作区只取未归档会话，归档会话不占看板
+            // 条目、也不计入截断判断（归属工作区由外键保证，不会漏掉会话）。
+            let sessions = agents_db::SessionRepo::new(db);
+            let mut active = Vec::new();
+            for workspace in &workspaces {
+                active.extend(sessions.list_by_workspace_active(&workspace.id, 0, 500)?);
+            }
+            Ok((workspaces, active))
         })();
     match result {
         Ok((workspaces, sessions)) => {
@@ -5607,6 +5614,67 @@ mod tests {
         let hidden: std::collections::HashSet<String> = ["s-1".to_string()].into_iter().collect();
         let filtered = read_session_board_snapshot(dir.path(), &live, &hidden);
         assert!(filtered.sessions.is_empty(), "待删会话不得出现在总览看板");
+        Ok(())
+    }
+
+    #[test]
+    fn session_board_snapshot_excludes_archived_sessions_and_keeps_cap_honest(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let workbench_dir = dir.path().join("workbench");
+        std::fs::create_dir_all(&workbench_dir)?;
+        let db = agents_db::Db::open(&workbench_dir.join("workbench.db"))?;
+        db.migrate()?;
+        let mut workspace = agents_db::Workspace::new("melody", "/tmp/melody");
+        workspace.id = "ws-1".to_string();
+        agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        let repo = agents_db::SessionRepo::new(db);
+
+        for index in 0..SESSION_BOARD_MAX_ENTRIES as i64 {
+            let mut active =
+                agents_db::Session::new("ws-1", "claude-code", format!("活动 {index}"));
+            active.id = format!("active-{index:02}");
+            active.updated_at = 1_000_000 + index;
+            repo.insert(&active)?;
+        }
+        // 归档会话更新时间更晚：若未排除，会挤进看板并触发截断。
+        for index in 0..5 {
+            let mut archived =
+                agents_db::Session::new("ws-1", "claude-code", format!("归档 {index}"));
+            archived.id = format!("archived-{index}");
+            archived.updated_at = 2_000_000 + index;
+            repo.insert(&archived)?;
+            assert!(repo.set_archived(&archived.id, true)?);
+        }
+
+        let empty = std::collections::HashSet::new();
+        let snapshot =
+            read_session_board_snapshot(dir.path(), &std::collections::HashMap::new(), &empty);
+        assert!(snapshot.error.is_none());
+        assert_eq!(
+            snapshot.sessions.len(),
+            SESSION_BOARD_MAX_ENTRIES,
+            "归档会话不得占看板条目"
+        );
+        assert!(!snapshot.truncated, "归档会话不得触发看板截断");
+        assert!(
+            snapshot
+                .sessions
+                .iter()
+                .all(|session| !session.session_id.starts_with("archived-")),
+            "归档会话不得出现在总览看板"
+        );
+        assert_eq!(snapshot.sessions[0].session_id, "active-49");
+        let counts = board_status_counts(&snapshot.sessions);
+        assert_eq!(counts.total, SESSION_BOARD_MAX_ENTRIES, "计数不含归档会话");
+
+        // 恢复归档后回到看板，并如实反映超过上限的截断。
+        assert!(repo.set_archived("archived-0", false)?);
+        let restored =
+            read_session_board_snapshot(dir.path(), &std::collections::HashMap::new(), &empty);
+        assert_eq!(restored.sessions.len(), SESSION_BOARD_MAX_ENTRIES);
+        assert_eq!(restored.sessions[0].session_id, "archived-0");
+        assert!(restored.truncated, "活动会话超过上限时如实标记截断");
         Ok(())
     }
 
