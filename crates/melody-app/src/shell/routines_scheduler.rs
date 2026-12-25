@@ -44,9 +44,9 @@ pub fn plan_tick(list: &RoutineList, now_ms: i64, tick: u32) -> RoutineTickPlan 
 /// 一次性任务成功后会停用，不会在下一个 tick 重复触发。`launch` 返回 `false` 时
 /// 追加一条失败记录（保留启用状态，便于下一次重试）。
 ///
-/// 错过 2 次及以上计划的到期任务只补跑一次，历史里记为 `catch-up`；成功或失败都会
-/// 用本次 `now_ms` 作为起点，下一次运行时间随 `now_ms` 重新计算（每个任务每 tick
-/// 最多一次补跑）。
+/// 错过 2 次及以上计划的到期任务只补跑一次，历史里记为 `catch-up`；成功时以本次
+/// `now_ms` 作为 `last_run_ms`，下一次运行随 `now_ms` 重新计算；失败不推进
+/// `last_run_ms`，下一 tick 仍记为补跑重试（每个任务每 tick 最多一次补跑）。
 pub fn record_launched(
     list: &mut RoutineList,
     due: &[Routine],

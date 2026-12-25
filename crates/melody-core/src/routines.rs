@@ -152,7 +152,8 @@ pub fn format_timezone_offset(offset_minutes: Option<i32>) -> String {
     format!("UTC{sign}{:02}:{:02}", absolute / 60, absolute % 60)
 }
 
-/// 解析显式 UTC 偏移：`UTC`、`UTC+08:00`、`+08:00`、`-0530`、`Z` 等；缺省方向或越界返回 `None`。
+/// 解析显式 UTC 偏移：`UTC`、`UTC+08:00`、`+8`、`+08:00`、`-0530`、`Z` 等（`HH:MM` / `HHMM`，
+/// 也接受仅小时）；缺省方向或越界返回 `None`。
 pub fn parse_timezone_offset(input: &str) -> Option<i32> {
     let mut text = input.trim();
     if text.eq_ignore_ascii_case("UTC") || text.eq_ignore_ascii_case("GMT") || text == "Z" {
@@ -177,8 +178,11 @@ pub fn parse_timezone_offset(input: &str) -> Option<i32> {
         (hours, minutes)
     } else if rest.len() == 4 && rest.bytes().all(|byte| byte.is_ascii_digit()) {
         (&rest[..2], &rest[2..])
+    } else if !rest.is_empty() && rest.len() <= 2 && rest.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        (rest, "00")
     } else {
-        (rest, "0")
+        return None;
     };
     if hours.is_empty() || hours.len() > 2 || !hours.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -1914,6 +1918,13 @@ mod tests {
         assert_eq!(parse_timezone_offset("UTC"), Some(0));
         assert_eq!(parse_timezone_offset("Z"), Some(0));
         assert_eq!(parse_timezone_offset("UTC+08:00"), Some(480));
+        assert_eq!(parse_timezone_offset("UTC+8"), Some(480));
+        assert_eq!(
+            parse_timezone_offset("+8"),
+            Some(480),
+            "仅小时按整点小时解析"
+        );
+        assert_eq!(parse_timezone_offset("-5"), Some(-300));
         assert_eq!(parse_timezone_offset("+05:45"), Some(345));
         assert_eq!(parse_timezone_offset("-0530"), Some(-330));
         assert_eq!(parse_timezone_offset("+14:00"), Some(840));
