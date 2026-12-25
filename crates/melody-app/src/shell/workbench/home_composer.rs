@@ -506,10 +506,16 @@ impl WorkbenchView {
             })
             .child(Icon::new(IconName::ArrowUp).size_3().text_color(send_fg));
         let send_menu = self.render_send_menu(weak, SendOrigin::Home, window, cx);
+        let weak_leave = weak.clone();
         let send = probe(
             div()
+                .id("wb-composer-send-home-slot")
                 .flex_shrink_0()
                 .relative()
+                .on_hover(move |hovered, _, cx| {
+                    let _ =
+                        weak_leave.update(cx, |view, cx| view.set_send_button_hover(*hovered, cx));
+                })
                 .child(send_button)
                 .when_some(send_menu, |this, menu| this.child(menu)),
             "wb-composer-send-round",

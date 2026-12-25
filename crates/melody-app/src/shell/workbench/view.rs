@@ -435,6 +435,8 @@ pub(crate) struct WorkbenchView {
     send_menu_presence: crate::motion::PresenceTransition,
     /// 菜单打开时再次按发送键：这一次点击只用来收起菜单，不得发送。
     send_click_suppressed: bool,
+    /// 发送键当前是否悬停：只有真正的悬停离开才取消阈值前的长按计时。
+    send_button_hovered: bool,
 }
 
 /// 一段刚选中的消息文本（带来源会话与角色）。
@@ -1419,6 +1421,7 @@ impl WorkbenchView {
                 crate::motion::DURATION_XS,
             ),
             send_click_suppressed: false,
+            send_button_hovered: false,
         };
         view.adopt_startup_workspaces();
         if let Some(store) = view.store.as_ref() {
@@ -3495,12 +3498,21 @@ impl WorkbenchView {
                 && images.is_empty()
                 && !self.pending_steer.contains_key(&session.id);
             if can_steer {
-                // 0 表示直接插话，没有对应的本地排队项可摘。
-                self.pending_steer.insert(session.id.clone(), 0);
-                self.send_engine(EngineCmd::SteerPrompt {
-                    session_id: session.id.clone(),
-                    text,
-                });
+                // 复用既有排队引导路径：先入队拿到真实 id，再交给 `steer_queued`。
+                // `Delivered/Queued` 会摘掉队列项，`NotRunning` / 错误则保留它，
+                // 走既有空闲派发或等回合结束，不会像无 id 直接插话那样丢文本。
+                let id = self.next_queue_id();
+                self.queued
+                    .entry(session.id.clone())
+                    .or_default()
+                    .push_back(QueuedPrompt {
+                        id,
+                        text,
+                        files: Vec::new(),
+                        images: Vec::new(),
+                    });
+                self.persist_queued(&session.id);
+                self.steer_queued(&session.id, id, cx);
                 composer.update(cx, |state, cx| state.set_value("", window, cx));
                 cx.notify();
                 return;
@@ -3623,13 +3635,28 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 指针在阈值前离开 / 松开在按钮外：取消计时，不算点击。
+    /// 跟踪发送键的悬停进出：只有从悬停中真正离开才取消阈值前的长按计时，
+    /// 忽略首次布局 / 鼠标按下时附带的无悬停通知。
+    pub(super) fn set_send_button_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        let left = self.send_button_hovered && !hovered;
+        self.send_button_hovered = hovered;
+        if left {
+            self.cancel_send_hold_out(cx);
+        }
+    }
+
+    /// 指针在阈值前离开发送键 / 松开在按钮外：取消计时，不算点击。
     pub(super) fn cancel_send_hold_out(&mut self, cx: &mut Context<Self>) {
         if self.send_hold.is_pressing() {
             self.send_hold.cancel_press();
             self.send_hold_seq = self.send_hold_seq.wrapping_add(1);
             cx.notify();
         }
+    }
+
+    /// 发送菜单外部按下：关闭菜单（不触发发送）。
+    pub(super) fn cancel_send_hold_on_outside_press(&mut self, cx: &mut Context<Self>) {
+        self.cancel_send_menu(cx);
     }
 
     /// 发送键点击：菜单打开时只吞掉这次点击；否则保持既有 `send_prompt` 行为。
@@ -3954,9 +3981,13 @@ impl WorkbenchView {
             )
             .into_any_element()
         };
+        let weak_out = weak.clone();
         let menu = v_flex()
             .id("wb-send-menu")
             .occlude()
+            .on_mouse_down_out(move |_, _, cx| {
+                let _ = weak_out.update(cx, |view, cx| view.cancel_send_hold_on_outside_press(cx));
+            })
             .absolute()
             .bottom(px(38.) - rise)
             .right_0()
@@ -7771,27 +7802,36 @@ impl WorkbenchView {
             let weak_down = weak.clone();
             let weak_up = weak.clone();
             let weak_out = weak.clone();
+            let weak_leave = weak.clone();
             let weak_click = weak.clone();
+            let button = Button::new("wb-composer-send")
+                .primary()
+                .small()
+                .label("发送")
+                .icon(Icon::new(gpui_kit::assets::IconName::ArrowUp).size_3())
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_down.update(cx, |view, cx| {
+                        view.begin_send_hold(SendOrigin::Main, cx);
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_up.update(cx, |view, cx| view.release_send_hold(cx));
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_out.update(cx, |view, cx| view.cancel_send_hold_out(cx));
+                })
+                .on_click(move |_, window, cx| {
+                    let _ = weak_click.update(cx, |view, cx| view.on_send_click(window, cx));
+                });
             probe(
-                Button::new("wb-composer-send")
-                    .primary()
-                    .small()
-                    .label("发送")
-                    .icon(Icon::new(gpui_kit::assets::IconName::ArrowUp).size_3())
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let _ = weak_down.update(cx, |view, cx| {
-                            view.begin_send_hold(SendOrigin::Main, cx);
-                        });
+                div()
+                    .id("wb-composer-send-slot")
+                    .flex_shrink_0()
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = weak_leave
+                            .update(cx, |view, cx| view.set_send_button_hover(*hovered, cx));
                     })
-                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                        let _ = weak_up.update(cx, |view, cx| view.release_send_hold(cx));
-                    })
-                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                        let _ = weak_out.update(cx, |view, cx| view.cancel_send_hold_out(cx));
-                    })
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_click.update(cx, |view, cx| view.on_send_click(window, cx));
-                    }),
+                    .child(button),
                 "wb-composer-send",
             )
         };
@@ -17023,6 +17063,14 @@ mod layout_tests {
             Some(SessionStatus::Running)
         );
 
+        // 让引擎对首条消息的状态事件先落地，避免人工切回空闲后被迟到的状态重绘打断长按。
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
         // 2. 空闲时按住发送键：450ms 到点才弹菜单，松手不发送。
         view.update(cx, |view, cx| {
             view.statuses
@@ -17032,6 +17080,8 @@ mod layout_tests {
         });
         set_composer(cx, "排队消息");
         let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
         cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -17136,6 +17186,8 @@ mod layout_tests {
         let send = cx
             .debug_bounds("wb-composer-send")
             .expect("运行中有内容时仍应提供发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
         cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
         cx.executor()
             .advance_clock(hold_ms + std::time::Duration::from_millis(20));
@@ -17159,13 +17211,112 @@ mod layout_tests {
             })),
             "运行中立即发送应下发 SteerPrompt"
         );
-        assert_eq!(
-            view.read_with(cx, |view, _| view.pending_steer.get(&session_id).copied()),
-            Some(0),
-            "应记录在途插话"
-        );
         assert_eq!(composer_text(cx), "");
         assert_eq!(user_count(cx, &session_id), 3, "插话不新增幻影用户消息");
+        let steer_id = view
+            .read_with(cx, |view, _| view.pending_steer.get(&session_id).copied())
+            .expect("应记录在途插话");
+        assert!(steer_id > 0, "直接插话应复用真实排队 id，便于失败回退");
+        view.read_with(cx, |view, _| {
+            let queued = view.queued.get(&session_id).expect("插话期间保留队列项");
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].id, steer_id);
+            assert_eq!(queued[0].text, "立即插话");
+        });
+
+        // 4b. NotRunning：队列项保留并按既有规则在空闲时回退派发，文本不丢。
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Idle);
+            view.chats.get_mut(&session_id).expect("会话").status = SessionStatus::Idle;
+            cx.notify();
+        });
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::SteerOutcome {
+                    session_id: sid.clone(),
+                    outcome: Some(SteerResult::NotRunning),
+                    error: None,
+                }],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            queued_len(cx, &session_id),
+            0,
+            "NotRunning 后队列项应被回退派发"
+        );
+        assert_eq!(user_count(cx, &session_id), 4, "回退派发应把用户消息发出去");
+        assert!(
+            view.read_with(cx, |view, _| {
+                view.chats[&session_id]
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::User { text, .. } if text == "立即插话"))
+            }),
+            "NotRunning 回退应把插话文本以普通用户消息派发"
+        );
+
+        // 4c. 错误结果：不静默丢弃，队列项保留并如实提示失败原因。
+        set_composer(cx, "错误插话");
+        let send = cx
+            .debug_bounds("wb-composer-send")
+            .expect("运行中有内容时仍应提供发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let menu_now = cx.debug_bounds("wb-send-menu-now").expect("立即发送项");
+        cx.simulate_click(menu_now.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let error_steer_id = view
+            .read_with(cx, |view, _| view.pending_steer.get(&session_id).copied())
+            .expect("错误路径前应有在途插话");
+        assert!(error_steer_id > steer_id);
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::SteerOutcome {
+                    session_id: sid,
+                    outcome: None,
+                    error: Some("boom".to_string()),
+                }],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(!view.pending_steer.contains_key(&session_id));
+            let texts: Vec<&str> = view
+                .queued
+                .get(&session_id)
+                .map(|queue| queue.iter().map(|prompt| prompt.text.as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(texts, vec!["错误插话"], "错误结果应保留排队项，不丢文本");
+            assert!(
+                view.chats[&session_id].blocks.iter().any(|block| matches!(
+                    block,
+                    Block::Notice { text } if text.contains("插话失败：boom")
+                )),
+                "错误结果应留下如实提示"
+            );
+        });
     }
 
     /// 首页输入卡同样支持长按菜单：空闲选「排队」进入既有队列并在首页展示诚实卡片。
@@ -17249,5 +17400,150 @@ mod layout_tests {
             "首页也应如实展示排队卡片"
         );
         assert!(cx.debug_bounds("wb-queue-resume").is_some());
+    }
+
+    /// 发送菜单：外部按下关闭菜单；按住期间指针离开发送键会取消计时，不弹菜单。
+    #[gpui_kit::test]
+    fn send_menu_dismisses_on_outside_press_and_cancels_hold_on_leave(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let mut app_config = AppConfig::default();
+        app_config.appearance.reduce_motion = true;
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, app_config)));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let session_id = view.update(cx, |view, cx| {
+            let workspace = view
+                .store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("工作区");
+            let session = view
+                .store
+                .as_ref()
+                .expect("store")
+                .create_session(&workspace.id)
+                .expect("会话");
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("outline-dismiss-test-agent".to_string())
+            });
+            view.active_workspace = Some(workspace.id.clone());
+            view.active_session = Some(session.id.clone());
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.push_user("已有消息".to_string());
+            chat.status = SessionStatus::Idle;
+            view.chats.insert(session.id.clone(), chat);
+            view.statuses
+                .insert(session.id.clone(), SessionStatus::Idle);
+            view.queued_loaded.insert(session.id.clone());
+            cx.notify();
+            session.id
+        });
+        cx.run_until_parked();
+        let hold_ms = super::outline::HOLD_MS;
+        let user_count = |cx: &mut VisualTestContext, session_id: &str| -> usize {
+            view.read_with(cx, |view, _| {
+                view.chats[session_id]
+                    .blocks
+                    .iter()
+                    .filter(|block| matches!(block, Block::User { .. }))
+                    .count()
+            })
+        };
+
+        // 1. 外部按下关闭菜单：输入、队列与消息都保持原样。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("保持输入".to_string(), window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-send-menu").is_some(), "长按应打开菜单");
+        cx.simulate_mouse_up(send.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-send-menu").is_some(), "松手不关菜单");
+        let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
+        let outside = point(transcript.center().x, transcript.top() + px(120.));
+        cx.simulate_click(outside, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "外部按下应关闭发送菜单"
+        );
+        view.read_with(cx, |view, cx| {
+            assert!(!view.send_hold.is_menu_open());
+            assert_eq!(view.composer.read(cx).value(), "保持输入");
+            assert!(view
+                .queued
+                .get(&session_id)
+                .is_none_or(|queue| queue.is_empty()));
+        });
+        assert_eq!(user_count(cx, &session_id), 1, "外部点击不得发送消息");
+
+        // 2. 按住期间指针离开发送键：计时取消，超过 450ms 也不弹菜单、不发送。
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, _| view.send_hold.is_pressing()),
+            "按下后应进入计时态"
+        );
+        let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
+        let away = point(transcript.center().x, transcript.top() + px(120.));
+        cx.simulate_mouse_move(away, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            !view.read_with(cx, |view, _| view.send_hold.is_pressing()),
+            "指针离开发送键应取消长按计时"
+        );
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "离开发送键后不得弹出菜单"
+        );
+        cx.simulate_mouse_up(away, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).value(), "保持输入");
+        });
+        assert_eq!(user_count(cx, &session_id), 1, "离开后松手不得发送");
     }
 }
