@@ -32,6 +32,7 @@ mod mcp_probe;
 mod menus;
 mod motion;
 mod plugins;
+mod search_dialog;
 mod services;
 mod settings;
 mod shell;

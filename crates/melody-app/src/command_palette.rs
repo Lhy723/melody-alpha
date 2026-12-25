@@ -121,6 +121,8 @@ pub enum CommandId {
     OpenWorkbench,
     /// 在当前工作区新建一个工作台会话。
     NewWorkbenchSession,
+    /// 打开全局消息搜索弹窗。
+    OpenSearchMessages,
     /// 打开「总览」页。
     OpenOverview,
     /// 打开「产物」页。
@@ -189,6 +191,7 @@ impl CommandId {
             Self::OpenSettingsReset => "open-settings-reset".to_string(),
             Self::OpenWorkbench => "open-workbench".to_string(),
             Self::NewWorkbenchSession => "new-workbench-session".to_string(),
+            Self::OpenSearchMessages => "open-search-messages".to_string(),
             Self::OpenOverview => "open-overview".to_string(),
             Self::OpenArtifacts => "open-artifacts".to_string(),
             Self::OpenRoutines => "open-routines".to_string(),
@@ -255,7 +258,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 32] = [
+pub static COMMANDS: [CommandItem; 33] = [
     CommandItem {
         id: CommandId::OpenWorkbench,
         title: Cow::Borrowed("工作台"),
@@ -278,6 +281,16 @@ pub static COMMANDS: [CommandItem; 32] = [
         category: CommandCategory::Navigation,
         keywords: &["workbench", "session", "工作台", "会话", "新建"],
         shortcut: Some("new-workbench-session"),
+    },
+    CommandItem {
+        id: CommandId::OpenSearchMessages,
+        title: Cow::Borrowed("搜索消息"),
+        subtitle: Cow::Borrowed("在所有会话的消息正文中全文检索"),
+        category: CommandCategory::Navigation,
+        keywords: &[
+            "search", "messages", "find", "搜索", "消息", "全文", "检索", "查找",
+        ],
+        shortcut: Some("open-message-search"),
     },
     CommandItem {
         id: CommandId::OpenOverview,
@@ -1411,6 +1424,7 @@ mod tests {
             CommandId::OpenPluginHub,
             CommandId::OpenWorkbench,
             CommandId::NewWorkbenchSession,
+            CommandId::OpenSearchMessages,
             CommandId::OpenOverview,
             CommandId::OpenArtifacts,
             CommandId::OpenRoutines,
@@ -1431,7 +1445,24 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 32);
+        assert_eq!(COMMANDS.len(), 33);
+    }
+
+    #[test]
+    fn search_messages_command_is_searchable_and_has_shortcut() {
+        let command = &COMMANDS[index_of(CommandId::OpenSearchMessages)];
+        assert_eq!(command.title, "搜索消息");
+        assert_eq!(command.category, CommandCategory::Navigation);
+        assert_eq!(command.shortcut, Some("open-message-search"));
+        assert!(command.shortcut_hint().is_some());
+        assert_eq!(
+            filter_commands("搜索消息", &COMMANDS).first().copied(),
+            Some(index_of(CommandId::OpenSearchMessages))
+        );
+        assert!(filter_commands("全文检索", &COMMANDS)
+            .contains(&index_of(CommandId::OpenSearchMessages)));
+        assert!(filter_commands("messages", &COMMANDS)
+            .contains(&index_of(CommandId::OpenSearchMessages)));
     }
 
     #[test]
