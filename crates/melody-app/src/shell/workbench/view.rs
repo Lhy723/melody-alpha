@@ -159,6 +159,18 @@ impl TerminalTab {
     }
 }
 
+/// 右栏「终端」页用的一行终端状态快照。
+pub(super) struct PanelTerminal {
+    /// 终端在工作台终端列表里的下标。
+    pub index: usize,
+    /// 标签标题。
+    pub title: String,
+    /// PTY 是否仍在运行。
+    pub running: bool,
+    /// 是否为当前激活终端。
+    pub active: bool,
+}
+
 /// 原生工作台根视图。
 pub(crate) struct WorkbenchView {
     pub(super) app_state: Entity<AppState>,
@@ -2800,6 +2812,49 @@ impl WorkbenchView {
         if let Some(handle) = self.engine.borrow_mut().take() {
             handle.shutdown_all();
         }
+    }
+
+    /// 右栏「终端」页的终端快照（顺序与底部终端标签一致）。
+    pub(super) fn panel_terminals(&self) -> Vec<PanelTerminal> {
+        self.terminals
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| PanelTerminal {
+                index,
+                title: tab.title.clone(),
+                running: tab.is_running(),
+                active: index == self.active_terminal,
+            })
+            .collect()
+    }
+
+    /// 右栏「终端」页点击某行：切换激活终端并展开底部抽屉。
+    pub(super) fn panel_activate_terminal(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.terminals.len() {
+            return;
+        }
+        self.active_terminal = index;
+        let mut settings = self.app_state.read(cx).workbench().clone();
+        if !settings.terminal_open {
+            settings.terminal_open = true;
+            self.app_state
+                .update(cx, |state, cx| state.set_workbench(settings, cx));
+        }
+        if let Some(tab) = self.terminals.get(index) {
+            window.focus(&tab.focus, cx);
+        }
+        self.ensure_pump(cx);
+        cx.notify();
+    }
+
+    /// 右栏「终端」页触发新建终端。
+    pub(super) fn panel_new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_terminal(window, cx);
     }
 
     /// 新建一个终端并展开抽屉；工作目录优先取当前工作区。
@@ -7886,14 +7941,16 @@ mod layout_tests {
 
     use super::{
         choice_current, is_full_access_look, next_mode, AttachedFile, QueuedPrompt, SessionOptions,
-        WorkbenchSidebar, WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
+        TerminalTab, WorkbenchSidebar, WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::routines_scheduler;
     use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
+    use crate::shell::workbench::context_panel::ContextTab;
     use crate::shell::workbench::handoff;
     use crate::shell::workbench::home::{HomeMode, HOME_GREETING};
     use crate::shell::workbench::store::{workbench_db_path, WorkspaceNode};
+    use crate::terminal_surface::TerminalPane;
     use agents_db::{Message, MessageRepo, MessageRole, Session, SessionStatus, Workspace};
     use gpui_kit::{
         point, px, size, AppContext as _, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent,
@@ -7906,7 +7963,7 @@ mod layout_tests {
         AgentAcpState, AgentDistribution, AgentSummary, EngineCmd, EngineEvent, GitOutcome, RpcId,
         SessionChoice,
     };
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::path::Path;
     use std::rc::Rc;
     use std::time::Instant;
@@ -12187,6 +12244,162 @@ mod layout_tests {
         assert!(
             diff.bottom() <= card.bottom(),
             "diff 不应溢出审批卡：{diff:?} / {card:?}"
+        );
+    }
+
+    /// 右栏新增的产物 / 看板 / 终端分页：真实扫描、快速切换会话、终端列表与展开抽屉。
+    #[gpui_kit::test]
+    fn context_panel_artifacts_board_and_terminal_tabs_work(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("src")).expect("工作区目录");
+        std::fs::write(root.join("README.md"), "hello").expect("写 README");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").expect("写 main");
+        let workspace = Workspace::new("ws", root.to_string_lossy().to_string());
+        let workspace_id = workspace.id.clone();
+        let mut current = Session::new(&workspace_id, "workbench", "当前会话");
+        current.updated_at = 200;
+        let current_id = current.id.clone();
+        let mut other = Session::new(&workspace_id, "workbench", "另一个会话");
+        other.updated_at = 100;
+        let other_id = other.id.clone();
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![current, other],
+            }];
+            view.active_workspace = Some(workspace_id.clone());
+            view.active_session = Some(current_id.clone());
+            view.open_context_tab(ContextTab::Files, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 1) 「产物」页：点分页切过去，等真实扫描结果渲成文件行，点击在「代码」页打开。
+        let artifacts_tab = cx
+            .debug_bounds("wb-context-tab-artifacts")
+            .expect("应渲染产物分页");
+        cx.simulate_click(artifacts_tab.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.context_panel.tab
+                == ContextTab::Artifacts),
+            "点击产物分页应切换当前分页"
+        );
+        let mut scanned = false;
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| {
+                !view.context_panel.artifacts_loading && !view.context_panel.artifacts.is_empty()
+            }) {
+                scanned = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(scanned, "产物页应完成真实工作区扫描");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.context_panel.artifacts.len()),
+            2
+        );
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let artifact = cx
+            .debug_bounds("wb-context-artifact-0")
+            .expect("应渲染产物文件行");
+        cx.simulate_click(artifact.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, _| view.context_panel.tab == ContextTab::Code),
+            "点击产物应在代码页打开文件"
+        );
+
+        // 2) 「看板」页：列出会话与实时状态，点击快速切换当前会话。
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let board_tab = cx
+            .debug_bounds("wb-context-tab-board")
+            .expect("应渲染看板分页");
+        cx.simulate_click(board_tab.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(cx, |view, _| view.context_panel.tab == ContextTab::Board));
+        let other_row = cx
+            .debug_bounds("wb-context-board-row-1")
+            .expect("看板应列出其他会话");
+        cx.simulate_click(other_row.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.active_session.clone()),
+            Some(other_id.clone()),
+            "点击看板行应快速切换会话"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.active_workspace.clone()),
+            Some(workspace_id.clone())
+        );
+
+        // 3) 「终端」页：列出已有终端，点击行切换激活终端并展开底部抽屉。
+        view.update(cx, |view, cx| {
+            for (id, title) in [(1usize, "终端 1"), (2, "终端 2")] {
+                view.terminals.push(TerminalTab {
+                    id,
+                    title: title.to_string(),
+                    pane: Rc::new(RefCell::new(TerminalPane::new(80, 24))),
+                    pty: Rc::new(RefCell::new(None)),
+                    focus: cx.focus_handle(),
+                    selection: Rc::new(RefCell::new(None)),
+                    resize_request: Rc::new(RefCell::new(None)),
+                });
+            }
+            view.active_terminal = 0;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let terminal_tab = cx
+            .debug_bounds("wb-context-tab-terminal")
+            .expect("应渲染终端分页");
+        cx.simulate_click(terminal_tab.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(cx, |view, _| view.context_panel.tab == ContextTab::Terminal));
+        assert!(
+            cx.debug_bounds("wb-context-terminal-new").is_some(),
+            "终端页应有新建终端入口"
+        );
+        let second = cx
+            .debug_bounds("wb-context-terminal-row-1")
+            .expect("终端页应列出已有终端");
+        cx.simulate_click(second.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.active_terminal), 1);
+        assert!(
+            view.read_with(cx, |view, cx| {
+                view.app_state.read(cx).workbench().terminal_open
+            }),
+            "点击终端行应展开底部终端抽屉"
         );
     }
 }

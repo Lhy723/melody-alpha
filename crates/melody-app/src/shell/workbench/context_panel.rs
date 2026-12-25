@@ -1,7 +1,8 @@
-//! 右栏上下文面板：`文件 | 代码 | Git` 三个紧凑分页 + Worktree 区块。
+//! 右栏上下文面板：`文件 | 代码 | Git | 产物 | 看板 | 终端` 六个紧凑分页 + Worktree 区块。
 //!
 //! 纯原生 GPUI：只用主题语义色与单色矢量图标。数据全部通过引擎的异步
-//! `WorkspaceCmd` / `GitCmd` 读写，UI 线程只做状态归并与渲染；耗时 IO 在
+//! `WorkspaceCmd` / `GitCmd`、工作台内存态（会话 / 终端）与后台线程里的真实
+//! 工作区扫描得到，UI 线程只做状态归并与渲染；耗时 IO 在后台执行器 /
 //! `melody-engine` 的 `spawn_blocking` 里跑。
 
 use std::{
@@ -9,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use agents_db::SessionStatus;
 use gpui::{StyledText, TextRun};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -25,12 +27,17 @@ use melody_engine::{
     GitStatusView, GitWorktreeView, WorkspaceCmd,
 };
 
-use super::view::{icon_action, WorkbenchView};
+use super::store::WorkspaceNode;
+use super::view::{icon_action, probe_dynamic, WorkbenchView};
 use crate::plugins::renderer::{palette_from_app, TokenPalette};
 use crate::plugins::widgets::code_view::{
     highlight_line, keyword_set, token_color, HighlightState,
 };
 use crate::plugins::widgets::mono_font;
+use crate::shell::pages::{
+    format_bytes, scan_workspace_artifacts, session_status_label, ArtifactEntry,
+    ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
+};
 
 /// 右栏顶条高度。
 const PANEL_TABS_HEIGHT: f32 = 32.0;
@@ -48,6 +55,12 @@ pub(super) enum ContextTab {
     Code,
     /// Git 状态 / 提交 / Worktree。
     Git,
+    /// 最近修改的工作区文件（真实扫描）。
+    Artifacts,
+    /// 会话看板：实时状态 + 快速切换。
+    Board,
+    /// 终端列表：切换 / 新建 / 展开底部抽屉。
+    Terminal,
 }
 
 impl ContextTab {
@@ -56,10 +69,32 @@ impl ContextTab {
             Self::Files => "文件",
             Self::Code => "代码",
             Self::Git => "Git",
+            Self::Artifacts => "产物",
+            Self::Board => "看板",
+            Self::Terminal => "终端",
         }
     }
 
-    const ALL: [Self; 3] = [Self::Files, Self::Code, Self::Git];
+    /// 稳定的探针 / 动画 id 片段。
+    fn key(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Code => "code",
+            Self::Git => "git",
+            Self::Artifacts => "artifacts",
+            Self::Board => "board",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    const ALL: [Self; 6] = [
+        Self::Files,
+        Self::Code,
+        Self::Git,
+        Self::Artifacts,
+        Self::Board,
+        Self::Terminal,
+    ];
 }
 
 /// 一个打开的文件标签。
@@ -278,6 +313,20 @@ pub(super) struct ContextPanel {
     pub pending_name_commit: bool,
     /// 提交说明回车提交。
     pub pending_git_commit: bool,
+    /// 「产物」页最近一次真实扫描到的文件（按修改时间倒序）。
+    pub artifacts: Vec<ArtifactEntry>,
+    /// 产物扫描对应的根 / 正在扫描中的根（按它去重与丢弃过期结果）。
+    pub artifacts_root: Option<PathBuf>,
+    /// 产物扫描代次：手动刷新时旧结果即使根相同也丢弃。
+    pub artifacts_seq: u64,
+    /// 产物扫描是否在后台进行。
+    pub artifacts_loading: bool,
+    /// 产物扫描是否被上限截断。
+    pub artifacts_truncated: bool,
+    /// 产物扫描失败原因。
+    pub artifacts_error: Option<String>,
+    /// 分页切换代次：换页时给分页指示条与内容区换动画 id（有限入场，不重播）。
+    pub tab_seq: u64,
     /// 输入实体订阅（保活，输入时触发重绘）。
     pub _subscriptions: Vec<Subscription>,
 }
@@ -386,6 +435,13 @@ impl ContextPanel {
             initialized: false,
             pending_name_commit: false,
             pending_git_commit: false,
+            artifacts: Vec::new(),
+            artifacts_root: None,
+            artifacts_seq: 0,
+            artifacts_loading: false,
+            artifacts_truncated: false,
+            artifacts_error: None,
+            tab_seq: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -416,6 +472,12 @@ impl ContextPanel {
         self.editor_target = None;
         self.git_root = None;
         self.initialized = false;
+        self.artifacts.clear();
+        self.artifacts_root = None;
+        self.artifacts_seq = self.artifacts_seq.wrapping_add(1);
+        self.artifacts_loading = false;
+        self.artifacts_truncated = false;
+        self.artifacts_error = None;
         self.root = Some(root.to_path_buf());
     }
 }
@@ -467,6 +529,110 @@ fn language_for(path: &Path) -> Option<&'static str> {
     })
 }
 
+/// 「产物」页的一行展示数据：文件名 + 所在目录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArtifactRow {
+    relative: String,
+    name: String,
+    folder: Option<String>,
+    size_bytes: u64,
+}
+
+/// 把扫描结果拆成文件行（顺序沿用扫描结果：最近修改在前）。
+fn artifact_rows(entries: &[ArtifactEntry]) -> Vec<ArtifactRow> {
+    entries
+        .iter()
+        .map(|entry| {
+            let relative = entry.relative_path.replace('\\', "/");
+            let (folder, name) = match relative.rsplit_once('/') {
+                Some((folder, name)) if !folder.is_empty() => {
+                    (Some(folder.to_string()), name.to_string())
+                }
+                _ => (None, relative.clone()),
+            };
+            ArtifactRow {
+                relative,
+                name,
+                folder,
+                size_bytes: entry.size_bytes,
+            }
+        })
+        .collect()
+}
+
+/// 「看板」页的一行：跨工作区的真实会话 + 实时状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoardRow {
+    workspace_id: String,
+    workspace_name: String,
+    session_id: String,
+    title: String,
+    status: SessionStatus,
+    active: bool,
+}
+
+/// 把工作区树与实时状态拍平成看板行：按最后活动倒序，排除委托子会话，截断到 `cap`。
+fn collect_board_rows(
+    nodes: &[WorkspaceNode],
+    statuses: &HashMap<String, SessionStatus>,
+    active_session: Option<&str>,
+    cap: usize,
+) -> Vec<BoardRow> {
+    let mut rows: Vec<(i64, BoardRow)> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.sessions
+                .iter()
+                .filter(|session| session.parent_session_id.is_none())
+                .map(|session| {
+                    let title = session.title.trim();
+                    (
+                        session.updated_at,
+                        BoardRow {
+                            workspace_id: node.workspace.id.clone(),
+                            workspace_name: node.workspace.name.clone(),
+                            session_id: session.id.clone(),
+                            title: if title.is_empty() {
+                                "未命名会话".to_string()
+                            } else {
+                                title.to_string()
+                            },
+                            status: statuses.get(&session.id).copied().unwrap_or(session.status),
+                            active: active_session == Some(session.id.as_str()),
+                        },
+                    )
+                })
+        })
+        .collect();
+    rows.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.session_id.cmp(&left.1.session_id))
+    });
+    rows.truncate(cap);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// 会话状态色（与侧栏圆点同一套语义色）。
+fn session_status_color(status: SessionStatus, palette: &TokenPalette) -> Hsla {
+    match status {
+        SessionStatus::Idle => palette.muted,
+        SessionStatus::Running => palette.accent,
+        SessionStatus::WaitingApproval => palette.warning,
+        SessionStatus::Error => palette.danger,
+    }
+}
+
+/// 终端运行态文案。
+fn terminal_state_label(running: bool) -> &'static str {
+    if running {
+        "运行中"
+    } else {
+        "已退出"
+    }
+}
+
 impl WorkbenchView {
     /// 面板是否展开。
     pub(super) fn context_panel_open(&self) -> bool {
@@ -488,9 +654,9 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 打开某一页（文件树 / 代码 / Git），展开面板并按需加载。
+    /// 打开某一页（文件树 / 代码 / Git / 产物 / 看板 / 终端），展开面板并按需加载。
     pub(super) fn open_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
-        self.context_panel.tab = tab;
+        self.apply_context_tab(tab);
         if !self.context_panel_open {
             self.context_panel_open = true;
             self.app_state.update(cx, |state, cx| {
@@ -500,6 +666,75 @@ impl WorkbenchView {
             });
         }
         self.ensure_context_panel_loaded(cx);
+        cx.notify();
+    }
+
+    /// 点选分页：切页时推进动画代次，进入「产物」页按需触发真实扫描。
+    fn switch_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
+        self.apply_context_tab(tab);
+        cx.notify();
+    }
+
+    /// 记下当前分页；换页才推进动画代次，并让「产物」页按需扫描。
+    fn apply_context_tab(&mut self, tab: ContextTab) {
+        if self.context_panel.tab != tab {
+            self.context_panel.tab = tab;
+            self.context_panel.tab_seq = self.context_panel.tab_seq.wrapping_add(1);
+        }
+    }
+
+    /// 「产物」页：按工作区根去重，后台扫描当前工作区最近修改的文件。
+    fn ensure_artifacts_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = panel_root(self) else {
+            return;
+        };
+        if self.context_panel.artifacts_root.as_deref() == Some(root.as_path()) {
+            return;
+        }
+        self.scan_artifacts(cx);
+    }
+
+    /// 后台扫描当前工作区最近修改的文件；结果到达时校验根未切换，过期结果直接丢弃。
+    fn scan_artifacts(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = panel_root(self) else {
+            return;
+        };
+        self.context_panel.artifacts_root = Some(root.clone());
+        self.context_panel.artifacts_seq = self.context_panel.artifacts_seq.wrapping_add(1);
+        let seq = self.context_panel.artifacts_seq;
+        self.context_panel.artifacts.clear();
+        self.context_panel.artifacts_loading = true;
+        self.context_panel.artifacts_truncated = false;
+        self.context_panel.artifacts_error = None;
+        cx.spawn(async move |this, cx| {
+            let scan_root = root.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { scan_workspace_artifacts(&scan_root, ARTIFACTS_MAX_ENTRIES) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.context_panel.artifacts_root.as_deref() != Some(root.as_path())
+                    || view.context_panel.artifacts_seq != seq
+                {
+                    return;
+                }
+                view.context_panel.artifacts_loading = false;
+                match result {
+                    Ok((entries, truncated)) => {
+                        view.context_panel.artifacts = entries;
+                        view.context_panel.artifacts_truncated = truncated;
+                        view.context_panel.artifacts_error = None;
+                    }
+                    Err(error) => {
+                        view.context_panel.artifacts.clear();
+                        view.context_panel.artifacts_truncated = false;
+                        view.context_panel.artifacts_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -885,37 +1120,79 @@ impl WorkbenchView {
             }
         }
         let width = self.context_panel_width(cx);
-        let body = match self.context_panel.tab {
+        let active_tab = self.context_panel.tab;
+        if active_tab == ContextTab::Artifacts {
+            self.ensure_artifacts_loaded(cx);
+        }
+        let motion_enabled = !self.app_state.read(cx).reduce_motion() && self.window_active;
+        let tab_seq = self.context_panel.tab_seq;
+        let body = match active_tab {
             ContextTab::Files => self.render_files_tab(weak, &root, &palette, cx),
             ContextTab::Code => self.render_code_tab(weak, window, &root, &palette),
             ContextTab::Git => self.render_git_tab(weak, &root, window, &palette, cx),
+            ContextTab::Artifacts => self.render_artifacts_tab(weak, &root, &palette),
+            ContextTab::Board => self.render_board_tab(weak, &palette),
+            ContextTab::Terminal => self.render_terminal_tab(weak, &palette, cx),
+        };
+        let body_box = div().flex_1().min_h_0().w_full().child(body);
+        let body_box = if motion_enabled {
+            body_box
+                .with_animation(
+                    crate::motion::transition_id("wb-context-body", active_tab.key(), tab_seq),
+                    Animation::new(crate::motion::DURATION_STANDARD)
+                        .with_easing(crate::motion::ease_out),
+                    |this, delta| {
+                        this.opacity(crate::motion::enter_opacity(delta))
+                            .pt(crate::motion::enter_offset(delta))
+                    },
+                )
+                .into_any_element()
+        } else {
+            body_box.into_any_element()
         };
         let tabs = ContextTab::ALL.into_iter().map(|tab| {
-            let active = self.context_panel.tab == tab;
+            let active = active_tab == tab;
             let weak = weak.clone();
-            div()
-                .id(("wb-context-tab", tab as usize))
-                .h_full()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .text_xs()
-                .cursor_pointer()
-                .when(active, |el| {
-                    el.text_color(palette.foreground)
-                        .border_b_1()
-                        .border_color(palette.primary)
-                })
-                .when(!active, |el| el.text_color(palette.muted.alpha(0.8)))
-                .hover(|style| style.text_color(palette.foreground))
-                .child(tab.label())
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.context_panel.tab = tab;
-                        cx.notify();
-                    });
-                })
-                .into_any_element()
+            let key = tab.key();
+            let mut tab_el = probe_dynamic(
+                div()
+                    .id(("wb-context-tab", tab as usize))
+                    .relative()
+                    .h_full()
+                    .flex_shrink_0()
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(active, |el| el.text_color(palette.foreground))
+                    .when(!active, |el| el.text_color(palette.muted.alpha(0.8)))
+                    .hover(move |style| {
+                        style
+                            .text_color(palette.foreground)
+                            .bg(palette.muted.alpha(0.12))
+                    })
+                    .child(tab.label())
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.switch_context_tab(tab, cx));
+                    }),
+                move || format!("wb-context-tab-{key}"),
+            );
+            if active {
+                tab_el = tab_el.child(crate::motion::animated_fade_overlay(
+                    crate::motion::transition_id("wb-context-tab-active", key, tab_seq),
+                    motion_enabled,
+                    div()
+                        .absolute()
+                        .left(px(4.))
+                        .right(px(4.))
+                        .bottom(px(0.))
+                        .h(px(1.5))
+                        .rounded(px(1.))
+                        .bg(palette.primary),
+                ));
+            }
+            tab_el.into_any_element()
         });
         let close = {
             let weak = weak.clone();
@@ -945,7 +1222,7 @@ impl WorkbenchView {
             .border_l_1()
             .border_color(palette.border.alpha(0.35))
             .child(head)
-            .child(div().flex_1().min_h_0().w_full().child(body))
+            .child(body_box)
             .into_any_element();
         self.drain_panel_commands();
         element
@@ -1852,6 +2129,475 @@ impl WorkbenchView {
     }
 
     /// Worktree 区块：列表 + 新建表单 + 删除。
+    /// 「产物」页：真实扫描到的最近修改文件，点击在「代码」页打开。
+    fn render_artifacts_tab(
+        &self,
+        weak: &WeakEntity<Self>,
+        root: &Path,
+        palette: &TokenPalette,
+    ) -> AnyElement {
+        let rows = artifact_rows(&self.context_panel.artifacts);
+        let loading = self.context_panel.artifacts_loading;
+        let truncated = self.context_panel.artifacts_truncated;
+        let error = self.context_panel.artifacts_error.clone();
+        let weak_refresh = weak.clone();
+        let refresh = probe_dynamic(
+            icon_action(
+                "wb-context-artifacts-refresh",
+                IconName::RefreshCw,
+                palette.muted,
+            ),
+            || "wb-context-artifacts-refresh".to_string(),
+        )
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let weak = weak_refresh.clone();
+            let _ = weak.update(cx, |view, cx| view.scan_artifacts(cx));
+        });
+        let summary = if loading {
+            "正在扫描工作区…".to_string()
+        } else if rows.is_empty() {
+            "最近修改".to_string()
+        } else {
+            format!("最近修改 · {} 个文件", rows.len())
+        };
+        let head = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap_1()
+            .px(px(8.))
+            .py(px(4.))
+            .items_center()
+            .border_b_1()
+            .border_color(palette.border.alpha(0.3))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.))
+                    .text_color(palette.muted)
+                    .child(summary),
+            )
+            .child(refresh);
+
+        let empty_hint: Option<AnyElement> = if loading {
+            Some(centered_hint("正在扫描工作区…", palette))
+        } else if let Some(error) = error {
+            Some(centered_hint(&error, palette))
+        } else if rows.is_empty() {
+            Some(centered_hint("工作区里还没有可展示的产物", palette))
+        } else {
+            None
+        };
+        let content = if let Some(hint) = empty_hint {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(hint)
+                .into_any_element()
+        } else {
+            div()
+                .id("wb-context-artifacts")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    let weak_row = weak.clone();
+                    let path = root.join(&row.relative);
+                    let ArtifactRow {
+                        name,
+                        folder,
+                        size_bytes,
+                        ..
+                    } = row;
+                    let size = format_bytes(size_bytes);
+                    probe_dynamic(
+                        h_flex()
+                            .id(("wb-context-artifact", index))
+                            .h(px(ROW_HEIGHT + 6.))
+                            .w_full()
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .items_center()
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(palette.muted.alpha(0.18)))
+                            .child(Icon::new(IconName::File).size_3().text_color(palette.muted))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(palette.foreground)
+                                            .child(name),
+                                    )
+                                    .when_some(folder, |el, folder| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .truncate()
+                                                .text_color(palette.muted.alpha(0.8))
+                                                .child(folder),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.))
+                                    .text_color(palette.muted.alpha(0.8))
+                                    .child(size),
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let path = path.clone();
+                                let _ = weak_row.update(cx, |view, cx| {
+                                    view.open_file_in_panel(path.clone(), cx);
+                                });
+                            }),
+                        move || format!("wb-context-artifact-{index}"),
+                    )
+                    .into_any_element()
+                }))
+                .into_any_element()
+        };
+        let footer = truncated.then(|| {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(8.))
+                .py(px(4.))
+                .text_size(px(10.))
+                .text_color(palette.muted.alpha(0.8))
+                .child(format!("仅展示最近修改的 {ARTIFACTS_MAX_ENTRIES} 个文件"))
+                .into_any_element()
+        });
+        v_flex()
+            .h_full()
+            .min_w_0()
+            .child(head)
+            .child(content)
+            .children(footer)
+            .into_any_element()
+    }
+
+    /// 「看板」页：跨工作区会话 + 实时状态，点击快速切换。
+    fn render_board_tab(&self, weak: &WeakEntity<Self>, palette: &TokenPalette) -> AnyElement {
+        let rows = collect_board_rows(
+            &self.nodes,
+            &self.statuses,
+            self.active_session.as_deref(),
+            SESSION_BOARD_MAX_ENTRIES,
+        );
+        let running = rows
+            .iter()
+            .filter(|row| row.status == SessionStatus::Running)
+            .count();
+        let waiting = rows
+            .iter()
+            .filter(|row| row.status == SessionStatus::WaitingApproval)
+            .count();
+        let summary = if rows.is_empty() {
+            "还没有会话".to_string()
+        } else if running == 0 && waiting == 0 {
+            format!("{} 个会话", rows.len())
+        } else {
+            format!(
+                "{} 个会话 · {} 运行中 · {} 等待审批",
+                rows.len(),
+                running,
+                waiting
+            )
+        };
+        let head = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.))
+            .py(px(4.))
+            .items_center()
+            .border_b_1()
+            .border_color(palette.border.alpha(0.3))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.))
+                    .text_color(palette.muted)
+                    .child(summary),
+            );
+        if rows.is_empty() {
+            return v_flex()
+                .h_full()
+                .min_w_0()
+                .child(head)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(centered_hint("还没有会话", palette)),
+                )
+                .into_any_element();
+        }
+        let list = div()
+            .id("wb-context-board")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .children(rows.into_iter().enumerate().map(|(index, row)| {
+                let BoardRow {
+                    workspace_id,
+                    workspace_name,
+                    session_id,
+                    title,
+                    status,
+                    active,
+                } = row;
+                let weak_row = weak.clone();
+                let click_workspace = workspace_id.clone();
+                let click_session = session_id.clone();
+                let status_color = session_status_color(status, palette);
+                probe_dynamic(
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "wb-context-board-row-{session_id}"
+                        )))
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .gap(px(6.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(active, |el| el.bg(palette.accent.alpha(0.12)))
+                        .hover(|style| style.bg(palette.muted.alpha(0.18)))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded(px(999.))
+                                .bg(status_color),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(palette.foreground)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .truncate()
+                                        .text_color(palette.muted.alpha(0.8))
+                                        .child(workspace_name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(status_color)
+                                .child(session_status_label(status)),
+                        )
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let workspace_id = click_workspace.clone();
+                            let session_id = click_session.clone();
+                            let _ = weak_row.update(cx, |view, cx| {
+                                view.select_session(&workspace_id, &session_id, cx);
+                            });
+                        }),
+                    move || format!("wb-context-board-row-{index}"),
+                )
+                .into_any_element()
+            }));
+        v_flex()
+            .h_full()
+            .min_w_0()
+            .child(head)
+            .child(list)
+            .into_any_element()
+    }
+
+    /// 「终端」页：列出工作台终端，点击切换并展开底部抽屉，支持新建 / 收起。
+    fn render_terminal_tab(
+        &self,
+        weak: &WeakEntity<Self>,
+        palette: &TokenPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let terminals = self.panel_terminals();
+        let drawer_open =
+            self.app_state.read(cx).workbench().terminal_open && !terminals.is_empty();
+        let weak_new = weak.clone();
+        let new_action = probe_dynamic(
+            icon_action("wb-context-terminal-new", IconName::Plus, palette.muted),
+            || "wb-context-terminal-new".to_string(),
+        )
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            let weak = weak_new.clone();
+            let _ = weak.update(cx, |view, cx| view.panel_new_terminal(window, cx));
+        });
+        let weak_toggle = weak.clone();
+        let toggle_icon = if drawer_open {
+            IconName::PanelBottomClose
+        } else {
+            IconName::PanelBottomOpen
+        };
+        let toggle_action = probe_dynamic(
+            icon_action("wb-context-terminal-toggle", toggle_icon, palette.muted),
+            || "wb-context-terminal-toggle".to_string(),
+        )
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            let weak = weak_toggle.clone();
+            let _ = weak.update(cx, |view, cx| view.toggle_terminal(window, cx));
+        });
+        let summary = if terminals.is_empty() {
+            "还没有终端".to_string()
+        } else {
+            format!("{} 个终端", terminals.len())
+        };
+        let head = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap_1()
+            .px(px(8.))
+            .py(px(4.))
+            .items_center()
+            .border_b_1()
+            .border_color(palette.border.alpha(0.3))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.))
+                    .text_color(palette.muted)
+                    .child(summary),
+            )
+            .child(toggle_action)
+            .child(new_action);
+        if terminals.is_empty() {
+            let weak_empty = weak.clone();
+            let empty_action = Button::new("wb-context-terminal-new-empty")
+                .xsmall()
+                .label("新建终端")
+                .icon(Icon::new(IconName::Plus).size_3())
+                .on_click(move |_, window, cx| {
+                    let weak = weak_empty.clone();
+                    let _ = weak.update(cx, |view, cx| view.panel_new_terminal(window, cx));
+                });
+            return v_flex()
+                .h_full()
+                .min_w_0()
+                .child(head)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted.alpha(0.7))
+                                .child("还没有终端"),
+                        )
+                        .child(empty_action),
+                )
+                .into_any_element();
+        }
+        let list = div()
+            .id("wb-context-terminals")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .children(terminals.into_iter().map(|tab| {
+                let weak_row = weak.clone();
+                let index = tab.index;
+                let running = tab.running;
+                let active = tab.active;
+                let title = tab.title;
+                let running_color = if running {
+                    palette.success
+                } else {
+                    palette.muted.alpha(0.5)
+                };
+                probe_dynamic(
+                    h_flex()
+                        .id(("wb-context-terminal-row", index))
+                        .h(px(ROW_HEIGHT + 4.))
+                        .w_full()
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(active, |el| el.bg(palette.accent.alpha(0.12)))
+                        .hover(|style| style.bg(palette.muted.alpha(0.18)))
+                        .child(
+                            Icon::new(IconName::Terminal)
+                                .size_3()
+                                .text_color(palette.muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded(px(999.))
+                                .bg(running_color),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(palette.muted)
+                                .child(terminal_state_label(running)),
+                        )
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = weak_row.update(cx, |view, cx| {
+                                view.panel_activate_terminal(index, window, cx);
+                            });
+                        }),
+                    move || format!("wb-context-terminal-row-{index}"),
+                )
+                .into_any_element()
+            }));
+        v_flex()
+            .h_full()
+            .min_w_0()
+            .child(head)
+            .child(list)
+            .into_any_element()
+    }
+
     fn render_worktree_block(
         &mut self,
         weak: &WeakEntity<Self>,
@@ -2507,8 +3253,129 @@ fn centered_hint(text: &str, palette: &TokenPalette) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{reconcile_opened_file, stash_for_reset, DirtyBuffer, DirtyBufferStore, OpenDoc};
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::{
+        artifact_rows, collect_board_rows, reconcile_opened_file, stash_for_reset, ArtifactRow,
+        BoardRow, ContextTab, DirtyBuffer, DirtyBufferStore, OpenDoc,
+    };
+    use crate::shell::pages::scan_workspace_artifacts;
+    use agents_db::{Session, SessionStatus, Workspace};
+    use std::collections::HashMap;
     use std::path::PathBuf;
+
+    use super::super::store::WorkspaceNode;
+
+    #[test]
+    fn context_tabs_cover_the_unified_panel_kinds() {
+        assert_eq!(
+            ContextTab::ALL,
+            [
+                ContextTab::Files,
+                ContextTab::Code,
+                ContextTab::Git,
+                ContextTab::Artifacts,
+                ContextTab::Board,
+                ContextTab::Terminal,
+            ]
+        );
+        let labels: Vec<&str> = ContextTab::ALL.iter().map(|tab| tab.label()).collect();
+        assert_eq!(labels, vec!["文件", "代码", "Git", "产物", "看板", "终端"]);
+        let keys: std::collections::BTreeSet<&str> =
+            ContextTab::ALL.iter().map(|tab| tab.key()).collect();
+        assert_eq!(keys.len(), ContextTab::ALL.len());
+    }
+
+    #[test]
+    fn artifact_rows_use_real_scan_and_split_folders() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        std::fs::create_dir_all(dir.path().join("src")).expect("创建 src");
+        std::fs::write(dir.path().join("README.md"), "hello").expect("写 README");
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}").expect("写 main");
+
+        let (entries, truncated) = scan_workspace_artifacts(dir.path(), 10).expect("扫描工作区");
+        assert!(!truncated);
+        assert_eq!(entries.len(), 2);
+        let rows = artifact_rows(&entries);
+        assert_eq!(rows.len(), 2);
+
+        let main = rows
+            .iter()
+            .find(|row| row.relative == "src/main.rs")
+            .expect("应扫描到 src/main.rs");
+        assert_eq!(
+            main,
+            &ArtifactRow {
+                relative: "src/main.rs".to_string(),
+                name: "main.rs".to_string(),
+                folder: Some("src".to_string()),
+                size_bytes: 12,
+            }
+        );
+        let readme = rows
+            .iter()
+            .find(|row| row.relative == "README.md")
+            .expect("应扫描到 README.md");
+        assert_eq!(readme.name, "README.md");
+        assert_eq!(readme.folder, None);
+        assert_eq!(readme.size_bytes, 5);
+    }
+
+    #[test]
+    fn board_rows_sort_by_activity_merge_live_status_and_mark_active() {
+        let mut first = Workspace::new("alpha", "/tmp/alpha");
+        first.id = "ws-a".to_string();
+        let mut second = Workspace::new("beta", "/tmp/beta");
+        second.id = "ws-b".to_string();
+
+        let mut older = Session::new("ws-a", "workbench", "旧会话");
+        older.id = "s-old".to_string();
+        older.updated_at = 100;
+        older.status = SessionStatus::Idle;
+        let mut untitled = Session::new("ws-a", "workbench", "  ");
+        untitled.id = "s-new".to_string();
+        untitled.updated_at = 300;
+        untitled.status = SessionStatus::Idle;
+        let mut middle = Session::new("ws-b", "workbench", "运行中会话");
+        middle.id = "s-mid".to_string();
+        middle.updated_at = 200;
+        middle.status = SessionStatus::Idle;
+        let mut child = Session::new("ws-a", "workbench", "子会话");
+        child.id = "s-child".to_string();
+        child.parent_session_id = Some("s-old".to_string());
+        child.updated_at = 400;
+
+        let nodes = vec![
+            WorkspaceNode {
+                workspace: first,
+                sessions: vec![older, untitled, child],
+            },
+            WorkspaceNode {
+                workspace: second,
+                sessions: vec![middle],
+            },
+        ];
+        let statuses = HashMap::from([
+            ("s-mid".to_string(), SessionStatus::Running),
+            ("s-old".to_string(), SessionStatus::WaitingApproval),
+        ]);
+
+        let rows = collect_board_rows(&nodes, &statuses, Some("s-mid"), 10);
+        let ids: Vec<&str> = rows.iter().map(|row| row.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["s-new", "s-mid", "s-old"]);
+        assert_eq!(rows[0].title, "未命名会话");
+        assert_eq!(rows[0].workspace_name, "alpha");
+        assert_eq!(rows[0].status, SessionStatus::Idle);
+        assert!(!rows[0].active);
+        assert_eq!(rows[1].status, SessionStatus::Running);
+        assert!(rows[1].active);
+        assert_eq!(rows[2].status, SessionStatus::WaitingApproval);
+        assert_eq!(rows[2].workspace_id, "ws-a");
+
+        let capped: Vec<BoardRow> = collect_board_rows(&nodes, &statuses, None, 2);
+        assert_eq!(capped.len(), 2);
+        assert!(capped.iter().all(|row| !row.active));
+    }
 
     #[test]
     fn unsaved_buffer_survives_tab_switch_and_file_reload() {
