@@ -1029,6 +1029,8 @@ pub const WORKFLOW_DESCRIPTION_MAX_CHARS: usize = 2_000;
 pub const WORKFLOW_STEP_NAME_MAX_CHARS: usize = 80;
 /// 单个步骤提示词最大字符数。
 pub const WORKFLOW_STEP_PROMPT_MAX_CHARS: usize = 20_000;
+/// 单个步骤并行组名最大字符数。
+pub const WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS: usize = 40;
 /// 一个工作流最多包含的步骤数。
 pub const MAX_WORKFLOW_STEPS: usize = 30;
 /// 配置里最多保存的工作流定义数。
@@ -1048,6 +1050,9 @@ pub struct WorkflowStepConfig {
     pub agent_preset: Option<String>,
     /// 该步回合结束后是否暂停，等用户确认再继续下一步。
     pub approval_gate: bool,
+    /// 可选并行组名；连续且同名的非空组步骤并发执行，`None` 表示按顺序执行。
+    #[serde(default)]
+    pub parallel_group: Option<String>,
 }
 
 /// 一条持久化的工作流定义。
@@ -1070,9 +1075,71 @@ impl WorkflowDefinition {
         self.steps.len()
     }
 
-    /// 带人工确认闸门的步骤数。
+    /// 有效人工确认次数：同一个连续并行组只共用一次确认，顺序步骤各算一次。
     pub fn approval_gate_count(&self) -> usize {
-        self.steps.iter().filter(|step| step.approval_gate).count()
+        effective_approval_gate_count(&self.steps)
+    }
+}
+
+fn parallel_group_name(step: &WorkflowStepConfig) -> Option<&str> {
+    step.parallel_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+}
+
+/// 有效人工确认次数：连续同组的并行步骤在整组结束后共用一次确认，
+/// 顺序步骤仍按步计数。
+pub fn effective_approval_gate_count(steps: &[WorkflowStepConfig]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < steps.len() {
+        if let Some(group) = parallel_group_name(&steps[index]) {
+            let mut end = index + 1;
+            while end < steps.len() && parallel_group_name(&steps[end]) == Some(group) {
+                end += 1;
+            }
+            if end - index >= 2 {
+                if steps[index..end].iter().any(|step| step.approval_gate) {
+                    count += 1;
+                }
+                index = end;
+                continue;
+            }
+        }
+        if steps[index].approval_gate {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+/// 同一个连续并行组里只保留最后一个 `approval_gate`（与运行期闸门位置一致），
+/// 避免多个闸门被折叠成一次确认时配置与统计各说各话。
+fn normalize_parallel_group_gates(steps: &mut [WorkflowStepConfig]) {
+    let mut index = 0;
+    while index < steps.len() {
+        let Some(group) = parallel_group_name(&steps[index]).map(str::to_string) else {
+            index += 1;
+            continue;
+        };
+        let mut end = index + 1;
+        while end < steps.len() && parallel_group_name(&steps[end]) == Some(group.as_str()) {
+            end += 1;
+        }
+        if end - index >= 2 {
+            if let Some(keep) = (index..end).rev().find(|&step| steps[step].approval_gate) {
+                for (step_index, step) in steps.iter_mut().enumerate().take(end).skip(index) {
+                    if step_index != keep {
+                        step.approval_gate = false;
+                    }
+                }
+            }
+            index = end;
+        } else {
+            index += 1;
+        }
     }
 }
 
@@ -1090,6 +1157,7 @@ pub fn builtin_workflows() -> Vec<WorkflowDefinition> {
                     prompt: "阅读当前项目，把需求拆解成可执行的任务清单，列出涉及的文件、改动点与风险。先不要修改代码。".to_string(),
                     agent_preset: None,
                     approval_gate: true,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "implement".to_string(),
@@ -1097,6 +1165,7 @@ pub fn builtin_workflows() -> Vec<WorkflowDefinition> {
                     prompt: "按上一步的任务清单实现改动，保持现有代码风格与结构，完成后说明修改了哪些文件。".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "review".to_string(),
@@ -1104,6 +1173,7 @@ pub fn builtin_workflows() -> Vec<WorkflowDefinition> {
                     prompt: "审查刚才的改动，检查边界条件与潜在回归，运行相关测试并汇报结果。".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         },
@@ -1118,6 +1188,7 @@ pub fn builtin_workflows() -> Vec<WorkflowDefinition> {
                     prompt: "复现问题并定位根因，说明触发条件与相关代码位置。先不要修改代码。".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "fix".to_string(),
@@ -1125,6 +1196,7 @@ pub fn builtin_workflows() -> Vec<WorkflowDefinition> {
                     prompt: "根据定位结果修复缺陷，补充或更新测试，并运行相关测试确认通过。".to_string(),
                     agent_preset: None,
                     approval_gate: true,
+                    parallel_group: None,
                 },
             ],
         },
@@ -1139,6 +1211,7 @@ pub fn builtin_workflows() -> Vec<WorkflowDefinition> {
                     prompt: "对照当前实现盘点文档中过时或缺失的内容，列出需要更新的位置与建议。先不要修改文件。".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "update".to_string(),
@@ -1146,6 +1219,7 @@ pub fn builtin_workflows() -> Vec<WorkflowDefinition> {
                     prompt: "按盘点结果更新相关文档，保持原有语气与格式，完成后列出修改的文件。".to_string(),
                     agent_preset: None,
                     approval_gate: true,
+                    parallel_group: None,
                 },
             ],
         },
@@ -1303,6 +1377,13 @@ impl WorkflowSettings {
                     .take()
                     .map(|preset| preset.trim().to_string())
                     .filter(|preset| !preset.is_empty());
+                step.parallel_group = step
+                    .parallel_group
+                    .take()
+                    .map(|group| {
+                        truncate_chars(group.trim(), WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS)
+                    })
+                    .filter(|group| !group.is_empty());
                 steps.push(step);
                 if steps.len() >= MAX_WORKFLOW_STEPS {
                     break;
@@ -1311,6 +1392,7 @@ impl WorkflowSettings {
             if steps.is_empty() {
                 continue;
             }
+            normalize_parallel_group_gates(&mut steps);
             definition.steps = steps;
             cleaned.push(definition);
             if cleaned.len() >= MAX_WORKFLOW_DEFINITIONS {
@@ -2409,6 +2491,7 @@ mod tests {
                             prompt: "  第一步  ".to_string(),
                             agent_preset: Some("  codex  ".to_string()),
                             approval_gate: true,
+                            parallel_group: None,
                         },
                         WorkflowStepConfig {
                             id: "step-1".to_string(),
@@ -2416,6 +2499,7 @@ mod tests {
                             prompt: "第二步".to_string(),
                             agent_preset: Some("   ".to_string()),
                             approval_gate: false,
+                            parallel_group: None,
                         },
                         WorkflowStepConfig {
                             id: "empty".to_string(),
@@ -2423,6 +2507,7 @@ mod tests {
                             prompt: "   ".to_string(),
                             agent_preset: None,
                             approval_gate: false,
+                            parallel_group: None,
                         },
                     ],
                 },
@@ -2436,6 +2521,7 @@ mod tests {
                         prompt: "A".to_string(),
                         agent_preset: None,
                         approval_gate: false,
+                        parallel_group: None,
                     }],
                 },
                 WorkflowDefinition {
@@ -2509,6 +2595,7 @@ mod tests {
                 prompt: "做一件事".to_string(),
                 agent_preset: Some("claude-code".to_string()),
                 approval_gate: true,
+                parallel_group: None,
             }],
         };
         config.workflows.upsert(custom.clone());
@@ -2572,6 +2659,7 @@ mod tests {
                     prompt: "提".repeat(WORKFLOW_STEP_PROMPT_MAX_CHARS + 10),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 }],
             }],
             selected_id: None,
@@ -2593,6 +2681,122 @@ mod tests {
             definition.steps[0].prompt.chars().count(),
             WORKFLOW_STEP_PROMPT_MAX_CHARS
         );
+    }
+
+    #[test]
+    fn workflow_step_parallel_group_defaults_sanitizes_and_caps() -> TestResult {
+        // 旧配置没有 parallel_group 字段：反序列化为 None，保持顺序执行。
+        let legacy: WorkflowStepConfig = serde_json::from_str(
+            r#"{"id":"a","name":"第一步","prompt":"做事","approval_gate":false}"#,
+        )?;
+        assert_eq!(legacy.parallel_group, None);
+
+        let mut workflows = WorkflowSettings {
+            definitions: vec![WorkflowDefinition {
+                id: "parallel".to_string(),
+                name: "并行".to_string(),
+                description: String::new(),
+                steps: vec![
+                    WorkflowStepConfig {
+                        id: "a".to_string(),
+                        name: "A".to_string(),
+                        prompt: "A".to_string(),
+                        agent_preset: None,
+                        approval_gate: false,
+                        parallel_group: Some("  前端  ".to_string()),
+                    },
+                    WorkflowStepConfig {
+                        id: "b".to_string(),
+                        name: "B".to_string(),
+                        prompt: "B".to_string(),
+                        agent_preset: None,
+                        approval_gate: false,
+                        parallel_group: Some("   ".to_string()),
+                    },
+                    WorkflowStepConfig {
+                        id: "c".to_string(),
+                        name: "C".to_string(),
+                        prompt: "C".to_string(),
+                        agent_preset: None,
+                        approval_gate: false,
+                        parallel_group: Some(
+                            "组".repeat(WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS + 8),
+                        ),
+                    },
+                ],
+            }],
+            selected_id: None,
+        };
+        workflows.sanitize();
+        let Some(definition) = workflows.definition("parallel") else {
+            panic!("定义保留");
+        };
+        assert_eq!(definition.steps[0].parallel_group.as_deref(), Some("前端"));
+        assert_eq!(
+            definition.steps[1].parallel_group, None,
+            "空白组名归一为 None"
+        );
+        assert_eq!(
+            definition.steps[2]
+                .parallel_group
+                .as_deref()
+                .map(|group| group.chars().count()),
+            Some(WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS),
+            "超长组名按字符数截断"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_group_keeps_one_gate_and_counts_effective_confirmations() {
+        let gated = |id: &str, group: Option<&str>, gate: bool| WorkflowStepConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            prompt: id.to_string(),
+            agent_preset: None,
+            approval_gate: gate,
+            parallel_group: group.map(str::to_string),
+        };
+        // 顺序两步各自带闸门 → 2 次有效确认。
+        assert_eq!(
+            effective_approval_gate_count(&[gated("a", None, true), gated("b", None, true),]),
+            2
+        );
+        // 同一连续并行组两步都带闸门 → 整组共用 1 次有效确认。
+        let mut steps = vec![
+            gated("a", Some("g"), true),
+            gated("b", Some("g"), true),
+            gated("c", Some("g"), false),
+            gated("d", None, true),
+        ];
+        assert_eq!(effective_approval_gate_count(&steps), 2);
+        normalize_parallel_group_gates(&mut steps);
+        assert!(!steps[0].approval_gate, "同组较早闸门归一化清除");
+        assert!(steps[1].approval_gate, "同组保留最后一个闸门");
+        assert!(!steps[2].approval_gate);
+        assert!(steps[3].approval_gate, "顺序步骤闸门不受影响");
+        assert_eq!(effective_approval_gate_count(&steps), 2);
+
+        // sanitize 端同样收敛非法配置。
+        let mut workflows = WorkflowSettings {
+            definitions: vec![WorkflowDefinition {
+                id: "multi-gate".to_string(),
+                name: "多闸门".to_string(),
+                description: String::new(),
+                steps: vec![gated("a", Some("g"), true), gated("b", Some("g"), true)],
+            }],
+            selected_id: None,
+        };
+        workflows.sanitize();
+        let Some(saved) = workflows.definition("multi-gate") else {
+            panic!("定义保留");
+        };
+        assert_eq!(
+            saved.steps.iter().filter(|step| step.approval_gate).count(),
+            1
+        );
+        assert!(saved.steps[1].approval_gate);
+        assert_eq!(saved.approval_gate_count(), 1);
     }
 
     #[test]

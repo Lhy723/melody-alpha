@@ -1,5 +1,5 @@
 //! 「工作流」设置页：内置模板与自定义工作流的列表、创建 / 编辑 / 删除、
-//! 步骤编辑器（名称 / 提示词 / Agent 预设 / 人工确认闸门）与当前工作流选择。
+//! 步骤编辑器（名称 / 提示词 / 并行组 / Agent 预设 / 人工确认闸门）与当前工作流选择。
 //!
 //! 所有改动都通过 [`melody_core::config::WorkflowSettings`] 的
 //! `upsert` / `remove` / `select` / `restore_builtin` 收口（内部会 `sanitize`），
@@ -23,7 +23,7 @@ use melody_core::config::{
     builtin_workflows, is_builtin_workflow, WorkflowDefinition, WorkflowSettings,
     WorkflowStepConfig, MAX_WORKFLOW_DEFINITIONS, MAX_WORKFLOW_STEPS,
     WORKFLOW_DESCRIPTION_MAX_CHARS, WORKFLOW_NAME_MAX_CHARS, WORKFLOW_STEP_NAME_MAX_CHARS,
-    WORKFLOW_STEP_PROMPT_MAX_CHARS,
+    WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS, WORKFLOW_STEP_PROMPT_MAX_CHARS,
 };
 
 use crate::app_state::AppState;
@@ -42,6 +42,8 @@ pub struct WorkflowStepDraft {
     pub agent_preset: String,
     /// 该步回合结束后是否暂停等待用户确认。
     pub approval_gate: bool,
+    /// 并行组名；空串表示顺序执行，连续同名非空组步骤并发执行。
+    pub parallel_group: String,
 }
 
 /// 工作流编辑草稿（纯数据，页面与单测共用）。
@@ -72,6 +74,7 @@ impl WorkflowDraft {
                 prompt: String::new(),
                 agent_preset: String::new(),
                 approval_gate: false,
+                parallel_group: String::new(),
             }],
             editing: None,
         }
@@ -92,6 +95,7 @@ impl WorkflowDraft {
                     prompt: step.prompt.clone(),
                     agent_preset: step.agent_preset.clone().unwrap_or_default(),
                     approval_gate: step.approval_gate,
+                    parallel_group: step.parallel_group.clone().unwrap_or_default(),
                 })
                 .collect(),
             editing: Some(definition.id.clone()),
@@ -111,6 +115,7 @@ impl WorkflowDraft {
             prompt: String::new(),
             agent_preset: String::new(),
             approval_gate: false,
+            parallel_group: String::new(),
         });
         Ok(())
     }
@@ -136,6 +141,7 @@ impl WorkflowDraft {
                 .iter()
                 .map(|step| {
                     let preset = step.agent_preset.trim();
+                    let parallel_group = step.parallel_group.trim();
                     WorkflowStepConfig {
                         id: step.id.trim().to_string(),
                         name: step.name.trim().to_string(),
@@ -146,6 +152,11 @@ impl WorkflowDraft {
                             Some(preset.to_string())
                         },
                         approval_gate: step.approval_gate,
+                        parallel_group: if parallel_group.is_empty() {
+                            None
+                        } else {
+                            Some(parallel_group.to_string())
+                        },
                     }
                 })
                 .collect(),
@@ -275,6 +286,39 @@ pub fn validate_draft(draft: &WorkflowDraft, settings: &WorkflowSettings) -> Res
                 "第 {number} 步：提示词最多 {WORKFLOW_STEP_PROMPT_MAX_CHARS} 个字符（当前 {prompt_len}）"
             ));
         }
+        let parallel_group = step.parallel_group.trim();
+        let parallel_group_len = parallel_group.chars().count();
+        if parallel_group_len > WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS {
+            return Err(format!(
+                "第 {number} 步：并行组名称最多 {WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS} 个字符（当前 {parallel_group_len}）"
+            ));
+        }
+    }
+    // 同一个连续并行组整组只看一次闸门；多个闸门会被折叠成一次确认，必须在这里明确拒绝。
+    let mut index = 0;
+    while index < draft.steps.len() {
+        let group = draft.steps[index].parallel_group.trim();
+        if !group.is_empty() {
+            let mut end = index + 1;
+            while end < draft.steps.len() && draft.steps[end].parallel_group.trim() == group {
+                end += 1;
+            }
+            if end - index >= 2 {
+                let gated: Vec<usize> = (index..end)
+                    .filter(|&step| draft.steps[step].approval_gate)
+                    .collect();
+                if gated.len() > 1 {
+                    let first = gated[0] + 1;
+                    let second = gated[1] + 1;
+                    return Err(format!(
+                        "第 {second} 步：并行组「{group}」只能设置一个人工确认闸门（第 {first} 步已设置）"
+                    ));
+                }
+                index = end;
+                continue;
+            }
+        }
+        index += 1;
     }
     Ok(())
 }
@@ -345,6 +389,8 @@ struct WorkflowStepInputs {
     id: String,
     name: Entity<InputState>,
     prompt: Entity<TextareaState>,
+    /// 并行组名；空串表示顺序执行。
+    parallel_group: Entity<InputState>,
     /// Agent 预设 id；空串表示跟随当前 Agent。
     agent_preset: String,
     approval_gate: bool,
@@ -433,11 +479,17 @@ impl WorkflowsPage {
                     }
                     state
                 });
+                let parallel_group = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("并行组（可选）")
+                        .default_value(step.parallel_group)
+                });
                 let agent_preset = step.agent_preset;
                 WorkflowStepInputs {
                     id: step.id,
                     name,
                     prompt,
+                    parallel_group,
                     agent_preset,
                     approval_gate: step.approval_gate,
                 }
@@ -471,6 +523,7 @@ impl WorkflowsPage {
                     prompt: step.prompt.read(cx).value().to_string(),
                     agent_preset: step.agent_preset.clone(),
                     approval_gate: step.approval_gate,
+                    parallel_group: step.parallel_group.read(cx).value().to_string(),
                 })
                 .collect(),
         })
@@ -625,10 +678,13 @@ impl WorkflowsPage {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("步骤名称"));
         let prompt = cx.new(|cx| TextareaState::new(window, cx).placeholder("发给 Agent 的提示词"));
         if let Some(editor) = self.editor.as_mut() {
+            let parallel_group =
+                cx.new(|cx| InputState::new(window, cx).placeholder("并行组（可选）"));
             editor.steps.push(WorkflowStepInputs {
                 id,
                 name,
                 prompt,
+                parallel_group,
                 agent_preset: String::new(),
                 approval_gate: false,
             });
@@ -1045,6 +1101,19 @@ impl WorkflowsPage {
                     v_flex()
                         .w_full()
                         .gap(px(4.))
+                        .child(div().text_xs().text_color(muted).child("并行组（可选）"))
+                        .child(Input::new(&step.parallel_group).small())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("连续多步填写相同的非空组名会同时并发执行，每步各用独立会话；留空按顺序执行"),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.))
                         .child(
                             div()
                                 .text_xs()
@@ -1128,9 +1197,15 @@ impl WorkflowsPage {
                     .into_any_element(),
             );
             if index + 1 < editor.steps.len() {
-                let next_gated = editor.steps[index + 1].approval_gate;
+                let next = &editor.steps[index + 1];
+                let next_gated = next.approval_gate;
+                let current_group = step.parallel_group.read(cx).value().trim().to_string();
+                let next_group = next.parallel_group.read(cx).value().trim().to_string();
+                let same_parallel_group = !current_group.is_empty() && current_group == next_group;
                 let tone = if next_gated {
                     warning.alpha(0.5)
+                } else if same_parallel_group {
+                    primary.alpha(0.55)
                 } else {
                     foreground.alpha(0.2)
                 };
@@ -1346,7 +1421,7 @@ mod tests {
     };
     use melody_core::config::{
         builtin_workflows, is_builtin_workflow, WorkflowSettings, MAX_WORKFLOW_STEPS,
-        WORKFLOW_NAME_MAX_CHARS,
+        WORKFLOW_NAME_MAX_CHARS, WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS,
     };
 
     fn filled_draft(settings: &WorkflowSettings) -> WorkflowDraft {
@@ -1515,6 +1590,52 @@ mod tests {
         assert_eq!(ids.len(), draft.steps.len(), "步骤 id 唯一");
         assert!(draft.remove_step(0));
         assert_eq!(draft.steps.len(), MAX_WORKFLOW_STEPS - 1);
+    }
+
+    #[test]
+    fn parallel_group_roundtrips_trims_and_validates_length() {
+        let mut settings = WorkflowSettings::default();
+        let mut draft = filled_draft(&settings);
+        draft.steps[0].parallel_group = "  前端  ".to_string();
+        draft.add_step().expect("可以加步骤");
+        draft.steps[1].name = "第二步".to_string();
+        draft.steps[1].prompt = "继续".to_string();
+        draft.steps[1].parallel_group = "前端".to_string();
+        save_draft(&mut settings, &draft).expect("保存成功");
+        let saved = settings.definition("custom-1").expect("自定义流程已保存");
+        assert_eq!(saved.steps[0].parallel_group.as_deref(), Some("前端"));
+        assert_eq!(saved.steps[1].parallel_group.as_deref(), Some("前端"));
+        let editing = WorkflowDraft::from_definition(saved);
+        assert_eq!(editing.steps[0].parallel_group, "前端");
+        assert_eq!(editing.steps[1].parallel_group, "前端");
+
+        let mut draft = draft.clone();
+        draft.editing = Some("custom-1".to_string());
+        draft.steps[0].parallel_group = "   ".to_string();
+        save_draft(&mut settings, &draft).expect("空白组名保存成功");
+        assert_eq!(
+            settings.definition("custom-1").expect("仍存在").steps[0].parallel_group,
+            None,
+            "空白并行组归一为 None"
+        );
+
+        let mut too_long = draft.clone();
+        too_long.steps[0].parallel_group = "组".repeat(WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS + 1);
+        let error = validate_draft(&too_long, &settings).expect_err("超长并行组应报错");
+        assert!(error.contains("并行组名称最多"), "{error}");
+
+        // 同一个连续并行组里多个闸门会被折叠成一次确认，保存前必须明确报错。
+        let mut multi_gate = draft.clone();
+        multi_gate.steps[0].parallel_group = "并行".to_string();
+        multi_gate.steps[0].approval_gate = true;
+        multi_gate.steps[1].parallel_group = "并行".to_string();
+        multi_gate.steps[1].approval_gate = true;
+        let error = validate_draft(&multi_gate, &settings).expect_err("同组多闸门应报错");
+        assert!(error.contains("只能设置一个人工确认闸门"), "{error}");
+        assert!(error.contains("并行"), "{error}");
+        // 不同组或顺序步骤各自带闸门合法。
+        multi_gate.steps[1].parallel_group = "另一组".to_string();
+        assert!(validate_draft(&multi_gate, &settings).is_ok());
     }
 
     #[test]
