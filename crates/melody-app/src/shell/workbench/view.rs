@@ -55,7 +55,7 @@ use super::find::{self, FindDirection, FindField, FindOverlay, FindResults};
 use super::handoff::{self, ForkPoint, HandoffLine};
 use super::home::{HomeState, OptionChip};
 use super::import::ImportState;
-use super::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
+use super::store::{workbench_db_path, StoredQueuedPrompt, WorkbenchStore, WorkspaceNode};
 use super::workflow::WorkflowRunner;
 use crate::app_state::AppState;
 use crate::plugins::mention_input::detect_mention;
@@ -352,6 +352,14 @@ pub(crate) struct WorkbenchView {
     /// 队列被暂停的会话（Kettu `queuePaused`）：Stop 或回合出错后不自动开下一轮，
     /// 等用户点「继续发送」；正常回合结束（Status Idle）才自动发送队首。
     queued_paused: HashSet<String>,
+    /// 队列已从库恢复 / 已写回过库的会话（渲染每帧会调 `load_active_history`，
+    /// 靠它保证每个会话只读一次库）。
+    queued_loaded: HashSet<String>,
+    /// 从库恢复了未暂停队列、等历史加载完成后再派发的会话。
+    ///
+    /// 只有历史回填到对话流之后才派发，否则 `History` 事件会用库里的旧历史
+    /// 覆盖掉刚发出去的用户消息；暂停的队列永远不会进这个集合。
+    queued_dispatch_pending: HashSet<String>,
     /// 正在等待 `SteerOutcome` 的排队消息：会话 id → 排队消息 id。
     ///
     /// 同一会话一次只允许一条在途引导，避免没有请求 id 的结果无法对应。
@@ -407,6 +415,113 @@ pub(super) struct QueuedPrompt {
     pub(super) files: Vec<AttachedFile>,
     /// 入队时摘下来的图片芯片。
     pub(super) images: Vec<AttachedImage>,
+}
+
+/// 把文件附件编码成落库 JSON；空列表返回 `None`（列留空）。
+fn encode_queued_files(files: &[AttachedFile]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "relative": file.relative.as_str(),
+                "uri": file.uri.as_str(),
+                "mime": file.mime.as_deref(),
+            })
+        })
+        .collect();
+    serde_json::to_string(&items).ok()
+}
+
+/// 从落库 JSON 还原文件附件；坏数据逐条跳过，不让整队恢复失败。
+fn decode_queued_files(raw: Option<&str>) -> Vec<AttachedFile> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let relative = item.get("relative")?.as_str()?.to_string();
+            let uri = item.get("uri")?.as_str()?.to_string();
+            let mime = item
+                .get("mime")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            Some(AttachedFile {
+                relative,
+                uri,
+                mime,
+            })
+        })
+        .collect()
+}
+
+/// 把图片附件编码成落库 JSON（图片字节走 base64，与发送路径同一套编码）。
+fn encode_queued_images(images: &[AttachedImage]) -> Option<String> {
+    if images.is_empty() {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = images
+        .iter()
+        .map(|image| {
+            serde_json::json!({
+                "name": image.name.as_str(),
+                "mime": image.mime.as_str(),
+                "data_base64": attachments::base64(&image.data),
+            })
+        })
+        .collect();
+    serde_json::to_string(&items).ok()
+}
+
+/// 从落库 JSON 还原图片附件；坏数据逐条跳过。
+fn decode_queued_images(raw: Option<&str>) -> Vec<AttachedImage> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.to_string();
+            let mime = item.get("mime")?.as_str()?.to_string();
+            let data = decode_base64(item.get("data_base64")?.as_str()?)?;
+            Some(AttachedImage { name, mime, data })
+        })
+        .collect()
+}
+
+/// 标准 base64 解码（与 [`attachments::base64`] 互逆）；非法字符或坏长度返回 `None`。
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        } as u32;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// 排队消息卡片一行的展示数据（渲染时不再借用队列本身）。
@@ -1123,6 +1238,8 @@ impl WorkbenchView {
             queued: HashMap::new(),
             queue_seq: 0,
             queued_paused: HashSet::new(),
+            queued_loaded: HashSet::new(),
+            queued_dispatch_pending: HashSet::new(),
             pending_steer: HashMap::new(),
             pending_fork: HashSet::new(),
             #[cfg(test)]
@@ -2038,8 +2155,11 @@ impl WorkbenchView {
         self.chats.remove(session_id);
         self.history_requested.remove(session_id);
         self.options.remove(session_id);
+        // 撤销恢复：只清内存运行态，库里的排队行保留，重新选中会话时再从库里恢复。
         self.queued.remove(session_id);
         self.queued_paused.remove(session_id);
+        self.queued_loaded.remove(session_id);
+        self.queued_dispatch_pending.remove(session_id);
         self.pending_steer.remove(session_id);
         self.pending_fork.remove(session_id);
         self.child_sessions.remove(session_id);
@@ -2112,14 +2232,21 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 清掉已删除会话的内存状态（对话流、运行态、排队等）。
+    /// 清掉已删除会话的内存状态（对话流、运行态、排队等），并删掉库里该会话的排队行。
     fn forget_session(&mut self, session_id: &str) {
+        if let Some(store) = self.store.as_ref() {
+            if let Err(error) = store.delete_queued_prompts(session_id) {
+                tracing::warn!(%error, "删除会话排队消息失败");
+            }
+        }
         self.chats.remove(session_id);
         self.statuses.remove(session_id);
         self.history_requested.remove(session_id);
         self.options.remove(session_id);
         self.queued.remove(session_id);
         self.queued_paused.remove(session_id);
+        self.queued_loaded.remove(session_id);
+        self.queued_dispatch_pending.remove(session_id);
         self.pending_steer.remove(session_id);
         self.pending_fork.remove(session_id);
         self.returning_sessions.remove(session_id);
@@ -2374,6 +2501,7 @@ impl WorkbenchView {
                                 .is_some_and(|queue| !queue.is_empty()) =>
                         {
                             self.queued_paused.insert(session_id.clone());
+                            self.persist_queued(&session_id);
                         }
                         _ => {}
                     }
@@ -2477,6 +2605,8 @@ impl WorkbenchView {
                             self.update_delegation_summary(&delegation_id, &summary);
                         }
                     }
+                    // 历史已落进对话流：从库里恢复的未暂停队列现在才真正派发。
+                    self.maybe_dispatch_restored_queue(&session_id, cx);
                 }
                 EngineEvent::Mode {
                     session_id,
@@ -2590,6 +2720,7 @@ impl WorkbenchView {
                             .is_some_and(|queue| !queue.is_empty())
                         {
                             self.queued_paused.insert(session_id.clone());
+                            self.persist_queued(&session_id);
                         }
                         if let Some(delegation_id) = child {
                             self.finish_delegation(
@@ -3014,6 +3145,7 @@ impl WorkbenchView {
                     files,
                     images,
                 });
+            self.persist_queued(&session.id);
             composer.update(cx, |state, cx| state.set_value("", window, cx));
             cx.notify();
             return;
@@ -3200,12 +3332,16 @@ impl WorkbenchView {
                 .push_front(prompt);
             self.queued_paused.insert(session_id.to_string());
         }
+        // 成功发出（出队并清掉/保留剩余队列）或失败回滚（放回队首并暂停）都写回库，
+        // 重启后队列与暂停态和界面一致。
+        self.persist_queued(session_id);
     }
 
     /// 用户点「继续发送」：解除暂停并发送队首；有回合在跑时只解除暂停，
     /// 等它结束的 `Status Idle` 再发。
     pub(super) fn resume_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.queued_paused.remove(session_id);
+        self.persist_queued(session_id);
         self.dispatch_next_queued(session_id, cx);
         cx.notify();
     }
@@ -3229,6 +3365,9 @@ impl WorkbenchView {
         if empty {
             self.queued.remove(session_id);
             self.queued_paused.remove(session_id);
+        }
+        if removed {
+            self.persist_queued(session_id);
         }
         removed
     }
@@ -3264,11 +3403,107 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 清空某个会话的排队消息（暂停标记一并清掉）。
+    /// 清空某个会话的排队消息（暂停标记与库里的排队行一并清掉）。
     pub(super) fn clear_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        self.queued_paused.remove(session_id);
-        if self.queued.remove(session_id).is_some() {
+        let had_paused = self.queued_paused.remove(session_id);
+        let had_queue = self.queued.remove(session_id).is_some();
+        self.queued_dispatch_pending.remove(session_id);
+        self.queued_loaded.insert(session_id.to_string());
+        if let Some(store) = self.store.as_ref() {
+            if let Err(error) = store.clear_queued_prompts(session_id) {
+                tracing::warn!(%error, "清空排队消息失败");
+            }
+        }
+        if had_queue || had_paused {
             cx.notify();
+        }
+    }
+
+    /// 把某会话的队列（顺序 + 暂停态）整队写回 SQLite；内存是队列顺序的权威。
+    ///
+    /// 队列为空时写一个空队列，等价于删掉该会话的全部排队行（暂停态随之消失）。
+    fn persist_queued(&mut self, session_id: &str) {
+        self.queued_loaded.insert(session_id.to_string());
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let prompts: Vec<StoredQueuedPrompt> = self
+            .queued
+            .get(session_id)
+            .map(|queue| {
+                queue
+                    .iter()
+                    .map(|prompt| StoredQueuedPrompt {
+                        text: prompt.text.clone(),
+                        files_json: encode_queued_files(&prompt.files),
+                        images_json: encode_queued_images(&prompt.images),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let paused = !prompts.is_empty() && self.queued_paused.contains(session_id);
+        if let Err(error) = store.save_queued_prompts(session_id, &prompts, paused) {
+            tracing::warn!(%error, "保存排队消息失败");
+        }
+    }
+
+    /// 会话打开时从 SQLite 恢复排队消息与暂停态（每个会话只恢复一次）。
+    ///
+    /// 恢复出来的队列保持库里的顺序与附件；暂停态原样恢复且不会自动发送。
+    /// 未暂停的队列只有在会话空闲时才会登记「历史加载后派发」，绝不抢跑。
+    fn restore_queued(&mut self, session_id: &str) {
+        if self.queued_loaded.contains(session_id) {
+            return;
+        }
+        let snapshot = {
+            let Some(store) = self.store.as_ref() else {
+                return;
+            };
+            match store.list_queued_prompts(session_id) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::warn!(%error, "读取排队消息失败");
+                    return;
+                }
+            }
+        };
+        self.queued_loaded.insert(session_id.to_string());
+        if snapshot.prompts.is_empty() || self.queued.contains_key(session_id) {
+            return;
+        }
+        let mut queue = VecDeque::with_capacity(snapshot.prompts.len());
+        for stored in snapshot.prompts {
+            let id = self.next_queue_id();
+            queue.push_back(QueuedPrompt {
+                id,
+                text: stored.text,
+                files: decode_queued_files(stored.files_json.as_deref()),
+                images: decode_queued_images(stored.images_json.as_deref()),
+            });
+        }
+        self.queued.insert(session_id.to_string(), queue);
+        if snapshot.paused {
+            self.queued_paused.insert(session_id.to_string());
+        } else if self.queue_ready_to_dispatch(session_id) {
+            self.queued_dispatch_pending.insert(session_id.to_string());
+        }
+    }
+
+    /// 队列是否满足自动派发条件：未暂停、会话空闲（没有回合在跑 / 出错）、引擎可用。
+    fn queue_ready_to_dispatch(&self, session_id: &str) -> bool {
+        !self.queued_paused.contains(session_id)
+            && !self.session_is_running(session_id)
+            && !matches!(self.statuses.get(session_id), Some(SessionStatus::Error))
+            && self.engine.borrow().is_some()
+    }
+
+    /// 历史加载完成后，把从库里恢复、等待派发的未暂停队列发出去。
+    fn maybe_dispatch_restored_queue(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.queued_dispatch_pending.remove(session_id) {
+            return;
+        }
+        if self.queue_ready_to_dispatch(session_id) {
+            self.dispatch_next_queued(session_id, cx);
         }
     }
 
@@ -3291,6 +3526,7 @@ impl WorkbenchView {
             .is_some_and(|queue| !queue.is_empty())
         {
             self.queued_paused.insert(session_id.clone());
+            self.persist_queued(&session_id);
         }
         if let Some(handle) = self.engine.borrow().as_ref() {
             handle.send(EngineCmd::CancelTurn { session_id });
@@ -3339,14 +3575,21 @@ impl WorkbenchView {
     ///
     /// 渲染会反复调用，所以按会话去重：请求发出后就不再发，直到历史回来
     /// （`ChatState::history` 把 `loaded` 置位）。
-    fn load_active_history(&mut self, _cx: &mut Context<Self>) {
+    fn load_active_history(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session.clone() else {
             return;
         };
         self.load_delegations(&session_id);
+        // 重启 / 切会话：先恢复该会话上次留下的排队消息（暂停态原样恢复）。
+        self.restore_queued(&session_id);
         if self.chats.get(&session_id).is_some_and(|chat| chat.loaded)
             || self.history_requested.contains(&session_id)
         {
+            // 历史已在内存：恢复出来的未暂停队列按空闲条件派发；历史请求还在路上时
+            // 等 `History` 事件到达后再派发，避免旧历史回填把刚发的用户消息覆盖掉。
+            if self.chats.get(&session_id).is_some_and(|chat| chat.loaded) {
+                self.maybe_dispatch_restored_queue(&session_id, cx);
+            }
             return;
         }
         if let Some(handle) = self.engine.borrow().as_ref() {
@@ -10983,6 +11226,294 @@ mod layout_tests {
             view.read_with(cx, |view, _| view.queued_paused.contains(&session_id)),
             "Stop 后队列应暂停"
         );
+    }
+
+    /// 排队附件的落库编码 / 还原（文件与图片都走 JSON，图片字节走 base64）。
+    #[test]
+    fn queued_attachment_json_roundtrips_files_and_images() {
+        use super::{
+            decode_base64, decode_queued_files, decode_queued_images, encode_queued_files,
+            encode_queued_images, AttachedImage,
+        };
+
+        let files = vec![AttachedFile {
+            relative: "src/main.rs".to_string(),
+            uri: "file:///tmp/src/main.rs".to_string(),
+            mime: Some("text/x-rust".to_string()),
+        }];
+        let raw = encode_queued_files(&files).expect("文件附件应能编码");
+        let decoded = decode_queued_files(Some(&raw));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].relative, "src/main.rs");
+        assert_eq!(decoded[0].uri, "file:///tmp/src/main.rs");
+        assert_eq!(decoded[0].mime.as_deref(), Some("text/x-rust"));
+        assert_eq!(encode_queued_files(&[]), None);
+
+        let images = vec![AttachedImage {
+            name: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            data: vec![0, 1, 2, 127, 128, 255, 64],
+        }];
+        let raw = encode_queued_images(&images).expect("图片附件应能编码");
+        let decoded = decode_queued_images(Some(&raw));
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].name, "shot.png");
+        assert_eq!(decoded[0].mime, "image/png");
+        assert_eq!(decoded[0].data, images[0].data);
+        assert_eq!(encode_queued_images(&[]), None);
+
+        assert_eq!(decode_base64("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(decode_base64("!!!"), None);
+        assert!(decode_queued_files(Some("not json")).is_empty());
+        assert!(decode_queued_images(Some("not json")).is_empty());
+    }
+
+    /// 排队消息持久化：重启恢复顺序 / 附件 / 暂停态，暂停队列不自动发；
+    /// 未暂停队列在历史加载后且空闲时才派发；删除会话级联清掉排队行。
+    #[gpui_kit::test]
+    fn queued_prompt_persists_restores_and_skips_paused_auto_dispatch(cx: &mut TestAppContext) {
+        use crate::shell::workbench::store::StoredQueuedPrompt;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            let session = view
+                .store
+                .as_ref()
+                .expect("store")
+                .create_session(&workspace.id)
+                .expect("会话");
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("queue-test-agent".to_string())
+            });
+            view.select_session(&workspace.id, &session.id, cx);
+            session.id
+        });
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, _| view.engine.borrow().is_some()),
+            "真实配置目录应带引擎"
+        );
+
+        let saved = vec![
+            StoredQueuedPrompt {
+                text: "排队一".to_string(),
+                files_json: Some(
+                    r#"[{"relative":"src/lib.rs","uri":"file:///src/lib.rs","mime":"text/x-rust"}]"#
+                        .to_string(),
+                ),
+                images_json: None,
+            },
+            StoredQueuedPrompt {
+                text: "排队二".to_string(),
+                files_json: None,
+                images_json: None,
+            },
+        ];
+
+        // 模拟上次退出时留下的「已暂停」队列。
+        view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .save_queued_prompts(&session_id, &saved, true)
+                .expect("写库");
+        });
+        // 模拟重启后的空内存状态，再从库里恢复。
+        view.update(cx, |view, cx| {
+            view.queued.clear();
+            view.queued_paused.clear();
+            view.queued_loaded.clear();
+            view.queued_dispatch_pending.clear();
+            view.statuses.clear();
+            view.chats.clear();
+            view.history_requested.clear();
+            view.sent_commands.clear();
+            view.restore_queued(&session_id);
+            let queue = view.queued.get(&session_id).expect("恢复队列");
+            let texts: Vec<&str> = queue.iter().map(|prompt| prompt.text.as_str()).collect();
+            assert_eq!(texts, ["排队一", "排队二"], "恢复顺序应与保存一致");
+            assert_eq!(queue[0].files.len(), 1, "文件附件应还原");
+            assert_eq!(queue[0].files[0].relative, "src/lib.rs");
+            assert_eq!(queue[0].files[0].mime.as_deref(), Some("text/x-rust"));
+            assert!(view.queued_paused.contains(&session_id), "暂停态应恢复");
+            assert!(
+                !view.queued_dispatch_pending.contains(&session_id),
+                "暂停队列不得登记自动派发"
+            );
+            cx.notify();
+        });
+
+        // 历史回填完成后也不得自动发暂停队列。
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::History {
+                    session_id: sid.clone(),
+                    messages: Vec::new(),
+                }],
+                cx,
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                view.queued
+                    .get(&session_id)
+                    .map(std::collections::VecDeque::len)
+                    .unwrap_or(0)
+            }),
+            2,
+            "暂停队列在恢复后不得自动发送，应原样保留"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                view.chats
+                    .get(&session_id)
+                    .map(|chat| {
+                        chat.blocks
+                            .iter()
+                            .filter(|block| {
+                                matches!(block, Block::User { text, .. } if text == "排队一")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            }),
+            0,
+            "暂停队列不得往对话流里自动发消息"
+        );
+
+        // 用户点「继续发送」：解除暂停并发出队首，库里同步删掉已发的一条。
+        view.update(cx, |view, cx| view.resume_queued(&session_id, cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Running)
+        );
+        let remaining = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .list_queued_prompts(&session_id)
+                .expect("读库")
+        });
+        assert_eq!(remaining.prompts.len(), 1, "已发队首应从库里移除");
+        assert_eq!(remaining.prompts[0].text, "排队二");
+        assert!(!remaining.paused);
+
+        // 运行中再入队一条：入队路径也应写回库。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("排队三".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        let persisted = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .list_queued_prompts(&session_id)
+                .expect("读库")
+        });
+        let texts: Vec<&str> = persisted
+            .prompts
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        assert_eq!(texts, ["排队二", "排队三"], "入队后整队顺序应写回");
+
+        // 未暂停队列恢复：历史加载完成后、会话空闲才自动发队首。
+        view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .save_queued_prompts(&session_id, &saved, false)
+                .expect("写库");
+            view.queued.clear();
+            view.queued_paused.clear();
+            view.queued_loaded.clear();
+            view.queued_dispatch_pending.clear();
+            view.statuses.clear();
+            view.chats.clear();
+            view.history_requested.clear();
+            view.sent_commands.clear();
+            view.restore_queued(&session_id);
+            assert!(!view.queued_paused.contains(&session_id));
+            assert!(
+                view.queued_dispatch_pending.contains(&session_id),
+                "未暂停且空闲的队列应等历史加载后派发"
+            );
+        });
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::History {
+                    session_id: sid.clone(),
+                    messages: Vec::new(),
+                }],
+                cx,
+            );
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                view.chats
+                    .get(&session_id)
+                    .map(|chat| {
+                        chat.blocks
+                            .iter()
+                            .filter(|block| {
+                                matches!(block, Block::User { text, .. } if text == "排队一")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            }),
+            1,
+            "未暂停队列在历史加载后应自动发出队首"
+        );
+        let after_dispatch = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .list_queued_prompts(&session_id)
+                .expect("读库")
+        });
+        let remaining: Vec<&str> = after_dispatch
+            .prompts
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        assert_eq!(remaining, ["排队二"], "自动发出的队首应从库里移除");
+
+        // 删除会话：级联删掉剩余排队行，内存缓存也清干净。
+        view.update(cx, |view, cx| view.delete_session(&session_id, cx));
+        view.update(cx, |view, cx| view.finalize_delete(&session_id, cx));
+        assert!(view.read_with(cx, |view, _| !view.queued.contains_key(&session_id)));
+        let left = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .list_queued_prompts(&session_id)
+                .expect("读库")
+        });
+        assert!(left.prompts.is_empty(), "删会话必须级联清掉排队消息");
     }
 
     /// 工作流发起卡：首页 Workflow 档位渲染选择器 / 步骤蓝图 / 人工确认徽标 / 开始按钮；
