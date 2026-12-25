@@ -5,7 +5,8 @@
 //! 「流式过程中看到的」是同一条渲染路径。这里不碰 GPUI 布局，只保留滚动与折叠
 //! 这类视图状态。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
 
 use agents_db::{Delegation, SessionStatus};
 use gpui_kit::ScrollHandle;
@@ -13,6 +14,7 @@ use melody_engine::{
     CommandView, PermissionView, PlanEntryView, RpcId, StoredMessage, ToolCallView, TurnUsage,
 };
 
+use super::view::copy_action::{CopyFeedback, CopyOutcome, CopyPhase, CopyTarget};
 use crate::motion::{PresenceTransition, DURATION_STANDARD};
 
 /// 离底超过这个像素距离才显示「跳到最新」按钮，避免轻微滚动就闪烁。
@@ -323,6 +325,10 @@ pub(super) struct ChatState {
     pub subagent_bar_presence: PresenceTransition,
     /// 点击不可用子会话时的诚实提示（挂在对应会话上）。
     pub subagent_note: Option<String>,
+    /// 消息 / 代码块复制按钮的短时反馈（按目标分开，换历史时清掉）。
+    pub copy_feedback: HashMap<CopyTarget, CopyFeedback>,
+    /// 复制反馈的单调代次：不随 `history()` 归零，旧计时器永远撞不上新代次。
+    pub copy_generation: u64,
 }
 
 impl Default for ChatState {
@@ -353,6 +359,8 @@ impl ChatState {
             subagent_bar_open: true,
             subagent_bar_presence: PresenceTransition::new(false, DURATION_STANDARD),
             subagent_note: None,
+            copy_feedback: HashMap::new(),
+            copy_generation: 0,
         }
     }
 
@@ -545,6 +553,7 @@ impl ChatState {
             })
             .collect();
         self.blocks.clear();
+        self.copy_feedback.clear();
         for message in messages {
             if message.is_user() {
                 self.blocks.push(Block::User {
@@ -639,6 +648,42 @@ impl ChatState {
             assistant.streaming = false;
             assistant.thinking_open = false;
         }
+    }
+
+    /// 记录一次复制结果并返回 `(代次, 当前阶段)`；代次交给超时任务判定过期。
+    ///
+    /// 代次来自 [`Self::copy_generation`]，不因换历史重置，因此清掉旧反馈后
+    /// 残留的旧计时器也不会清掉新的反馈。
+    pub fn record_copy(
+        &mut self,
+        target: CopyTarget,
+        outcome: CopyOutcome,
+        now: Instant,
+    ) -> (u64, CopyPhase) {
+        self.copy_generation = self.copy_generation.wrapping_add(1);
+        let generation = self.copy_generation;
+        let feedback = self.copy_feedback.entry(target).or_default();
+        feedback.record(outcome, now, generation);
+        (generation, feedback.phase())
+    }
+
+    /// 反馈超时收起：只清掉同一代次，期间再次复制会重新计时。
+    pub fn expire_copy(&mut self, target: CopyTarget, generation: u64) -> bool {
+        let Some(feedback) = self.copy_feedback.get_mut(&target) else {
+            return false;
+        };
+        feedback.expire(generation)
+    }
+
+    /// 当前时刻各复制目标的反馈阶段（已过期的目标不进入快照）。
+    pub fn copy_phases(&self, now: Instant) -> HashMap<CopyTarget, CopyPhase> {
+        self.copy_feedback
+            .iter()
+            .filter_map(|(target, feedback)| {
+                let phase = feedback.phase_at(now);
+                (phase != CopyPhase::Idle).then_some((*target, phase))
+            })
+            .collect()
     }
 }
 
@@ -1046,5 +1091,49 @@ mod tests {
         assert_eq!(chat.subagent_note.as_deref(), Some("子会话不可用"));
         chat.clear_subagent_note();
         assert!(chat.subagent_note.is_none());
+    }
+
+    #[test]
+    fn chat_copy_feedback_scopes_targets_and_keeps_generation_across_history() {
+        let now = std::time::Instant::now();
+        let target = CopyTarget::UserMessage { block: 0 };
+        let other = CopyTarget::CodeBlock { block: 1, key: 7 };
+        let mut chat = ChatState::new();
+        assert!(chat.copy_phases(now).is_empty());
+
+        let (generation, phase) = chat.record_copy(target, CopyOutcome::Copied, now);
+        assert_eq!(phase, CopyPhase::Copied);
+        assert_eq!(
+            chat.copy_phases(now).get(&target).copied(),
+            Some(CopyPhase::Copied)
+        );
+        assert!(!chat.copy_phases(now).contains_key(&other));
+        assert!(chat.expire_copy(target, generation));
+        assert!(chat.copy_phases(now).is_empty());
+
+        // history() 清掉反馈表但不重置代次：旧计时器不得清掉换历史后的新反馈。
+        chat.record_copy(other, CopyOutcome::Unavailable, now);
+        let (pre_history_generation, _) = chat.record_copy(target, CopyOutcome::Copied, now);
+        chat.history(Vec::new(), ChatDefaults::default());
+        assert!(
+            chat.copy_phases(now).is_empty(),
+            "重建历史必须清掉旧目标的反馈"
+        );
+        let (post_history_generation, phase) = chat.record_copy(target, CopyOutcome::Copied, now);
+        assert!(
+            post_history_generation > pre_history_generation,
+            "换历史后代次仍须单调递增"
+        );
+        assert_eq!(phase, CopyPhase::Copied);
+        assert!(
+            !chat.expire_copy(target, pre_history_generation),
+            "换历史前的旧计时器不得清掉新反馈"
+        );
+        assert_eq!(
+            chat.copy_phases(now).get(&target).copied(),
+            Some(CopyPhase::Copied)
+        );
+        assert!(chat.expire_copy(target, post_history_generation));
+        assert!(chat.copy_phases(now).is_empty());
     }
 }

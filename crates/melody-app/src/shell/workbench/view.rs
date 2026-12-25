@@ -77,11 +77,14 @@ use crate::terminal_surface::{
 
 #[path = "approval.rs"]
 mod approval;
+#[path = "copy_action.rs"]
+pub(super) mod copy_action;
 #[path = "outline.rs"]
 mod outline;
 #[path = "selection_quote.rs"]
 mod selection_quote;
 
+use copy_action::{CopyButtonSpec, CopyOutcome, CopyPhase, CopyTarget};
 pub(super) use outline::SendOrigin;
 use outline::{HoldState, Outline, SendMenuChoice};
 use selection_quote::{
@@ -3672,6 +3675,82 @@ impl WorkbenchView {
         remove_quote_for_session(&mut self.composer_quote, session_id)
     }
 
+    /// 执行一次对话流复制（消息或代码块）：点击时才提取与归一化正文，
+    /// 渲染帧只做无分配的「能否复制」检查。
+    fn apply_copy_target(
+        &mut self,
+        session_id: &str,
+        target: CopyTarget,
+        code: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = {
+            let Some(chat) = self.chats.get(session_id) else {
+                return;
+            };
+            match target {
+                CopyTarget::UserMessage { block } => match chat.blocks.get(block) {
+                    Some(Block::User { text, .. }) => copy_action::message_copy_payload(text),
+                    _ => None,
+                },
+                CopyTarget::AssistantMessage { block } => match chat.blocks.get(block) {
+                    Some(Block::Assistant(assistant)) => {
+                        copy_action::message_copy_payload(&assistant.text)
+                    }
+                    _ => None,
+                },
+                CopyTarget::CodeBlock { .. } => {
+                    code.as_deref().and_then(copy_action::code_copy_payload)
+                }
+            }
+        };
+        let outcome = match payload {
+            Some(payload) => {
+                if payload.truncated {
+                    tracing::debug!(
+                        chars = payload.text.chars().count(),
+                        "复制内容超过长度上限，已截断"
+                    );
+                }
+                copy_action::write_clipboard_checked(cx, &payload.text)
+            }
+            None => CopyOutcome::Empty,
+        };
+        let now = Instant::now();
+        let Some(chat) = self.chats.get_mut(session_id) else {
+            return;
+        };
+        let (generation, phase) = chat.record_copy(target, outcome, now);
+        if phase != CopyPhase::Idle {
+            let session = session_id.to_string();
+            let duration = copy_action::feedback_duration(phase);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.expire_copy_feedback(&session, target, generation, cx);
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// 复制反馈到时收起：只清掉同一代次，期间再次复制会重新计时。
+    fn expire_copy_feedback(
+        &mut self,
+        session_id: &str,
+        target: CopyTarget,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.get_mut(session_id) else {
+            return;
+        };
+        if chat.expire_copy(target, generation) {
+            cx.notify();
+        }
+    }
+
     /// 消费 TextView 链接点击队列：下一次渲染时弹出确认框。
     fn drain_link_clicks(&mut self) {
         let clicks = {
@@ -7248,6 +7327,8 @@ impl WorkbenchView {
         let jump_visible = chat.jump_presence.is_mounted(now);
         let jump_progress = chat.jump_presence.progress(now);
         let unseen = chat.unseen;
+        // 当前时刻的复制反馈快照：过期目标不进入快照，渲染只读这一份。
+        let copy_phases = chat.copy_phases(now);
 
         let mut rows: Vec<AnyElement> = Vec::with_capacity(chat.blocks.len());
         for (index, block) in chat.blocks.iter().enumerate() {
@@ -7260,6 +7341,8 @@ impl WorkbenchView {
                 &self.delegations,
                 &self.link_clicks,
                 find_overlay.as_ref(),
+                &copy_phases,
+                reduce_motion,
                 cx,
             ));
         }
@@ -9477,6 +9560,8 @@ fn render_block(
     delegations: &HashMap<String, DelegationCard>,
     link_clicks: &Arc<Mutex<Vec<(String, String)>>>,
     find: Option<&FindOverlay<'_>>,
+    copy_phases: &HashMap<CopyTarget, CopyPhase>,
+    reduce_motion: bool,
     cx: &mut Context<WorkbenchView>,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -9484,7 +9569,6 @@ fn render_block(
     let mono = theme.mono_font_family.clone();
     let element: AnyElement = match block {
         Block::User { text, .. } => {
-            let copy_text = text.clone();
             let highlight = find.and_then(|overlay| overlay.highlight(index, FindField::UserText));
             let body = match highlight {
                 Some(highlight) => {
@@ -9522,56 +9606,66 @@ fn render_block(
                 move || format!("wb-user-bubble-{index}"),
             );
             let weak_fork = weak.clone();
-            probe_dynamic(
-                h_flex()
-                    .group("wb-user-msg")
-                    .relative()
-                    .w_full()
-                    .justify_end()
-                    // 右侧留一条窄槽给悬浮出现的复制 / 分叉图标：贴边、不压正文。
-                    .pr(px(16.))
-                    .child(bubble)
-                    .child(probe_dynamic(
-                        div()
-                            .id(SharedString::from(format!("wb-copy-{index}")))
-                            .absolute()
-                            .right(px(0.))
-                            .bottom(px(6.))
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .cursor_pointer()
-                            .opacity(0.)
-                            .group_hover("wb-user-msg", |style| style.opacity(1.))
-                            .hover(|style| style.text_color(theme.foreground))
-                            .on_click(move |_, _, cx: &mut App| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                            })
-                            .child(gpui_kit::assets::IconName::Copy),
-                        move || format!("wb-copy-{index}"),
-                    ))
-                    .child(probe_dynamic(
-                        div()
-                            .id(SharedString::from(format!("wb-fork-{index}")))
-                            .absolute()
-                            .right(px(0.))
-                            .bottom(px(24.))
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .cursor_pointer()
-                            .opacity(0.)
-                            .group_hover("wb-user-msg", |style| style.opacity(1.))
-                            .hover(|style| style.text_color(theme.foreground))
-                            .on_click(move |_, _, cx: &mut App| {
-                                let _ = weak_fork.update(cx, |view, cx| {
-                                    view.fork_session_at_block(index, cx);
-                                });
-                            })
-                            .child(gpui_kit::assets::IconName::Split),
-                        move || format!("wb-fork-{index}"),
-                    )),
-                move || format!("wb-user-row-{index}"),
+            let target = CopyTarget::UserMessage { block: index };
+            let phase = copy_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
+            let weak_copy = weak.clone();
+            let session_copy = session_id.to_string();
+            let copy_button = copy_action::copy_button(
+                CopyButtonSpec {
+                    id: SharedString::from(format!("wb-copy-{index}")),
+                    idle_label: "复制消息",
+                    phase,
+                    show_text: false,
+                    show_idle_text: false,
+                    enabled: copy_action::has_copyable_text(text),
+                    compact: true,
+                    icon_size: px(12.),
+                    palette,
+                    reduce_motion,
+                },
+                move |_window, cx| {
+                    let _ = weak_copy.update(cx, |view, cx| {
+                        view.apply_copy_target(&session_copy, target, None, cx);
+                    });
+                },
             )
-            .into_any_element()
+            .absolute()
+            .right(px(0.))
+            .bottom(px(6.))
+            .opacity(if phase == CopyPhase::Idle { 0. } else { 1. })
+            .group_hover("wb-user-msg", |style| style.opacity(1.));
+            let mut row = h_flex()
+                .group("wb-user-msg")
+                .relative()
+                .w_full()
+                .justify_end()
+                // 右侧留一条窄槽给悬浮出现的复制 / 分叉图标：贴边、不压正文。
+                .pr(px(16.))
+                .child(bubble)
+                .child(probe_dynamic(copy_button, move || {
+                    format!("wb-copy-{index}")
+                }));
+            row = row.child(probe_dynamic(
+                div()
+                    .id(SharedString::from(format!("wb-fork-{index}")))
+                    .absolute()
+                    .right(px(0.))
+                    .bottom(px(24.))
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .opacity(0.)
+                    .group_hover("wb-user-msg", |style| style.opacity(1.))
+                    .hover(|style| style.text_color(theme.foreground))
+                    .on_click(move |_, _, cx: &mut App| {
+                        let _ = weak_fork.update(cx, |view, cx| {
+                            view.fork_session_at_block(index, cx);
+                        });
+                    })
+                    .child(gpui_kit::assets::IconName::Split),
+                move || format!("wb-fork-{index}"),
+            ));
+            probe_dynamic(row, move || format!("wb-user-row-{index}")).into_any_element()
         }
         Block::Assistant(assistant) => {
             let mut column = v_flex().w_full().gap_2().group("wb-assistant-msg");
@@ -9663,9 +9757,15 @@ fn render_block(
                     .with_selection(palette.primary.alpha(0.26))
                     .with_border(palette.border)
                     .with_code_background(palette.surface.alpha(0.45))
+                    // 代码块右上角常驻语言与复制按钮，顶部留出与默认语言标签一致的空间。
+                    .with_code_block(StyleRefinement::default().pt(px(28.)))
                     .with_dark(theme.mode.is_dark());
                 let clicks = link_clicks.clone();
                 let session = session_id.to_string();
+                let weak_code = weak.clone();
+                let code_phases = copy_phases.clone();
+                let code_session = session_id.to_string();
+                let code_palette = *palette;
                 column = column.child(
                     div()
                         .w_full()
@@ -9682,6 +9782,60 @@ fn render_block(
                             .w_full()
                             .style(markdown_style)
                             .selectable(true)
+                            .code_block_actions(move |code_block, _window, _cx| {
+                                let code = code_block.code();
+                                let key = code_block
+                                    .span
+                                    .map(|span| span.start as u64)
+                                    .unwrap_or_else(|| copy_action::stable_text_key(&code));
+                                let target = CopyTarget::CodeBlock { block: index, key };
+                                let phase =
+                                    code_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
+                                let weak_click = weak_code.clone();
+                                let session_click = code_session.clone();
+                                let code_click = code.clone();
+                                let button = copy_action::copy_button(
+                                    CopyButtonSpec {
+                                        id: SharedString::from(format!(
+                                            "wb-code-copy-{index}-{key}"
+                                        )),
+                                        idle_label: "复制代码",
+                                        phase,
+                                        show_text: true,
+                                        show_idle_text: true,
+                                        enabled: copy_action::has_copyable_text(&code),
+                                        compact: false,
+                                        icon_size: px(12.),
+                                        palette: &code_palette,
+                                        reduce_motion,
+                                    },
+                                    move |_window, cx| {
+                                        let _ = weak_click.update(cx, |view, cx| {
+                                            view.apply_copy_target(
+                                                &session_click,
+                                                target,
+                                                Some(code_click.clone()),
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                );
+                                let mut actions =
+                                    h_flex().items_center().gap(px(6.)).flex_shrink_0();
+                                if let Some(lang) =
+                                    code_block.lang().filter(|lang| !lang.is_empty())
+                                {
+                                    actions = actions.child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(code_palette.muted)
+                                            .child(lang),
+                                    );
+                                }
+                                actions.child(probe_dynamic(button, move || {
+                                    format!("wb-code-copy-{index}")
+                                }))
+                            })
                             .on_link_click(move |url, event, _, cx| {
                                 let primary = match event {
                                     ClickEvent::Mouse(click) => {
@@ -9722,24 +9876,57 @@ fn render_block(
                 );
             }
             let weak_fork = weak.clone();
+            let target = CopyTarget::AssistantMessage { block: index };
+            let phase = copy_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
+            let weak_copy = weak.clone();
+            let session_copy = session_id.to_string();
+            let copy_button = copy_action::copy_button(
+                CopyButtonSpec {
+                    id: SharedString::from(format!("wb-assistant-copy-{index}")),
+                    idle_label: "复制回复",
+                    phase,
+                    show_text: true,
+                    show_idle_text: true,
+                    enabled: copy_action::has_copyable_text(&assistant.text),
+                    compact: false,
+                    icon_size: px(12.),
+                    palette,
+                    reduce_motion,
+                },
+                move |_window, cx| {
+                    let _ = weak_copy.update(cx, |view, cx| {
+                        view.apply_copy_target(&session_copy, target, None, cx);
+                    });
+                },
+            )
+            .opacity(if phase == CopyPhase::Idle { 0. } else { 1. })
+            .group_hover("wb-assistant-msg", |style| style.opacity(1.));
             column = column.child(
-                h_flex().w_full().justify_end().child(probe_dynamic(
-                    div()
-                        .id(SharedString::from(format!("wb-fork-{index}")))
-                        .text_size(px(11.))
-                        .text_color(muted)
-                        .cursor_pointer()
-                        .opacity(0.)
-                        .group_hover("wb-assistant-msg", |style| style.opacity(1.))
-                        .hover(|style| style.text_color(theme.foreground))
-                        .on_click(move |_, _, cx: &mut App| {
-                            let _ = weak_fork.update(cx, |view, cx| {
-                                view.fork_session_at_block(index, cx);
-                            });
-                        })
-                        .child("分叉"),
-                    move || format!("wb-fork-{index}"),
-                )),
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .items_center()
+                    .child(probe_dynamic(copy_button, move || {
+                        format!("wb-assistant-copy-{index}")
+                    }))
+                    .child(probe_dynamic(
+                        div()
+                            .id(SharedString::from(format!("wb-fork-{index}")))
+                            .text_size(px(11.))
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .opacity(0.)
+                            .group_hover("wb-assistant-msg", |style| style.opacity(1.))
+                            .hover(|style| style.text_color(theme.foreground))
+                            .on_click(move |_, _, cx: &mut App| {
+                                let _ = weak_fork.update(cx, |view, cx| {
+                                    view.fork_session_at_block(index, cx);
+                                });
+                            })
+                            .child("分叉"),
+                        move || format!("wb-fork-{index}"),
+                    )),
             );
             probe_dynamic(column, move || format!("wb-assistant-block-{index}")).into_any_element()
         }
@@ -11786,13 +11973,13 @@ mod layout_tests {
 
     use super::selection_quote::MessageRole as QuoteRole;
     use super::{
-        choice_current, is_full_access_look, next_mode, AttachedFile, QueuedPrompt, SessionOptions,
-        TerminalTab, WorkbenchSidebar, WorkbenchView, ARCHIVE_UNDO_WINDOW, DELETE_UNDO_WINDOW,
-        HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
+        choice_current, is_full_access_look, next_mode, AttachedFile, CopyPhase, CopyTarget,
+        QueuedPrompt, SessionOptions, TerminalTab, WorkbenchSidebar, WorkbenchView,
+        ARCHIVE_UNDO_WINDOW, DELETE_UNDO_WINDOW, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::routines_scheduler;
-    use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
+    use crate::shell::workbench::chat::{AssistantBlock, Block, ChatDefaults, ChatState};
     use crate::shell::workbench::context_panel::ContextTab;
     use crate::shell::workbench::handoff;
     use crate::shell::workbench::home::{HomeMode, HOME_GREETING};
@@ -11838,6 +12025,52 @@ mod layout_tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, b"not a directory").expect("写占位文件");
         ConfigStore::new(blocker.join("config"))
+    }
+
+    /// 建一个只含一条用户消息的工作台视图（供复制按钮布局 / 反馈几何测试复用）。
+    fn copy_fixture(
+        cx: &mut TestAppContext,
+        reduce_motion: bool,
+        user_text: String,
+    ) -> (
+        Entity<WorkbenchView>,
+        &mut VisualTestContext,
+        String,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut config = AppConfig::default();
+        config.appearance.reduce_motion = reduce_motion;
+        let app_state =
+            cx.update(|cx| cx.new(|_| AppState::new(blocked_config_store(dir.path()), config)));
+        let (view, window_cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        window_cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let workspace = Workspace::new("tst", root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user(user_text);
+        view.update(window_cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        window_cx.run_until_parked();
+        window_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (view, window_cx, session_id, dir)
     }
 
     fn scroll_state(
@@ -12152,6 +12385,211 @@ mod layout_tests {
             copy.left() >= bubble.right(),
             "复制图标压到消息内容：copy {copy:?} bubble {bubble:?}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn copy_actions_copy_message_and_code_block_with_copied_feedback(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let workspace = Workspace::new("tst", root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let assistant_markdown =
+            "回答如下：\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n";
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user("  你好，世界  \n".to_string());
+        chat.delta(false, assistant_markdown);
+        chat.finished(
+            melody_engine::TurnUsage::default(),
+            0,
+            ChatDefaults::default(),
+        );
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(cx);
+        draw(cx);
+
+        let clipboard = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        };
+        let phase = |cx: &mut VisualTestContext, target: CopyTarget| {
+            view.read_with(cx, |view, _| {
+                view.chats
+                    .get(&session_id)
+                    .and_then(|chat| chat.copy_phases(Instant::now()).get(&target).copied())
+            })
+        };
+
+        // 用户消息：复制真实原文（去掉首尾空白），并显示短时反馈。
+        let copy = cx.debug_bounds("wb-copy-0").expect("用户消息复制按钮");
+        cx.simulate_click(copy.center(), Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("你好，世界"),
+            "复制用户消息应写入去掉首尾空白的原文"
+        );
+        let user_target = CopyTarget::UserMessage { block: 0 };
+        assert_eq!(phase(cx, user_target), Some(CopyPhase::Copied));
+        assert!(
+            cx.debug_bounds("wb-copy-feedback-0").is_none(),
+            "紧凑用户消息只切换勾选图标与 aria/tooltip，不渲染悬浮文字"
+        );
+
+        // 助手回复：复制完整 Markdown 正文。
+        let assistant_copy = cx
+            .debug_bounds("wb-assistant-copy-1")
+            .expect("助手回复复制按钮");
+        cx.simulate_click(assistant_copy.center(), Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some(assistant_markdown.trim()),
+            "复制助手回复应写入完整 Markdown 正文"
+        );
+        let assistant_target = CopyTarget::AssistantMessage { block: 1 };
+        assert_eq!(phase(cx, assistant_target), Some(CopyPhase::Copied));
+
+        // 围栏代码块：复制真实代码文本（不含围栏与语言行）。
+        let code_copy = cx
+            .debug_bounds("wb-code-copy-1")
+            .expect("代码块复制按钮应渲染");
+        assert!(code_copy.size.width > px(0.) && code_copy.size.height > px(0.));
+        cx.simulate_click(code_copy.center(), Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("fn main() {\n    println!(\"hi\");\n}"),
+            "复制代码块应写入围栏内的真实代码文本"
+        );
+        let code_copied = view.read_with(cx, |view, _| {
+            view.chats.get(&session_id).is_some_and(|chat| {
+                chat.copy_phases(Instant::now())
+                    .iter()
+                    .any(|(target, phase)| {
+                        matches!(target, CopyTarget::CodeBlock { block: 1, .. })
+                            && *phase == CopyPhase::Copied
+                    })
+            })
+        });
+        assert!(code_copied, "代码块复制后应记录已复制反馈");
+
+        // 有限反馈：1.5 秒后自动回到空闲并收起提示。
+        cx.executor().advance_clock(
+            super::copy_action::COPY_FEEDBACK_DURATION + std::time::Duration::from_millis(50),
+        );
+        cx.run_until_parked();
+        draw(cx);
+        let remaining = view.read_with(cx, |view, _| {
+            view.chats
+                .get(&session_id)
+                .map(|chat| chat.copy_phases(Instant::now()).len())
+                .unwrap_or(0)
+        });
+        assert_eq!(remaining, 0, "1.5 秒后复制反馈应全部收起");
+        assert!(
+            cx.debug_bounds("wb-copy-feedback-0").is_none(),
+            "复制反馈结束后用户消息不残留任何浮层"
+        );
+    }
+
+    /// 用户消息复制按钮与反馈在默认动效与 `reduce_motion` 下都必须留在
+    /// 右侧窄槽里，不得压到消息气泡或越出行边界。
+    #[gpui_kit::test]
+    fn user_copy_feedback_stays_clear_of_bubble_in_both_motion_modes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for reduce_motion in [false, true] {
+            let (view, cx, session_id, _dir) =
+                copy_fixture(cx, reduce_motion, "你好，世界".to_string());
+            let draw = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            draw(cx);
+            draw(cx);
+
+            let row = cx.debug_bounds("wb-user-row-0").expect("wb-user-row-0");
+            let bubble = cx
+                .debug_bounds("wb-user-bubble-0")
+                .expect("wb-user-bubble-0");
+            let copy = cx.debug_bounds("wb-copy-0").expect("wb-copy-0");
+            assert!(copy.size.width > px(0.) && copy.size.height > px(0.));
+            assert!(
+                copy.left() >= bubble.right(),
+                "reduce_motion={reduce_motion} 复制按钮压到消息：copy {copy:?} bubble {bubble:?}"
+            );
+            assert!(
+                copy.right() <= row.right() + px(1.),
+                "reduce_motion={reduce_motion} 复制按钮越出右边界：copy {copy:?} row {row:?}"
+            );
+            assert!(
+                copy.top() >= row.top() - px(1.) && copy.bottom() <= row.bottom() + px(1.),
+                "reduce_motion={reduce_motion} 复制按钮越出纵向行边界：copy {copy:?} row {row:?}"
+            );
+
+            cx.simulate_click(copy.center(), Modifiers::default());
+            draw(cx);
+
+            let copied_row = cx.debug_bounds("wb-user-row-0").expect("wb-user-row-0");
+            let copied_bubble = cx
+                .debug_bounds("wb-user-bubble-0")
+                .expect("wb-user-bubble-0");
+            let copied_copy = cx.debug_bounds("wb-copy-0").expect("wb-copy-0");
+            assert!(
+                copied_copy.left() >= copied_bubble.right(),
+                "reduce_motion={reduce_motion} 已复制状态压到消息：copy {copied_copy:?} bubble {copied_bubble:?}"
+            );
+            assert!(
+                copied_copy.right() <= copied_row.right() + px(1.)
+                    && copied_copy.top() >= copied_row.top() - px(1.)
+                    && copied_copy.bottom() <= copied_row.bottom() + px(1.),
+                "reduce_motion={reduce_motion} 已复制状态越出行边界：copy {copied_copy:?} row {copied_row:?}"
+            );
+            assert!(
+                cx.debug_bounds("wb-copy-feedback-0").is_none(),
+                "reduce_motion={reduce_motion} 紧凑用户消息不渲染悬浮文字 pill"
+            );
+            assert!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref()
+                    == Some("你好，世界")
+            );
+            let phase = view.read_with(cx, |view, _| {
+                view.chats.get(&session_id).and_then(|chat| {
+                    chat.copy_phases(Instant::now())
+                        .get(&CopyTarget::UserMessage { block: 0 })
+                        .copied()
+                })
+            });
+            assert_eq!(phase, Some(CopyPhase::Copied));
+        }
     }
 
     #[test]
