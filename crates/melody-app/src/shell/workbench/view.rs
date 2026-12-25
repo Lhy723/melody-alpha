@@ -3592,6 +3592,11 @@ impl WorkbenchView {
 
     /// 按下发送键：启动 450ms 计时；空输入不弹菜单。
     pub(super) fn begin_send_hold(&mut self, origin: SendOrigin, cx: &mut Context<Self>) {
+        if self.send_click_suppressed {
+            // 菜单打开时再次按在发送键上：外部按下处理已收起菜单并标记本次点击，
+            // 这里不再重新计时，等松手后的点击被 `on_send_click` 吞掉。
+            return;
+        }
         if !self.has_composer_content(cx) {
             return;
         }
@@ -3647,6 +3652,8 @@ impl WorkbenchView {
 
     /// 指针在阈值前离开发送键 / 松开在按钮外：取消计时，不算点击。
     pub(super) fn cancel_send_hold_out(&mut self, cx: &mut Context<Self>) {
+        // 按下被拦下的那一次若没有形成点击，松手在按钮外或指针离开时清掉抑制标记。
+        self.send_click_suppressed = false;
         if self.send_hold.is_pressing() {
             self.send_hold.cancel_press();
             self.send_hold_seq = self.send_hold_seq.wrapping_add(1);
@@ -3654,8 +3661,12 @@ impl WorkbenchView {
         }
     }
 
-    /// 发送菜单外部按下：关闭菜单（不触发发送）。
+    /// 发送菜单外部按下：关闭菜单（不触发发送）。若这次按下正落在发送键上，
+    /// 记下抑制标记，让随后的 `begin_send_hold` 不再计时、`on_send_click` 吞掉点击。
     pub(super) fn cancel_send_hold_on_outside_press(&mut self, cx: &mut Context<Self>) {
+        if self.send_hold.is_menu_open() && self.send_button_hovered {
+            self.send_click_suppressed = true;
+        }
         self.cancel_send_menu(cx);
     }
 
@@ -17487,8 +17498,62 @@ mod layout_tests {
             let _ = window.draw(cx);
         });
         assert!(cx.debug_bounds("wb-send-menu").is_some(), "松手不关菜单");
+
+        // 1a. 菜单打开时再次按发送键：只收起菜单，吞掉这次点击且不重新计时。
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_click(send.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "再按发送键应只收起菜单"
+        );
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "拦下的这次按下不得重新开始长按计时"
+        );
+        view.read_with(cx, |view, cx| {
+            assert!(!view.send_hold.is_menu_open());
+            assert!(!view.send_hold.is_pressing());
+            assert!(!view.send_click_suppressed, "抑制标记应被这次点击消费");
+            assert_eq!(view.composer.read(cx).value(), "保持输入");
+            assert!(view
+                .queued
+                .get(&session_id)
+                .is_none_or(|queue| queue.is_empty()));
+        });
+        assert_eq!(user_count(cx, &session_id), 1, "再按发送键不得发送消息");
+
+        // 1b. 重开菜单后点击菜单外区域：关闭菜单，输入、队列与消息都保持原样。
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-send-menu").is_some(), "重开菜单");
+        cx.simulate_mouse_up(send.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
         let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
         let outside = point(transcript.center().x, transcript.top() + px(120.));
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        cx.run_until_parked();
         cx.simulate_click(outside, Modifiers::default());
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -17545,5 +17610,19 @@ mod layout_tests {
             assert_eq!(view.composer.read(cx).value(), "保持输入");
         });
         assert_eq!(user_count(cx, &session_id), 1, "离开后松手不得发送");
+
+        // 3. 抑制只作用于那一次再按：之后的普通点击仍照旧立即发送。
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_click(send.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(user_count(cx, &session_id), 2, "后续普通点击应立即发送");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).value(), "");
+        });
     }
 }
