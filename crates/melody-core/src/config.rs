@@ -500,6 +500,24 @@ pub const DEFAULT_BOT_AGENT_PRESET: &str = "claude-code";
 
 /// Bot 开场提示词最大字符数。
 pub const BOT_STARTER_PROMPT_MAX_CHARS: usize = 20_000;
+/// 侧栏 Bot 分组数量上限。
+pub const MAX_BOT_GROUPS: usize = 100;
+/// Bot 分组名称最大字符数。
+pub const BOT_GROUP_NAME_MAX_CHARS: usize = 100;
+/// Bot 分组 id 最大字符数。
+pub const BOT_GROUP_ID_MAX_CHARS: usize = 128;
+
+/// 侧栏里的一个 Bot 分组（Kettu `BotGroup`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotGroup {
+    /// 稳定 id（配置内唯一，例如 `group-1`）。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+    /// 是否折叠（组内 Bot 收起，标题仍可见）。
+    pub collapsed: bool,
+}
 
 /// 内置侧栏导航项 id，顺序即默认展示顺序。
 ///
@@ -551,6 +569,17 @@ pub struct SidebarNavSettings {
     /// 历史配置可以无损升级；空提示词不落盘。
     #[serde(default)]
     pub bot_starter_prompts: BTreeMap<String, String>,
+    /// 侧栏 Bot 分组列表（顺序即展示顺序）。
+    ///
+    /// 旧版 `config.json` 没有该字段：默认空列表，未分组的 Bot 仍照常显示。
+    #[serde(default)]
+    pub bot_groups: Vec<BotGroup>,
+    /// Bot 名称 → 所属分组 id；缺失表示未分组。
+    ///
+    /// 删除分组或删除 Bot 时对应条目会被清掉，未知 / 孤儿条目在
+    /// [`Self::sanitize`] 中剔除。
+    #[serde(default)]
+    pub bot_group_members: BTreeMap<String, String>,
     /// 可见的内置导航项 id（按用户配置的展示顺序）。
     ///
     /// 旧版配置没有该字段时回落到默认顺序；未知 / 重复 id 在
@@ -573,6 +602,8 @@ impl Default for SidebarNavSettings {
             bots: Vec::new(),
             bot_agent_presets: BTreeMap::new(),
             bot_starter_prompts: BTreeMap::new(),
+            bot_groups: Vec::new(),
+            bot_group_members: BTreeMap::new(),
             nav_order: default_sidebar_nav_order(),
             nav_hidden: Vec::new(),
         }
@@ -594,6 +625,7 @@ impl SidebarNavSettings {
         self.bots.retain(|name| seen.insert(name.clone()));
         self.sanitize_bot_presets();
         self.sanitize_bot_prompts();
+        self.sanitize_bot_groups();
         self.sanitize_nav();
     }
 
@@ -763,11 +795,157 @@ impl SidebarNavSettings {
         name
     }
 
-    /// 删除一个 Bot 及其 Agent 预设与开场提示词。
+    /// 删除一个 Bot 及其 Agent 预设、开场提示词与分组归属。
     pub fn remove_bot(&mut self, name: &str) {
         self.bots.retain(|bot| bot != name);
         self.bot_agent_presets.remove(name);
         self.bot_starter_prompts.remove(name);
+        self.bot_group_members.remove(name);
+    }
+
+    /// 清理 Bot 分组与归属：裁剪 / 截断名称、丢弃空项与重复 id、限制数量，
+    /// 并清掉指向未知 Bot 或不存在的分组的归属。
+    fn sanitize_bot_groups(&mut self) {
+        let mut cleaned = Vec::with_capacity(self.bot_groups.len().min(MAX_BOT_GROUPS));
+        let mut seen = std::collections::BTreeSet::new();
+        for mut group in std::mem::take(&mut self.bot_groups) {
+            group.id = truncate_chars(group.id.trim(), BOT_GROUP_ID_MAX_CHARS);
+            group.name = truncate_chars(group.name.trim(), BOT_GROUP_NAME_MAX_CHARS);
+            if group.id.is_empty() || group.name.is_empty() || !seen.insert(group.id.clone()) {
+                continue;
+            }
+            cleaned.push(group);
+            if cleaned.len() >= MAX_BOT_GROUPS {
+                break;
+            }
+        }
+        self.bot_groups = cleaned;
+        let bots = &self.bots;
+        let groups = &self.bot_groups;
+        let members = std::mem::take(&mut self.bot_group_members);
+        let mut cleaned_members = BTreeMap::new();
+        for (bot, group) in members {
+            let bot = bot.trim().to_string();
+            let group = group.trim().to_string();
+            let valid = !bot.is_empty()
+                && bots.iter().any(|item| item == &bot)
+                && groups.iter().any(|item| item.id == group);
+            if valid {
+                cleaned_members.entry(bot).or_insert(group);
+            }
+        }
+        self.bot_group_members = cleaned_members;
+    }
+
+    /// 按 id 查找 Bot 分组。
+    pub fn bot_group(&self, id: &str) -> Option<&BotGroup> {
+        self.bot_groups.iter().find(|group| group.id == id)
+    }
+
+    /// 某个 Bot 所属分组的 id；未分组返回 `None`。
+    pub fn bot_group_of(&self, bot: &str) -> Option<&str> {
+        self.bot_group_members.get(bot).map(String::as_str)
+    }
+
+    /// 新建一个 Bot 分组（名称裁剪 / 截断；空名或达到上限返回 `None`）。
+    ///
+    /// 返回新分组的稳定 id，默认展开。
+    pub fn create_bot_group(&mut self, name: &str) -> Option<String> {
+        let name = truncate_chars(name.trim(), BOT_GROUP_NAME_MAX_CHARS);
+        if name.is_empty() || self.bot_groups.len() >= MAX_BOT_GROUPS {
+            return None;
+        }
+        let mut ordinal = 1usize;
+        let id = loop {
+            let candidate = format!("group-{ordinal}");
+            if !self.bot_groups.iter().any(|group| group.id == candidate) {
+                break candidate;
+            }
+            ordinal += 1;
+        };
+        self.bot_groups.push(BotGroup {
+            id: id.clone(),
+            name,
+            collapsed: false,
+        });
+        Some(id)
+    }
+
+    /// 重命名一个 Bot 分组；未知 id、空名或名称未变化返回 `false`。
+    pub fn rename_bot_group(&mut self, id: &str, name: &str) -> bool {
+        let name = truncate_chars(name.trim(), BOT_GROUP_NAME_MAX_CHARS);
+        if name.is_empty() {
+            return false;
+        }
+        let Some(group) = self.bot_groups.iter_mut().find(|group| group.id == id) else {
+            return false;
+        };
+        if group.name == name {
+            return false;
+        }
+        group.name = name;
+        true
+    }
+
+    /// 删除一个 Bot 分组并清掉组内 Bot 的归属（Bot 本身保留为未分组）。
+    pub fn delete_bot_group(&mut self, id: &str) -> bool {
+        let before = self.bot_groups.len();
+        self.bot_groups.retain(|group| group.id != id);
+        if self.bot_groups.len() == before {
+            return false;
+        }
+        self.bot_group_members.retain(|_, group| group != id);
+        true
+    }
+
+    /// 设置某个 Bot 分组的折叠状态；未知 id 返回 `false`。
+    pub fn set_bot_group_collapsed(&mut self, id: &str, collapsed: bool) -> bool {
+        let Some(group) = self.bot_groups.iter_mut().find(|group| group.id == id) else {
+            return false;
+        };
+        if group.collapsed == collapsed {
+            return false;
+        }
+        group.collapsed = collapsed;
+        true
+    }
+
+    /// 翻转某个 Bot 分组的折叠状态；未知 id 返回 `false`。
+    pub fn toggle_bot_group_collapsed(&mut self, id: &str) -> bool {
+        let Some(group) = self.bot_groups.iter_mut().find(|group| group.id == id) else {
+            return false;
+        };
+        group.collapsed = !group.collapsed;
+        true
+    }
+
+    /// 把某个 Bot 移入分组（`None` 表示移出分组）。
+    ///
+    /// 未知 Bot / 未知分组或归属未变化时返回 `false`。
+    pub fn move_bot_to_group(&mut self, bot: &str, group: Option<&str>) -> bool {
+        if !self.bots.iter().any(|item| item == bot) {
+            return false;
+        }
+        match group {
+            Some(group_id) => {
+                if !self.bot_groups.iter().any(|item| item.id == group_id) {
+                    return false;
+                }
+                if self.bot_group_of(bot) == Some(group_id) {
+                    return false;
+                }
+                self.bot_group_members
+                    .insert(bot.to_string(), group_id.to_string());
+                true
+            }
+            None => self.bot_group_members.remove(bot).is_some(),
+        }
+    }
+
+    /// 清空全部分组与归属（Bot 列表保持不变）。
+    pub fn reset_bot_groups(&mut self) {
+        self.bot_groups.clear();
+        self.bot_group_members.clear();
     }
 
     /// 预设表与名称列表双向对齐：空白项丢弃、孤儿项清掉、缺省项补默认预设。
@@ -2890,6 +3068,173 @@ mod tests {
         let loaded = store.read()?;
         assert_eq!(loaded.onboarding.completed, Some(true));
         assert!(!loaded.onboarding.should_show());
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_nav_bot_groups_sanitize_and_roundtrip() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+
+        // 旧版配置没有 bot_groups / bot_group_members：空分组、Bot 照常可读。
+        fs::write(
+            store.config_path(),
+            br#"{"sidebar_nav":{"bots":["Bot 1"]}}"#,
+        )?;
+        let loaded = store.read()?;
+        assert!(loaded.sidebar_nav.bot_groups.is_empty());
+        assert!(loaded.sidebar_nav.bot_group_members.is_empty());
+
+        // 脏数据：名称裁剪 / 截断、空项与重复 id 丢弃、数量封顶；孤儿归属清掉。
+        let long_name = "组".repeat(BOT_GROUP_NAME_MAX_CHARS + 10);
+        let mut dirty: AppConfig = serde_json::from_str(&format!(
+            r#"{{"sidebar_nav":{{
+                "bots":["Bot 1","Bot 2"],
+                "bot_groups":[
+                    {{"id":" g1 ","name":"  研究  ","collapsed":true}},
+                    {{"id":"g1","name":"重复"}},
+                    {{"id":"","name":"无 id"}},
+                    {{"id":"g2","name":"   "}},
+                    {{"id":"g3","name":"{long_name}"}}
+                ],
+                "bot_group_members":{{
+                    "Bot 1":"g1","Bot 2":"ghost","Ghost":"g1","Bot 1 ":"g3"
+                }}
+            }}}}"#
+        ))?;
+        dirty.normalize();
+        let nav = &dirty.sidebar_nav;
+        assert_eq!(nav.bot_groups.len(), 2, "重复 id / 空 id / 空名应被丢弃");
+        assert_eq!(nav.bot_groups[0].id, "g1");
+        assert_eq!(nav.bot_groups[0].name, "研究");
+        assert!(nav.bot_groups[0].collapsed);
+        assert_eq!(
+            nav.bot_groups[1].name.chars().count(),
+            BOT_GROUP_NAME_MAX_CHARS,
+            "超长名称按字符截断"
+        );
+        assert_eq!(nav.bot_group_of("Bot 1"), Some("g1"));
+        assert!(nav.bot_group_of("Bot 2").is_none(), "未知分组归属丢弃");
+        assert_eq!(
+            nav.bot_group_members.len(),
+            1,
+            "未知 Bot 与仅空白差异的重复键不产生孤儿"
+        );
+
+        let mut many: SidebarNavSettings = SidebarNavSettings::default();
+        for index in 0..MAX_BOT_GROUPS + 5 {
+            many.bot_groups.push(BotGroup {
+                id: format!("g-{index}"),
+                name: format!("组 {index}"),
+                collapsed: false,
+            });
+        }
+        many.sanitize();
+        assert_eq!(many.bot_groups.len(), MAX_BOT_GROUPS);
+
+        // 新建 / 重命名 / 折叠 / 移入移出 / 删除清理 / 路由往返。
+        let mut config = AppConfig::default();
+        let nav = &mut config.sidebar_nav;
+        nav.add_bot();
+        nav.add_bot();
+        let Some(first) = nav.create_bot_group("  研究  ") else {
+            panic!("新建分组");
+        };
+        assert_eq!(nav.bot_group(&first).map(|g| g.name.as_str()), Some("研究"));
+        assert!(nav.create_bot_group("   ").is_none(), "空名不创建");
+        let Some(second) = nav.create_bot_group("工作") else {
+            panic!("第二个分组");
+        };
+        assert_ne!(first, second);
+        assert!(nav.move_bot_to_group("Bot 1", Some(&first)));
+        assert!(
+            !nav.move_bot_to_group("Bot 1", Some(&first)),
+            "重复移入无变化"
+        );
+        assert!(
+            !nav.move_bot_to_group("Bot 1", Some("ghost")),
+            "未知分组不写入"
+        );
+        assert!(
+            !nav.move_bot_to_group("Ghost", Some(&first)),
+            "未知 Bot 不写入"
+        );
+        assert!(nav.rename_bot_group(&first, "  深度研究  "));
+        assert_eq!(
+            nav.bot_group(&first).map(|g| g.name.as_str()),
+            Some("深度研究")
+        );
+        assert!(!nav.rename_bot_group(&first, "  "), "空名不重命名");
+        assert!(!nav.rename_bot_group("ghost", "x"));
+        assert!(nav.toggle_bot_group_collapsed(&second));
+        assert!(nav.bot_group(&second).is_some_and(|g| g.collapsed));
+        assert!(nav.set_bot_group_collapsed(&second, false));
+        assert!(!nav.set_bot_group_collapsed(&second, false));
+        assert!(nav.move_bot_to_group("Bot 2", Some(&second)));
+
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.sidebar_nav.bot_groups, config.sidebar_nav.bot_groups);
+        assert_eq!(
+            loaded.sidebar_nav.bot_group_of("Bot 1"),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            loaded.sidebar_nav.bot_group_of("Bot 2"),
+            Some(second.as_str())
+        );
+
+        // 删除分组只清归属，Bot 本身保留并回到未分组。
+        let nav = &mut config.sidebar_nav;
+        assert!(nav.delete_bot_group(&first));
+        assert!(!nav.delete_bot_group(&first), "重复删除无变化");
+        assert_eq!(nav.bots.len(), 2);
+        assert!(nav.bot_group_of("Bot 1").is_none());
+        assert_eq!(nav.bot_group_of("Bot 2"), Some(second.as_str()));
+
+        // 删除 Bot 连带清掉它的分组归属。
+        nav.move_bot_to_group("Bot 1", Some(&second));
+        nav.remove_bot("Bot 1");
+        assert!(nav.bot_group_of("Bot 1").is_none());
+        nav.remove_bot("Bot 2");
+        assert!(nav.bot_group_members.is_empty());
+
+        // 移出分组 + 重置清空全部结构与归属。
+        let mut nav = SidebarNavSettings::default();
+        nav.add_bot();
+        let Some(group) = nav.create_bot_group("A") else {
+            panic!("分组");
+        };
+        assert!(nav.move_bot_to_group("Bot 1", Some(&group)));
+        assert!(nav.move_bot_to_group("Bot 1", None));
+        assert!(!nav.move_bot_to_group("Bot 1", None), "已未分组时无变化");
+        nav.move_bot_to_group("Bot 1", Some(&group));
+        nav.reset_bot_groups();
+        assert!(nav.bot_groups.is_empty());
+        assert!(nav.bot_group_members.is_empty());
+        assert_eq!(nav.bots, vec!["Bot 1".to_string()], "重置只清分组");
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_nav_bot_groups_members_roundtrip_through_config_file() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let mut config = AppConfig::default();
+        config.sidebar_nav.add_bot();
+        config.sidebar_nav.add_bot();
+        let Some(id) = config.sidebar_nav.create_bot_group("设计") else {
+            panic!("分组");
+        };
+        config.sidebar_nav.move_bot_to_group("Bot 2", Some(&id));
+        store.save(&config)?;
+
+        let loaded = store.read()?;
+        assert_eq!(loaded.sidebar_nav.bot_groups.len(), 1);
+        assert_eq!(loaded.sidebar_nav.bot_groups[0].name, "设计");
+        assert!(!loaded.sidebar_nav.bot_groups[0].collapsed);
+        assert_eq!(loaded.sidebar_nav.bot_group_of("Bot 2"), Some(id.as_str()));
+        assert!(loaded.sidebar_nav.bot_group_of("Bot 1").is_none());
         Ok(())
     }
 }
