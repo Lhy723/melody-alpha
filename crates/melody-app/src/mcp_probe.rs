@@ -58,10 +58,13 @@ const MAX_STDERR_BYTES: usize = 4096;
 const MAX_PENDING_STDOUT_LINES: usize = 64;
 /// curl 输出流读取线程向主线程排队的最大分块数。
 const MAX_PENDING_STREAM_CHUNKS: usize = 8;
-/// SSE 单行最大字节数（含超长的 data / event 行）。
-const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
-/// 单个 SSE 事件累计 data 的最大字节数。
-const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
+/// SSE 事件流读取线程向主线程排队的最大分块数（有界通道，满载时反压读线程）。
+const MAX_PENDING_SSE_CHUNKS: usize = 8;
+/// SSE 单行最大字节数（含超长的 data / event 行）；旧版 SSE 常把整条
+/// `tools/list` 响应放在一个 data 行里，需留足余量。
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+/// 单个 SSE 事件累计 data 的最大字节数，与 HTTP 响应上限对齐。
+const MAX_SSE_EVENT_BYTES: usize = MAX_RESPONSE_BYTES;
 /// SSE `event` 名称最大字符数。
 const MAX_SSE_EVENT_NAME_CHARS: usize = 64;
 /// SSE 握手响应头最大字节数。
@@ -2214,6 +2217,76 @@ fn take_stream_head(buffer: &mut Vec<u8>) -> Result<Option<StreamHead>, String> 
     }
 }
 
+fn read_sse_handshake(
+    rx: &Receiver<Result<Vec<u8>, String>>,
+    stderr_rx: Option<&Receiver<Vec<u8>>>,
+    deadline: &Deadline,
+    head_buf: &mut Vec<u8>,
+) -> Result<StreamHead, ProbeFailure> {
+    loop {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return Err(ProbeFailure::failed(format!(
+                "等待 SSE 握手响应超时（{}）",
+                format_duration(deadline.timeout)
+            )));
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(chunk)) => {
+                head_buf.extend_from_slice(&chunk);
+                match take_stream_head(head_buf) {
+                    Ok(Some(head)) => return Ok(head),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        return Err(ProbeFailure::failed(format!(
+                            "解析 SSE 握手响应失败：{error}"
+                        )));
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                return Err(ProbeFailure::failed(format!(
+                    "读取 SSE 握手响应失败：{error}{}",
+                    curl_stderr_suffix(stderr_rx)
+                )));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(ProbeFailure::failed(format!(
+                    "等待 SSE 握手响应超时（{}）",
+                    format_duration(deadline.timeout)
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(ProbeFailure::failed(format!(
+                    "SSE 服务器在返回握手响应前关闭了连接{}",
+                    curl_stderr_suffix(stderr_rx)
+                )));
+            }
+        }
+    }
+}
+
+fn validate_sse_handshake(head: &StreamHead) -> Result<(), ProbeFailure> {
+    if !(200..300).contains(&head.status) {
+        return Err(ProbeFailure::failed(format!(
+            "SSE 握手被服务器拒绝：HTTP {}",
+            head.status
+        )));
+    }
+    if let Some(content_type) = head.header("content-type") {
+        if !content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream")
+        {
+            return Err(ProbeFailure::failed(format!(
+                "SSE 握手响应的 Content-Type 不是 text/event-stream：{}",
+                snippet(content_type, MAX_SNIPPET_CHARS)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn build_sse_get_request(endpoint: &HttpEndpoint) -> String {
     format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
@@ -2242,7 +2315,7 @@ fn sse_curl_args(endpoint: &HttpEndpoint, remaining: Duration) -> Vec<String> {
 }
 
 fn spawn_sse_reader(mut reader: impl Read + Send + 'static) -> Receiver<Result<Vec<u8>, String>> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_SSE_CHUNKS);
     thread::spawn(move || {
         let mut chunk = [0u8; 4096];
         loop {
@@ -2304,8 +2377,10 @@ impl Drop for SseStreamGuard {
 }
 
 struct SseStream {
-    _guard: SseStreamGuard,
+    // 必须先于 `_guard` 声明：Drop 时字段按声明顺序释放，先关闭接收端让可能
+    // 阻塞在背压 send 上的读取线程退出，再由 guard 关闭连接并 join，避免死锁。
     rx: Receiver<Result<Vec<u8>, String>>,
+    _guard: SseStreamGuard,
     stderr_rx: Option<Receiver<Vec<u8>>>,
     chunked: Option<ChunkedDecoder>,
     parser: SseEventParser,
@@ -2330,7 +2405,7 @@ impl SseStream {
                 let tcp_shutdown = stream.try_clone().ok();
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_thread = stop.clone();
-                let (sender, rx) = mpsc::channel();
+                let (sender, rx) = mpsc::sync_channel(MAX_PENDING_SSE_CHUNKS);
                 let reader = thread::spawn(move || {
                     let mut stream = stream;
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
@@ -2419,71 +2494,26 @@ impl SseStream {
         };
 
         let mut head_buf: Vec<u8> = Vec::new();
-        let head = loop {
-            let remaining = deadline.remaining();
-            if remaining.is_zero() {
-                return Err(ProbeFailure::failed(format!(
-                    "等待 SSE 握手响应超时（{}）",
-                    format_duration(deadline.timeout)
-                )));
-            }
-            match rx.recv_timeout(remaining) {
-                Ok(Ok(chunk)) => {
-                    head_buf.extend_from_slice(&chunk);
-                    match take_stream_head(&mut head_buf) {
-                        Ok(Some(head)) => break head,
-                        Ok(None) => continue,
-                        Err(error) => {
-                            return Err(ProbeFailure::failed(format!(
-                                "解析 SSE 握手响应失败：{error}"
-                            )));
-                        }
-                    }
-                }
-                Ok(Err(error)) => {
-                    return Err(ProbeFailure::failed(format!(
-                        "读取 SSE 握手响应失败：{error}{}",
-                        curl_stderr_suffix(stderr_rx.as_ref())
-                    )));
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(ProbeFailure::failed(format!(
-                        "等待 SSE 握手响应超时（{}）",
-                        format_duration(deadline.timeout)
-                    )));
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(ProbeFailure::failed(format!(
-                        "SSE 服务器在返回握手响应前关闭了连接{}",
-                        curl_stderr_suffix(stderr_rx.as_ref())
-                    )));
-                }
+        let head = match read_sse_handshake(&rx, stderr_rx.as_ref(), deadline, &mut head_buf) {
+            Ok(head) => head,
+            Err(error) => {
+                // 先释放接收端：读取线程若被有界通道背压阻塞在 send 上，会立刻
+                // 返回错误并退出，随后 guard 关闭连接并 join 才不会互相等待。
+                drop(rx);
+                return Err(error);
             }
         };
-        if !(200..300).contains(&head.status) {
-            return Err(ProbeFailure::failed(format!(
-                "SSE 握手被服务器拒绝：HTTP {}",
-                head.status
-            )));
-        }
-        if let Some(content_type) = head.header("content-type") {
-            if !content_type
-                .to_ascii_lowercase()
-                .contains("text/event-stream")
-            {
-                return Err(ProbeFailure::failed(format!(
-                    "SSE 握手响应的 Content-Type 不是 text/event-stream：{}",
-                    snippet(content_type, MAX_SNIPPET_CHARS)
-                )));
-            }
+        if let Err(error) = validate_sse_handshake(&head) {
+            drop(rx);
+            return Err(error);
         }
         let chunked = !transfer_decoded
             && head
                 .header("transfer-encoding")
                 .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
         let mut stream = Self {
-            _guard: guard,
             rx,
+            _guard: guard,
             stderr_rx,
             chunked: chunked.then(ChunkedDecoder::new),
             parser: SseEventParser::new(),
@@ -2919,8 +2949,9 @@ mod tests {
         parse_rpc_response, parse_sse_messages, parse_sse_reply, parse_tools_page, probe_server,
         resolve_sse_endpoint, response_is_complete, response_is_complete_mode, sse_curl_args,
         tools_list_request, ChunkedDecoder, HttpScheme, ProbeReport, ProbeStatus, ProbeTool,
-        RpcReply, ServerIdentity, SseEventParser, MAX_PROBE_TOOLS, MAX_SSE_EVENT_BYTES,
-        MAX_SSE_LINE_BYTES, MAX_TOOL_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS, PROTOCOL_VERSION,
+        RpcReply, ServerIdentity, SseEventParser, SseStream, SseStreamGuard, MAX_PROBE_TOOLS,
+        MAX_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES, MAX_SSE_LINE_BYTES, MAX_TOOL_DESCRIPTION_CHARS,
+        MAX_TOOL_NAME_CHARS, PROTOCOL_VERSION,
     };
     use melody_core::config::{McpServerSettings, McpServerTransport};
     use serde_json::{json, Value};
@@ -3396,7 +3427,17 @@ mod tests {
         assert!(events[0].is_message());
         assert_eq!(events[0].data, "{\"a\":2}");
 
-        // 超长单行报错。
+        // 大体积单行 payload（旧版 SSE 常把整条 tools/list 响应放进一个 data 行）
+        // 不应被旧上限误杀；上限与 HTTP 响应上限对齐。
+        assert_eq!(MAX_SSE_EVENT_BYTES, MAX_RESPONSE_BYTES);
+        let mut parser = SseEventParser::new();
+        let big_payload = "z".repeat(512 * 1024);
+        let raw = format!("event: message\ndata: {big_payload}\n\n");
+        let events = parser.push(raw.as_bytes()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.len(), big_payload.len());
+
+        // 超出单行上限报错。
         let mut parser = SseEventParser::new();
         let long_line = format!("data: {}\n", "x".repeat(MAX_SSE_LINE_BYTES));
         assert!(parser
@@ -3416,6 +3457,38 @@ mod tests {
             .push(payload.as_bytes())
             .unwrap_err()
             .contains("事件数据"));
+    }
+
+    #[test]
+    fn sse_stream_drop_unblocks_bounded_reader_before_joining() {
+        let (sender, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // 第一条填满队列，第二条阻塞在 send 上，直到接收端被释放。
+            let _ = sender.send(Ok(vec![b'a']));
+            let blocked = sender.send(Ok(vec![b'b']));
+            let _ = done_tx.send(blocked.is_err());
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let stream = SseStream {
+            rx,
+            _guard: SseStreamGuard {
+                stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                reader: Some(reader),
+                tcp_shutdown: None,
+                child: None,
+            },
+            stderr_rx: None,
+            chunked: None,
+            parser: SseEventParser::new(),
+            events: std::collections::VecDeque::new(),
+            total_bytes: 0,
+        };
+        drop(stream);
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(true)
+        ));
     }
 
     #[test]
