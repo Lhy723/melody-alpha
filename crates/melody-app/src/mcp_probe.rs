@@ -51,6 +51,10 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// stderr 保留的尾部字节数。
 const MAX_STDERR_BYTES: usize = 4096;
+/// stdio 读完线程向探测线程排队的最大行数（有界通道，满载时反压读线程）。
+const MAX_PENDING_STDOUT_LINES: usize = 64;
+/// curl 输出流读取线程向主线程排队的最大分块数。
+const MAX_PENDING_STREAM_CHUNKS: usize = 8;
 /// 错误文案里引用原始内容的最大字符数。
 const MAX_SNIPPET_CHARS: usize = 200;
 
@@ -87,10 +91,14 @@ pub struct ProbeReport {
     pub protocol_version: Option<String>,
     /// 工具列表（名称与描述均已截断，数量不超过 [`MAX_PROBE_TOOLS`]）。
     pub tools: Vec<ProbeTool>,
-    /// 服务器声明的工具总数（分页累计，可能大于 `tools.len()`）。
+    /// 已从服务器获取的工具数量（分页累计；`has_more_tools` 为真时只是已获取部分）。
     pub total_tools: usize,
-    /// 是否因上限截断了工具列表或工具文本。
+    /// 工具列表是否被数量上限或未拉取的分页截断（不含文本裁剪）。
     pub tools_truncated: bool,
+    /// 服务器是否声明了后续分页但未继续拉取（因此 `total_tools` 不是总数）。
+    pub has_more_tools: bool,
+    /// 保留的工具名称或描述是否被文本上限截断。
+    pub tool_text_truncated: bool,
     /// 失败 / 不支持时的中文原因。
     pub error: Option<String>,
     /// 从发起到结束的耗时（毫秒）。
@@ -129,9 +137,30 @@ impl ProbeReport {
                     text.push_str(" · ");
                     text.push_str(version);
                 }
-                text.push_str(&format!(" · 发现 {} 个工具", self.total_tools));
-                if self.tools.len() < self.total_tools || self.tools_truncated {
-                    text.push_str(&format!("（仅展示前 {} 个）", self.tools.len()));
+                if self.has_more_tools {
+                    if self.tools.len() < self.total_tools {
+                        text.push_str(&format!(
+                            " · 已获取 {} 个工具（服务器还有更多分页，仅展示前 {} 个）",
+                            self.total_tools,
+                            self.tools.len()
+                        ));
+                    } else {
+                        text.push_str(&format!(
+                            " · 发现至少 {} 个工具（服务器还有更多分页）",
+                            self.tools.len()
+                        ));
+                    }
+                } else if self.tools.len() < self.total_tools {
+                    text.push_str(&format!(
+                        " · 发现 {} 个工具（仅展示前 {} 个）",
+                        self.total_tools,
+                        self.tools.len()
+                    ));
+                } else {
+                    text.push_str(&format!(" · 发现 {} 个工具", self.total_tools));
+                }
+                if self.tool_text_truncated {
+                    text.push_str("（部分名称或描述已截断）");
                 }
                 text
             }
@@ -155,6 +184,8 @@ struct ProbeData {
     tools: Vec<ProbeTool>,
     total_tools: usize,
     tools_truncated: bool,
+    has_more_tools: bool,
+    tool_text_truncated: bool,
 }
 
 /// 服务器在 `initialize` 响应里自报的信息。
@@ -203,6 +234,8 @@ pub fn probe_server(server: &McpServerSettings, timeout: Duration) -> ProbeRepor
             tools: data.tools,
             total_tools: data.total_tools,
             tools_truncated: data.tools_truncated,
+            has_more_tools: data.has_more_tools,
+            tool_text_truncated: data.tool_text_truncated,
             error: None,
             elapsed_ms,
         },
@@ -214,6 +247,8 @@ pub fn probe_server(server: &McpServerSettings, timeout: Duration) -> ProbeRepor
             tools: Vec::new(),
             total_tools: 0,
             tools_truncated: false,
+            has_more_tools: false,
+            tool_text_truncated: false,
             error: Some(error),
             elapsed_ms,
         },
@@ -225,6 +260,8 @@ pub fn probe_server(server: &McpServerSettings, timeout: Duration) -> ProbeRepor
             tools: Vec::new(),
             total_tools: 0,
             tools_truncated: false,
+            has_more_tools: false,
+            tool_text_truncated: false,
             error: Some(error),
             elapsed_ms,
         },
@@ -399,7 +436,10 @@ fn parse_initialize_reply(reply: &RpcReply) -> Result<ServerIdentity, String> {
 struct ToolsPage {
     tools: Vec<ProbeTool>,
     listed: usize,
-    truncated: bool,
+    /// 本页有工具因数量上限未写入 `tools`。
+    list_truncated: bool,
+    /// 本页写入 `tools` 的某个名称或描述被文本上限截断。
+    text_truncated: bool,
     next_cursor: Option<String>,
 }
 
@@ -412,7 +452,8 @@ fn parse_tools_page(reply: &RpcReply, limit: usize) -> Result<ToolsPage, String>
     };
     let mut tools = Vec::new();
     let mut listed = 0usize;
-    let mut truncated = false;
+    let mut list_truncated = false;
+    let mut text_truncated = false;
     if let Some(value) = object.get("tools") {
         let Some(array) = value.as_array() else {
             return Err("tools/list 的 result.tools 不是数组".to_string());
@@ -430,12 +471,12 @@ fn parse_tools_page(reply: &RpcReply, limit: usize) -> Result<ToolsPage, String>
             }
             listed = listed.saturating_add(1);
             if tools.len() >= limit {
-                truncated = true;
+                list_truncated = true;
                 continue;
             }
             let capped_name = truncate_chars(name, MAX_TOOL_NAME_CHARS);
             if capped_name != name {
-                truncated = true;
+                text_truncated = true;
             }
             let raw_description = tool
                 .get("description")
@@ -447,7 +488,7 @@ fn parse_tools_page(reply: &RpcReply, limit: usize) -> Result<ToolsPage, String>
                 .join(" ");
             let capped_description = truncate_chars(&description, MAX_TOOL_DESCRIPTION_CHARS);
             if capped_description != description {
-                truncated = true;
+                text_truncated = true;
             }
             tools.push(ProbeTool {
                 name: capped_name,
@@ -464,7 +505,8 @@ fn parse_tools_page(reply: &RpcReply, limit: usize) -> Result<ToolsPage, String>
     Ok(ToolsPage {
         tools,
         listed,
-        truncated,
+        list_truncated,
+        text_truncated,
         next_cursor,
     })
 }
@@ -613,7 +655,7 @@ fn spawn_stderr_reader(stderr: impl Read + Send + 'static) -> Arc<Mutex<String>>
 }
 
 fn spawn_stdout_reader(stdout: impl Read + Send + 'static) -> Receiver<Result<String, String>> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_STDOUT_LINES);
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
@@ -634,8 +676,27 @@ fn spawn_stdout_reader(stdout: impl Read + Send + 'static) -> Receiver<Result<St
     receiver
 }
 
+/// 逐块转发子进程输出（用于 curl）：主线程可以边读边判断响应是否完成。
+fn spawn_stream_reader(mut reader: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_STREAM_CHUNKS);
+    thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if sender.send(chunk[..count].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    receiver
+}
+
 fn spawn_raw_reader(mut reader: impl Read + Send + 'static, max_bytes: usize) -> Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -745,7 +806,9 @@ fn probe_stdio(server: &McpServerSettings, timeout: Duration) -> Result<ProbeDat
 
     let mut tools = Vec::new();
     let mut total_tools = 0usize;
-    let mut tools_truncated = false;
+    let mut list_truncated = false;
+    let mut text_truncated = false;
+    let mut has_more_tools = false;
     let mut cursor: Option<String> = None;
     let mut pages = 0usize;
     loop {
@@ -766,24 +829,28 @@ fn probe_stdio(server: &McpServerSettings, timeout: Duration) -> Result<ProbeDat
             .map_err(ProbeFailure::Failed)?;
         total_tools = total_tools.saturating_add(page.listed);
         tools.extend(page.tools);
-        tools_truncated |= page.truncated;
+        list_truncated |= page.list_truncated;
+        text_truncated |= page.text_truncated;
         match page.next_cursor {
             Some(next) if pages < MAX_TOOL_PAGES && tools.len() < MAX_PROBE_TOOLS => {
                 cursor = Some(next);
             }
             Some(_) => {
-                tools_truncated = true;
+                has_more_tools = true;
                 break;
             }
             None => break,
         }
     }
     guard.terminate();
+    let tools_truncated = list_truncated || has_more_tools || tools.len() < total_tools;
     Ok(ProbeData {
         identity,
         tools,
         total_tools,
         tools_truncated,
+        has_more_tools,
+        tool_text_truncated: text_truncated,
     })
 }
 
@@ -1141,7 +1208,11 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-fn decode_http_body(headers: &[(String, String)], body: &[u8]) -> Result<String, String> {
+fn decode_http_body(
+    headers: &[(String, String)],
+    body: &[u8],
+    transfer_decoded: bool,
+) -> Result<String, String> {
     let header = |name: &str| {
         headers
             .iter()
@@ -1150,6 +1221,11 @@ fn decode_http_body(headers: &[(String, String)], body: &[u8]) -> Result<String,
     };
     if let Some(encoding) = header("transfer-encoding") {
         if encoding.to_ascii_lowercase().contains("chunked") {
+            if transfer_decoded {
+                // curl 已经按 chunked 解码过响应体，但 `-i` 保留的响应头里仍有
+                // `Transfer-Encoding: chunked`；再解一次会把 JSON / SSE 洗坏。
+                return Ok(String::from_utf8_lossy(body).into_owned());
+            }
             let decoded = decode_chunked(body)?;
             return Ok(String::from_utf8_lossy(&decoded).into_owned());
         }
@@ -1173,6 +1249,15 @@ fn decode_http_body(headers: &[(String, String)], body: &[u8]) -> Result<String,
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    parse_http_response_mode(raw, false)
+}
+
+/// 解析由 curl 输出的响应：curl 已经做过传输解码（chunked），只保留原始头。
+fn parse_http_response_transfer_decoded(raw: &[u8]) -> Result<HttpResponse, String> {
+    parse_http_response_mode(raw, true)
+}
+
+fn parse_http_response_mode(raw: &[u8], transfer_decoded: bool) -> Result<HttpResponse, String> {
     let mut rest = raw;
     loop {
         let Some((header_end, sep_len)) = find_header_end(rest) else {
@@ -1198,7 +1283,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
             }
         }
         let body_bytes = &rest[header_end + sep_len..];
-        let body = decode_http_body(&headers, body_bytes)?;
+        let body = decode_http_body(&headers, body_bytes, transfer_decoded)?;
         return Ok(HttpResponse {
             status,
             headers,
@@ -1258,6 +1343,10 @@ fn chunked_is_finished(body: &[u8]) -> bool {
 }
 
 fn response_is_complete(buf: &[u8], expected_id: Option<i64>) -> bool {
+    response_is_complete_mode(buf, expected_id, false)
+}
+
+fn response_is_complete_mode(buf: &[u8], expected_id: Option<i64>, transfer_decoded: bool) -> bool {
     let Some((header_end, sep_len)) = find_header_end(buf) else {
         return false;
     };
@@ -1271,7 +1360,7 @@ fn response_is_complete(buf: &[u8], expected_id: Option<i64>) -> bool {
     };
     if (100..200).contains(&status) {
         let rest = &buf[header_end + sep_len..];
-        return !rest.is_empty() && response_is_complete(rest, expected_id);
+        return !rest.is_empty() && response_is_complete_mode(rest, expected_id, transfer_decoded);
     }
     if status == 204 || status == 304 {
         return true;
@@ -1297,9 +1386,6 @@ fn response_is_complete(buf: &[u8], expected_id: Option<i64>) -> bool {
         }
     }
     let body = &buf[header_end + sep_len..];
-    if let Some(length) = content_length {
-        return body.len() >= length;
-    }
     if event_stream {
         return match expected_id {
             Some(id) => {
@@ -1309,7 +1395,12 @@ fn response_is_complete(buf: &[u8], expected_id: Option<i64>) -> bool {
             None => true,
         };
     }
-    if chunked {
+    if chunked && !transfer_decoded {
+        if let Some(length) = content_length {
+            if body.len() >= length {
+                return true;
+            }
+        }
         if let Some(id) = expected_id {
             let text = String::from_utf8_lossy(body);
             if matches!(parse_sse_reply(&text, id), Ok(Some(_))) {
@@ -1318,7 +1409,25 @@ fn response_is_complete(buf: &[u8], expected_id: Option<i64>) -> bool {
         }
         return chunked_is_finished(body);
     }
-    expected_id.is_none()
+    if let Some(length) = content_length {
+        if transfer_decoded && chunked {
+            // curl 去掉 chunk 帧后 Content-Length（若有）不再可靠，按 JSON 可解析判断。
+            return match expected_id {
+                Some(id) => body_has_rpc_reply(body, id),
+                None => true,
+            };
+        }
+        return body.len() >= length;
+    }
+    match expected_id {
+        Some(id) => body_has_rpc_reply(body, id),
+        None => true,
+    }
+}
+
+fn body_has_rpc_reply(body: &[u8], expected_id: i64) -> bool {
+    let text = String::from_utf8_lossy(body);
+    matches!(parse_rpc_response(&text, expected_id), Ok(Some(_)))
 }
 
 fn extract_http_reply(
@@ -1492,6 +1601,7 @@ fn http_post_curl(
     session_id: Option<&str>,
     protocol_version: Option<&str>,
     deadline: &Deadline,
+    expected_id: Option<i64>,
 ) -> Result<HttpResponse, ProbeFailure> {
     let remaining = deadline.remaining();
     if remaining.is_zero() {
@@ -1539,29 +1649,59 @@ fn http_post_curl(
     };
     let write_result = stdin.write_all(body.as_bytes()).and_then(|_| stdin.flush());
     drop(stdin);
-    let stdout_rx = spawn_raw_reader(stdout, MAX_RESPONSE_BYTES);
+    let stdout_rx = spawn_stream_reader(stdout);
     let stderr_rx = spawn_raw_reader(stderr, MAX_STDERR_BYTES);
+    let mut stdout_bytes = Vec::new();
     let mut timed_out = false;
+    let mut overflow = false;
     loop {
-        if guard.try_wait().is_some() {
+        // curl 已经解好 chunked 响应体：按「传输已解码」判断响应是否到齐，
+        // 到齐就立刻杀掉仍可能挂着的事件流 / keep-alive 连接。
+        if response_is_complete_mode(&stdout_bytes, expected_id, true) {
             break;
         }
-        if deadline.remaining().is_zero() {
-            guard.terminate();
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
             timed_out = true;
             break;
         }
-        thread::sleep(Duration::from_millis(5));
-    }
-    let stdout_bytes = match stdout_rx.recv_timeout(Duration::from_millis(300)) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            guard.terminate();
-            stdout_rx
-                .recv_timeout(Duration::from_millis(200))
-                .unwrap_or_default()
+        match stdout_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(chunk) => {
+                stdout_bytes.extend_from_slice(&chunk);
+                if stdout_bytes.len() > MAX_RESPONSE_BYTES {
+                    overflow = true;
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if guard.try_wait().is_some() {
+                    while let Ok(chunk) = stdout_rx.try_recv() {
+                        stdout_bytes.extend_from_slice(&chunk);
+                        if stdout_bytes.len() > MAX_RESPONSE_BYTES {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
-    };
+    }
+    if guard.try_wait().is_none() {
+        guard.terminate();
+    }
+    while let Ok(chunk) = stdout_rx.try_recv() {
+        if stdout_bytes.len() < MAX_RESPONSE_BYTES {
+            let take = (MAX_RESPONSE_BYTES - stdout_bytes.len()).min(chunk.len());
+            stdout_bytes.extend_from_slice(&chunk[..take]);
+        }
+    }
+    if overflow {
+        return Err(ProbeFailure::failed(format!(
+            "HTTPS 响应超过 {MAX_RESPONSE_BYTES} 字节上限"
+        )));
+    }
     let stderr_bytes = stderr_rx
         .recv_timeout(Duration::from_millis(200))
         .unwrap_or_default();
@@ -1585,7 +1725,7 @@ fn http_post_curl(
         };
         return Err(ProbeFailure::failed(reason));
     }
-    parse_http_response(&stdout_bytes)
+    parse_http_response_transfer_decoded(&stdout_bytes)
         .map_err(|error| ProbeFailure::failed(format!("解析 HTTPS 响应失败：{error}")))
 }
 
@@ -1606,7 +1746,14 @@ fn http_post(
             deadline,
             expected_id,
         ),
-        HttpScheme::Https => http_post_curl(endpoint, body, session_id, protocol_version, deadline),
+        HttpScheme::Https => http_post_curl(
+            endpoint,
+            body,
+            session_id,
+            protocol_version,
+            deadline,
+            expected_id,
+        ),
     }
 }
 
@@ -1641,7 +1788,9 @@ fn probe_http(server: &McpServerSettings, timeout: Duration) -> Result<ProbeData
 
     let mut tools = Vec::new();
     let mut total_tools = 0usize;
-    let mut tools_truncated = false;
+    let mut list_truncated = false;
+    let mut text_truncated = false;
+    let mut has_more_tools = false;
     let mut cursor: Option<String> = None;
     let mut pages = 0usize;
     loop {
@@ -1661,23 +1810,27 @@ fn probe_http(server: &McpServerSettings, timeout: Duration) -> Result<ProbeData
             .map_err(ProbeFailure::Failed)?;
         total_tools = total_tools.saturating_add(page.listed);
         tools.extend(page.tools);
-        tools_truncated |= page.truncated;
+        list_truncated |= page.list_truncated;
+        text_truncated |= page.text_truncated;
         match page.next_cursor {
             Some(next) if pages < MAX_TOOL_PAGES && tools.len() < MAX_PROBE_TOOLS => {
                 cursor = Some(next);
             }
             Some(_) => {
-                tools_truncated = true;
+                has_more_tools = true;
                 break;
             }
             None => break,
         }
     }
+    let tools_truncated = list_truncated || has_more_tools || tools.len() < total_tools;
     Ok(ProbeData {
         identity,
         tools,
         total_tools,
         tools_truncated,
+        has_more_tools,
+        tool_text_truncated: text_truncated,
     })
 }
 
@@ -1748,21 +1901,32 @@ impl McpProbeHub {
         matches!(self.states.get(id), Some(McpProbeState::Running))
     }
 
-    /// 在后台发起一次探测；同一 id 的旧任务结果会被代次丢弃。
+    /// 在后台发起一次探测（以配置里的服务器 id 为键）；同一键的旧任务结果会被代次丢弃。
     pub fn start(&mut self, server: McpServerSettings, timeout: Duration, cx: &mut Context<Self>) {
-        let id = server.id.clone();
+        let key = server.id.clone();
+        self.start_keyed(key, server, timeout, cx);
+    }
+
+    /// 以自定义键在后台发起探测（编辑器草稿用独立键，避免覆盖已保存行的结果）。
+    pub fn start_keyed(
+        &mut self,
+        key: String,
+        server: McpServerSettings,
+        timeout: Duration,
+        cx: &mut Context<Self>,
+    ) {
         let sequence = {
-            let entry = self.sequences.entry(id.clone()).or_insert(0);
+            let entry = self.sequences.entry(key.clone()).or_insert(0);
             *entry = entry.wrapping_add(1);
             *entry
         };
-        self.states.insert(id.clone(), McpProbeState::Running);
+        self.states.insert(key.clone(), McpProbeState::Running);
         cx.spawn(async move |this, cx| {
             let report = cx
                 .background_executor()
                 .spawn(async move { probe_server(&server, timeout) })
                 .await;
-            let _ = this.update(cx, |hub, cx| hub.finish(&id, sequence, report, cx));
+            let _ = this.update(cx, |hub, cx| hub.finish(&key, sequence, report, cx));
         })
         .detach();
         cx.notify();
@@ -1800,8 +1964,9 @@ mod tests {
     // 让 `#[test]` 解析到 GPUI 的 `test` 属性宏上。
     use super::{
         build_http_post_request, encode_jsonrpc_line, find_header_end, initialize_request,
-        initialized_notification, parse_http_response, parse_http_url, parse_initialize_reply,
-        parse_rpc_response, parse_sse_messages, parse_sse_reply, parse_tools_page, probe_server,
+        initialized_notification, parse_http_response, parse_http_response_transfer_decoded,
+        parse_http_url, parse_initialize_reply, parse_rpc_response, parse_sse_messages,
+        parse_sse_reply, parse_tools_page, probe_server, response_is_complete_mode,
         tools_list_request, HttpScheme, ProbeReport, ProbeStatus, ProbeTool, RpcReply,
         ServerIdentity, MAX_PROBE_TOOLS, MAX_TOOL_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS,
         PROTOCOL_VERSION,
@@ -1967,7 +2132,8 @@ mod tests {
             ]
         );
         assert_eq!(page.next_cursor.as_deref(), Some("page-2"));
-        assert!(!page.truncated);
+        assert!(!page.list_truncated);
+        assert!(!page.text_truncated);
 
         // 数量上限触发截断，但 listed 仍反映服务器声明总数。
         let many = RpcReply::Result(json!({
@@ -1978,7 +2144,8 @@ mod tests {
         let capped = parse_tools_page(&many, MAX_PROBE_TOOLS).unwrap();
         assert_eq!(capped.tools.len(), MAX_PROBE_TOOLS);
         assert_eq!(capped.listed, MAX_PROBE_TOOLS + 5);
-        assert!(capped.truncated);
+        assert!(capped.list_truncated);
+        assert!(!capped.text_truncated);
 
         // 名称 / 描述分别截断。
         let long = RpcReply::Result(json!({
@@ -1988,7 +2155,8 @@ mod tests {
             }]
         }));
         let clipped = parse_tools_page(&long, 10).unwrap();
-        assert!(clipped.truncated);
+        assert!(!clipped.list_truncated);
+        assert!(clipped.text_truncated);
         assert_eq!(clipped.tools[0].name.chars().count(), MAX_TOOL_NAME_CHARS);
         assert!(clipped.tools[0].name.ends_with('…'));
         assert_eq!(
@@ -2113,6 +2281,39 @@ mod tests {
     }
 
     #[test]
+    fn curl_style_transfer_decoded_responses_are_not_dechunked_twice() {
+        let json_body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{json_body}"
+        );
+        let response = parse_http_response_transfer_decoded(raw.as_bytes()).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, json_body);
+        // 对照：同一段「带头部 + 已解码正文」交给 TCP 路径会被当成 chunked 再解一次。
+        assert!(parse_http_response(raw.as_bytes()).unwrap().body.is_empty());
+        assert!(response_is_complete_mode(raw.as_bytes(), Some(1), true));
+        let partial = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            &json_body[..20]
+        );
+        assert!(!response_is_complete_mode(
+            partial.as_bytes(),
+            Some(1),
+            true
+        ));
+
+        let sse_body =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{sse_body}"
+        );
+        let response = parse_http_response_transfer_decoded(raw.as_bytes()).unwrap();
+        assert_eq!(response.body, sse_body);
+        assert!(matches!(parse_sse_reply(&response.body, 2), Ok(Some(_))));
+        assert!(response_is_complete_mode(raw.as_bytes(), Some(2), true));
+    }
+
+    #[test]
     fn sse_messages_and_replies_are_parsed() {
         let body =
             "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
@@ -2165,6 +2366,8 @@ mod tests {
             }],
             total_tools: 1,
             tools_truncated: false,
+            has_more_tools: false,
+            tool_text_truncated: false,
             error: None,
             elapsed_ms: 12,
         };
@@ -2179,6 +2382,36 @@ mod tests {
             ..connected.clone()
         };
         assert!(truncated.status_text().contains("仅展示前 1 个"));
+
+        let clipped = ProbeReport {
+            tool_text_truncated: true,
+            ..connected.clone()
+        };
+        let text = clipped.status_text();
+        assert!(text.contains("部分名称或描述已截断"), "{text}");
+        assert!(!text.contains("仅展示前"), "{text}");
+
+        let more = ProbeReport {
+            total_tools: 1,
+            tools_truncated: true,
+            has_more_tools: true,
+            ..connected.clone()
+        };
+        let text = more.status_text();
+        assert!(text.contains("至少 1 个工具"), "{text}");
+        assert!(text.contains("还有更多分页"), "{text}");
+        assert!(!text.contains("仅展示前"), "{text}");
+        assert!(!text.contains("发现 1 个工具"), "{text}");
+
+        let more_and_capped = ProbeReport {
+            total_tools: 150,
+            tools_truncated: true,
+            has_more_tools: true,
+            ..connected.clone()
+        };
+        let text = more_and_capped.status_text();
+        assert!(text.contains("已获取 150 个工具"), "{text}");
+        assert!(text.contains("仅展示前 1 个"), "{text}");
 
         let failed = ProbeReport {
             status: ProbeStatus::Failed,

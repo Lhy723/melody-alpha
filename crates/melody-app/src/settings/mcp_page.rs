@@ -476,6 +476,19 @@ impl McpPage {
         cx.notify();
     }
 
+    fn start_probe_keyed(
+        &mut self,
+        key: String,
+        server: McpServerSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let hub = self.probe_hub(cx);
+        hub.update(cx, |hub, cx| {
+            hub.start_keyed(key, server, DEFAULT_PROBE_TIMEOUT, cx);
+        });
+        cx.notify();
+    }
+
     /// 列表行「测试连接」：使用已保存的服务器配置。
     fn test_server(&mut self, id: &str, cx: &mut Context<Self>) {
         let servers = self.settings(cx);
@@ -494,13 +507,15 @@ impl McpPage {
             return;
         };
         let servers = self.settings(cx);
+        let key = editor_probe_key(&draft.id);
         match validate_draft(&draft, &servers) {
             Ok(server) => {
                 self.editor_probe_error = None;
-                self.start_probe(server, cx);
+                self.start_probe_keyed(key, server, cx);
             }
             Err(message) => {
                 self.editor_probe_error = Some(SharedString::from(message));
+                self.clear_probe(&key, cx);
                 cx.notify();
             }
         }
@@ -570,10 +585,10 @@ impl McpPage {
         self.error = None;
         self.notice = None;
         self.editor_probe_error = None;
-        let editor_id = self.editor.as_ref().map(|editor| editor.id.clone());
-        if let Some(id) = editor_id {
+        if let Some(editor) = self.editor.as_ref() {
+            let key = editor_probe_key(&editor.id);
             if let Some(hub) = &self.probe_hub {
-                hub.update(cx, |hub, _| hub.clear(&id));
+                hub.update(cx, |hub, _| hub.clear(&key));
             }
         }
         cx.notify();
@@ -613,7 +628,9 @@ impl McpPage {
     }
 
     fn cancel_editor(&mut self, cx: &mut Context<Self>) {
-        self.editor = None;
+        if let Some(editor) = self.editor.take() {
+            self.clear_probe(&editor_probe_key(&editor.id), cx);
+        }
         self.error = None;
         self.notice = None;
         self.editor_probe_error = None;
@@ -626,6 +643,7 @@ impl McpPage {
         };
         let mut config = self.app_state.read(cx).config_snapshot();
         let clear_id = draft.editing.clone().unwrap_or_else(|| draft.id.clone());
+        let clear_editor_key = editor_probe_key(&draft.id);
         match save_draft(&mut config.mcp_servers, &draft) {
             Ok(changed) => {
                 if changed {
@@ -633,6 +651,7 @@ impl McpPage {
                         .update(cx, |state, cx| state.replace_config(config, cx));
                     self.clear_probe(&clear_id, cx);
                 }
+                self.clear_probe(&clear_editor_key, cx);
                 self.editor = None;
                 self.error = None;
                 self.editor_probe_error = None;
@@ -662,6 +681,7 @@ impl McpPage {
                     .is_some_and(|editor| editor.editing.as_deref() == Some(id))
                 {
                     self.editor = None;
+                    self.clear_probe(&editor_probe_key(id), cx);
                 }
                 self.clear_probe(id, cx);
                 self.error = None;
@@ -967,13 +987,37 @@ impl McpPage {
                             list = list.child(row);
                         }
                         content = content.child(list);
-                        if report.tools_truncated || report.tools.len() < report.total_tools {
-                            content =
-                                content.child(div().text_xs().text_color(muted).child(format!(
+                        let list_truncated =
+                            report.has_more_tools || report.tools.len() < report.total_tools;
+                        if list_truncated {
+                            let note = if report.has_more_tools
+                                && report.tools.len() < report.total_tools
+                            {
+                                format!(
+                                    "已获取 {} 个工具，服务器还有更多分页未拉取（仅展示前 {} 个）",
+                                    report.total_tools,
+                                    report.tools.len()
+                                )
+                            } else if report.has_more_tools {
+                                format!(
+                                    "已获取 {} 个工具，服务器还有更多分页未拉取",
+                                    report.total_tools
+                                )
+                            } else {
+                                format!(
                                     "共 {} 个工具，仅展示前 {} 个",
                                     report.total_tools,
                                     report.tools.len()
-                                )));
+                                )
+                            };
+                            content = content.child(div().text_xs().text_color(muted).child(note));
+                        } else if report.tool_text_truncated {
+                            content = content.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("部分工具名称或描述已截断"),
+                            );
                         }
                     }
                 }
@@ -988,11 +1032,12 @@ impl McpPage {
         let muted = theme.muted_foreground;
         let danger = theme.danger;
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let editor_key = editor_probe_key(&editor.id);
         let running = self
             .probe_hub
             .as_ref()
-            .is_some_and(|hub| hub.read(cx).is_running(&editor.id));
-        let editor_probe = self.probe_state(&editor.id, cx);
+            .is_some_and(|hub| hub.read(cx).is_running(&editor_key));
+        let editor_probe = self.probe_state(&editor_key, cx);
 
         let title = if editor.editing.is_some() {
             format!("编辑 MCP Server · {}", editor.id)
@@ -1098,7 +1143,7 @@ impl McpPage {
         }
         if let Some(state) = editor_probe {
             content =
-                content.child(self.render_probe_state(&editor.id, &state, motion_enabled, cx));
+                content.child(self.render_probe_state(&editor_key, &state, motion_enabled, cx));
         }
 
         content = content.child(
@@ -1248,6 +1293,11 @@ impl Render for McpPage {
         let page = page.debug_selector(|| "mcp-page".to_string());
         page
     }
+}
+
+/// 编辑器草稿的探测键：与已保存服务器的行键隔离，避免互相覆盖结果。
+fn editor_probe_key(id: &str) -> String {
+    format!("editor:{id}")
 }
 
 fn probe_status_key(report: &ProbeReport) -> &'static str {
