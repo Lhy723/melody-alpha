@@ -36,9 +36,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
 use melody_core::routines::{
-    format_utc_minute, parse_daily_time, parse_utc_datetime, RoutineDraft, RoutineList,
-    RoutineSchedule, RoutineScheduleKind, RoutineStore, ROUTINE_INTERVAL_MAX_MINUTES,
-    ROUTINE_INTERVAL_MIN_MINUTES,
+    format_timezone_offset, format_utc_minute, parse_daily_time, parse_timezone_offset_input,
+    parse_utc_datetime, RoutineDraft, RoutineList, RoutineSchedule, RoutineScheduleKind,
+    RoutineStore, ROUTINE_INTERVAL_MAX_MINUTES, ROUTINE_INTERVAL_MIN_MINUTES,
 };
 use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode, UpdateState};
 use melody_mcp_bridge::McpBridge;
@@ -479,8 +479,10 @@ pub struct ShellView {
     routine_prompt_input: Entity<TextareaState>,
     /// 定时任务表单：间隔分钟数。
     routine_interval_input: Entity<InputState>,
-    /// 定时任务表单：每日时间（`HH:MM`，UTC）。
+    /// 定时任务表单：每日时间（`HH:MM`）。
     routine_time_input: Entity<InputState>,
+    /// 定时任务表单：每日时区（留空 = 本地，或 `UTC` / `UTC+08:00`）。
+    routine_timezone_input: Entity<InputState>,
     /// 定时任务表单：一次性时间（`YYYY-MM-DD HH:MM`，UTC）。
     routine_at_input: Entity<InputState>,
     /// 正在编辑的定时任务 id（`None` 表示新增）。
@@ -600,8 +602,9 @@ impl ShellView {
             cx.new(|cx| TextareaState::new(window, cx).placeholder("运行时发送的提示词"));
         let routine_interval_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("60（5–720 分钟）"));
-        let routine_time_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("09:00（UTC）"));
+        let routine_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("09:00"));
+        let routine_timezone_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空=本地 或 UTC+08:00"));
         let routine_at_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("2026-01-02 09:30（UTC）"));
         let mut routine_input_subscriptions = Vec::new();
@@ -609,6 +612,7 @@ impl ShellView {
             &routine_name_input,
             &routine_interval_input,
             &routine_time_input,
+            &routine_timezone_input,
             &routine_at_input,
         ] {
             routine_input_subscriptions.push(cx.subscribe(
@@ -846,6 +850,7 @@ impl ShellView {
             routine_prompt_input,
             routine_interval_input,
             routine_time_input,
+            routine_timezone_input,
             routine_at_input,
             routine_editing: None,
             routine_schedule_kind: RoutineScheduleKind::Every,
@@ -1712,6 +1717,8 @@ impl ShellView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.routine_time_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.routine_timezone_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.routine_at_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -1748,11 +1755,23 @@ impl ShellView {
             }
             RoutineScheduleKind::Daily => {
                 let raw = self.routine_time_input.read(cx).value().to_string();
+                let timezone_raw = self.routine_timezone_input.read(cx).value().to_string();
+                let timezone_offset_minutes = match parse_timezone_offset_input(&timezone_raw) {
+                    Ok(offset) => offset,
+                    Err(message) => {
+                        self.routine_error = Some(message);
+                        cx.notify();
+                        return;
+                    }
+                };
                 match parse_daily_time(&raw) {
-                    Some(time) => RoutineSchedule::Daily { time },
+                    Some(time) => RoutineSchedule::Daily {
+                        time,
+                        timezone_offset_minutes,
+                    },
                     None => {
                         self.routine_error =
-                            Some("每日时间格式应为 HH:MM（00:00–23:59，UTC）".to_string());
+                            Some("每日时间格式应为 HH:MM（00:00–23:59）".to_string());
                         cx.notify();
                         return;
                     }
@@ -1817,12 +1836,20 @@ impl ShellView {
                 });
                 self.routine_time_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
+                self.routine_timezone_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
                 self.routine_at_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
             }
-            RoutineSchedule::Daily { time } => {
+            RoutineSchedule::Daily {
+                time,
+                timezone_offset_minutes,
+            } => {
                 self.routine_time_input
                     .update(cx, |input, cx| input.set_value(time.clone(), window, cx));
+                self.routine_timezone_input.update(cx, |input, cx| {
+                    input.set_value(format_timezone_offset(*timezone_offset_minutes), window, cx)
+                });
                 self.routine_interval_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 self.routine_at_input
@@ -1836,6 +1863,8 @@ impl ShellView {
                 self.routine_interval_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 self.routine_time_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.routine_timezone_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
             }
         }
@@ -2336,6 +2365,7 @@ impl ShellView {
                     form_schedule_kind: self.routine_schedule_kind,
                     form_interval: self.routine_interval_input.clone(),
                     form_time: self.routine_time_input.clone(),
+                    form_timezone: self.routine_timezone_input.clone(),
                     form_at: self.routine_at_input.clone(),
                     form_preset: self.routine_preset.clone(),
                     form_error: self.routine_error.clone(),

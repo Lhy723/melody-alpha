@@ -36,8 +36,12 @@ pub const ROUTINE_INTERVAL_MIN_MINUTES: u32 = 5;
 pub const ROUTINE_INTERVAL_MAX_MINUTES: u32 = 720;
 /// 默认间隔（分钟）。
 pub const ROUTINE_INTERVAL_DEFAULT_MINUTES: u32 = 60;
-/// 默认每日时间（UTC）。
+/// 默认每日时间。
 pub const ROUTINE_DAILY_DEFAULT_TIME: &str = "09:00";
+/// 时区偏移下限（分钟，UTC-14:00）。
+pub const ROUTINE_TIMEZONE_OFFSET_MIN_MINUTES: i32 = -840;
+/// 时区偏移上限（分钟，UTC+14:00）。
+pub const ROUTINE_TIMEZONE_OFFSET_MAX_MINUTES: i32 = 840;
 /// 最多保存的任务数。
 pub const ROUTINE_MAX_COUNT: usize = 200;
 /// 每个任务最多保留的运行历史条数。
@@ -50,8 +54,9 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// 定时任务的触发方式。
 ///
-/// 每日时间按 UTC 墙钟解释（`std` 不提供本地时区偏移，界面会明确标注 UTC，
-/// 不假装是本地时间）。
+/// - 间隔 / 每日时间都是墙钟时间：每日任务可用 `timezone_offset_minutes`
+///   指定固定 UTC 偏移（分钟，东为正）；缺省（`None`）保持旧语义即 UTC。
+/// - 偏移是固定值，不跟随夏令时；需要跟随本地时区时由界面按当前本地偏移写入。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoutineSchedule {
@@ -60,10 +65,13 @@ pub enum RoutineSchedule {
         /// 间隔分钟数（5–720）。
         minutes: u32,
     },
-    /// 每天在 `time`（`HH:MM`，UTC）运行一次。
+    /// 每天在 `time`（`HH:MM`，按 `timezone_offset_minutes` 解释，缺省 UTC）运行一次。
     Daily {
-        /// `HH:MM` 格式的 UTC 时间。
+        /// `HH:MM` 格式的墙钟时间。
         time: String,
+        /// 相对 UTC 的偏移分钟数（-840..=840，东为正）；`None` 表示 UTC。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone_offset_minutes: Option<i32>,
     },
     /// 在 `at_ms` 运行一次（Unix 毫秒时间戳，UTC）。
     At {
@@ -102,16 +110,26 @@ impl RoutineSchedule {
         }
     }
 
-    /// 修正越界 / 非法字段：间隔钳制到 5–720，每日时间规范成 `HH:MM`。
+    /// 修正越界 / 非法字段：间隔钳制到 5–720，每日时间规范成 `HH:MM`，
+    /// 每日时区偏移钳制到 -840..=840（`None` 保持 UTC）。
     pub fn sanitize(&mut self) {
         match self {
             Self::Every { minutes } => {
                 *minutes =
                     (*minutes).clamp(ROUTINE_INTERVAL_MIN_MINUTES, ROUTINE_INTERVAL_MAX_MINUTES);
             }
-            Self::Daily { time } => {
+            Self::Daily {
+                time,
+                timezone_offset_minutes,
+            } => {
                 *time = parse_daily_time(time)
                     .unwrap_or_else(|| ROUTINE_DAILY_DEFAULT_TIME.to_string());
+                *timezone_offset_minutes = timezone_offset_minutes.map(|offset| {
+                    offset.clamp(
+                        ROUTINE_TIMEZONE_OFFSET_MIN_MINUTES,
+                        ROUTINE_TIMEZONE_OFFSET_MAX_MINUTES,
+                    )
+                });
             }
             Self::At { at_ms } => {
                 *at_ms = (*at_ms).max(0);
@@ -120,9 +138,154 @@ impl RoutineSchedule {
     }
 }
 
-/// 解析并规范化 `HH:MM`（UTC）时间；非法输入返回 `None`。
+/// 把每日时区偏移格式化成 `UTC` / `UTC+08:00` / `UTC-05:30`。
+pub fn format_timezone_offset(offset_minutes: Option<i32>) -> String {
+    let minutes = offset_minutes.unwrap_or(0).clamp(
+        ROUTINE_TIMEZONE_OFFSET_MIN_MINUTES,
+        ROUTINE_TIMEZONE_OFFSET_MAX_MINUTES,
+    );
+    if minutes == 0 {
+        return "UTC".to_string();
+    }
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let absolute = minutes.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", absolute / 60, absolute % 60)
+}
+
+/// 解析显式 UTC 偏移：`UTC`、`UTC+08:00`、`+8`、`+08:00`、`-0530`、`Z` 等（`HH:MM` / `HHMM`，
+/// 也接受仅小时）；缺省方向或越界返回 `None`。
+pub fn parse_timezone_offset(input: &str) -> Option<i32> {
+    let mut text = input.trim();
+    if text.eq_ignore_ascii_case("UTC") || text.eq_ignore_ascii_case("GMT") || text == "Z" {
+        return Some(0);
+    }
+    for prefix in ["UTC", "GMT", "utc", "gmt"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            if rest == "Z" || rest.eq_ignore_ascii_case("z") {
+                return Some(0);
+            }
+            text = rest;
+            break;
+        }
+    }
+    let sign = match text.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let rest = &text[1..];
+    let (hours, minutes) = if let Some((hours, minutes)) = rest.split_once(':') {
+        (hours, minutes)
+    } else if rest.len() == 4 && rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        (&rest[..2], &rest[2..])
+    } else if !rest.is_empty() && rest.len() <= 2 && rest.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        (rest, "00")
+    } else {
+        return None;
+    };
+    if hours.is_empty() || hours.len() > 2 || !hours.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if minutes.len() != 2 || !minutes.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i32 = hours.parse().ok()?;
+    let minutes: i32 = minutes.parse().ok()?;
+    if minutes > 59 {
+        return None;
+    }
+    let total = sign * (hours * 60 + minutes);
+    if !(ROUTINE_TIMEZONE_OFFSET_MIN_MINUTES..=ROUTINE_TIMEZONE_OFFSET_MAX_MINUTES).contains(&total)
+    {
+        return None;
+    }
+    Some(total)
+}
+
+/// 以本地时区偏移解析时区输入框：留空 / `本地` / `local` 取本机当前偏移，
+/// 其余按 [`parse_timezone_offset`] 解析；0 偏移归一成 `None`（UTC）。
+pub fn parse_timezone_offset_input(input: &str) -> Result<Option<i32>, String> {
+    let trimmed = input.trim();
+    let offset = if trimmed.is_empty()
+        || trimmed == "本地"
+        || trimmed.eq_ignore_ascii_case("local")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        local_timezone_offset_minutes()
+    } else {
+        parse_timezone_offset(trimmed).ok_or_else(|| {
+            "时区格式应为 本地 / UTC / UTC+08:00（范围 UTC-14:00 到 UTC+14:00）".to_string()
+        })?
+    };
+    Ok(if offset == 0 { None } else { Some(offset) })
+}
+
+/// 本机当前本地时区相对 UTC 的偏移分钟数（进程内只取一次）；取不到时回退 0（UTC）。
+pub fn local_timezone_offset_minutes() -> i32 {
+    static OFFSET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| detect_local_offset_minutes().unwrap_or(0))
+}
+
+fn detect_local_offset_minutes() -> Option<i32> {
+    #[cfg(unix)]
+    {
+        let output = std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let trimmed = text.trim();
+            let sign = match trimmed.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let digits: String = trimmed[1..].chars().filter(|ch| *ch != ':').collect();
+            if digits.len() != 4 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let hours: i32 = digits[..2].parse().ok()?;
+            let minutes: i32 = digits[2..].parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            return Some(sign * (hours * 60 + minutes));
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalMinutes",
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        if output.status.success() {
+            return String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|minutes| minutes.round() as i32);
+        }
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// 解析并规范化 `HH:MM` 墙钟时间；非法输入返回 `None`。
 ///
-/// 允许 `H:MM` 与首尾空白，输出始终是两位小时 + 两位分钟。
+/// 允许 `H:MM` 与首尾空白，输出始终是两位小时 + 两位分钟；时区由每日计划的
+/// `timezone_offset_minutes` 决定。
 pub fn parse_daily_time(input: &str) -> Option<String> {
     let trimmed = input.trim();
     let (hour, minute) = trimmed.split_once(':')?;
@@ -201,12 +364,25 @@ pub enum RoutineRunStatus {
     Failed,
 }
 
+/// 一次运行是由计划触发还是补跑触发（应用关闭期间错过多次计划时只补跑一次）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineRunTrigger {
+    /// 按计划时间触发。
+    #[default]
+    Scheduled,
+    /// 应用关闭 / 休眠期间错过多次计划后的补跑。
+    CatchUp,
+}
+
 /// 一条运行历史记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoutineRun {
     /// 启动结果。
     pub status: RoutineRunStatus,
+    /// 触发方式：按时计划或错过多次后的补跑。
+    pub trigger: RoutineRunTrigger,
     /// 开始时间（毫秒时间戳）。
     pub started_at_ms: i64,
     /// 结束时间（毫秒时间戳）；调度启动是同步判定，通常与开始时间一致。
@@ -221,6 +397,7 @@ impl Default for RoutineRun {
     fn default() -> Self {
         Self {
             status: RoutineRunStatus::Failed,
+            trigger: RoutineRunTrigger::Scheduled,
             started_at_ms: 0,
             finished_at_ms: 0,
             session_id: None,
@@ -327,7 +504,8 @@ impl Routine {
     /// 预览与 [`Routine::is_due`] 严格一致：返回值不晚于 `now_ms` 即表示已到期。
     ///
     /// - 间隔任务：从上次运行（从未运行过则从创建时间）起算一个间隔；
-    /// - 每日任务：从上次运行（从未运行过则从创建时间）之后的下一个 `HH:MM`（UTC）；
+    /// - 每日任务：从上次运行（从未运行过则从创建时间）之后的下一个 `HH:MM`
+    ///   （按 `timezone_offset_minutes` 的墙钟解释，缺省 UTC）；
     /// - 一次性任务：`at_ms`，已经运行过该时间点后返回 `None`。
     pub fn next_run_ms(&self, _now_ms: i64) -> Option<i64> {
         if !self.is_active() {
@@ -339,7 +517,10 @@ impl Routine {
                 let interval = i64::from(*minutes) * 60_000;
                 Some(base.saturating_add(interval))
             }
-            RoutineSchedule::Daily { time } => {
+            RoutineSchedule::Daily {
+                time,
+                timezone_offset_minutes,
+            } => {
                 let (hour, minute) = parse_daily_time(time)
                     .and_then(|normalized| {
                         let (h, m) = normalized.split_once(':')?;
@@ -347,12 +528,17 @@ impl Routine {
                     })
                     .unwrap_or((9, 0));
                 let target_tod = (hour * 60 + minute) * 60_000;
-                let day = base.div_euclid(DAY_MS);
+                let offset_ms = i64::from(timezone_offset_minutes.unwrap_or(0).clamp(
+                    ROUTINE_TIMEZONE_OFFSET_MIN_MINUTES,
+                    ROUTINE_TIMEZONE_OFFSET_MAX_MINUTES,
+                )) * 60_000;
+                let local_base = base + offset_ms;
+                let day = local_base.div_euclid(DAY_MS);
                 let mut candidate = day * DAY_MS + target_tod;
-                if candidate <= base {
+                if candidate <= local_base {
                     candidate = candidate.saturating_add(DAY_MS);
                 }
-                Some(candidate)
+                Some(candidate - offset_ms)
             }
             RoutineSchedule::At { at_ms } => {
                 let at_ms = *at_ms;
@@ -373,6 +559,49 @@ impl Routine {
     pub fn is_due(&self, now_ms: i64) -> bool {
         let now_ms = now_ms.max(0);
         self.next_run_ms(now_ms).is_some_and(|next| now_ms >= next)
+    }
+
+    /// 从上次运行（从未运行过则从创建时间）到 `now_ms` 之间已经错过的计划次数。
+    ///
+    /// - 间隔 / 每日任务的窗口按各自节奏计算：`floor((now - base) / interval)`；
+    ///   每日任务的偏移时区按本地墙钟的每日节奏计算；
+    /// - 一次性任务不补跑，恒为 0；
+    /// - 停用或暂停的任务不计错过。
+    pub fn missed_occurrences(&self, now_ms: i64) -> u32 {
+        if !self.is_active() {
+            return 0;
+        }
+        let now_ms = now_ms.max(0);
+        let base = self.last_run_ms.unwrap_or(self.created_at_ms).max(0);
+        if now_ms <= base {
+            return 0;
+        }
+        match &self.schedule {
+            RoutineSchedule::Every { minutes } => {
+                let interval = i64::from((*minutes).max(1)) * 60_000;
+                u32::try_from((now_ms - base) / interval).unwrap_or(u32::MAX)
+            }
+            RoutineSchedule::Daily { .. } => {
+                let Some(first) = self.next_run_ms(now_ms) else {
+                    return 0;
+                };
+                if first > now_ms {
+                    return 0;
+                }
+                let count = (now_ms - first) / DAY_MS + 1;
+                u32::try_from(count).unwrap_or(u32::MAX)
+            }
+            RoutineSchedule::At { .. } => 0,
+        }
+    }
+
+    /// 这次到期应记为计划触发还是补跑：错过 2 次及以上视为补跑（只补跑一次）。
+    pub fn due_trigger(&self, now_ms: i64) -> RoutineRunTrigger {
+        if self.missed_occurrences(now_ms) >= 2 {
+            RoutineRunTrigger::CatchUp
+        } else {
+            RoutineRunTrigger::Scheduled
+        }
     }
 }
 
@@ -584,12 +813,24 @@ impl RoutineList {
 
     /// 记录一次成功启动：写入 `last_run_ms` 与运行历史；一次性任务随后停用。
     pub fn record_success(&mut self, id: &str, at_ms: i64, session_id: Option<String>) -> bool {
+        self.record_success_with_trigger(id, at_ms, session_id, RoutineRunTrigger::Scheduled)
+    }
+
+    /// 记录一次成功启动，并注明这次是计划触发还是补跑触发。
+    pub fn record_success_with_trigger(
+        &mut self,
+        id: &str,
+        at_ms: i64,
+        session_id: Option<String>,
+        trigger: RoutineRunTrigger,
+    ) -> bool {
         let Some(routine) = self.routines.iter_mut().find(|routine| routine.id == id) else {
             return false;
         };
         let at_ms = at_ms.max(0);
         let mut run = RoutineRun {
             status: RoutineRunStatus::Succeeded,
+            trigger,
             started_at_ms: at_ms,
             finished_at_ms: at_ms,
             session_id,
@@ -607,6 +848,17 @@ impl RoutineList {
 
     /// 记录一次启动失败：不更新 `last_run_ms`（下一 tick 仍可重试），只追加失败历史。
     pub fn record_failure(&mut self, id: &str, at_ms: i64, error: &str) -> bool {
+        self.record_failure_with_trigger(id, at_ms, error, RoutineRunTrigger::Scheduled)
+    }
+
+    /// 记录一次启动失败，并注明这次是计划触发还是补跑触发。
+    pub fn record_failure_with_trigger(
+        &mut self,
+        id: &str,
+        at_ms: i64,
+        error: &str,
+        trigger: RoutineRunTrigger,
+    ) -> bool {
         let Some(routine) = self.routines.iter_mut().find(|routine| routine.id == id) else {
             return false;
         };
@@ -614,6 +866,7 @@ impl RoutineList {
         let message = error.trim();
         let mut run = RoutineRun {
             status: RoutineRunStatus::Failed,
+            trigger,
             started_at_ms: at_ms,
             finished_at_ms: at_ms,
             session_id: None,
@@ -777,14 +1030,27 @@ impl RoutineStore {
     }
 }
 
-/// 把毫秒时间戳格式化成 `YYYY-MM-DD HH:MM UTC`。
-pub fn format_utc_minute(ms: i64) -> String {
-    let day = ms.div_euclid(DAY_MS);
-    let tod = ms.rem_euclid(DAY_MS);
+/// 把毫秒时间戳按给定时区偏移格式化成 `YYYY-MM-DD HH:MM UTC+08:00`；缺省或 0 偏移为 UTC。
+pub fn format_minute_in_offset(ms: i64, offset_minutes: Option<i32>) -> String {
+    let offset = offset_minutes.unwrap_or(0).clamp(
+        ROUTINE_TIMEZONE_OFFSET_MIN_MINUTES,
+        ROUTINE_TIMEZONE_OFFSET_MAX_MINUTES,
+    );
+    let shifted = ms + i64::from(offset) * 60_000;
+    let day = shifted.div_euclid(DAY_MS);
+    let tod = shifted.rem_euclid(DAY_MS);
     let (year, month, day_of_month) = civil_from_days(day);
     let hour = tod / 3_600_000;
     let minute = (tod % 3_600_000) / 60_000;
-    format!("{year:04}-{month:02}-{day_of_month:02} {hour:02}:{minute:02} UTC")
+    format!(
+        "{year:04}-{month:02}-{day_of_month:02} {hour:02}:{minute:02} {}",
+        format_timezone_offset(Some(offset))
+    )
+}
+
+/// 把毫秒时间戳格式化成 `YYYY-MM-DD HH:MM UTC`。
+pub fn format_utc_minute(ms: i64) -> String {
+    format_minute_in_offset(ms, None)
 }
 
 /// 从公历年月日换算 Unix 纪元天数（Howard Hinnant 算法）。
@@ -897,6 +1163,7 @@ mod tests {
                     "生成早报",
                     RoutineSchedule::Daily {
                         time: "09:00".to_string(),
+                        timezone_offset_minutes: None,
                     },
                 ),
                 JAN_1_2026_10_00,
@@ -963,6 +1230,7 @@ mod tests {
                     prompt: "提示词一".to_string(),
                     schedule: RoutineSchedule::Daily {
                         time: "25:99".to_string(),
+                        timezone_offset_minutes: None,
                     },
                     agent_preset: " codex ".to_string(),
                     enabled: false,
@@ -978,6 +1246,7 @@ mod tests {
                     prompt: "提示词二".to_string(),
                     schedule: RoutineSchedule::Daily {
                         time: "7:5".to_string(),
+                        timezone_offset_minutes: None,
                     },
                     agent_preset: "claude-code".to_string(),
                     enabled: true,
@@ -1018,7 +1287,8 @@ mod tests {
         assert_eq!(
             second.schedule,
             RoutineSchedule::Daily {
-                time: ROUTINE_DAILY_DEFAULT_TIME.to_string()
+                time: ROUTINE_DAILY_DEFAULT_TIME.to_string(),
+                timezone_offset_minutes: None,
             },
             "非法每日时间回退默认"
         );
@@ -1029,7 +1299,8 @@ mod tests {
         assert_eq!(
             third.schedule,
             RoutineSchedule::Daily {
-                time: "07:05".to_string()
+                time: "07:05".to_string(),
+                timezone_offset_minutes: None,
             },
             "每日时间规范化成两位"
         );
@@ -1079,7 +1350,8 @@ mod tests {
                 "新名称",
                 "新的提示词",
                 RoutineSchedule::Daily {
-                    time: "8:30".to_string()
+                    time: "8:30".to_string(),
+                    timezone_offset_minutes: None,
                 },
             ),
             200,
@@ -1090,7 +1362,8 @@ mod tests {
         assert_eq!(
             updated.schedule,
             RoutineSchedule::Daily {
-                time: "08:30".to_string()
+                time: "08:30".to_string(),
+                timezone_offset_minutes: None,
             }
         );
         assert_eq!(updated.created_at_ms, 100);
@@ -1152,6 +1425,7 @@ mod tests {
             created_at_ms: JAN_1_2026_10_00,
             schedule: RoutineSchedule::Daily {
                 time: "12:30".to_string(),
+                timezone_offset_minutes: None,
             },
             ..Routine::default()
         };
@@ -1164,6 +1438,7 @@ mod tests {
         routine.created_at_ms = JAN_1_2026 + 8 * 3_600_000;
         routine.schedule = RoutineSchedule::Daily {
             time: "09:00".to_string(),
+            timezone_offset_minutes: None,
         };
         assert_eq!(
             routine.next_run_ms(JAN_1_2026_10_00),
@@ -1219,6 +1494,7 @@ mod tests {
             prompt: "提示词".to_string(),
             schedule: RoutineSchedule::Daily {
                 time: "09:00".to_string(),
+                timezone_offset_minutes: None,
             },
             enabled: true,
             last_run_ms: None,
@@ -1272,6 +1548,22 @@ mod tests {
         assert_eq!(
             format_utc_minute(JAN_1_2026 + DAY_MS + 9 * 3_600_000 + 5 * 60_000),
             "2026-01-02 09:05 UTC"
+        );
+        assert_eq!(
+            format_minute_in_offset(JAN_1_2026, Some(480)),
+            "2026-01-01 08:00 UTC+08:00"
+        );
+        assert_eq!(
+            format_minute_in_offset(JAN_1_2026 + 18 * 3_600_000, Some(480)),
+            "2026-01-02 02:00 UTC+08:00"
+        );
+        assert_eq!(
+            format_minute_in_offset(JAN_1_2026, Some(-330)),
+            "2025-12-31 18:30 UTC-05:30"
+        );
+        assert_eq!(
+            format_minute_in_offset(JAN_1_2026, Some(0)),
+            "2026-01-01 00:00 UTC"
         );
     }
 
@@ -1412,6 +1704,7 @@ mod tests {
             RoutineSchedule::Every { minutes: 15 },
             RoutineSchedule::Daily {
                 time: "09:00".to_string(),
+                timezone_offset_minutes: None,
             },
             RoutineSchedule::At {
                 at_ms: JAN_1_2026_10_00 + 7 * 60_000,
@@ -1501,6 +1794,358 @@ mod tests {
             "一次性计划原样读回"
         );
         assert_eq!(loaded_routine.runs.len(), ROUTINE_RUN_HISTORY_MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn daily_schedule_respects_timezone_offset() {
+        let utc = Routine {
+            enabled: true,
+            created_at_ms: JAN_1_2026_10_00,
+            schedule: RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: None,
+            },
+            ..Routine::default()
+        };
+        assert_eq!(
+            utc.next_run_ms(JAN_1_2026_10_00),
+            Some(JAN_1_2026 + DAY_MS + 9 * 3_600_000),
+            "UTC 09:00：10:00 UTC 之后落到次日 09:00 UTC"
+        );
+
+        let mut plus8 = utc.clone();
+        plus8.schedule = RoutineSchedule::Daily {
+            time: "09:00".to_string(),
+            timezone_offset_minutes: Some(480),
+        };
+        assert_eq!(
+            plus8.next_run_ms(JAN_1_2026_10_00),
+            Some(JAN_1_2026 + DAY_MS + 3_600_000),
+            "UTC+08:00 的 09:00 = 01:00 UTC；10:00 UTC（18:00 本地）已过点，落到次日 01:00 UTC"
+        );
+        assert!(!plus8.is_due(JAN_1_2026 + DAY_MS + 3_600_000 - 1));
+        assert!(plus8.is_due(JAN_1_2026 + DAY_MS + 3_600_000));
+
+        plus8.created_at_ms = JAN_1_2026;
+        assert_eq!(
+            plus8.next_run_ms(JAN_1_2026),
+            Some(JAN_1_2026 + 3_600_000),
+            "00:00 UTC = 08:00 本地，当天 09:00 本地 = 01:00 UTC"
+        );
+
+        let mut minus5 = utc.clone();
+        minus5.schedule = RoutineSchedule::Daily {
+            time: "09:00".to_string(),
+            timezone_offset_minutes: Some(-300),
+        };
+        assert_eq!(
+            minus5.next_run_ms(JAN_1_2026_10_00),
+            Some(JAN_1_2026 + 14 * 3_600_000),
+            "UTC-05:00 的 09:00 = 14:00 UTC；10:00 UTC（05:00 本地）当天尚未到点"
+        );
+        assert!(!minus5.is_due(JAN_1_2026 + 14 * 3_600_000 - 1));
+        assert!(minus5.is_due(JAN_1_2026 + 14 * 3_600_000));
+        minus5.last_run_ms = Some(JAN_1_2026 + 14 * 3_600_000);
+        assert_eq!(
+            minus5.next_run_ms(JAN_1_2026 + 14 * 3_600_000),
+            Some(JAN_1_2026 + DAY_MS + 14 * 3_600_000),
+            "跑过当天后按同一偏移落到次日"
+        );
+
+        let mut half_hour = utc.clone();
+        half_hour.schedule = RoutineSchedule::Daily {
+            time: "09:00".to_string(),
+            timezone_offset_minutes: Some(345),
+        };
+        assert_eq!(
+            half_hour.next_run_ms(JAN_1_2026_10_00),
+            Some(JAN_1_2026 + DAY_MS + 3 * 3_600_000 + 15 * 60_000),
+            "UTC+05:45 的 09:00 = 03:15 UTC；10:00 UTC（15:45 本地）已过点，落到次日 03:15 UTC"
+        );
+    }
+
+    #[test]
+    fn timezone_offset_sanitizes_clamps_and_parses() {
+        let mut schedule = RoutineSchedule::Daily {
+            time: "9:00".to_string(),
+            timezone_offset_minutes: Some(5000),
+        };
+        schedule.sanitize();
+        assert_eq!(
+            schedule,
+            RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: Some(ROUTINE_TIMEZONE_OFFSET_MAX_MINUTES),
+            },
+            "越界正偏移钳制到 +14:00"
+        );
+
+        let mut schedule = RoutineSchedule::Daily {
+            time: "09:00".to_string(),
+            timezone_offset_minutes: Some(-5000),
+        };
+        schedule.sanitize();
+        assert_eq!(
+            schedule,
+            RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: Some(ROUTINE_TIMEZONE_OFFSET_MIN_MINUTES),
+            },
+            "越界负偏移钳制到 -14:00"
+        );
+
+        let mut schedule = RoutineSchedule::Daily {
+            time: "09:00".to_string(),
+            timezone_offset_minutes: None,
+        };
+        schedule.sanitize();
+        assert_eq!(
+            schedule,
+            RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: None,
+            },
+            "缺省保持 None（UTC），不自动改写旧任务"
+        );
+
+        assert_eq!(format_timezone_offset(None), "UTC");
+        assert_eq!(format_timezone_offset(Some(0)), "UTC");
+        assert_eq!(format_timezone_offset(Some(480)), "UTC+08:00");
+        assert_eq!(format_timezone_offset(Some(-330)), "UTC-05:30");
+        assert_eq!(format_timezone_offset(Some(840)), "UTC+14:00");
+
+        assert_eq!(parse_timezone_offset("UTC"), Some(0));
+        assert_eq!(parse_timezone_offset("Z"), Some(0));
+        assert_eq!(parse_timezone_offset("UTC+08:00"), Some(480));
+        assert_eq!(parse_timezone_offset("UTC+8"), Some(480));
+        assert_eq!(
+            parse_timezone_offset("+8"),
+            Some(480),
+            "仅小时按整点小时解析"
+        );
+        assert_eq!(parse_timezone_offset("-5"), Some(-300));
+        assert_eq!(parse_timezone_offset("+05:45"), Some(345));
+        assert_eq!(parse_timezone_offset("-0530"), Some(-330));
+        assert_eq!(parse_timezone_offset("+14:00"), Some(840));
+        assert_eq!(parse_timezone_offset("-14:00"), Some(-840));
+        assert_eq!(parse_timezone_offset("+14:01"), None);
+        assert_eq!(parse_timezone_offset("+15:00"), None);
+        assert_eq!(parse_timezone_offset("+08:60"), None);
+        assert_eq!(parse_timezone_offset("8"), None, "缺方向时不猜");
+        assert_eq!(parse_timezone_offset("UTC+"), None);
+
+        assert_eq!(parse_timezone_offset_input("UTC"), Ok(None));
+        assert_eq!(parse_timezone_offset_input("UTC+08:00"), Ok(Some(480)));
+        assert_eq!(parse_timezone_offset_input("+00:00"), Ok(None));
+        assert!(parse_timezone_offset_input("nope").is_err());
+
+        let local = local_timezone_offset_minutes();
+        let expected = if local == 0 { None } else { Some(local) };
+        assert_eq!(parse_timezone_offset_input(""), Ok(expected));
+        assert_eq!(parse_timezone_offset_input("本地"), Ok(expected));
+        assert_eq!(parse_timezone_offset_input("local"), Ok(expected));
+    }
+
+    #[test]
+    fn daily_json_is_backwards_compatible_without_timezone() -> TestResult {
+        let legacy = serde_json::json!({ "kind": "daily", "time": "09:00" });
+        let schedule: RoutineSchedule = serde_json::from_value(legacy)?;
+        assert_eq!(
+            schedule,
+            RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: None,
+            },
+            "旧 JSON 缺少 timezone_offset_minutes 时按 UTC"
+        );
+        assert_eq!(
+            serde_json::to_value(&schedule)?,
+            serde_json::json!({ "kind": "daily", "time": "09:00" }),
+            "None 不回写多余字段，旧文件序列化保持原样"
+        );
+
+        let zoned: RoutineSchedule = serde_json::from_value(serde_json::json!({
+            "kind": "daily",
+            "time": "09:00",
+            "timezone_offset_minutes": 480
+        }))?;
+        assert_eq!(
+            zoned,
+            RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: Some(480),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&zoned)?,
+            serde_json::json!({
+                "kind": "daily",
+                "time": "09:00",
+                "timezone_offset_minutes": 480
+            })
+        );
+
+        let run: RoutineRun = serde_json::from_value(serde_json::json!({
+            "status": "succeeded",
+            "started_at_ms": 10,
+            "finished_at_ms": 10
+        }))?;
+        assert_eq!(
+            run.trigger,
+            RoutineRunTrigger::Scheduled,
+            "旧运行历史缺少 trigger 时按定时触发"
+        );
+        let catch_up: RoutineRun = serde_json::from_value(serde_json::json!({
+            "status": "succeeded",
+            "trigger": "catch_up",
+            "started_at_ms": 10,
+            "finished_at_ms": 10
+        }))?;
+        assert_eq!(catch_up.trigger, RoutineRunTrigger::CatchUp);
+        assert_eq!(
+            serde_json::to_value(&catch_up)?["trigger"],
+            serde_json::json!("catch_up")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missed_occurrences_mark_catch_up_only_after_multiple_misses() {
+        let every = Routine {
+            enabled: true,
+            created_at_ms: JAN_1_2026_10_00,
+            schedule: RoutineSchedule::Every { minutes: 30 },
+            ..Routine::default()
+        };
+        assert_eq!(every.missed_occurrences(JAN_1_2026_10_00 + 29 * 60_000), 0);
+        assert_eq!(every.missed_occurrences(JAN_1_2026_10_00 + 30 * 60_000), 1);
+        assert_eq!(
+            every.due_trigger(JAN_1_2026_10_00 + 30 * 60_000),
+            RoutineRunTrigger::Scheduled
+        );
+        assert_eq!(every.missed_occurrences(JAN_1_2026_10_00 + 60 * 60_000), 2);
+        assert_eq!(
+            every.due_trigger(JAN_1_2026_10_00 + 60 * 60_000),
+            RoutineRunTrigger::CatchUp
+        );
+        assert_eq!(
+            every.missed_occurrences(JAN_1_2026_10_00 + 3 * 3_600_000),
+            6
+        );
+
+        let mut ran = every.clone();
+        ran.last_run_ms = Some(JAN_1_2026_10_00 + 30 * 60_000);
+        assert_eq!(ran.missed_occurrences(JAN_1_2026_10_00 + 89 * 60_000), 1);
+        assert_eq!(ran.missed_occurrences(JAN_1_2026_10_00 + 90 * 60_000), 2);
+
+        let daily = Routine {
+            enabled: true,
+            created_at_ms: JAN_1_2026_10_00,
+            schedule: RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: None,
+            },
+            ..Routine::default()
+        };
+        let first = JAN_1_2026_10_00 + DAY_MS - 3_600_000;
+        assert_eq!(daily.missed_occurrences(first - 1), 0);
+        assert_eq!(daily.missed_occurrences(first), 1);
+        assert_eq!(daily.due_trigger(first), RoutineRunTrigger::Scheduled);
+        assert_eq!(daily.missed_occurrences(first + DAY_MS), 2);
+        assert_eq!(
+            daily.due_trigger(first + DAY_MS),
+            RoutineRunTrigger::CatchUp
+        );
+
+        let zoned = Routine {
+            enabled: true,
+            created_at_ms: JAN_1_2026_10_00,
+            schedule: RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+                timezone_offset_minutes: Some(480),
+            },
+            ..Routine::default()
+        };
+        let first_local = JAN_1_2026 + DAY_MS + 3_600_000;
+        assert_eq!(zoned.missed_occurrences(first_local), 1);
+        assert_eq!(zoned.missed_occurrences(first_local + DAY_MS), 2);
+        assert_eq!(
+            zoned.due_trigger(first_local + DAY_MS),
+            RoutineRunTrigger::CatchUp
+        );
+
+        let once = Routine {
+            enabled: true,
+            created_at_ms: JAN_1_2026_10_00,
+            schedule: RoutineSchedule::At {
+                at_ms: JAN_1_2026_10_00 + 60_000,
+            },
+            ..Routine::default()
+        };
+        assert_eq!(once.missed_occurrences(JAN_1_2026_10_00 + DAY_MS), 0);
+        assert_eq!(
+            once.due_trigger(JAN_1_2026_10_00 + DAY_MS),
+            RoutineRunTrigger::Scheduled
+        );
+
+        let mut paused = every.clone();
+        paused.paused = true;
+        assert_eq!(paused.missed_occurrences(JAN_1_2026_10_00 + DAY_MS), 0);
+        assert_eq!(
+            paused.due_trigger(JAN_1_2026_10_00 + DAY_MS),
+            RoutineRunTrigger::Scheduled
+        );
+        let mut disabled = every.clone();
+        disabled.enabled = false;
+        assert_eq!(disabled.missed_occurrences(JAN_1_2026_10_00 + DAY_MS), 0);
+    }
+
+    #[test]
+    fn catch_up_trigger_is_recorded_in_history_and_next_run_follows_now() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = RoutineStore::new(dir.path());
+        let mut list = RoutineList::default();
+        let id = list
+            .add(
+                draft("间隔", "提示词", RoutineSchedule::Every { minutes: 30 }),
+                JAN_1_2026_10_00,
+            )
+            .ok_or("应能新增间隔任务")?;
+        let now = JAN_1_2026_10_00 + 4 * 3_600_000;
+        let trigger = list.get(&id).ok_or("新增后应存在")?.due_trigger(now);
+        assert_eq!(trigger, RoutineRunTrigger::CatchUp);
+
+        assert!(list.record_success_with_trigger(&id, now, Some("s-1".to_string()), trigger));
+        let after = list.get(&id).ok_or("仍在")?;
+        let run = after.runs.last().ok_or("有历史")?;
+        assert_eq!(run.trigger, RoutineRunTrigger::CatchUp, "历史如实记为补跑");
+        assert_eq!(after.last_run_ms, Some(now), "补跑后以当前时间作为起点");
+        assert_eq!(
+            after.next_run_ms(now),
+            Some(now + 30 * 60_000),
+            "下一次运行从当前时间重新计算"
+        );
+
+        let scheduled_at = now + 30 * 60_000;
+        let scheduled_trigger = after.due_trigger(scheduled_at);
+        assert_eq!(scheduled_trigger, RoutineRunTrigger::Scheduled);
+        assert!(list.record_failure_with_trigger(
+            &id,
+            scheduled_at,
+            "引擎不可用",
+            scheduled_trigger
+        ));
+        let failed = list.get(&id).ok_or("仍在")?.runs.last().ok_or("有历史")?;
+        assert_eq!(failed.status, RoutineRunStatus::Failed);
+        assert_eq!(failed.trigger, RoutineRunTrigger::Scheduled);
+
+        store.save(&list)?;
+        let loaded = store.read()?;
+        let loaded_routine = loaded.get(&id).ok_or("读回后仍在")?;
+        assert_eq!(loaded_routine.runs.len(), 2);
+        assert_eq!(loaded_routine.runs[0].trigger, RoutineRunTrigger::CatchUp);
+        assert_eq!(loaded_routine.runs[1].trigger, RoutineRunTrigger::Scheduled);
         Ok(())
     }
 }
