@@ -1011,6 +1011,65 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
+/// 命令面板最近使用命令的数量上限。
+pub const COMMAND_PALETTE_RECENT_MAX: usize = 8;
+/// 命令面板最近使用命令 id 的最大字符数。
+pub const COMMAND_PALETTE_RECENT_ID_MAX_CHARS: usize = 128;
+
+/// 命令面板设置：最近使用过的命令 id（最新在前，有上限）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandPaletteSettings {
+    /// 最近使用过的命令 id，最新在前；最多 [`COMMAND_PALETTE_RECENT_MAX`] 条。
+    pub recent_command_ids: Vec<String>,
+}
+
+impl CommandPaletteSettings {
+    /// 修正空白 / 重复 / 超长 / 超限项：保留最靠前的条目。
+    pub fn sanitize(&mut self) {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cleaned = Vec::with_capacity(
+            self.recent_command_ids
+                .len()
+                .min(COMMAND_PALETTE_RECENT_MAX),
+        );
+        for id in std::mem::take(&mut self.recent_command_ids) {
+            let trimmed = id.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > COMMAND_PALETTE_RECENT_ID_MAX_CHARS
+                || !seen.insert(trimmed.to_string())
+            {
+                continue;
+            }
+            cleaned.push(trimmed.to_string());
+            if cleaned.len() >= COMMAND_PALETTE_RECENT_MAX {
+                break;
+            }
+        }
+        self.recent_command_ids = cleaned;
+    }
+
+    /// 记录一条刚执行的命令：去重后放到最前，超过上限截掉最旧的。
+    ///
+    /// 返回列表是否真的发生变化（已经在最前且合法时返回 `false`）。
+    pub fn record_recent(&mut self, command_id: &str) -> bool {
+        let trimmed = command_id.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > COMMAND_PALETTE_RECENT_ID_MAX_CHARS {
+            return false;
+        }
+        let before = self.recent_command_ids.clone();
+        self.recent_command_ids.retain(|id| id != trimmed);
+        self.recent_command_ids.insert(0, trimmed.to_string());
+        self.sanitize();
+        self.recent_command_ids != before
+    }
+
+    /// 最近使用列表（最新在前）。
+    pub fn recent(&self) -> &[String] {
+        &self.recent_command_ids
+    }
+}
+
 /// 应用全部配置的聚合根。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1056,6 +1115,9 @@ pub struct AppConfig {
     /// 用量页的本机偏好（可选的月度 token 预算）。
     #[serde(default)]
     pub usage: UsageSettings,
+    /// 命令面板设置（最近使用过的命令 id）。
+    #[serde(default)]
+    pub command_palette: CommandPaletteSettings,
 }
 
 impl Default for AppConfig {
@@ -1076,6 +1138,7 @@ impl Default for AppConfig {
             mcp_servers: Vec::new(),
             workflows: WorkflowSettings::default(),
             usage: UsageSettings::default(),
+            command_palette: CommandPaletteSettings::default(),
         }
     }
 }
@@ -1094,6 +1157,7 @@ impl AppConfig {
         self.sidebar_nav.sanitize();
         self.workflows.sanitize();
         self.usage.sanitize();
+        self.command_palette.sanitize();
         self.mcp_disabled_plugins
             .retain(|plugin_id| !plugin_id.trim().is_empty());
         self.mcp_disabled_plugins.sort();
@@ -2196,6 +2260,108 @@ mod tests {
         store.save(&config)?;
         let loaded = store.read()?;
         assert_eq!(loaded.mcp_servers, config.mcp_servers);
+        Ok(())
+    }
+
+    #[test]
+    fn command_palette_recent_ids_sanitize_dedupe_and_roundtrip() -> TestResult {
+        let defaults = AppConfig::default();
+        assert!(defaults.command_palette.recent().is_empty());
+
+        // 旧版 config.json 没有 `command_palette` 字段：整体默认空列表。
+        let loaded: AppConfig = serde_json::from_str("{}")?;
+        assert_eq!(loaded.command_palette, CommandPaletteSettings::default());
+
+        // 空白 / 重复 / 超长 / 超限项在 sanitize 时清理，保留最靠前的条目。
+        let mut settings = CommandPaletteSettings {
+            recent_command_ids: vec![
+                "  theme-dark  ".to_string(),
+                String::new(),
+                "theme-dark".to_string(),
+                "open-settings-general".to_string(),
+                "长".repeat(COMMAND_PALETTE_RECENT_ID_MAX_CHARS + 1),
+                "  ".to_string(),
+            ],
+        };
+        settings.sanitize();
+        assert_eq!(
+            settings.recent_command_ids,
+            vec![
+                "theme-dark".to_string(),
+                "open-settings-general".to_string()
+            ]
+        );
+
+        let mut many = CommandPaletteSettings {
+            recent_command_ids: (0..COMMAND_PALETTE_RECENT_MAX + 4)
+                .map(|index| format!("command-{index}"))
+                .collect(),
+        };
+        many.sanitize();
+        assert_eq!(many.recent_command_ids.len(), COMMAND_PALETTE_RECENT_MAX);
+        assert_eq!(many.recent_command_ids[0], "command-0");
+        let expected_last = format!("command-{}", COMMAND_PALETTE_RECENT_MAX - 1);
+        assert_eq!(
+            many.recent_command_ids.last().map(String::as_str),
+            Some(expected_last.as_str())
+        );
+
+        // `record_recent`：最新在前、去重、有上限，已经在最前时返回 `false`。
+        let mut recent = CommandPaletteSettings::default();
+        assert!(recent.record_recent("  quit  "));
+        assert!(!recent.record_recent("quit"), "已在最前且无变化");
+        assert!(recent.record_recent("theme-dark"));
+        assert!(recent.record_recent("quit"), "重复项应移到最前");
+        assert_eq!(
+            recent.recent(),
+            &["quit".to_string(), "theme-dark".to_string()]
+        );
+        assert!(!recent.record_recent("   "));
+        assert!(!recent.record_recent(&"长".repeat(COMMAND_PALETTE_RECENT_ID_MAX_CHARS + 1)));
+        assert_eq!(
+            recent.recent(),
+            &["quit".to_string(), "theme-dark".to_string()],
+            "无效输入不应改变列表"
+        );
+        for index in 0..COMMAND_PALETTE_RECENT_MAX + 3 {
+            recent.record_recent(&format!("command-{index}"));
+        }
+        assert_eq!(recent.recent().len(), COMMAND_PALETTE_RECENT_MAX);
+        assert_eq!(
+            recent.recent()[0],
+            format!("command-{}", COMMAND_PALETTE_RECENT_MAX + 2)
+        );
+        assert_eq!(
+            recent.recent().last().map(String::as_str),
+            Some("command-3"),
+            "超过上限时截掉最旧的条目"
+        );
+
+        // 落盘 → 读回：脏数据在加载时清洗，合法列表原样往返。
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        fs::write(
+            store.config_path(),
+            br#"{"command_palette":{"recent_command_ids":[" theme-dark ","theme-dark","","open-settings-general","open-settings-general"]}}"#,
+        )?;
+        let loaded = store.read()?;
+        assert_eq!(
+            loaded.command_palette.recent_command_ids,
+            vec![
+                "theme-dark".to_string(),
+                "open-settings-general".to_string()
+            ]
+        );
+
+        let mut config = AppConfig::default();
+        config.command_palette.record_recent("theme-dark");
+        config.command_palette.record_recent("toggle-sidebar");
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(
+            loaded.command_palette.recent_command_ids,
+            vec!["toggle-sidebar".to_string(), "theme-dark".to_string()]
+        );
         Ok(())
     }
 }

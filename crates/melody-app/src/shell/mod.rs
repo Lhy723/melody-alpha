@@ -2200,6 +2200,18 @@ impl ShellView {
         }
     }
 
+    /// 记录命令面板最近执行的命令，并走 `AppState` 的常规防抖落盘。
+    ///
+    /// 必须在命令分发之后调用：主题 / 毛玻璃 / 减弱动态效果等命令会同步写入
+    /// 配置，先取快照再覆盖会把刚做的改动冲掉。
+    fn record_recent_command(&mut self, storage_key: &str, cx: &mut Context<Self>) {
+        let mut config = self.app_state.read(cx).config_snapshot();
+        if config.command_palette.record_recent(storage_key) {
+            self.app_state
+                .update(cx, |state, cx| state.replace_config(config, cx));
+        }
+    }
+
     /// 执行命令面板里的命令。
     ///
     /// `CommandPalette` 已经把调用推迟到它自己的更新结束之后，因此这里可以
@@ -2207,6 +2219,7 @@ impl ShellView {
     /// 一拍，避免在 `ShellView` 更新期间重入。
     fn run_command(&mut self, id: CommandId, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(?id, "执行命令");
+        let storage_key = id.storage_key();
         // 面板关掉了，先把焦点收回壳层。
         window.focus(&self.focus_handle, cx);
 
@@ -2296,6 +2309,7 @@ impl ShellView {
             }
             CommandId::Quit => cx.defer(crate::tray::quit),
         }
+        self.record_recent_command(&storage_key, cx);
     }
 
     /// 显式设置明暗模式（命令面板的「浅色 / 深色 / 跟随系统」）。

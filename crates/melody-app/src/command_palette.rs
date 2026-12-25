@@ -13,7 +13,7 @@
 //! （移动光标、提交、清空），因此这里用 `capture_action` 在**捕获阶段**截获，
 //! 只有面板打开时才吃掉这些键，输入框的文本编辑行为不受影响。
 
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 use gpui_kit::component::{
     box_shadow, h_flex,
@@ -22,6 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use melody_core::config::COMMAND_PALETTE_RECENT_MAX;
 
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, animated_fade_overlay, transition_id};
@@ -31,6 +32,8 @@ use crate::shortcuts::SHORTCUT_SPECS;
 pub const PALETTE_WIDTH: Pixels = px(540.);
 /// 面板圆角（与规范一致）。
 pub const PALETTE_RADIUS: Pixels = px(12.);
+/// 空查询时最近使用分组的标题。
+pub const RECENT_SECTION_TITLE: &str = "最近使用";
 /// 面板距窗口顶部的距离：居上弹出，视线不用来回跳。
 const PALETTE_TOP: Pixels = px(88.);
 /// 结果区最大高度。
@@ -161,6 +164,58 @@ pub enum CommandId {
     SendTestNotification,
     /// 退出 Melody Alpha。
     Quit,
+}
+
+impl CommandId {
+    /// 稳定存储 key（持久化最近使用命令用）。
+    ///
+    /// 内置命令固定为 kebab-case 英文名；插件命令带插件 id，便于与当前目录
+    /// 对上。最近使用列表不展示动态插件命令，见 [`resolve_recent_commands`]。
+    pub fn storage_key(&self) -> String {
+        match self {
+            Self::OpenSettingsGeneral => "open-settings-general".to_string(),
+            Self::OpenSettingsAppearance => "open-settings-appearance".to_string(),
+            Self::OpenSettingsChat => "open-settings-chat".to_string(),
+            Self::OpenSettingsAgents => "open-settings-agents".to_string(),
+            Self::OpenSettingsMcpServers => "open-settings-mcp-servers".to_string(),
+            Self::OpenSettingsWorkflows => "open-settings-workflows".to_string(),
+            Self::OpenSettingsNotifications => "open-settings-notifications".to_string(),
+            Self::OpenSettingsLayout => "open-settings-layout".to_string(),
+            Self::OpenSettingsShortcuts => "open-settings-shortcuts".to_string(),
+            Self::OpenSettingsAbout => "open-settings-about".to_string(),
+            Self::OpenSettingsConfigIo => "open-settings-config-io".to_string(),
+            Self::OpenSettingsReset => "open-settings-reset".to_string(),
+            Self::OpenWorkbench => "open-workbench".to_string(),
+            Self::NewWorkbenchSession => "new-workbench-session".to_string(),
+            Self::OpenOverview => "open-overview".to_string(),
+            Self::OpenArtifacts => "open-artifacts".to_string(),
+            Self::OpenRoutines => "open-routines".to_string(),
+            Self::OpenUsage => "open-usage".to_string(),
+            Self::OpenBot => "open-bot".to_string(),
+            Self::ToggleWorkbenchTerminal => "toggle-workbench-terminal".to_string(),
+            Self::ToggleWorkbenchContextPanel => "toggle-workbench-context-panel".to_string(),
+            Self::OpenPluginHub => "open-plugin-hub".to_string(),
+            Self::OpenPluginPage(id) => format!("open-plugin-page:{id}"),
+            Self::OpenPluginSettings { id, .. } => format!("open-plugin-settings:{id}"),
+            Self::ToggleSidebar => "toggle-sidebar".to_string(),
+            Self::ThemeLight => "theme-light".to_string(),
+            Self::ThemeDark => "theme-dark".to_string(),
+            Self::ThemeSystem => "theme-system".to_string(),
+            Self::ToggleVibrancy => "toggle-vibrancy".to_string(),
+            Self::ToggleReduceMotion => "toggle-reduce-motion".to_string(),
+            Self::CheckForUpdates => "check-for-updates".to_string(),
+            Self::SendTestNotification => "send-test-notification".to_string(),
+            Self::Quit => "quit".to_string(),
+        }
+    }
+
+    /// 是否是由插件动态提供的命令（插件停用 / 卸载后会消失）。
+    pub fn is_dynamic(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenPluginPage(_) | Self::OpenPluginSettings { .. }
+        )
+    }
 }
 
 /// 一条命令。
@@ -626,23 +681,130 @@ pub fn clamp_highlight(highlighted: usize, len: usize) -> Option<usize> {
     (len > 0).then(|| highlighted.min(len - 1))
 }
 
-/// 命令在「分类标题 + 行」摊平后的真实行号（`ScrollHandle::scroll_to_item` 用）。
+/// 结果区里的一行：分组标题或命令。
 ///
-/// 渲染时每个分类前会插一条分组标题，因此命令下标与容器子元素下标不一致；
-/// 这里显式算一遍，避免键盘翻到列表底部时高亮项滚不进视野。
-pub fn rendered_row_index(matched: &[CommandItem], command_index: usize) -> usize {
-    let mut offset = 0;
-    let mut previous: Option<CommandCategory> = None;
-    for (index, command) in matched.iter().enumerate() {
-        if previous != Some(command.category) {
-            offset += 1;
-            previous = Some(command.category);
+/// 最近使用与分类分组共用一份模型：键盘高亮、滚动定位、鼠标点击都以
+/// [`PaletteRow::Command`] 的先后序号为准。
+#[derive(Clone, Debug)]
+pub enum PaletteRow {
+    /// 「最近使用」分组标题（仅空查询且最近列表非空时出现）。
+    RecentHeader,
+    /// 分类标题。
+    CategoryHeader(CommandCategory),
+    /// 一条命令。
+    Command(CommandItem),
+}
+
+/// 把持久化的最近使用命令 id 解析成当前目录里的命令行。
+///
+/// - 按存储顺序（最新在前）返回，重复 id 只保留第一条；
+/// - 未知 id（旧版本删掉的命令 / 脏数据）与插件动态命令一律跳过，不伪造行；
+/// - 最多返回 [`COMMAND_PALETTE_RECENT_MAX`] 条。
+pub fn resolve_recent_commands(recent_ids: &[String], catalog: &[CommandItem]) -> Vec<CommandItem> {
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in recent_ids {
+        let key = raw.trim();
+        if key.is_empty() || !seen.insert(key.to_string()) {
+            continue;
         }
-        if index == command_index {
+        let Some(command) = catalog
+            .iter()
+            .find(|command| !command.id.is_dynamic() && command.id.storage_key() == key)
+        else {
+            continue;
+        };
+        resolved.push(command.clone());
+        if resolved.len() >= COMMAND_PALETTE_RECENT_MAX {
             break;
         }
     }
-    command_index + offset
+    resolved
+}
+
+/// 构建结果区要显示的行。
+///
+/// - 空查询：先按存储顺序插入「最近使用」分组与可解析的内置命令，再按分类
+///   顺序列出目录里其余命令（最近使用过的不会在下方重复出现）；
+/// - 非空查询：只显示 [`filter_commands`] 命中的命令，按分类分组；最近使用
+///   不影响过滤结果。
+pub fn build_rows(query: &str, recent_ids: &[String], catalog: &[CommandItem]) -> Vec<PaletteRow> {
+    let mut rows = Vec::new();
+    let empty_query = query_terms(query).is_empty();
+
+    if empty_query {
+        let recent = resolve_recent_commands(recent_ids, catalog);
+        if !recent.is_empty() {
+            rows.push(PaletteRow::RecentHeader);
+            for command in recent {
+                rows.push(PaletteRow::Command(command));
+            }
+        }
+    }
+
+    let recent_keys: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|row| match row {
+            PaletteRow::Command(command) => Some(command.id.storage_key()),
+            _ => None,
+        })
+        .collect();
+    let matched: Vec<&CommandItem> = if empty_query {
+        catalog
+            .iter()
+            .filter(|command| !recent_keys.contains(&command.id.storage_key()))
+            .collect()
+    } else {
+        filter_commands(query, catalog)
+            .into_iter()
+            .filter_map(|index| catalog.get(index))
+            .collect()
+    };
+
+    let mut previous = None;
+    for command in matched {
+        if previous != Some(command.category) {
+            rows.push(PaletteRow::CategoryHeader(command.category));
+            previous = Some(command.category);
+        }
+        rows.push(PaletteRow::Command(command.clone()));
+    }
+    rows
+}
+
+/// 按顺序取出结果区里的命令行（高亮与执行都以这个顺序为准）。
+pub fn row_commands(rows: &[PaletteRow]) -> Vec<CommandItem> {
+    rows.iter()
+        .filter_map(|row| match row {
+            PaletteRow::Command(command) => Some(command.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 结果区里的命令条数。
+pub fn row_command_count(rows: &[PaletteRow]) -> usize {
+    rows.iter()
+        .filter(|row| matches!(row, PaletteRow::Command(_)))
+        .count()
+}
+
+/// 命令在结果区摊平后的真实行号（`ScrollHandle::scroll_to_item` 用）。
+///
+/// 行里包含「最近使用」标题、分类标题与命令行，因此命令行下标与容器子元素
+/// 下标不一致；这里显式数一遍，键盘翻到列表顶部 / 底部时高亮项才能滚进视野。
+/// 越界时返回最后一行。
+pub fn rendered_row_index(rows: &[PaletteRow], command_index: usize) -> usize {
+    let mut seen = 0usize;
+    for (row_index, row) in rows.iter().enumerate() {
+        if matches!(row, PaletteRow::Command(_)) {
+            if seen == command_index {
+                return row_index;
+            }
+            seen += 1;
+        }
+    }
+    rows.len().saturating_sub(1)
 }
 
 /// 执行命令的回调（由 `ShellView` 提供，避免面板直接依赖路由 / 服务层）。
@@ -754,22 +916,34 @@ impl CommandPalette {
         catalog
     }
 
-    /// 命中的命令（保持 [`filter_commands`] 的顺序）。
-    pub fn matched_commands(&self, cx: &App) -> Vec<CommandItem> {
+    /// 持久化的最近使用命令 id（最新在前）。
+    fn recent_ids(&self, cx: &App) -> Vec<String> {
+        self.app_state
+            .read(cx)
+            .config_snapshot()
+            .command_palette
+            .recent_command_ids
+    }
+
+    /// 当前查询下结果区要显示的行（空查询含「最近使用」分组）。
+    pub fn rows(&self, cx: &App) -> Vec<PaletteRow> {
         let catalog = self.catalog(cx);
-        filter_commands(&self.query_text(cx), &catalog)
-            .into_iter()
-            .filter_map(|index| catalog.get(index).cloned())
-            .collect()
+        build_rows(&self.query_text(cx), &self.recent_ids(cx), &catalog)
+    }
+
+    /// 命中的命令（空查询时最近使用在前，其余保持 [`filter_commands`] 的顺序）。
+    pub fn matched_commands(&self, cx: &App) -> Vec<CommandItem> {
+        row_commands(&self.rows(cx))
     }
 
     /// 移动高亮（`↑` / `↓` 循环），并把目标行滚进视野。
     fn move_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let matched = self.matched_commands(cx);
-        self.highlighted = step_highlight(self.highlighted, delta, matched.len());
-        if !matched.is_empty() {
+        let rows = self.rows(cx);
+        let len = row_command_count(&rows);
+        self.highlighted = step_highlight(self.highlighted, delta, len);
+        if len > 0 {
             self.scroll
-                .scroll_to_item(rendered_row_index(&matched, self.highlighted));
+                .scroll_to_item(rendered_row_index(&rows, self.highlighted));
         }
         cx.notify();
     }
@@ -901,14 +1075,11 @@ impl CommandPalette {
             .into_any_element()
     }
 
-    /// 分类标题（列表内的小灰字，不参与高亮）。
-    fn render_category_header(category: CommandCategory, cx: &App) -> AnyElement {
+    /// 分组标题（列表内的小灰字，不参与高亮）。
+    fn render_section_header(id: ElementId, title: &'static str, cx: &App) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         div()
-            .id(crate::ui::element_id(
-                "command-palette-category",
-                category.key(),
-            ))
+            .id(id)
             .w_full()
             .flex_shrink_0()
             .px(px(14.))
@@ -916,15 +1087,38 @@ impl CommandPalette {
             .pb(px(2.))
             .text_xs()
             .text_color(muted)
-            .child(category.title())
+            .child(title)
             .into_any_element()
     }
 
-    /// 结果区（分类标题 + 命令行；无结果时显示中文空状态）。
-    fn render_results(&self, matched: &[CommandItem], cx: &mut Context<Self>) -> AnyElement {
+    /// 分类标题。
+    fn render_category_header(category: CommandCategory, cx: &App) -> AnyElement {
+        Self::render_section_header(
+            crate::ui::element_id("command-palette-category", category.key()),
+            category.title(),
+            cx,
+        )
+    }
+
+    /// 「最近使用」分组标题。
+    fn render_recent_header(cx: &App) -> AnyElement {
+        Self::render_section_header(
+            crate::ui::element_id("command-palette-section", "recent"),
+            RECENT_SECTION_TITLE,
+            cx,
+        )
+    }
+
+    /// 结果区（分组标题 + 命令行；无结果时显示中文空状态）。
+    fn render_results(
+        &self,
+        rows: &[PaletteRow],
+        command_count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
 
-        if matched.is_empty() {
+        if command_count == 0 {
             let query = self.query_text(cx);
             return v_flex()
                 .w_full()
@@ -948,15 +1142,25 @@ impl CommandPalette {
                 .into_any_element();
         }
 
-        let highlighted = clamp_highlight(self.highlighted, matched.len());
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(matched.len() + 3);
-        let mut previous: Option<CommandCategory> = None;
-        for (index, command) in matched.iter().enumerate() {
-            if previous != Some(command.category) {
-                rows.push(Self::render_category_header(command.category, cx));
-                previous = Some(command.category);
+        let highlighted = clamp_highlight(self.highlighted, command_count);
+        let mut elements: Vec<AnyElement> = Vec::with_capacity(rows.len());
+        let mut command_index = 0usize;
+        for row in rows {
+            match row {
+                PaletteRow::RecentHeader => elements.push(Self::render_recent_header(cx)),
+                PaletteRow::CategoryHeader(category) => {
+                    elements.push(Self::render_category_header(*category, cx));
+                }
+                PaletteRow::Command(command) => {
+                    elements.push(self.render_row(
+                        command_index,
+                        Some(command_index) == highlighted,
+                        command,
+                        cx,
+                    ));
+                    command_index += 1;
+                }
             }
-            rows.push(self.render_row(index, Some(index) == highlighted, command, cx));
         }
 
         v_flex()
@@ -966,7 +1170,7 @@ impl CommandPalette {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .py(px(4.))
-            .children(rows)
+            .children(elements)
             .into_any_element()
     }
 
@@ -1005,8 +1209,8 @@ impl Render for CommandPalette {
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let generation = self.generation;
         let theme = cx.theme();
-        let matched = self.matched_commands(cx);
-        let count = matched.len();
+        let rows = self.rows(cx);
+        let count = row_command_count(&rows);
 
         // ── 遮罩：半透明暗色，点击关闭，走 `motion::animated_fade_overlay` ──
         let scrim = animated_fade_overlay(
@@ -1060,7 +1264,7 @@ impl Render for CommandPalette {
                             .child(Input::new(&self.query).appearance(false).bordered(false)),
                     ),
             )
-            .child(self.render_results(&matched, cx))
+            .child(self.render_results(&rows, count, cx))
             .child(self.render_footer(count, cx));
 
         let panel = animated_enter_flow(
@@ -1088,11 +1292,14 @@ impl Render for CommandPalette {
 // 说明：逐个导入，避免 `use super::*` 把 gpui 的 `test` 属性宏带进来。
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{borrow::Cow, collections::BTreeSet};
+
+    use melody_core::config::{CommandPaletteSettings, COMMAND_PALETTE_RECENT_MAX};
 
     use super::{
-        clamp_highlight, filter_commands, rendered_row_index, step_highlight, CommandCategory,
-        CommandId, CommandItem, COMMANDS, PALETTE_RADIUS, PALETTE_WIDTH,
+        build_rows, clamp_highlight, filter_commands, rendered_row_index, resolve_recent_commands,
+        row_command_count, row_commands, step_highlight, CommandCategory, CommandId, CommandItem,
+        PaletteRow, COMMANDS, PALETTE_RADIUS, PALETTE_WIDTH, RECENT_SECTION_TITLE,
     };
     use crate::settings::SettingsEntry;
 
@@ -1101,6 +1308,13 @@ mod tests {
             .iter()
             .position(|command| command.id == id)
             .unwrap_or_else(|| panic!("命令目录里缺少 {id:?}"))
+    }
+
+    fn command_ids(rows: &[PaletteRow]) -> Vec<CommandId> {
+        row_commands(rows)
+            .into_iter()
+            .map(|command| command.id)
+            .collect()
     }
 
     #[test]
@@ -1534,27 +1748,287 @@ mod tests {
     }
 
     #[test]
-    fn rendered_row_index_accounts_for_category_headers() {
-        let matched: Vec<CommandItem> = COMMANDS.to_vec();
+    fn rendered_row_index_accounts_for_category_headers_and_recent_section() {
+        let rows = build_rows("", &[], &COMMANDS);
         // 目录从「导航」开始：第一行前有一条分类标题。
-        assert_eq!(rendered_row_index(&matched, 0), 1);
-        // 导航段现在有 20 条（工作台 + 新建会话 + 5 个 Kettu 页面 + 12 个设置页
+        assert_eq!(rendered_row_index(&rows, 0), 1);
+        // 导航段有 20 条（工作台 + 新建会话 + 5 个 Kettu 页面 + 12 个设置页
         // + 插件中心）：外观与视图的第一条前再插一条标题。
         let appearance = index_of(CommandId::ToggleWorkbenchTerminal);
-        assert_eq!(rendered_row_index(&matched, appearance), appearance + 2);
-        assert_eq!(rendered_row_index(&matched, appearance + 1), appearance + 3);
+        assert_eq!(rendered_row_index(&rows, appearance), appearance + 2);
+        assert_eq!(rendered_row_index(&rows, appearance + 1), appearance + 3);
         // 工具与系统段：前两段 + 三条标题的偏移。
         let tools = index_of(CommandId::CheckForUpdates);
-        assert_eq!(rendered_row_index(&matched, tools), tools + 3);
-        assert_eq!(rendered_row_index(&matched, tools + 1), tools + 4);
+        assert_eq!(rendered_row_index(&rows, tools), tools + 3);
+        assert_eq!(rendered_row_index(&rows, tools + 1), tools + 4);
         // 过滤到只剩一个分类时只有一条标题。
-        let subset = vec![COMMANDS[index_of(CommandId::Quit)].clone()];
+        let subset = build_rows("quit", &[], &COMMANDS);
+        assert_eq!(row_commands(&subset).len(), 1);
         assert_eq!(rendered_row_index(&subset, 0), 1);
+
+        // 有最近使用时，最近命令紧跟「最近使用」标题，下方的分类标题继续计入偏移。
+        let rows = build_rows("", &[CommandId::ToggleSidebar.storage_key()], &COMMANDS);
+        assert!(matches!(rows.first(), Some(PaletteRow::RecentHeader)));
+        assert_eq!(
+            rendered_row_index(&rows, 0),
+            1,
+            "第一条最近命令在标题下一行"
+        );
+        assert!(matches!(
+            rows.get(2),
+            Some(PaletteRow::CategoryHeader(CommandCategory::Navigation))
+        ));
+        assert_eq!(
+            rendered_row_index(&rows, 1),
+            3,
+            "最近段之后是分类标题与其余命令"
+        );
+        assert_eq!(
+            rendered_row_index(&rows, rows.len()),
+            rows.len() - 1,
+            "越界时落到最后一行"
+        );
     }
 
     #[test]
     fn layout_tokens_match_the_spec() {
         assert!((PALETTE_WIDTH.as_f32() - 540.0).abs() < f32::EPSILON);
         assert!((PALETTE_RADIUS.as_f32() - 12.0).abs() < f32::EPSILON);
+        assert_eq!(RECENT_SECTION_TITLE, "最近使用");
+    }
+
+    #[test]
+    fn storage_keys_are_unique_and_ascii() {
+        let mut keys = BTreeSet::new();
+        for command in COMMANDS.iter() {
+            let key = command.id.storage_key();
+            assert!(!key.is_empty(), "{:?} 缺少存储 key", command.id);
+            assert!(key.is_ascii(), "存储 key 必须是 ASCII：{key}");
+            assert!(keys.insert(key.clone()), "存储 key 重复：{key}");
+        }
+        let plugin_page = CommandId::OpenPluginPage("melody.notes".to_string());
+        let plugin_settings = CommandId::OpenPluginSettings {
+            id: "melody.notes".to_string(),
+            name: "文档库".to_string(),
+        };
+        assert!(plugin_page.is_dynamic());
+        assert!(plugin_settings.is_dynamic());
+        assert_ne!(plugin_page.storage_key(), plugin_settings.storage_key());
+        for command in COMMANDS.iter() {
+            assert!(!command.id.is_dynamic(), "{} 是内置命令", command.title);
+        }
+    }
+
+    #[test]
+    fn recent_ids_resolve_unknown_and_plugin_ids_are_skipped() {
+        let mut catalog = COMMANDS.to_vec();
+        catalog.push(CommandItem {
+            id: CommandId::OpenPluginPage("melody.notes".to_string()),
+            title: Cow::Borrowed("插件：文档库"),
+            subtitle: Cow::Borrowed("打开插件页面"),
+            category: CommandCategory::Plugins,
+            keywords: &["plugin", "插件"],
+            shortcut: None,
+        });
+        catalog.push(CommandItem {
+            id: CommandId::OpenPluginSettings {
+                id: "melody.notes".to_string(),
+                name: "文档库".to_string(),
+            },
+            title: Cow::Borrowed("设置：插件 · 文档库"),
+            subtitle: Cow::Borrowed("插件设置"),
+            category: CommandCategory::Plugins,
+            keywords: &["plugin", "插件", "设置"],
+            shortcut: None,
+        });
+
+        let recent_ids = vec![
+            "  toggle-sidebar  ".to_string(),
+            "missing-command".to_string(),
+            "open-plugin-page:melody.notes".to_string(),
+            "open-plugin-settings:melody.notes".to_string(),
+            "theme-dark".to_string(),
+            "toggle-sidebar".to_string(),
+            String::new(),
+        ];
+        let resolved = resolve_recent_commands(&recent_ids, &catalog);
+        let ids: Vec<CommandId> = resolved.iter().map(|command| command.id.clone()).collect();
+        assert_eq!(ids, vec![CommandId::ToggleSidebar, CommandId::ThemeDark]);
+
+        // 全是未知 / 插件 id 时不出现空的「最近使用」分组，完整目录照常显示。
+        let rows = build_rows(
+            "",
+            &[
+                "missing-command".to_string(),
+                "open-plugin-page:melody.notes".to_string(),
+                "open-plugin-settings:melody.notes".to_string(),
+            ],
+            &catalog,
+        );
+        assert!(rows
+            .iter()
+            .all(|row| !matches!(row, PaletteRow::RecentHeader)));
+        assert_eq!(row_commands(&rows).len(), catalog.len());
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, PaletteRow::CategoryHeader(CommandCategory::Plugins))));
+
+        // 防御性上限：即使外部传入超长列表也只解析前 8 条合法命令。
+        let many: Vec<String> = COMMANDS
+            .iter()
+            .take(COMMAND_PALETTE_RECENT_MAX + 3)
+            .map(|command| command.id.storage_key())
+            .collect();
+        assert_eq!(
+            resolve_recent_commands(&many, &COMMANDS).len(),
+            COMMAND_PALETTE_RECENT_MAX
+        );
+    }
+
+    #[test]
+    fn empty_query_shows_recent_section_above_full_list_without_duplicates() {
+        let recent_ids = vec![
+            CommandId::ToggleSidebar.storage_key(),
+            CommandId::ThemeDark.storage_key(),
+        ];
+        let rows = build_rows("", &recent_ids, &COMMANDS);
+        assert!(matches!(rows.first(), Some(PaletteRow::RecentHeader)));
+        assert!(matches!(
+            rows.get(1),
+            Some(PaletteRow::Command(command)) if command.id == CommandId::ToggleSidebar
+        ));
+        assert!(matches!(
+            rows.get(2),
+            Some(PaletteRow::Command(command)) if command.id == CommandId::ThemeDark
+        ));
+
+        let ids = command_ids(&rows);
+        assert_eq!(ids[0], CommandId::ToggleSidebar);
+        assert_eq!(ids[1], CommandId::ThemeDark);
+        assert_eq!(ids.len(), COMMANDS.len(), "最近使用命令不在下方重复出现");
+        let unique: BTreeSet<CommandId> = ids.iter().cloned().collect();
+        assert_eq!(unique.len(), ids.len(), "组合列表里不能有重复命令");
+
+        // 下方仍是按分类排序的完整剩余目录（跳过最近使用过的两条）。
+        let expected_rest: Vec<CommandId> = COMMANDS
+            .iter()
+            .filter(|command| {
+                command.id != CommandId::ToggleSidebar && command.id != CommandId::ThemeDark
+            })
+            .map(|command| command.id.clone())
+            .collect();
+        assert_eq!(&ids[2..], expected_rest.as_slice());
+        for category in [
+            CommandCategory::Navigation,
+            CommandCategory::AppearanceAndView,
+            CommandCategory::ToolsAndSystem,
+        ] {
+            assert_eq!(
+                rows.iter()
+                    .filter(
+                        |row| matches!(row, PaletteRow::CategoryHeader(seen) if *seen == category)
+                    )
+                    .count(),
+                1,
+                "{} 分组标题应保留在完整列表里",
+                category.title()
+            );
+        }
+
+        // 键盘导航覆盖整个组合列表（最近使用 + 剩余目录）。
+        let count = row_command_count(&rows);
+        assert_eq!(count, COMMANDS.len());
+        assert_eq!(step_highlight(count - 1, 1, count), 0);
+        assert_eq!(step_highlight(0, -1, count), count - 1);
+        assert_eq!(clamp_highlight(count + 5, count), Some(count - 1));
+    }
+
+    #[test]
+    fn empty_query_omits_category_headers_fully_covered_by_recent() {
+        let appearance_ids: Vec<String> = COMMANDS
+            .iter()
+            .filter(|command| command.category == CommandCategory::AppearanceAndView)
+            .map(|command| command.id.storage_key())
+            .collect();
+        assert_eq!(appearance_ids.len(), COMMAND_PALETTE_RECENT_MAX);
+
+        let rows = build_rows("", &appearance_ids, &COMMANDS);
+        assert!(matches!(rows.first(), Some(PaletteRow::RecentHeader)));
+        assert!(!rows.iter().any(|row| matches!(
+            row,
+            PaletteRow::CategoryHeader(CommandCategory::AppearanceAndView)
+        )));
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, PaletteRow::CategoryHeader(CommandCategory::Navigation))));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            PaletteRow::CategoryHeader(CommandCategory::ToolsAndSystem)
+        )));
+        assert_eq!(row_command_count(&rows), COMMANDS.len());
+    }
+
+    #[test]
+    fn invoking_a_command_moves_it_to_front_of_recent() {
+        let mut settings = CommandPaletteSettings::default();
+        assert!(settings.record_recent(&CommandId::ThemeDark.storage_key()));
+        assert!(settings.record_recent(&CommandId::ToggleSidebar.storage_key()));
+        assert!(settings.record_recent(&CommandId::OpenSettingsGeneral.storage_key()));
+
+        let rows = build_rows("", settings.recent(), &COMMANDS);
+        assert_eq!(
+            &command_ids(&rows)[..3],
+            &[
+                CommandId::OpenSettingsGeneral,
+                CommandId::ToggleSidebar,
+                CommandId::ThemeDark
+            ]
+        );
+
+        // 再次执行较早用过的命令：移到最前，列表去重且总条数不变。
+        assert!(settings.record_recent(&CommandId::ThemeDark.storage_key()));
+        let rows = build_rows("", settings.recent(), &COMMANDS);
+        let ids = command_ids(&rows);
+        assert_eq!(
+            &ids[..3],
+            &[
+                CommandId::ThemeDark,
+                CommandId::OpenSettingsGeneral,
+                CommandId::ToggleSidebar
+            ]
+        );
+        assert_eq!(ids.len(), COMMANDS.len());
+        assert_eq!(settings.recent().len(), 3);
+    }
+
+    #[test]
+    fn non_empty_query_filters_normally_without_recent_section() {
+        let recent_ids = vec![
+            CommandId::Quit.storage_key(),
+            CommandId::ThemeDark.storage_key(),
+        ];
+        let rows = build_rows("主题", &recent_ids, &COMMANDS);
+        assert!(rows
+            .iter()
+            .all(|row| !matches!(row, PaletteRow::RecentHeader)));
+        let expected: Vec<CommandId> = filter_commands("主题", &COMMANDS)
+            .into_iter()
+            .filter_map(|index| COMMANDS.get(index))
+            .map(|command| command.id.clone())
+            .collect();
+        assert_eq!(command_ids(&rows), expected);
+        assert!(!command_ids(&rows).contains(&CommandId::Quit));
+
+        // 搜索命中最近使用过的命令时，结果按过滤顺序显示，不额外插入最近分组。
+        let rows = build_rows("quit", &recent_ids, &COMMANDS);
+        assert!(rows
+            .iter()
+            .all(|row| !matches!(row, PaletteRow::RecentHeader)));
+        assert_eq!(command_ids(&rows).first().cloned(), Some(CommandId::Quit));
+
+        // 纯空白查询等同于空查询：仍然展示最近使用。
+        let rows = build_rows("   \t ", &recent_ids, &COMMANDS);
+        assert!(matches!(rows.first(), Some(PaletteRow::RecentHeader)));
+        assert_eq!(command_ids(&rows).first().cloned(), Some(CommandId::Quit));
     }
 }
