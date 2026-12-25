@@ -28,6 +28,7 @@
 mod app_state;
 mod assets;
 mod command_palette;
+mod mcp_probe;
 mod menus;
 mod motion;
 mod plugins;
