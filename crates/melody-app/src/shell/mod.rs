@@ -1657,8 +1657,13 @@ impl ShellView {
     /// 重新读取工作台会话与实时状态，刷新总览页的会话看板。
     fn refresh_session_board(&mut self, cx: &mut Context<Self>) {
         let config_root = self.app_state.read(cx).config_root();
-        let live_statuses = self.workbench_view.read(cx).statuses.clone();
-        self.session_board = read_session_board_snapshot(&config_root, &live_statuses);
+        let (live_statuses, hidden) = {
+            let view = self.workbench_view.read(cx);
+            let hidden: std::collections::HashSet<String> =
+                view.pending_delete_ids().into_iter().collect();
+            (view.statuses.clone(), hidden)
+        };
+        self.session_board = read_session_board_snapshot(&config_root, &live_statuses, &hidden);
         cx.notify();
     }
 
@@ -3241,6 +3246,7 @@ fn read_artifacts_snapshot(config_root: &Path, active_workspace_id: Option<&str>
 fn read_session_board_snapshot(
     config_root: &Path,
     live_statuses: &HashMap<String, agents_db::SessionStatus>,
+    hidden: &std::collections::HashSet<String>,
 ) -> SessionBoardData {
     let loaded_at_ms = agents_db::now_ms();
     let path = config_root.join("workbench").join("workbench.db");
@@ -3261,6 +3267,11 @@ fn read_session_board_snapshot(
         })();
     match result {
         Ok((workspaces, sessions)) => {
+            // 撤销窗口内的待删会话尚未真正删库，但看板也不应把它当成可恢复会话。
+            let sessions: Vec<_> = sessions
+                .into_iter()
+                .filter(|session| !hidden.contains(&session.id))
+                .collect();
             let truncated = sessions
                 .iter()
                 .filter(|session| session.parent_session_id.is_none())
@@ -4164,7 +4175,9 @@ mod tests {
     fn session_board_snapshot_reads_real_db_and_live_statuses(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
-        let missing = read_session_board_snapshot(dir.path(), &std::collections::HashMap::new());
+        let empty = std::collections::HashSet::new();
+        let missing =
+            read_session_board_snapshot(dir.path(), &std::collections::HashMap::new(), &empty);
         assert!(
             missing.error.is_none(),
             "数据库还没创建时是空看板，不是错误"
@@ -4190,7 +4203,7 @@ mod tests {
 
         let mut live = std::collections::HashMap::new();
         live.insert("s-1".to_string(), agents_db::SessionStatus::Running);
-        let snapshot = read_session_board_snapshot(dir.path(), &live);
+        let snapshot = read_session_board_snapshot(dir.path(), &live, &empty);
         assert!(snapshot.error.is_none());
         assert_eq!(snapshot.sessions.len(), 1, "委托子会话不进入看板");
         assert_eq!(snapshot.sessions[0].session_id, "s-1");
@@ -4201,6 +4214,10 @@ mod tests {
             "实时状态覆盖落库快照"
         );
         assert!(!snapshot.truncated);
+        // 删除撤销窗口内的待删会话也从看板快照里滤掉。
+        let hidden: std::collections::HashSet<String> = ["s-1".to_string()].into_iter().collect();
+        let filtered = read_session_board_snapshot(dir.path(), &live, &hidden);
+        assert!(filtered.sessions.is_empty(), "待删会话不得出现在总览看板");
         Ok(())
     }
 }

@@ -109,8 +109,6 @@ const ROW_EXIT_COLLAPSE: Duration = Duration::from_millis(180);
 const ROW_EXIT_TOTAL: Duration = Duration::from_millis(330);
 /// 会话行高（px），退出收高与入场落位都按它计算。
 const SESSION_ROW_HEIGHT: f32 = 28.0;
-/// 撤销返回行保持「返回代次」的时限（对齐 Kettu row-exit `MARK_MS` = 3s）。
-const RETURN_MARK_WINDOW: Duration = Duration::from_secs(3);
 
 /// 给布局探针挂上 `debug_selector`（仅测试构建记录边界）。
 ///
@@ -207,8 +205,8 @@ pub(crate) struct WorkbenchView {
     pub(super) rename_input: Entity<InputState>,
     /// 撤销窗口内待删除的会话：行已隐藏，库里暂留，到期或销毁时才真删。
     pending_deletes: HashMap<String, PendingDelete>,
-    /// 撤销后返回的会话、代次与时刻（换代重播一次 180ms 行入场淡入）。
-    returning_sessions: HashMap<String, (u64, Instant)>,
+    /// 行返回代次：只在撤销时自增，重读快照不改变已有代次；会话离开树后清理。
+    returning_sessions: HashMap<String, u64>,
     /// 行返回代次自增计数。
     return_seq: u64,
     /// 删除代次自增计数（防止撤销后重新删除被旧定时器提前落库）。
@@ -788,13 +786,16 @@ impl WorkbenchView {
         self.pending_deletes.contains_key(session_id)
     }
 
+    /// 撤销窗口内待删会话的 id（总览会话看板读 SQLite 时同步过滤）。
+    pub(crate) fn pending_delete_ids(&self) -> Vec<String> {
+        self.pending_deletes.keys().cloned().collect()
+    }
+
     /// 重读 SQLite 快照；选中项失效时回落到第一个工作区。
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
-        // 返回动画只在撤销后的几帧内需要，过期即清，避免按会话无限累积。
-        self.returning_sessions
-            .retain(|_, (_, at)| at.elapsed() < RETURN_MARK_WINDOW);
         let Some(store) = self.store.as_ref() else {
             self.nodes.clear();
+            self.returning_sessions.clear();
             return;
         };
         match store.list() {
@@ -804,6 +805,16 @@ impl WorkbenchView {
                 self.nodes.clear();
             }
         }
+        // 只清理已经不在会话树里的返回代次；仍在树里的保持原代次，
+        // 避免重读快照把代次从 N 归零、让刚恢复的行又重播一次入场淡入。
+        let nodes = &self.nodes;
+        self.returning_sessions.retain(|session_id, _| {
+            nodes.iter().any(|node| {
+                node.sessions
+                    .iter()
+                    .any(|session| &session.id == session_id)
+            })
+        });
         self.prune_selection(cx);
     }
 
@@ -1094,15 +1105,22 @@ impl WorkbenchView {
             .flat_map(|node| node.sessions.into_iter().map(|session| session.id))
             .collect();
         if let Some(handle) = self.engine.borrow().as_ref() {
-            for session_id in session_ids {
-                handle.send(EngineCmd::CloseSession { session_id });
+            for session_id in &session_ids {
+                handle.send(EngineCmd::CloseSession {
+                    session_id: session_id.clone(),
+                });
             }
         }
-        // 工作区没了，它的待删记录也不该再占撤销条或让撤销空跑。
-        self.pending_deletes
-            .retain(|_, pending| pending.workspace_id != workspace_id);
         match store.remove_workspace(workspace_id) {
             Ok(true) => {
+                // 工作区确实删掉了：拥有这些会话的工作流一并取消，待删记录也不该
+                // 再占撤销条或让撤销空跑；移除失败（Ok(false)/Err）时保留，行还在、
+                // 撤销仍可用。
+                for session_id in &session_ids {
+                    self.cancel_workflow_for_session(session_id);
+                }
+                self.pending_deletes
+                    .retain(|_, pending| pending.workspace_id != workspace_id);
                 if self.active_workspace.as_deref() == Some(workspace_id) {
                     self.active_workspace = None;
                     self.active_session = None;
@@ -1510,6 +1528,7 @@ impl WorkbenchView {
             .is_some_and(|draft| draft.id == session_id)
         {
             self.draft_session = None;
+            self.forget_session(session_id);
             if self.active_session.as_deref() == Some(session_id) {
                 self.active_session = None;
             }
@@ -1543,6 +1562,8 @@ impl WorkbenchView {
                 session_id: session_id.to_string(),
             });
         }
+        // CloseSession 不会补发 TurnFinished/Status，拥有该会话的活动工作流必须一并取消。
+        self.cancel_workflow_for_session(session_id);
         if self.active_session.as_deref() == Some(session_id) {
             self.active_session = None;
         }
@@ -1562,14 +1583,13 @@ impl WorkbenchView {
             .drain()
             .map(|(session_id, _)| session_id)
             .collect();
-        let now = Instant::now();
         for session_id in &ids {
             // 引擎槽位已在删除时关闭且不会再补发 Status：恢复后运行态必须归零，
             // 否则界面会永远停在 Running、后续发送只能入队永远发不出去。
             self.reset_session_runtime(session_id);
             self.return_seq = self.return_seq.wrapping_add(1);
             self.returning_sessions
-                .insert(session_id.clone(), (self.return_seq, now));
+                .insert(session_id.clone(), self.return_seq);
         }
         self.reload(cx);
         cx.notify();
@@ -1578,6 +1598,7 @@ impl WorkbenchView {
     /// 撤销恢复后的运行态归零：状态回到 Idle，丢弃旧的流式 / 审批 / 排队状态，
     /// 并清掉历史已加载标记，下次选中时从 SQLite 重新加载。
     fn reset_session_runtime(&mut self, session_id: &str) {
+        self.cancel_workflow_for_session(session_id);
         self.statuses
             .insert(session_id.to_string(), SessionStatus::Idle);
         self.chats.remove(session_id);
@@ -1599,6 +1620,18 @@ impl WorkbenchView {
         let ids: Vec<String> = self.pending_deletes.keys().cloned().collect();
         for session_id in ids {
             self.finalize_delete(&session_id, cx);
+        }
+    }
+
+    /// 取消拥有该会话的活动工作流：关闭引擎槽位不会补发 TurnFinished/Status，
+    /// 不取消的话 runner 会停在 Running/AwaitingApproval，阻塞后续工作流启动，
+    /// 也让撤销后的发送永远卡在队列里。
+    fn cancel_workflow_for_session(&mut self, session_id: &str) {
+        let Some(runner) = self.workflow_run.as_mut() else {
+            return;
+        };
+        if runner.session_id() == session_id && runner.is_active() {
+            runner.cancel();
         }
     }
 
@@ -1633,6 +1666,7 @@ impl WorkbenchView {
                 session_id: session_id.to_string(),
             });
         }
+        self.cancel_workflow_for_session(session_id);
         if let Some(store) = self.store.as_ref() {
             match store.delete_session(session_id) {
                 Ok(_) => {}
@@ -3464,7 +3498,7 @@ impl WorkbenchView {
         let row_generation = self
             .returning_sessions
             .get(session.id.as_str())
-            .map(|(generation, _)| *generation)
+            .copied()
             .unwrap_or(0);
         let tools_opacity = {
             let tools = self
@@ -13318,6 +13352,84 @@ mod layout_tests {
                 view.app_state.read(cx).workbench().terminal_open
             }),
             "点击终端行应展开底部终端抽屉"
+        );
+    }
+
+    /// 删除拥有活动工作流的会话：runner 必须取消，不再卡住后续工作流启动。
+    #[gpui_kit::test]
+    fn deleting_session_cancels_owned_workflow_runner(cx: &mut TestAppContext) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "delete-flow".to_string(),
+            name: "删除取消".to_string(),
+            description: "验证删除会话取消工作流".to_string(),
+            steps: vec![WorkflowStepConfig {
+                id: "a".to_string(),
+                name: "第一步".to_string(),
+                prompt: "执行 a".to_string(),
+                agent_preset: None,
+                approval_gate: true,
+            }],
+        };
+        assert!(
+            view.update(cx, |view, cx| view.start_workflow_run(
+                &workflow,
+                &session_id,
+                cx
+            )),
+            "工作流应能启动"
+        );
+        assert!(view
+            .read_with(cx, |view, _| view.workflow_run.as_ref().is_some_and(
+                |run| run.is_active() && run.session_id() == session_id
+            )));
+
+        // 删除拥有该工作流的会话：CloseSession 不补发 TurnFinished/Status，
+        // runner 不能停在 Running/AwaitingApproval。
+        view.update(cx, |view, cx| view.delete_session(&session_id, cx));
+        assert!(
+            view.read_with(cx, |view, _| view
+                .workflow_run
+                .as_ref()
+                .is_none_or(|run| !run.is_active())),
+            "删除会话必须取消其活动工作流"
+        );
+
+        // 撤销恢复后，新工作流应能重新启动（不会被陈旧 is_active 挡住）。
+        view.update(cx, |view, cx| view.undo_all_deletes(cx));
+        assert!(
+            view.update(cx, |view, cx| view.start_workflow_run(
+                &workflow,
+                &session_id,
+                cx
+            )),
+            "撤销后应能再次启动工作流"
         );
     }
 }
