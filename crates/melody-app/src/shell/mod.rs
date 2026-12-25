@@ -69,12 +69,12 @@ use melody_plugin_api::{UiEvent, ViewNode};
 use artifacts_preview::ArtifactPreview;
 use icon_rail::IconRail;
 use pages::{
-    format_usage_badge, map_session_board, AgentPresetChoice, ArtifactOpenHandler, ArtifactsData,
-    ArtifactsPage, BoardResumeHandler, BotEntry, BotLaunchHandler, BotPage, BotPageActions,
-    BotPresetHandler, BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutineIdHandler,
-    RoutinePausedHandler, RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler,
-    RoutinesPage, RoutinesPageActions, SessionBoardData, UsageData, UsagePage,
-    ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
+    format_usage_badge, map_session_board, parse_monthly_budget_input, AgentPresetChoice,
+    ArtifactOpenHandler, ArtifactsData, ArtifactsPage, BoardResumeHandler, BotEntry,
+    BotLaunchHandler, BotPage, BotPageActions, BotPresetHandler, BotRemoveHandler, OverviewData,
+    OverviewPage, PageActions, RoutineIdHandler, RoutinePausedHandler, RoutinePresetHandler,
+    RoutineScheduleKindHandler, RoutineToggleHandler, RoutinesPage, RoutinesPageActions,
+    SessionBoardData, UsageData, UsagePage, ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
 };
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
@@ -447,6 +447,12 @@ pub struct ShellView {
     ///
     /// 零用量或读取失败时为 `None`，不显示假徽标。
     usage_badge: Option<String>,
+    /// 用量页的月度预算输入框（由壳层持有，跨重绘保留草稿）。
+    usage_budget_input: Entity<InputState>,
+    /// 上次提交月度预算时的校验错误（`None` 表示没有错误）。
+    usage_budget_error: Option<String>,
+    /// 月度预算输入框的订阅（保活，输入时触发重绘）。
+    _usage_budget_input_subscription: Subscription,
     /// 产物页最近一次扫描活动工作区得到的结果。
     ///
     /// 只在进入产物页 / 点「刷新」时重建：渲染路径不读文件系统。
@@ -626,6 +632,16 @@ impl ShellView {
             let config_root = app_state.read(cx).config_root();
             RoutineStore::new(config_root).load()
         };
+        // 用量页的月度预算输入：实体挂在壳层上，切路由后仍保留未提交的草稿。
+        let usage_budget_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("月度预算（token，如 5000000；留空清除）")
+        });
+        let usage_budget_input_subscription =
+            cx.subscribe(&usage_budget_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let bot_prompt_inputs = initial_sidebar_nav
             .bots
             .iter()
@@ -816,6 +832,9 @@ impl ShellView {
             generations: MotionGenerations::default(),
             usage: UsageData::default(),
             usage_badge,
+            usage_budget_input,
+            usage_budget_error: None,
+            _usage_budget_input_subscription: usage_budget_input_subscription,
             artifacts: ArtifactsData::default(),
             artifacts_preview: None,
             session_board: SessionBoardData::default(),
@@ -1461,6 +1480,48 @@ impl ShellView {
         if self.usage.error.is_none() {
             self.usage_badge = format_usage_badge(self.usage.all_time.total());
         }
+        cx.notify();
+    }
+
+    /// 修改本机用量偏好（月度 token 预算）并走 `AppState` 的常规防抖落盘。
+    fn update_usage_settings(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut melody_core::config::UsageSettings),
+    ) {
+        let mut config = self.app_state.read(cx).config_snapshot();
+        edit(&mut config.usage);
+        // 与 `replace_config` 的 normalize 一致：越界值在落盘前就被钳制。
+        config.usage.sanitize();
+        self.app_state
+            .update(cx, |state, cx| state.replace_config(config, cx));
+    }
+
+    /// 保存月度预算：解析输入框文本，成功则写入配置并清空输入框，失败则保留草稿并提示。
+    ///
+    /// 留空提交等于清除预算（回到未设置）；「清除预算」按钮不依赖输入框内容。
+    fn save_usage_budget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.usage_budget_input.read(cx).value().to_string();
+        match parse_monthly_budget_input(&raw) {
+            Ok(budget) => {
+                self.update_usage_settings(cx, |usage| usage.set_monthly_budget(budget));
+                self.usage_budget_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.usage_budget_error = None;
+            }
+            Err(error) => {
+                self.usage_budget_error = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 清除月度预算：写回 `None` 并清空输入框里的草稿。
+    fn clear_usage_budget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_usage_settings(cx, |usage| usage.set_monthly_budget(None));
+        self.usage_budget_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.usage_budget_error = None;
         cx.notify();
     }
 
@@ -2293,6 +2354,11 @@ impl ShellView {
                 let state = self.app_state.read(cx);
                 UsagePage {
                     data: self.usage.clone(),
+                    budget: state.config_snapshot().usage.monthly_budget(),
+                    budget_input: self.usage_budget_input.clone(),
+                    budget_error: self.usage_budget_error.clone(),
+                    on_save_budget: usage_budget_save_handler(cx.weak_entity()),
+                    on_clear_budget: usage_budget_clear_handler(cx.weak_entity()),
                     actions: page_actions_from(&dispatch),
                     on_refresh: usage_refresh_handler(cx.weak_entity()),
                     palette: ShellPalette::new(cx, state.appearance()),
@@ -2891,6 +2957,20 @@ fn page_actions_from(dispatch: &SidebarActionHandler) -> PageActions {
 fn usage_refresh_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
     Rc::new(move |_event, _window, cx| {
         let _ = shell.update(cx, |view, cx| view.refresh_usage(cx));
+    })
+}
+
+/// 用量页的「保存预算」：解析输入框并写入本机配置。
+fn usage_budget_save_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, window, cx| {
+        let _ = shell.update(cx, |view, cx| view.save_usage_budget(window, cx));
+    })
+}
+
+/// 用量页的「清除预算」：把月度预算写回未设置。
+fn usage_budget_clear_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, window, cx| {
+        let _ = shell.update(cx, |view, cx| view.clear_usage_budget(window, cx));
     })
 }
 
