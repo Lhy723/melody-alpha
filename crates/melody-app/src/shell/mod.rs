@@ -82,7 +82,8 @@ use pages::{
     ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
 };
 use sidebar::{
-    PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
+    nav_customize_entries, nav_customize_menu_origin, NavCustomizeMenu, PluginSidebar,
+    SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
 };
 use split_pane::{SplitDividerDragHandle, SplitPaneState, SplitToggleHandler};
 use workbench::{WorkbenchSidebar, WorkbenchView};
@@ -542,6 +543,10 @@ pub struct ShellView {
     rail_menu_presence: PresenceTransition,
     /// 菜单里当前悬停的插件行：未固定插件的图钉只在悬停行出现。
     rail_menu_hover: Option<String>,
+    /// 侧栏导航自定义菜单是否展开。
+    nav_customize_open: bool,
+    /// 导航自定义菜单的双向显隐动效状态机（渐出播完才卸载）。
+    nav_customize_presence: PresenceTransition,
     /// 拖拽排序当前命中的插入位置（未拖拽时为 `None`）。
     rail_drop_target: Option<icon_rail::RailDropTarget>,
     /// 跨帧复用的窗口拖动状态，避免重绘时拖动标志被重置。
@@ -900,6 +905,8 @@ impl ShellView {
             rail_menu_open: false,
             rail_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
             rail_menu_hover: None,
+            nav_customize_open: false,
+            nav_customize_presence: PresenceTransition::new(false, DURATION_STANDARD),
             rail_drop_target: None,
             sidebar_motion,
             bots_presence,
@@ -1208,6 +1215,60 @@ impl ShellView {
         self.close_rail_menu(cx);
     }
 
+    /// 关闭侧栏导航自定义菜单（点外部遮罩 / Esc / 路由或侧栏收起）。
+    fn close_nav_customize(&mut self, cx: &mut Context<Self>) {
+        if !self.nav_customize_open {
+            return;
+        }
+        self.nav_customize_open = false;
+        cx.notify();
+    }
+
+    /// 点外部遮罩关闭导航自定义菜单。
+    fn on_nav_customize_scrim(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_nav_customize(cx);
+    }
+
+    /// 渲染侧栏导航自定义菜单（遮罩 + 面板），只负责摆位与显隐动效。
+    fn render_nav_customize_menu(
+        &self,
+        entries: Vec<sidebar::NavCustomizeEntry>,
+        origin: Point<Pixels>,
+        progress: f32,
+        on_action: SidebarActionHandler,
+        on_scrim: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let scrim = div()
+            .id("nav-customize-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, on_scrim);
+        let panel = div()
+            .id("nav-customize-panel")
+            .absolute()
+            .left(origin.x - presence_offset(progress))
+            .top(origin.y)
+            .opacity(presence_opacity(progress))
+            .child(NavCustomizeMenu { entries, on_action });
+        div()
+            .id("nav-customize-layer")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(scrim)
+            .child(panel)
+            .into_any_element()
+    }
+
     /// 壳层级 `Esc` 兜底：先关 `...` 菜单，再关当前插件页最顶层的 Modal。
     ///
     /// 不能用 gpui 的 `Escape` 动作：它只绑定在 `Input` 键上下文里，而菜单 /
@@ -1247,6 +1308,10 @@ impl ShellView {
         }
         if self.rail_menu_open {
             self.close_rail_menu(cx);
+            return;
+        }
+        if self.nav_customize_open {
+            self.close_nav_customize(cx);
             return;
         }
         self.close_topmost_plugin_modal(cx);
@@ -2204,6 +2269,21 @@ impl ShellView {
                 self.update_sidebar_nav(cx, |nav| nav.remove_bot(&name));
                 self.bot_prompt_inputs.remove(&name);
             }
+            SidebarAction::ToggleNavCustomize => {
+                self.nav_customize_open = !self.nav_customize_open;
+                cx.notify();
+            }
+            SidebarAction::ToggleNavEntry(id) => {
+                self.update_sidebar_nav(cx, |nav| nav.toggle_nav(&id));
+            }
+            SidebarAction::MoveNavEntry { id, delta } => {
+                self.update_sidebar_nav(cx, |nav| {
+                    nav.move_nav(&id, delta as isize);
+                });
+            }
+            SidebarAction::ResetNavEntries => {
+                self.update_sidebar_nav(cx, |nav| nav.reset_nav());
+            }
         }
     }
 
@@ -3022,6 +3102,18 @@ impl Render for ShellView {
             window.request_animation_frame();
         }
 
+        // 侧栏导航自定义菜单：只在工作台侧栏展开时存在；切走路由或收起
+        // 侧栏时自动关闭。显隐走 `PresenceTransition`（有限时长、双向），
+        // `reduce_motion` 时瞬切。
+        if self.nav_customize_open && (mode != SidebarMode::Workbench || collapsed) {
+            self.nav_customize_open = false;
+        }
+        self.nav_customize_presence
+            .set_open(self.nav_customize_open, now, !motion_enabled);
+        if self.nav_customize_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+
         // 更新卡只由真实的更新状态驱动：没有可用版本时整卡不出现。
         let (update_count, update_detail) = match crate::services::AppServices::get(cx)
             .map(|services| services.updater.read(cx).state().clone())
@@ -3046,6 +3138,9 @@ impl Render for ShellView {
             update_detail,
             update_card_dismissed: nav_settings.update_card_dismissed,
             usage_badge: self.usage_badge.clone(),
+            nav_order: nav_settings.nav_order.clone(),
+            nav_hidden: nav_settings.nav_hidden.clone(),
+            nav_customize_open: self.nav_customize_open,
             // 项目 / 会话列表复用工作台原生树（含它自己的真实空状态）。
             workbench_tree: self.workbench_sidebar.clone().into_any_element(),
         });
@@ -3075,7 +3170,7 @@ impl Render for ShellView {
                 workbench,
                 motion_enabled,
                 palette: palette.clone(),
-                on_action: on_sidebar_action,
+                on_action: on_sidebar_action.clone(),
                 on_back,
                 on_forward,
                 drag_state: self.drag_state.clone(),
@@ -3138,6 +3233,21 @@ impl Render for ShellView {
                 self.rail_menu_presence.progress(now),
                 rail_menu_scrim,
                 build_rail_menu_handlers(&shell),
+            )
+        });
+
+        // 侧栏导航自定义浮层：紧贴侧栏滑杆按钮下方，遮罩负责点外部关闭。
+        let nav_customize_scrim = cx.listener(Self::on_nav_customize_scrim);
+        let nav_customize_layer = self.nav_customize_presence.is_mounted(now).then(|| {
+            let entries = nav_customize_entries(&nav_settings.nav_order, &nav_settings.nav_hidden);
+            let visible_rows = entries.iter().filter(|entry| entry.visible).count() + 1;
+            let origin = nav_customize_menu_origin(visible_rows);
+            self.render_nav_customize_menu(
+                entries,
+                origin,
+                self.nav_customize_presence.progress(now),
+                on_sidebar_action.clone(),
+                nav_customize_scrim,
             )
         });
 
@@ -3263,6 +3373,7 @@ impl Render for ShellView {
                 window_controls: window_controls::controls_for_platform(),
             })
             .when_some(rail_menu_layer, |this, layer| this.child(layer))
+            .when_some(nav_customize_layer, |this, layer| this.child(layer))
             .when_some(command_palette, |this, palette| this.child(palette))
             .when_some(search_dialog, |this, dialog| this.child(dialog))
             .when_some(onboarding, |this, onboarding| this.child(onboarding))
