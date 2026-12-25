@@ -994,6 +994,12 @@ impl ShellView {
         cx.notify();
     }
 
+    /// 打开「设置 → Agents」：`SettingsView::set_entry` 会在进入时触发一次真实
+    /// PATH 检测，命令面板与侧栏共享同一条路由。
+    fn open_agents_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_entry(SettingsEntry::Agents, cx);
+    }
+
     /// 关闭主窗口时是否应该隐藏到托盘（与红点关闭同一套判定）。
     ///
     /// `⌘W` / 菜单栏「关闭窗口」走全局 Action 处理器，拿不到 `AppState`，
@@ -2488,9 +2494,7 @@ impl ShellView {
             CommandId::OpenSettingsChat => {
                 self.open_settings_entry(SettingsEntry::Chat, cx);
             }
-            CommandId::OpenSettingsAgents => {
-                self.open_settings_entry(SettingsEntry::Agents, cx);
-            }
+            CommandId::OpenSettingsAgents => self.open_agents_settings(cx),
             CommandId::OpenSettingsMcpServers => {
                 self.open_settings_entry(SettingsEntry::McpServers, cx);
             }
@@ -4499,6 +4503,38 @@ mod tests {
         assert!(bottom
             .iter()
             .all(|entry| !matches!(entry.route, ShellRoute::Plugin(_))));
+    }
+
+    #[gpui_kit::test]
+    fn open_settings_agents_command_routes_to_agents_page(cx: &mut TestAppContext) {
+        use melody_core::{AppConfig, ConfigStore};
+
+        use super::ShellView;
+        use crate::app_state::AppState;
+        use crate::command_palette::CommandId;
+        use crate::settings::SettingsEntry;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let store = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, AppConfig::default())));
+        let (shell, cx) = cx.add_window_view(|window, cx| ShellView::new(app_state, window, cx));
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.run_command(CommandId::OpenSettingsAgents, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, cx| {
+            assert_eq!(shell.route, ShellRoute::Settings);
+            assert_eq!(
+                shell.settings_view.read(cx).entry(),
+                &SettingsEntry::Agents,
+                "命令面板「设置：Agents」必须落到 Agents 设置页"
+            );
+        });
     }
 
     #[gpui_kit::test]

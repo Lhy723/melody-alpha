@@ -5,8 +5,9 @@
 //! [`SettingsView::set_entry`]，这里只负责渲染当前页。
 //!
 //! - 全部静态入口均已落地：常规（[`super::general_page`]）、外观
-//!   （[`super::appearance_page`]）、对话（[`super::chat_page`]）、通知（[`super::notification_page`]）、
-//!   布局与标签页（[`super::layout_page`]）、MCP 服务器（[`super::mcp_page`]）、
+//!   （[`super::appearance_page`]）、对话（[`super::chat_page`]）、Agents（[`super::agents_page`]）、
+//!   通知（[`super::notification_page`]）、布局与标签页（[`super::layout_page`]）、
+//!   MCP 服务器（[`super::mcp_page`]）、
 //!   快捷键（[`super::shortcuts_page`]）、工作流（[`super::workflows_page`]）、
 //!   关于（[`super::about_page`]）、配置导入导出（[`super::config_io_page`]）、
 //!   重置与清理（[`super::reset_page`]）；
@@ -167,9 +168,16 @@ impl SettingsView {
     }
 
     /// 切换设置页。
+    ///
+    /// 进入「Agents」时主动做一次真实 PATH 检测：侧栏点击、命令面板与外部入口
+    /// 都走这里，用户看到的始终是本机当前状态。
     pub fn set_entry(&mut self, entry: SettingsEntry, cx: &mut Context<Self>) {
         if let SettingsEntry::PluginSettings { id, .. } = &entry {
             let _ = self.plugin_settings_page(id, cx);
+        }
+        if entry == SettingsEntry::Agents {
+            self.agents
+                .update(cx, |page, cx| page.refresh_detection(cx));
         }
         if self.entry == entry {
             return;
