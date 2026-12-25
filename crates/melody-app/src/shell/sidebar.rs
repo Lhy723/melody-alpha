@@ -6,6 +6,7 @@
 //! （自定义空间 / 最近 / 回收站 / 自定义布局）已经全部移除。
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -21,7 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use melody_core::config::SIDEBAR_NAV_IDS;
+use melody_core::config::{BotGroup, SIDEBAR_NAV_IDS};
 
 use crate::motion::{
     animated_fade, animated_fade_overlay, ease_out, enter_opacity, pulse_opacity, transition_id,
@@ -285,6 +286,61 @@ struct FoldSection {
     content: AnyElement,
 }
 
+/// 侧栏 Bot 列表里的一个区块：命名分组，或末尾的「未分组」区。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotGroupSection {
+    /// 分组 id；`None` 表示未分组的 Bot。
+    pub id: Option<String>,
+    /// 分组名；未分组区为「未分组」。
+    pub name: String,
+    /// 分组是否折叠；未分组区始终展开。
+    pub collapsed: bool,
+    /// 组内 Bot 名称（保持 Bot 列表原顺序）。
+    pub bots: Vec<String>,
+}
+
+/// 按配置的分组顺序组装 Bot 区块。
+///
+/// 命名分组按配置顺序输出（空分组也保留，界面展示真实空态），组内 Bot 按原名称
+/// 列表顺序排列；未分组的 Bot 无论是否配置了分组都保持可见，统一落在最后的
+/// `id = None` 区块；未知分组归属与未知 Bot 一律忽略。
+pub fn bot_group_sections(
+    bots: &[String],
+    groups: &[BotGroup],
+    members: &BTreeMap<String, String>,
+) -> Vec<BotGroupSection> {
+    let mut sections: Vec<BotGroupSection> = groups
+        .iter()
+        .map(|group| BotGroupSection {
+            id: Some(group.id.clone()),
+            name: group.name.clone(),
+            collapsed: group.collapsed,
+            bots: Vec::new(),
+        })
+        .collect();
+    let mut ungrouped = Vec::new();
+    for bot in bots {
+        let assigned = members.get(bot).and_then(|group_id| {
+            sections
+                .iter_mut()
+                .find(|s| s.id.as_deref() == Some(group_id))
+        });
+        match assigned {
+            Some(section) => section.bots.push(bot.clone()),
+            None => ungrouped.push(bot.clone()),
+        }
+    }
+    if !ungrouped.is_empty() {
+        sections.push(BotGroupSection {
+            id: None,
+            name: "未分组".to_string(),
+            collapsed: false,
+            bots: ungrouped,
+        });
+    }
+    sections
+}
+
 /// Kettu 工作台侧栏所需的视图数据。
 ///
 /// 全部由 `ShellView` 从真实配置 / 工作台状态组装；侧栏不自己维护第二份数据源。
@@ -295,8 +351,8 @@ pub struct WorkbenchSidebarData {
     pub pinned: bool,
     /// 底栏用户名。
     pub display_name: String,
-    /// Bot 分组列表。
-    pub bots: Vec<String>,
+    /// Bot 分组区块（命名分组按配置顺序 + 末尾未分组 Bot）。
+    pub bot_sections: Vec<BotGroupSection>,
     /// Bot 分组是否已挂载（折叠显隐状态机）。
     pub bots_mounted: bool,
     /// Bot 分组显隐进度（0..=1）。
@@ -391,6 +447,32 @@ pub enum SidebarAction {
     AddBot,
     /// 删除指定 Bot 条目。
     RemoveBot(String),
+    /// 展开 / 折叠一个 Bot 分组。
+    ToggleBotGroup(String),
+    /// 打开新建 Bot 分组对话框，可顺带把某个 Bot 移入新组。
+    OpenCreateBotGroup {
+        /// 可选：新建后立即移入该组的 Bot 名称。
+        assign_bot: Option<String>,
+    },
+    /// 打开某个 Bot 分组的重命名对话框。
+    OpenRenameBotGroup(String),
+    /// 打开某个 Bot 分组的重命名 / 删除菜单。
+    OpenBotGroupMenu(String),
+    /// 打开某行 Bot 的「移入分组」菜单。
+    OpenBotMenu(String),
+    /// 关闭 Bot 分组弹层（对话框或菜单）。
+    CloseBotOverlay,
+    /// 提交 Bot 分组对话框（新建或重命名）。
+    SubmitBotGroupDialog,
+    /// 删除指定 Bot 分组（组内 Bot 回到未分组）。
+    DeleteBotGroup(String),
+    /// 把某个 Bot 移入分组；`group` 为 `None` 表示移出分组。
+    MoveBotToGroup {
+        /// Bot 名称。
+        bot: String,
+        /// 目标分组 id；`None` 表示移出分组。
+        group: Option<String>,
+    },
     /// 打开 / 关闭侧栏导航自定义菜单。
     ToggleNavCustomize,
     /// 切换某个内置导航项的显隐。
@@ -607,6 +689,64 @@ impl FoldState {
             hover: InterruptibleTransition::new(0.0, DURATION_XS),
             glide: FoldGlide::new(),
         }
+    }
+}
+
+/// Bot 分组的展开 / 收起滑行状态（按分组 id 跨帧持有）。
+///
+/// 分组数量与顺序由配置决定，因此用 `BTreeMap` 按 id 保存；复用与顶层折叠分组
+/// 相同的 [`FoldGlide`]（320ms 高度 + 180ms 内容透明度），`reduce_motion` 时瞬切，
+/// 播完即停帧。
+#[derive(Default)]
+struct BotGroupMotionState {
+    folds: BTreeMap<String, FoldGlide>,
+}
+
+impl BotGroupMotionState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 丢弃已删除的分组状态，避免旧 id 残留。
+    fn retain(&mut self, ids: &[&str]) {
+        self.folds.retain(|id, _| ids.contains(&id.as_str()));
+    }
+
+    /// 推进某个分组的折叠目标（每帧重复调用安全）。
+    fn sync_group(&mut self, id: &str, expanded: bool, now: Instant, reduce_motion: bool) {
+        let glide = self
+            .folds
+            .entry(id.to_string())
+            .or_insert_with(FoldGlide::new);
+        glide.sync(expanded, now, reduce_motion);
+    }
+
+    /// 记录分组内容的自然高度；变化超过半像素返回 `true`。
+    fn set_measured(&mut self, id: &str, height: f32) -> bool {
+        let Some(glide) = self.folds.get_mut(id) else {
+            return false;
+        };
+        let changed = (glide.measured - height).abs() > 0.5;
+        if changed {
+            glide.measured = height;
+        }
+        changed
+    }
+
+    /// 采样某个分组的一帧折叠状态。
+    fn frame(&self, id: &str, now: Instant) -> Option<FoldFrame> {
+        let glide = self.folds.get(id)?;
+        Some(FoldFrame {
+            hover: 0.0,
+            height: glide.height_at(now),
+            content_opacity: glide.content_opacity(now),
+            running: glide.is_running(now),
+        })
+    }
+
+    /// 是否仍有分组在播放折叠动画。
+    fn is_running(&self, now: Instant) -> bool {
+        self.folds.values().any(|glide| glide.is_running(now))
     }
 }
 
@@ -1383,19 +1523,70 @@ impl SidebarView {
         let nav_len = rows.len();
         let active_index = rows.iter().position(|row| row.active);
 
+        // Bot 分组折叠状态与主侧栏动效共用同一时间基准；分组数量随配置变化，
+        // 按 id 存在独立状态里，播完即停帧，reduce_motion 时瞬切。
+        let group_motion = window.use_keyed_state(
+            ElementId::Name(SharedString::from("kettu-bot-group-motion")),
+            cx,
+            |_, _| BotGroupMotionState::new(),
+        );
+        let now = Instant::now();
+        group_motion.update(cx, |state, _| {
+            let ids: Vec<&str> = wb
+                .bot_sections
+                .iter()
+                .filter_map(|section| section.id.as_deref())
+                .collect();
+            state.retain(&ids);
+            for section in &wb.bot_sections {
+                if let Some(id) = section.id.as_deref() {
+                    state.sync_group(id, !section.collapsed, now, reduce_motion);
+                }
+            }
+        });
+        let group_frames: Vec<Option<FoldFrame>> = wb
+            .bot_sections
+            .iter()
+            .map(|section| {
+                section
+                    .id
+                    .as_deref()
+                    .and_then(|id| group_motion.read(cx).frame(id, now))
+            })
+            .collect();
+        let group_running = group_motion.read(cx).is_running(now);
+        let has_bot_groups = wb.bot_sections.iter().any(|section| section.id.is_some());
+        // 扁平行数必须与渲染时完全一致：分组标题、展开的 Bot 行、空分组占位行
+        // 与（有分组时的）未分组标题都占用一行，滑行填充按同一网格定位。
+        let mut bots_len = 0usize;
+        for (index, section) in wb.bot_sections.iter().enumerate() {
+            let fold = group_frames.get(index).copied().flatten();
+            let mounted = !section.collapsed || fold.is_some_and(|frame| frame.running);
+            if section.id.is_some() || has_bot_groups {
+                bots_len += 1;
+            }
+            if !mounted {
+                continue;
+            }
+            bots_len += if section.bots.is_empty() && section.id.is_some() {
+                1
+            } else {
+                section.bots.len()
+            };
+        }
+
         // 每帧只推进一次状态机：目标没变时所有 `retarget` 都是空操作，
         // 全部播完后 `is_running` 返回 false，空闲时不再申请下一帧。
-        let now = Instant::now();
         let input = MotionInput {
             reduce_motion,
             nav_len,
-            bots_len: wb.bots.len(),
+            bots_len,
             active: wb.active,
             active_index,
             folds_open: [wb.bots_expanded, wb.projects_expanded],
         };
         motion.update(cx, |state, _| state.sync(now, &input));
-        let running = motion.read(cx).is_running(now);
+        let running = motion.read(cx).is_running(now) || group_running;
         let frame = motion.read(cx).frame(now);
         if running {
             window.request_animation_frame();
@@ -1462,8 +1653,9 @@ impl SidebarView {
                     ),
             );
 
-        // Bot 行：空态与有内容都渲染「新增 Bot」按钮；Bot 目前只是本地配置
-        // 标签（尚无运行时后端），文案如实说明。子行同样由一条滑行填充托管。
+        // Bot 行：命名分组按配置顺序排列，组头显示真实 Bot 数与折叠状态；未分组
+        // Bot 保持可见。组内子行与分组头共用同一条滑行填充（行高统一为
+        // BOT_ROW_HEIGHT，扁平索引与 `bot_fill_rect` 网格一致）。
         // 收起期间内容仍在淡出，但悬停与点击都要停用（Kettu `inert={!open}`）。
         let bots_expanded = wb.bots_expanded;
         let bots_motion = motion.clone();
@@ -1485,7 +1677,7 @@ impl SidebarView {
         if let Some(fill) = frame.bots_fill.into_element(hover_fill, ROW_RADIUS) {
             bots_host = bots_host.child(fill);
         }
-        if wb.bots.is_empty() {
+        if wb.bot_sections.is_empty() {
             bots_host = bots_host.child(
                 div()
                     .px(px(8.))
@@ -1495,87 +1687,261 @@ impl SidebarView {
                     .child("还没有 Bot。Bot 目前是本地配置标签，点下方新增。"),
             );
         } else {
-            for (index, name) in wb.bots.iter().enumerate() {
-                let remove_name = name.clone();
-                let remove_id = ElementId::Name(SharedString::from(format!(
-                    "kettu-bot-remove-{remove_name}"
-                )));
-                let on_remove = self.dispatch(SidebarAction::RemoveBot(name.clone()));
-                let row_motion = motion.clone();
-                let tools_opacity = frame.bots_tools.get(index).copied().unwrap_or(0.0);
-                bots_host = bots_host.child(probe_dynamic(
-                    h_flex()
-                        .id(ElementId::Name(SharedString::from(format!(
-                            "kettu-bot-row-{index}"
-                        ))))
-                        .relative()
-                        .h(px(BOT_ROW_HEIGHT))
-                        .w_full()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .rounded(px(ROW_RADIUS))
-                        .on_hover(move |hovered, _window, cx| {
-                            if !bots_expanded {
-                                return;
-                            }
-                            row_motion.update(cx, |state, cx| {
-                                let changed = if *hovered {
-                                    state.enter_bots_row(index)
-                                } else {
-                                    state.leave_bots_row(index)
-                                };
-                                if changed {
-                                    cx.notify();
+            let mut flat_row = 0usize;
+            for (section_index, section) in wb.bot_sections.iter().enumerate() {
+                let fold = group_frames
+                    .get(section_index)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(FoldFrame {
+                        hover: 0.0,
+                        height: 0.0,
+                        content_opacity: 1.0,
+                        running: false,
+                    });
+                if let Some(group_id) = section.id.clone() {
+                    let expanded = !section.collapsed;
+                    let header_index = flat_row;
+                    flat_row += 1;
+                    let chevron = if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    let row_motion = motion.clone();
+                    let on_toggle = self.dispatch(SidebarAction::ToggleBotGroup(group_id.clone()));
+                    let on_menu = self.dispatch(SidebarAction::OpenBotGroupMenu(group_id.clone()));
+                    let menu_id = ElementId::Name(SharedString::from(format!(
+                        "kettu-bot-group-menu-{group_id}"
+                    )));
+                    let group_row_id = format!("kettu-bot-group-row-{group_id}");
+                    let group_row_selector = group_row_id.clone();
+                    let head_id = ElementId::Name(SharedString::from(format!(
+                        "kettu-bot-group-head-{group_id}"
+                    )));
+                    bots_host = bots_host.child(probe_dynamic(
+                        h_flex()
+                            .id(ElementId::Name(SharedString::from(group_row_id)))
+                            .h(px(BOT_ROW_HEIGHT))
+                            .w_full()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .rounded(px(ROW_RADIUS))
+                            .on_hover(move |hovered, _window, cx| {
+                                if !bots_expanded {
+                                    return;
                                 }
-                            });
-                        })
-                        .child(
-                            Icon::new(IconName::Bot)
-                                .size_3p5()
-                                .text_color(palette.muted_text),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .child(name.clone()),
-                        )
-                        // A25：移除按钮占好位置，悬停时 150ms 渐显；隐藏期间不可点
-                        // （Kettu `pointer-events: none`），避免透明按钮被误触。
-                        .child(
-                            div().flex_shrink_0().opacity(tools_opacity).child(
-                                Button::new(remove_id)
+                                row_motion.update(cx, |state, cx| {
+                                    let changed = if *hovered {
+                                        state.enter_bots_row(header_index)
+                                    } else {
+                                        state.leave_bots_row(header_index)
+                                    };
+                                    if changed {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .child(
+                                h_flex()
+                                    .id(head_id)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .cursor_pointer()
+                                    .on_click(move |event, window, cx| on_toggle(event, window, cx))
+                                    .child(animated_chevron(
+                                        transition_id(
+                                            "kettu-bot-group-chevron",
+                                            &group_id,
+                                            u64::from(expanded),
+                                        ),
+                                        self.motion_enabled,
+                                        chevron,
+                                    ))
+                                    .child(
+                                        Icon::new(if expanded {
+                                            IconName::FolderOpen
+                                        } else {
+                                            IconName::Folder
+                                        })
+                                        .size_3p5()
+                                        .text_color(palette.muted_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .child(section.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(palette.muted_text)
+                                            .child(format!("{}", section.bots.len())),
+                                    ),
+                            )
+                            .child(
+                                Button::new(menu_id)
                                     .ghost()
                                     .xsmall()
-                                    .disabled(!bots_expanded || tools_opacity <= 0.001)
-                                    .icon(Icon::new(IconName::X).size_3())
-                                    .tooltip("移除 Bot")
-                                    .on_click(move |event, window, cx| {
-                                        on_remove(event, window, cx)
-                                    }),
+                                    .disabled(!bots_expanded)
+                                    .icon(Icon::new(IconName::Ellipsis).size_3())
+                                    .tooltip("分组操作")
+                                    .on_click(move |event, window, cx| on_menu(event, window, cx)),
                             ),
-                        ),
-                    move || format!("kettu-bot-row-{index}"),
-                ));
+                        move || group_row_selector.clone(),
+                    ));
+                    let mounted = expanded || fold.running;
+                    if mounted {
+                        let measure = group_motion.clone();
+                        let measure_id = group_id.clone();
+                        let mut body = v_flex()
+                            .w_full()
+                            .gap(px(ROW_GAP))
+                            .on_children_prepainted(move |bounds, _window, cx| {
+                                let Some(child) = bounds.first() else {
+                                    return;
+                                };
+                                let height = child.size.height.as_f32();
+                                measure.update(cx, |state, cx| {
+                                    if state.set_measured(&measure_id, height) {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .overflow_hidden()
+                            .opacity(fold.content_opacity);
+                        // 完全展开且静止时交还自然高度，内容增删不被裁切。
+                        if !(expanded && !fold.running) {
+                            body = body.h(px(fold.height));
+                        }
+                        if !expanded {
+                            body = body
+                                .occlude()
+                                .capture_any_mouse_down(|_, _, cx| cx.stop_propagation());
+                        }
+                        if section.bots.is_empty() {
+                            flat_row += 1;
+                            let empty_selector = format!("kettu-bot-group-empty-{group_id}");
+                            body = body.child(probe_dynamic(
+                                h_flex()
+                                    .id(ElementId::Name(SharedString::from(empty_selector.clone())))
+                                    .h(px(BOT_ROW_HEIGHT))
+                                    .w_full()
+                                    .items_center()
+                                    .px(px(8.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted_text)
+                                            .child("这个分组还没有 Bot。"),
+                                    ),
+                                move || empty_selector.clone(),
+                            ));
+                        } else {
+                            let mut rows = v_flex().w_full().gap(px(ROW_GAP));
+                            for name in &section.bots {
+                                let tools_opacity =
+                                    frame.bots_tools.get(flat_row).copied().unwrap_or(0.0);
+                                rows = rows.child(self.workbench_bot_row(
+                                    flat_row,
+                                    name,
+                                    bots_expanded && expanded,
+                                    &palette,
+                                    &motion,
+                                    tools_opacity,
+                                ));
+                                flat_row += 1;
+                            }
+                            body = body.child(rows);
+                        }
+                        bots_host = bots_host.child(body);
+                    }
+                } else {
+                    if has_bot_groups {
+                        flat_row += 1;
+                        bots_host = bots_host.child(probe(
+                            h_flex()
+                                .id("kettu-bot-ungrouped-head")
+                                .h(px(BOT_ROW_HEIGHT))
+                                .w_full()
+                                .items_center()
+                                .gap(px(4.))
+                                .px(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(palette.muted_text)
+                                        .child(section.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(palette.muted_text)
+                                        .child(format!("{}", section.bots.len())),
+                                ),
+                            "kettu-bot-ungrouped-head",
+                        ));
+                    }
+                    for name in &section.bots {
+                        let tools_opacity = frame.bots_tools.get(flat_row).copied().unwrap_or(0.0);
+                        bots_host = bots_host.child(self.workbench_bot_row(
+                            flat_row,
+                            name,
+                            bots_expanded,
+                            &palette,
+                            &motion,
+                            tools_opacity,
+                        ));
+                        flat_row += 1;
+                    }
+                }
             }
+            debug_assert_eq!(flat_row, bots_len);
         }
-        let bots_body = v_flex()
-            .w_full()
-            .gap(px(ROW_GAP))
-            .child(bots_host)
-            .child(
-                Button::new("kettu-bot-add")
-                    .ghost()
-                    .xsmall()
-                    .disabled(!bots_expanded)
-                    .label("新增 Bot")
-                    .icon(Icon::new(IconName::Plus).size_3())
-                    .on_click(self.dispatch(SidebarAction::AddBot)),
-            )
-            .into_any_element();
+        let bots_body =
+            v_flex()
+                .w_full()
+                .gap(px(ROW_GAP))
+                .child(bots_host)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Button::new("kettu-bot-add")
+                                .ghost()
+                                .xsmall()
+                                .disabled(!bots_expanded)
+                                .label("新增 Bot")
+                                .icon(Icon::new(IconName::Plus).size_3())
+                                .on_click(self.dispatch(SidebarAction::AddBot)),
+                        )
+                        .child(
+                            Button::new("kettu-bot-group-add")
+                                .ghost()
+                                .xsmall()
+                                .disabled(!bots_expanded)
+                                .label("新建分组")
+                                .icon(Icon::new(IconName::FolderPlus).size_3())
+                                .on_click(self.dispatch(SidebarAction::OpenCreateBotGroup {
+                                    assign_bot: None,
+                                })),
+                        ),
+                )
+                .into_any_element();
 
         // 项目 / 会话列表直接复用工作台原生树：它自带「还没有工作区」的真实
         // 空状态，这里不再叠加第二层提示。
@@ -1779,6 +2145,100 @@ impl SidebarView {
         );
 
         column.into_any_element()
+    }
+
+    /// 侧栏里的一个 Bot 子行：图标 + 名称 + 悬停渐显的「移入分组」与移除按钮。
+    ///
+    /// `row_index` 是整棵 Bot 列表（含分组标题与空态占位行）里的扁平行号，
+    /// 与 `bot_fill_rect` 的滑行网格同源。
+    fn workbench_bot_row(
+        &self,
+        row_index: usize,
+        name: &str,
+        interactive: bool,
+        palette: &ShellPalette,
+        motion: &Entity<SidebarMotionState>,
+        tools_opacity: f32,
+    ) -> AnyElement {
+        let remove_name = name.to_string();
+        let remove_id = ElementId::Name(SharedString::from(format!(
+            "kettu-bot-remove-{remove_name}"
+        )));
+        let on_remove = self.dispatch(SidebarAction::RemoveBot(name.to_string()));
+        let menu_id = ElementId::Name(SharedString::from(format!("kettu-bot-menu-{remove_name}")));
+        let on_menu = self.dispatch(SidebarAction::OpenBotMenu(name.to_string()));
+        let row_motion = motion.clone();
+        probe_dynamic(
+            h_flex()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "kettu-bot-row-{row_index}"
+                ))))
+                .relative()
+                .h(px(BOT_ROW_HEIGHT))
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .rounded(px(ROW_RADIUS))
+                .on_hover(move |hovered, _window, cx| {
+                    if !interactive {
+                        return;
+                    }
+                    row_motion.update(cx, |state, cx| {
+                        let changed = if *hovered {
+                            state.enter_bots_row(row_index)
+                        } else {
+                            state.leave_bots_row(row_index)
+                        };
+                        if changed {
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(
+                    Icon::new(IconName::Bot)
+                        .size_3p5()
+                        .text_color(palette.muted_text),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(name.to_string()),
+                )
+                // A25：行尾工具占好位置，悬停时 150ms 渐显；隐藏期间不可点
+                // （Kettu `pointer-events: none`），避免透明按钮被误触。
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .opacity(tools_opacity)
+                        .child(
+                            Button::new(menu_id)
+                                .ghost()
+                                .xsmall()
+                                .disabled(!interactive || tools_opacity <= 0.001)
+                                .icon(Icon::new(IconName::Ellipsis).size_3())
+                                .tooltip("移入分组")
+                                .on_click(move |event, window, cx| on_menu(event, window, cx)),
+                        )
+                        .child(
+                            Button::new(remove_id)
+                                .ghost()
+                                .xsmall()
+                                .disabled(!interactive || tools_opacity <= 0.001)
+                                .icon(Icon::new(IconName::X).size_3())
+                                .tooltip("移除 Bot")
+                                .on_click(move |event, window, cx| on_remove(event, window, cx)),
+                        ),
+                ),
+            move || format!("kettu-bot-row-{row_index}"),
+        )
+        .into_any_element()
     }
 
     /// 一行 Kettu 导航：悬停填充由外层那条滑行层统一绘制，行内只放高亮、
@@ -2231,13 +2691,14 @@ mod tests {
     use gpui_kit::px;
 
     use super::{
-        bot_fill_rect, builtin_nav, footer_fill_rect, nav_customize_entries,
+        bot_fill_rect, bot_group_sections, builtin_nav, footer_fill_rect, nav_customize_entries,
         nav_customize_is_default, nav_customize_menu_origin, nav_fill_rect, visible_nav_entries,
         FoldGlide, MotionInput, SidebarMotionState, WorkbenchNav, BOT_ROW_HEIGHT, DURATION_FAST,
         DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS, FOOTER_FILL_HEIGHT,
         NAV_CUSTOMIZE_WIDTH, NAV_ROW_HEIGHT, ROW_GAP,
     };
     use crate::motion::{DURATION_BASE, DURATION_OPEN};
+    use melody_core::config::BotGroup;
 
     fn step(millis: u64) -> Duration {
         Duration::from_millis(millis)
@@ -2939,6 +3400,63 @@ mod tests {
     }
 
     #[test]
+    fn bot_group_sections_order_groups_then_ungrouped_and_keep_empty_groups() {
+        let bots: Vec<String> = ["Bot 1", "Bot 2", "Bot 3", "Bot 4"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let groups = vec![
+            BotGroup {
+                id: "g1".to_string(),
+                name: "研究".to_string(),
+                collapsed: true,
+            },
+            BotGroup {
+                id: "g2".to_string(),
+                name: "空组".to_string(),
+                collapsed: false,
+            },
+        ];
+        let members = std::collections::BTreeMap::from([
+            ("Bot 3".to_string(), "g1".to_string()),
+            ("Bot 1".to_string(), "ghost".to_string()),
+            ("Ghost".to_string(), "g1".to_string()),
+        ]);
+        let sections = bot_group_sections(&bots, &groups, &members);
+        assert_eq!(sections.len(), 3, "两个命名分组 + 未分组区");
+        assert_eq!(sections[0].id.as_deref(), Some("g1"));
+        assert_eq!(sections[0].name, "研究");
+        assert!(sections[0].collapsed);
+        assert_eq!(
+            sections[0].bots,
+            vec!["Bot 3".to_string()],
+            "组内按原列表顺序"
+        );
+        assert_eq!(sections[1].id.as_deref(), Some("g2"));
+        assert!(sections[1].bots.is_empty(), "空分组保留，界面展示真实空态");
+        let ungrouped = &sections[2];
+        assert_eq!(ungrouped.id, None);
+        assert_eq!(ungrouped.name, "未分组");
+        assert!(!ungrouped.collapsed);
+        assert_eq!(
+            ungrouped.bots,
+            vec![
+                "Bot 1".to_string(),
+                "Bot 2".to_string(),
+                "Bot 4".to_string()
+            ],
+            "未知分组归属回到未分组，未分组 Bot 保持可见"
+        );
+
+        // 没有配置分组时只有未分组区；没有 Bot 时为空。
+        assert!(bot_group_sections(&[], &[], &std::collections::BTreeMap::new()).is_empty());
+        let plain = bot_group_sections(&bots, &[], &std::collections::BTreeMap::new());
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].id, None);
+        assert_eq!(plain[0].bots, bots);
+    }
+
+    #[test]
     fn bot_rows_shrink_and_grow_with_the_config_without_panicking() {
         let start = Instant::now();
         let mut state = SidebarMotionState::new();
@@ -3035,8 +3553,8 @@ mod render_tests {
     use melody_core::appearance::AppearanceSettings;
 
     use super::{
-        SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData, BOT_ROW_HEIGHT,
-        NAV_ROW_HEIGHT, ROW_GAP,
+        BotGroupSection, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
+        BOT_ROW_HEIGHT, NAV_ROW_HEIGHT, ROW_GAP,
     };
     use crate::settings::SettingsEntry;
     use crate::shell::SidebarActionHandler;
@@ -3050,6 +3568,7 @@ mod render_tests {
         active: WorkbenchNav,
         nav_order: Vec<String>,
         nav_hidden: Vec<String>,
+        bot_sections: Vec<BotGroupSection>,
     }
 
     impl SidebarHarness {
@@ -3058,6 +3577,12 @@ mod render_tests {
                 active,
                 nav_order: melody_core::config::default_sidebar_nav_order(),
                 nav_hidden: Vec::new(),
+                bot_sections: vec![BotGroupSection {
+                    id: None,
+                    name: "未分组".to_string(),
+                    collapsed: false,
+                    bots: vec!["研究 Bot".to_string()],
+                }],
             }
         }
     }
@@ -3077,7 +3602,7 @@ mod render_tests {
                     active: self.active,
                     pinned: false,
                     display_name: "林".to_string(),
-                    bots: vec!["研究 Bot".to_string()],
+                    bot_sections: self.bot_sections.clone(),
                     bots_mounted: true,
                     bots_progress: 1.0,
                     bots_expanded: true,
@@ -3153,6 +3678,7 @@ mod render_tests {
                 "bot".to_string(),
             ],
             nav_hidden: vec!["usage".to_string()],
+            bot_sections: SidebarHarness::new(WorkbenchNav::Overview).bot_sections,
         });
         cx.simulate_resize(size(px(240.), px(720.)));
         cx.update(|window, cx| {
@@ -3176,5 +3702,101 @@ mod render_tests {
             px(NAV_ROW_HEIGHT + ROW_GAP)
         );
         assert!(row_bounds(cx, "kettu-nav-bot").origin.y > artifacts.origin.y);
+    }
+
+    #[gpui_kit::test]
+    fn bot_groups_render_headers_counts_and_collapsed_state(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_harness, cx) = cx.add_window_view(|_window, _cx| SidebarHarness {
+            bot_sections: vec![
+                BotGroupSection {
+                    id: Some("g1".to_string()),
+                    name: "研究".to_string(),
+                    collapsed: false,
+                    bots: vec!["Bot A".to_string()],
+                },
+                BotGroupSection {
+                    id: None,
+                    name: "未分组".to_string(),
+                    collapsed: false,
+                    bots: vec!["Bot B".to_string()],
+                },
+            ],
+            ..SidebarHarness::new(WorkbenchNav::Overview)
+        });
+        cx.simulate_resize(size(px(240.), px(720.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let group_row = cx
+            .debug_bounds("kettu-bot-group-row-g1")
+            .unwrap_or_else(|| panic!("分组标题未渲染"));
+        assert_eq!(group_row.size.height, px(BOT_ROW_HEIGHT));
+        let bot_a = row_bounds(cx, "kettu-bot-row-1");
+        assert_eq!(
+            bot_a.origin.y - group_row.origin.y,
+            px(BOT_ROW_HEIGHT + ROW_GAP),
+            "组内 Bot 行紧贴分组标题并落在滑行网格上"
+        );
+        let ungrouped = cx
+            .debug_bounds("kettu-bot-ungrouped-head")
+            .unwrap_or_else(|| panic!("未分组标题未渲染"));
+        assert_eq!(
+            ungrouped.origin.y - bot_a.origin.y,
+            px(BOT_ROW_HEIGHT + ROW_GAP)
+        );
+        let bot_b = row_bounds(cx, "kettu-bot-row-3");
+        assert_eq!(
+            bot_b.origin.y - ungrouped.origin.y,
+            px(BOT_ROW_HEIGHT + ROW_GAP),
+            "未分组 Bot 保持可见并排在分组之后"
+        );
+
+        // 折叠分组：组内 Bot 不渲染，未分组 Bot 仍可见且落在新网格上。
+        let (_collapsed, cx) = cx.add_window_view(|_window, _cx| SidebarHarness {
+            bot_sections: vec![
+                BotGroupSection {
+                    id: Some("g1".to_string()),
+                    name: "研究".to_string(),
+                    collapsed: true,
+                    bots: vec!["Bot A".to_string()],
+                },
+                BotGroupSection {
+                    id: Some("g2".to_string()),
+                    name: "空组".to_string(),
+                    collapsed: false,
+                    bots: Vec::new(),
+                },
+                BotGroupSection {
+                    id: None,
+                    name: "未分组".to_string(),
+                    collapsed: false,
+                    bots: vec!["Bot B".to_string()],
+                },
+            ],
+            ..SidebarHarness::new(WorkbenchNav::Overview)
+        });
+        cx.simulate_resize(size(px(240.), px(720.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("kettu-bot-row-0").is_none(),
+            "折叠分组里的 Bot 不渲染"
+        );
+        assert!(
+            cx.debug_bounds("kettu-bot-group-empty-g2").is_some(),
+            "空分组展示真实空态"
+        );
+        let bot_b = row_bounds(cx, "kettu-bot-row-4");
+        let ungrouped = cx
+            .debug_bounds("kettu-bot-ungrouped-head")
+            .unwrap_or_else(|| panic!("未分组标题未渲染"));
+        assert_eq!(
+            bot_b.origin.y - ungrouped.origin.y,
+            px(BOT_ROW_HEIGHT + ROW_GAP)
+        );
+        assert!(cx.debug_bounds("kettu-bot-group-row-g2").is_some());
     }
 }

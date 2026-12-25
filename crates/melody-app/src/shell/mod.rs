@@ -28,13 +28,17 @@ use std::{
     time::Instant,
 };
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    input::{InputEvent, InputState, TextareaState},
-    v_flex, ActiveTheme as _,
+    box_shadow,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Enter, Input, InputEvent, InputState, TextareaState},
+    v_flex, ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
+use melody_core::config::{BOT_GROUP_NAME_MAX_CHARS, DEFAULT_BOT_AGENT_PRESET, MAX_BOT_GROUPS};
 use melody_core::routines::{
     format_timezone_offset, format_utc_minute, parse_daily_time, parse_timezone_offset_input,
     parse_utc_datetime, RoutineDraft, RoutineList, RoutineSchedule, RoutineScheduleKind,
@@ -82,8 +86,8 @@ use pages::{
     ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
 };
 use sidebar::{
-    nav_customize_entries, nav_customize_menu_origin, NavCustomizeMenu, PluginSidebar,
-    SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
+    bot_group_sections, nav_customize_entries, nav_customize_menu_origin, NavCustomizeMenu,
+    PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
 };
 use split_pane::{SplitDividerDragHandle, SplitPaneState, SplitToggleHandler};
 use workbench::{WorkbenchSidebar, WorkbenchView};
@@ -409,6 +413,24 @@ impl SidebarRouteWidth {
     }
 }
 
+/// 侧栏 Bot 分组弹层：新建 / 重命名对话框，或分组 / Bot 的操作菜单。
+///
+/// 弹层状态由壳层持有（`SidebarView` 是 `RenderOnce`），显隐走
+/// [`PresenceTransition`]（有限时长，`reduce_motion` 时瞬切）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum BotOverlay {
+    #[default]
+    None,
+    /// 新建分组；可顺带把某个 Bot 移入新组。
+    CreateGroup { assign_bot: Option<String> },
+    /// 重命名指定分组。
+    RenameGroup { group_id: String },
+    /// 分组的重命名 / 删除菜单。
+    GroupMenu { group_id: String },
+    /// 某行 Bot 的「移入分组」菜单。
+    BotMenu { bot: String },
+}
+
 /// 壳层根视图。
 pub struct ShellView {
     app_state: Entity<AppState>,
@@ -549,6 +571,16 @@ pub struct ShellView {
     nav_customize_open: bool,
     /// 导航自定义菜单的双向显隐动效状态机（渐出播完才卸载）。
     nav_customize_presence: PresenceTransition,
+    /// 侧栏 Bot 分组弹层（新建 / 重命名对话框或操作菜单）。
+    bot_overlay: BotOverlay,
+    /// Bot 分组弹层的双向显隐动效状态机（渐出播完才卸载）。
+    bot_overlay_presence: PresenceTransition,
+    /// Bot 分组名称输入框（跨重绘保留草稿）。
+    bot_group_input: Entity<InputState>,
+    /// Bot 分组对话框的校验错误。
+    bot_group_error: Option<String>,
+    /// Bot 分组名称输入框的订阅（保活，输入时触发重绘）。
+    _bot_group_input_subscription: Subscription,
     /// 拖拽排序当前命中的插入位置（未拖拽时为 `None`）。
     rail_drop_target: Option<icon_rail::RailDropTarget>,
     /// 跨帧复用的窗口拖动状态，避免重绘时拖动标志被重置。
@@ -623,6 +655,18 @@ impl ShellView {
         let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置项"));
         let settings_search_observation =
             cx.subscribe(&settings_search, |_, _, _: &InputEvent, cx| cx.notify());
+
+        // Bot 分组名称输入框：挂在壳层上，跨弹层动画 / 重绘保留草稿。
+        let bot_group_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("分组名称（最多 {BOT_GROUP_NAME_MAX_CHARS} 字）"))
+        });
+        let bot_group_input_subscription =
+            cx.subscribe(&bot_group_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
 
         // 总览会话看板搜索框：实体挂在壳层上，切换路由 / 重绘后保留查询词。
         let board_search_input =
@@ -909,6 +953,11 @@ impl ShellView {
             rail_menu_hover: None,
             nav_customize_open: false,
             nav_customize_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            bot_overlay: BotOverlay::None,
+            bot_overlay_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            bot_group_input,
+            bot_group_error: None,
+            _bot_group_input_subscription: bot_group_input_subscription,
             rail_drop_target: None,
             sidebar_motion,
             bots_presence,
@@ -1243,6 +1292,394 @@ impl ShellView {
         self.close_nav_customize(cx);
     }
 
+    /// 打开 Bot 分组对话框（新建或重命名），写入初始名称并清掉旧错误。
+    fn open_bot_group_dialog(
+        &mut self,
+        overlay: BotOverlay,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_overlay = overlay;
+        self.bot_group_error = None;
+        self.bot_group_input
+            .update(cx, |input, cx| input.set_value(initial, window, cx));
+        cx.notify();
+    }
+
+    /// 关闭 Bot 分组弹层（对话框 / 菜单）。
+    fn close_bot_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.bot_overlay == BotOverlay::None && self.bot_group_error.is_none() {
+            return;
+        }
+        self.bot_overlay = BotOverlay::None;
+        self.bot_group_error = None;
+        cx.notify();
+    }
+
+    /// 点外部遮罩关闭 Bot 分组弹层。
+    fn on_bot_overlay_scrim(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_bot_overlay(cx);
+    }
+
+    /// 对话框里按 Enter 提交。
+    fn on_bot_group_enter(&mut self, _: &Enter, _window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.bot_overlay,
+            BotOverlay::CreateGroup { .. } | BotOverlay::RenameGroup { .. }
+        ) {
+            self.submit_bot_group_dialog(cx);
+        }
+    }
+
+    /// 提交 Bot 分组对话框：校验名称后新建或重命名，失败时在对话框内保留草稿与原因。
+    fn submit_bot_group_dialog(&mut self, cx: &mut Context<Self>) {
+        let target = match &self.bot_overlay {
+            overlay @ (BotOverlay::CreateGroup { .. } | BotOverlay::RenameGroup { .. }) => {
+                overlay.clone()
+            }
+            _ => return,
+        };
+        let raw = self.bot_group_input.read(cx).value().to_string();
+        let name = raw.trim();
+        if name.is_empty() {
+            self.bot_group_error = Some("分组名称不能为空".to_string());
+            cx.notify();
+            return;
+        }
+        if name.chars().count() > BOT_GROUP_NAME_MAX_CHARS {
+            self.bot_group_error = Some(format!(
+                "分组名称不能超过 {BOT_GROUP_NAME_MAX_CHARS} 个字符"
+            ));
+            cx.notify();
+            return;
+        }
+        let mut error = None;
+        match target {
+            BotOverlay::CreateGroup { assign_bot } => {
+                let at_cap = self
+                    .app_state
+                    .read(cx)
+                    .config_snapshot()
+                    .sidebar_nav
+                    .bot_groups
+                    .len()
+                    >= MAX_BOT_GROUPS;
+                if at_cap {
+                    error = Some(format!("分组数量已达上限（{MAX_BOT_GROUPS} 个）"));
+                } else {
+                    let mut created = None;
+                    self.update_sidebar_nav(cx, |nav| {
+                        let id = nav.create_bot_group(name);
+                        if let (Some(id), Some(bot)) = (id.as_deref(), assign_bot.as_deref()) {
+                            nav.move_bot_to_group(bot, Some(id));
+                        }
+                        created = id;
+                    });
+                    if created.is_none() {
+                        error = Some("无法创建分组".to_string());
+                    }
+                }
+            }
+            BotOverlay::RenameGroup { group_id } => {
+                self.update_sidebar_nav(cx, |nav| {
+                    nav.rename_bot_group(&group_id, name);
+                });
+            }
+            _ => {}
+        }
+        if let Some(message) = error {
+            self.bot_group_error = Some(message);
+            cx.notify();
+            return;
+        }
+        self.bot_overlay = BotOverlay::None;
+        self.bot_group_error = None;
+        cx.notify();
+    }
+
+    /// 渲染 Bot 分组弹层（遮罩 + 居中面板），只负责摆位与显隐动效。
+    fn render_bot_overlay(
+        &self,
+        progress: f32,
+        nav: &melody_core::config::SidebarNavSettings,
+        on_action: &SidebarActionHandler,
+        on_scrim: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scrim = div()
+            .id("bot-overlay-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(black().opacity(0.22));
+        let panel = self.render_bot_overlay_panel(nav, on_action, cx);
+        div()
+            .id("bot-overlay-layer")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(presence_opacity(progress))
+            .on_mouse_down(MouseButton::Left, on_scrim)
+            .child(scrim)
+            .child(div().pt(presence_offset(progress)).child(panel))
+            .into_any_element()
+    }
+
+    /// 按弹层类型渲染面板内容：对话框或操作菜单。
+    fn render_bot_overlay_panel(
+        &self,
+        nav: &melody_core::config::SidebarNavSettings,
+        on_action: &SidebarActionHandler,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let action_handler = |action: SidebarAction| {
+            let on_action = on_action.clone();
+            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                on_action(action.clone(), event, window, cx)
+            }
+        };
+        let panel = || {
+            v_flex()
+                .id("bot-overlay-panel")
+                .w(px(318.))
+                .gap(px(10.))
+                .p(px(14.))
+                .rounded(px(12.))
+                .bg(theme.popover)
+                .text_color(theme.foreground)
+                .border_1()
+                .border_color(theme.border)
+                .shadow(vec![box_shadow(0., 16., 40., 0., black().opacity(0.24))])
+                // 面板内部点击不关闭遮罩；只阻断冒泡，不影响按钮自己的点击。
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+
+        match &self.bot_overlay {
+            BotOverlay::CreateGroup { assign_bot } => {
+                let hint = assign_bot
+                    .as_ref()
+                    .map(|bot| format!("新建后会把「{bot}」移入该分组"));
+                self.render_bot_group_dialog("新建 Bot 分组", hint, on_action, cx)
+            }
+            BotOverlay::RenameGroup { group_id } => {
+                let current = nav
+                    .bot_group(group_id)
+                    .map(|group| group.name.clone())
+                    .unwrap_or_default();
+                self.render_bot_group_dialog(
+                    "重命名分组",
+                    Some(format!("当前名称：{current}")),
+                    on_action,
+                    cx,
+                )
+            }
+            BotOverlay::GroupMenu { group_id } => {
+                let Some(group) = nav.bot_group(group_id) else {
+                    return div().into_any_element();
+                };
+                let count = nav
+                    .bots
+                    .iter()
+                    .filter(|bot| nav.bot_group_of(bot) == Some(group_id.as_str()))
+                    .count();
+                let rename = action_handler(SidebarAction::OpenRenameBotGroup(group_id.clone()));
+                let delete = action_handler(SidebarAction::DeleteBotGroup(group_id.clone()));
+                panel()
+                    .child(div().text_sm().font_semibold().child(group.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{count} 个 Bot")),
+                    )
+                    .child(
+                        Button::new("kettu-bot-group-rename")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(Icon::new(IconName::Pencil).size_3p5())
+                            .label("重命名分组")
+                            .on_click(rename),
+                    )
+                    .child(
+                        Button::new("kettu-bot-group-delete")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(Icon::new(IconName::Trash).size_3p5())
+                            .label("删除分组")
+                            .on_click(delete),
+                    )
+                    .into_any_element()
+            }
+            BotOverlay::BotMenu { bot } => {
+                let current = nav.bot_group_of(bot);
+                let mut panel = panel().child(
+                    h_flex().w_full().items_center().gap(px(6.)).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_semibold()
+                            .child(format!("移动「{bot}」")),
+                    ),
+                );
+                if nav.bot_groups.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("还没有分组，先新建一个。"),
+                    );
+                } else {
+                    let mut list = v_flex().w_full().gap(px(2.));
+                    for group in &nav.bot_groups {
+                        let selected = current == Some(group.id.as_str());
+                        let move_handler = action_handler(SidebarAction::MoveBotToGroup {
+                            bot: bot.clone(),
+                            group: Some(group.id.clone()),
+                        });
+                        list = list.child(
+                            Button::new(ElementId::Name(SharedString::from(format!(
+                                "kettu-bot-move-{}",
+                                group.id
+                            ))))
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .selected(selected)
+                            .icon(
+                                Icon::new(if selected {
+                                    IconName::Check
+                                } else {
+                                    IconName::Folder
+                                })
+                                .size_3p5(),
+                            )
+                            .label(group.name.clone())
+                            .on_click(move_handler),
+                        );
+                    }
+                    panel = panel.child(list);
+                }
+                if current.is_some() {
+                    let unassign = action_handler(SidebarAction::MoveBotToGroup {
+                        bot: bot.clone(),
+                        group: None,
+                    });
+                    panel = panel.child(
+                        Button::new("kettu-bot-move-none")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(Icon::new(IconName::Minus).size_3p5())
+                            .label("移出分组")
+                            .on_click(unassign),
+                    );
+                }
+                let create = action_handler(SidebarAction::OpenCreateBotGroup {
+                    assign_bot: Some(bot.clone()),
+                });
+                panel
+                    .child(
+                        Button::new("kettu-bot-move-new")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(Icon::new(IconName::FolderPlus).size_3p5())
+                            .label("新建分组…")
+                            .on_click(create),
+                    )
+                    .into_any_element()
+            }
+            BotOverlay::None => div().into_any_element(),
+        }
+    }
+
+    /// 新建 / 重命名分组对话框：标题、可选提示、名称输入框、错误提示与按钮。
+    fn render_bot_group_dialog(
+        &self,
+        title: &'static str,
+        hint: Option<String>,
+        on_action: &SidebarActionHandler,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let cancel = {
+            let on_action = on_action.clone();
+            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                on_action(SidebarAction::CloseBotOverlay, event, window, cx)
+            }
+        };
+        let submit = {
+            let on_action = on_action.clone();
+            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                on_action(SidebarAction::SubmitBotGroupDialog, event, window, cx)
+            }
+        };
+        let mut panel = v_flex()
+            .id("bot-overlay-panel")
+            .w(px(318.))
+            .gap(px(10.))
+            .p(px(14.))
+            .rounded(px(12.))
+            .bg(theme.popover)
+            .text_color(theme.foreground)
+            .border_1()
+            .border_color(theme.border)
+            .shadow(vec![box_shadow(0., 16., 40., 0., black().opacity(0.24))])
+            // 面板内部点击不关闭遮罩；只阻断冒泡，不影响输入框与按钮。
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_action(cx.listener(Self::on_bot_group_enter))
+            .child(div().text_sm().font_semibold().child(title));
+        if let Some(hint) = hint {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(hint),
+            );
+        }
+        panel = panel.child(Input::new(&self.bot_group_input).small().cleanable(false));
+        if let Some(error) = self.bot_group_error.clone() {
+            panel = panel.child(div().text_xs().text_color(theme.danger).child(error));
+        }
+        panel
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("kettu-bot-group-dialog-cancel")
+                            .ghost()
+                            .small()
+                            .label("取消")
+                            .on_click(cancel),
+                    )
+                    .child(
+                        Button::new("kettu-bot-group-dialog-submit")
+                            .small()
+                            .label("保存")
+                            .on_click(submit),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// 渲染侧栏导航自定义菜单（遮罩 + 面板），只负责摆位与显隐动效。
     fn render_nav_customize_menu(
         &self,
@@ -1321,6 +1758,10 @@ impl ShellView {
         }
         if self.nav_customize_open {
             self.close_nav_customize(cx);
+            return;
+        }
+        if self.bot_overlay != BotOverlay::None {
+            self.close_bot_overlay(cx);
             return;
         }
         self.close_topmost_plugin_modal(cx);
@@ -2289,6 +2730,73 @@ impl ShellView {
             SidebarAction::RemoveBot(name) => {
                 self.update_sidebar_nav(cx, |nav| nav.remove_bot(&name));
                 self.bot_prompt_inputs.remove(&name);
+                if matches!(&self.bot_overlay, BotOverlay::BotMenu { bot } if bot == &name) {
+                    self.bot_overlay = BotOverlay::None;
+                    cx.notify();
+                }
+            }
+            SidebarAction::ToggleBotGroup(id) => {
+                self.update_sidebar_nav(cx, |nav| {
+                    nav.toggle_bot_group_collapsed(&id);
+                });
+            }
+            SidebarAction::OpenCreateBotGroup { assign_bot } => {
+                self.open_bot_group_dialog(BotOverlay::CreateGroup { assign_bot }, "", window, cx);
+            }
+            SidebarAction::OpenRenameBotGroup(id) => {
+                let name = self
+                    .app_state
+                    .read(cx)
+                    .config_snapshot()
+                    .sidebar_nav
+                    .bot_group(&id)
+                    .map(|group| group.name.clone());
+                if let Some(name) = name {
+                    self.open_bot_group_dialog(
+                        BotOverlay::RenameGroup { group_id: id },
+                        &name,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            SidebarAction::OpenBotGroupMenu(id) => {
+                self.bot_overlay = BotOverlay::GroupMenu { group_id: id };
+                self.bot_group_error = None;
+                cx.notify();
+            }
+            SidebarAction::OpenBotMenu(bot) => {
+                self.bot_overlay = BotOverlay::BotMenu { bot };
+                self.bot_group_error = None;
+                cx.notify();
+            }
+            SidebarAction::CloseBotOverlay => {
+                self.close_bot_overlay(cx);
+            }
+            SidebarAction::SubmitBotGroupDialog => {
+                self.submit_bot_group_dialog(cx);
+            }
+            SidebarAction::DeleteBotGroup(id) => {
+                self.update_sidebar_nav(cx, |nav| {
+                    nav.delete_bot_group(&id);
+                });
+                if matches!(
+                    &self.bot_overlay,
+                    BotOverlay::GroupMenu { group_id } | BotOverlay::RenameGroup { group_id }
+                        if group_id == &id
+                ) {
+                    self.bot_overlay = BotOverlay::None;
+                    self.bot_group_error = None;
+                    cx.notify();
+                }
+            }
+            SidebarAction::MoveBotToGroup { bot, group } => {
+                self.update_sidebar_nav(cx, |nav| {
+                    nav.move_bot_to_group(&bot, group.as_deref());
+                });
+                self.bot_overlay = BotOverlay::None;
+                self.bot_group_error = None;
+                cx.notify();
             }
             SidebarAction::ToggleNavCustomize => {
                 self.nav_customize_open = !self.nav_customize_open;
@@ -3137,6 +3645,35 @@ impl Render for ShellView {
             window.request_animation_frame();
         }
 
+        // Bot 分组弹层：目标已删除 / 切走路由 / 收起侧栏时自动关闭；显隐走
+        // `PresenceTransition`（有限时长、双向），`reduce_motion` 时瞬切。
+        let overlay_target_valid = match &self.bot_overlay {
+            BotOverlay::None | BotOverlay::CreateGroup { .. } => true,
+            BotOverlay::RenameGroup { group_id } | BotOverlay::GroupMenu { group_id } => {
+                nav_settings
+                    .bot_groups
+                    .iter()
+                    .any(|group| &group.id == group_id)
+            }
+            BotOverlay::BotMenu { bot } => nav_settings.bots.iter().any(|name| name == bot),
+        };
+        if !overlay_target_valid {
+            self.bot_overlay = BotOverlay::None;
+            self.bot_group_error = None;
+        }
+        if self.bot_overlay != BotOverlay::None && (mode != SidebarMode::Workbench || collapsed) {
+            self.bot_overlay = BotOverlay::None;
+            self.bot_group_error = None;
+        }
+        self.bot_overlay_presence.set_open(
+            self.bot_overlay != BotOverlay::None,
+            now,
+            !motion_enabled,
+        );
+        if self.bot_overlay_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+
         // 侧栏导航自定义菜单：只在工作台侧栏展开时存在；切走路由或收起
         // 侧栏时自动关闭。显隐走 `PresenceTransition`（有限时长、双向），
         // `reduce_motion` 时瞬切。
@@ -3162,7 +3699,11 @@ impl Render for ShellView {
             active: workbench_nav_for(&self.route),
             pinned: nav_settings.pinned,
             display_name: nav_settings.display_name.clone(),
-            bots: nav_settings.bots.clone(),
+            bot_sections: bot_group_sections(
+                &nav_settings.bots,
+                &nav_settings.bot_groups,
+                &nav_settings.bot_group_members,
+            ),
             bots_mounted: self.bots_presence.is_mounted(now),
             bots_progress: self.bots_presence.progress(now),
             bots_expanded: nav_settings.bots_expanded,
@@ -3283,6 +3824,17 @@ impl Render for ShellView {
                 self.nav_customize_presence.progress(now),
                 on_sidebar_action.clone(),
                 nav_customize_scrim,
+            )
+        });
+
+        let bot_overlay_scrim = cx.listener(Self::on_bot_overlay_scrim);
+        let bot_overlay_layer = self.bot_overlay_presence.is_mounted(now).then(|| {
+            self.render_bot_overlay(
+                self.bot_overlay_presence.progress(now),
+                &nav_settings,
+                &on_sidebar_action,
+                bot_overlay_scrim,
+                cx,
             )
         });
 
@@ -3409,6 +3961,7 @@ impl Render for ShellView {
             })
             .when_some(rail_menu_layer, |this, layer| this.child(layer))
             .when_some(nav_customize_layer, |this, layer| this.child(layer))
+            .when_some(bot_overlay_layer, |this, layer| this.child(layer))
             .when_some(command_palette, |this, palette| this.child(palette))
             .when_some(search_dialog, |this, dialog| this.child(dialog))
             .when_some(onboarding, |this, onboarding| this.child(onboarding))
