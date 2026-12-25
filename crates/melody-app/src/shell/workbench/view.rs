@@ -17380,6 +17380,334 @@ mod layout_tests {
         });
     }
 
+    /// 并行组闸门等待期间往非主会话排队的消息：确认闸门推进到后续步骤前必须归并到
+    /// 主会话，并在工作流结束后从延续会话派发出去。
+    #[gpui_kit::test]
+    fn workflow_parallel_gate_continue_transfers_non_primary_queued_prompt_to_continuation(
+        cx: &mut TestAppContext,
+    ) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let draft_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "parallel-gate-queue".to_string(),
+            name: "并行闸门队列".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "并行一".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "并行二".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "c".to_string(),
+                    name: "后续".to_string(),
+                    prompt: "执行 c".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: None,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view
+            .start_workflow_run(&workflow, &draft_id, cx)));
+        let (a_session, b_session) = view.update(cx, |view, _| {
+            let a = sent_prompt(view, "执行 a").expect("并行一已派发");
+            let b = sent_prompt(view, "执行 b").expect("并行二已派发");
+            (a.0, b.0)
+        });
+
+        // 两步都结束 → 整组完成，停在闸门。
+        let first = a_session.clone();
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: first.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: first.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                    EngineEvent::TurnFinished {
+                        session_id: second.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: second.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.workflow_run.as_ref().expect("运行中").phase(),
+                &WorkflowRunPhase::AwaitingApproval
+            );
+        });
+
+        // 闸门期间切到非主并行会话排队（状态为 Idle，但因工作流仍活动而排队）。
+        view.update(cx, |view, cx| {
+            view.select_session(&workspace.id, &a_session, cx);
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("闸门非主排队".to_string(), window, cx)
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(view.active_session.as_deref(), Some(a_session.as_str()));
+            assert_eq!(
+                view.queued
+                    .get(&a_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["闸门非主排队"]),
+                "闸门期间非主并行会话的后续消息应排队"
+            );
+            assert!(sent_prompt(view, "闸门非主排队").is_none());
+        });
+
+        // 确认闸门：推进前把非主会话队列归并到主会话，再派发后续步骤。
+        view.update(cx, |view, cx| view.continue_workflow(cx));
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert!(run.is_running());
+            assert_eq!(run.step_state(2), WorkflowStepState::Running);
+            assert_eq!(run.session_id(), b_session);
+            assert!(
+                view.queued.get(&a_session).is_none_or(|q| q.is_empty()),
+                "非主并行会话队列应已归并"
+            );
+            assert_eq!(
+                view.queued
+                    .get(&b_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["闸门非主排队"]),
+                "队列应归并到延续会话"
+            );
+            assert_eq!(
+                last_sent_prompt(view, &b_session),
+                Some(("claude-code".to_string(), "执行 c".to_string())),
+                "先派发后续步骤，排队消息不得插进步骤之间"
+            );
+            assert!(sent_prompt(view, "闸门非主排队").is_none());
+        });
+
+        // 后续步骤结束 → 工作流 Completed，排队消息在延续会话派发。
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: second.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: second.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert_eq!(run.phase(), &WorkflowRunPhase::Completed);
+            assert_eq!(
+                last_sent_prompt(view, &b_session),
+                Some(("claude-code".to_string(), "闸门非主排队".to_string())),
+                "归并到延续会话的排队消息应在工作流结束后派发"
+            );
+            assert!(user_text_present(view, &b_session, "闸门非主排队"));
+            assert!(view.queued.get(&b_session).is_none_or(|q| q.is_empty()));
+        });
+    }
+
+    /// 在并行组闸门等待时停止工作流：空闲会话里已排队的后续消息应立即派发。
+    #[gpui_kit::test]
+    fn workflow_stop_at_gate_flushes_queued_prompt(cx: &mut TestAppContext) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let draft_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "parallel-gate-stop".to_string(),
+            name: "并行闸门停止".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "并行一".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "并行二".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                    parallel_group: Some("g".to_string()),
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view
+            .start_workflow_run(&workflow, &draft_id, cx)));
+        let (a_session, b_session) = view.update(cx, |view, _| {
+            let a = sent_prompt(view, "执行 a").expect("并行一已派发");
+            let b = sent_prompt(view, "执行 b").expect("并行二已派发");
+            (a.0, b.0)
+        });
+
+        let first = a_session.clone();
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: first.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: first.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                    EngineEvent::TurnFinished {
+                        session_id: second.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: second.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.workflow_run.as_ref().expect("运行中").phase(),
+                &WorkflowRunPhase::AwaitingApproval
+            );
+        });
+
+        // 闸门等待期间在主会话排队一条消息。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("停止前排队".to_string(), window, cx)
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.queued
+                    .get(&b_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["停止前排队"])
+            );
+            assert!(sent_prompt(view, "停止前排队").is_none());
+        });
+
+        view.update(cx, |view, cx| view.stop_workflow(cx));
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert_eq!(run.phase(), &WorkflowRunPhase::Cancelled);
+            assert_eq!(
+                last_sent_prompt(view, &b_session),
+                Some(("claude-code".to_string(), "停止前排队".to_string())),
+                "闸门停止后空闲会话的排队消息应被派发"
+            );
+            assert!(user_text_present(view, &b_session, "停止前排队"));
+            assert!(view.queued.get(&b_session).is_none_or(|q| q.is_empty()));
+        });
+    }
+
     /// 首页草稿会话的夹具：已加载、没有任何消息，`render_home` 接管主区。
     fn home_session_fixture(
         dir: &tempfile::TempDir,

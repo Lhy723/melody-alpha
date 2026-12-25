@@ -1052,12 +1052,29 @@ impl WorkbenchView {
 
     /// 用户点「继续」：通过当前人工确认闸门。
     pub(super) fn continue_workflow(&mut self, cx: &mut Context<Self>) {
-        let Some(runner) = self.workflow_run.as_mut() else {
+        // 闸门等待期间用户可能往非主并行会话里排了消息；`approve` 推进批次会清空
+        // `active_sessions`，所以先在确认成功前把组内队列归并到主会话。
+        let Some((primary, others)) = self.workflow_run.as_ref().map(|runner| {
+            let primary = runner.session_id().to_string();
+            let others: Vec<String> = runner
+                .owned_sessions()
+                .into_iter()
+                .filter(|id| id != &primary)
+                .collect();
+            (primary, others)
+        }) else {
             return;
         };
-        let Some(action) = runner.approve() else {
+        let Some(action) = self
+            .workflow_run
+            .as_mut()
+            .and_then(|runner| runner.approve())
+        else {
             return;
         };
+        for other in others {
+            self.transfer_queued_prompts(&other, &primary);
+        }
         self.dispatch_workflow_action(action, cx);
         // 若这是最后一个闸门（工作流直接完成），把排队消息及时派发出去。
         if self
@@ -1084,6 +1101,8 @@ impl WorkbenchView {
                 self.send_engine(EngineCmd::CancelTurn { session_id });
             }
         }
+        // 在闸门等待时停止不会再有引擎 Idle 事件；把空闲且未暂停的排队消息及时派发。
+        self.flush_retired_workflow_queues(None, cx);
         cx.notify();
     }
 
