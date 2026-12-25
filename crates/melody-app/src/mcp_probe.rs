@@ -1176,6 +1176,14 @@ fn parse_status_line(line: &str) -> Result<u16, String> {
         .map_err(|_| format!("HTTP 状态码非法：{code}"))
 }
 
+/// curl 走 HTTP 代理时 `-i` 会在真正响应前写出 CONNECT 隧道应答块
+/// （`HTTP/1.1 200 Connection established`）；它不是一个带正文的最终响应。
+fn is_proxy_connect_block(status_line: &str) -> bool {
+    status_line
+        .to_ascii_lowercase()
+        .contains("connection established")
+}
+
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
     loop {
@@ -1219,33 +1227,94 @@ fn decode_http_body(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     };
-    if let Some(encoding) = header("transfer-encoding") {
-        if encoding.to_ascii_lowercase().contains("chunked") {
-            if transfer_decoded {
-                // curl 已经按 chunked 解码过响应体，但 `-i` 保留的响应头里仍有
-                // `Transfer-Encoding: chunked`；再解一次会把 JSON / SSE 洗坏。
-                return Ok(String::from_utf8_lossy(body).into_owned());
-            }
+    let chunked = header("transfer-encoding")
+        .is_some_and(|encoding| encoding.to_ascii_lowercase().contains("chunked"));
+    let text = if chunked {
+        if transfer_decoded {
+            // curl 已经按 chunked 解码过响应体，但 `-i` 保留的响应头里仍有
+            // `Transfer-Encoding: chunked`；再解一次会把 JSON / SSE 洗坏。
+            String::from_utf8_lossy(body).into_owned()
+        } else {
             let decoded = decode_chunked(body)?;
-            return Ok(String::from_utf8_lossy(&decoded).into_owned());
+            String::from_utf8_lossy(&decoded).into_owned()
+        }
+    } else {
+        let slice = if let Some(length_text) = header("content-length") {
+            let length: usize = length_text
+                .trim()
+                .parse()
+                .map_err(|_| format!("HTTP 响应 Content-Length 非法：{length_text}"))?;
+            if body.len() < length {
+                return Err(format!(
+                    "HTTP 响应体不完整：期望 {length} 字节，实际 {} 字节",
+                    body.len()
+                ));
+            }
+            &body[..length]
+        } else {
+            body
+        };
+        String::from_utf8_lossy(slice).into_owned()
+    };
+    if transfer_decoded {
+        if let Some(trailer) = header("trailer") {
+            return Ok(strip_trailer_block(&text, trailer));
         }
     }
-    let slice = if let Some(length_text) = header("content-length") {
-        let length: usize = length_text
-            .trim()
-            .parse()
-            .map_err(|_| format!("HTTP 响应 Content-Length 非法：{length_text}"))?;
-        if body.len() < length {
-            return Err(format!(
-                "HTTP 响应体不完整：期望 {length} 字节，实际 {} 字节",
-                body.len()
-            ));
+    Ok(text)
+}
+
+/// curl `-i` 会把 chunked 响应的 trailer 直接接在已解码正文后面（没有分隔符）。
+/// 按 `Trailer` 头里的字段名找到尾部 trailer 块并裁掉，避免污染 JSON / SSE。
+fn strip_trailer_block(body: &str, trailer_header: &str) -> String {
+    let names: Vec<String> = trailer_header
+        .split(',')
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return body.to_string();
+    }
+    let lower = body.to_ascii_lowercase();
+    let mut candidates = Vec::new();
+    for name in &names {
+        let needle = format!("{name}:");
+        let mut search_from = 0usize;
+        while let Some(offset) = lower[search_from..].find(&needle) {
+            let index = search_from + offset;
+            let preceded_ok = index == 0 || {
+                let previous = lower.as_bytes()[index - 1];
+                matches!(previous, b'\n' | b'\r' | b'}' | b']')
+            };
+            if preceded_ok && is_trailer_tail(&body[index..], &names) {
+                candidates.push(index);
+            }
+            search_from = index + needle.len();
         }
-        &body[..length]
-    } else {
-        body
+    }
+    let Some(cut) = candidates.into_iter().min() else {
+        return body.to_string();
     };
-    Ok(String::from_utf8_lossy(slice).into_owned())
+    body[..cut].trim_end_matches(['\r', '\n']).to_string()
+}
+
+fn is_trailer_tail(tail: &str, names: &[String]) -> bool {
+    let mut saw_field = false;
+    for line in tail.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, _)) = line.split_once(':') else {
+            return false;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if !names.iter().any(|name| name == &key) {
+            return false;
+        }
+        saw_field = true;
+    }
+    saw_field
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
@@ -1273,6 +1342,13 @@ fn parse_http_response_mode(raw: &[u8], transfer_decoded: bool) -> Result<HttpRe
             rest = &rest[header_end + sep_len..];
             if rest.is_empty() {
                 return Err("HTTP 响应只有临时状态码，没有最终响应".to_string());
+            }
+            continue;
+        }
+        if is_proxy_connect_block(status_line) {
+            rest = &rest[header_end + sep_len..];
+            if rest.is_empty() {
+                return Err("HTTP 响应只有代理 CONNECT 应答，没有最终响应".to_string());
             }
             continue;
         }
@@ -1338,8 +1414,30 @@ fn parse_sse_reply(body: &str, expected_id: i64) -> Result<Option<RpcReply>, Str
     Ok(None)
 }
 
+/// 原始 chunked 帧是否已经读到零长度块（之后可以跟任意 trailer 行）。
 fn chunked_is_finished(body: &[u8]) -> bool {
-    body.ends_with(b"0\r\n\r\n")
+    let mut rest = body;
+    loop {
+        let Some(line_end) = find_crlf(rest) else {
+            return false;
+        };
+        let size_line = String::from_utf8_lossy(&rest[..line_end]);
+        let size_text = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_text, 16) else {
+            return false;
+        };
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return true;
+        }
+        if rest.len() < size + 2 {
+            return false;
+        }
+        if &rest[size..size + 2] != b"\r\n" {
+            return false;
+        }
+        rest = &rest[size + 2..];
+    }
 }
 
 fn response_is_complete(buf: &[u8], expected_id: Option<i64>) -> bool {
@@ -1362,12 +1460,17 @@ fn response_is_complete_mode(buf: &[u8], expected_id: Option<i64>, transfer_deco
         let rest = &buf[header_end + sep_len..];
         return !rest.is_empty() && response_is_complete_mode(rest, expected_id, transfer_decoded);
     }
+    if is_proxy_connect_block(status_line) {
+        let rest = &buf[header_end + sep_len..];
+        return !rest.is_empty() && response_is_complete_mode(rest, expected_id, transfer_decoded);
+    }
     if status == 204 || status == 304 {
         return true;
     }
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut event_stream = false;
+    let mut trailer: Option<String> = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -1382,14 +1485,24 @@ fn response_is_complete_mode(buf: &[u8], expected_id: Option<i64>, transfer_deco
             "content-type" if value.to_ascii_lowercase().contains("text/event-stream") => {
                 event_stream = true;
             }
+            "trailer" => trailer = Some(value.to_string()),
             _ => {}
         }
     }
     let body = &buf[header_end + sep_len..];
+    let decoded_body = || {
+        let text = String::from_utf8_lossy(body).into_owned();
+        if transfer_decoded {
+            if let Some(trailer) = trailer.as_deref() {
+                return strip_trailer_block(&text, trailer);
+            }
+        }
+        text
+    };
     if event_stream {
         return match expected_id {
             Some(id) => {
-                let text = String::from_utf8_lossy(body);
+                let text = decoded_body();
                 matches!(parse_sse_reply(&text, id), Ok(Some(_)))
             }
             None => true,
@@ -1413,21 +1526,20 @@ fn response_is_complete_mode(buf: &[u8], expected_id: Option<i64>, transfer_deco
         if transfer_decoded && chunked {
             // curl 去掉 chunk 帧后 Content-Length（若有）不再可靠，按 JSON 可解析判断。
             return match expected_id {
-                Some(id) => body_has_rpc_reply(body, id),
+                Some(id) => body_has_rpc_reply(&decoded_body(), id),
                 None => true,
             };
         }
         return body.len() >= length;
     }
     match expected_id {
-        Some(id) => body_has_rpc_reply(body, id),
+        Some(id) => body_has_rpc_reply(&decoded_body(), id),
         None => true,
     }
 }
 
-fn body_has_rpc_reply(body: &[u8], expected_id: i64) -> bool {
-    let text = String::from_utf8_lossy(body);
-    matches!(parse_rpc_response(&text, expected_id), Ok(Some(_)))
+fn body_has_rpc_reply(body: &str, expected_id: i64) -> bool {
+    matches!(parse_rpc_response(body, expected_id), Ok(Some(_)))
 }
 
 fn extract_http_reply(
@@ -1595,6 +1707,34 @@ fn curl_seconds(remaining: Duration) -> u64 {
     u64::try_from(ceil_seconds).unwrap_or(u64::MAX)
 }
 
+fn curl_args(
+    endpoint: &HttpEndpoint,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+    remaining: Duration,
+) -> Vec<String> {
+    let mut args = vec![
+        "-sS".to_string(),
+        "-i".to_string(),
+        "-N".to_string(),
+        "--suppress-connect-headers".to_string(),
+        "--max-time".to_string(),
+        curl_seconds(remaining).to_string(),
+        "-X".to_string(),
+        "POST".to_string(),
+    ];
+    for (name, value) in rpc_request_headers(session_id, protocol_version) {
+        args.push("-H".to_string());
+        args.push(format!("{name}: {value}"));
+    }
+    args.push("-H".to_string());
+    args.push("Connection: close".to_string());
+    args.push("--data-binary".to_string());
+    args.push("@-".to_string());
+    args.push(endpoint.url.clone());
+    args
+}
+
 fn http_post_curl(
     endpoint: &HttpEndpoint,
     body: &str,
@@ -1611,23 +1751,7 @@ fn http_post_curl(
         )));
     }
     let mut command = Command::new("curl");
-    command
-        .arg("-sS")
-        .arg("-i")
-        .arg("-N")
-        .arg("--max-time")
-        .arg(curl_seconds(remaining).to_string())
-        .arg("-X")
-        .arg("POST");
-    for (name, value) in rpc_request_headers(session_id, protocol_version) {
-        command.arg("-H").arg(format!("{name}: {value}"));
-    }
-    command
-        .arg("-H")
-        .arg("Connection: close")
-        .arg("--data-binary")
-        .arg("@-")
-        .arg(&endpoint.url);
+    command.args(curl_args(endpoint, session_id, protocol_version, remaining));
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1963,13 +2087,13 @@ mod tests {
     // 逐个导入被测项：`use super::*` 会把父模块的 `use gpui_kit::*` 带进来，
     // 让 `#[test]` 解析到 GPUI 的 `test` 属性宏上。
     use super::{
-        build_http_post_request, encode_jsonrpc_line, find_header_end, initialize_request,
-        initialized_notification, parse_http_response, parse_http_response_transfer_decoded,
-        parse_http_url, parse_initialize_reply, parse_rpc_response, parse_sse_messages,
-        parse_sse_reply, parse_tools_page, probe_server, response_is_complete_mode,
-        tools_list_request, HttpScheme, ProbeReport, ProbeStatus, ProbeTool, RpcReply,
-        ServerIdentity, MAX_PROBE_TOOLS, MAX_TOOL_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS,
-        PROTOCOL_VERSION,
+        build_http_post_request, curl_args, encode_jsonrpc_line, find_header_end,
+        initialize_request, initialized_notification, parse_http_response,
+        parse_http_response_transfer_decoded, parse_http_url, parse_initialize_reply,
+        parse_rpc_response, parse_sse_messages, parse_sse_reply, parse_tools_page, probe_server,
+        response_is_complete, response_is_complete_mode, tools_list_request, HttpScheme,
+        ProbeReport, ProbeStatus, ProbeTool, RpcReply, ServerIdentity, MAX_PROBE_TOOLS,
+        MAX_TOOL_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS, PROTOCOL_VERSION,
     };
     use melody_core::config::{McpServerSettings, McpServerTransport};
     use serde_json::{json, Value};
@@ -2309,6 +2433,94 @@ mod tests {
         );
         let response = parse_http_response_transfer_decoded(raw.as_bytes()).unwrap();
         assert_eq!(response.body, sse_body);
+        assert!(matches!(parse_sse_reply(&response.body, 2), Ok(Some(_))));
+        assert!(response_is_complete_mode(raw.as_bytes(), Some(2), true));
+    }
+
+    #[test]
+    fn curl_args_suppress_proxy_connect_headers() {
+        let endpoint = parse_http_url("https://example.com/mcp").unwrap();
+        let args = curl_args(
+            &endpoint,
+            Some("sess-1"),
+            Some(PROTOCOL_VERSION),
+            Duration::from_secs(3),
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--suppress-connect-headers"),
+            "{args:?}"
+        );
+        assert!(args.contains(&"Mcp-Session-Id: sess-1".to_string()));
+        assert!(args.contains(&format!("MCP-Protocol-Version: {PROTOCOL_VERSION}")));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://example.com/mcp")
+        );
+    }
+
+    #[test]
+    fn curl_connect_block_is_skipped_before_the_real_response() {
+        let connect = "HTTP/1.1 200 Connection established\r\n\r\n";
+        let json_body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let real = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json_body}",
+            json_body.len()
+        );
+        let raw = format!("{connect}{real}");
+        let response = parse_http_response_transfer_decoded(raw.as_bytes()).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, json_body);
+        assert!(!response_is_complete_mode(
+            connect.as_bytes(),
+            Some(1),
+            true
+        ));
+        assert!(response_is_complete_mode(raw.as_bytes(), Some(1), true));
+        assert!(parse_http_response_transfer_decoded(connect.as_bytes())
+            .unwrap_err()
+            .contains("代理 CONNECT"));
+    }
+
+    #[test]
+    fn raw_chunked_with_trailers_completes_at_the_zero_chunk() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\nX-Checksum: abc\r\n\r\n";
+        let response = parse_http_response(raw).unwrap();
+        assert_eq!(response.body, r#"{"a":1}"#);
+        assert!(response_is_complete(raw, Some(1)));
+
+        // 还没读到零长度块（哪怕正文已经够解析）就不算完成。
+        let partial = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n";
+        assert!(!response_is_complete(partial, Some(1)));
+    }
+
+    #[test]
+    fn curl_decoded_bodies_strip_trailer_lines_before_parsing() {
+        let json_body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n{json_body}X-Checksum: abc\r\n\r\n"
+        );
+        let response = parse_http_response_transfer_decoded(raw.as_bytes()).unwrap();
+        assert_eq!(response.body, json_body);
+        assert!(response_is_complete_mode(raw.as_bytes(), Some(1), true));
+
+        // trailer 到达前正文不完整：不能被误判为完成。
+        let partial = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n{}X-Checksum: abc\r\n\r\n",
+            &json_body[..24]
+        );
+        assert!(!response_is_complete_mode(
+            partial.as_bytes(),
+            Some(1),
+            true
+        ));
+
+        // SSE + trailer：事件内容不能被 trailer 污染。
+        let sse_body =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n{sse_body}X-Checksum: abc\r\n\r\n"
+        );
+        let response = parse_http_response_transfer_decoded(raw.as_bytes()).unwrap();
         assert!(matches!(parse_sse_reply(&response.body, 2), Ok(Some(_))));
         assert!(response_is_complete_mode(raw.as_bytes(), Some(2), true));
     }
