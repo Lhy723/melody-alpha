@@ -65,6 +65,9 @@ use crate::terminal_surface::{
     TerminalSurface,
 };
 
+#[path = "approval.rs"]
+mod approval;
+
 /// 顶部紧凑栏高度。
 const HEADER_HEIGHT: f32 = 36.0;
 /// 折叠态终端条高度。
@@ -4343,37 +4346,100 @@ impl WorkbenchView {
         let danger = cx.theme().danger;
         let success = cx.theme().success;
         let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let accent = cx.theme().accent;
         let surface = cx.theme().muted.alpha(0.45);
-        let border = warning.alpha(0.45);
         let mono = cx.theme().mono_font_family.clone();
         let pending: Vec<PermissionView> = chat.permissions.iter().cloned().collect();
         let scroll = chat.approvals_scroll.clone();
         let mut cards: Vec<AnyElement> = Vec::with_capacity(pending.len());
         for permission in pending {
+            let risk = permission
+                .command
+                .as_deref()
+                .map(approval::classify_command)
+                .filter(|risk| risk.level.is_flagged());
+            let tone = match risk.as_ref().map(|risk| risk.level) {
+                Some(approval::RiskLevel::Destructive) => danger,
+                _ => warning,
+            };
             let mut body = v_flex().w_full().gap_2();
             if let Some(command) = permission.command.clone() {
-                body = body.child(
-                    div()
-                        .w_full()
-                        .rounded(px(5.))
-                        .bg(surface)
-                        .px_2()
-                        .py_1()
-                        .text_size(px(11.))
-                        .child(command),
-                );
+                let mut block = v_flex()
+                    .w_full()
+                    .gap_1()
+                    .rounded(px(5.))
+                    .bg(surface)
+                    .px_2()
+                    .py_1();
+                if let Some(risk) = risk.as_ref() {
+                    let mut badges =
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .flex_wrap()
+                            .items_center()
+                            .child(approval_badge(
+                                risk.level.label(),
+                                Some(IconName::TriangleAlert),
+                                tone,
+                            ));
+                    for flag in &risk.flags {
+                        let flag_tone = match flag.level {
+                            approval::RiskLevel::Destructive => danger,
+                            _ => warning,
+                        };
+                        badges = badges.child(approval_badge(flag.label, None, flag_tone));
+                    }
+                    block = block.child(probe(badges, "wb-perm-risk"));
+                }
+                block = block.child(div().w_full().text_size(px(11.)).child(command));
+                body = body.child(block);
             }
-            for path in &permission.paths {
-                body = body.child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(muted)
-                        .child(path.clone()),
-                );
+            let chips = approval::path_chips(&permission.paths);
+            if !chips.is_empty() {
+                let mut row = h_flex().w_full().gap_1().flex_wrap();
+                for chip in &chips {
+                    let mut chip_row = h_flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .rounded(px(4.))
+                        .bg(muted.alpha(0.16))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .child(
+                            Icon::new(IconName::File)
+                                .with_size(px(10.))
+                                .text_color(muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(foreground)
+                                .child(chip.label.clone()),
+                        );
+                    if !chip.dir.is_empty() {
+                        chip_row = chip_row.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(muted)
+                                .child(chip.dir.clone()),
+                        );
+                    }
+                    row = row.child(chip_row);
+                }
+                body = body.child(probe(row, "wb-perm-chips"));
             }
             for diff in &permission.diffs {
-                body = body.child(render_diff(diff, &danger, &success, &muted, &mono));
+                body = body.child(render_diff(
+                    diff,
+                    &danger,
+                    &success,
+                    &muted,
+                    &accent,
+                    &foreground,
+                    &mono,
+                ));
             }
             let mut options = h_flex().w_full().gap_1().flex_wrap();
             for option in &permission.options {
@@ -4407,49 +4473,52 @@ impl WorkbenchView {
             }
             let queue = permission.queue;
             cards.push(
-                v_flex()
-                    .id(SharedString::from(format!(
-                        "wb-perm-card-{}",
-                        permission.request_id
-                    )))
-                    .w_full()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(warning.alpha(0.07))
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Icon::new(gpui_kit::assets::IconName::Shield)
-                                    .with_size(px(13.))
-                                    .text_color(warning),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .child(permission.title.clone()),
-                            )
-                            .when(queue > 1, |element| {
-                                element.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(muted)
-                                        .child(format!("还有 {queue} 个待审批")),
+                probe(
+                    v_flex()
+                        .id(SharedString::from(format!(
+                            "wb-perm-card-{}",
+                            permission.request_id
+                        )))
+                        .w_full()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(tone.alpha(0.45))
+                        .bg(tone.alpha(0.07))
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::Shield)
+                                        .with_size(px(13.))
+                                        .text_color(tone),
                                 )
-                            }),
-                    )
-                    .child(body)
-                    .child(options)
-                    .into_any_element(),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .child(permission.title.clone()),
+                                )
+                                .when(queue > 1, |element| {
+                                    element.child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(muted)
+                                            .child(format!("还有 {queue} 个待审批")),
+                                    )
+                                }),
+                        )
+                        .child(body)
+                        .child(options),
+                    "wb-perm-card",
+                )
+                .into_any_element(),
             );
         }
         // 审批卡（尤其是一条请求带几十个 `paths` / diff）同样只能是中区里
@@ -6252,6 +6321,8 @@ fn render_block(
                         &theme.danger,
                         &theme.success,
                         &muted,
+                        &theme.accent,
+                        &theme.foreground,
                         &mono,
                     ));
                 }
@@ -6654,38 +6725,94 @@ fn preview_block(
         .into_any_element()
 }
 
-/// Diff 预览：旧行按删除色、新行按新增色，各自只留前几行。
+/// 审批卡上的风险徽标：图标 + 中文标签，按等级着色。
+fn approval_badge(
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+    color: Hsla,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    let mut badge = h_flex()
+        .items_center()
+        .gap(px(3.))
+        .rounded(px(4.))
+        .bg(color.alpha(0.16))
+        .border_1()
+        .border_color(color.alpha(0.35))
+        .px(px(5.))
+        .py(px(1.))
+        .text_size(px(10.))
+        .text_color(color);
+    if let Some(icon) = icon {
+        badge = badge.child(Icon::new(icon).with_size(px(10.)).text_color(color));
+    }
+    badge.child(label).into_any_element()
+}
+
+/// 审批卡的 diff 预览：解析统一 diff 的增删 / 上下文行，按行类型着色并显示增删统计。
 fn render_diff(
     diff: &melody_engine::ToolDiff,
     danger: &Hsla,
     success: &Hsla,
     muted: &Hsla,
+    accent: &Hsla,
+    foreground: &Hsla,
     mono: &SharedString,
 ) -> AnyElement {
-    let mut rows: Vec<AnyElement> = Vec::with_capacity(TOOL_PREVIEW_LINES * 2 + 1);
-    rows.push(
+    let parsed = approval::diff_from_texts(&diff.old, &diff.new);
+    let mut header = h_flex().w_full().gap_1().items_center().child(
         div()
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .truncate()
             .text_size(px(10.))
             .text_color(*muted)
-            .child(diff.path.clone())
-            .into_any_element(),
+            .child(diff.path.clone()),
     );
-    let mut clipped = 0;
-    for line in diff.old.lines() {
-        if rows.len() > TOOL_PREVIEW_LINES {
-            clipped += 1;
-            continue;
-        }
-        rows.push(diff_line(format!("- {line}"), *danger, mono));
+    if parsed.stats.has_changes() {
+        header = header
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(*success)
+                    .child(format!("+{}", parsed.stats.additions)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(*danger)
+                    .child(format!("−{}", parsed.stats.deletions)),
+            );
     }
-    for line in diff.new.lines() {
+
+    let mut rows: Vec<AnyElement> =
+        Vec::with_capacity(parsed.lines.len().min(TOOL_PREVIEW_LINES * 2) + 2);
+    rows.push(header.into_any_element());
+    let mut clipped = 0;
+    for line in &parsed.lines {
         if rows.len() > TOOL_PREVIEW_LINES * 2 {
             clipped += 1;
             continue;
         }
-        rows.push(diff_line(format!("+ {line}"), *success, mono));
+        let (color, background) = match line.kind {
+            approval::DiffLineKind::Added => (*success, Some(success.alpha(0.12))),
+            approval::DiffLineKind::Removed => (*danger, Some(danger.alpha(0.12))),
+            approval::DiffLineKind::Hunk => (*accent, None),
+            approval::DiffLineKind::Header | approval::DiffLineKind::Meta => (*muted, None),
+            approval::DiffLineKind::Context => (*foreground, None),
+        };
+        let mut row = h_flex()
+            .w_full()
+            .rounded(px(2.))
+            .px(px(2.))
+            .text_size(px(11.))
+            .line_height(px(15.))
+            .font_family(mono.clone())
+            .text_color(color.alpha(0.95));
+        if let Some(background) = background {
+            row = row.bg(background);
+        }
+        rows.push(row.child(line.display_text()).into_any_element());
     }
     if clipped > 0 {
         rows.push(
@@ -6696,27 +6823,18 @@ fn render_diff(
                 .into_any_element(),
         );
     }
-    v_flex()
-        .w_full()
-        .rounded(px(5.))
-        .bg(muted.alpha(0.14))
-        .px_2()
-        .py_1()
-        .gap(px(1.))
-        .children(rows)
-        .into_any_element()
-}
-
-/// Diff 的一行。
-fn diff_line(text: String, color: Hsla, mono: &SharedString) -> AnyElement {
-    div()
-        .w_full()
-        .text_size(px(11.))
-        .line_height(px(15.))
-        .font_family(mono.clone())
-        .text_color(color.alpha(0.95))
-        .child(text)
-        .into_any_element()
+    probe(
+        v_flex()
+            .w_full()
+            .rounded(px(5.))
+            .bg(muted.alpha(0.14))
+            .px_2()
+            .py_1()
+            .gap(px(1.))
+            .children(rows),
+        "wb-perm-diff",
+    )
+    .into_any_element()
 }
 
 /// 一个会话的模型 / 模式 / 思考强度候选。
@@ -11998,6 +12116,77 @@ mod layout_tests {
         assert!(
             sidebar_cx.debug_bounds("wb-sidebar").is_none(),
             "紧凑窗格不应渲染侧栏"
+        );
+    }
+
+    /// 审批卡：危险命令显示风险徽标，路径显示为文件标签，diff 显示增删统计与彩色行。
+    #[gpui_kit::test]
+    fn approval_card_shows_risk_badge_chips_and_diff(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "审批测试");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.permission(melody_engine::PermissionView {
+            request_id: melody_engine::RpcId::Number(1),
+            title: "执行命令".to_string(),
+            kind: "execute".to_string(),
+            command: Some("sudo rm -rf build".to_string()),
+            paths: vec![
+                "src/main.rs".to_string(),
+                "/Users/me/project/lib/view.rs".to_string(),
+            ],
+            diffs: vec![melody_engine::ToolDiff {
+                path: "src/main.rs".to_string(),
+                old: "let a = 1;\nlet b = 2;\n".to_string(),
+                new: "let a = 1;\nlet b = 3;\nlet c = 4;\n".to_string(),
+            }],
+            options: vec![melody_engine::PermissionOptionView {
+                option_id: "allow".to_string(),
+                name: "允许".to_string(),
+                scope: "本次".to_string(),
+                allow: true,
+            }],
+            queue: 1,
+        });
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let card = cx.debug_bounds("wb-perm-card").expect("审批卡");
+        let risk = cx.debug_bounds("wb-perm-risk").expect("风险徽标");
+        let chips = cx.debug_bounds("wb-perm-chips").expect("路径标签");
+        let diff = cx.debug_bounds("wb-perm-diff").expect("彩色 diff");
+        assert!(card.size.width > px(0.0) && card.size.height > px(0.0));
+        assert!(risk.top() >= card.top() && risk.bottom() <= card.bottom());
+        assert!(chips.top() >= risk.bottom());
+        assert!(diff.top() >= chips.bottom());
+        assert!(
+            diff.bottom() <= card.bottom(),
+            "diff 不应溢出审批卡：{diff:?} / {card:?}"
         );
     }
 }
