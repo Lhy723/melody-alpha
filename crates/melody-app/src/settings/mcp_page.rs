@@ -16,7 +16,7 @@ use gpui_kit::component::{
     input::{Input, InputState, Textarea, TextareaState},
     switch::Switch,
     tab::{Tab, TabBar},
-    v_flex, ActiveTheme as _, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
 };
 use gpui_kit::*;
 use melody_core::config::{
@@ -24,6 +24,11 @@ use melody_core::config::{
 };
 
 use crate::app_state::AppState;
+use crate::mcp_probe::{
+    McpProbeHub, McpProbeState, ProbeReport, ProbeStatus, DEFAULT_PROBE_TIMEOUT,
+};
+use crate::motion::{animated_fade, transition_id};
+use crate::services::AppServices;
 use crate::settings::{hint_line, setting_row, settings_group};
 
 /// 插件桥保留的 MCP Server 名称。
@@ -414,6 +419,12 @@ pub struct McpPage {
     editor: Option<McpEditorInputs>,
     error: Option<SharedString>,
     notice: Option<SharedString>,
+    /// 壳层持有的探测状态中心（首次渲染 / 点击时惰性解析）。
+    probe_hub: Option<Entity<McpProbeHub>>,
+    /// 观察探测状态中心：后台结果到达时重绘本页。
+    _probe_subscription: Option<Subscription>,
+    /// 编辑器草稿校验失败时的提示（测试连接按钮单独一行）。
+    editor_probe_error: Option<SharedString>,
     _app_state_observation: Subscription,
 }
 
@@ -426,12 +437,79 @@ impl McpPage {
             editor: None,
             error: None,
             notice: None,
+            probe_hub: None,
+            _probe_subscription: None,
+            editor_probe_error: None,
             _app_state_observation: app_state_observation,
         }
     }
 
     fn settings(&self, cx: &App) -> Vec<McpServerSettings> {
         self.app_state.read(cx).config_snapshot().mcp_servers
+    }
+
+    /// 取得壳层的探测状态中心并订阅它；壳层尚未注册时退回页面私有实例。
+    fn probe_hub(&mut self, cx: &mut Context<Self>) -> Entity<McpProbeHub> {
+        if let Some(hub) = &self.probe_hub {
+            return hub.clone();
+        }
+        let hub = AppServices::get(cx)
+            .and_then(|services| services.shell_entity())
+            .map(|shell| shell.read(cx).mcp_probe_hub())
+            .unwrap_or_else(|| cx.new(|_| McpProbeHub::new()));
+        self._probe_subscription = Some(cx.observe(&hub, |_, _, cx| cx.notify()));
+        self.probe_hub = Some(hub.clone());
+        hub
+    }
+
+    fn probe_state(&self, id: &str, cx: &App) -> Option<McpProbeState> {
+        self.probe_hub
+            .as_ref()
+            .and_then(|hub| hub.read(cx).state(id).cloned())
+    }
+
+    fn start_probe(&mut self, server: McpServerSettings, cx: &mut Context<Self>) {
+        let hub = self.probe_hub(cx);
+        hub.update(cx, |hub, cx| {
+            hub.start(server, DEFAULT_PROBE_TIMEOUT, cx);
+        });
+        cx.notify();
+    }
+
+    /// 列表行「测试连接」：使用已保存的服务器配置。
+    fn test_server(&mut self, id: &str, cx: &mut Context<Self>) {
+        let servers = self.settings(cx);
+        let Some(server) = servers.into_iter().find(|server| server.id == id) else {
+            self.error = Some(SharedString::from(format!("MCP Server `{id}` 不存在")));
+            self.notice = None;
+            cx.notify();
+            return;
+        };
+        self.start_probe(server, cx);
+    }
+
+    /// 编辑器「测试连接」：先按当前草稿校验，再探测（无需先保存）。
+    fn test_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft_from_inputs(cx) else {
+            return;
+        };
+        let servers = self.settings(cx);
+        match validate_draft(&draft, &servers) {
+            Ok(server) => {
+                self.editor_probe_error = None;
+                self.start_probe(server, cx);
+            }
+            Err(message) => {
+                self.editor_probe_error = Some(SharedString::from(message));
+                cx.notify();
+            }
+        }
+    }
+
+    fn clear_probe(&mut self, id: &str, cx: &mut App) {
+        if let Some(hub) = &self.probe_hub {
+            hub.update(cx, |hub, _| hub.clear(id));
+        }
     }
 
     fn open_editor(&mut self, draft: McpServerDraft, window: &mut Window, cx: &mut Context<Self>) {
@@ -491,6 +569,13 @@ impl McpPage {
         });
         self.error = None;
         self.notice = None;
+        self.editor_probe_error = None;
+        let editor_id = self.editor.as_ref().map(|editor| editor.id.clone());
+        if let Some(id) = editor_id {
+            if let Some(hub) = &self.probe_hub {
+                hub.update(cx, |hub, _| hub.clear(&id));
+            }
+        }
         cx.notify();
     }
 
@@ -531,6 +616,7 @@ impl McpPage {
         self.editor = None;
         self.error = None;
         self.notice = None;
+        self.editor_probe_error = None;
         cx.notify();
     }
 
@@ -539,14 +625,17 @@ impl McpPage {
             return;
         };
         let mut config = self.app_state.read(cx).config_snapshot();
+        let clear_id = draft.editing.clone().unwrap_or_else(|| draft.id.clone());
         match save_draft(&mut config.mcp_servers, &draft) {
             Ok(changed) => {
                 if changed {
                     self.app_state
                         .update(cx, |state, cx| state.replace_config(config, cx));
+                    self.clear_probe(&clear_id, cx);
                 }
                 self.editor = None;
                 self.error = None;
+                self.editor_probe_error = None;
                 self.notice = Some(SharedString::from(if draft.editing.is_some() {
                     "已保存 MCP Server"
                 } else {
@@ -574,6 +663,7 @@ impl McpPage {
                 {
                     self.editor = None;
                 }
+                self.clear_probe(id, cx);
                 self.error = None;
                 self.notice = Some(SharedString::from("已删除 MCP Server"));
             }
@@ -628,12 +718,20 @@ impl McpPage {
         }
     }
 
-    fn render_server_row(&self, summary: &McpServerSummary, cx: &mut Context<Self>) -> AnyElement {
+    fn render_server_row(
+        &self,
+        summary: &McpServerSummary,
+        motion_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let border = theme.border;
         let danger = theme.danger;
         let success = theme.success;
+
+        let probe = self.probe_state(&summary.id, cx);
+        let running = matches!(probe, Some(McpProbeState::Running));
 
         let toggle = {
             let id = summary.id.clone();
@@ -645,6 +743,23 @@ impl McpPage {
                     let checked = *checked;
                     let id = id.clone();
                     let _ = page.update(cx, |page, cx| page.toggle(&id, checked, cx));
+                })
+        };
+        let test = {
+            let id = summary.id.clone();
+            let page = cx.entity().downgrade();
+            Button::new(SharedString::from(format!("mcp-test-{}", summary.id)))
+                .label(if running {
+                    "测试中…"
+                } else {
+                    "测试连接"
+                })
+                .tooltip("启动服务器并请求 initialize 与 tools/list")
+                .small()
+                .disabled(running)
+                .on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    let _ = page.update(cx, |page, cx| page.test_server(&id, cx));
                 })
         };
         let edit = {
@@ -723,26 +838,161 @@ impl McpPage {
                     .child(format!("{} · {}", summary.endpoint, summary.id)),
             );
 
-        h_flex()
+        let top = h_flex()
             .w_full()
             .gap(px(12.))
             .items_center()
+            .child(info)
+            .child(toggle)
+            .child(test)
+            .child(edit)
+            .child(delete);
+        let mut card = v_flex()
+            .w_full()
+            .gap(px(8.))
             .rounded(px(8.))
             .border_1()
             .border_color(border)
             .px(px(12.))
             .py(px(8.))
-            .child(info)
-            .child(toggle)
-            .child(edit)
-            .child(delete)
-            .into_any_element()
+            .child(top);
+        if let Some(state) = probe {
+            card = card.child(self.render_probe_state(&summary.id, &state, motion_enabled, cx));
+        }
+        card.into_any_element()
+    }
+
+    /// 渲染单个服务器的探测状态：运行中 / 成功（含工具列表）/ 不支持 / 失败。
+    fn render_probe_state(
+        &self,
+        id: &str,
+        state: &McpProbeState,
+        motion_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let success = theme.success;
+        let danger = theme.danger;
+        let warning = theme.warning;
+
+        match state {
+            McpProbeState::Running => {
+                let running = h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(muted))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("测试中…正在启动服务器并请求 tools/list"),
+                    );
+                animated_fade(
+                    transition_id("mcp-probe", &format!("{id}:running"), 0),
+                    motion_enabled,
+                    running,
+                )
+            }
+            McpProbeState::Finished(report) => {
+                let status_key = probe_status_key(report);
+                let key = format!(
+                    "{id}:{status_key}:{}:{}:{}",
+                    report.elapsed_ms,
+                    report.total_tools,
+                    report.tools.len()
+                );
+                let mut content = v_flex().w_full().gap(px(6.));
+                let (color, text) = match report.status {
+                    ProbeStatus::Connected => (
+                        success,
+                        format!("{} · 耗时 {} ms", report.status_text(), report.elapsed_ms),
+                    ),
+                    ProbeStatus::Unsupported => (warning, report.status_text()),
+                    ProbeStatus::Failed => (
+                        danger,
+                        format!("{} · 耗时 {} ms", report.status_text(), report.elapsed_ms),
+                    ),
+                };
+                content = content.child(div().text_xs().text_color(color).child(text));
+                if report.is_connected() {
+                    if let Some(protocol) = report
+                        .protocol_version
+                        .as_deref()
+                        .filter(|protocol| !protocol.is_empty())
+                    {
+                        content = content.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("协议版本：{protocol}")),
+                        );
+                    }
+                    if report.tools.is_empty() {
+                        content = content.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("服务器没有声明任何工具"),
+                        );
+                    } else {
+                        let mut list = v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(border)
+                            .px(px(8.))
+                            .py(px(6.));
+                        for tool in &report.tools {
+                            let mut row = h_flex().w_full().gap(px(8.)).items_start().child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(tool.name.clone()),
+                            );
+                            if !tool.description.is_empty() {
+                                row = row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(tool.description.clone()),
+                                );
+                            }
+                            list = list.child(row);
+                        }
+                        content = content.child(list);
+                        if report.tools_truncated || report.tools.len() < report.total_tools {
+                            content =
+                                content.child(div().text_xs().text_color(muted).child(format!(
+                                    "共 {} 个工具，仅展示前 {} 个",
+                                    report.total_tools,
+                                    report.tools.len()
+                                )));
+                        }
+                    }
+                }
+                animated_fade(transition_id("mcp-probe", &key, 0), motion_enabled, content)
+            }
+        }
     }
 
     fn render_editor(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let editor = self.editor.as_ref()?;
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let danger = theme.danger;
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let running = self
+            .probe_hub
+            .as_ref()
+            .is_some_and(|hub| hub.read(cx).is_running(&editor.id));
+        let editor_probe = self.probe_state(&editor.id, cx);
 
         let title = if editor.editing.is_some() {
             format!("编辑 MCP Server · {}", editor.id)
@@ -843,6 +1093,14 @@ impl McpPage {
             }
         }
 
+        if let Some(error) = self.editor_probe_error.clone() {
+            content = content.child(hint_line(error, danger));
+        }
+        if let Some(state) = editor_probe {
+            content =
+                content.child(self.render_probe_state(&editor.id, &state, motion_enabled, cx));
+        }
+
         content = content.child(
             h_flex()
                 .w_full()
@@ -860,6 +1118,21 @@ impl McpPage {
                     h_flex()
                         .gap(px(8.))
                         .items_center()
+                        .child({
+                            let page = cx.entity().downgrade();
+                            Button::new("mcp-editor-test")
+                                .label(if running {
+                                    "测试中…"
+                                } else {
+                                    "测试连接"
+                                })
+                                .tooltip("按当前草稿校验并测试连接（无需先保存）")
+                                .small()
+                                .disabled(running)
+                                .on_click(move |_, _, cx| {
+                                    let _ = page.update(cx, |page, cx| page.test_editor(cx));
+                                })
+                        })
                         .child({
                             let page = cx.entity().downgrade();
                             Button::new("mcp-editor-cancel")
@@ -889,8 +1162,10 @@ impl McpPage {
 
 impl Render for McpPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = self.probe_hub(cx);
         let servers = self.settings(cx);
         let summaries = server_summaries(&servers);
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let danger = theme.danger;
@@ -941,7 +1216,7 @@ impl Render for McpPage {
 
         let mut list_rows: Vec<AnyElement> = summaries
             .iter()
-            .map(|summary| self.render_server_row(summary, cx))
+            .map(|summary| self.render_server_row(summary, motion_enabled, cx))
             .collect();
         if list_rows.is_empty() {
             list_rows.push(
@@ -972,6 +1247,14 @@ impl Render for McpPage {
         #[cfg(test)]
         let page = page.debug_selector(|| "mcp-page".to_string());
         page
+    }
+}
+
+fn probe_status_key(report: &ProbeReport) -> &'static str {
+    match report.status {
+        ProbeStatus::Connected => "connected",
+        ProbeStatus::Unsupported => "unsupported",
+        ProbeStatus::Failed => "failed",
     }
 }
 

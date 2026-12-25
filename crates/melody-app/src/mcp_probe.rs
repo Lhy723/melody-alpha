@@ -1,0 +1,2415 @@
+//! MCP Server 连接测试与工具探测。
+//!
+//! 对设置页里配置的服务器做一次性的「连接测试」：
+//!
+//! - **stdio**：启动子进程（独立进程组，超时 / 结束时整组回收），按 NDJSON 行
+//!   发送 `initialize` → `notifications/initialized` → `tools/list`，解析
+//!   `serverInfo` 与工具列表；
+//! - **http**：向远程地址 POST 同一套 JSON-RPC 请求（`http://` 走内置的
+//!   HTTP/1.1 客户端，`https://` 走系统自带的 `curl`），支持 JSON 与 SSE 响应；
+//! - **sse**：旧版 HTTP+SSE 需要常驻事件流，当前不冒充支持，直接返回一句
+//!   诚实的「暂不支持」。
+//!
+//! 探测逻辑全部放在本模块：不依赖 GPUI 的纯函数（请求构造 / 响应解析 / 工具
+//! 映射 / URL 与 HTTP 解析）与带超时的执行函数分离，便于单测覆盖。上层
+//! `McpProbeHub` 持有每个服务器的探测状态（运行中 / 报告），并用代次屏蔽
+//! 过期结果。
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use gpui_kit::*;
+use melody_core::config::{McpServerSettings, McpServerTransport};
+use serde_json::{json, Value};
+
+/// 探测时发送的 MCP 协议版本。
+pub const PROTOCOL_VERSION: &str = "2024-11-05";
+/// 界面发起连接测试时使用的默认超时。
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 探测结果最多保留的工具数量。
+pub const MAX_PROBE_TOOLS: usize = 100;
+/// 工具名称最大字符数。
+pub const MAX_TOOL_NAME_CHARS: usize = 128;
+/// 工具描述最大字符数。
+pub const MAX_TOOL_DESCRIPTION_CHARS: usize = 240;
+/// `tools/list` 分页最多跟随的页数。
+pub const MAX_TOOL_PAGES: usize = 5;
+/// 单个 `nextCursor` 最大字符数。
+const MAX_CURSOR_CHARS: usize = 512;
+/// 服务器名称 / 版本号最大字符数。
+const MAX_SERVER_NAME_CHARS: usize = 120;
+const MAX_SERVER_VERSION_CHARS: usize = 80;
+/// stdio 单行输出上限（防止异常服务器无限输出撑爆内存）。
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// HTTP 响应最大字节数。
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// stderr 保留的尾部字节数。
+const MAX_STDERR_BYTES: usize = 4096;
+/// 错误文案里引用原始内容的最大字符数。
+const MAX_SNIPPET_CHARS: usize = 200;
+
+/// 一个 MCP 工具的名称与描述（已按上限截断）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTool {
+    /// 工具名。
+    pub name: String,
+    /// 工具描述（可能为空）。
+    pub description: String,
+}
+
+/// 连接测试的结论类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeStatus {
+    /// 握手成功并拿到工具列表。
+    Connected,
+    /// 该传输方式暂不支持连接测试。
+    Unsupported,
+    /// 启动 / 连接 / 协议 / 超时失败。
+    Failed,
+}
+
+/// 一次连接测试的完整结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeReport {
+    /// 结论类型。
+    pub status: ProbeStatus,
+    /// 服务器自报名称。
+    pub server_name: Option<String>,
+    /// 服务器自报版本。
+    pub server_version: Option<String>,
+    /// 协商的协议版本。
+    pub protocol_version: Option<String>,
+    /// 工具列表（名称与描述均已截断，数量不超过 [`MAX_PROBE_TOOLS`]）。
+    pub tools: Vec<ProbeTool>,
+    /// 服务器声明的工具总数（分页累计，可能大于 `tools.len()`）。
+    pub total_tools: usize,
+    /// 是否因上限截断了工具列表或工具文本。
+    pub tools_truncated: bool,
+    /// 失败 / 不支持时的中文原因。
+    pub error: Option<String>,
+    /// 从发起到结束的耗时（毫秒）。
+    pub elapsed_ms: u64,
+}
+
+impl ProbeReport {
+    /// 是否连接成功。
+    pub fn is_connected(&self) -> bool {
+        self.status == ProbeStatus::Connected
+    }
+
+    /// 面向用户的一行中文状态文案。
+    pub fn status_text(&self) -> String {
+        match self.status {
+            ProbeStatus::Connected => {
+                let mut text = String::from("连接成功");
+                let name = self
+                    .server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let version = self
+                    .server_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|version| !version.is_empty());
+                if let Some(name) = name {
+                    text.push_str(" · ");
+                    text.push_str(name);
+                    if let Some(version) = version {
+                        text.push(' ');
+                        text.push_str(version);
+                    }
+                } else if let Some(version) = version {
+                    text.push_str(" · ");
+                    text.push_str(version);
+                }
+                text.push_str(&format!(" · 发现 {} 个工具", self.total_tools));
+                if self.tools.len() < self.total_tools || self.tools_truncated {
+                    text.push_str(&format!("（仅展示前 {} 个）", self.tools.len()));
+                }
+                text
+            }
+            ProbeStatus::Unsupported => self
+                .error
+                .clone()
+                .unwrap_or_else(|| "暂不支持该传输方式的连接测试".to_string()),
+            ProbeStatus::Failed => match self.error.as_deref() {
+                Some(error) if error.starts_with("连接失败") => error.to_string(),
+                Some(error) => format!("连接失败：{error}"),
+                None => "连接失败".to_string(),
+            },
+        }
+    }
+}
+
+/// 探测成功后汇总到的内部数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeData {
+    identity: ServerIdentity,
+    tools: Vec<ProbeTool>,
+    total_tools: usize,
+    tools_truncated: bool,
+}
+
+/// 服务器在 `initialize` 响应里自报的信息。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ServerIdentity {
+    name: Option<String>,
+    version: Option<String>,
+    protocol_version: Option<String>,
+}
+
+/// 探测失败的内部原因（区分「不支持」与「失败」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeFailure {
+    Unsupported(String),
+    Failed(String),
+}
+
+impl ProbeFailure {
+    fn failed(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+/// 探测一台 MCP Server，永远返回结构化报告（不 panic，不向上抛错）。
+pub fn probe_server(server: &McpServerSettings, timeout: Duration) -> ProbeReport {
+    let started = Instant::now();
+    let outcome = if let Err(error) = server.validate() {
+        Err(ProbeFailure::Failed(error))
+    } else {
+        match server.transport {
+            McpServerTransport::Stdio => probe_stdio(server, timeout),
+            McpServerTransport::Http => probe_http(server, timeout),
+            McpServerTransport::Sse => Err(ProbeFailure::Unsupported(
+                "暂不支持 SSE 连接测试：旧版 HTTP+SSE 需要常驻事件流通道，请改用 stdio 或 Streamable HTTP 服务器"
+                    .to_string(),
+            )),
+        }
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match outcome {
+        Ok(data) => ProbeReport {
+            status: ProbeStatus::Connected,
+            server_name: data.identity.name,
+            server_version: data.identity.version,
+            protocol_version: data.identity.protocol_version,
+            tools: data.tools,
+            total_tools: data.total_tools,
+            tools_truncated: data.tools_truncated,
+            error: None,
+            elapsed_ms,
+        },
+        Err(ProbeFailure::Unsupported(error)) => ProbeReport {
+            status: ProbeStatus::Unsupported,
+            server_name: None,
+            server_version: None,
+            protocol_version: None,
+            tools: Vec::new(),
+            total_tools: 0,
+            tools_truncated: false,
+            error: Some(error),
+            elapsed_ms,
+        },
+        Err(ProbeFailure::Failed(error)) => ProbeReport {
+            status: ProbeStatus::Failed,
+            server_name: None,
+            server_version: None,
+            protocol_version: None,
+            tools: Vec::new(),
+            total_tools: 0,
+            tools_truncated: false,
+            error: Some(error),
+            elapsed_ms,
+        },
+    }
+}
+
+// ── JSON-RPC 请求构造与响应解析 ───────────────────────────────────────────
+
+/// 构造 `initialize` 请求。
+fn initialize_request(id: i64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "melody-alpha",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+}
+
+/// 构造 `notifications/initialized` 通知。
+fn initialized_notification() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    })
+}
+
+/// 构造 `tools/list` 请求（可选分页游标）。
+fn tools_list_request(id: i64, cursor: Option<&str>) -> Value {
+    let params = match cursor {
+        Some(cursor) if !cursor.is_empty() => json!({ "cursor": cursor }),
+        _ => json!({}),
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/list",
+        "params": params
+    })
+}
+
+/// 把一条 JSON-RPC 消息编码成 stdio 的 NDJSON 行。
+fn encode_jsonrpc_line(value: &Value) -> String {
+    let mut line = value.to_string();
+    line.push('\n');
+    line
+}
+
+/// 一条与请求 id 匹配的 JSON-RPC 响应。
+#[derive(Debug, Clone, PartialEq)]
+enum RpcReply {
+    Result(Value),
+    Error { code: i64, message: String },
+}
+
+/// 解析一条（或一批）JSON-RPC 消息，返回与 `expected_id` 匹配的响应。
+///
+/// 通知、其他 id 的响应返回 `Ok(None)`；非法 JSON 返回中文错误。
+fn parse_rpc_response(raw: &str, expected_id: i64) -> Result<Option<RpcReply>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(trimmed).map_err(|error| {
+        format!(
+            "不是合法 JSON（{}）：{error}",
+            snippet(trimmed, MAX_SNIPPET_CHARS)
+        )
+    })?;
+    let mut replies = Vec::new();
+    collect_rpc_replies(&value, expected_id, &mut replies);
+    Ok(replies.into_iter().next())
+}
+
+fn collect_rpc_replies(value: &Value, expected_id: i64, replies: &mut Vec<RpcReply>) {
+    if let Some(array) = value.as_array() {
+        for item in array {
+            collect_rpc_replies(item, expected_id, replies);
+        }
+        return;
+    }
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    let id_matches = match object.get("id") {
+        Some(Value::Number(number)) => number.as_i64() == Some(expected_id),
+        Some(Value::String(text)) => text == &expected_id.to_string(),
+        _ => false,
+    };
+    if !id_matches {
+        return;
+    }
+    if let Some(error) = object.get("error") {
+        if let Some(error_object) = error.as_object() {
+            let code = error_object
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let message = error_object
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("未知错误");
+            replies.push(RpcReply::Error {
+                code,
+                message: snippet(message, MAX_SNIPPET_CHARS),
+            });
+        } else {
+            replies.push(RpcReply::Error {
+                code: 0,
+                message: snippet(&error.to_string(), MAX_SNIPPET_CHARS),
+            });
+        }
+        return;
+    }
+    let result = object.get("result").cloned().unwrap_or(Value::Null);
+    replies.push(RpcReply::Result(result));
+}
+
+fn format_rpc_error(method: &str, reply: &RpcReply) -> String {
+    match reply {
+        RpcReply::Error { code, message } => {
+            format!(
+                "{method} 被服务器拒绝：[{code}] {}",
+                snippet(message, MAX_SNIPPET_CHARS)
+            )
+        }
+        RpcReply::Result(_) => format!("{method} 返回了非错误响应"),
+    }
+}
+
+fn parse_initialize_reply(reply: &RpcReply) -> Result<ServerIdentity, String> {
+    let RpcReply::Result(result) = reply else {
+        return Err(format_rpc_error("initialize", reply));
+    };
+    let Some(object) = result.as_object() else {
+        return Err("initialize 响应缺少 result 对象".to_string());
+    };
+    let text_field = |value: &Value, key: &str, max: usize| {
+        value
+            .as_object()
+            .and_then(|object| object.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| truncate_chars(text, max))
+    };
+    let server_info = object.get("serverInfo");
+    let protocol_version = object
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_chars(text, 64));
+    let name = server_info.and_then(|info| text_field(info, "name", MAX_SERVER_NAME_CHARS));
+    let version =
+        server_info.and_then(|info| text_field(info, "version", MAX_SERVER_VERSION_CHARS));
+    Ok(ServerIdentity {
+        name,
+        version,
+        protocol_version,
+    })
+}
+
+/// `tools/list` 单页解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolsPage {
+    tools: Vec<ProbeTool>,
+    listed: usize,
+    truncated: bool,
+    next_cursor: Option<String>,
+}
+
+fn parse_tools_page(reply: &RpcReply, limit: usize) -> Result<ToolsPage, String> {
+    let RpcReply::Result(result) = reply else {
+        return Err(format_rpc_error("tools/list", reply));
+    };
+    let Some(object) = result.as_object() else {
+        return Err("tools/list 响应缺少 result 对象".to_string());
+    };
+    let mut tools = Vec::new();
+    let mut listed = 0usize;
+    let mut truncated = false;
+    if let Some(value) = object.get("tools") {
+        let Some(array) = value.as_array() else {
+            return Err("tools/list 的 result.tools 不是数组".to_string());
+        };
+        for item in array {
+            let Some(tool) = item.as_object() else {
+                continue;
+            };
+            let Some(raw_name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = raw_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            listed = listed.saturating_add(1);
+            if tools.len() >= limit {
+                truncated = true;
+                continue;
+            }
+            let capped_name = truncate_chars(name, MAX_TOOL_NAME_CHARS);
+            if capped_name != name {
+                truncated = true;
+            }
+            let raw_description = tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let description = raw_description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let capped_description = truncate_chars(&description, MAX_TOOL_DESCRIPTION_CHARS);
+            if capped_description != description {
+                truncated = true;
+            }
+            tools.push(ProbeTool {
+                name: capped_name,
+                description: capped_description,
+            });
+        }
+    }
+    let next_cursor = object
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+        .map(|cursor| truncate_chars(cursor, MAX_CURSOR_CHARS));
+    Ok(ToolsPage {
+        tools,
+        listed,
+        truncated,
+        next_cursor,
+    })
+}
+
+// ── 超时与子进程回收 ─────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    timeout: Duration,
+    started: Instant,
+}
+
+impl Deadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            started: Instant::now(),
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis >= 1000 && millis.is_multiple_of(1000) {
+        format!("{} 秒", millis / 1000)
+    } else if millis >= 1000 {
+        format!("{:.1} 秒", duration.as_secs_f64())
+    } else {
+        format!("{millis} 毫秒")
+    }
+}
+
+/// 子进程句柄：超时或 Drop 时整组结束并回收，避免留下孤儿进程。
+struct ChildGuard {
+    child: Option<Child>,
+    group_id: Option<u32>,
+    terminated: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        let group_id = child.id();
+        Self {
+            child: Some(child),
+            group_id: Some(group_id),
+            terminated: false,
+        }
+    }
+
+    fn try_wait(&mut self) -> Option<ExitStatus> {
+        self.child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten())
+    }
+
+    fn terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        if let Some(group_id) = self.group_id.take() {
+            if !agents_acp::kill_process_group(group_id) {
+                if let Some(child) = self.child.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        } else if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+        if let Some(child) = self.child.as_mut() {
+            for _ in 0..100 {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[cfg(unix)]
+fn configure_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(windows)]
+fn configure_process_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn configure_process_group(_command: &mut Command) {}
+
+fn stderr_suffix(tail: &Arc<Mutex<String>>) -> String {
+    let Ok(text) = tail.lock() else {
+        return String::new();
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("；stderr：{}", snippet(trimmed, 300))
+}
+
+fn spawn_stderr_reader(stderr: impl Read + Send + 'static) -> Arc<Mutex<String>> {
+    let tail = Arc::new(Mutex::new(String::new()));
+    let sink = tail.clone();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    buffer.extend_from_slice(&chunk[..count]);
+                    if buffer.len() > MAX_STDERR_BYTES * 2 {
+                        let drain = buffer.len() - MAX_STDERR_BYTES;
+                        buffer.drain(..drain);
+                    }
+                }
+            }
+        }
+        if buffer.len() > MAX_STDERR_BYTES {
+            let drain = buffer.len() - MAX_STDERR_BYTES;
+            buffer.drain(..drain);
+        }
+        if let Ok(mut guard) = sink.lock() {
+            *guard = String::from_utf8_lossy(&buffer).into_owned();
+        }
+    });
+    tail
+}
+
+fn spawn_stdout_reader(stdout: impl Read + Send + 'static) -> Receiver<Result<String, String>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+                Ok(Some(line)) => {
+                    if sender.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = sender.send(Err(error.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    receiver
+}
+
+fn spawn_raw_reader(mut reader: impl Read + Send + 'static, max_bytes: usize) -> Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if buffer.len() < max_bytes {
+                        let take = (max_bytes - buffer.len()).min(count);
+                        buffer.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        let _ = sender.send(buffer);
+    });
+    receiver
+}
+
+/// 有界按行读取：单行超过 `max_bytes` 时报错，避免恶意 / 异常输出耗尽内存。
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut raw = Vec::new();
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let (chunk_len, done) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(position) => (position, true),
+            None => (available.len(), false),
+        };
+        if raw.len() + chunk_len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("服务器输出单行超过 {max_bytes} 字节上限"),
+            ));
+        }
+        raw.extend_from_slice(&available[..chunk_len]);
+        let consume = if done { chunk_len + 1 } else { chunk_len };
+        reader.consume(consume);
+        saw_any = true;
+        if done {
+            break;
+        }
+    }
+    if !saw_any && raw.is_empty() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    Ok(Some(text.trim_end_matches('\r').to_string()))
+}
+
+// ── stdio 探测 ───────────────────────────────────────────────────────────
+
+fn probe_stdio(server: &McpServerSettings, timeout: Duration) -> Result<ProbeData, ProbeFailure> {
+    let deadline = Deadline::new(timeout);
+    let mut command = Command::new(&server.command);
+    command.args(&server.args);
+    // GUI 启动的 `.app` 拿不到用户的 `PATH`：与 Agent 启动走同一份增强路径。
+    command.env("PATH", agents_acp::registry::search_path());
+    for (key, value) in &server.env {
+        command.env(key, value);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_process_group(&mut command);
+    let child = command.spawn().map_err(|error| {
+        ProbeFailure::failed(format!("无法启动命令 `{}`：{error}", server.command))
+    })?;
+    let mut guard = ChildGuard::new(child);
+    let streams = guard.child.as_mut().and_then(|child| {
+        Some((
+            child.stdin.take()?,
+            child.stdout.take()?,
+            child.stderr.take()?,
+        ))
+    });
+    let Some((mut stdin, stdout, stderr)) = streams else {
+        return Err(ProbeFailure::failed("无法获取子进程的标准输入输出管道"));
+    };
+    let lines = spawn_stdout_reader(stdout);
+    let stderr_tail = spawn_stderr_reader(stderr);
+
+    let reply = send_and_wait(
+        &mut stdin,
+        &initialize_request(1),
+        1,
+        "initialize",
+        &lines,
+        &deadline,
+        &mut guard,
+        &stderr_tail,
+    )?;
+    let identity = parse_initialize_reply(&reply).map_err(ProbeFailure::Failed)?;
+
+    send_line(
+        &mut stdin,
+        &initialized_notification(),
+        "notifications/initialized",
+    )?;
+
+    let mut tools = Vec::new();
+    let mut total_tools = 0usize;
+    let mut tools_truncated = false;
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let request_id = 1 + i64::try_from(pages).unwrap_or(i64::MAX - 1);
+        let request = tools_list_request(request_id, cursor.as_deref());
+        let reply = send_and_wait(
+            &mut stdin,
+            &request,
+            request_id,
+            "tools/list",
+            &lines,
+            &deadline,
+            &mut guard,
+            &stderr_tail,
+        )?;
+        let page = parse_tools_page(&reply, MAX_PROBE_TOOLS.saturating_sub(tools.len()))
+            .map_err(ProbeFailure::Failed)?;
+        total_tools = total_tools.saturating_add(page.listed);
+        tools.extend(page.tools);
+        tools_truncated |= page.truncated;
+        match page.next_cursor {
+            Some(next) if pages < MAX_TOOL_PAGES && tools.len() < MAX_PROBE_TOOLS => {
+                cursor = Some(next);
+            }
+            Some(_) => {
+                tools_truncated = true;
+                break;
+            }
+            None => break,
+        }
+    }
+    guard.terminate();
+    Ok(ProbeData {
+        identity,
+        tools,
+        total_tools,
+        tools_truncated,
+    })
+}
+
+fn send_line(stdin: &mut impl Write, value: &Value, step: &str) -> Result<(), ProbeFailure> {
+    let line = encode_jsonrpc_line(value);
+    stdin
+        .write_all(line.as_bytes())
+        .and_then(|_| stdin.flush())
+        .map_err(|error| ProbeFailure::failed(format!("向服务器发送 {step} 失败：{error}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_and_wait(
+    stdin: &mut impl Write,
+    request: &Value,
+    expected_id: i64,
+    step: &str,
+    lines: &Receiver<Result<String, String>>,
+    deadline: &Deadline,
+    guard: &mut ChildGuard,
+    stderr_tail: &Arc<Mutex<String>>,
+) -> Result<RpcReply, ProbeFailure> {
+    send_line(stdin, request, step)?;
+    wait_reply(lines, expected_id, step, deadline, guard, stderr_tail)
+}
+
+fn wait_reply(
+    lines: &Receiver<Result<String, String>>,
+    expected_id: i64,
+    step: &str,
+    deadline: &Deadline,
+    guard: &mut ChildGuard,
+    stderr_tail: &Arc<Mutex<String>>,
+) -> Result<RpcReply, ProbeFailure> {
+    loop {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            guard.terminate();
+            thread::sleep(Duration::from_millis(10));
+            return Err(ProbeFailure::failed(format!(
+                "等待 {step} 响应超时（{}），已结束服务器进程{}",
+                format_duration(deadline.timeout),
+                stderr_suffix(stderr_tail)
+            )));
+        }
+        match lines.recv_timeout(remaining) {
+            Ok(Ok(line)) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match parse_rpc_response(&line, expected_id) {
+                    Ok(Some(reply)) => return Ok(reply),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        guard.terminate();
+                        return Err(ProbeFailure::failed(format!(
+                            "{step} 响应格式错误：{error}"
+                        )));
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                guard.terminate();
+                return Err(ProbeFailure::failed(format!("读取服务器输出失败：{error}")));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                guard.terminate();
+                thread::sleep(Duration::from_millis(10));
+                return Err(ProbeFailure::failed(format!(
+                    "等待 {step} 响应超时（{}），已结束服务器进程{}",
+                    format_duration(deadline.timeout),
+                    stderr_suffix(stderr_tail)
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let status = guard.try_wait();
+                guard.terminate();
+                thread::sleep(Duration::from_millis(10));
+                let mut message = format!("服务器在响应 {step} 前关闭了输出");
+                if let Some(status) = status {
+                    message.push_str(&format!("（退出状态：{status}）"));
+                }
+                message.push_str(&stderr_suffix(stderr_tail));
+                return Err(ProbeFailure::failed(message));
+            }
+        }
+    }
+}
+
+// ── HTTP / HTTPS 探测 ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpScheme {
+    Http,
+    Https,
+}
+
+impl HttpScheme {
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpEndpoint {
+    scheme: HttpScheme,
+    host: String,
+    port: u16,
+    host_header: String,
+    path: String,
+    url: String,
+}
+
+fn parse_http_url(url: &str) -> Result<HttpEndpoint, String> {
+    let trimmed = url.trim();
+    if trimmed
+        .chars()
+        .any(|character| matches!(character, '\r' | '\n' | '\0'))
+    {
+        return Err("url 含非法控制字符".to_string());
+    }
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return Err("url 缺少 http:// 或 https:// 前缀".to_string());
+    };
+    let scheme = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" => HttpScheme::Http,
+        "https" => HttpScheme::Https,
+        other => {
+            return Err(format!(
+                "不支持的 url 协议 `{other}`（仅支持 http / https）"
+            ))
+        }
+    };
+    let (authority, raw_path) = match rest.find(['/', '?', '#']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("url 缺少主机名".to_string());
+    }
+    if authority.contains('@') {
+        return Err("url 不支持内嵌用户名或密码".to_string());
+    }
+    let (host, port) = parse_authority(authority, scheme)?;
+    let default_port = scheme.default_port();
+    let host_header = if host.contains(':') {
+        if port == default_port {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let path = if raw_path.is_empty() {
+        "/".to_string()
+    } else {
+        let without_fragment = match raw_path.find('#') {
+            Some(index) => &raw_path[..index],
+            None => raw_path,
+        };
+        if without_fragment.is_empty() {
+            "/".to_string()
+        } else if without_fragment.starts_with('/') {
+            without_fragment.to_string()
+        } else {
+            format!("/{without_fragment}")
+        }
+    };
+    Ok(HttpEndpoint {
+        scheme,
+        host,
+        port,
+        host_header,
+        path,
+        url: trimmed.to_string(),
+    })
+}
+
+fn parse_authority(authority: &str, scheme: HttpScheme) -> Result<(String, u16), String> {
+    let default_port = scheme.default_port();
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err("url 的 IPv6 主机缺少 `]`".to_string());
+        };
+        let host = &rest[..end];
+        if host.is_empty() {
+            return Err("url 缺少主机名".to_string());
+        }
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Ok((host.to_string(), default_port));
+        }
+        let Some(port_text) = after.strip_prefix(':') else {
+            return Err("url 主机后的端口格式错误".to_string());
+        };
+        return Ok((host.to_string(), parse_port(port_text)?));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port_text)) => {
+            if host.is_empty() {
+                return Err("url 缺少主机名".to_string());
+            }
+            if host.contains(':') {
+                return Err("url 的 IPv6 主机需要用 `[]` 包裹".to_string());
+            }
+            Ok((host.to_string(), parse_port(port_text)?))
+        }
+        None => Ok((authority.to_string(), default_port)),
+    }
+}
+
+fn parse_port(text: &str) -> Result<u16, String> {
+    if text.is_empty() {
+        return Err("url 端口为空".to_string());
+    }
+    let port: u16 = text
+        .parse()
+        .map_err(|_| format!("url 端口 `{text}` 不是有效数字"))?;
+    if port == 0 {
+        return Err("url 端口不能为 0".to_string());
+    }
+    Ok(port)
+}
+
+fn valid_header_value(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && !trimmed.contains(['\r', '\n'])).then(|| trimmed.to_string())
+}
+
+fn rpc_request_headers(
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        (
+            "Accept".to_string(),
+            "application/json, text/event-stream".to_string(),
+        ),
+    ];
+    if let Some(session_id) = session_id.and_then(valid_header_value) {
+        headers.push(("Mcp-Session-Id".to_string(), session_id));
+    }
+    if let Some(version) = protocol_version.and_then(valid_header_value) {
+        headers.push(("MCP-Protocol-Version".to_string(), version));
+    }
+    headers
+}
+
+fn build_http_post_request(
+    endpoint: &HttpEndpoint,
+    body: &str,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+) -> String {
+    let mut request = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\n",
+        endpoint.path, endpoint.host_header
+    );
+    for (name, value) in rpc_request_headers(session_id, protocol_version) {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    request.push_str(body);
+    request
+}
+
+/// 解析后的 HTTP 响应。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl HttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        let wanted = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(key, _)| *key == wanted)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
+    if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+        return Some((position, 4));
+    }
+    data.windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|position| (position, 2))
+}
+
+fn find_crlf(data: &[u8]) -> Option<usize> {
+    data.windows(2).position(|window| window == b"\r\n")
+}
+
+fn parse_status_line(line: &str) -> Result<u16, String> {
+    let mut parts = line.split_whitespace();
+    let Some(version) = parts.next() else {
+        return Err("HTTP 响应状态行为空".to_string());
+    };
+    if !version.to_ascii_uppercase().starts_with("HTTP/") {
+        return Err(format!(
+            "HTTP 响应状态行非法：{}",
+            snippet(line, MAX_SNIPPET_CHARS)
+        ));
+    }
+    let Some(code) = parts.next() else {
+        return Err("HTTP 响应缺少状态码".to_string());
+    };
+    code.parse::<u16>()
+        .map_err(|_| format!("HTTP 状态码非法：{code}"))
+}
+
+fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    loop {
+        if body.is_empty() {
+            break;
+        }
+        let Some(line_end) = find_crlf(body) else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&body[..line_end]);
+        let size_text = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| format!("HTTP 分块大小非法：{size_text}"))?;
+        body = &body[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if body.len() < size {
+            output.extend_from_slice(body);
+            break;
+        }
+        output.extend_from_slice(&body[..size]);
+        body = &body[size..];
+        if body.starts_with(b"\r\n") {
+            body = &body[2..];
+        } else if body.is_empty() {
+            break;
+        }
+    }
+    Ok(output)
+}
+
+fn decode_http_body(headers: &[(String, String)], body: &[u8]) -> Result<String, String> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    if let Some(encoding) = header("transfer-encoding") {
+        if encoding.to_ascii_lowercase().contains("chunked") {
+            let decoded = decode_chunked(body)?;
+            return Ok(String::from_utf8_lossy(&decoded).into_owned());
+        }
+    }
+    let slice = if let Some(length_text) = header("content-length") {
+        let length: usize = length_text
+            .trim()
+            .parse()
+            .map_err(|_| format!("HTTP 响应 Content-Length 非法：{length_text}"))?;
+        if body.len() < length {
+            return Err(format!(
+                "HTTP 响应体不完整：期望 {length} 字节，实际 {} 字节",
+                body.len()
+            ));
+        }
+        &body[..length]
+    } else {
+        body
+    };
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let mut rest = raw;
+    loop {
+        let Some((header_end, sep_len)) = find_header_end(rest) else {
+            return Err("HTTP 响应缺少响应头结束标记".to_string());
+        };
+        let head = String::from_utf8_lossy(&rest[..header_end]);
+        let mut lines = head.lines();
+        let Some(status_line) = lines.next() else {
+            return Err("HTTP 响应缺少状态行".to_string());
+        };
+        let status = parse_status_line(status_line)?;
+        if (100..200).contains(&status) {
+            rest = &rest[header_end + sep_len..];
+            if rest.is_empty() {
+                return Err("HTTP 响应只有临时状态码，没有最终响应".to_string());
+            }
+            continue;
+        }
+        let mut headers = Vec::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+        let body_bytes = &rest[header_end + sep_len..];
+        let body = decode_http_body(&headers, body_bytes)?;
+        return Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        });
+    }
+}
+
+fn parse_sse_messages(body: &str) -> Vec<String> {
+    let mut messages = Vec::new();
+    let mut current = String::new();
+    for line in body.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !current.is_empty() {
+                messages.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(data);
+        }
+    }
+    if !current.is_empty() {
+        messages.push(current);
+    }
+    messages
+}
+
+fn parse_sse_reply(body: &str, expected_id: i64) -> Result<Option<RpcReply>, String> {
+    for message in parse_sse_messages(body) {
+        match parse_rpc_response(&message, expected_id) {
+            Ok(Some(reply)) => return Ok(Some(reply)),
+            Ok(None) | Err(_) => {
+                // 有些服务器省略事件间的空行，或把多条 JSON 放在同一事件里，逐行再试。
+                for line in message.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(Some(reply)) = parse_rpc_response(line, expected_id) {
+                        return Ok(Some(reply));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn chunked_is_finished(body: &[u8]) -> bool {
+    body.ends_with(b"0\r\n\r\n")
+}
+
+fn response_is_complete(buf: &[u8], expected_id: Option<i64>) -> bool {
+    let Some((header_end, sep_len)) = find_header_end(buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.lines();
+    let Some(status_line) = lines.next() else {
+        return false;
+    };
+    let Ok(status) = parse_status_line(status_line) else {
+        return false;
+    };
+    if (100..200).contains(&status) {
+        let rest = &buf[header_end + sep_len..];
+        return !rest.is_empty() && response_is_complete(rest, expected_id);
+    }
+    if status == 204 || status == 304 {
+        return true;
+    }
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut event_stream = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "content-length" => content_length = value.parse().ok(),
+            "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => {
+                chunked = true;
+            }
+            "content-type" if value.to_ascii_lowercase().contains("text/event-stream") => {
+                event_stream = true;
+            }
+            _ => {}
+        }
+    }
+    let body = &buf[header_end + sep_len..];
+    if let Some(length) = content_length {
+        return body.len() >= length;
+    }
+    if event_stream {
+        return match expected_id {
+            Some(id) => {
+                let text = String::from_utf8_lossy(body);
+                matches!(parse_sse_reply(&text, id), Ok(Some(_)))
+            }
+            None => true,
+        };
+    }
+    if chunked {
+        if let Some(id) = expected_id {
+            let text = String::from_utf8_lossy(body);
+            if matches!(parse_sse_reply(&text, id), Ok(Some(_))) {
+                return true;
+            }
+        }
+        return chunked_is_finished(body);
+    }
+    expected_id.is_none()
+}
+
+fn extract_http_reply(
+    response: &HttpResponse,
+    expected_id: i64,
+    step: &str,
+) -> Result<RpcReply, ProbeFailure> {
+    if !(200..300).contains(&response.status) {
+        let preview = snippet(response.body.trim(), 160);
+        let suffix = if preview.is_empty() {
+            String::new()
+        } else {
+            format!("：{preview}")
+        };
+        return Err(ProbeFailure::failed(format!(
+            "{step} 被服务器拒绝：HTTP {}{suffix}",
+            response.status
+        )));
+    }
+    let event_stream = response
+        .header("content-type")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+    if event_stream {
+        return match parse_sse_reply(&response.body, expected_id) {
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => Err(ProbeFailure::failed(format!(
+                "SSE 响应中未找到 {step} 的 JSON-RPC 结果"
+            ))),
+            Err(error) => Err(ProbeFailure::failed(format!(
+                "{step} 的 SSE 响应解析失败：{error}"
+            ))),
+        };
+    }
+    let body = response.body.trim();
+    if body.is_empty() {
+        return Err(ProbeFailure::failed(format!(
+            "服务器对 {step} 返回了空响应（HTTP {}）",
+            response.status
+        )));
+    }
+    match parse_rpc_response(body, expected_id) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err(ProbeFailure::failed(format!(
+            "{step} 响应缺少匹配的 JSON-RPC 结果（期望 id {expected_id}）"
+        ))),
+        Err(error) => Err(ProbeFailure::failed(format!(
+            "{step} 响应解析失败：{error}"
+        ))),
+    }
+}
+
+fn http_post_tcp(
+    endpoint: &HttpEndpoint,
+    body: &str,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+    deadline: &Deadline,
+    expected_id: Option<i64>,
+) -> Result<HttpResponse, ProbeFailure> {
+    if deadline.remaining().is_zero() {
+        return Err(ProbeFailure::failed(format!(
+            "连接 {} 超时（{}）",
+            endpoint.host_header,
+            format_duration(deadline.timeout)
+        )));
+    }
+    let addrs = (endpoint.host.as_str(), endpoint.port)
+        .to_socket_addrs()
+        .map_err(|error| {
+            ProbeFailure::failed(format!("无法解析主机 {}：{error}", endpoint.host))
+        })?;
+    let mut stream: Option<TcpStream> = None;
+    let mut last_error = String::new();
+    for addr in addrs {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    let Some(mut stream) = stream else {
+        if deadline.remaining().is_zero() {
+            return Err(ProbeFailure::failed(format!(
+                "连接 {} 超时（{}）",
+                endpoint.host_header,
+                format_duration(deadline.timeout)
+            )));
+        }
+        let reason = if last_error.is_empty() {
+            "连接失败".to_string()
+        } else {
+            last_error
+        };
+        return Err(ProbeFailure::failed(format!(
+            "无法连接 {}：{reason}",
+            endpoint.host_header
+        )));
+    };
+    let request = build_http_post_request(endpoint, body, session_id, protocol_version);
+    let write_timeout = deadline.remaining().max(Duration::from_millis(1));
+    let _ = stream.set_write_timeout(Some(write_timeout));
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|error| ProbeFailure::failed(format!("发送 HTTP 请求失败：{error}")))?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if buffer.len() > MAX_RESPONSE_BYTES {
+                    return Err(ProbeFailure::failed(format!(
+                        "HTTP 响应超过 {MAX_RESPONSE_BYTES} 字节上限"
+                    )));
+                }
+                if response_is_complete(&buffer, expected_id) {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(error) => {
+                if buffer.is_empty() {
+                    return Err(ProbeFailure::failed(format!("读取 HTTP 响应失败：{error}")));
+                }
+                break;
+            }
+        }
+    }
+    if buffer.is_empty() {
+        if deadline.remaining().is_zero() {
+            return Err(ProbeFailure::failed(format!(
+                "等待 HTTP 响应超时（{}）",
+                format_duration(deadline.timeout)
+            )));
+        }
+        return Err(ProbeFailure::failed("服务器没有返回任何 HTTP 响应"));
+    }
+    parse_http_response(&buffer)
+        .map_err(|error| ProbeFailure::failed(format!("解析 HTTP 响应失败：{error}")))
+}
+
+fn curl_seconds(remaining: Duration) -> u64 {
+    let ceil_seconds = remaining.as_millis().div_ceil(1000).max(1);
+    u64::try_from(ceil_seconds).unwrap_or(u64::MAX)
+}
+
+fn http_post_curl(
+    endpoint: &HttpEndpoint,
+    body: &str,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+    deadline: &Deadline,
+) -> Result<HttpResponse, ProbeFailure> {
+    let remaining = deadline.remaining();
+    if remaining.is_zero() {
+        return Err(ProbeFailure::failed(format!(
+            "等待 HTTPS 响应超时（{}）",
+            format_duration(deadline.timeout)
+        )));
+    }
+    let mut command = Command::new("curl");
+    command
+        .arg("-sS")
+        .arg("-i")
+        .arg("-N")
+        .arg("--max-time")
+        .arg(curl_seconds(remaining).to_string())
+        .arg("-X")
+        .arg("POST");
+    for (name, value) in rpc_request_headers(session_id, protocol_version) {
+        command.arg("-H").arg(format!("{name}: {value}"));
+    }
+    command
+        .arg("-H")
+        .arg("Connection: close")
+        .arg("--data-binary")
+        .arg("@-")
+        .arg(&endpoint.url);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_process_group(&mut command);
+    let child = command
+        .spawn()
+        .map_err(|error| ProbeFailure::failed(format!("无法启动 curl 发起 https 请求：{error}")))?;
+    let mut guard = ChildGuard::new(child);
+    let streams = guard.child.as_mut().and_then(|child| {
+        Some((
+            child.stdin.take()?,
+            child.stdout.take()?,
+            child.stderr.take()?,
+        ))
+    });
+    let Some((mut stdin, stdout, stderr)) = streams else {
+        return Err(ProbeFailure::failed("无法获取 curl 的标准输入输出管道"));
+    };
+    let write_result = stdin.write_all(body.as_bytes()).and_then(|_| stdin.flush());
+    drop(stdin);
+    let stdout_rx = spawn_raw_reader(stdout, MAX_RESPONSE_BYTES);
+    let stderr_rx = spawn_raw_reader(stderr, MAX_STDERR_BYTES);
+    let mut timed_out = false;
+    loop {
+        if guard.try_wait().is_some() {
+            break;
+        }
+        if deadline.remaining().is_zero() {
+            guard.terminate();
+            timed_out = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let stdout_bytes = match stdout_rx.recv_timeout(Duration::from_millis(300)) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            guard.terminate();
+            stdout_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_default()
+        }
+    };
+    let stderr_bytes = stderr_rx
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
+    guard.terminate();
+    if stdout_bytes.is_empty() {
+        if let Err(error) = write_result {
+            return Err(ProbeFailure::failed(format!(
+                "向 curl 写入请求体失败：{error}"
+            )));
+        }
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let reason = if timed_out || deadline.remaining().is_zero() {
+            format!(
+                "等待 HTTPS 响应超时（{}）",
+                format_duration(deadline.timeout)
+            )
+        } else if stderr_text.trim().is_empty() {
+            "服务器没有返回任何 HTTP 响应".to_string()
+        } else {
+            format!("curl 请求失败：{}", snippet(stderr_text.trim(), 240))
+        };
+        return Err(ProbeFailure::failed(reason));
+    }
+    parse_http_response(&stdout_bytes)
+        .map_err(|error| ProbeFailure::failed(format!("解析 HTTPS 响应失败：{error}")))
+}
+
+fn http_post(
+    endpoint: &HttpEndpoint,
+    body: &str,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+    deadline: &Deadline,
+    expected_id: Option<i64>,
+) -> Result<HttpResponse, ProbeFailure> {
+    match endpoint.scheme {
+        HttpScheme::Http => http_post_tcp(
+            endpoint,
+            body,
+            session_id,
+            protocol_version,
+            deadline,
+            expected_id,
+        ),
+        HttpScheme::Https => http_post_curl(endpoint, body, session_id, protocol_version, deadline),
+    }
+}
+
+fn probe_http(server: &McpServerSettings, timeout: Duration) -> Result<ProbeData, ProbeFailure> {
+    let deadline = Deadline::new(timeout);
+    let endpoint = parse_http_url(&server.url).map_err(ProbeFailure::Failed)?;
+
+    let init_body = initialize_request(1).to_string();
+    let init_response = http_post(&endpoint, &init_body, None, None, &deadline, Some(1))?;
+    let session_id = init_response
+        .header("mcp-session-id")
+        .and_then(valid_header_value);
+    let init_reply = extract_http_reply(&init_response, 1, "initialize")?;
+    let identity = parse_initialize_reply(&init_reply).map_err(ProbeFailure::Failed)?;
+    let protocol_version = identity.protocol_version.clone();
+
+    let notification_body = initialized_notification().to_string();
+    let notification_response = http_post(
+        &endpoint,
+        &notification_body,
+        session_id.as_deref(),
+        protocol_version.as_deref(),
+        &deadline,
+        None,
+    )?;
+    if !(200..300).contains(&notification_response.status) {
+        return Err(ProbeFailure::failed(format!(
+            "服务器拒绝了 notifications/initialized：HTTP {}",
+            notification_response.status
+        )));
+    }
+
+    let mut tools = Vec::new();
+    let mut total_tools = 0usize;
+    let mut tools_truncated = false;
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let request_id = 1 + i64::try_from(pages).unwrap_or(i64::MAX - 1);
+        let request_body = tools_list_request(request_id, cursor.as_deref()).to_string();
+        let response = http_post(
+            &endpoint,
+            &request_body,
+            session_id.as_deref(),
+            protocol_version.as_deref(),
+            &deadline,
+            Some(request_id),
+        )?;
+        let reply = extract_http_reply(&response, request_id, "tools/list")?;
+        let page = parse_tools_page(&reply, MAX_PROBE_TOOLS.saturating_sub(tools.len()))
+            .map_err(ProbeFailure::Failed)?;
+        total_tools = total_tools.saturating_add(page.listed);
+        tools.extend(page.tools);
+        tools_truncated |= page.truncated;
+        match page.next_cursor {
+            Some(next) if pages < MAX_TOOL_PAGES && tools.len() < MAX_PROBE_TOOLS => {
+                cursor = Some(next);
+            }
+            Some(_) => {
+                tools_truncated = true;
+                break;
+            }
+            None => break,
+        }
+    }
+    Ok(ProbeData {
+        identity,
+        tools,
+        total_tools,
+        tools_truncated,
+    })
+}
+
+// ── 小工具 ───────────────────────────────────────────────────────────────
+
+fn snippet(text: &str, max_chars: usize) -> String {
+    let single_line = text
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let trimmed = single_line.trim();
+    truncate_chars(trimmed, max_chars)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+// ── 界面共享的探测状态 ───────────────────────────────────────────────────
+
+/// 单个服务器的探测状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpProbeState {
+    /// 正在后台探测。
+    Running,
+    /// 探测已结束。
+    Finished(ProbeReport),
+}
+
+/// 探测状态中心：由壳层持有（`ShellView::mcp_probe_hub`），页面通过它
+/// 发起后台探测并读取每个服务器的最新状态，切换设置子页后结果仍然保留。
+pub struct McpProbeHub {
+    states: HashMap<String, McpProbeState>,
+    sequences: HashMap<String, u64>,
+}
+
+impl McpProbeHub {
+    /// 构造空的状态中心。
+    pub fn new() -> Self {
+        Self {
+            states: HashMap::new(),
+            sequences: HashMap::new(),
+        }
+    }
+
+    /// 读取指定服务器 id 的探测状态。
+    pub fn state(&self, id: &str) -> Option<&McpProbeState> {
+        self.states.get(id)
+    }
+
+    /// 指定服务器是否正在探测。
+    pub fn is_running(&self, id: &str) -> bool {
+        matches!(self.states.get(id), Some(McpProbeState::Running))
+    }
+
+    /// 在后台发起一次探测；同一 id 的旧任务结果会被代次丢弃。
+    pub fn start(&mut self, server: McpServerSettings, timeout: Duration, cx: &mut Context<Self>) {
+        let id = server.id.clone();
+        let sequence = {
+            let entry = self.sequences.entry(id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        self.states.insert(id.clone(), McpProbeState::Running);
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { probe_server(&server, timeout) })
+                .await;
+            let _ = this.update(cx, |hub, cx| hub.finish(&id, sequence, report, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish(&mut self, id: &str, sequence: u64, report: ProbeReport, cx: &mut Context<Self>) {
+        if self.sequences.get(id).copied() != Some(sequence) {
+            return;
+        }
+        self.states
+            .insert(id.to_string(), McpProbeState::Finished(report));
+        cx.notify();
+    }
+
+    /// 清掉指定服务器的状态（配置变更或删除后旧结果不再可信）。
+    pub fn clear(&mut self, id: &str) {
+        if let Some(entry) = self.sequences.get_mut(id) {
+            *entry = entry.wrapping_add(1);
+        }
+        self.states.remove(id);
+    }
+}
+
+impl Default for McpProbeHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    // 逐个导入被测项：`use super::*` 会把父模块的 `use gpui_kit::*` 带进来，
+    // 让 `#[test]` 解析到 GPUI 的 `test` 属性宏上。
+    use super::{
+        build_http_post_request, encode_jsonrpc_line, find_header_end, initialize_request,
+        initialized_notification, parse_http_response, parse_http_url, parse_initialize_reply,
+        parse_rpc_response, parse_sse_messages, parse_sse_reply, parse_tools_page, probe_server,
+        tools_list_request, HttpScheme, ProbeReport, ProbeStatus, ProbeTool, RpcReply,
+        ServerIdentity, MAX_PROBE_TOOLS, MAX_TOOL_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS,
+        PROTOCOL_VERSION,
+    };
+    use melody_core::config::{McpServerSettings, McpServerTransport};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    fn stdio_server(command: &str, args: &[&str], env: &[(&str, &str)]) -> McpServerSettings {
+        McpServerSettings {
+            id: "mcp-1".to_string(),
+            name: "Test".to_string(),
+            transport: McpServerTransport::Stdio,
+            command: command.to_string(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            env: env
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+            url: String::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn initialize_request_has_expected_shape() {
+        let request = initialize_request(7);
+        assert_eq!(request["jsonrpc"], "2.0");
+        assert_eq!(request["id"], 7);
+        assert_eq!(request["method"], "initialize");
+        assert_eq!(request["params"]["protocolVersion"], PROTOCOL_VERSION);
+        assert!(request["params"]["capabilities"].is_object());
+        assert_eq!(request["params"]["clientInfo"]["name"], "melody-alpha");
+        assert!(request["params"]["clientInfo"]["version"].is_string());
+
+        let notification = initialized_notification();
+        assert_eq!(notification["jsonrpc"], "2.0");
+        assert_eq!(notification["method"], "notifications/initialized");
+        assert!(notification.get("id").is_none());
+
+        let page = tools_list_request(2, Some("cursor-1"));
+        assert_eq!(page["method"], "tools/list");
+        assert_eq!(page["id"], 2);
+        assert_eq!(page["params"]["cursor"], "cursor-1");
+        let first = tools_list_request(2, None);
+        assert_eq!(first["params"], json!({}));
+    }
+
+    #[test]
+    fn jsonrpc_line_is_compact_newline_terminated() {
+        let line = encode_jsonrpc_line(&initialize_request(1));
+        assert!(line.ends_with('\n'));
+        assert!(!line.trim_end().contains("\n  "));
+        assert!(serde_json::from_str::<Value>(line.trim()).is_ok());
+    }
+
+    #[test]
+    fn rpc_response_parsing_matches_ids_and_reports_errors() {
+        let result = parse_rpc_response(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, RpcReply::Result(json!({"ok": true})));
+
+        let error = parse_rpc_response(
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}"#,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            error,
+            RpcReply::Error {
+                code: -32601,
+                message: "Method not found".to_string()
+            }
+        );
+
+        // 字符串 id 也接受。
+        let string_id = parse_rpc_response(r#"{"jsonrpc":"2.0","id":"3","result":{}}"#, 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(string_id, RpcReply::Result(json!({})));
+
+        // 通知 / 其他 id 的响应 / 空行一律忽略。
+        assert_eq!(
+            parse_rpc_response(r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#, 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_rpc_response(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#, 1).unwrap(),
+            None
+        );
+        assert_eq!(parse_rpc_response("   \n", 1).unwrap(), None);
+
+        // 批量响应里找匹配 id。
+        let batch = parse_rpc_response(
+            r#"[{"jsonrpc":"2.0","id":1,"result":{"a":1}},{"jsonrpc":"2.0","id":2,"result":{"b":2}}]"#,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(batch, RpcReply::Result(json!({"b": 2})));
+
+        let malformed = parse_rpc_response("not json", 1).unwrap_err();
+        assert!(malformed.contains("不是合法 JSON"), "{malformed}");
+    }
+
+    #[test]
+    fn initialize_reply_extracts_server_identity_and_errors() {
+        let reply = RpcReply::Result(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "filesystem", "version": "1.2.3"}
+        }));
+        let identity = parse_initialize_reply(&reply).unwrap();
+        assert_eq!(identity.name.as_deref(), Some("filesystem"));
+        assert_eq!(identity.version.as_deref(), Some("1.2.3"));
+        assert_eq!(identity.protocol_version.as_deref(), Some("2024-11-05"));
+
+        let bare = parse_initialize_reply(&RpcReply::Result(json!({}))).unwrap();
+        assert_eq!(bare, ServerIdentity::default());
+
+        let rejected = parse_initialize_reply(&RpcReply::Error {
+            code: -32600,
+            message: "bad request".to_string(),
+        })
+        .unwrap_err();
+        assert!(rejected.contains("initialize"), "{rejected}");
+        assert!(rejected.contains("-32600"), "{rejected}");
+
+        let not_object = parse_initialize_reply(&RpcReply::Result(json!("oops"))).unwrap_err();
+        assert!(not_object.contains("result"), "{not_object}");
+    }
+
+    #[test]
+    fn tools_reply_maps_and_caps_tools() {
+        let reply = RpcReply::Result(json!({
+            "tools": [
+                {"name": "read_file", "description": "读取\n文件   内容"},
+                {"name": "write_file"},
+                {"description": "缺少名称"},
+                {"name": "   "},
+            ],
+            "nextCursor": "page-2"
+        }));
+        let page = parse_tools_page(&reply, 10).unwrap();
+        assert_eq!(page.listed, 2);
+        assert_eq!(
+            page.tools,
+            vec![
+                ProbeTool {
+                    name: "read_file".to_string(),
+                    description: "读取 文件 内容".to_string(),
+                },
+                ProbeTool {
+                    name: "write_file".to_string(),
+                    description: String::new(),
+                },
+            ]
+        );
+        assert_eq!(page.next_cursor.as_deref(), Some("page-2"));
+        assert!(!page.truncated);
+
+        // 数量上限触发截断，但 listed 仍反映服务器声明总数。
+        let many = RpcReply::Result(json!({
+            "tools": (0..MAX_PROBE_TOOLS + 5)
+                .map(|index| json!({"name": format!("tool-{index}"), "description": "d"}))
+                .collect::<Vec<_>>()
+        }));
+        let capped = parse_tools_page(&many, MAX_PROBE_TOOLS).unwrap();
+        assert_eq!(capped.tools.len(), MAX_PROBE_TOOLS);
+        assert_eq!(capped.listed, MAX_PROBE_TOOLS + 5);
+        assert!(capped.truncated);
+
+        // 名称 / 描述分别截断。
+        let long = RpcReply::Result(json!({
+            "tools": [{
+                "name": "n".repeat(MAX_TOOL_NAME_CHARS + 10),
+                "description": "描".repeat(MAX_TOOL_DESCRIPTION_CHARS + 10)
+            }]
+        }));
+        let clipped = parse_tools_page(&long, 10).unwrap();
+        assert!(clipped.truncated);
+        assert_eq!(clipped.tools[0].name.chars().count(), MAX_TOOL_NAME_CHARS);
+        assert!(clipped.tools[0].name.ends_with('…'));
+        assert_eq!(
+            clipped.tools[0].description.chars().count(),
+            MAX_TOOL_DESCRIPTION_CHARS
+        );
+
+        // 缺少 tools 视为空列表；非数组报错；错误响应报错。
+        let empty = parse_tools_page(&RpcReply::Result(json!({})), 10).unwrap();
+        assert_eq!(empty.listed, 0);
+        assert!(empty.tools.is_empty());
+        let bad_shape =
+            parse_tools_page(&RpcReply::Result(json!({"tools": "nope"})), 10).unwrap_err();
+        assert!(bad_shape.contains("不是数组"), "{bad_shape}");
+        let error_reply = parse_tools_page(
+            &RpcReply::Error {
+                code: -32601,
+                message: "nope".to_string(),
+            },
+            10,
+        )
+        .unwrap_err();
+        assert!(error_reply.contains("tools/list"), "{error_reply}");
+        assert!(error_reply.contains("-32601"), "{error_reply}");
+    }
+
+    #[test]
+    fn http_url_parsing_handles_defaults_paths_ports_and_errors() {
+        let http = parse_http_url("http://example.com/mcp?v=1").unwrap();
+        assert_eq!(http.scheme, HttpScheme::Http);
+        assert_eq!(http.host, "example.com");
+        assert_eq!(http.port, 80);
+        assert_eq!(http.host_header, "example.com");
+        assert_eq!(http.path, "/mcp?v=1");
+
+        let https = parse_http_url("HTTPS://Example.com:8443").unwrap();
+        assert_eq!(https.scheme, HttpScheme::Https);
+        assert_eq!(https.port, 8443);
+        assert_eq!(https.host_header, "Example.com:8443");
+        assert_eq!(https.path, "/");
+
+        let ipv6 = parse_http_url("http://[::1]:9000/rpc#frag").unwrap();
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.port, 9000);
+        assert_eq!(ipv6.host_header, "[::1]:9000");
+        assert_eq!(ipv6.path, "/rpc");
+
+        let default_https = parse_http_url("https://host/path#ignored").unwrap();
+        assert_eq!(default_https.port, 443);
+        assert_eq!(default_https.host_header, "host");
+        assert_eq!(default_https.path, "/path");
+
+        assert!(parse_http_url("ftp://example.com")
+            .unwrap_err()
+            .contains("协议"));
+        assert!(parse_http_url("example.com/mcp")
+            .unwrap_err()
+            .contains("http"));
+        assert!(parse_http_url("http://").unwrap_err().contains("主机名"));
+        assert!(parse_http_url("http://user:pass@example.com")
+            .unwrap_err()
+            .contains("用户名"));
+        assert!(parse_http_url("http://example.com:0")
+            .unwrap_err()
+            .contains("端口"));
+        assert!(parse_http_url("http://example.com:abc")
+            .unwrap_err()
+            .contains("端口"));
+        assert!(parse_http_url("http://example.com\r\nX: 1")
+            .unwrap_err()
+            .contains("控制字符"));
+        assert!(parse_http_url("http://::1/mcp")
+            .unwrap_err()
+            .contains("IPv6"));
+    }
+
+    #[test]
+    fn http_request_building_includes_headers_and_body() {
+        let endpoint = parse_http_url("http://127.0.0.1:8080/mcp").unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1}"#;
+        let request =
+            build_http_post_request(&endpoint, body, Some("session-1"), Some(PROTOCOL_VERSION));
+        assert!(request.starts_with("POST /mcp HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains("Host: 127.0.0.1:8080\r\n"));
+        assert!(request.contains("Content-Type: application/json\r\n"));
+        assert!(request.contains("Mcp-Session-Id: session-1\r\n"));
+        assert!(request.contains("MCP-Protocol-Version: 2024-11-05\r\n"));
+        assert!(request.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(request.ends_with(&format!("\r\n\r\n{body}")));
+
+        // 带换行的 session id 不能注入额外请求头。
+        let sanitized = build_http_post_request(&endpoint, body, Some("bad\r\nX-Evil: 1"), None);
+        assert!(!sanitized.contains("X-Evil"), "{sanitized}");
+    }
+
+    #[test]
+    fn http_response_parsing_handles_content_length_chunked_and_interim() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: abc\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let response = parse_http_response(raw).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("mcp-session-id"), Some("abc"));
+        assert_eq!(response.header("Content-Type"), Some("application/json"));
+        assert_eq!(response.body, r#"{"ok":true}"#);
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n";
+        let response = parse_http_response(chunked).unwrap();
+        assert_eq!(response.body, r#"{"a":1}"#);
+
+        let interim =
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let response = parse_http_response(interim).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "{}");
+
+        let incomplete = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}";
+        assert!(parse_http_response(incomplete)
+            .unwrap_err()
+            .contains("不完整"));
+        assert!(parse_http_response(b"garbage")
+            .unwrap_err()
+            .contains("响应头"));
+    }
+
+    #[test]
+    fn sse_messages_and_replies_are_parsed() {
+        let body =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
+        let messages = parse_sse_messages(body);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("\"id\":2"));
+        let reply = parse_sse_reply(body, 2).unwrap().unwrap();
+        assert_eq!(reply, RpcReply::Result(json!({"tools": []})));
+
+        // 缺少空行分隔时退化为逐行解析。
+        let packed = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n";
+        let reply = parse_sse_reply(packed, 2).unwrap().unwrap();
+        assert_eq!(reply, RpcReply::Result(json!({"ok": true})));
+
+        assert!(parse_sse_reply("data: not-json\n\n", 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn sse_probe_reports_unsupported_honestly() {
+        let server = McpServerSettings {
+            id: "mcp-sse".to_string(),
+            name: "Old SSE".to_string(),
+            transport: McpServerTransport::Sse,
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: "https://example.com/sse".to_string(),
+            enabled: true,
+        };
+        let report = probe_server(&server, Duration::from_millis(50));
+        assert_eq!(report.status, ProbeStatus::Unsupported);
+        assert!(!report.is_connected());
+        assert!(report.tools.is_empty());
+        let error = report.error.as_deref().unwrap();
+        assert!(error.contains("暂不支持"), "{error}");
+        assert!(error.contains("SSE"), "{error}");
+        assert_eq!(report.status_text(), error);
+    }
+
+    #[test]
+    fn status_text_summarizes_connected_and_failed_reports() {
+        let connected = ProbeReport {
+            status: ProbeStatus::Connected,
+            server_name: Some("filesystem".to_string()),
+            server_version: Some("1.2.0".to_string()),
+            protocol_version: Some(PROTOCOL_VERSION.to_string()),
+            tools: vec![ProbeTool {
+                name: "read".to_string(),
+                description: String::new(),
+            }],
+            total_tools: 1,
+            tools_truncated: false,
+            error: None,
+            elapsed_ms: 12,
+        };
+        assert_eq!(
+            connected.status_text(),
+            "连接成功 · filesystem 1.2.0 · 发现 1 个工具"
+        );
+
+        let truncated = ProbeReport {
+            total_tools: 500,
+            tools_truncated: true,
+            ..connected.clone()
+        };
+        assert!(truncated.status_text().contains("仅展示前 1 个"));
+
+        let failed = ProbeReport {
+            status: ProbeStatus::Failed,
+            error: Some("无法启动命令".to_string()),
+            ..connected
+        };
+        assert_eq!(failed.status_text(), "连接失败：无法启动命令");
+        assert!(!failed.is_connected());
+    }
+
+    #[test]
+    fn invalid_server_settings_fail_before_spawning() {
+        let server = McpServerSettings {
+            id: "mcp-bad".to_string(),
+            name: String::new(),
+            transport: McpServerTransport::Stdio,
+            command: "true".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: String::new(),
+            enabled: true,
+        };
+        let report = probe_server(&server, Duration::from_millis(100));
+        assert_eq!(report.status, ProbeStatus::Failed);
+        assert!(report.status_text().contains("名称不能为空"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_probe_handshakes_and_lists_tools() {
+        let script = r#"
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"%s","version":"0.1.0"}}}\n' "$MCP_TEST_NAME"
+printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/message","params":{}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","description":"读取文件"},{"name":"write_file","description":"写入文件"}]}}'
+cat >/dev/null
+"#;
+        let server = stdio_server("sh", &["-c", script], &[("MCP_TEST_NAME", "demo-server")]);
+        let report = probe_server(&server, Duration::from_secs(5));
+        assert_eq!(report.status, ProbeStatus::Connected, "{report:?}");
+        assert_eq!(report.server_name.as_deref(), Some("demo-server"));
+        assert_eq!(report.server_version.as_deref(), Some("0.1.0"));
+        assert_eq!(report.protocol_version.as_deref(), Some(PROTOCOL_VERSION));
+        assert_eq!(report.total_tools, 2);
+        assert!(!report.tools_truncated);
+        assert_eq!(report.tools[0].name, "read_file");
+        assert_eq!(report.tools[0].description, "读取文件");
+        assert_eq!(report.tools[1].name, "write_file");
+        assert_eq!(
+            report.status_text(),
+            "连接成功 · demo-server 0.1.0 · 发现 2 个工具"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_probe_reports_rpc_errors_and_bad_shapes() {
+        let error_script = r#"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"srv","version":"1"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"tools disabled"}}'
+cat >/dev/null
+"#;
+        let report = probe_server(
+            &stdio_server("sh", &["-c", error_script], &[]),
+            Duration::from_secs(5),
+        );
+        assert_eq!(report.status, ProbeStatus::Failed);
+        let text = report.status_text();
+        assert!(text.contains("tools/list"), "{text}");
+        assert!(text.contains("tools disabled"), "{text}");
+
+        let garbage_script = r#"
+printf '%s\n' 'not-json'
+cat >/dev/null
+"#;
+        let report = probe_server(
+            &stdio_server("sh", &["-c", garbage_script], &[]),
+            Duration::from_secs(5),
+        );
+        assert_eq!(report.status, ProbeStatus::Failed);
+        assert!(report.status_text().contains("不是合法 JSON"), "{report:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_probe_times_out_and_kills_the_child() {
+        let started = Instant::now();
+        let report = probe_server(
+            &stdio_server("sh", &["-c", "cat >/dev/null"], &[]),
+            Duration::from_millis(250),
+        );
+        assert_eq!(report.status, ProbeStatus::Failed);
+        let text = report.status_text();
+        assert!(text.contains("超时"), "{text}");
+        assert!(text.contains("initialize"), "{text}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "超时后应尽快返回，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn stdio_probe_reports_spawn_and_early_exit_failures() {
+        let missing = probe_server(
+            &stdio_server("melody-definitely-missing-command-xyz", &[], &[]),
+            Duration::from_millis(300),
+        );
+        assert_eq!(missing.status, ProbeStatus::Failed);
+        assert!(
+            missing.status_text().contains("无法启动命令"),
+            "{missing:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let early_exit = probe_server(
+                &stdio_server("sh", &["-c", "echo boom >&2; exit 3"], &[]),
+                Duration::from_secs(2),
+            );
+            assert_eq!(early_exit.status, ProbeStatus::Failed);
+            let text = early_exit.status_text();
+            assert!(
+                text.contains("关闭了输出") || text.contains("超时"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_probe_handshakes_against_a_local_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut handled = 0usize;
+            let mut saw_session_header = false;
+            while handled < 3 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_length = 0usize;
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(count) => {
+                                    buffer.extend_from_slice(&chunk[..count]);
+                                    if header_end.is_none() {
+                                        if let Some((end, sep)) = find_header_end(&buffer) {
+                                            header_end = Some((end, sep));
+                                            let head = String::from_utf8_lossy(&buffer[..end]);
+                                            for line in head.lines() {
+                                                if let Some((name, value)) = line.split_once(':') {
+                                                    if name
+                                                        .trim()
+                                                        .eq_ignore_ascii_case("content-length")
+                                                    {
+                                                        content_length =
+                                                            value.trim().parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some((end, sep)) = header_end {
+                                        if buffer.len() >= end + sep + content_length {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let (end, sep) = header_end.unwrap();
+                        let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+                        if head.to_ascii_lowercase().contains("mcp-session-id: sess-1") {
+                            saw_session_header = true;
+                        }
+                        let body = String::from_utf8_lossy(&buffer[end + sep..])
+                            .trim()
+                            .to_string();
+                        let (response_body, extra_headers) = if body.contains("\"initialize\"") {
+                            let json = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"http-demo","version":"2.0"}}}"#;
+                            (json.to_string(), "Mcp-Session-Id: sess-1\r\n")
+                        } else if body.contains("\"tools/list\"") {
+                            let json = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping 工具"}]}}"#;
+                            (json.to_string(), "Mcp-Session-Id: sess-1\r\n")
+                        } else {
+                            (String::new(), "Mcp-Session-Id: sess-1\r\n")
+                        };
+                        let status = if body.contains("notifications/initialized") {
+                            "202 Accepted"
+                        } else {
+                            "200 OK"
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                            response_body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        handled += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            saw_session_header
+        });
+        let server_settings = McpServerSettings {
+            id: "mcp-http".to_string(),
+            name: "HTTP".to_string(),
+            transport: McpServerTransport::Http,
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: format!("http://{addr}/mcp"),
+            enabled: true,
+        };
+        let report = probe_server(&server_settings, Duration::from_secs(5));
+        assert_eq!(report.status, ProbeStatus::Connected, "{report:?}");
+        assert_eq!(report.server_name.as_deref(), Some("http-demo"));
+        assert_eq!(report.server_version.as_deref(), Some("2.0"));
+        assert_eq!(report.total_tools, 1);
+        assert_eq!(report.tools[0].name, "ping");
+        assert_eq!(report.tools[0].description, "Ping 工具");
+        assert!(server.join().unwrap(), "后续请求应回带 Mcp-Session-Id");
+    }
+}

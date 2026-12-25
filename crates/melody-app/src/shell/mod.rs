@@ -48,6 +48,7 @@ use crate::command_palette::{
     CommandCategory, CommandId, CommandItem, CommandPalette, CommandRunner, PaletteDismissed,
     PluginCommandSource,
 };
+use crate::mcp_probe::McpProbeHub;
 use crate::motion::{
     animated_enter, presence_offset, presence_opacity, transition_id, InterruptibleTransition,
     PresenceTransition, DURATION_SPATIAL, DURATION_STANDARD,
@@ -429,6 +430,8 @@ pub struct ShellView {
     split_extent: Rc<Cell<f32>>,
     /// 进程级 MCP 桥；退出时关闭监听。
     mcp_bridge: Option<Arc<McpBridge>>,
+    /// MCP Server 连接测试的状态中心（由设置页的「MCP 服务器」子页共享）。
+    mcp_probe_hub: Entity<McpProbeHub>,
     /// 工作台侧栏：渲染进壳层毛玻璃槽位，与主卡片共享同一份工作台状态。
     workbench_sidebar: Entity<WorkbenchSidebar>,
     /// 侧栏宽度的可打断插值（`0 ↔ sidebar_width`）。
@@ -556,6 +559,7 @@ impl ShellView {
             let state = app_state.read(cx);
             (state.sidebar_collapsed(), state.sidebar_width())
         };
+        let mcp_probe_hub = cx.new(|_| McpProbeHub::new());
         let sidebar_motion = InterruptibleTransition::new(
             if initial_collapsed {
                 0.0
@@ -844,6 +848,7 @@ impl ShellView {
             workbench_sidebar,
             plugin_center,
             mcp_bridge,
+            mcp_probe_hub,
             plugin_pages: HashMap::new(),
             plugin_sidebars: HashMap::new(),
             last_sidebar_plugin: None,
@@ -904,6 +909,11 @@ impl ShellView {
         });
         shell.refresh_overview_if_visible(cx);
         shell
+    }
+
+    /// 供设置页「MCP 服务器」子页读取 / 发起连接测试的状态中心。
+    pub fn mcp_probe_hub(&self) -> Entity<McpProbeHub> {
+        self.mcp_probe_hub.clone()
     }
 
     /// 供 `main.rs` 在窗口创建后聚焦壳层。
