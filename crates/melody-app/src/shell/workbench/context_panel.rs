@@ -7,7 +7,10 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    ffi::OsString,
     path::{Path, PathBuf},
+    process::Command,
+    time::UNIX_EPOCH,
 };
 
 use agents_db::SessionStatus;
@@ -18,7 +21,8 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    notification::{Notification, NotificationType},
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -34,6 +38,7 @@ use crate::plugins::widgets::code_view::{
     highlight_line, keyword_set, token_color, HighlightState,
 };
 use crate::plugins::widgets::mono_font;
+use crate::settings::config_io_page::{explorer_select_arg, REVEAL_LABEL};
 use crate::shell::pages::{
     format_bytes, scan_workspace_artifacts, session_status_label, ArtifactEntry,
     ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
@@ -247,8 +252,20 @@ pub(super) enum ConfirmAction {
 pub(super) struct ContextPanel {
     /// 当前分页。
     pub tab: ContextTab,
-    /// 文件过滤。
+    /// 文件过滤（按名称 / 相对路径，大小写不敏感）。
     pub filter: Entity<InputState>,
+    /// 文件列表排序（名称 / 大小 / 修改时间，升降序）。
+    files_sort: ListSort,
+    /// 文件列表入场动画代次：过滤或排序变化时自增。
+    files_list_seq: u64,
+    /// 目录项元数据缓存（大小 / 修改时间，随刷新清空）。
+    entry_meta: HashMap<String, EntryMeta>,
+    /// 产物搜索（按名称 / 相对路径，大小写不敏感）。
+    artifacts_filter: Entity<InputState>,
+    /// 产物列表排序。
+    artifacts_sort: ListSort,
+    /// 产物列表入场动画代次：过滤或排序变化时自增。
+    artifacts_list_seq: u64,
     /// 新建 / 重命名共用的行内输入。
     pub name_input: Entity<InputState>,
     /// 行内输入当前用途。
@@ -345,7 +362,9 @@ pub(super) enum NameMode {
 impl ContextPanel {
     /// 构造面板与全部输入实体。
     pub fn new(window: &mut Window, cx: &mut Context<WorkbenchView>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤文件"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索名称或路径"));
+        let artifacts_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索名称或路径"));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
         let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder("提交说明"));
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("新分支名"));
@@ -363,7 +382,22 @@ impl ContextPanel {
                 }
             }));
         };
-        notify_change(&mut subscriptions, cx, &filter);
+        subscriptions.push(cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.context_panel.files_list_seq =
+                    this.context_panel.files_list_seq.wrapping_add(1);
+                cx.notify();
+            }
+        }));
+        subscriptions.push(
+            cx.subscribe(&artifacts_filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.context_panel.artifacts_list_seq =
+                        this.context_panel.artifacts_list_seq.wrapping_add(1);
+                    cx.notify();
+                }
+            }),
+        );
         notify_change(&mut subscriptions, cx, &branch_input);
         notify_change(&mut subscriptions, cx, &worktree_branch);
         notify_change(&mut subscriptions, cx, &worktree_path);
@@ -403,6 +437,12 @@ impl ContextPanel {
         Self {
             tab: ContextTab::Files,
             filter,
+            files_sort: ListSort::FILES_DEFAULT,
+            files_list_seq: 0,
+            entry_meta: HashMap::new(),
+            artifacts_filter,
+            artifacts_sort: ListSort::ARTIFACTS_DEFAULT,
+            artifacts_list_seq: 0,
             name_input,
             name_mode: None,
             nodes: HashMap::new(),
@@ -478,6 +518,11 @@ impl ContextPanel {
         self.artifacts_loading = false;
         self.artifacts_truncated = false;
         self.artifacts_error = None;
+        self.files_sort = ListSort::FILES_DEFAULT;
+        self.files_list_seq = self.files_list_seq.wrapping_add(1);
+        self.entry_meta.clear();
+        self.artifacts_sort = ListSort::ARTIFACTS_DEFAULT;
+        self.artifacts_list_seq = self.artifacts_list_seq.wrapping_add(1);
         self.root = Some(root.to_path_buf());
     }
 }
@@ -529,35 +574,348 @@ fn language_for(path: &Path) -> Option<&'static str> {
     })
 }
 
-/// 「产物」页的一行展示数据：文件名 + 所在目录。
+/// 「产物」与文件搜索共用的一行展示数据：路径拆成文件名 + 所在目录。
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ArtifactRow {
+struct FileListRow {
     relative: String,
     name: String,
     folder: Option<String>,
     size_bytes: u64,
+    modified_ms: i64,
 }
 
-/// 把扫描结果拆成文件行（顺序沿用扫描结果：最近修改在前）。
-fn artifact_rows(entries: &[ArtifactEntry]) -> Vec<ArtifactRow> {
+/// 列表排序主键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListSortKey {
+    /// 名称（大小写不敏感）。
+    Name,
+    /// 文件大小。
+    Size,
+    /// 最后修改时间。
+    Modified,
+}
+
+impl ListSortKey {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "名称",
+            Self::Size => "大小",
+            Self::Modified => "修改时间",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::Modified => "modified",
+        }
+    }
+
+    /// 切到该主键时的默认方向：名称升序，大小 / 修改时间降序（常用视图）。
+    fn default_direction(self) -> SortDirection {
+        match self {
+            Self::Name => SortDirection::Asc,
+            Self::Size | Self::Modified => SortDirection::Desc,
+        }
+    }
+
+    const ALL: [Self; 3] = [Self::Name, Self::Size, Self::Modified];
+}
+
+/// 排序方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortDirection {
+    Asc,
+    Desc,
+}
+
+impl SortDirection {
+    fn toggled(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Asc => IconName::ArrowUp,
+            Self::Desc => IconName::ArrowDown,
+        }
+    }
+}
+
+/// 列表排序状态：主键 + 方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListSort {
+    key: ListSortKey,
+    direction: SortDirection,
+}
+
+impl ListSort {
+    const FILES_DEFAULT: Self = Self {
+        key: ListSortKey::Name,
+        direction: SortDirection::Asc,
+    };
+    const ARTIFACTS_DEFAULT: Self = Self {
+        key: ListSortKey::Modified,
+        direction: SortDirection::Desc,
+    };
+
+    /// 点同一主键翻转方向；点新主键切过去并回到该主键的默认方向。
+    fn toggle_key(&mut self, key: ListSortKey) {
+        if self.key == key {
+            self.direction = self.direction.toggled();
+        } else {
+            self.key = key;
+            self.direction = key.default_direction();
+        }
+    }
+}
+
+/// 受控列表（文件 / 产物）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListTarget {
+    Files,
+    Artifacts,
+}
+
+impl ListTarget {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Artifacts => "artifacts",
+        }
+    }
+}
+
+/// 目录项的大小与修改时间（按需 stat 并缓存）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EntryMeta {
+    size_bytes: u64,
+    modified_ms: i64,
+}
+
+fn read_entry_meta(path: &Path) -> EntryMeta {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return EntryMeta::default();
+    };
+    let modified_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+    EntryMeta {
+        size_bytes: metadata.len(),
+        modified_ms,
+    }
+}
+
+fn cached_entry_meta(cache: &mut HashMap<String, EntryMeta>, path: &str) -> EntryMeta {
+    if let Some(meta) = cache.get(path) {
+        return *meta;
+    }
+    let meta = read_entry_meta(Path::new(path));
+    cache.insert(path.to_string(), meta);
+    meta
+}
+
+/// 工作区相对路径（复制给剪贴板用：统一 `/` 分隔）。
+fn clipboard_relative_path(root: &Path, path: &Path) -> String {
+    relative_label(root, path).replace('\\', "/")
+}
+
+/// 某个文件的相对路径拆成（目录, 文件名）。
+fn split_relative(relative: &str) -> (Option<String>, String) {
+    match relative.rsplit_once('/') {
+        Some((folder, name)) if !folder.is_empty() => (Some(folder.to_string()), name.to_string()),
+        _ => (None, relative.to_string()),
+    }
+}
+
+/// 把扫描结果映射成文件行（顺序沿用扫描结果：最近修改在前）。
+fn artifact_rows(entries: &[ArtifactEntry]) -> Vec<FileListRow> {
     entries
         .iter()
         .map(|entry| {
             let relative = entry.relative_path.replace('\\', "/");
-            let (folder, name) = match relative.rsplit_once('/') {
-                Some((folder, name)) if !folder.is_empty() => {
-                    (Some(folder.to_string()), name.to_string())
-                }
-                _ => (None, relative.clone()),
-            };
-            ArtifactRow {
+            let (folder, name) = split_relative(&relative);
+            FileListRow {
                 relative,
                 name,
                 folder,
                 size_bytes: entry.size_bytes,
+                modified_ms: entry.modified_ms,
             }
         })
         .collect()
+}
+
+/// 按名称 / 相对路径过滤（大小写不敏感），再排序；空查询返回全部。
+fn filter_and_sort_file_rows(
+    rows: impl IntoIterator<Item = FileListRow>,
+    query: &str,
+    sort: ListSort,
+) -> Vec<FileListRow> {
+    let needle = query.trim().replace('\\', "/").to_lowercase();
+    let mut rows: Vec<FileListRow> = rows
+        .into_iter()
+        .filter(|row| {
+            needle.is_empty()
+                || row.relative.to_lowercase().contains(&needle)
+                || row.name.to_lowercase().contains(&needle)
+        })
+        .collect();
+    sort_file_rows(&mut rows, sort);
+    rows
+}
+
+/// 排序文件行：主键按方向，并列时永远按相对路径升序（确定性）。
+fn sort_file_rows(rows: &mut [FileListRow], sort: ListSort) {
+    rows.sort_by(|left, right| {
+        let primary = match sort.key {
+            ListSortKey::Name => left
+                .name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name)),
+            ListSortKey::Size => left.size_bytes.cmp(&right.size_bytes),
+            ListSortKey::Modified => left.modified_ms.cmp(&right.modified_ms),
+        };
+        let directed = match sort.direction {
+            SortDirection::Asc => primary,
+            SortDirection::Desc => primary.reverse(),
+        };
+        directed.then_with(|| left.relative.cmp(&right.relative))
+    });
+}
+
+/// 排序一层目录项：目录始终排在文件前，组内按主键排序、并列按相对路径升序。
+fn sort_tree_entries(
+    entries: &mut [DirEntryView],
+    root: &Path,
+    sort: ListSort,
+    cache: &mut HashMap<String, EntryMeta>,
+) {
+    let needs_meta = matches!(sort.key, ListSortKey::Size | ListSortKey::Modified);
+    let mut keyed: Vec<(bool, String, String, u64, i64, String, DirEntryView)> = entries
+        .iter()
+        .map(|entry| {
+            let meta = if needs_meta {
+                cached_entry_meta(cache, &entry.path)
+            } else {
+                EntryMeta::default()
+            };
+            (
+                entry.is_dir,
+                entry.name.to_lowercase(),
+                entry.name.clone(),
+                meta.size_bytes,
+                meta.modified_ms,
+                clipboard_relative_path(root, Path::new(&entry.path)),
+                entry.clone(),
+            )
+        })
+        .collect();
+    keyed.sort_by(|left, right| {
+        right.0.cmp(&left.0).then_with(|| {
+            let primary = match sort.key {
+                ListSortKey::Name => left.1.cmp(&right.1).then_with(|| left.2.cmp(&right.2)),
+                ListSortKey::Size => left.3.cmp(&right.3),
+                ListSortKey::Modified => left.4.cmp(&right.4),
+            };
+            let directed = match sort.direction {
+                SortDirection::Asc => primary,
+                SortDirection::Desc => primary.reverse(),
+            };
+            directed.then_with(|| left.5.cmp(&right.5))
+        })
+    });
+    for (slot, row) in entries.iter_mut().zip(keyed) {
+        *slot = row.6;
+    }
+}
+
+/// 「在系统中显示」要启动的程序与参数（按平台选择）。
+///
+/// Windows 复用 `config_io_page::explorer_select_arg`：`/select,` 与路径之间不能有空格，
+/// 路径一律加双引号，带空格的路径才不会被 explorer 拆成多个参数。
+fn reveal_command(path: &Path) -> (&'static str, Vec<OsString>) {
+    if cfg!(target_os = "macos") {
+        (
+            "open",
+            vec![OsString::from("-R"), path.as_os_str().to_os_string()],
+        )
+    } else if cfg!(target_os = "windows") {
+        ("explorer", vec![OsString::from(explorer_select_arg(path))])
+    } else {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(path);
+        ("xdg-open", vec![parent.as_os_str().to_os_string()])
+    }
+}
+
+/// 在系统文件管理器里显示该路径（阻塞调用，调用方必须放到后台线程）。
+///
+/// `explorer.exe` 成功时也常以 1 退出，所以 Windows 只把「进程拉不起来」当失败；
+/// macOS 的 `open -R` / Linux 的 `xdg-open` 会阻塞到子进程退出，在后台执行后按退出码报告。
+fn run_reveal(path: &Path) -> Result<(), String> {
+    let (program, args) = reveal_command(path);
+    if cfg!(target_os = "windows") {
+        Command::new(program)
+            .args(&args)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法调用 {program}：{error}"))
+    } else {
+        match Command::new(program).args(&args).status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("{REVEAL_LABEL} 调用失败（退出码 {status}）")),
+            Err(error) => Err(format!("无法调用 {program}：{error}")),
+        }
+    }
+}
+
+/// 在当前活动窗口弹「在系统中显示失败」Toast（后台任务没有 Window 句柄）。
+fn push_reveal_failed_toast(message: &str, cx: &mut App) {
+    let Some(handle) = cx.active_window() else {
+        tracing::info!(message, "当前没有活动窗口，无法在系统中显示的提示写入日志");
+        return;
+    };
+    let message = message.to_string();
+    if let Err(error) = handle.update(cx, |_, window, cx| {
+        notify_reveal_failed(window, cx, &message);
+    }) {
+        tracing::warn!(%error, "「在系统中显示」失败 Toast 推送失败");
+    }
+}
+
+/// 复制路径成功 Toast。
+fn notify_path_copied(window: &mut Window, cx: &mut App, relative: &str) {
+    window.push_notification(
+        Notification::new()
+            .with_type(NotificationType::Success)
+            .title("已复制路径")
+            .message(relative.to_string())
+            .autohide(true),
+        cx,
+    );
+}
+
+/// 在系统中显示失败 Toast（如实报告原因）。
+fn notify_reveal_failed(window: &mut Window, cx: &mut App, message: &str) {
+    window.push_notification(
+        Notification::new()
+            .with_type(NotificationType::Error)
+            .title(format!("{REVEAL_LABEL}失败"))
+            .message(message.to_string())
+            .autohide(true),
+        cx,
+    );
 }
 
 /// 「看板」页的一行：跨工作区的真实会话 + 实时状态。
@@ -683,6 +1041,63 @@ impl WorkbenchView {
         }
     }
 
+    /// 列表排序按钮：点同一主键翻转方向，点新主键切过去；推进入场动画代次。
+    fn toggle_list_sort(&mut self, target: ListTarget, key: ListSortKey, cx: &mut Context<Self>) {
+        match target {
+            ListTarget::Files => {
+                self.context_panel.files_sort.toggle_key(key);
+                self.context_panel.files_list_seq =
+                    self.context_panel.files_list_seq.wrapping_add(1);
+            }
+            ListTarget::Artifacts => {
+                self.context_panel.artifacts_sort.toggle_key(key);
+                self.context_panel.artifacts_list_seq =
+                    self.context_panel.artifacts_list_seq.wrapping_add(1);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 在系统文件管理器中显示路径：阻塞调用放到后台线程，只有失败才弹错误 Toast。
+    fn reveal_in_system(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { run_reveal(&path) })
+                .await;
+            if let Err(message) = result {
+                let _ = this.update(cx, |_, cx| push_reveal_failed_toast(&message, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 清空当前列表的搜索框并推进入场动画代次。
+    fn clear_list_filter(
+        &mut self,
+        target: ListTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            ListTarget::Files => {
+                self.context_panel
+                    .filter
+                    .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.context_panel.files_list_seq =
+                    self.context_panel.files_list_seq.wrapping_add(1);
+            }
+            ListTarget::Artifacts => {
+                self.context_panel
+                    .artifacts_filter
+                    .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                self.context_panel.artifacts_list_seq =
+                    self.context_panel.artifacts_list_seq.wrapping_add(1);
+            }
+        }
+        cx.notify();
+    }
+
     /// 「产物」页：按工作区根去重，后台扫描当前工作区最近修改的文件。
     fn ensure_artifacts_loaded(&mut self, cx: &mut Context<Self>) {
         let Some(root) = panel_root(self) else {
@@ -731,6 +1146,8 @@ impl WorkbenchView {
                         view.context_panel.artifacts_error = Some(error);
                     }
                 }
+                view.context_panel.artifacts_list_seq =
+                    view.context_panel.artifacts_list_seq.wrapping_add(1);
                 cx.notify();
             });
         })
@@ -838,6 +1255,7 @@ impl WorkbenchView {
             }
             FsOutcome::FileSaved { path } => {
                 let saved = PathBuf::from(&path);
+                self.context_panel.entry_meta.remove(&path);
                 self.context_panel
                     .dirty_buffers
                     .remove_matching_path(&saved);
@@ -870,6 +1288,7 @@ impl WorkbenchView {
         let Some(root) = self.context_panel.root.clone() else {
             return;
         };
+        self.context_panel.entry_meta.clear();
         let dirs: Vec<String> = self.context_panel.nodes.keys().cloned().collect();
         for dir in dirs {
             let path = if dir == root.to_string_lossy() {
@@ -1127,10 +1546,12 @@ impl WorkbenchView {
         let motion_enabled = !self.app_state.read(cx).reduce_motion() && self.window_active;
         let tab_seq = self.context_panel.tab_seq;
         let body = match active_tab {
-            ContextTab::Files => self.render_files_tab(weak, &root, &palette, cx),
+            ContextTab::Files => self.render_files_tab(weak, &root, &palette, motion_enabled, cx),
             ContextTab::Code => self.render_code_tab(weak, window, &root, &palette),
             ContextTab::Git => self.render_git_tab(weak, &root, window, &palette, cx),
-            ContextTab::Artifacts => self.render_artifacts_tab(weak, &root, &palette),
+            ContextTab::Artifacts => {
+                self.render_artifacts_tab(weak, &root, &palette, motion_enabled, cx)
+            }
             ContextTab::Board => self.render_board_tab(weak, &palette),
             ContextTab::Terminal => self.render_terminal_tab(weak, &palette, cx),
         };
@@ -1285,40 +1706,70 @@ impl WorkbenchView {
         weak: &WeakEntity<Self>,
         root: &Path,
         palette: &TokenPalette,
+        motion_enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let root_key = root.to_string_lossy().into_owned();
-        let filter = self
-            .context_panel
-            .filter
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+        let filter_raw = self.context_panel.filter.read(cx).value().to_string();
+        let query = filter_raw.trim().to_string();
+        let sort = self.context_panel.files_sort;
+        let list_seq = self.context_panel.files_list_seq;
         let mut rows: Vec<AnyElement> = Vec::new();
-        if filter.is_empty() {
-            let entries = self
-                .context_panel
-                .nodes
-                .get(&root_key)
-                .cloned()
-                .unwrap_or_default();
-            for entry in entries {
-                push_tree_row(&self.context_panel, &entry, 0, weak, palette, &mut rows);
+        let mut matched_count = None;
+        let mut empty_hint: Option<AnyElement> = None;
+        if query.is_empty() {
+            let mut nodes = self.context_panel.nodes.clone();
+            let mut meta = std::mem::take(&mut self.context_panel.entry_meta);
+            for entries in nodes.values_mut() {
+                sort_tree_entries(entries, root, sort, &mut meta);
+            }
+            self.context_panel.entry_meta = meta;
+            let expanded = self.context_panel.expanded.clone();
+            let root_entries = nodes.get(&root_key).map(Vec::as_slice).unwrap_or_default();
+            if nodes.contains_key(&root_key) && root_entries.is_empty() {
+                empty_hint = Some(centered_hint("工作区里还没有文件", palette));
+            }
+            let tree = TreeRows {
+                nodes: &nodes,
+                expanded: &expanded,
+                root,
+            };
+            for entry in root_entries {
+                push_tree_row(&tree, entry, 0, weak, palette, &mut rows);
             }
         } else {
-            let needle = filter.to_lowercase();
-            let mut entries: Vec<&DirEntryView> = self
+            let mut meta = std::mem::take(&mut self.context_panel.entry_meta);
+            let file_rows: Vec<FileListRow> = self
                 .context_panel
                 .nodes
                 .values()
                 .flatten()
                 .filter(|entry| !entry.is_dir)
-                .filter(|entry| entry.name.to_lowercase().contains(&needle))
+                .map(|entry| {
+                    let info = cached_entry_meta(&mut meta, &entry.path);
+                    let relative = clipboard_relative_path(root, Path::new(&entry.path));
+                    let (folder, name) = split_relative(&relative);
+                    FileListRow {
+                        relative,
+                        name,
+                        folder,
+                        size_bytes: info.size_bytes,
+                        modified_ms: info.modified_ms,
+                    }
+                })
                 .collect();
-            entries.sort_by(|left, right| left.path.cmp(&right.path));
-            for entry in entries {
-                push_filter_row(root, entry, weak, palette, &mut rows);
+            self.context_panel.entry_meta = meta;
+            let matched = filter_and_sort_file_rows(file_rows, &query, sort);
+            matched_count = Some(matched.len());
+            if matched.is_empty() {
+                empty_hint = Some(centered_hint(
+                    &format!("没有匹配「{query}」的文件"),
+                    palette,
+                ));
+            } else {
+                for row in &matched {
+                    push_filter_row(root, row, weak, palette, &mut rows);
+                }
             }
         }
 
@@ -1326,6 +1777,8 @@ impl WorkbenchView {
             .xsmall()
             .w_full()
             .into_any_element();
+        let clear =
+            (!filter_raw.is_empty()).then(|| clear_filter_button(weak, ListTarget::Files, palette));
         let mut actions = h_flex().gap_1().items_center();
         for (index, (icon, kind)) in [
             (IconName::FilePlus, NameMode::NewFile),
@@ -1369,6 +1822,23 @@ impl WorkbenchView {
             );
         }
 
+        let sort_row =
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .child(sort_controls(weak, ListTarget::Files, sort, palette))
+                .child(div().flex_1())
+                .when_some(matched_count, |el, count| {
+                    el.child(div().text_size(px(10.)).text_color(palette.muted).child(
+                        if count == 0 {
+                            "无匹配".to_string()
+                        } else {
+                            format!("{count} 个匹配")
+                        },
+                    ))
+                });
+
         let inline = self.render_name_input(weak, root, palette);
         let confirm = self.render_confirm_bar(weak, root, palette);
         let error = self.context_panel.error.clone().map(|text| {
@@ -1381,29 +1851,46 @@ impl WorkbenchView {
                 .child(text)
                 .into_any_element()
         });
-        let tree = div()
-            .id("wb-context-files-tree")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .children(rows);
+        let body = if let Some(hint) = empty_hint {
+            div()
+                .id("wb-context-files-tree")
+                .size_full()
+                .overflow_y_scroll()
+                .child(hint)
+        } else {
+            div()
+                .id("wb-context-files-tree")
+                .size_full()
+                .overflow_y_scroll()
+                .children(rows)
+        };
+        let list = animate_list(
+            motion_enabled,
+            crate::motion::transition_id("wb-context-files-list", "list", list_seq),
+            body.into_any_element(),
+        );
         v_flex()
             .h_full()
             .min_w_0()
             .child(
-                v_flex().flex_shrink_0().gap_1().p(px(8.)).child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(div().flex_1().child(filter_input))
-                        .child(actions),
-                ),
+                v_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .p(px(8.))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().flex_1().child(filter_input))
+                            .children(clear)
+                            .child(actions),
+                    )
+                    .child(sort_row),
             )
             .children(inline)
             .children(confirm)
             .children(error)
-            .child(tree)
+            .child(list)
             .into_any_element()
     }
 
@@ -2128,18 +2615,36 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    /// Worktree 区块：列表 + 新建表单 + 删除。
-    /// 「产物」页：真实扫描到的最近修改文件，点击在「代码」页打开。
+    /// 「产物」页：真实扫描到的最近修改文件，支持搜索 / 排序 / 复制路径 / 在系统中显示。
     fn render_artifacts_tab(
-        &self,
+        &mut self,
         weak: &WeakEntity<Self>,
         root: &Path,
         palette: &TokenPalette,
+        motion_enabled: bool,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = artifact_rows(&self.context_panel.artifacts);
+        let all_rows = artifact_rows(&self.context_panel.artifacts);
+        let filter_raw = self
+            .context_panel
+            .artifacts_filter
+            .read(cx)
+            .value()
+            .to_string();
+        let query = filter_raw.trim().to_string();
+        let sort = self.context_panel.artifacts_sort;
+        let list_seq = self.context_panel.artifacts_list_seq;
+        let rows = filter_and_sort_file_rows(all_rows.clone(), &query, sort);
         let loading = self.context_panel.artifacts_loading;
         let truncated = self.context_panel.artifacts_truncated;
         let error = self.context_panel.artifacts_error.clone();
+
+        let filter_input = Input::new(&self.context_panel.artifacts_filter)
+            .xsmall()
+            .w_full()
+            .into_any_element();
+        let clear = (!filter_raw.is_empty())
+            .then(|| clear_filter_button(weak, ListTarget::Artifacts, palette));
         let weak_refresh = weak.clone();
         let refresh = probe_dynamic(
             icon_action(
@@ -2155,67 +2660,84 @@ impl WorkbenchView {
         });
         let summary = if loading {
             "正在扫描工作区…".to_string()
-        } else if rows.is_empty() {
+        } else if error.is_some() {
+            "最近修改".to_string()
+        } else if !query.is_empty() {
+            if rows.is_empty() {
+                format!("无匹配 · 共 {} 个文件", all_rows.len())
+            } else {
+                format!("匹配 {} / {} 个文件", rows.len(), all_rows.len())
+            }
+        } else if all_rows.is_empty() {
             "最近修改".to_string()
         } else {
-            format!("最近修改 · {} 个文件", rows.len())
+            format!("最近修改 · {} 个文件", all_rows.len())
         };
-        let head = h_flex()
+        let head = v_flex()
             .w_full()
             .flex_shrink_0()
             .gap_1()
             .px(px(8.))
             .py(px(4.))
-            .items_center()
             .border_b_1()
             .border_color(palette.border.alpha(0.3))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(10.))
-                    .text_color(palette.muted)
-                    .child(summary),
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(filter_input))
+                    .children(clear)
+                    .child(refresh),
             )
-            .child(refresh);
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(sort_controls(weak, ListTarget::Artifacts, sort, palette))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(10.))
+                            .text_color(palette.muted)
+                            .child(summary),
+                    ),
+            );
 
         let empty_hint: Option<AnyElement> = if loading {
             Some(centered_hint("正在扫描工作区…", palette))
         } else if let Some(error) = error {
             Some(centered_hint(&error, palette))
-        } else if rows.is_empty() {
+        } else if all_rows.is_empty() {
             Some(centered_hint("工作区里还没有可展示的产物", palette))
+        } else if rows.is_empty() {
+            Some(centered_hint(
+                &format!("没有匹配「{query}」的产物"),
+                palette,
+            ))
         } else {
             None
         };
-        let content = if let Some(hint) = empty_hint {
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(hint)
-                .into_any_element()
+        let content: AnyElement = if let Some(hint) = empty_hint {
+            div().size_full().child(hint).into_any_element()
         } else {
             div()
                 .id("wb-context-artifacts")
-                .flex_1()
-                .min_h_0()
-                .w_full()
+                .size_full()
                 .overflow_y_scroll()
-                .children(rows.into_iter().enumerate().map(|(index, row)| {
+                .children(rows.iter().enumerate().map(|(index, row)| {
                     let weak_row = weak.clone();
                     let path = root.join(&row.relative);
-                    let ArtifactRow {
-                        name,
-                        folder,
-                        size_bytes,
-                        ..
-                    } = row;
-                    let size = format_bytes(size_bytes);
+                    let size = format_bytes(row.size_bytes);
+                    let relative = row.relative.clone();
+                    let FileListRow { name, folder, .. } = row;
                     probe_dynamic(
                         h_flex()
                             .id(("wb-context-artifact", index))
+                            .group("wb-artifact-row")
                             .h(px(ROW_HEIGHT + 6.))
                             .w_full()
                             .px(px(8.))
@@ -2227,34 +2749,42 @@ impl WorkbenchView {
                             .hover(|style| style.bg(palette.muted.alpha(0.18)))
                             .child(Icon::new(IconName::File).size_3().text_color(palette.muted))
                             .child(
-                                v_flex()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(1.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .text_color(palette.foreground)
+                                                    .child(name.clone()),
+                                            )
+                                            .when_some(folder.clone(), |el, folder| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .truncate()
+                                                        .text_color(palette.muted.alpha(0.8))
+                                                        .child(folder),
+                                                )
+                                            }),
+                                    )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .truncate()
-                                            .text_color(palette.foreground)
-                                            .child(name),
-                                    )
-                                    .when_some(folder, |el, folder| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .truncate()
-                                                .text_color(palette.muted.alpha(0.8))
-                                                .child(folder),
-                                        )
-                                    }),
+                                            .flex_shrink_0()
+                                            .text_size(px(10.))
+                                            .text_color(palette.muted.alpha(0.8))
+                                            .child(size),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.))
-                                    .text_color(palette.muted.alpha(0.8))
-                                    .child(size),
-                            )
+                            .child(artifact_row_actions(root, &relative, weak))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let path = path.clone();
                                 let _ = weak_row.update(cx, |view, cx| {
@@ -2267,6 +2797,11 @@ impl WorkbenchView {
                 }))
                 .into_any_element()
         };
+        let content = animate_list(
+            motion_enabled,
+            crate::motion::transition_id("wb-context-artifacts-list", "list", list_seq),
+            content,
+        );
         let footer = truncated.then(|| {
             div()
                 .w_full()
@@ -2752,18 +3287,25 @@ impl WorkbenchView {
     }
 }
 
+/// 目录树渲染所需的只读快照（已排序的目录项 + 展开集合 + 工作区根）。
+struct TreeRows<'a> {
+    nodes: &'a HashMap<String, Vec<DirEntryView>>,
+    expanded: &'a BTreeSet<String>,
+    root: &'a Path,
+}
+
 /// 目录树一行（递归展开）。
 fn push_tree_row(
-    panel: &ContextPanel,
+    tree: &TreeRows<'_>,
     entry: &DirEntryView,
     depth: usize,
     weak: &WeakEntity<WorkbenchView>,
     palette: &TokenPalette,
     rows: &mut Vec<AnyElement>,
 ) {
-    let expanded = panel.expanded.contains(&entry.path);
+    let is_open = tree.expanded.contains(&entry.path);
     let icon = if entry.is_dir {
-        if expanded {
+        if is_open {
             IconName::FolderOpen
         } else {
             IconName::Folder
@@ -2777,6 +3319,7 @@ fn push_tree_row(
     let weak_row = weak.clone();
     let mut row = h_flex()
         .id(SharedString::from(format!("wb-file-row-{}", entry.path)))
+        .group("wb-file-row")
         .h(px(ROW_HEIGHT))
         .w_full()
         .pl(px(8. + depth as f32 * 12.))
@@ -2785,7 +3328,6 @@ fn push_tree_row(
         .items_center()
         .flex_shrink_0()
         .rounded(px(4.))
-        .cursor_pointer()
         .text_xs()
         .text_color(palette.foreground)
         .hover(|style| style.bg(palette.muted.alpha(0.18)))
@@ -2795,12 +3337,13 @@ fn push_tree_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .cursor_pointer()
                 .child(name)
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let path = path.clone();
                     let _ = weak_row.update(cx, |view, cx| {
                         if is_dir {
-                            if expanded {
+                            if is_open {
                                 let key = path.to_string_lossy().into_owned();
                                 view.context_panel.expanded.remove(&key);
                             } else {
@@ -2827,18 +3370,18 @@ fn push_tree_row(
                 }),
         );
     if !entry.is_dir {
-        row = row.child(row_actions(&entry.path, weak, palette));
+        row = row.child(row_actions(tree.root, &entry.path, weak, palette));
     }
     rows.push(row.into_any_element());
-    if entry.is_dir && expanded {
-        for child in panel
+    if entry.is_dir && is_open {
+        for child in tree
             .nodes
             .get(&entry.path)
             .map(Vec::as_slice)
             .unwrap_or_default()
             .to_vec()
         {
-            push_tree_row(panel, &child, depth + 1, weak, palette, rows);
+            push_tree_row(tree, &child, depth + 1, weak, palette, rows);
         }
     }
 }
@@ -2846,19 +3389,20 @@ fn push_tree_row(
 /// 过滤结果一行（平铺）。
 fn push_filter_row(
     root: &Path,
-    entry: &DirEntryView,
+    row: &FileListRow,
     weak: &WeakEntity<WorkbenchView>,
     palette: &TokenPalette,
     rows: &mut Vec<AnyElement>,
 ) {
     let weak_row = weak.clone();
-    let path = PathBuf::from(&entry.path);
+    let path = root.join(&row.relative);
+    let path_for_open = path.clone();
+    let row_id = SharedString::from(format!("wb-file-filter-row-{}", row.relative));
+    let label = row.relative.clone();
     rows.push(
         h_flex()
-            .id(SharedString::from(format!(
-                "wb-file-filter-row-{}",
-                entry.path
-            )))
+            .id(row_id)
+            .group("wb-file-row")
             .h(px(ROW_HEIGHT))
             .w_full()
             .px(px(8.))
@@ -2866,7 +3410,6 @@ fn push_filter_row(
             .items_center()
             .flex_shrink_0()
             .rounded(px(4.))
-            .cursor_pointer()
             .text_xs()
             .text_color(palette.foreground)
             .hover(|style| style.bg(palette.muted.alpha(0.18)))
@@ -2876,91 +3419,241 @@ fn push_filter_row(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(relative_label(root, &path))
+                    .cursor_pointer()
+                    .child(label)
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let path = path.clone();
+                        let path = path_for_open.clone();
                         let _ = weak_row.update(cx, |view, cx| {
                             view.open_file_in_panel(path.clone(), cx);
                         });
                     }),
             )
+            .child(row_actions(root, &path.to_string_lossy(), weak, palette))
             .into_any_element(),
     );
 }
 
-/// 文件行尾操作：重命名 / 复制路径 / 访达显示 / 删除。
+/// 文件行尾操作：重命名 / 复制路径 / 在系统中显示 / 刷新列表 / 删除。
 fn row_actions(
+    root: &Path,
     path: &str,
     weak: &WeakEntity<WorkbenchView>,
     _palette: &TokenPalette,
 ) -> AnyElement {
     let path_owned = path.to_string();
+    let relative = clipboard_relative_path(root, Path::new(path));
     let weak_rename = weak.clone();
-    let weak_copy = weak.clone();
     let weak_reveal = weak.clone();
+    let weak_refresh = weak.clone();
     let weak_delete = weak.clone();
-    Button::new(SharedString::from(format!("wb-file-more-{path_owned}")))
-        .ghost()
-        .xsmall()
-        .icon(Icon::new(IconName::Ellipsis).size_3())
-        .dropdown_menu(move |menu, _, _| {
-            let rename = {
-                let weak = weak_rename.clone();
-                let path = path_owned.clone();
-                PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
-                    let path = path.clone();
-                    let _ = weak.update(cx, |view, cx| {
-                        let value = Path::new(&path)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        view.context_panel.name_mode = Some(NameMode::Rename(PathBuf::from(&path)));
-                        view.begin_name_input(value, window, cx);
-                    });
-                })
-            };
-            let copy = {
-                let weak = weak_copy.clone();
-                let path = path_owned.clone();
-                PopupMenuItem::new("复制路径").on_click(move |_, _, cx| {
-                    let path = path.clone();
-                    let _ = weak.update(cx, |view, cx| {
-                        let _ = view;
-                        cx.write_to_clipboard(ClipboardItem::new_string(path));
-                    });
-                })
-            };
-            let reveal = {
-                let weak = weak_reveal.clone();
-                let path = path_owned.clone();
-                PopupMenuItem::new("在访达中显示").on_click(move |_, _, cx| {
-                    let path = path.clone();
-                    let _ = weak.update(cx, |view, cx| {
-                        if let Some(root) = panel_root(view) {
-                            view.send_panel_cmd(EngineCmd::Workspace(WorkspaceCmd::Reveal {
-                                root,
-                                path,
-                            }));
-                        }
-                        cx.notify();
-                    });
-                })
-            };
-            let delete = {
-                let weak = weak_delete.clone();
-                let path = path_owned.clone();
-                PopupMenuItem::new("删除").on_click(move |_, _, cx| {
-                    let path = path.clone();
-                    let _ = weak.update(cx, |view, cx| {
-                        view.context_panel.confirm =
-                            Some(ConfirmAction::Delete(PathBuf::from(path)));
-                        cx.notify();
-                    });
-                })
-            };
-            menu.item(rename).item(copy).item(reveal).item(delete)
-        })
+    div()
+        .flex_shrink_0()
+        .opacity(0.0)
+        .group_hover("wb-file-row", |style| style.opacity(1.0))
+        .child(
+            Button::new(SharedString::from(format!("wb-file-more-{path_owned}")))
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Ellipsis).size_3())
+                .dropdown_menu(move |menu, _, _| {
+                    let rename = {
+                        let weak = weak_rename.clone();
+                        let path = path_owned.clone();
+                        PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
+                            let path = path.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                let value = Path::new(&path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                view.context_panel.name_mode =
+                                    Some(NameMode::Rename(PathBuf::from(&path)));
+                                view.begin_name_input(value, window, cx);
+                            });
+                        })
+                    };
+                    let copy = {
+                        let relative = relative.clone();
+                        PopupMenuItem::new("复制路径").on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(relative.clone()));
+                            notify_path_copied(window, cx, &relative);
+                        })
+                    };
+                    let reveal = {
+                        let weak = weak_reveal.clone();
+                        let path = path_owned.clone();
+                        PopupMenuItem::new("在系统中显示").on_click(move |_, _, cx| {
+                            let path = PathBuf::from(&path);
+                            let _ = weak.update(cx, |view, cx| view.reveal_in_system(path, cx));
+                        })
+                    };
+                    let refresh = {
+                        let weak = weak_refresh.clone();
+                        PopupMenuItem::new("刷新列表").on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.reload_panel_dirs();
+                                cx.notify();
+                            });
+                        })
+                    };
+                    let delete = {
+                        let weak = weak_delete.clone();
+                        let path = path_owned.clone();
+                        PopupMenuItem::new("删除").on_click(move |_, _, cx| {
+                            let path = path.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.context_panel.confirm =
+                                    Some(ConfirmAction::Delete(PathBuf::from(path)));
+                                cx.notify();
+                            });
+                        })
+                    };
+                    menu.item(rename)
+                        .item(copy)
+                        .item(reveal)
+                        .item(refresh)
+                        .item(delete)
+                }),
+        )
         .into_any_element()
+}
+
+/// 产物行尾操作：复制路径 / 在系统中显示 / 刷新列表。
+fn artifact_row_actions(
+    root: &Path,
+    relative: &str,
+    weak: &WeakEntity<WorkbenchView>,
+) -> AnyElement {
+    let root = root.to_path_buf();
+    let relative = relative.to_string();
+    let weak_reveal = weak.clone();
+    let weak_refresh = weak.clone();
+    div()
+        .flex_shrink_0()
+        .opacity(0.0)
+        .group_hover("wb-artifact-row", |style| style.opacity(1.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Button::new(SharedString::from(format!("wb-artifact-more-{relative}")))
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Ellipsis).size_3())
+                .dropdown_menu(move |menu, _, _| {
+                    let copy = {
+                        let relative = relative.clone();
+                        PopupMenuItem::new("复制路径").on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(relative.clone()));
+                            notify_path_copied(window, cx, &relative);
+                        })
+                    };
+                    let reveal = {
+                        let weak = weak_reveal.clone();
+                        let root = root.clone();
+                        let relative = relative.clone();
+                        PopupMenuItem::new("在系统中显示").on_click(move |_, _, cx| {
+                            let path = root.join(&relative);
+                            let _ = weak.update(cx, |view, cx| view.reveal_in_system(path, cx));
+                        })
+                    };
+                    let refresh = {
+                        let weak = weak_refresh.clone();
+                        PopupMenuItem::new("刷新列表").on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| view.scan_artifacts(cx));
+                        })
+                    };
+                    menu.item(copy).item(reveal).item(refresh)
+                }),
+        )
+        .into_any_element()
+}
+
+/// 列表排序控件：三个主键按钮，当前主键后带升降序箭头；点同一主键翻转方向。
+fn sort_controls(
+    weak: &WeakEntity<WorkbenchView>,
+    target: ListTarget,
+    sort: ListSort,
+    palette: &TokenPalette,
+) -> AnyElement {
+    let mut row = h_flex().items_center().gap(px(2.));
+    for key in ListSortKey::ALL {
+        let active = sort.key == key;
+        let weak = weak.clone();
+        let mut button = div()
+            .id(SharedString::from(format!(
+                "wb-context-sort-{}-{}",
+                target.key(),
+                key.key()
+            )))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(4.))
+            .py(px(1.))
+            .rounded(px(3.))
+            .text_size(px(10.))
+            .cursor_pointer()
+            .when(active, |el| {
+                el.bg(palette.muted.alpha(0.18))
+                    .text_color(palette.foreground)
+            })
+            .when(!active, |el| {
+                el.text_color(palette.muted).hover(move |style| {
+                    style
+                        .bg(palette.muted.alpha(0.12))
+                        .text_color(palette.foreground)
+                })
+            })
+            .child(key.label())
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = weak.update(cx, |view, cx| view.toggle_list_sort(target, key, cx));
+            });
+        if active {
+            button = button.child(
+                Icon::new(sort.direction.icon())
+                    .with_size(px(10.))
+                    .text_color(palette.foreground),
+            );
+        }
+        row = row.child(button);
+    }
+    row.into_any_element()
+}
+
+/// 搜索框清空按钮（查询非空时显示）。
+fn clear_filter_button(
+    weak: &WeakEntity<WorkbenchView>,
+    target: ListTarget,
+    palette: &TokenPalette,
+) -> AnyElement {
+    let weak = weak.clone();
+    icon_action(
+        SharedString::from(format!("wb-context-{}-clear", target.key())),
+        IconName::X,
+        palette.muted,
+    )
+    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        let _ = weak.update(cx, |view, cx| view.clear_list_filter(target, window, cx));
+    })
+    .into_any_element()
+}
+
+/// 有限的列表入场动画（过滤 / 排序变化时重新起跑）；reduce_motion 时直接返回原元素。
+fn animate_list(motion_enabled: bool, id: ElementId, child: AnyElement) -> AnyElement {
+    let wrapper = div().flex_1().min_h_0().w_full().child(child);
+    if motion_enabled {
+        wrapper
+            .with_animation(
+                id,
+                Animation::new(crate::motion::DURATION_FAST).with_easing(crate::motion::ease_out),
+                |this, delta| {
+                    this.opacity(crate::motion::enter_opacity(delta))
+                        .pt(crate::motion::enter_offset(delta))
+                },
+            )
+            .into_any_element()
+    } else {
+        wrapper.into_any_element()
+    }
 }
 
 /// Git 文件列表（已暂存 / 更改）。
@@ -3256,11 +3949,14 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::{
-        artifact_rows, collect_board_rows, reconcile_opened_file, stash_for_reset, ArtifactRow,
-        BoardRow, ContextTab, DirtyBuffer, DirtyBufferStore, OpenDoc,
+        artifact_rows, clipboard_relative_path, collect_board_rows, filter_and_sort_file_rows,
+        reconcile_opened_file, reveal_command, sort_file_rows, sort_tree_entries, stash_for_reset,
+        BoardRow, ContextTab, DirtyBuffer, DirtyBufferStore, EntryMeta, FileListRow, ListSort,
+        ListSortKey, OpenDoc, SortDirection,
     };
-    use crate::shell::pages::scan_workspace_artifacts;
+    use crate::shell::pages::{scan_workspace_artifacts, ArtifactEntry};
     use agents_db::{Session, SessionStatus, Workspace};
+    use melody_engine::DirEntryView;
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -3303,15 +3999,10 @@ mod tests {
             .iter()
             .find(|row| row.relative == "src/main.rs")
             .expect("应扫描到 src/main.rs");
-        assert_eq!(
-            main,
-            &ArtifactRow {
-                relative: "src/main.rs".to_string(),
-                name: "main.rs".to_string(),
-                folder: Some("src".to_string()),
-                size_bytes: 12,
-            }
-        );
+        assert_eq!(main.name, "main.rs");
+        assert_eq!(main.folder.as_deref(), Some("src"));
+        assert_eq!(main.size_bytes, 12);
+        assert!(main.modified_ms > 0);
         let readme = rows
             .iter()
             .find(|row| row.relative == "README.md")
@@ -3319,6 +4010,248 @@ mod tests {
         assert_eq!(readme.name, "README.md");
         assert_eq!(readme.folder, None);
         assert_eq!(readme.size_bytes, 5);
+        assert!(readme.modified_ms > 0);
+    }
+
+    fn row(relative: &str, size_bytes: u64, modified_ms: i64) -> FileListRow {
+        let (folder, name) = super::split_relative(relative);
+        FileListRow {
+            relative: relative.to_string(),
+            name,
+            folder,
+            size_bytes,
+            modified_ms,
+        }
+    }
+
+    fn relatives(rows: &[FileListRow]) -> Vec<&str> {
+        rows.iter().map(|row| row.relative.as_str()).collect()
+    }
+
+    #[test]
+    fn file_rows_filter_matches_case_insensitive_name_and_path() {
+        let rows = vec![
+            row("src/App.tsx", 300, 10),
+            row("src/lib.rs", 100, 30),
+            row("docs/readme.md", 200, 20),
+        ];
+        let name_match = filter_and_sort_file_rows(rows.clone(), "APP.TS", ListSort::FILES_DEFAULT);
+        assert_eq!(relatives(&name_match), vec!["src/App.tsx"]);
+
+        let path_match = filter_and_sort_file_rows(rows.clone(), "DOCS\\", ListSort::FILES_DEFAULT);
+        assert_eq!(relatives(&path_match), vec!["docs/readme.md"]);
+
+        let folder_match =
+            filter_and_sort_file_rows(rows.clone(), "  SRC ", ListSort::FILES_DEFAULT);
+        assert_eq!(relatives(&folder_match), vec!["src/App.tsx", "src/lib.rs"]);
+
+        let all = filter_and_sort_file_rows(rows.clone(), "", ListSort::FILES_DEFAULT);
+        assert_eq!(all.len(), 3);
+
+        let none = filter_and_sort_file_rows(rows, "does-not-exist", ListSort::FILES_DEFAULT);
+        assert!(none.is_empty(), "无匹配时返回空列表");
+    }
+
+    #[test]
+    fn file_rows_sort_by_name_size_and_modified_with_deterministic_tiebreak() {
+        let mut rows = vec![
+            row("b/same.txt", 50, 100),
+            row("a/same.txt", 50, 100),
+            row("z/large.txt", 900, 50),
+            row("m/old.txt", 10, 5),
+        ];
+        sort_file_rows(
+            &mut rows,
+            ListSort {
+                key: ListSortKey::Name,
+                direction: SortDirection::Asc,
+            },
+        );
+        assert_eq!(
+            relatives(&rows),
+            vec!["z/large.txt", "m/old.txt", "a/same.txt", "b/same.txt"],
+            "名称升序：large < old < same，同名按路径升序"
+        );
+
+        let mut desc = vec![
+            row("b.txt", 50, 100),
+            row("a.txt", 50, 100),
+            row("c.txt", 900, 50),
+        ];
+        sort_file_rows(
+            &mut desc,
+            ListSort {
+                key: ListSortKey::Size,
+                direction: SortDirection::Desc,
+            },
+        );
+        assert_eq!(relatives(&desc), vec!["c.txt", "a.txt", "b.txt"]);
+
+        let mut by_size = vec![
+            row("b.txt", 50, 100),
+            row("a.txt", 50, 100),
+            row("c.txt", 900, 50),
+        ];
+        sort_file_rows(
+            &mut by_size,
+            ListSort {
+                key: ListSortKey::Size,
+                direction: SortDirection::Asc,
+            },
+        );
+        assert_eq!(relatives(&by_size), vec!["a.txt", "b.txt", "c.txt"]);
+
+        let mut recent = vec![
+            row("b.txt", 1, 100),
+            row("c.txt", 1, 300),
+            row("a.txt", 1, 100),
+        ];
+        sort_file_rows(&mut recent, ListSort::ARTIFACTS_DEFAULT);
+        assert_eq!(
+            relatives(&recent),
+            vec!["c.txt", "a.txt", "b.txt"],
+            "默认按修改时间倒序，同时间按路径升序"
+        );
+    }
+
+    #[test]
+    fn list_sort_toggle_flips_direction_and_resets_on_new_key() {
+        let mut sort = ListSort::FILES_DEFAULT;
+        assert_eq!(sort.key, ListSortKey::Name);
+        assert_eq!(sort.direction, SortDirection::Asc);
+        sort.toggle_key(ListSortKey::Name);
+        assert_eq!(sort.direction, SortDirection::Desc);
+        sort.toggle_key(ListSortKey::Size);
+        assert_eq!(sort.key, ListSortKey::Size);
+        assert_eq!(sort.direction, SortDirection::Desc);
+        sort.toggle_key(ListSortKey::Modified);
+        assert_eq!(sort.key, ListSortKey::Modified);
+        assert_eq!(sort.direction, SortDirection::Desc);
+    }
+
+    #[test]
+    fn tree_entries_sort_directories_first_and_tiebreak_by_path() {
+        let mut entries = vec![
+            DirEntryView {
+                name: "b.txt".to_string(),
+                path: "/ws/b.txt".to_string(),
+                is_dir: false,
+            },
+            DirEntryView {
+                name: "sub".to_string(),
+                path: "/ws/sub".to_string(),
+                is_dir: true,
+            },
+            DirEntryView {
+                name: "a.txt".to_string(),
+                path: "/ws/a.txt".to_string(),
+                is_dir: false,
+            },
+        ];
+        let mut cache = HashMap::new();
+        sort_tree_entries(
+            &mut entries,
+            std::path::Path::new("/ws"),
+            ListSort::FILES_DEFAULT,
+            &mut cache,
+        );
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["sub", "a.txt", "b.txt"]);
+
+        cache.insert(
+            "/ws/sub".to_string(),
+            EntryMeta {
+                size_bytes: 1,
+                modified_ms: 5,
+            },
+        );
+        cache.insert(
+            "/ws/a.txt".to_string(),
+            EntryMeta {
+                size_bytes: 30,
+                modified_ms: 1,
+            },
+        );
+        cache.insert(
+            "/ws/b.txt".to_string(),
+            EntryMeta {
+                size_bytes: 30,
+                modified_ms: 9,
+            },
+        );
+        sort_tree_entries(
+            &mut entries,
+            std::path::Path::new("/ws"),
+            ListSort {
+                key: ListSortKey::Size,
+                direction: SortDirection::Desc,
+            },
+            &mut cache,
+        );
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["sub", "a.txt", "b.txt"], "同大小按路径升序");
+    }
+
+    #[test]
+    fn artifact_rows_map_relative_path_size_and_modified_time() {
+        let entries = vec![
+            ArtifactEntry {
+                relative_path: "src\\main.rs".to_string(),
+                size_bytes: 12,
+                modified_ms: 1234,
+            },
+            ArtifactEntry {
+                relative_path: "README.md".to_string(),
+                size_bytes: 5,
+                modified_ms: 99,
+            },
+        ];
+        let rows = artifact_rows(&entries);
+        assert_eq!(
+            rows,
+            vec![row("src/main.rs", 12, 1234), row("README.md", 5, 99),]
+        );
+        let matched = filter_and_sort_file_rows(rows, "readme", ListSort::ARTIFACTS_DEFAULT);
+        assert_eq!(relatives(&matched), vec!["README.md"]);
+        assert!(filter_and_sort_file_rows(matched, "zzz", ListSort::ARTIFACTS_DEFAULT).is_empty());
+    }
+
+    #[test]
+    fn clipboard_relative_path_uses_workspace_relative_forward_slashes() {
+        let root = std::path::Path::new("/tmp/workspace");
+        let nested = root.join("src").join("ui").join("App.tsx");
+        assert_eq!(
+            clipboard_relative_path(root, &nested),
+            "src/ui/App.tsx",
+            "复制的是工作区相对路径"
+        );
+        let outside = std::path::Path::new("/tmp/other/file.txt");
+        assert_eq!(
+            clipboard_relative_path(root, outside),
+            "file.txt",
+            "越界路径退回文件名"
+        );
+    }
+
+    #[test]
+    fn reveal_command_formats_platform_specific_arguments() {
+        let path = std::path::Path::new("/tmp/workspace/src/main.rs");
+        let (program, args) = reveal_command(path);
+        if cfg!(target_os = "macos") {
+            assert_eq!(program, "open");
+            assert_eq!(args, vec![std::ffi::OsString::from("-R"), path.into()]);
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(program, "explorer");
+            assert_eq!(
+                args,
+                vec![std::ffi::OsString::from(
+                    "/select,\"/tmp/workspace/src/main.rs\""
+                )]
+            );
+        } else {
+            assert_eq!(program, "xdg-open");
+            assert_eq!(args, vec![std::ffi::OsString::from("/tmp/workspace/src")]);
+        }
     }
 
     #[test]
