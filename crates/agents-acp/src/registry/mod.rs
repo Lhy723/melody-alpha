@@ -11,12 +11,12 @@
 //! （`CustomAgentSpec`），也可以在预设之上覆写（`register_custom` 同 id 覆盖，
 //! 用于「我把 claude 装在了自定义路径」这种场景）。
 //!
-//! # 与 docs/01 的关系
+//! # 与 docs/01 / Kettu 的关系
 //!
-//! docs/01 列出 19 个内置 Agent，本文在其上补到 26 个（补足 `roo` 之外的
-//! `openhands` 等真实 ACP 入口），保证 ≥20 且 id 唯一、命令互不相同。docs/01
-//! 没写启动命令，所以每个预设都按各项目公开的 ACP 入口填默认值，并在
-//! `docs_url` 指向官方仓库 —— 命令对不上时用户能一眼查证并就地改。
+//! docs/01 列出 19 个内置 Agent，之后补到 27 个；本表再对齐 Kettu 目录里
+//! 50 个内置 harness 中有明确 ACP 启动命令/包的条目，总数 55 个，保证 id
+//! 唯一、命令互不相同。启动命令与包名均来自各项目公开的 ACP 入口或 Kettu
+//! 源码，`docs_url` 指向官方仓库/文档 —— 命令对不上时用户能一眼查证并就地改。
 
 mod distribution;
 
@@ -509,7 +509,7 @@ pub struct AgentRegistry {
 }
 
 impl AgentRegistry {
-    /// 内置 26 个预设。
+    /// 内置 55 个预设。
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         for preset in builtin_presets() {
@@ -755,9 +755,9 @@ fn has_execute_bit(_metadata: &std::fs::Metadata) -> bool {
 
 /// 内置预设清单。
 ///
-/// 排序：先按 docs/01 的出现顺序，再补真实存在的其它 ACP 入口。
+/// 排序：先按 docs/01 的出现顺序，再补真实存在的其它 ACP 入口，末尾按 Kettu 目录补齐。
 fn builtin_presets() -> Vec<AgentPreset> {
-    let mut presets = Vec::with_capacity(32);
+    let mut presets = Vec::with_capacity(64);
 
     presets.push(preset(
         "claude-code",
@@ -1042,11 +1042,331 @@ fn builtin_presets() -> Vec<AgentPreset> {
         "https://docs.all-hands.dev",
     ));
 
+    // 以下按 Kettu 内置 harness 目录补齐（此前缺少的 ACP 入口）；启动命令、包名、
+    // 参数与环境变量均取自 Kettu `agent-host/agents/*.ts` 的定义，不额外发明。
+
+    presets.push(with_env(
+        preset(
+            "auggie",
+            "Auggie CLI",
+            "Augment Code Auggie CLI，经 npm 包 `@augmentcode/auggie --acp` 接入 ACP",
+            "",
+            &[],
+            Distribution::npx("@augmentcode/auggie")
+                .with_bin("auggie")
+                .with_args(["--acp"]),
+            "https://www.augmentcode.com",
+            "https://docs.augmentcode.com/cli/setup-auggie/install-auggie-cli",
+        ),
+        &[("AUGMENT_DISABLE_AUTO_UPDATE", "1")],
+    ));
+    presets.push(preset(
+        "codebuddy",
+        "Codebuddy Code",
+        "腾讯 Codebuddy Code CLI，经 npm 包 `@tencent-ai/codebuddy-code --acp` 接入 ACP",
+        "",
+        &[],
+        Distribution::npx("@tencent-ai/codebuddy-code")
+            .with_bin("codebuddy")
+            .with_args(["--acp"]),
+        "https://cnb.cool/codebuddy/codebuddy-code",
+        "https://cnb.cool/codebuddy/codebuddy-code",
+    ));
+    presets.push(preset(
+        "deepagents",
+        "DeepAgents",
+        "DeepAgents ACP 适配器（npm 包 `deepagents-acp`）",
+        "",
+        &[],
+        Distribution::npx("deepagents-acp").with_bin("deepagents-acp"),
+        "https://www.npmjs.com/package/deepagents-acp",
+        "https://www.npmjs.com/package/deepagents-acp",
+    ));
+    presets.push(preset(
+        "dimcode",
+        "DimCode",
+        "DimCode 编码 Agent，经 npm 包 `dimcode acp` 接入 ACP",
+        "",
+        &[],
+        Distribution::npx("dimcode")
+            .with_bin("dimcode")
+            .with_args(["acp"]),
+        "https://www.npmjs.com/package/dimcode",
+        "https://www.npmjs.com/package/dimcode",
+    ));
+    presets.push(preset(
+        "dirac",
+        "Dirac",
+        "Dirac 编码 Agent，经 npm 包 `dirac-cli --acp` 接入 ACP",
+        "",
+        &[],
+        Distribution::npx("dirac-cli")
+            .with_bin("dirac")
+            .with_args(["--acp"]),
+        "https://dirac.run",
+        "https://dirac.run",
+    ));
+    presets.push(preset(
+        "glm",
+        "GLM Agent",
+        "GLM Agent ACP 适配器（npm 包 `glm-acp-agent`）",
+        "",
+        &[],
+        Distribution::npx("glm-acp-agent").with_bin("glm-acp-agent"),
+        "https://www.npmjs.com/package/glm-acp-agent",
+        "https://www.npmjs.com/package/glm-acp-agent",
+    ));
+    presets.push(preset(
+        "nova",
+        "Nova",
+        "Nova 编码 Agent，经 npm 包 `@compass-ai/nova acp` 接入 ACP",
+        "",
+        &[],
+        Distribution::npx("@compass-ai/nova")
+            .with_bin("nova")
+            .with_args(["acp"]),
+        "https://www.npmjs.com/package/@compass-ai/nova",
+        "https://www.npmjs.com/package/@compass-ai/nova",
+    ));
+    presets.push(preset(
+        "qoder-cn",
+        "Qoder CN",
+        "阿里巴巴 Qoder 中国版 CLI，经 npm 包 `@qodercn-ai/qoderclicn --acp` 接入 ACP",
+        "",
+        &[],
+        Distribution::npx("@qodercn-ai/qoderclicn")
+            .with_bin("qoderclicn")
+            .with_args(["--acp"]),
+        "https://docs.qoder.cn",
+        "https://docs.qoder.cn/cli/installation",
+    ));
+    presets.push(preset(
+        "sigit",
+        "siGit Code",
+        "siGit Code ACP 适配器（npm 包 `@smbcloud/sigit`）",
+        "",
+        &[],
+        Distribution::npx("@smbcloud/sigit").with_bin("sigit"),
+        "https://www.npmjs.com/package/@smbcloud/sigit",
+        "https://www.npmjs.com/package/@smbcloud/sigit",
+    ));
+    presets.push(preset(
+        "autohand",
+        "Autohand Code",
+        "Autohand Code ACP 适配器（npm 包 `@autohandai/autohand-acp`）",
+        "",
+        &[],
+        Distribution::npx("@autohandai/autohand-acp").with_bin("autohand-acp"),
+        "https://www.npmjs.com/package/@autohandai/autohand-acp",
+        "https://www.npmjs.com/package/@autohandai/autohand-acp",
+    ));
+    presets.push(preset(
+        "bob",
+        "Bob",
+        "IBM Bob CLI，经 npm 包 `@ibm/bob acp` 接入 ACP",
+        "",
+        &[],
+        Distribution::npx("@ibm/bob")
+            .with_bin("bob")
+            .with_args(["acp"]),
+        "https://bob.ibm.com",
+        "https://bob.ibm.com/docs/shell/getting-started/install-and-setup",
+    ));
+    presets.push(preset(
+        "kilo",
+        "Kilo Code",
+        "Kilo Code CLI，`kilo acp`",
+        "kilo",
+        &["acp"],
+        Distribution::binary("kilo"),
+        "https://kilo.ai",
+        "https://kilo.ai/docs/code-with-ai/platforms/cli",
+    ));
+    presets.push(preset(
+        "omp",
+        "OMP",
+        "OMP 编码 Agent，`omp acp`",
+        "omp",
+        &["acp"],
+        Distribution::binary("omp"),
+        "https://omp.sh",
+        "https://omp.sh",
+    ));
+    presets.push(with_env(
+        preset(
+            "muse",
+            "Muse Code",
+            "Meta Muse Code，`muse acp`（需开启实验性 ACP 开关）",
+            "muse",
+            &["acp"],
+            Distribution::binary("muse"),
+            "https://dev.meta.ai/docs",
+            "https://dev.meta.ai/docs",
+        ),
+        &[("MUSE_EXPERIMENTAL_ACP", "on")],
+    ));
+    presets.push(preset(
+        "codewhale",
+        "CodeWhale",
+        "CodeWhale 编码 Agent，`codewhale serve --acp`",
+        "codewhale",
+        &["serve", "--acp"],
+        Distribution::binary("codewhale"),
+        "https://codewhale.net",
+        "https://codewhale.net",
+    ));
+    presets.push(preset(
+        "kimchi",
+        "Kimchi",
+        "Kimchi 编码 Agent，`kimchi --mode acp`",
+        "kimchi",
+        &["--mode", "acp"],
+        Distribution::binary("kimchi"),
+        "https://kimchi.dev",
+        "https://kimchi.dev",
+    ));
+    presets.push(preset(
+        "devin",
+        "Devin",
+        "Devin CLI，`devin acp`",
+        "devin",
+        &["acp"],
+        Distribution::binary("devin"),
+        "https://docs.devin.ai/cli",
+        "https://docs.devin.ai/cli",
+    ));
+    presets.push(preset(
+        "cortex-code",
+        "Cortex Code",
+        "Snowflake Cortex Code CLI，`cortex acp serve`",
+        "cortex",
+        &["acp", "serve"],
+        Distribution::binary("cortex"),
+        "https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-cli",
+        "https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-cli",
+    ));
+    presets.push(preset(
+        "corust-agent",
+        "Corust Agent",
+        "Corust Agent，`corust-agent-acp`",
+        "corust-agent-acp",
+        &[],
+        Distribution::binary("corust-agent-acp"),
+        "https://corust.ai",
+        "https://corust.ai",
+    ));
+    presets.push(preset(
+        "crow-cli",
+        "crow-cli",
+        "crow-cli 编码 Agent，`crow-cli acp`",
+        "crow-cli",
+        &["acp"],
+        Distribution::binary("crow-cli"),
+        "https://github.com/crow-cli/crow-cli",
+        "https://github.com/crow-cli/crow-cli",
+    ));
+    presets.push(preset(
+        "junie",
+        "Junie",
+        "JetBrains Junie，`junie --acp=true`",
+        "junie",
+        &["--acp=true"],
+        Distribution::binary("junie"),
+        "https://junie.jetbrains.com",
+        "https://junie.jetbrains.com",
+    ));
+    presets.push(preset(
+        "mistral-vibe",
+        "Mistral Vibe",
+        "Mistral Vibe，经 `vibe-acp` 适配器接入 ACP",
+        "vibe-acp",
+        &[],
+        Distribution::binary("vibe-acp"),
+        "https://github.com/mistralai/mistral-vibe",
+        "https://github.com/mistralai/mistral-vibe",
+    ));
+    presets.push(preset(
+        "poolside",
+        "Poolside",
+        "Poolside CLI，`pool acp`",
+        "pool",
+        &["acp"],
+        Distribution::binary("pool"),
+        "https://poolside.ai",
+        "https://poolside.ai",
+    ));
+    presets.push(preset(
+        "stakpak",
+        "Stakpak",
+        "Stakpak 编码 Agent，`stakpak acp`",
+        "stakpak",
+        &["acp"],
+        Distribution::binary("stakpak"),
+        "https://stakpak.dev",
+        "https://stakpak.dev",
+    ));
+    presets.push(with_env(
+        preset(
+            "vtcode",
+            "VT Code",
+            "VT Code 编码 Agent，`vtcode acp`（需开启 ACP 桥接）",
+            "vtcode",
+            &["acp"],
+            Distribution::binary("vtcode"),
+            "https://github.com/vinhnx/VTCode",
+            "https://github.com/vinhnx/VTCode",
+        ),
+        &[("VT_ACP_ENABLED", "1")],
+    ));
+    presets.push(with_env(
+        preset(
+            "fast-agent",
+            "fast-agent",
+            "fast-agent（Python 包，经 uvx 启动）",
+            "uvx",
+            &["fast-agent-acp", "-x"],
+            Distribution::uvx("fast-agent-acp").with_args(["-x"]),
+            "https://docs.astral.sh/uv/",
+            "https://docs.astral.sh/uv/",
+        ),
+        &[("FAST_AGENT_MODEL", "codexplan")],
+    ));
+    presets.push(preset(
+        "minion",
+        "Minion Code",
+        "Minion Code（Python 包，经 uvx 启动）",
+        "uvx",
+        &[
+            "--from",
+            "minion-code",
+            "--with",
+            "agent-client-protocol<1",
+            "minion-code",
+            "acp",
+        ],
+        Distribution::uvx("minion-code").with_args(["--with", "agent-client-protocol<1"]),
+        "https://docs.astral.sh/uv/",
+        "https://docs.astral.sh/uv/",
+    ));
+    presets.push(with_env(
+        preset(
+            "deveco",
+            "DevEco Code",
+            "华为 DevEco Code，`deveco acp`",
+            "deveco",
+            &["acp"],
+            Distribution::binary("deveco"),
+            "https://www.npmjs.com/package/@deveco/deveco-code",
+            "https://www.npmjs.com/package/@deveco/deveco-code",
+        ),
+        &[("DEVECO_DISABLE_AUTOUPDATE", "1")],
+    ));
+
     presets
 }
 
 // 预设是一张声明式清单：8 个字段正好对应 `AgentPreset` 的必填项，
-// 拆成结构体只会让 27 条内置条目更难读。
+// 拆成结构体只会让 55 条内置条目更难读。
 #[allow(clippy::too_many_arguments)]
 fn preset(
     id: &str,
@@ -1070,6 +1390,15 @@ fn preset(
         docs_url: docs_url.to_string(),
     }
 }
+
+/// 给一条预设追加环境变量（如关闭自动更新、开启实验性 ACP 开关）。
+fn with_env(mut preset: AgentPreset, env: &[(&str, &str)]) -> AgentPreset {
+    for (key, value) in env {
+        preset.env.insert((*key).to_string(), (*value).to_string());
+    }
+    preset
+}
+
 /// 版本目录下的可执行文件路径。
 fn managed_bin_path(dir: &Path, bin: &str) -> PathBuf {
     let name = if cfg!(windows) {
@@ -1150,11 +1479,12 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_covers_twenty_presets() -> AcpResult<()> {
+    fn builtin_registry_covers_kettu_catalog() -> AcpResult<()> {
         let registry = AgentRegistry::builtin();
-        assert!(
-            registry.len() >= 20,
-            "内置预设必须 ≥20 个，实际 {}",
+        assert_eq!(
+            registry.len(),
+            55,
+            "内置预设应与 Kettu 目录对齐（27 旧 + 28 新），实际 {}",
             registry.len()
         );
         let mut ids = std::collections::HashSet::new();
@@ -1162,9 +1492,244 @@ mod tests {
             validate_agent_id(&preset.id)?;
             assert!(ids.insert(preset.id.clone()), "id 重复：{}", preset.id);
             assert!(!preset.name.trim().is_empty());
-            assert!(!preset.launch_command().program.trim().is_empty());
+            assert!(
+                !preset.description.trim().is_empty(),
+                "`{}` 缺少描述",
+                preset.id
+            );
+            assert!(
+                !preset.launch_command().program.trim().is_empty(),
+                "`{}` 缺少启动命令",
+                preset.id
+            );
+            assert!(
+                !preset.website.trim().is_empty(),
+                "`{}` 缺少官网",
+                preset.id
+            );
+            assert!(
+                !preset.docs_url.trim().is_empty(),
+                "`{}` 缺少文档",
+                preset.id
+            );
         }
         Ok(())
+    }
+
+    #[test]
+    fn kettu_harnesses_resolve_grounded_launch_commands() {
+        struct ExpectedLaunch {
+            id: &'static str,
+            program: &'static str,
+            args: &'static [&'static str],
+            env: &'static [(&'static str, &'static str)],
+        }
+
+        let registry = AgentRegistry::builtin();
+        let expected = [
+            ExpectedLaunch {
+                id: "auggie",
+                program: "npx",
+                args: &["-y", "@augmentcode/auggie", "--acp"],
+                env: &[("AUGMENT_DISABLE_AUTO_UPDATE", "1")],
+            },
+            ExpectedLaunch {
+                id: "codebuddy",
+                program: "npx",
+                args: &["-y", "@tencent-ai/codebuddy-code", "--acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "deepagents",
+                program: "npx",
+                args: &["-y", "deepagents-acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "dimcode",
+                program: "npx",
+                args: &["-y", "dimcode", "acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "dirac",
+                program: "npx",
+                args: &["-y", "dirac-cli", "--acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "glm",
+                program: "npx",
+                args: &["-y", "glm-acp-agent"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "nova",
+                program: "npx",
+                args: &["-y", "@compass-ai/nova", "acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "qoder-cn",
+                program: "npx",
+                args: &["-y", "@qodercn-ai/qoderclicn", "--acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "sigit",
+                program: "npx",
+                args: &["-y", "@smbcloud/sigit"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "autohand",
+                program: "npx",
+                args: &["-y", "@autohandai/autohand-acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "bob",
+                program: "npx",
+                args: &["-y", "@ibm/bob", "acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "kilo",
+                program: "kilo",
+                args: &["acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "omp",
+                program: "omp",
+                args: &["acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "muse",
+                program: "muse",
+                args: &["acp"],
+                env: &[("MUSE_EXPERIMENTAL_ACP", "on")],
+            },
+            ExpectedLaunch {
+                id: "codewhale",
+                program: "codewhale",
+                args: &["serve", "--acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "kimchi",
+                program: "kimchi",
+                args: &["--mode", "acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "devin",
+                program: "devin",
+                args: &["acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "cortex-code",
+                program: "cortex",
+                args: &["acp", "serve"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "corust-agent",
+                program: "corust-agent-acp",
+                args: &[],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "crow-cli",
+                program: "crow-cli",
+                args: &["acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "junie",
+                program: "junie",
+                args: &["--acp=true"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "mistral-vibe",
+                program: "vibe-acp",
+                args: &[],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "poolside",
+                program: "pool",
+                args: &["acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "stakpak",
+                program: "stakpak",
+                args: &["acp"],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "vtcode",
+                program: "vtcode",
+                args: &["acp"],
+                env: &[("VT_ACP_ENABLED", "1")],
+            },
+            ExpectedLaunch {
+                id: "fast-agent",
+                program: "uvx",
+                args: &["fast-agent-acp", "-x"],
+                env: &[("FAST_AGENT_MODEL", "codexplan")],
+            },
+            ExpectedLaunch {
+                id: "minion",
+                program: "uvx",
+                args: &[
+                    "--from",
+                    "minion-code",
+                    "--with",
+                    "agent-client-protocol<1",
+                    "minion-code",
+                    "acp",
+                ],
+                env: &[],
+            },
+            ExpectedLaunch {
+                id: "deveco",
+                program: "deveco",
+                args: &["acp"],
+                env: &[("DEVECO_DISABLE_AUTOUPDATE", "1")],
+            },
+        ];
+
+        for expected in expected {
+            let Some(preset) = registry.resolve(expected.id) else {
+                panic!("缺少 Kettu 预设 `{}`", expected.id);
+            };
+            let launch = preset.launch_command();
+            assert_eq!(
+                launch.program, expected.program,
+                "`{}` 的启动程序不符",
+                expected.id
+            );
+            let expected_args: Vec<String> =
+                expected.args.iter().map(|arg| arg.to_string()).collect();
+            assert_eq!(
+                launch.args, expected_args,
+                "`{}` 的启动参数不符",
+                expected.id
+            );
+            for &(key, value) in expected.env {
+                assert_eq!(
+                    launch.env.get(key).map(String::as_str),
+                    Some(value),
+                    "`{}` 的环境变量 `{key}` 不符",
+                    expected.id
+                );
+            }
+        }
     }
 
     #[test]
