@@ -2,21 +2,25 @@
 //!
 //! 分屏只做两栏（主窗格 + 紧凑次窗格），比例限制在
 //! [`SPLIT_RATIO_MIN`]..=[`SPLIT_RATIO_MAX`]，并在容器足够宽时保证两栏都不窄于
-//! [`SPLIT_MIN_PANE_WIDTH`]。所有比例换算都是纯函数，拖拽状态只活在内存里，
-//! 不写配置、不引入动画。
+//! [`SPLIT_MIN_PANE_WIDTH`]。比例换算都是纯函数；拖拽起点只活在内存里，
+//! 开关与比例由壳层在切换 / 松手后写入 [`WorkbenchSettings`]（防抖落盘）。
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
+use melody_core::config::{
+    clamp_split_ratio, WorkbenchSettings, WORKBENCH_SPLIT_RATIO_DEFAULT, WORKBENCH_SPLIT_RATIO_MAX,
+    WORKBENCH_SPLIT_RATIO_MIN,
+};
 
 /// 默认比例：两栏各占一半。
-pub const SPLIT_RATIO_DEFAULT: f32 = 0.5;
+pub const SPLIT_RATIO_DEFAULT: f32 = WORKBENCH_SPLIT_RATIO_DEFAULT;
 /// 主窗格最小占比。
-pub const SPLIT_RATIO_MIN: f32 = 0.25;
+pub const SPLIT_RATIO_MIN: f32 = WORKBENCH_SPLIT_RATIO_MIN;
 /// 主窗格最大占比。
-pub const SPLIT_RATIO_MAX: f32 = 0.75;
+pub const SPLIT_RATIO_MAX: f32 = WORKBENCH_SPLIT_RATIO_MAX;
 /// 分隔条命中带宽度（逻辑像素）。
 pub const SPLIT_DIVIDER_WIDTH: f32 = 6.0;
 /// 容器够宽时单栏的最小宽度（逻辑像素）。
@@ -39,10 +43,7 @@ impl Render for SplitDividerDragHandle {
 
 /// 把比例夹到允许范围；非有限值回退到默认比例，绝不让 NaN 进布局。
 pub fn clamp_ratio(ratio: f32) -> f32 {
-    if !ratio.is_finite() {
-        return SPLIT_RATIO_DEFAULT;
-    }
-    ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+    clamp_split_ratio(ratio)
 }
 
 /// 拖拽位移 → 新比例。
@@ -99,6 +100,16 @@ impl SplitPaneState {
         Self {
             open: false,
             ratio: SPLIT_RATIO_DEFAULT,
+            drag_origin: None,
+            drag_started: false,
+        }
+    }
+
+    /// 从持久化的布局恢复（比例经 [`clamp_ratio`] 钳制，拖拽状态清空）。
+    pub fn restore(open: bool, ratio: f32) -> Self {
+        Self {
+            open,
+            ratio: clamp_ratio(ratio),
             drag_origin: None,
             drag_started: false,
         }
@@ -167,6 +178,22 @@ impl SplitPaneState {
     pub fn end_drag(&mut self) {
         self.drag_origin = None;
         self.drag_started = false;
+    }
+
+    /// 把当前开关与比例写入配置；比例被钳制后再比较，返回是否真的变化。
+    pub fn write_to(&self, settings: &mut WorkbenchSettings) -> bool {
+        let (open, ratio) = self.persisted();
+        let before = settings.split();
+        if before == (open, ratio) {
+            return false;
+        }
+        settings.set_split(open, ratio);
+        true
+    }
+
+    /// 当前需要持久化的 `(开关, 比例)`。
+    pub fn persisted(&self) -> (bool, f32) {
+        (self.open, clamp_ratio(self.ratio))
     }
 }
 
@@ -282,6 +309,8 @@ mod tests {
         Modifiers, MouseButton, ParentElement as _, Render, Styled as _, TestAppContext, Window,
     };
 
+    use melody_core::config::WorkbenchSettings;
+
     use super::{
         clamp_ratio, ratio_for_drag, ratio_for_extent, render_split_pane, SplitDividerDragHandle,
         SplitPaneState, SPLIT_DIVIDER_WIDTH, SPLIT_MIN_PANE_WIDTH, SPLIT_RATIO_DEFAULT,
@@ -377,6 +406,48 @@ mod tests {
         state.end_drag();
         assert!(!state.is_dragging());
         assert!(!state.drag_started());
+    }
+
+    #[test]
+    fn restore_clamps_ratio_and_discards_drag_state() {
+        let restored = SplitPaneState::restore(true, 0.9);
+        assert!(restored.is_open());
+        assert!((restored.ratio() - SPLIT_RATIO_MAX).abs() < f32::EPSILON);
+        assert!(!restored.is_dragging());
+        assert!(!restored.drag_started());
+
+        let broken = SplitPaneState::restore(true, f32::NAN);
+        assert!((broken.ratio() - SPLIT_RATIO_DEFAULT).abs() < f32::EPSILON);
+        assert_eq!(broken.persisted(), (true, SPLIT_RATIO_DEFAULT));
+
+        let closed = SplitPaneState::restore(false, 0.4);
+        assert!(!closed.is_open());
+        assert!((closed.ratio() - 0.4).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn drag_end_commits_ratio_to_workbench_settings() {
+        let mut state = SplitPaneState::restore(true, 0.5);
+        let mut settings = WorkbenchSettings::default();
+        assert!(state.write_to(&mut settings), "打开状态应写入配置");
+        assert_eq!(settings.split(), (true, 0.5));
+        assert!(!state.write_to(&mut settings), "无变化不重复写");
+
+        // 拖动期间只改内存比例，松手（end_drag）后才写回配置。
+        state.begin_drag(100.0);
+        assert!(state.drag_to(200.0, 1000.0));
+        assert!((state.ratio() - 0.6).abs() < 1e-5);
+        assert_eq!(settings.split(), (true, 0.5), "拖动中不写配置");
+        state.end_drag();
+        assert!(state.write_to(&mut settings));
+        assert!((settings.split_ratio - 0.6).abs() < 1e-5);
+        assert!(settings.split_open);
+
+        // 关闭分屏保留上次比例，只把开关置回 false。
+        state.close();
+        assert!(state.write_to(&mut settings));
+        assert!(!settings.split_open);
+        assert!((settings.split_ratio - 0.6).abs() < 1e-5);
     }
 
     #[test]

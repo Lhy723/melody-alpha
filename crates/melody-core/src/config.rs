@@ -398,6 +398,11 @@ pub struct WorkbenchSettings {
     pub composer_mode: Option<String>,
     /// Composer 里选中的思考强度 id（`None` 表示跟随 Agent 默认）。
     pub composer_effort: Option<String>,
+    /// 工作台双栏分屏是否打开。
+    pub split_open: bool,
+    /// 分屏主窗格占比，约束在
+    /// [`WORKBENCH_SPLIT_RATIO_MIN`]..=[`WORKBENCH_SPLIT_RATIO_MAX`]。
+    pub split_ratio: f32,
 }
 
 /// 终端抽屉高度下限。
@@ -412,6 +417,21 @@ pub const WORKBENCH_CONTEXT_WIDTH_MIN: f32 = 240.0;
 pub const WORKBENCH_CONTEXT_WIDTH_MAX: f32 = 560.0;
 /// 上下文面板默认宽度。
 pub const WORKBENCH_CONTEXT_WIDTH_DEFAULT: f32 = 320.0;
+/// 分屏主窗格最小占比。
+pub const WORKBENCH_SPLIT_RATIO_MIN: f32 = 0.25;
+/// 分屏主窗格最大占比。
+pub const WORKBENCH_SPLIT_RATIO_MAX: f32 = 0.75;
+/// 分屏默认比例：两栏各占一半。
+pub const WORKBENCH_SPLIT_RATIO_DEFAULT: f32 = 0.5;
+
+/// 把分屏比例夹到允许范围；非有限值回退到默认比例。
+pub fn clamp_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(WORKBENCH_SPLIT_RATIO_MIN, WORKBENCH_SPLIT_RATIO_MAX)
+    } else {
+        WORKBENCH_SPLIT_RATIO_DEFAULT
+    }
+}
 
 impl Default for WorkbenchSettings {
     fn default() -> Self {
@@ -427,6 +447,8 @@ impl Default for WorkbenchSettings {
             composer_model: None,
             composer_mode: None,
             composer_effort: None,
+            split_open: false,
+            split_ratio: WORKBENCH_SPLIT_RATIO_DEFAULT,
         }
     }
 }
@@ -446,6 +468,18 @@ impl WorkbenchSettings {
             WORKBENCH_CONTEXT_WIDTH_MAX,
             WORKBENCH_CONTEXT_WIDTH_DEFAULT,
         );
+        self.split_ratio = clamp_split_ratio(self.split_ratio);
+    }
+
+    /// 分屏开关与主窗格占比（已钳制）。
+    pub fn split(&self) -> (bool, f32) {
+        (self.split_open, clamp_split_ratio(self.split_ratio))
+    }
+
+    /// 记录分屏开关与比例（比例经 [`clamp_split_ratio`] 钳制）。
+    pub fn set_split(&mut self, open: bool, ratio: f32) {
+        self.split_open = open;
+        self.split_ratio = clamp_split_ratio(ratio);
     }
 }
 
@@ -2362,6 +2396,67 @@ mod tests {
             loaded.command_palette.recent_command_ids,
             vec!["toggle-sidebar".to_string(), "theme-dark".to_string()]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn split_pane_settings_default_clamp_and_roundtrip() -> TestResult {
+        // 默认关闭、比例 0.5；旧版 config.json 没有字段时同样取默认值。
+        let defaults = WorkbenchSettings::default();
+        assert!(!defaults.split_open);
+        assert!((defaults.split_ratio - WORKBENCH_SPLIT_RATIO_DEFAULT).abs() < f32::EPSILON);
+        assert_eq!(defaults.split(), (false, WORKBENCH_SPLIT_RATIO_DEFAULT));
+        let legacy: AppConfig = serde_json::from_str("{}")?;
+        assert_eq!(
+            legacy.workbench.split(),
+            (false, WORKBENCH_SPLIT_RATIO_DEFAULT)
+        );
+
+        // 越界 / 非有限比例一律钳制到协议范围或回退默认值。
+        for (input, expected) in [
+            (-1.0, WORKBENCH_SPLIT_RATIO_MIN),
+            (0.0, WORKBENCH_SPLIT_RATIO_MIN),
+            (0.6, 0.6),
+            (2.0, WORKBENCH_SPLIT_RATIO_MAX),
+            (f32::NAN, WORKBENCH_SPLIT_RATIO_DEFAULT),
+            (f32::INFINITY, WORKBENCH_SPLIT_RATIO_DEFAULT),
+        ] {
+            assert!(
+                (clamp_split_ratio(input) - expected).abs() < f32::EPSILON,
+                "{input}"
+            );
+        }
+        let mut settings = WorkbenchSettings {
+            split_open: true,
+            split_ratio: 9.0,
+            ..WorkbenchSettings::default()
+        };
+        settings.sanitize();
+        assert!((settings.split_ratio - WORKBENCH_SPLIT_RATIO_MAX).abs() < f32::EPSILON);
+        assert_eq!(settings.split(), (true, WORKBENCH_SPLIT_RATIO_MAX));
+
+        // 写盘 → 读回：开关与合法比例原样保留，越界比例被 normalize 钳制。
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let mut config = AppConfig::default();
+        config.workbench.set_split(true, 0.62);
+        assert_eq!(config.workbench.split(), (true, 0.62));
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.workbench.split(), (true, 0.62));
+
+        fs::write(
+            store.config_path(),
+            br#"{"workbench":{"split_open":true,"split_ratio":0.01}}"#,
+        )?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.workbench.split(), (true, WORKBENCH_SPLIT_RATIO_MIN));
+
+        // 关闭分屏时保留上次比例，只把开关置回 false。
+        config.workbench.set_split(false, 0.62);
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.workbench.split(), (false, 0.62));
         Ok(())
     }
 }

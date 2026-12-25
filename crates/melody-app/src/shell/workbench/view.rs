@@ -4602,12 +4602,18 @@ impl WorkbenchView {
         }
         let open = self.split_open;
         let toggle = self.split_toggle.clone();
+        let hint = crate::shortcuts::shortcut_hint("toggle-workbench-split");
+        let tooltip = if open {
+            format!("关闭分屏 {hint}")
+        } else {
+            format!("分屏 {hint}")
+        };
         probe(
             Button::new("wb-header-split")
                 .ghost()
                 .small()
                 .selected(open)
-                .tooltip(if open { "关闭分屏" } else { "分屏" })
+                .tooltip(tooltip)
                 .icon(Icon::new(IconName::Split).size_4())
                 .on_click(move |_, window, cx| {
                     if let Some(handler) = toggle.clone() {
