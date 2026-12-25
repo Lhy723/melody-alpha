@@ -36,6 +36,10 @@ use crate::error::DbError;
 use crate::util::now_ms;
 use crate::Db;
 
+// `lib.rs` 不在本次任务允许改动的文件范围内，工作台通过 `agents_db::schema`
+// 路径取用排队消息仓储（与表定义同处一个公开模块，避免新开导出入口）。
+pub use crate::repo::{QueuedPromptDraft, QueuedPromptRepo, QueuedPromptRow};
+
 /// 一条迁移脚本。
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
@@ -46,7 +50,7 @@ pub struct Migration {
 }
 
 /// 全部业务表（含 FTS5 虚拟表），顺序与 `docs/04` 的表格一致。
-pub const BUSINESS_TABLES: [&str; 16] = [
+pub const BUSINESS_TABLES: [&str; 17] = [
     "workspaces",
     "sessions",
     "messages",
@@ -63,6 +67,7 @@ pub const BUSINESS_TABLES: [&str; 16] = [
     "repo_connections",
     "sync_configs",
     "delegations",
+    "queued_prompts",
 ];
 
 /// 迁移 1：13 张关系表与全部索引。
@@ -401,6 +406,30 @@ const MIGRATION_V7: &str = r#"
 ALTER TABLE delegations ADD COLUMN child_session_id TEXT;
 "#;
 
+/// 迁移 8：会话排队消息（`queued_prompts`）。
+///
+/// 工作台的排队消息原先只在视图内存里，重启就丢。这里落表：
+///
+/// - 每行一条待发消息，`position` 决定同会话内的发送顺序（0 起）；
+/// - `files_json` / `images_json` 保存入队时摘下来的附件（原始 JSON 文本）；
+/// - `paused` 记该会话的队列暂停态（Stop / 回合出错后不自动开下一轮）；
+/// - `session_id` 挂 `ON DELETE CASCADE`：删会话时连同排队消息一起清掉。
+const MIGRATION_V8: &str = r#"
+CREATE TABLE IF NOT EXISTS queued_prompts (
+    id          TEXT PRIMARY KEY NOT NULL,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    position    INTEGER NOT NULL,
+    text        TEXT NOT NULL,
+    files_json  TEXT,
+    images_json TEXT,
+    paused      INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_queued_prompts_session_position
+    ON queued_prompts (session_id, position);
+"#;
+
 /// 全部迁移，按版本号升序。
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -431,10 +460,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: MIGRATION_V7,
     },
+    Migration {
+        version: 8,
+        sql: MIGRATION_V8,
+    },
 ];
 
 /// 当前代码期望的 Schema 版本。
-pub const LATEST_VERSION: i64 = 7;
+pub const LATEST_VERSION: i64 = 8;
 
 /// 应用所有未执行的迁移（幂等、原子）。
 pub(crate) fn migrate(db: &Db) -> Result<(), DbError> {

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use agents_acp::ImportedTranscript;
+use agents_db::schema::{QueuedPromptDraft, QueuedPromptRepo};
 use agents_db::{
     Db, DbResult, Delegation, DelegationRepo, MessageRepo, Session, SessionRepo, Workspace,
     WorkspaceRepo,
@@ -39,12 +40,33 @@ pub struct WorkspaceNode {
     pub sessions: Vec<Session>,
 }
 
+/// 一条被持久化的排队消息（只含内容，顺序由数组下标决定）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredQueuedPrompt {
+    /// 消息正文（已 trim）。
+    pub text: String,
+    /// 文件附件（JSON 数组，原样保存 / 还原）。
+    pub files_json: Option<String>,
+    /// 图片附件（JSON 数组，原样保存 / 还原）。
+    pub images_json: Option<String>,
+}
+
+/// 某个会话的排队快照：消息按发送顺序排列，外加队列是否暂停。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueuedPromptSnapshot {
+    /// 按发送顺序排列的排队消息。
+    pub prompts: Vec<StoredQueuedPrompt>,
+    /// 队列是否处于暂停态（Stop / 回合出错后不自动开下一轮）。
+    pub paused: bool,
+}
+
 /// 工作台存储入口。
 pub struct WorkbenchStore {
     workspaces: WorkspaceRepo,
     sessions: SessionRepo,
     messages: MessageRepo,
     delegations: DelegationRepo,
+    queued_prompts: QueuedPromptRepo,
 }
 
 impl WorkbenchStore {
@@ -69,6 +91,7 @@ impl WorkbenchStore {
             workspaces: WorkspaceRepo::new(db.clone()),
             sessions: SessionRepo::new(db.clone()),
             messages: MessageRepo::new(db.clone()),
+            queued_prompts: QueuedPromptRepo::new(db.clone()),
             delegations: DelegationRepo::new(db),
         }
     }
@@ -266,6 +289,61 @@ impl WorkbenchStore {
     pub fn recover_interrupted_delegations(&self) -> DbResult<usize> {
         self.delegations.recover_interrupted()
     }
+
+    /// 读取某会话的排队消息（按发送顺序）与暂停态。
+    pub fn list_queued_prompts(&self, session_id: &str) -> DbResult<QueuedPromptSnapshot> {
+        let mut prompts = Vec::new();
+        let mut paused = false;
+        let mut offset = 0;
+        loop {
+            let page = self
+                .queued_prompts
+                .list_by_session(session_id, offset, PAGE_LIMIT)?;
+            let count = page.len() as i64;
+            for row in page {
+                paused |= row.paused;
+                prompts.push(StoredQueuedPrompt {
+                    text: row.text,
+                    files_json: row.files_json,
+                    images_json: row.images_json,
+                });
+            }
+            if count < PAGE_LIMIT {
+                break;
+            }
+            offset += PAGE_LIMIT;
+        }
+        Ok(QueuedPromptSnapshot { prompts, paused })
+    }
+
+    /// 把某会话的整个队列（顺序 + 暂停态）写入库中：事务内整队替换。
+    pub fn save_queued_prompts(
+        &self,
+        session_id: &str,
+        prompts: &[StoredQueuedPrompt],
+        paused: bool,
+    ) -> DbResult<()> {
+        let drafts: Vec<QueuedPromptDraft> = prompts
+            .iter()
+            .map(|prompt| QueuedPromptDraft {
+                text: prompt.text.clone(),
+                files_json: prompt.files_json.clone(),
+                images_json: prompt.images_json.clone(),
+            })
+            .collect();
+        self.queued_prompts
+            .save_for_session(session_id, &drafts, paused)
+    }
+
+    /// 删除某会话的全部排队消息（删会话 / 清理会话状态时用）。
+    pub fn delete_queued_prompts(&self, session_id: &str) -> DbResult<usize> {
+        self.queued_prompts.delete_by_session(session_id)
+    }
+
+    /// 清空某会话的排队消息（队列卡片「清空」用）。
+    pub fn clear_queued_prompts(&self, session_id: &str) -> DbResult<usize> {
+        self.queued_prompts.delete_by_session(session_id)
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +508,79 @@ mod tests {
             .ok_or("缺少工作区必须报错")?;
         assert!(error.contains("工作区不存在"), "{error}");
         assert!(store.list()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_prompts_roundtrip_order_pause_and_session_delete(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use super::StoredQueuedPrompt;
+
+        let store = WorkbenchStore::open_in_memory()?;
+        let workspace = store.add_workspace(Path::new("/tmp/melody-queued-host"))?;
+        let first = store.create_session(&workspace.id)?;
+        let second = store.create_session(&workspace.id)?;
+
+        let empty = store.list_queued_prompts(&first.id)?;
+        assert!(empty.prompts.is_empty());
+        assert!(!empty.paused);
+
+        let prompts = vec![
+            StoredQueuedPrompt {
+                text: "第一条".to_string(),
+                files_json: Some(r#"[{"relative":"src/main.rs"}]"#.to_string()),
+                images_json: None,
+            },
+            StoredQueuedPrompt {
+                text: "第二条".to_string(),
+                files_json: None,
+                images_json: Some(r#"[{"name":"shot.png"}]"#.to_string()),
+            },
+        ];
+        store.save_queued_prompts(&first.id, &prompts, true)?;
+        store.save_queued_prompts(
+            &second.id,
+            &[StoredQueuedPrompt {
+                text: "别的会话".to_string(),
+                files_json: None,
+                images_json: None,
+            }],
+            false,
+        )?;
+
+        let snapshot = store.list_queued_prompts(&first.id)?;
+        assert_eq!(snapshot.prompts, prompts, "顺序与附件应原样还原");
+        assert!(snapshot.paused, "暂停态应持久化");
+        assert!(!store.list_queued_prompts(&second.id)?.paused);
+
+        // 整队替换：删掉首条并解除暂停。
+        store.save_queued_prompts(&first.id, &prompts[1..], false)?;
+        let snapshot = store.list_queued_prompts(&first.id)?;
+        assert_eq!(snapshot.prompts.len(), 1);
+        assert_eq!(snapshot.prompts[0].text, "第二条");
+        assert!(!snapshot.paused);
+
+        // 清空只影响目标会话。
+        assert_eq!(store.clear_queued_prompts(&first.id)?, 1);
+        assert!(store.list_queued_prompts(&first.id)?.prompts.is_empty());
+        assert_eq!(store.list_queued_prompts(&second.id)?.prompts.len(), 1);
+
+        // 删会话：外键级联清掉该会话的排队行。
+        store.save_queued_prompts(&first.id, &prompts, false)?;
+        assert_eq!(store.delete_queued_prompts(&first.id)?, 2);
+        assert!(store.list_queued_prompts(&first.id)?.prompts.is_empty());
+
+        store.save_queued_prompts(&first.id, &prompts, false)?;
+        assert!(store.delete_session(&first.id)?);
+        assert!(
+            store.list_queued_prompts(&first.id)?.prompts.is_empty(),
+            "删会话必须级联删除排队消息"
+        );
+        assert_eq!(
+            store.list_queued_prompts(&second.id)?.prompts.len(),
+            1,
+            "其他会话的排队消息不受影响"
+        );
         Ok(())
     }
 }
