@@ -4602,7 +4602,7 @@ impl WorkbenchView {
         }
         let open = self.split_open;
         let toggle = self.split_toggle.clone();
-        let hint = crate::shell::split_pane::SPLIT_TOGGLE_HINT;
+        let hint = crate::shortcuts::shortcut_hint("toggle-workbench-split");
         let tooltip = if open {
             format!("关闭分屏 {hint}")
         } else {

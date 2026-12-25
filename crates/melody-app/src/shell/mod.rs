@@ -62,7 +62,7 @@ use crate::settings::{SettingsEntry, SidebarWidthHandler};
 use crate::shortcuts::{
     NavigateBack, NavigateForward, NewWorkbenchSession, OpenCommandPalette, OpenWorkbench,
     SaveWorkbenchFile, ToggleSidebar, ToggleThemeMode, ToggleWorkbenchContextPanel,
-    ToggleWorkbenchTerminal,
+    ToggleWorkbenchSplit, ToggleWorkbenchTerminal,
 };
 use crate::theme_bridge::ShellPalette;
 use melody_plugin_api::{UiEvent, ViewNode};
@@ -82,13 +82,9 @@ use pages::{
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
 };
-use split_pane::{
-    SplitDividerDragHandle, SplitPaneState, SplitToggleHandler, SPLIT_TOGGLE_KEYSTROKE,
-};
+use split_pane::{SplitDividerDragHandle, SplitPaneState, SplitToggleHandler};
 use workbench::{WorkbenchSidebar, WorkbenchView};
 use workspace_shell::WorkspaceShell;
-
-gpui_kit::actions!(melody, [ToggleWorkbenchSplit]);
 
 /// 通用点击回调。
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -912,11 +908,6 @@ impl ShellView {
         shell.workbench_view.update(cx, |view, _| {
             view.set_split_toggle(split_toggle);
         });
-        cx.bind_keys([KeyBinding::new(
-            SPLIT_TOGGLE_KEYSTROKE,
-            ToggleWorkbenchSplit,
-            None,
-        )]);
         if initial_split_open {
             shell.ensure_workbench_secondary(window, cx);
             shell.workbench_view.update(cx, |view, cx| {
@@ -2646,6 +2637,7 @@ impl Render for ShellView {
             .update(cx, |center, cx| center.flush_closed_windows(cx));
         if self.workbench_split.drag_started() && !cx.has_active_drag() {
             self.workbench_split.end_drag();
+            self.persist_workbench_split(cx);
         }
         let (appearance, stored_collapsed, configured_width) = {
             let state = self.app_state.read(cx);
@@ -4313,11 +4305,12 @@ mod tests {
     fn split_shortcut_toggles_split(cx: &mut TestAppContext) {
         use melody_core::{AppConfig, ConfigStore};
 
-        use super::split_pane::SPLIT_TOGGLE_KEYSTROKE;
         use super::ShellView;
         use crate::app_state::AppState;
+        use crate::shortcuts::{register_key_bindings, SHORTCUT_SPECS};
 
         cx.update(gpui_kit::init);
+        cx.update(register_key_bindings);
         let dir = tempfile::tempdir().expect("临时目录");
         let store = ConfigStore::new(dir.path().join("config"));
         let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, AppConfig::default())));
@@ -4328,11 +4321,60 @@ mod tests {
             let _ = window.draw(cx);
         });
         assert!(!shell.read_with(cx, |shell, _| shell.workbench_split.is_open()));
-        cx.simulate_keystrokes(SPLIT_TOGGLE_KEYSTROKE);
+        let keystroke = SHORTCUT_SPECS
+            .iter()
+            .find(|spec| spec.id == "toggle-workbench-split")
+            .and_then(|spec| spec.keystroke())
+            .expect("快捷键表应包含切换分屏");
+        cx.simulate_keystrokes(keystroke);
         cx.run_until_parked();
         assert!(
             shell.read_with(cx, |shell, _| shell.workbench_split.is_open()),
             "快捷键应切换分屏"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn render_time_lost_mouse_up_fallback_persists_dragged_ratio(cx: &mut TestAppContext) {
+        use melody_core::{AppConfig, ConfigStore};
+
+        use super::ShellView;
+        use crate::app_state::AppState;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let store = ConfigStore::new(dir.path().join("config"));
+        let mut config = AppConfig::default();
+        config.workbench.set_split(true, 0.5);
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, config)));
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| ShellView::new(app_state.clone(), window, cx));
+        cx.run_until_parked();
+
+        // 拖拽改了比例但松手事件丢失（例如 Cmd+Tab 失焦）：只剩 drag_started。
+        shell.update(cx, |shell, _| {
+            shell.workbench_split.begin_drag(100.0);
+            assert!(shell.workbench_split.drag_to(200.0, 1000.0));
+            assert!(shell.workbench_split.drag_started());
+            assert!(shell.workbench_split.is_dragging());
+        });
+        assert!(
+            (app_state.read_with(cx, |state, _| state.workbench().split_ratio) - 0.5).abs()
+                < f32::EPSILON,
+            "渲染前不应提前写配置"
+        );
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !shell.read_with(cx, |shell, _| shell.workbench_split.drag_started()),
+            "渲染兜底应结束拖拽"
+        );
+        assert!(!shell.read_with(cx, |shell, _| shell.workbench_split.is_dragging()));
+        let ratio = app_state.read_with(cx, |state, _| state.workbench().split_ratio);
+        assert!(
+            (ratio - 0.6).abs() < 0.02,
+            "丢失松手事件时渲染兜底应持久化拖拽比例，实际 {ratio}"
         );
     }
 

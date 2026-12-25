@@ -21,18 +21,6 @@ pub const SPLIT_RATIO_DEFAULT: f32 = WORKBENCH_SPLIT_RATIO_DEFAULT;
 pub const SPLIT_RATIO_MIN: f32 = WORKBENCH_SPLIT_RATIO_MIN;
 /// 主窗格最大占比。
 pub const SPLIT_RATIO_MAX: f32 = WORKBENCH_SPLIT_RATIO_MAX;
-/// 切换分屏的快捷键（macOS `⌘\`，其他平台 `Ctrl+\`）。
-pub const SPLIT_TOGGLE_KEYSTROKE: &str = if cfg!(target_os = "macos") {
-    "cmd-\\"
-} else {
-    "ctrl-\\"
-};
-/// 显示给用户的快捷键文案。
-pub const SPLIT_TOGGLE_HINT: &str = if cfg!(target_os = "macos") {
-    "⌘\\"
-} else {
-    "Ctrl+\\"
-};
 /// 分隔条命中带宽度（逻辑像素）。
 pub const SPLIT_DIVIDER_WIDTH: f32 = 6.0;
 /// 容器够宽时单栏的最小宽度（逻辑像素）。
@@ -326,9 +314,8 @@ mod tests {
     use super::{
         clamp_ratio, ratio_for_drag, ratio_for_extent, render_split_pane, SplitDividerDragHandle,
         SplitPaneState, SPLIT_DIVIDER_WIDTH, SPLIT_MIN_PANE_WIDTH, SPLIT_RATIO_DEFAULT,
-        SPLIT_RATIO_MAX, SPLIT_RATIO_MIN, SPLIT_TOGGLE_KEYSTROKE,
+        SPLIT_RATIO_MAX, SPLIT_RATIO_MIN,
     };
-    use crate::shell::ToggleWorkbenchSplit;
 
     #[test]
     fn toggle_open_close_round_trips() {
@@ -461,12 +448,6 @@ mod tests {
         assert!(state.write_to(&mut settings));
         assert!(!settings.split_open);
         assert!((settings.split_ratio - 0.6).abs() < 1e-5);
-    }
-
-    #[test]
-    fn toggle_keystroke_is_parseable() {
-        let _binding =
-            gpui_kit::KeyBinding::new(SPLIT_TOGGLE_KEYSTROKE, ToggleWorkbenchSplit, None);
     }
 
     #[test]

@@ -32,6 +32,7 @@ gpui_kit::actions!(
         NewWorkbenchSession,
         ToggleWorkbenchTerminal,
         ToggleWorkbenchContextPanel,
+        ToggleWorkbenchSplit,
         SaveWorkbenchFile,
         ToggleThemeMode,
         HideOrCloseWindow,
@@ -120,6 +121,8 @@ pub enum ShortcutAction {
     ToggleWorkbenchTerminal,
     /// 开关工作台右侧上下文面板。
     ToggleWorkbenchContextPanel,
+    /// 展开 / 收起工作台双栏分屏。
+    ToggleWorkbenchSplit,
     /// 保存右侧「代码」页当前文件。
     SaveWorkbenchFile,
     /// 在浅色 / 深色模式间快速切换。
@@ -147,6 +150,7 @@ impl ShortcutAction {
             Self::NewWorkbenchSession => Box::new(NewWorkbenchSession),
             Self::ToggleWorkbenchTerminal => Box::new(ToggleWorkbenchTerminal),
             Self::ToggleWorkbenchContextPanel => Box::new(ToggleWorkbenchContextPanel),
+            Self::ToggleWorkbenchSplit => Box::new(ToggleWorkbenchSplit),
             Self::SaveWorkbenchFile => Box::new(SaveWorkbenchFile),
             Self::ToggleThemeMode => Box::new(ToggleThemeMode),
             Self::HideOrCloseWindow => Box::new(HideOrCloseWindow),
@@ -172,6 +176,7 @@ impl ShortcutAction {
             Self::ToggleWorkbenchContextPanel => {
                 KeyBinding::new(keystroke, ToggleWorkbenchContextPanel, None)
             }
+            Self::ToggleWorkbenchSplit => KeyBinding::new(keystroke, ToggleWorkbenchSplit, None),
             Self::SaveWorkbenchFile => KeyBinding::new(keystroke, SaveWorkbenchFile, None),
             Self::ToggleThemeMode => KeyBinding::new(keystroke, ToggleThemeMode, None),
             Self::HideOrCloseWindow => KeyBinding::new(keystroke, HideOrCloseWindow, None),
@@ -273,7 +278,7 @@ impl ShortcutSpec {
 /// 全局快捷键静态表——**唯一真源**。
 ///
 /// 顺序 = 设置页顺序：先分组（[`ShortcutGroup::ALL`]），组内保持本表顺序。
-pub static SHORTCUT_SPECS: [ShortcutSpec; 15] = [
+pub static SHORTCUT_SPECS: [ShortcutSpec; 16] = [
     ShortcutSpec {
         id: "open-command-palette",
         group: ShortcutGroup::Efficiency,
@@ -356,6 +361,15 @@ pub static SHORTCUT_SPECS: [ShortcutSpec; 15] = [
         action: ShortcutAction::ToggleWorkbenchContextPanel,
     },
     ShortcutSpec {
+        id: "toggle-workbench-split",
+        group: ShortcutGroup::ViewAppearance,
+        title: "切换分屏",
+        description: "展开 / 收起工作台双栏分屏",
+        mac_keystroke: Some("cmd-\\"),
+        other_keystroke: Some("ctrl-\\"),
+        action: ShortcutAction::ToggleWorkbenchSplit,
+    },
+    ShortcutSpec {
         id: "save-workbench-file",
         group: ShortcutGroup::ViewAppearance,
         title: "保存工作台文件",
@@ -432,6 +446,17 @@ pub fn filter_shortcuts(query: &str) -> Vec<&'static ShortcutSpec> {
         .iter()
         .filter(|spec| spec.matches_query(query))
         .collect()
+}
+
+/// 某个快捷键 id 的键帽文案（如 `⌘\` / `Ctrl+\`）；不存在或无键位时为空串。
+///
+/// 视图里的 Tooltip / 副标题统一走这里，键位只在 [`SHORTCUT_SPECS`] 维护一份。
+pub fn shortcut_hint(id: &str) -> String {
+    SHORTCUT_SPECS
+        .iter()
+        .find(|spec| spec.id == id)
+        .map(|spec| keycaps_text(&spec.keycaps(), spec.uses_mac_symbols()))
+        .unwrap_or_default()
 }
 
 /// 侧栏「折叠 / 展开」提示里的键位括号：macOS `(⌘B)`，非 macOS `(Ctrl+B)`。
@@ -637,6 +662,17 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_hint_follows_the_platform_keycaps() {
+        let hint = super::shortcut_hint("toggle-workbench-split");
+        if cfg!(target_os = "macos") {
+            assert_eq!(hint, "⌘\\");
+        } else {
+            assert_eq!(hint, "Ctrl+\\");
+        }
+        assert!(super::shortcut_hint("missing-spec").is_empty());
+    }
+
+    #[test]
     fn every_spec_has_a_unique_id() {
         let mut ids = BTreeSet::new();
         for spec in SHORTCUT_SPECS.iter() {
@@ -712,7 +748,7 @@ mod tests {
         assert_eq!(mac.len(), other.len(), "两个平台的绑定数量必须一致");
         // 12 条带键位，只有「关于」「检查更新」是纯菜单项。
         let with_shortcut = SHORTCUT_SPECS.iter().filter(|s| !s.is_menu_only()).count();
-        assert_eq!(with_shortcut, 13);
+        assert_eq!(with_shortcut, 14);
         assert_eq!(mac.len(), with_shortcut);
     }
 
@@ -809,9 +845,9 @@ mod tests {
             ])
         );
         // `cmd` 命中所有带键位的条目。
-        assert_eq!(filter_shortcuts("cmd").len(), 13);
+        assert_eq!(filter_shortcuts("cmd").len(), 14);
         // 键帽符号也能搜。
-        assert_eq!(filter_shortcuts("⌘").len(), 13);
+        assert_eq!(filter_shortcuts("⌘").len(), 14);
         assert!(filter_shortcuts("⇧")
             .iter()
             .any(|spec| spec.id == "toggle-theme-mode"));

@@ -42,12 +42,6 @@ const RESULTS_MAX_HEIGHT: Pixels = px(340.);
 const ROW_HEIGHT: Pixels = px(44.);
 /// 遮罩不透明度（半透明暗色）。
 const SCRIM_OPACITY: f32 = 0.3;
-/// 「切换分屏」副标题：带上当前平台的分屏快捷键提示。
-const SPLIT_SUBTITLE: &str = if cfg!(target_os = "macos") {
-    "展开 / 收起工作台双栏分屏（⌘\\）"
-} else {
-    "展开 / 收起工作台双栏分屏（Ctrl+\\）"
-};
 
 /// 命令分类；顺序即 [`COMMANDS`] 的分组顺序与设置页展示顺序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -530,7 +524,7 @@ pub static COMMANDS: [CommandItem; 32] = [
     CommandItem {
         id: CommandId::ToggleWorkbenchSplit,
         title: Cow::Borrowed("切换分屏"),
-        subtitle: Cow::Borrowed(SPLIT_SUBTITLE),
+        subtitle: Cow::Borrowed("展开 / 收起工作台双栏分屏"),
         category: CommandCategory::AppearanceAndView,
         keywords: &[
             "workbench",
@@ -542,7 +536,7 @@ pub static COMMANDS: [CommandItem; 32] = [
             "工作台",
             "切换",
         ],
-        shortcut: None,
+        shortcut: Some("toggle-workbench-split"),
     },
     CommandItem {
         id: CommandId::ToggleSidebar,
