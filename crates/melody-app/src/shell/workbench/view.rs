@@ -2866,9 +2866,10 @@ impl WorkbenchView {
                             cx,
                         );
                     }
-                    let workflow_active = self.workflow_run.as_ref().is_some_and(|runner| {
-                        runner.owns_session(&session_id) && runner.is_active()
-                    });
+                    let workflow_active = self
+                        .workflow_run
+                        .as_ref()
+                        .is_some_and(|runner| runner.session_workflow_active(&session_id));
                     let workflow_running = self
                         .workflow_run
                         .as_ref()
@@ -2917,6 +2918,11 @@ impl WorkbenchView {
                             self.persist_queued(&session_id);
                         }
                         _ => {}
+                    }
+                    // 工作流结束后，任何归属会话的 Idle 事件都可以顺带把主会话 /
+                    // 已退休并行会话的排队消息派发出去（覆盖乱序完成的收缩场景）。
+                    if effective_status == SessionStatus::Idle {
+                        self.flush_retired_workflow_queues(None, cx);
                     }
                     reload = true;
                 }
@@ -3798,7 +3804,7 @@ impl WorkbenchView {
         let workflow_active = self
             .workflow_run
             .as_ref()
-            .is_some_and(|runner| runner.session_id() == session.id && runner.is_active());
+            .is_some_and(|runner| runner.owns_session(&session.id) && runner.is_active());
         if workflow_active
             || matches!(
                 self.statuses.get(&session.id),
@@ -3866,7 +3872,7 @@ impl WorkbenchView {
         let workflow_active = self
             .workflow_run
             .as_ref()
-            .is_some_and(|runner| runner.session_id() == session.id && runner.is_active());
+            .is_some_and(|runner| runner.owns_session(&session.id) && runner.is_active());
         let running = workflow_active
             || matches!(
                 self.statuses.get(&session.id),
@@ -3948,7 +3954,7 @@ impl WorkbenchView {
         let workflow_active = self
             .workflow_run
             .as_ref()
-            .is_some_and(|runner| runner.session_id() == session.id && runner.is_active());
+            .is_some_and(|runner| runner.owns_session(&session.id) && runner.is_active());
         let running = workflow_active
             || matches!(
                 self.statuses.get(&session.id),
@@ -4598,10 +4604,51 @@ impl WorkbenchView {
         self.dispatch_prompt(&session, workspace, text, &files, &images, cx)
     }
 
+    /// 工作流已进入非活动阶段时，把主会话与当前并行批会话里残留的排队消息派发出去。
+    ///
+    /// 只在会话空闲且队列未暂停时发送；`skip_session` 用于 TurnFinished 当下跳过
+    /// 刚结束的会话（同一批随后的 `Status Idle` 会处理它自己的队列）。
+    pub(super) fn flush_retired_workflow_queues(
+        &mut self,
+        skip_session: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runner) = self.workflow_run.as_ref() else {
+            return;
+        };
+        if runner.is_active() {
+            return;
+        }
+        let sessions = runner.owned_sessions();
+        for session_id in sessions {
+            if skip_session == Some(session_id.as_str()) {
+                continue;
+            }
+            if self.queued_paused.contains(&session_id) {
+                continue;
+            }
+            if !self
+                .queued
+                .get(&session_id)
+                .is_some_and(|queue| !queue.is_empty())
+            {
+                continue;
+            }
+            if self
+                .chats
+                .get(&session_id)
+                .is_some_and(ChatState::is_running)
+            {
+                continue;
+            }
+            self.dispatch_next_queued(&session_id, cx);
+        }
+    }
+
     /// 队列未暂停、没有回合在跑、队里还有消息时发送队首（含入队时摘下的附件）。
     ///
     /// 触发点只有两处：正常回合结束的 `Status Idle`，以及用户点「继续发送」。
-    fn dispatch_next_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn dispatch_next_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if self.queued_paused.contains(session_id) {
             return;
         }
@@ -16584,6 +16631,26 @@ mod layout_tests {
         });
         assert!(cx.debug_bounds("wb-workflow-continue").is_some());
 
+        // 闸门等待期间在主会话发送后续消息：进入队列，不插进后续步骤。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("闸门排队".to_string(), window, cx)
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.queued
+                    .get(&b_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["闸门排队"]),
+                "闸门等待期间主会话的后续消息应进入队列"
+            );
+            assert!(sent_prompt(view, "闸门排队").is_none());
+        });
+
         // 确认闸门 → 后续顺序步骤沿用组内最后一步会话，不新开会话。
         view.update(cx, |view, cx| view.continue_workflow(cx));
         view.update(cx, |view, _| {
@@ -16605,6 +16672,10 @@ mod layout_tests {
                 last_sent_prompt(view, &a_session),
                 Some(("claude-code".to_string(), "执行 a".to_string())),
                 "后续步骤不应发到非主并行会话"
+            );
+            assert!(
+                sent_prompt(view, "闸门排队").is_none(),
+                "后续步骤运行中不得派发排队消息"
             );
         });
 
@@ -16631,6 +16702,12 @@ mod layout_tests {
             let run = view.workflow_run.as_ref().expect("运行记录保留");
             assert_eq!(run.phase(), &WorkflowRunPhase::Completed);
             assert_eq!(run.step_state(2), WorkflowStepState::Done);
+            assert_eq!(
+                last_sent_prompt(view, &b_session),
+                Some(("claude-code".to_string(), "闸门排队".to_string())),
+                "工作流结束后主会话里的排队消息应被派发"
+            );
+            assert!(user_text_present(view, &b_session, "闸门排队"));
         });
     }
 
@@ -16923,6 +17000,383 @@ mod layout_tests {
             let run = view.workflow_run.as_ref().expect("运行记录保留");
             assert!(matches!(run.phase(), WorkflowRunPhase::Failed(_)));
             assert_eq!(run.step_state(2), WorkflowStepState::Pending);
+        });
+    }
+
+    /// 并行组乱序完成：主会话先结束、兄弟后结束并让工作流完成时，主会话里排队的
+    /// 后续消息必须在工作流结束后被派发，且不能被随后的 Status Idle 覆盖回 Idle。
+    #[gpui_kit::test]
+    fn workflow_parallel_out_of_order_completion_dispatches_queued_prompt_on_primary(
+        cx: &mut TestAppContext,
+    ) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let draft_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "parallel-out-of-order".to_string(),
+            name: "并行乱序".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "并行一".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "并行二".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view
+            .start_workflow_run(&workflow, &draft_id, cx)));
+        let (a_session, b_session) = view.update(cx, |view, _| {
+            let a = sent_prompt(view, "执行 a").expect("并行一已派发");
+            let b = sent_prompt(view, "执行 b").expect("并行二已派发");
+            assert_ne!(a.0, b.0);
+            assert_eq!(
+                view.active_session.as_deref(),
+                Some(b.0.as_str()),
+                "组内最后一步会话是主会话"
+            );
+            (a.0, b.0)
+        });
+
+        // 向主会话排队一条后续消息（此刻主会话仍在运行）。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("后续消息".to_string(), window, cx)
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.queued
+                    .get(&b_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["后续消息"])
+            );
+            assert!(sent_prompt(view, "后续消息").is_none());
+        });
+
+        // 主会话先完成（乱序：兄弟步骤仍在跑）。
+        let primary = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: primary.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: primary.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert!(run.is_running(), "兄弟步骤仍在运行");
+            assert_eq!(run.step_state(0), WorkflowStepState::Running);
+            assert_eq!(run.step_state(1), WorkflowStepState::Done);
+            assert!(
+                sent_prompt(view, "后续消息").is_none(),
+                "工作流仍活动时不得派发主会话队列"
+            );
+            assert!(view.queued.get(&b_session).is_some_and(|q| q.len() == 1));
+        });
+
+        // 兄弟步骤最后完成 → 工作流 Completed，主会话队列必须被派发。
+        let sibling = a_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sibling.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sibling.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert_eq!(run.phase(), &WorkflowRunPhase::Completed);
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::Done);
+            assert_eq!(
+                last_sent_prompt(view, &b_session),
+                Some(("claude-code".to_string(), "后续消息".to_string())),
+                "乱序完成后主会话里的排队消息应被派发"
+            );
+            assert!(user_text_present(view, &b_session, "后续消息"));
+            assert!(view.queued.get(&b_session).is_none_or(|q| q.is_empty()));
+            assert_eq!(
+                view.chats.get(&b_session).expect("主会话").status,
+                SessionStatus::Running,
+                "刚派发的排队消息不能被同批 Status Idle 覆盖回 Idle"
+            );
+        });
+    }
+
+    /// 非主并行会话运行中「立即发送」不得插话，必须排队；而不再运行的并行会话在
+    /// 工作流仍活动时发送普通消息也仍按工作流归属排队，待整组结束后按顺序派发。
+    #[gpui_kit::test]
+    fn workflow_parallel_non_primary_session_blocks_steer_and_queues(cx: &mut TestAppContext) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let draft_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "parallel-non-primary".to_string(),
+            name: "并行非主".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "并行一".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "并行二".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view
+            .start_workflow_run(&workflow, &draft_id, cx)));
+        let (a_session, b_session) = view.update(cx, |view, _| {
+            let a = sent_prompt(view, "执行 a").expect("并行一已派发");
+            let b = sent_prompt(view, "执行 b").expect("并行二已派发");
+            (a.0, b.0)
+        });
+
+        // 切到非主并行会话并「立即发送」：必须退回归队，不得下发 SteerPrompt。
+        view.update(cx, |view, cx| {
+            view.select_session(&workspace.id, &a_session, cx);
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("非主插话".to_string(), window, cx)
+                });
+                view.send_prompt_now(window, cx);
+            });
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(view.active_session.as_deref(), Some(a_session.as_str()));
+            assert_eq!(
+                view.queued
+                    .get(&a_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["非主插话"]),
+                "非主并行会话运行中「立即发送」应排队"
+            );
+            assert!(
+                !view
+                    .sent_commands
+                    .iter()
+                    .any(|command| matches!(command, EngineCmd::SteerPrompt { .. })),
+                "工作流并行步骤进行中不得向非主会话插话"
+            );
+            assert!(!user_text_present(view, &a_session, "非主插话"));
+        });
+
+        // 非主会话先结束：它的队列转交给主会话，工作流继续等活动中的兄弟。
+        let first = a_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: first.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: first.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.queued
+                    .get(&b_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["非主插话"]),
+                "已结束的非主并行会话队列应转交主会话"
+            );
+            assert!(view.queued.get(&a_session).is_none_or(|q| q.is_empty()));
+            assert!(sent_prompt(view, "非主插话").is_none());
+        });
+
+        // 已结束的非主会话状态为 Idle，但工作流仍活动：普通发送也必须排队而不是直发。
+        view.update(cx, |view, cx| {
+            view.select_session(&workspace.id, &a_session, cx);
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("完成后消息".to_string(), window, cx)
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.queued
+                    .get(&a_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["完成后消息"]),
+                "工作流活动期间非主并行会话的普通发送也应排队"
+            );
+            assert!(sent_prompt(view, "完成后消息").is_none());
+            assert!(!user_text_present(view, &a_session, "完成后消息"));
+        });
+
+        // 主会话最后完成 → 工作流 Completed，两条排队消息按顺序依次派发。
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: second.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: second.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                last_sent_prompt(view, &b_session),
+                Some(("claude-code".to_string(), "非主插话".to_string())),
+                "工作流结束后应先派发最早排队的消息"
+            );
+            assert_eq!(
+                view.queued
+                    .get(&b_session)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["完成后消息"]),
+                "第二条排队消息等第一条回合结束再发"
+            );
+        });
+
+        // 第一条排队消息回合结束：第二条按顺序派发。
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: second.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: second.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                last_sent_prompt(view, &b_session),
+                Some(("claude-code".to_string(), "完成后消息".to_string()))
+            );
+            assert!(user_text_present(view, &b_session, "非主插话"));
+            assert!(user_text_present(view, &b_session, "完成后消息"));
         });
     }
 

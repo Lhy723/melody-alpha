@@ -16,7 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+use melody_core::config::{effective_approval_gate_count, WorkflowDefinition, WorkflowStepConfig};
 use melody_engine::EngineCmd;
 
 use super::agent_icon;
@@ -783,6 +783,36 @@ impl WorkflowRunner {
         self.session_id == session_id || self.active_sessions.iter().any(|(_, id)| id == session_id)
     }
 
+    /// 本运行涉及的全部会话：主会话加上当前并行批里已绑定的会话。
+    pub(super) fn owned_sessions(&self) -> Vec<String> {
+        let mut sessions = vec![self.session_id.clone()];
+        for (_, id) in &self.active_sessions {
+            if !sessions.iter().any(|existing| existing == id) {
+                sessions.push(id.clone());
+            }
+        }
+        sessions
+    }
+
+    /// 该会话是否正被工作流占用来抑制排队派发。
+    ///
+    /// 主会话可能被后续步骤复用，活动期间一直保留；并行组里已经完成的非主会话
+    /// 不再属于活动工作流，其排队消息可在空闲时正常派发。
+    pub(super) fn session_workflow_active(&self, session_id: &str) -> bool {
+        if !self.owns_session(session_id) || !self.is_active() {
+            return false;
+        }
+        if self.session_id == session_id {
+            return true;
+        }
+        self.step_for_session(session_id).is_some_and(|index| {
+            matches!(
+                self.step_state(index),
+                WorkflowStepState::Running | WorkflowStepState::AwaitingApproval
+            )
+        })
+    }
+
     /// 某个会话对应的当前步骤下标。
     pub(super) fn step_for_session(&self, session_id: &str) -> Option<usize> {
         if let Some((index, _)) = self.active_sessions.iter().find(|(_, id)| id == session_id) {
@@ -1029,6 +1059,14 @@ impl WorkbenchView {
             return;
         };
         self.dispatch_workflow_action(action, cx);
+        // 若这是最后一个闸门（工作流直接完成），把排队消息及时派发出去。
+        if self
+            .workflow_run
+            .as_ref()
+            .is_some_and(|runner| !runner.is_active())
+        {
+            self.flush_retired_workflow_queues(None, cx);
+        }
     }
 
     /// 用户点「停止」：取消当前回合并结束整条工作流。
@@ -1083,6 +1121,7 @@ impl WorkbenchView {
             return;
         }
         let mut retire_queue_to: Option<String> = None;
+        let mut consolidate_queues: Option<(String, Vec<String>)> = None;
         let action = if stop_reason == "cancelled" {
             let targets = runner.running_sessions_excluding(session_id);
             let was_running = runner.cancel();
@@ -1096,7 +1135,7 @@ impl WorkbenchView {
             let finishing_step = runner.step_for_session(session_id);
             let primary = runner.parallel_primary_session().map(str::to_string);
             let action = runner.on_turn_finished_in(session_id);
-            if let (Some(primary), Some(index)) = (primary, finishing_step) {
+            if let (Some(primary), Some(index)) = (primary.clone(), finishing_step) {
                 if primary != session_id
                     && runner.step_state(index) == WorkflowStepState::Done
                     && runner.failed_step().is_none()
@@ -1106,16 +1145,37 @@ impl WorkbenchView {
                     retire_queue_to = Some(primary);
                 }
             }
+            if action.is_some() {
+                if let Some(primary) = primary {
+                    let others: Vec<String> = runner
+                        .owned_sessions()
+                        .into_iter()
+                        .filter(|id| id != &primary)
+                        .collect();
+                    if !others.is_empty() {
+                        consolidate_queues = Some((primary, others));
+                    }
+                }
+            }
             action
         };
         if let Some(primary) = retire_queue_to {
             self.transfer_queued_prompts(session_id, &primary);
+        }
+        if let Some((primary, others)) = consolidate_queues {
+            for other in others {
+                self.transfer_queued_prompts(&other, &primary);
+            }
         }
         if let Some(action) = action {
             self.dispatch_workflow_action(action, cx);
         } else {
             cx.notify();
         }
+        // 工作流已进入非活动阶段（完成 / 取消 / 失败）时，把主会话及其他组内会话里
+        // 仍留着的排队消息在空闲且未暂停时立即派发；跳过刚结束的会话，它同一批随后的
+        // `Status Idle` 会负责自己的队列，避免提前派发后被覆盖回 Idle。
+        self.flush_retired_workflow_queues(Some(session_id), cx);
     }
 
     /// 引擎报错：把运行中的工作流标记为失败；并行组里取消仍在运行的兄弟步骤。
@@ -2103,7 +2163,7 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
         ..
     } = *palette;
     let agents = unique_agent_presets(steps);
-    let pauses = steps.iter().filter(|step| step.approval_gate).count();
+    let pauses = effective_approval_gate_count(steps);
     let parallel_groups = plan_step_batches(steps)
         .iter()
         .filter(|batch| batch.is_parallel())

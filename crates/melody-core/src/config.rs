@@ -1075,9 +1075,71 @@ impl WorkflowDefinition {
         self.steps.len()
     }
 
-    /// 带人工确认闸门的步骤数。
+    /// 有效人工确认次数：同一个连续并行组只共用一次确认，顺序步骤各算一次。
     pub fn approval_gate_count(&self) -> usize {
-        self.steps.iter().filter(|step| step.approval_gate).count()
+        effective_approval_gate_count(&self.steps)
+    }
+}
+
+fn parallel_group_name(step: &WorkflowStepConfig) -> Option<&str> {
+    step.parallel_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+}
+
+/// 有效人工确认次数：连续同组的并行步骤在整组结束后共用一次确认，
+/// 顺序步骤仍按步计数。
+pub fn effective_approval_gate_count(steps: &[WorkflowStepConfig]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < steps.len() {
+        if let Some(group) = parallel_group_name(&steps[index]) {
+            let mut end = index + 1;
+            while end < steps.len() && parallel_group_name(&steps[end]) == Some(group) {
+                end += 1;
+            }
+            if end - index >= 2 {
+                if steps[index..end].iter().any(|step| step.approval_gate) {
+                    count += 1;
+                }
+                index = end;
+                continue;
+            }
+        }
+        if steps[index].approval_gate {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+/// 同一个连续并行组里只保留最后一个 `approval_gate`（与运行期闸门位置一致），
+/// 避免多个闸门被折叠成一次确认时配置与统计各说各话。
+fn normalize_parallel_group_gates(steps: &mut [WorkflowStepConfig]) {
+    let mut index = 0;
+    while index < steps.len() {
+        let Some(group) = parallel_group_name(&steps[index]).map(str::to_string) else {
+            index += 1;
+            continue;
+        };
+        let mut end = index + 1;
+        while end < steps.len() && parallel_group_name(&steps[end]) == Some(group.as_str()) {
+            end += 1;
+        }
+        if end - index >= 2 {
+            if let Some(keep) = (index..end).rev().find(|&step| steps[step].approval_gate) {
+                for (step_index, step) in steps.iter_mut().enumerate().take(end).skip(index) {
+                    if step_index != keep {
+                        step.approval_gate = false;
+                    }
+                }
+            }
+            index = end;
+        } else {
+            index += 1;
+        }
     }
 }
 
@@ -1330,6 +1392,7 @@ impl WorkflowSettings {
             if steps.is_empty() {
                 continue;
             }
+            normalize_parallel_group_gates(&mut steps);
             definition.steps = steps;
             cleaned.push(definition);
             if cleaned.len() >= MAX_WORKFLOW_DEFINITIONS {
@@ -2682,6 +2745,58 @@ mod tests {
             "超长组名按字符数截断"
         );
         Ok(())
+    }
+
+    #[test]
+    fn parallel_group_keeps_one_gate_and_counts_effective_confirmations() {
+        let gated = |id: &str, group: Option<&str>, gate: bool| WorkflowStepConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            prompt: id.to_string(),
+            agent_preset: None,
+            approval_gate: gate,
+            parallel_group: group.map(str::to_string),
+        };
+        // 顺序两步各自带闸门 → 2 次有效确认。
+        assert_eq!(
+            effective_approval_gate_count(&[gated("a", None, true), gated("b", None, true),]),
+            2
+        );
+        // 同一连续并行组两步都带闸门 → 整组共用 1 次有效确认。
+        let mut steps = vec![
+            gated("a", Some("g"), true),
+            gated("b", Some("g"), true),
+            gated("c", Some("g"), false),
+            gated("d", None, true),
+        ];
+        assert_eq!(effective_approval_gate_count(&steps), 2);
+        normalize_parallel_group_gates(&mut steps);
+        assert!(!steps[0].approval_gate, "同组较早闸门归一化清除");
+        assert!(steps[1].approval_gate, "同组保留最后一个闸门");
+        assert!(!steps[2].approval_gate);
+        assert!(steps[3].approval_gate, "顺序步骤闸门不受影响");
+        assert_eq!(effective_approval_gate_count(&steps), 2);
+
+        // sanitize 端同样收敛非法配置。
+        let mut workflows = WorkflowSettings {
+            definitions: vec![WorkflowDefinition {
+                id: "multi-gate".to_string(),
+                name: "多闸门".to_string(),
+                description: String::new(),
+                steps: vec![gated("a", Some("g"), true), gated("b", Some("g"), true)],
+            }],
+            selected_id: None,
+        };
+        workflows.sanitize();
+        let Some(saved) = workflows.definition("multi-gate") else {
+            panic!("定义保留");
+        };
+        assert_eq!(
+            saved.steps.iter().filter(|step| step.approval_gate).count(),
+            1
+        );
+        assert!(saved.steps[1].approval_gate);
+        assert_eq!(saved.approval_gate_count(), 1);
     }
 
     #[test]

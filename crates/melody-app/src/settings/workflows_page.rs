@@ -294,6 +294,32 @@ pub fn validate_draft(draft: &WorkflowDraft, settings: &WorkflowSettings) -> Res
             ));
         }
     }
+    // 同一个连续并行组整组只看一次闸门；多个闸门会被折叠成一次确认，必须在这里明确拒绝。
+    let mut index = 0;
+    while index < draft.steps.len() {
+        let group = draft.steps[index].parallel_group.trim();
+        if !group.is_empty() {
+            let mut end = index + 1;
+            while end < draft.steps.len() && draft.steps[end].parallel_group.trim() == group {
+                end += 1;
+            }
+            if end - index >= 2 {
+                let gated: Vec<usize> = (index..end)
+                    .filter(|&step| draft.steps[step].approval_gate)
+                    .collect();
+                if gated.len() > 1 {
+                    let first = gated[0] + 1;
+                    let second = gated[1] + 1;
+                    return Err(format!(
+                        "第 {second} 步：并行组「{group}」只能设置一个人工确认闸门（第 {first} 步已设置）"
+                    ));
+                }
+                index = end;
+                continue;
+            }
+        }
+        index += 1;
+    }
     Ok(())
 }
 
@@ -1597,6 +1623,19 @@ mod tests {
         too_long.steps[0].parallel_group = "组".repeat(WORKFLOW_STEP_PARALLEL_GROUP_MAX_CHARS + 1);
         let error = validate_draft(&too_long, &settings).expect_err("超长并行组应报错");
         assert!(error.contains("并行组名称最多"), "{error}");
+
+        // 同一个连续并行组里多个闸门会被折叠成一次确认，保存前必须明确报错。
+        let mut multi_gate = draft.clone();
+        multi_gate.steps[0].parallel_group = "并行".to_string();
+        multi_gate.steps[0].approval_gate = true;
+        multi_gate.steps[1].parallel_group = "并行".to_string();
+        multi_gate.steps[1].approval_gate = true;
+        let error = validate_draft(&multi_gate, &settings).expect_err("同组多闸门应报错");
+        assert!(error.contains("只能设置一个人工确认闸门"), "{error}");
+        assert!(error.contains("并行"), "{error}");
+        // 不同组或顺序步骤各自带闸门合法。
+        multi_gate.steps[1].parallel_group = "另一组".to_string();
+        assert!(validate_draft(&multi_gate, &settings).is_ok());
     }
 
     #[test]
