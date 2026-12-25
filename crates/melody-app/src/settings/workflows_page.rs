@@ -13,6 +13,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
@@ -344,10 +345,23 @@ struct WorkflowStepInputs {
     id: String,
     name: Entity<InputState>,
     prompt: Entity<TextareaState>,
-    agent_preset: Entity<InputState>,
+    /// Agent 预设 id；空串表示跟随当前 Agent。
+    agent_preset: String,
     approval_gate: bool,
-    /// Agent 预设输入变化时刷新步骤卡上的 Agent 芯片。
-    _agent_preset_observation: Subscription,
+}
+
+/// 步骤 Agent 预设下拉的选项：本地 Agent 目录 + 当前已选但不在目录里的预设。
+fn step_preset_choices(presets: &[(String, String)], current: &str) -> Vec<(String, String)> {
+    let current = current.trim();
+    let mut choices = presets.to_vec();
+    if !current.is_empty()
+        && !choices
+            .iter()
+            .any(|(id, _)| id.eq_ignore_ascii_case(current))
+    {
+        choices.push((current.to_string(), current.to_string()));
+    }
+    choices
 }
 
 /// 编辑器里的输入控件集合。
@@ -419,19 +433,13 @@ impl WorkflowsPage {
                     }
                     state
                 });
-                let agent_preset = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("Agent 预设 id（留空跟随当前 Agent）")
-                        .default_value(step.agent_preset)
-                });
-                let agent_preset_observation = cx.observe(&agent_preset, |_, _, cx| cx.notify());
+                let agent_preset = step.agent_preset;
                 WorkflowStepInputs {
                     id: step.id,
                     name,
                     prompt,
                     agent_preset,
                     approval_gate: step.approval_gate,
-                    _agent_preset_observation: agent_preset_observation,
                 }
             })
             .collect();
@@ -461,7 +469,7 @@ impl WorkflowsPage {
                     id: step.id.clone(),
                     name: step.name.read(cx).value().to_string(),
                     prompt: step.prompt.read(cx).value().to_string(),
-                    agent_preset: step.agent_preset.read(cx).value().to_string(),
+                    agent_preset: step.agent_preset.clone(),
                     approval_gate: step.approval_gate,
                 })
                 .collect(),
@@ -616,18 +624,13 @@ impl WorkflowsPage {
             .unwrap_or_else(|| "step-1".to_string());
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("步骤名称"));
         let prompt = cx.new(|cx| TextareaState::new(window, cx).placeholder("发给 Agent 的提示词"));
-        let agent_preset = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Agent 预设 id（留空跟随当前 Agent）")
-        });
-        let agent_preset_observation = cx.observe(&agent_preset, |_, _, cx| cx.notify());
         if let Some(editor) = self.editor.as_mut() {
             editor.steps.push(WorkflowStepInputs {
                 id,
                 name,
                 prompt,
-                agent_preset,
+                agent_preset: String::new(),
                 approval_gate: false,
-                _agent_preset_observation: agent_preset_observation,
             });
         }
         self.error = None;
@@ -658,6 +661,17 @@ impl WorkflowsPage {
             .and_then(|editor| editor.steps.get_mut(index))
         {
             step.approval_gate = checked;
+            cx.notify();
+        }
+    }
+
+    fn set_step_preset(&mut self, index: usize, preset: String, cx: &mut Context<Self>) {
+        if let Some(step) = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.steps.get_mut(index))
+        {
+            step.agent_preset = preset;
             cx.notify();
         }
     }
@@ -837,6 +851,21 @@ impl WorkflowsPage {
                     .child(Input::new(&editor.description).small()),
             );
 
+        let main_presets: Vec<(String, String)> = {
+            let catalog = self.app_state.read(cx).agent_catalog();
+            let mut presets: Vec<(String, String)> = catalog
+                .iter()
+                .map(|agent| (agent.id.clone(), agent.name.clone()))
+                .collect();
+            if presets.is_empty() {
+                presets.push((
+                    melody_core::config::DEFAULT_BOT_AGENT_PRESET.to_string(),
+                    "Claude Code".to_string(),
+                ));
+            }
+            presets
+        };
+
         let mut step_rows: Vec<AnyElement> = Vec::with_capacity(editor.steps.len() * 2);
         for (index, step) in editor.steps.iter().enumerate() {
             let gate = {
@@ -860,7 +889,18 @@ impl WorkflowsPage {
                         let _ = page.update(cx, |page, cx| page.remove_step(index, cx));
                     })
             };
-            let preset = step.agent_preset.read(cx).value().trim().to_string();
+            let preset = step.agent_preset.trim().to_string();
+            let preset_choices = step_preset_choices(&main_presets, &preset);
+            let preset_label = preset_choices
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(&preset))
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| "跟随当前 Agent".to_string());
+            let preset_label = if preset.is_empty() {
+                "跟随当前 Agent".to_string()
+            } else {
+                preset_label
+            };
             let agent_chip: AnyElement = if preset.is_empty() {
                 h_flex()
                     .flex_shrink_0()
@@ -899,7 +939,7 @@ impl WorkflowsPage {
                             .truncate()
                             .text_xs()
                             .text_color(foreground)
-                            .child(preset),
+                            .child(preset.clone()),
                     )
                     .into_any_element()
             };
@@ -1009,9 +1049,67 @@ impl WorkflowsPage {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("Agent 预设（留空跟随当前 Agent）"),
+                                .child("Agent 预设（换到不同预设时该步会在新会话里执行）"),
                         )
-                        .child(Input::new(&step.agent_preset).small()),
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(8.))
+                                .child({
+                                    let page = cx.entity().downgrade();
+                                    let current = preset.clone();
+                                    let choices = preset_choices.clone();
+                                    Button::new(SharedString::from(format!(
+                                        "workflow-step-preset-{index}"
+                                    )))
+                                    .label(preset_label)
+                                    .small()
+                                    .dropdown_caret(true)
+                                    .dropdown_menu(
+                                        move |menu, _, _| {
+                                            let clear_page = page.clone();
+                                            let mut menu = menu.item(
+                                                PopupMenuItem::new("跟随当前 Agent")
+                                                    .checked(current.is_empty())
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ =
+                                                            clear_page.update(cx, |page, cx| {
+                                                                page.set_step_preset(
+                                                                    index,
+                                                                    String::new(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                    }),
+                                            );
+                                            for (id, label) in &choices {
+                                                let page = page.clone();
+                                                let id = id.clone();
+                                                let checked =
+                                                    current.eq_ignore_ascii_case(id.as_str());
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label.clone())
+                                                        .checked(checked)
+                                                        .on_click(move |_, _, cx| {
+                                                            let id = id.clone();
+                                                            let _ = page.update(cx, |page, cx| {
+                                                                page.set_step_preset(index, id, cx);
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("留空跟随当前 Agent；预设不同则切换到新会话继续"),
+                                ),
+                        ),
                 );
             step_rows.push(
                 h_flex()
@@ -1243,8 +1341,8 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::{
-        delete_workflow, restore_builtin_workflow, save_draft, select_workflow, validate_draft,
-        workflow_summaries, WorkflowDraft,
+        delete_workflow, restore_builtin_workflow, save_draft, select_workflow,
+        step_preset_choices, validate_draft, workflow_summaries, WorkflowDraft,
     };
     use melody_core::config::{
         builtin_workflows, is_builtin_workflow, WorkflowSettings, MAX_WORKFLOW_STEPS,
@@ -1417,6 +1515,29 @@ mod tests {
         assert_eq!(ids.len(), draft.steps.len(), "步骤 id 唯一");
         assert!(draft.remove_step(0));
         assert_eq!(draft.steps.len(), MAX_WORKFLOW_STEPS - 1);
+    }
+
+    #[test]
+    fn step_preset_choices_include_catalog_and_keep_unknown_current() {
+        let presets = vec![
+            ("claude-code".to_string(), "Claude Code".to_string()),
+            ("codex".to_string(), "Codex".to_string()),
+        ];
+        assert_eq!(
+            step_preset_choices(&presets, "codex"),
+            presets,
+            "目录里已有的预设不重复追加"
+        );
+        let with_missing = step_preset_choices(&presets, "  custom-local  ");
+        assert_eq!(with_missing.len(), 3);
+        assert_eq!(
+            with_missing
+                .last()
+                .map(|(id, label)| (id.as_str(), label.as_str())),
+            Some(("custom-local", "custom-local")),
+            "旧配置里不在目录的预设仍要显示为当前选项"
+        );
+        assert_eq!(step_preset_choices(&presets, "  "), presets);
     }
 
     #[test]
