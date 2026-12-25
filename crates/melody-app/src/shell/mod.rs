@@ -53,6 +53,7 @@ use crate::motion::{
     animated_enter, presence_offset, presence_opacity, transition_id, InterruptibleTransition,
     PresenceTransition, DURATION_SPATIAL, DURATION_STANDARD,
 };
+use crate::onboarding::{OnboardingDismissed, OnboardingView};
 use crate::plugins::hub::PluginHubView;
 use crate::plugins::pages::{
     page_sidebar_width, PluginCenter, PluginPageView, PluginSidebarView, PluginSummary,
@@ -533,6 +534,8 @@ pub struct ShellView {
     command_palette: Entity<CommandPalette>,
     /// 全局消息搜索弹窗（`⌘⇧F`）；关闭渐出期间保持挂载到动画播完。
     search_dialog: Entity<SearchDialog>,
+    /// 首次运行引导覆盖层；全新安装未完成时盖在整个壳层之上。
+    onboarding: Entity<OnboardingView>,
     /// Icon Rail 的 `...` 插件管理菜单是否展开。
     rail_menu_open: bool,
     /// `...` 菜单的双向显隐动效状态机（渐出播完才卸载）。
@@ -853,6 +856,19 @@ impl ShellView {
             })
         };
 
+        // 首次运行引导：显隐由配置 `onboarding.should_show()` 决定；关闭后
+        // 把焦点还给壳层根容器，键盘快捷键继续生效。
+        let onboarding_target = cx.weak_entity();
+        let on_onboarding_dismissed: OnboardingDismissed = Rc::new(move |window, cx| {
+            let _ = onboarding_target.update(cx, |shell, cx| {
+                window.focus(&shell.focus_handle, cx);
+            });
+        });
+        let onboarding = {
+            let app_state = app_state.clone();
+            cx.new(|cx| OnboardingView::new(app_state, on_onboarding_dismissed, window, cx))
+        };
+
         let plugin_observation = cx.observe(&plugin_center, |this, _, cx| {
             this.sync_plugin_pages(cx);
             cx.notify();
@@ -880,6 +896,7 @@ impl ShellView {
             last_sidebar_plugin: None,
             command_palette,
             search_dialog,
+            onboarding,
             rail_menu_open: false,
             rail_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
             rail_menu_hover: None,
@@ -1202,6 +1219,23 @@ impl ShellView {
     /// - 没有菜单时，若当前页有打开的 Modal，派发 `ModalClosed` 并吞掉事件
     ///   （弹窗是模态的，底下的输入框不该同时收到 Esc）；
     /// - 其余场景原样放行，不改焦点。
+    // 首次引导打开期间的根级按键捕获：引导是最上层模态，Esc / Enter 交给它，
+    // 其余按键也一并拦下，不让底下的菜单、命令面板或输入框收到按键。
+    fn on_onboarding_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.onboarding.read(cx).is_visible() {
+            return;
+        }
+        self.onboarding.update(cx, |onboarding, cx| {
+            onboarding.on_key_down(event, window, cx)
+        });
+        cx.stop_propagation();
+    }
+
     fn on_rail_menu_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2265,6 +2299,9 @@ impl ShellView {
 
     /// 呼出 / 收起命令面板，并在收起时把键盘焦点还给壳层。
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding.read(cx).is_visible() {
+            return;
+        }
         let opening = !self.command_palette.read(cx).is_visible();
         if opening && self.search_dialog.read(cx).is_visible() {
             // 两个覆盖层不同时叠在一起：打开命令面板前先收起搜索弹窗。
@@ -2292,6 +2329,9 @@ impl ShellView {
 
     /// 呼出 / 收起消息搜索弹窗。
     fn toggle_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboarding.read(cx).is_visible() {
+            return;
+        }
         let opening = !self.search_dialog.read(cx).is_visible();
         if opening && self.command_palette.read(cx).is_visible() {
             // 命令面板让位给搜索弹窗，避免两层模态同时接收键盘输入。
@@ -3140,6 +3180,19 @@ impl Render for ShellView {
             (dialog.is_visible() || dialog.is_mounted(Instant::now()))
                 .then(|| self.search_dialog.clone())
         };
+        // 首次运行引导：配置要求展示，或退场渐出尚未播完时继续挂载。
+        // 挂在整个根节点的最后一层，盖住壳层与其它覆盖层。
+        let onboarding = {
+            let now = Instant::now();
+            let should_show = self
+                .app_state
+                .read(cx)
+                .config_snapshot()
+                .onboarding
+                .should_show();
+            (should_show || self.onboarding.read(cx).is_mounted(now))
+                .then(|| self.onboarding.clone())
+        };
 
         div()
             .id("melody-shell-root")
@@ -3169,6 +3222,8 @@ impl Render for ShellView {
             .on_drag_move(cx.listener(Self::on_rail_drag_move))
             // `Esc` 关闭 `...` 菜单：原始按键捕获（不依赖只存在于 Input
             // 键上下文的 Escape 动作，见 `on_rail_menu_key_down`）。
+            // 首次引导优先于菜单 / 插件弹窗的 Esc 兜底：挂在前面的捕获先拿到按键。
+            .capture_key_down(cx.listener(Self::on_onboarding_key_down))
             .capture_key_down(cx.listener(Self::on_rail_menu_key_down))
             .child(WorkspaceShell {
                 icon_rail: IconRail {
@@ -3210,6 +3265,7 @@ impl Render for ShellView {
             .when_some(rail_menu_layer, |this, layer| this.child(layer))
             .when_some(command_palette, |this, palette| this.child(palette))
             .when_some(search_dialog, |this, dialog| this.child(dialog))
+            .when_some(onboarding, |this, onboarding| this.child(onboarding))
     }
 }
 
@@ -4416,6 +4472,8 @@ mod tests {
 
         let mut config = AppConfig::default();
         config.appearance.reduce_motion = true;
+        // 存量用户：已经完成首次引导，快捷键不受引导覆盖层拦截。
+        config.onboarding.mark_completed();
         let store = ConfigStore::new(&config_root);
         let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, config)));
         let (shell, cx) =
