@@ -99,7 +99,7 @@ pub enum CommandId {
     OpenSettingsAppearance,
     /// 打开「设置 → 对话」。
     OpenSettingsChat,
-    /// 打开「设置 → Agent」。
+    /// 打开「设置 → Agents」。
     OpenSettingsAgents,
     /// 打开「设置 → MCP 服务器」。
     OpenSettingsMcpServers,
@@ -394,10 +394,27 @@ pub static COMMANDS: [CommandItem; 33] = [
     },
     CommandItem {
         id: CommandId::OpenSettingsAgents,
-        title: Cow::Borrowed("设置：Agent"),
-        subtitle: Cow::Borrowed("默认 Agent、探测开关与自定义 Agent"),
+        title: Cow::Borrowed("设置：Agents"),
+        subtitle: Cow::Borrowed("浏览内置预设、检测本机安装与自定义 Agent"),
         category: CommandCategory::Navigation,
-        keywords: &["agent", "智能体", "默认", "自定义", "命令", "探测", "禁用"],
+        keywords: &[
+            "agent",
+            "agents",
+            "智能体",
+            "预设",
+            "内置",
+            "检测",
+            "已就绪",
+            "未找到",
+            "安装",
+            "官网",
+            "文档",
+            "默认",
+            "自定义",
+            "命令",
+            "探测",
+            "禁用",
+        ],
         shortcut: None,
     },
     CommandItem {
@@ -1474,7 +1491,7 @@ mod tests {
             (SettingsEntry::General, "设置：常规"),
             (SettingsEntry::Appearance, "设置：外观"),
             (SettingsEntry::Chat, "设置：对话"),
-            (SettingsEntry::Agents, "设置：Agent"),
+            (SettingsEntry::Agents, "设置：Agents"),
             (SettingsEntry::McpServers, "设置：MCP 服务器"),
             (SettingsEntry::Workflows, "设置：工作流"),
             (SettingsEntry::Notifications, "设置：通知"),
@@ -1507,6 +1524,33 @@ mod tests {
                 entry.title()
             );
         }
+        // Agents 设置命令：标题、关键词与搜索排序（与设置页标题对账）。
+        let agents = &COMMANDS[index_of(CommandId::OpenSettingsAgents)];
+        assert_eq!(agents.title, "设置：Agents");
+        assert_eq!(agents.subtitle, "浏览内置预设、检测本机安装与自定义 Agent");
+        assert_eq!(agents.category, CommandCategory::Navigation);
+        for keyword in [
+            "agent",
+            "agents",
+            "预设",
+            "检测",
+            "已就绪",
+            "未找到",
+            "官网",
+        ] {
+            assert!(
+                agents.keywords.contains(&keyword),
+                "Agents 设置命令缺少关键词：{keyword}"
+            );
+        }
+        assert_eq!(
+            filter_commands("设置：Agents", &COMMANDS).first().copied(),
+            Some(index_of(CommandId::OpenSettingsAgents))
+        );
+        assert!(
+            filter_commands("agents", &COMMANDS).contains(&index_of(CommandId::OpenSettingsAgents))
+        );
+
         // 工作流页与 MCP 服务器页已列入 `SettingsEntry::ALL`，这里再核对
         // 工作流命令的文案、关键词与搜索排序。
         let workflows = &COMMANDS[index_of(CommandId::OpenSettingsWorkflows)];

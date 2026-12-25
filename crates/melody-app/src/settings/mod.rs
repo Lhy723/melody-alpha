@@ -6,6 +6,8 @@
 //! - [`appearance_page`]：外观面板（颜色模式三连预览卡 / 主题预设 /
 //!   强调色 / 前背景色 / 字体 / 高级毛玻璃区）；
 //! - [`chat_page`]：「对话」子页（对话宽度、思维链与工具默认展开）；
+//! - [`agents_page`]：「Agents」子页（55 个内置预设的真实检测 / 搜索 / 筛选、
+//!   默认选择、启用开关与自定义 Agent）；
 //! - [`layout_page`]：「布局与标签页」子页；
 //! - [`mcp_page`]：「MCP 服务器」子页（stdio / http / sse 服务器的增删改与启停）；
 //! - [`shortcuts_page`]：「快捷键」子页（数据来自 [`crate::shortcuts::SHORTCUT_SPECS`]）；
@@ -318,7 +320,7 @@ impl SettingsEntry {
             Self::General => "常规".to_string(),
             Self::Appearance => "外观".to_string(),
             Self::Chat => "对话".to_string(),
-            Self::Agents => "Agent".to_string(),
+            Self::Agents => "Agents".to_string(),
             Self::McpServers => "MCP 服务器".to_string(),
             Self::Workflows => "工作流".to_string(),
             Self::Notifications => "通知".to_string(),
@@ -337,7 +339,7 @@ impl SettingsEntry {
             Self::General => "启动行为、默认语言与基础偏好".to_string(),
             Self::Appearance => "选择应用中显示的颜色和字体".to_string(),
             Self::Chat => "对话宽度与思考 / 工具默认展开".to_string(),
-            Self::Agents => "默认 Agent、探测开关与自定义 Agent".to_string(),
+            Self::Agents => "浏览内置 Agent 预设、检测本机安装、默认选择与自定义 Agent".to_string(),
             Self::McpServers => "配置注入会话的 stdio / http / sse MCP 服务器".to_string(),
             Self::Workflows => "内置模板、自定义步骤与当前工作流".to_string(),
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
@@ -397,7 +399,24 @@ impl SettingsEntry {
                 "transcript",
                 "composer",
             ],
-            Self::Agents => &["agent", "智能体", "默认", "自定义", "命令", "探测", "禁用"],
+            Self::Agents => &[
+                "agent",
+                "agents",
+                "智能体",
+                "预设",
+                "内置",
+                "检测",
+                "已就绪",
+                "未找到",
+                "安装",
+                "官网",
+                "文档",
+                "默认",
+                "自定义",
+                "命令",
+                "探测",
+                "禁用",
+            ],
             Self::McpServers => &[
                 "mcp",
                 "mcp server",
@@ -595,6 +614,59 @@ mod tests {
         assert!(entry.matches_query("sse"));
         assert!(entry.matches_query("服务器"));
         assert!(!entry.matches_query("毛玻璃"));
+    }
+
+    #[test]
+    fn agents_entry_is_listed_searchable_and_matches_command_palette() {
+        let entries = SettingsSection::Application.entries(&[]);
+        assert!(
+            entries.contains(&SettingsEntry::Agents),
+            "Agents 设置页必须出现在应用分组里"
+        );
+        let entry = SettingsEntry::Agents;
+        assert_eq!(entry.title(), "Agents");
+        assert_eq!(entry.key(), "agents");
+        assert!(!entry.page_description().is_empty());
+        for query in [
+            "agents",
+            "agent",
+            "智能体",
+            "预设",
+            "检测",
+            "已就绪",
+            "未找到",
+            "官网",
+        ] {
+            assert!(entry.matches_query(query), "Agents 页应命中 {query}");
+        }
+        assert!(!entry.matches_query("毛玻璃"));
+        assert_eq!(SettingsEntry::ALL[3], SettingsEntry::Agents);
+
+        let Some(command) = crate::command_palette::COMMANDS
+            .iter()
+            .find(|command| command.id == crate::command_palette::CommandId::OpenSettingsAgents)
+        else {
+            panic!("命令面板缺少 OpenSettingsAgents");
+        };
+        assert_eq!(command.title, "设置：Agents");
+        assert_eq!(
+            command.category,
+            crate::command_palette::CommandCategory::Navigation
+        );
+        let Some(position) = crate::command_palette::COMMANDS.iter().position(|command| {
+            command.id == crate::command_palette::CommandId::OpenSettingsAgents
+        }) else {
+            panic!("命令面板缺少 OpenSettingsAgents");
+        };
+        assert_eq!(
+            crate::command_palette::filter_commands(
+                "设置：Agents",
+                &crate::command_palette::COMMANDS
+            )
+            .first()
+            .copied(),
+            Some(position)
+        );
     }
 
     #[test]

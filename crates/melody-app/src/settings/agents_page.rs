@@ -1,18 +1,27 @@
-//! 「Agent」设置页：默认 Agent、启用开关与自定义 Agent。
+//! 「Agents」设置页：内置预设浏览与真实检测、默认 Agent、启用开关与自定义 Agent。
 //!
-//! 全部写回 [`AppState`] 的 `config.agents`；主窗口观察配置变化后把新列表
-//! 推给引擎（`EngineCmd::SetAgents`），下次探测立即生效。
+//! 页面里的「内置预设」部分直接读取 [`agents_acp::registry::AgentRegistry::builtin`]
+//! 的 55 个预设，按本机 `PATH` 做真实解析（npx / uvx 检查启动器、binary 检查可执行
+//! 文件），支持按名称 / id / 描述搜索与「全部 / 已就绪 / 未找到」筛选；每行展示分发
+//! 摘要、解析路径或缺失原因、官网 / 文档复制，展开后给出启动命令、参数与环境变量摘要。
+//! 重新检测只在用户点击按钮或重新进入设置页时触发。
 //!
-//! 自定义 Agent 用一个单行输入：`id | 显示名 | 命令 参数…`。解析失败只在
-//! 输入框下方提示，不改配置。
+//! 默认 Agent、启用开关与自定义 Agent 仍写回 [`AppState`] 的 `config.agents`；
+//! 主窗口观察配置变化后把新列表推给引擎（`EngineCmd::SetAgents`），下次探测立即生效。
+//! 自定义 Agent 用一个单行输入：`id | 显示名 | 命令 参数…`，解析失败只在输入框下方提示。
 
+use std::path::PathBuf;
+
+use agents_acp::registry::{resolve_program, AgentPreset, AgentRegistry, DistributionKind};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
+    clipboard::Clipboard,
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Sizable as _,
+    tab::{Tab, TabBar},
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,19 +29,323 @@ use melody_core::{AgentSettings, CustomAgentConfig};
 use melody_engine::{AgentAcpState, AgentSummary, EngineCmd};
 
 use crate::app_state::{AgentInstallState, AppState};
+use crate::motion::{animated_enter_flow, animated_fade, transition_id};
 use crate::settings::{hint_line, setting_row, settings_group};
 
-/// 「Agent」设置页。
+/// 内置预设目录的筛选条件（对应安装状态筛选胶囊）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogFilter {
+    /// 全部预设。
+    #[default]
+    All,
+    /// PATH 解析成功（启动器或程序存在）。
+    Ready,
+    /// PATH 上没有找到启动器 / 程序。
+    Missing,
+}
+
+impl CatalogFilter {
+    /// 全部筛选项（顺序即胶囊顺序）。
+    pub const ALL: [Self; 3] = [Self::All, Self::Ready, Self::Missing];
+
+    /// 中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Ready => "已就绪",
+            Self::Missing => "未找到",
+        }
+    }
+
+    /// 稳定 key（动画 id 与测试用）。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Ready => "ready",
+            Self::Missing => "missing",
+        }
+    }
+
+    /// 在 [`Self::ALL`] 里的下标。
+    pub fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Ready => 1,
+            Self::Missing => 2,
+        }
+    }
+
+    /// 某条检测结果是否属于该筛选。
+    pub fn matches(self, ready: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ready => ready,
+            Self::Missing => !ready,
+        }
+    }
+}
+
+/// 内置预设目录的真实计数（来自 PATH 解析结果）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CatalogCounts {
+    /// 预设总数。
+    pub total: usize,
+    /// 已就绪数量。
+    pub ready: usize,
+    /// 未找到数量。
+    pub missing: usize,
+}
+
+/// 一条内置预设的检测结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetReadiness {
+    /// PATH 解析是否成功。
+    pub ready: bool,
+    /// 实际探测的程序名（npx / uvx 或其自身命令）。
+    pub program: String,
+    /// 解析到的真实路径（未找到时为 `None`）。
+    pub resolved_path: Option<String>,
+    /// 可读的检测说明（npx/uvx 会说明只代表启动器就绪）。
+    pub detail: String,
+}
+
+/// 一条内置预设的展示快照。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetCatalogEntry {
+    /// 稳定 id。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+    /// 一句话描述。
+    pub description: String,
+    /// 分发摘要（`npx · 包名` / `binary · 程序名`）。
+    pub distribution_summary: String,
+    /// 完整启动命令行（程序 + 参数 + 环境变量名摘要）。
+    pub launch_command: String,
+    /// 启动参数列表。
+    pub launch_args: Vec<String>,
+    /// 额外环境变量（按 key 排序）。
+    pub env: Vec<(String, String)>,
+    /// 官网地址。
+    pub website: String,
+    /// 文档 / 仓库地址。
+    pub docs_url: String,
+    /// PATH 检测结果。
+    pub readiness: PresetReadiness,
+}
+
+impl PresetCatalogEntry {
+    /// 是否已就绪。
+    pub fn is_ready(&self) -> bool {
+        self.readiness.ready
+    }
+
+    /// 解析到的程序路径。
+    pub fn resolved_path(&self) -> Option<&str> {
+        self.readiness.resolved_path.as_deref()
+    }
+
+    /// 启动参数摘要。
+    pub fn args_summary(&self) -> String {
+        if self.launch_args.is_empty() {
+            "无额外参数".to_string()
+        } else {
+            self.launch_args.join(" ")
+        }
+    }
+
+    /// 环境变量摘要（`KEY=VALUE`，多行用 ` · ` 连接）。
+    pub fn env_summary(&self) -> String {
+        if self.env.is_empty() {
+            return "无额外环境变量".to_string();
+        }
+        self.env
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// 分发摘要：npx / uvx 展示包名与锁定版本，binary 展示程序名。
+pub fn distribution_summary(preset: &AgentPreset) -> String {
+    let suffix = preset
+        .distribution
+        .version
+        .as_deref()
+        .map(|version| format!("@{version}"))
+        .unwrap_or_default();
+    match preset.distribution.kind {
+        DistributionKind::Npx => format!("npx · {}{suffix}", preset.distribution.package),
+        DistributionKind::Uvx => format!("uvx · {}{suffix}", preset.distribution.package),
+        DistributionKind::Binary => format!("binary · {}", preset.distribution.package),
+    }
+}
+
+/// 评估一条预设，并用注入的探测函数解析程序，避免单测依赖本机 PATH。
+///
+/// 语义与 [`AgentPreset::is_installed`] 和首次引导里的检测保持一致：
+/// - 有显式 `command` 的预设探测该命令；
+/// - 没有显式命令的 `npx` / `uvx` 预设只检查启动器在不在，说明里明确写「首次运行会下载包」；
+/// - `binary` 预设探测分发包名（即程序名）。
+pub fn evaluate_preset_entry(
+    preset: &AgentPreset,
+    probe: &mut impl FnMut(&str) -> Option<PathBuf>,
+) -> PresetCatalogEntry {
+    let has_explicit_command = !preset.command.trim().is_empty();
+    let readiness = match preset.distribution.kind {
+        DistributionKind::Npx | DistributionKind::Uvx if !has_explicit_command => {
+            let launcher = if preset.distribution.kind == DistributionKind::Npx {
+                "npx"
+            } else {
+                "uvx"
+            };
+            match probe(launcher) {
+                Some(path) => PresetReadiness {
+                    ready: true,
+                    program: launcher.to_string(),
+                    resolved_path: Some(path.display().to_string()),
+                    detail: format!(
+                        "{launcher} 启动器已就绪（首次运行会下载包 {}）",
+                        preset.distribution.package
+                    ),
+                },
+                None => PresetReadiness {
+                    ready: false,
+                    program: launcher.to_string(),
+                    resolved_path: None,
+                    detail: format!("未在 PATH 找到启动器 {launcher}"),
+                },
+            }
+        }
+        _ => {
+            let program = preset.program_name().to_string();
+            match probe(&program) {
+                Some(path) => {
+                    let resolved = path.display().to_string();
+                    PresetReadiness {
+                        ready: true,
+                        program,
+                        resolved_path: Some(resolved.clone()),
+                        detail: resolved,
+                    }
+                }
+                None => PresetReadiness {
+                    ready: false,
+                    program: program.clone(),
+                    resolved_path: None,
+                    detail: format!("未在 PATH 找到命令 {program}"),
+                },
+            }
+        }
+    };
+    let launch = preset.launch_command();
+    PresetCatalogEntry {
+        id: preset.id.clone(),
+        name: preset.name.clone(),
+        description: preset.description.clone(),
+        distribution_summary: distribution_summary(preset),
+        launch_command: launch.display(),
+        launch_args: launch.args.clone(),
+        env: launch.env.into_iter().collect(),
+        website: preset.website.clone(),
+        docs_url: preset.docs_url.clone(),
+        readiness,
+    }
+}
+
+/// 评估整个注册表（保持注册顺序）。
+pub fn evaluate_preset_catalog(
+    registry: &AgentRegistry,
+    mut probe: impl FnMut(&str) -> Option<PathBuf>,
+) -> Vec<PresetCatalogEntry> {
+    registry
+        .list()
+        .iter()
+        .map(|preset| evaluate_preset_entry(preset, &mut probe))
+        .collect()
+}
+
+/// 用内置注册表 + 真实 PATH 解析生成完整目录（55 条）。
+pub fn detect_builtin_agents() -> Vec<PresetCatalogEntry> {
+    evaluate_preset_catalog(&AgentRegistry::builtin(), resolve_program)
+}
+
+/// 统计真实检测结果。
+pub fn catalog_counts(entries: &[PresetCatalogEntry]) -> CatalogCounts {
+    let mut counts = CatalogCounts {
+        total: entries.len(),
+        ready: 0,
+        missing: 0,
+    };
+    for entry in entries {
+        if entry.is_ready() {
+            counts.ready += 1;
+        } else {
+            counts.missing += 1;
+        }
+    }
+    counts
+}
+
+/// 筛选项胶囊文案（带真实计数）。
+pub fn filter_chip_label(filter: CatalogFilter, counts: CatalogCounts) -> String {
+    match filter {
+        CatalogFilter::All => format!("{} {}", filter.label(), counts.total),
+        CatalogFilter::Ready => format!("{} {}", filter.label(), counts.ready),
+        CatalogFilter::Missing => format!("{} {}", filter.label(), counts.missing),
+    }
+}
+
+/// 按搜索词与状态筛选预设。
+///
+/// 搜索大小写不敏感，空白分词后每个词都必须在名称、id 或描述之一里命中。
+pub fn filter_catalog<'a>(
+    entries: &'a [PresetCatalogEntry],
+    query: &str,
+    filter: CatalogFilter,
+) -> Vec<&'a PresetCatalogEntry> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect();
+    entries
+        .iter()
+        .filter(|entry| {
+            if !filter.matches(entry.is_ready()) {
+                return false;
+            }
+            if terms.is_empty() {
+                return true;
+            }
+            let name = entry.name.to_lowercase();
+            let id = entry.id.to_lowercase();
+            let description = entry.description.to_lowercase();
+            terms
+                .iter()
+                .all(|term| name.contains(term) || id.contains(term) || description.contains(term))
+        })
+        .collect()
+}
+
+/// 「Agents」设置页。
 pub struct AgentsPage {
     app_state: Entity<AppState>,
     custom_input: Entity<InputState>,
+    search: Entity<InputState>,
+    filter: CatalogFilter,
+    catalog: Vec<PresetCatalogEntry>,
+    expanded: Option<String>,
+    refresh_count: u64,
     error: Option<String>,
     _app_state_observation: Subscription,
     _custom_input_subscription: Subscription,
+    _search_subscription: Subscription,
 }
 
 impl AgentsPage {
-    /// 构造页面并订阅配置变化。
+    /// 构造页面并订阅配置 / 搜索输入变化；首次构造即做一次真实 PATH 检测。
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let custom_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("id | 显示名 | 命令 参数…"));
@@ -42,14 +355,59 @@ impl AgentsPage {
                     cx.notify();
                 }
             });
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Agent 名称、id 或描述"));
+        let search_subscription =
+            cx.subscribe_in(&search, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let app_state_observation = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             app_state,
             custom_input,
+            search,
+            filter: CatalogFilter::All,
+            catalog: detect_builtin_agents(),
+            expanded: None,
+            refresh_count: 0,
             error: None,
             _app_state_observation: app_state_observation,
             _custom_input_subscription: custom_input_subscription,
+            _search_subscription: search_subscription,
         }
+    }
+
+    /// 当前搜索串。
+    fn query(&self, cx: &App) -> String {
+        self.search.read(cx).value().to_string()
+    }
+
+    /// 切换状态筛选；筛选结果列表的入场动画 key 会随 filter 变化重播。
+    fn set_filter(&mut self, filter: CatalogFilter, cx: &mut Context<Self>) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        cx.notify();
+    }
+
+    /// 重新做一次真实 PATH 检测（刷新按钮 / 重新进入设置页时调用）。
+    pub fn refresh_detection(&mut self, cx: &mut Context<Self>) {
+        self.catalog = detect_builtin_agents();
+        self.refresh_count = self.refresh_count.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// 展开 / 收起某个预设的启动详情。
+    fn toggle_expanded(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.expanded.as_deref() == Some(id) {
+            self.expanded = None;
+        } else {
+            self.expanded = Some(id.to_string());
+        }
+        cx.notify();
     }
 
     fn settings(&self, cx: &App) -> AgentSettings {
@@ -460,6 +818,292 @@ impl AgentsPage {
             .into_any_element()
     }
 
+    /// 一条可检测预设的展示行：状态、名称/id、描述、分发摘要、解析结果、官网/文档
+    /// 复制按钮，以及（引擎已回报时）安装按钮与启用开关；展开后显示启动命令详情。
+    fn render_preset_row(
+        &self,
+        entry: &PresetCatalogEntry,
+        agent: Option<&AgentSummary>,
+        settings: &AgentSettings,
+        motion_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let success = theme.success;
+        let warning = theme.warning;
+        let danger = theme.danger;
+        let border = theme.border;
+        let mono = theme.mono_font_family.clone();
+
+        let expanded = self.expanded.as_deref() == Some(entry.id.as_str());
+        let status_color = if entry.is_ready() { success } else { warning };
+        let status_label = if entry.is_ready() {
+            "已就绪"
+        } else {
+            "未找到"
+        };
+
+        let header_page = cx.entity().downgrade();
+        let header_id = entry.id.clone();
+        let header_left = h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_start()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                    let id = header_id.clone();
+                    let _ = header_page.update(cx, |page, cx| page.toggle_expanded(&id, cx));
+                },
+            )
+            .child(
+                div()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .mt(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(status_color),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_wrap()
+                            .child(div().text_sm().font_semibold().child(entry.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(muted)
+                                    .child(entry.id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(status_color.alpha(0.45))
+                                    .text_xs()
+                                    .text_color(status_color)
+                                    .child(status_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(entry.description.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("分发：{}", entry.distribution_summary)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if entry.is_ready() { muted } else { warning })
+                            .child(preset_program_line(entry)),
+                    ),
+            );
+
+        let detail_page = cx.entity().downgrade();
+        let detail_id = entry.id.clone();
+        let detail_button = Button::new(SharedString::from(format!("agents-detail-{}", entry.id)))
+            .label(if expanded { "收起" } else { "详情" })
+            .small()
+            .ghost()
+            .on_click(move |_, _, cx| {
+                let id = detail_id.clone();
+                let _ = detail_page.update(cx, |page, cx| page.toggle_expanded(&id, cx));
+            });
+
+        let mut actions = h_flex().flex_shrink_0().items_center().gap(px(8.));
+        if let Some(agent) = agent {
+            actions = actions
+                .child(self.render_install_button(agent, cx))
+                .child(self.render_switch(agent, settings, cx));
+        }
+        actions = actions.child(detail_button);
+
+        let header = h_flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap(px(12.))
+            .child(header_left)
+            .child(actions);
+
+        let mut body = v_flex()
+            .w_full()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .px(px(12.))
+            .py(px(8.))
+            .child(header);
+
+        if let Some(agent) = agent {
+            if let AgentInstallState::Failed(message) =
+                self.app_state.read(cx).agent_install_state(&agent.id)
+            {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(format!("安装失败：{}", truncate_text(&message, 160))),
+                );
+            }
+            if let Some(note) = &agent.acp_note {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(truncate_text(note, 160)),
+                );
+            }
+            if !agent.installed {
+                if let Some(hint) = &agent.install_hint {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(warning)
+                            .child(format!("安装：{}", truncate_text(hint, 160))),
+                    );
+                }
+            }
+            let (acp_label, acp_color) = match agent.acp {
+                AgentAcpState::Ready => ("ACP 就绪", success),
+                AgentAcpState::Unavailable => ("ACP 不可用", danger),
+                AgentAcpState::Unknown => ("ACP 未探测", muted),
+            };
+            let mut status = h_flex().w_full().gap(px(8.)).items_center().flex_wrap();
+            if let Some(label) = version_label(agent) {
+                status = status.child(div().text_xs().text_color(muted).child(label));
+            }
+            status = status.child(div().text_xs().text_color(acp_color).child(acp_label));
+            if !agent.installed {
+                status = status.child(div().text_xs().text_color(warning).child("未安装"));
+            }
+            body = body.child(status);
+        }
+
+        body = body
+            .child(Self::render_link_line(
+                "官网",
+                &entry.website,
+                SharedString::from(format!("agents-website-{}", entry.id)),
+                muted,
+            ))
+            .child(Self::render_link_line(
+                "文档",
+                &entry.docs_url,
+                SharedString::from(format!("agents-docs-{}", entry.id)),
+                muted,
+            ));
+
+        if expanded {
+            let details = Self::render_preset_details(entry, cx);
+            body = body.child(animated_fade(
+                transition_id("agents-preset-details", &entry.id, self.refresh_count),
+                motion_enabled,
+                details,
+            ));
+        }
+
+        body.into_any_element()
+    }
+
+    /// 展开后的启动详情：启动命令、参数、环境变量与检测说明。
+    fn render_preset_details(entry: &PresetCatalogEntry, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let mono = theme.mono_font_family.clone();
+        let line = |label: &'static str, value: String, mono: SharedString| -> AnyElement {
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_family(mono)
+                        .child(value),
+                )
+                .into_any_element()
+        };
+        v_flex()
+            .w_full()
+            .gap(px(4.))
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(border)
+            .child(line("启动命令", entry.launch_command.clone(), mono.clone()))
+            .child(line("启动参数", entry.args_summary(), mono.clone()))
+            .child(line("环境变量", entry.env_summary(), mono.clone()))
+            .child(line("检测说明", entry.readiness.detail.clone(), mono))
+            .into_any_element()
+    }
+
+    /// 一行链接文案 + 复制按钮（地址为空时如实显示「未提供」）。
+    fn render_link_line(
+        label: &'static str,
+        url: &str,
+        id: SharedString,
+        muted: Hsla,
+    ) -> AnyElement {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return div()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("{label}：未提供"))
+                .into_any_element();
+        }
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("{label}：{trimmed}")),
+            )
+            .child(
+                Clipboard::new(id)
+                    .value(trimmed.to_string())
+                    .tooltip(format!("复制{label}链接"))
+                    .accessibility_label(format!("复制{label}链接"))
+                    .small(),
+            )
+            .into_any_element()
+    }
+
     fn render_custom_card(
         &mut self,
         agent: &CustomAgentConfig,
@@ -511,21 +1155,118 @@ impl Render for AgentsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.settings(cx);
         let agents = self.app_state.read(cx).agent_catalog().to_vec();
-        let muted = cx.theme().muted_foreground;
-        let error_color = cx.theme().danger;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let error_color = theme.danger;
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
 
-        let mut rows = Vec::new();
-        for agent in &agents {
-            rows.push(self.render_agent_row(agent, &settings, cx));
-        }
-        if agents.is_empty() {
-            rows.push(
+        let counts = catalog_counts(&self.catalog);
+        let query = self.query(cx);
+        let filtered = filter_catalog(&self.catalog, &query, self.filter);
+
+        let filter_tabs = TabBar::new("agents-catalog-filter")
+            .pill()
+            .small()
+            .selected_index(self.filter.index())
+            .children(
+                CatalogFilter::ALL
+                    .iter()
+                    .map(|filter| Tab::new().label(filter_chip_label(*filter, counts))),
+            )
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                if let Some(filter) = CatalogFilter::ALL.get(*index).copied() {
+                    this.set_filter(filter, cx);
+                }
+            }))
+            .into_any_element();
+
+        let refresh_button = {
+            let page = cx.entity().downgrade();
+            Button::new("agents-refresh-detection")
+                .label("重新检测")
+                .outline()
+                .small()
+                .icon(Icon::new(IconName::RefreshCw).size_4())
+                .tooltip("重新在 PATH 上解析所有内置预设的启动程序")
+                .on_click(move |_, _, cx| {
+                    let _ = page.update(cx, |page, cx| page.refresh_detection(cx));
+                })
+                .into_any_element()
+        };
+
+        let toolbar = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.search)
+                                .small()
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).size_4()),
+                        ),
+                    )
+                    .child(refresh_button),
+            )
+            .child(filter_tabs)
+            .child(div().text_xs().text_color(muted).child(format!(
+                "共 {} 个内置预设 · 已就绪 {} · 未找到 {}；当前显示 {} 个",
+                counts.total,
+                counts.ready,
+                counts.missing,
+                filtered.len()
+            )))
+            .into_any_element();
+
+        let catalog_rows: Vec<AnyElement> = filtered
+            .iter()
+            .map(|entry| {
+                let summary = agents.iter().find(|agent| agent.id == entry.id);
+                self.render_preset_row(entry, summary, &settings, motion_enabled, cx)
+            })
+            .collect();
+
+        // 筛选结果变化（筛选胶囊 / 搜索词 / 重新检测）时用新 id 重播一次有限的
+        // 入场动画；`motion_enabled == false`（reduce_motion）时直接返回原元素。
+        let list_key = format!(
+            "{}:{}:{}",
+            self.filter.key(),
+            query.trim().to_lowercase(),
+            self.refresh_count
+        );
+        let list_element = if catalog_rows.is_empty() {
+            animated_fade(
+                transition_id("agents-catalog-empty", &list_key, 0),
+                motion_enabled,
                 div()
+                    .w_full()
                     .text_xs()
                     .text_color(muted)
-                    .child("还没有探测到 Agent。打开主窗口后会自动探测本机已安装的 CLI。")
-                    .into_any_element(),
-            );
+                    .child("没有匹配的内置 Agent 预设。调整搜索词或筛选条件。"),
+            )
+        } else {
+            animated_enter_flow(
+                transition_id("agents-catalog-list", &list_key, 0),
+                motion_enabled,
+                v_flex().w_full().gap(px(8.)).children(catalog_rows),
+            )
+        };
+
+        // 「其他 Agent」只显示不在内置预设里的探测结果（例如自定义 / 外部预设），
+        // 避免与 55 条内置预设重复；内置预设的安装按钮与启用开关已并入对应行。
+        let catalog_ids: Vec<String> = self.catalog.iter().map(|entry| entry.id.clone()).collect();
+        let other_agents: Vec<AgentSummary> = agents
+            .iter()
+            .filter(|agent| !catalog_ids.contains(&agent.id))
+            .cloned()
+            .collect();
+        let mut other_rows: Vec<AnyElement> = Vec::new();
+        for agent in &other_agents {
+            other_rows.push(self.render_agent_row(agent, &settings, cx));
         }
 
         let default_menu = self.render_default_menu(&settings, cx);
@@ -555,7 +1296,7 @@ impl Render for AgentsPage {
                 })
         };
 
-        let page = v_flex()
+        let mut page = v_flex()
             .id("agents-page")
             .w_full()
             .gap(px(16.))
@@ -582,7 +1323,21 @@ impl Render for AgentsPage {
                 ],
                 cx,
             ))
-            .child(settings_group("已探测", None, rows, cx))
+            .child(settings_group(
+                "内置预设",
+                Some("来自 agents-acp 内置注册表的 55 个 Agent；按本机 PATH 实时检测，可搜索、筛选与展开启动详情"),
+                vec![toolbar, list_element],
+                cx,
+            ));
+        if !other_rows.is_empty() {
+            page = page.child(settings_group(
+                "其他 Agent",
+                Some("不在内置预设中的探测结果（自定义或外部预设）"),
+                other_rows,
+                cx,
+            ));
+        }
+        let page = page
             .child(settings_group(
                 "自定义 Agent",
                 Some("按「id | 显示名 | 命令 参数…」添加；命令在会话工作区里执行"),
@@ -612,6 +1367,53 @@ impl Render for AgentsPage {
         let page = page.debug_selector(|| "agents-page".to_string());
         page
     }
+}
+
+/// 行内展示的解析结果：就绪显示真实路径（npx/uvx 附带启动器说明），缺失显示原因。
+fn preset_program_line(entry: &PresetCatalogEntry) -> String {
+    match entry.resolved_path() {
+        Some(path) => {
+            let detail = entry.readiness.detail.as_str();
+            if detail == path || detail.is_empty() {
+                format!("程序：{path}")
+            } else {
+                format!("程序：{path}（{detail}）")
+            }
+        }
+        None => format!("缺失：{}", entry.readiness.detail),
+    }
+}
+
+/// 版本展示文案（受管适配器 / 适配器 / 启动器 / 普通版本）。
+fn version_label(agent: &AgentSummary) -> Option<String> {
+    let adapter = agent
+        .distribution
+        .as_ref()
+        .is_some_and(|distribution| distribution.kind == "npx");
+    let launcher = agent
+        .distribution
+        .as_ref()
+        .is_some_and(|distribution| distribution.kind == "npx" || distribution.kind == "uvx");
+    agent
+        .managed_version
+        .clone()
+        .or_else(|| agent.version.clone())
+        .map(|version| {
+            if agent.managed_version.is_some() {
+                if adapter {
+                    format!("受管适配器 v{version}")
+                } else {
+                    format!("受管 v{version}")
+                }
+            } else if adapter {
+                // npx 包是 ACP 适配器，不是 Claude Code / Codex 本体
+                format!("适配器 v{version}")
+            } else if launcher {
+                format!("启动器 v{version}")
+            } else {
+                format!("v{version}")
+            }
+        })
 }
 
 /// 一条自定义 Agent 的命令行（含参数）。
@@ -679,8 +1481,16 @@ pub fn parse_custom_agent(
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use super::{command_line, parse_custom_agent};
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use agents_acp::registry::AgentRegistry;
     use melody_core::{AgentSettings, CustomAgentConfig};
+
+    use super::{
+        catalog_counts, command_line, detect_builtin_agents, evaluate_preset_catalog,
+        filter_catalog, filter_chip_label, parse_custom_agent, CatalogCounts, CatalogFilter,
+    };
 
     fn settings_with(agent: CustomAgentConfig) -> AgentSettings {
         AgentSettings {
@@ -727,5 +1537,233 @@ mod tests {
             ..CustomAgentConfig::default()
         };
         assert_eq!(command_line(&agent), "agent --acp --verbose");
+    }
+
+    #[test]
+    fn builtin_catalog_lists_every_preset_with_metadata() {
+        let registry = AgentRegistry::builtin();
+        let entries = evaluate_preset_catalog(&registry, |_| None);
+        assert_eq!(registry.len(), 55);
+        assert_eq!(entries.len(), 55);
+        let ids: BTreeSet<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids.len(), entries.len(), "内置预设 id 不能重复");
+        for entry in &entries {
+            assert!(!entry.id.is_empty());
+            assert!(!entry.name.is_empty());
+            assert!(!entry.description.is_empty());
+            assert!(!entry.distribution_summary.is_empty());
+            assert!(!entry.launch_command.is_empty());
+            assert!(entry.resolved_path().is_none(), "全部缺失时不能伪造路径");
+        }
+        assert_eq!(
+            catalog_counts(&entries),
+            CatalogCounts {
+                total: 55,
+                ready: 0,
+                missing: 55,
+            }
+        );
+
+        let claude = entries
+            .iter()
+            .find(|entry| entry.id == "claude-code")
+            .expect("claude-code 预设");
+        assert!(claude.distribution_summary.contains("npx"));
+        assert!(claude
+            .distribution_summary
+            .contains("@agentclientprotocol/claude-agent-acp"));
+        assert!(!claude.website.is_empty());
+        assert!(!claude.docs_url.is_empty());
+        assert!(claude
+            .launch_args
+            .iter()
+            .any(|arg| arg.starts_with("@agentclientprotocol/claude-agent-acp")));
+
+        let gemini = entries
+            .iter()
+            .find(|entry| entry.id == "gemini")
+            .expect("gemini 预设");
+        assert!(gemini.distribution_summary.contains("binary"));
+        assert!(gemini.distribution_summary.contains("gemini"));
+    }
+
+    #[test]
+    fn detection_distinguishes_real_resolution_from_missing() {
+        let registry = AgentRegistry::builtin();
+        let npx_path = PathBuf::from("/opt/homebrew/bin/npx");
+        let opencode_path = PathBuf::from("/opt/homebrew/bin/opencode");
+        let entries = evaluate_preset_catalog(&registry, |program| match program {
+            "npx" => Some(npx_path.clone()),
+            "opencode" => Some(opencode_path.clone()),
+            _ => None,
+        });
+
+        let claude = entries
+            .iter()
+            .find(|entry| entry.id == "claude-code")
+            .expect("claude-code 预设");
+        assert!(claude.is_ready());
+        assert_eq!(claude.resolved_path(), Some("/opt/homebrew/bin/npx"));
+        assert!(claude.readiness.detail.contains("首次运行会下载包"));
+        assert!(claude
+            .readiness
+            .detail
+            .contains("@agentclientprotocol/claude-agent-acp"));
+
+        let opencode = entries
+            .iter()
+            .find(|entry| entry.id == "opencode")
+            .expect("opencode 预设");
+        assert!(opencode.is_ready());
+        assert_eq!(opencode.resolved_path(), Some("/opt/homebrew/bin/opencode"));
+
+        let gemini = entries
+            .iter()
+            .find(|entry| entry.id == "gemini")
+            .expect("gemini 预设");
+        assert!(!gemini.is_ready());
+        assert!(gemini.resolved_path().is_none());
+        assert!(gemini.readiness.detail.contains("gemini"));
+
+        let counts = catalog_counts(&entries);
+        assert_eq!(counts.total, 55);
+        assert_eq!(counts.ready + counts.missing, counts.total);
+        assert!(counts.ready > 0);
+        assert_eq!(counts.missing, counts.total - counts.ready);
+
+        let all_ready = evaluate_preset_catalog(&registry, |program| {
+            Some(PathBuf::from(format!("/bin/{program}")))
+        });
+        assert_eq!(
+            catalog_counts(&all_ready),
+            CatalogCounts {
+                total: 55,
+                ready: 55,
+                missing: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn live_detection_returns_one_entry_per_builtin_preset() {
+        let entries = detect_builtin_agents();
+        assert_eq!(entries.len(), 55);
+        for entry in &entries {
+            assert_eq!(
+                entry.is_ready(),
+                entry.resolved_path().is_some(),
+                "{} 的就绪状态与路径必须一致",
+                entry.id
+            );
+        }
+        let counts = catalog_counts(&entries);
+        assert_eq!(counts.total, 55);
+        assert_eq!(counts.ready + counts.missing, 55);
+    }
+
+    #[test]
+    fn catalog_filter_chips_use_real_counts() {
+        let registry = AgentRegistry::builtin();
+        let npx_path = PathBuf::from("/usr/local/bin/npx");
+        let entries = evaluate_preset_catalog(&registry, |program| {
+            (program == "npx").then(|| npx_path.clone())
+        });
+        let counts = catalog_counts(&entries);
+        assert_eq!(counts.total, 55);
+        assert_eq!(counts.ready + counts.missing, 55);
+        assert!(counts.ready > 0);
+        assert_eq!(
+            CatalogFilter::ALL
+                .iter()
+                .map(|filter| filter.label())
+                .collect::<Vec<_>>(),
+            vec!["全部", "已就绪", "未找到"]
+        );
+        assert_eq!(
+            filter_chip_label(CatalogFilter::All, counts),
+            format!("全部 {}", counts.total)
+        );
+        assert_eq!(
+            filter_chip_label(CatalogFilter::Ready, counts),
+            format!("已就绪 {}", counts.ready)
+        );
+        assert_eq!(
+            filter_chip_label(CatalogFilter::Missing, counts),
+            format!("未找到 {}", counts.missing)
+        );
+        assert_eq!(
+            filter_catalog(&entries, "", CatalogFilter::All).len(),
+            counts.total
+        );
+        assert_eq!(
+            filter_catalog(&entries, "", CatalogFilter::Ready).len(),
+            counts.ready
+        );
+        assert_eq!(
+            filter_catalog(&entries, "", CatalogFilter::Missing).len(),
+            counts.missing
+        );
+        for filter in CatalogFilter::ALL {
+            assert_eq!(CatalogFilter::ALL[filter.index()], filter);
+            assert_eq!(filter.key(), filter.key().to_lowercase());
+        }
+    }
+
+    #[test]
+    fn catalog_search_matches_name_id_and_description_case_insensitively() {
+        let entries = evaluate_preset_catalog(&AgentRegistry::builtin(), |_| None);
+        let ids = |query: &str, filter: CatalogFilter| -> Vec<String> {
+            filter_catalog(&entries, query, filter)
+                .into_iter()
+                .map(|entry| entry.id.clone())
+                .collect()
+        };
+        assert!(ids("CLAUDE", CatalogFilter::All).contains(&"claude-code".to_string()));
+        assert!(ids("Claude Code", CatalogFilter::All).contains(&"claude-code".to_string()));
+        assert!(ids("anthropic", CatalogFilter::All).contains(&"claude-code".to_string()));
+        assert!(ids("opencode", CatalogFilter::All).contains(&"opencode".to_string()));
+        assert!(ids("  claude-code  ", CatalogFilter::All).contains(&"claude-code".to_string()));
+        assert!(ids("zzzz-不存在", CatalogFilter::All).is_empty());
+        assert!(ids("openai codex", CatalogFilter::All).contains(&"codex".to_string()));
+        assert!(ids("claude zzzzz", CatalogFilter::All).is_empty());
+
+        let ready = evaluate_preset_catalog(&AgentRegistry::builtin(), |program| {
+            (program == "npx").then(|| PathBuf::from("/bin/npx"))
+        });
+        let ready_ids = |query: &str, filter: CatalogFilter| -> Vec<String> {
+            filter_catalog(&ready, query, filter)
+                .into_iter()
+                .map(|entry| entry.id.clone())
+                .collect()
+        };
+        assert!(ready_ids("codex", CatalogFilter::Ready).contains(&"codex".to_string()));
+        assert!(ready_ids("gemini", CatalogFilter::Ready).is_empty());
+        assert!(ready_ids("gemini", CatalogFilter::Missing).contains(&"gemini".to_string()));
+        assert!(
+            ids("", CatalogFilter::Ready).is_empty(),
+            "全部缺失时已就绪为空"
+        );
+    }
+
+    #[test]
+    fn launch_details_include_args_and_env_summary() {
+        let entries = evaluate_preset_catalog(&AgentRegistry::builtin(), |_| None);
+        let gemini = entries
+            .iter()
+            .find(|entry| entry.id == "gemini")
+            .expect("gemini 预设");
+        assert!(gemini
+            .launch_args
+            .contains(&"--experimental-acp".to_string()));
+        assert!(gemini.args_summary().contains("--experimental-acp"));
+        assert_eq!(gemini.env_summary(), "无额外环境变量");
+        assert!(gemini.launch_command.contains("gemini"));
+
+        let deveco = entries
+            .iter()
+            .find(|entry| entry.id == "deveco")
+            .expect("deveco 预设");
+        assert!(deveco.env_summary().contains("DEVECO_DISABLE_AUTOUPDATE=1"));
+        assert!(deveco.launch_command.contains("DEVECO_DISABLE_AUTOUPDATE"));
     }
 }
