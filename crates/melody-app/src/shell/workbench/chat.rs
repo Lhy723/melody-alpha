@@ -327,6 +327,8 @@ pub(super) struct ChatState {
     pub subagent_note: Option<String>,
     /// 消息 / 代码块复制按钮的短时反馈（按目标分开，换历史时清掉）。
     pub copy_feedback: HashMap<CopyTarget, CopyFeedback>,
+    /// 复制反馈的单调代次：不随 `history()` 归零，旧计时器永远撞不上新代次。
+    pub copy_generation: u64,
 }
 
 impl Default for ChatState {
@@ -358,6 +360,7 @@ impl ChatState {
             subagent_bar_presence: PresenceTransition::new(false, DURATION_STANDARD),
             subagent_note: None,
             copy_feedback: HashMap::new(),
+            copy_generation: 0,
         }
     }
 
@@ -649,16 +652,18 @@ impl ChatState {
 
     /// 记录一次复制结果并返回 `(代次, 当前阶段)`；代次交给超时任务判定过期。
     ///
-    /// 空闲记录也保留在同一条目里，使同一目标的代次单调递增，清除历史后
-    /// 残留的旧计时器不会撞上新反馈的代次。
+    /// 代次来自 [`Self::copy_generation`]，不因换历史重置，因此清掉旧反馈后
+    /// 残留的旧计时器也不会清掉新的反馈。
     pub fn record_copy(
         &mut self,
         target: CopyTarget,
         outcome: CopyOutcome,
         now: Instant,
     ) -> (u64, CopyPhase) {
+        self.copy_generation = self.copy_generation.wrapping_add(1);
+        let generation = self.copy_generation;
         let feedback = self.copy_feedback.entry(target).or_default();
-        let generation = feedback.record(outcome, now);
+        feedback.record(outcome, now, generation);
         (generation, feedback.phase())
     }
 
@@ -1089,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_copy_feedback_scopes_targets_and_clears_on_history() {
+    fn chat_copy_feedback_scopes_targets_and_keeps_generation_across_history() {
         let now = std::time::Instant::now();
         let target = CopyTarget::UserMessage { block: 0 };
         let other = CopyTarget::CodeBlock { block: 1, key: 7 };
@@ -1106,11 +1111,29 @@ mod tests {
         assert!(chat.expire_copy(target, generation));
         assert!(chat.copy_phases(now).is_empty());
 
+        // history() 清掉反馈表但不重置代次：旧计时器不得清掉换历史后的新反馈。
         chat.record_copy(other, CopyOutcome::Unavailable, now);
+        let (pre_history_generation, _) = chat.record_copy(target, CopyOutcome::Copied, now);
         chat.history(Vec::new(), ChatDefaults::default());
         assert!(
             chat.copy_phases(now).is_empty(),
             "重建历史必须清掉旧目标的反馈"
         );
+        let (post_history_generation, phase) = chat.record_copy(target, CopyOutcome::Copied, now);
+        assert!(
+            post_history_generation > pre_history_generation,
+            "换历史后代次仍须单调递增"
+        );
+        assert_eq!(phase, CopyPhase::Copied);
+        assert!(
+            !chat.expire_copy(target, pre_history_generation),
+            "换历史前的旧计时器不得清掉新反馈"
+        );
+        assert_eq!(
+            chat.copy_phases(now).get(&target).copied(),
+            Some(CopyPhase::Copied)
+        );
+        assert!(chat.expire_copy(target, post_history_generation));
+        assert!(chat.copy_phases(now).is_empty());
     }
 }

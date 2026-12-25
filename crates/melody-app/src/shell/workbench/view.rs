@@ -84,7 +84,7 @@ mod outline;
 #[path = "selection_quote.rs"]
 mod selection_quote;
 
-use copy_action::{CopyButtonSpec, CopyOutcome, CopyPayload, CopyPhase, CopyTarget};
+use copy_action::{CopyButtonSpec, CopyOutcome, CopyPhase, CopyTarget};
 pub(super) use outline::SendOrigin;
 use outline::{HoldState, Outline, SendMenuChoice};
 use selection_quote::{
@@ -3675,14 +3675,35 @@ impl WorkbenchView {
         remove_quote_for_session(&mut self.composer_quote, session_id)
     }
 
-    /// 执行一次对话流复制（消息或代码块）：写剪贴板、记录统一反馈并安排收起。
-    fn apply_copy_payload(
+    /// 执行一次对话流复制（消息或代码块）：点击时才提取与归一化正文，
+    /// 渲染帧只做无分配的「能否复制」检查。
+    fn apply_copy_target(
         &mut self,
         session_id: &str,
         target: CopyTarget,
-        payload: Option<CopyPayload>,
+        code: Option<SharedString>,
         cx: &mut Context<Self>,
     ) {
+        let payload = {
+            let Some(chat) = self.chats.get(session_id) else {
+                return;
+            };
+            match target {
+                CopyTarget::UserMessage { block } => match chat.blocks.get(block) {
+                    Some(Block::User { text, .. }) => copy_action::message_copy_payload(text),
+                    _ => None,
+                },
+                CopyTarget::AssistantMessage { block } => match chat.blocks.get(block) {
+                    Some(Block::Assistant(assistant)) => {
+                        copy_action::message_copy_payload(&assistant.text)
+                    }
+                    _ => None,
+                },
+                CopyTarget::CodeBlock { .. } => {
+                    code.as_deref().and_then(copy_action::code_copy_payload)
+                }
+            }
+        };
         let outcome = match payload {
             Some(payload) => {
                 if payload.truncated {
@@ -9587,10 +9608,8 @@ fn render_block(
             let weak_fork = weak.clone();
             let target = CopyTarget::UserMessage { block: index };
             let phase = copy_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
-            let payload = copy_action::message_copy_payload(text);
             let weak_copy = weak.clone();
             let session_copy = session_id.to_string();
-            let payload_click = payload.clone();
             let copy_button = copy_action::copy_button(
                 CopyButtonSpec {
                     id: SharedString::from(format!("wb-copy-{index}")),
@@ -9598,7 +9617,7 @@ fn render_block(
                     phase,
                     show_text: false,
                     show_idle_text: false,
-                    enabled: payload_click.is_some(),
+                    enabled: copy_action::has_copyable_text(text),
                     compact: true,
                     icon_size: px(12.),
                     palette,
@@ -9606,7 +9625,7 @@ fn render_block(
                 },
                 move |_window, cx| {
                     let _ = weak_copy.update(cx, |view, cx| {
-                        view.apply_copy_payload(&session_copy, target, payload_click.clone(), cx);
+                        view.apply_copy_target(&session_copy, target, None, cx);
                     });
                 },
             )
@@ -9801,10 +9820,9 @@ fn render_block(
                                 let target = CopyTarget::CodeBlock { block: index, key };
                                 let phase =
                                     code_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
-                                let payload = copy_action::code_copy_payload(&code);
                                 let weak_click = weak_code.clone();
                                 let session_click = code_session.clone();
-                                let payload_click = payload.clone();
+                                let code_click = code.clone();
                                 let button = copy_action::copy_button(
                                     CopyButtonSpec {
                                         id: SharedString::from(format!(
@@ -9814,7 +9832,7 @@ fn render_block(
                                         phase,
                                         show_text: true,
                                         show_idle_text: true,
-                                        enabled: payload_click.is_some(),
+                                        enabled: copy_action::has_copyable_text(&code),
                                         compact: false,
                                         icon_size: px(12.),
                                         palette: &code_palette,
@@ -9822,10 +9840,10 @@ fn render_block(
                                     },
                                     move |_window, cx| {
                                         let _ = weak_click.update(cx, |view, cx| {
-                                            view.apply_copy_payload(
+                                            view.apply_copy_target(
                                                 &session_click,
                                                 target,
-                                                payload_click.clone(),
+                                                Some(code_click.clone()),
                                                 cx,
                                             );
                                         });
@@ -9840,7 +9858,7 @@ fn render_block(
                                         div()
                                             .text_size(px(10.))
                                             .text_color(code_palette.muted)
-                                            .child(lang.to_string()),
+                                            .child(lang),
                                     );
                                 }
                                 actions.child(probe_dynamic(button, move || {
@@ -9889,10 +9907,8 @@ fn render_block(
             let weak_fork = weak.clone();
             let target = CopyTarget::AssistantMessage { block: index };
             let phase = copy_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
-            let payload = copy_action::message_copy_payload(&assistant.text);
             let weak_copy = weak.clone();
             let session_copy = session_id.to_string();
-            let payload_click = payload.clone();
             let copy_button = copy_action::copy_button(
                 CopyButtonSpec {
                     id: SharedString::from(format!("wb-assistant-copy-{index}")),
@@ -9900,7 +9916,7 @@ fn render_block(
                     phase,
                     show_text: true,
                     show_idle_text: true,
-                    enabled: payload_click.is_some(),
+                    enabled: copy_action::has_copyable_text(&assistant.text),
                     compact: false,
                     icon_size: px(12.),
                     palette,
@@ -9908,7 +9924,7 @@ fn render_block(
                 },
                 move |_window, cx| {
                     let _ = weak_copy.update(cx, |view, cx| {
-                        view.apply_copy_payload(&session_copy, target, payload_click.clone(), cx);
+                        view.apply_copy_target(&session_copy, target, None, cx);
                     });
                 },
             )

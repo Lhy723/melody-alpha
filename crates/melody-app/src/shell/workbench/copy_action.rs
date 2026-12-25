@@ -83,6 +83,11 @@ pub(crate) fn feedback_label(phase: CopyPhase) -> Option<&'static str> {
     }
 }
 
+/// 轻量判断是否有可复制内容：渲染帧只做无分配检查，归一化与截断留到点击时。
+pub(crate) fn has_copyable_text(raw: &str) -> bool {
+    raw.chars().any(|ch| !ch.is_whitespace())
+}
+
 /// 提取复制载荷：统一换行、去掉首尾空白；空白内容返回 `None`；
 /// 超过 `max_chars` 个字符时按字符边界截断并标记 `truncated`。
 pub(crate) fn extract_copy_payload(raw: &str, max_chars: usize) -> Option<CopyPayload> {
@@ -190,16 +195,15 @@ pub(crate) struct CopyFeedback {
 }
 
 impl CopyFeedback {
-    /// 记录一次复制结果并返回本次反馈的代次；旧计时器凭代次失配自动失效。
-    pub(crate) fn record(&mut self, outcome: CopyOutcome, now: Instant) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
+    /// 记录一次复制结果；`generation` 由调用方单调分配，旧计时器凭代次失配自动失效。
+    pub(crate) fn record(&mut self, outcome: CopyOutcome, now: Instant, generation: u64) {
+        self.generation = generation;
         self.phase = match outcome {
             CopyOutcome::Copied => CopyPhase::Copied,
             CopyOutcome::Unavailable => CopyPhase::Failed,
             CopyOutcome::Empty => CopyPhase::Idle,
         };
         self.started = (self.phase != CopyPhase::Idle).then_some(now);
-        self.generation
     }
 
     /// 当前记录的原始阶段（不按时间判断）。
@@ -274,20 +278,35 @@ pub(super) fn copy_button(
         reduce_motion,
     } = spec;
     let aria_label = feedback_label(phase).unwrap_or(idle_label);
-    let (color, icon) = match phase {
-        CopyPhase::Copied => (palette.success, IconName::Check),
-        CopyPhase::Failed => (palette.danger, IconName::Copy),
-        CopyPhase::Idle => (palette.muted, IconName::Copy),
+    // 空闲态不在子元素上写死颜色，让图标与文字继承按钮的悬停文字色；
+    // 只有成功 / 失败反馈才覆盖为 success / danger。
+    let feedback_color = match phase {
+        CopyPhase::Copied => Some(palette.success),
+        CopyPhase::Failed => Some(palette.danger),
+        CopyPhase::Idle => None,
     };
+    let icon_name = if phase == CopyPhase::Copied {
+        IconName::Check
+    } else {
+        IconName::Copy
+    };
+    let mut icon = Icon::new(icon_name).with_size(icon_size);
+    if let Some(color) = feedback_color {
+        icon = icon.text_color(color);
+    }
     let mut content = h_flex().items_center().gap(px(3.));
-    content = content.child(Icon::new(icon).with_size(icon_size).text_color(color));
+    content = content.child(icon);
     if show_text {
         let label = match phase {
             CopyPhase::Idle if show_idle_text => Some("复制"),
             _ => feedback_label(phase),
         };
         if let Some(label) = label {
-            let text = div().text_size(px(11.)).text_color(color).child(label);
+            let mut text = div().text_size(px(11.));
+            if let Some(color) = feedback_color {
+                text = text.text_color(color);
+            }
+            let text = text.child(label);
             content = content.child(if phase == CopyPhase::Idle {
                 text.into_any_element()
             } else {
@@ -301,6 +320,7 @@ pub(super) fn copy_button(
     }
     let hover_bg = palette.muted.alpha(0.14);
     let hover_color = palette.foreground;
+    let button_text_color = feedback_color.unwrap_or(palette.muted);
     let button = div()
         .id(id.clone())
         .role(Role::Button)
@@ -311,13 +331,16 @@ pub(super) fn copy_button(
         .rounded(px(4.))
         .cursor_pointer()
         .text_size(px(11.))
-        .text_color(color)
+        .text_color(button_text_color)
         .when(compact, |this| this.size(px(16.)))
         .when(!compact, |this| this.px(px(5.)).py(px(2.)))
         .when(!enabled, |this| this.opacity(0.4).cursor_default())
         .hover(move |style| {
             if enabled {
-                style.bg(hover_bg).text_color(hover_color)
+                match feedback_color {
+                    Some(color) => style.bg(hover_bg).text_color(color),
+                    None => style.bg(hover_bg).text_color(hover_color),
+                }
             } else {
                 style
             }
@@ -339,8 +362,8 @@ mod tests {
 
     use super::{
         code_copy_payload, extract_copy_payload, feedback_duration, feedback_label,
-        message_copy_payload, stable_text_key, verify_readback, CopyFeedback, CopyOutcome,
-        CopyPhase, CODE_COPY_MAX_CHARS, COPY_FAILURE_DURATION, COPY_FEEDBACK_DURATION,
+        has_copyable_text, message_copy_payload, stable_text_key, verify_readback, CopyFeedback,
+        CopyOutcome, CopyPhase, CODE_COPY_MAX_CHARS, COPY_FAILURE_DURATION, COPY_FEEDBACK_DURATION,
         MESSAGE_COPY_MAX_CHARS,
     };
 
@@ -369,6 +392,11 @@ mod tests {
             message_copy_payload(&"a".repeat(MESSAGE_COPY_MAX_CHARS + 5)).expect("长消息");
         assert_eq!(message.text.chars().count(), MESSAGE_COPY_MAX_CHARS);
         assert!(message.truncated);
+
+        assert!(has_copyable_text("你好"));
+        assert!(has_copyable_text("  \n x "));
+        assert!(!has_copyable_text(""));
+        assert!(!has_copyable_text(" \n\t\r\n "));
     }
 
     #[test]
@@ -393,7 +421,8 @@ mod tests {
         let mut feedback = CopyFeedback::default();
         assert_eq!(feedback.phase_at(start), CopyPhase::Idle);
 
-        let first_generation = feedback.record(CopyOutcome::Copied, start);
+        let first_generation = 1;
+        feedback.record(CopyOutcome::Copied, start, first_generation);
         assert_eq!(feedback.phase(), CopyPhase::Copied);
         assert_eq!(
             feedback.phase_at(start + COPY_FEEDBACK_DURATION - Duration::from_millis(1)),
@@ -407,8 +436,8 @@ mod tests {
 
         // 期间再次复制会重置计时并换新代次，旧超时任务不得提前收掉新反馈。
         let second_start = start + Duration::from_millis(600);
-        let second_generation = feedback.record(CopyOutcome::Copied, second_start);
-        assert_ne!(first_generation, second_generation);
+        let second_generation = 2;
+        feedback.record(CopyOutcome::Copied, second_start, second_generation);
         assert!(!feedback.expire(first_generation), "旧代次已失效");
         assert_eq!(feedback.phase(), CopyPhase::Copied);
         assert_eq!(
@@ -425,7 +454,8 @@ mod tests {
     fn unavailable_feedback_is_honest_and_clears_after_timeout() {
         let start = Instant::now();
         let mut feedback = CopyFeedback::default();
-        let generation = feedback.record(CopyOutcome::Unavailable, start);
+        let generation = 1;
+        feedback.record(CopyOutcome::Unavailable, start, generation);
         assert_eq!(feedback.phase(), CopyPhase::Failed);
         assert_eq!(feedback_label(CopyPhase::Failed), Some("复制失败"));
         assert_eq!(
@@ -438,7 +468,8 @@ mod tests {
         );
         assert!(feedback.expire(generation));
 
-        let empty_generation = feedback.record(CopyOutcome::Empty, start);
+        let empty_generation = 2;
+        feedback.record(CopyOutcome::Empty, start, empty_generation);
         assert_eq!(feedback.phase(), CopyPhase::Idle, "空载荷不假装复制成功");
         assert_ne!(feedback_label(CopyPhase::Idle), Some("已复制"));
         assert!(!feedback.expire(empty_generation));
