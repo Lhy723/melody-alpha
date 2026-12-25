@@ -52,6 +52,8 @@ pub const MAX_ZOOM: f32 = 4.0;
 const ZOOM_LEVELS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 /// Markdown 文档内滚动区的高度上限（px），大纲点击跳转需要独立的滚动容器。
 const MARKDOWN_VIEW_MAX_HEIGHT: f32 = 540.0;
+/// 代码 / 纯文本预览滚动区的高度上限（px），查找步进时把当前命中行滚进视野。
+const TEXT_VIEW_MAX_HEIGHT: f32 = 540.0;
 /// 图片舞台高度（px）。
 const IMAGE_STAGE_HEIGHT: f32 = 420.0;
 /// 图片舞台内边距（px）；显示尺寸按 420px 高舞台减去内边距与边框计算。
@@ -1380,22 +1382,61 @@ pub fn numbered_lines(text: &str) -> Vec<NumberedLine<'_>> {
     lines
 }
 
-/// 原文字节偏移所在的行下标（0 起）；越界时落在最后一行。
+/// 原文字节偏移所在的行下标（0 起，二分查找）；越界时落在最后一行。
 pub fn line_index_for_offset(lines: &[NumberedLine<'_>], offset: usize) -> Option<usize> {
-    let text_end = lines
-        .last()
-        .map(|line| line.start + line.text.len())
-        .unwrap_or(0);
-    for (index, line) in lines.iter().enumerate() {
-        let end = lines
-            .get(index + 1)
-            .map(|next| next.start)
-            .unwrap_or(text_end);
-        if offset >= line.start && offset < end {
-            return Some(index);
+    let last = lines.len().checked_sub(1)?;
+    // 行首偏移严格递增：找到最后一个 start <= offset 的行。
+    let index = lines.partition_point(|line| line.start <= offset);
+    Some(index.saturating_sub(1).min(last))
+}
+
+/// 一次遍历把按偏移递增的命中映射到所在行下标（与 `matches` 一一对应）。
+/// 遇到乱序输入时退回二分查找，保证结果仍正确。
+pub fn match_line_indices(lines: &[NumberedLine<'_>], matches: &[FindMatch]) -> Vec<usize> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(matches.len());
+    let mut line = 0usize;
+    for found in matches {
+        if found.start < lines[line].start {
+            let Some(index) = line_index_for_offset(lines, found.start) else {
+                continue;
+            };
+            line = index;
+        } else {
+            while line + 1 < lines.len() && found.start >= lines[line + 1].start {
+                line += 1;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// 匹配行面板实际展示的唯一行列表：默认前 `cap` 行；当前命中行在更后面时，
+/// 用当前命中行替换最后一行，保证当前命中始终出现在面板里并可被滚进视野。
+/// 返回 `(展示行, 是否用当前命中行替换了末尾)`。
+pub fn visible_match_lines(
+    matched: &[usize],
+    active_line: Option<usize>,
+    cap: usize,
+) -> (Vec<usize>, bool) {
+    let mut shown: Vec<usize> = matched.iter().copied().take(cap).collect();
+    let mut replaced = false;
+    if cap == 0 {
+        return (shown, replaced);
+    }
+    if let Some(active) = active_line {
+        if matched.binary_search(&active).is_ok() && !shown.contains(&active) {
+            if shown.len() == cap {
+                shown.pop();
+            }
+            shown.push(active);
+            replaced = true;
         }
     }
-    lines.len().checked_sub(1)
+    (shown, replaced)
 }
 
 /// 当前激活命中所在的行下标（0 起），用于把命中行滚进可见的行窗口。
@@ -1479,12 +1520,44 @@ struct FindOverlay {
     active: Option<usize>,
 }
 
+/// 已滚动到的查找目标：路径、查询与当前命中的字节区间；任一变化就重新滚进视野。
+type FindScrollKey = (String, String, usize, usize);
+
+fn current_find_scroll_key(
+    relative_path: &str,
+    overlay: Option<&FindOverlay>,
+) -> Option<FindScrollKey> {
+    let overlay = overlay?;
+    let found = overlay.results.matches.get(overlay.active?)?;
+    Some((
+        relative_path.to_string(),
+        overlay.results.query.clone(),
+        found.start,
+        found.end,
+    ))
+}
+
+/// 当前激活命中变化时返回 true 并记下已处理；同一命中重复渲染不会再次抢滚动位置。
+fn take_find_scroll_toggle(cx: &mut App, key: &Option<FindScrollKey>) -> bool {
+    if !cx.has_global::<ArtifactsPreviewState>() {
+        return false;
+    }
+    let state = cx.global_mut::<ArtifactsPreviewState>();
+    if &state.find_scroll_key == key {
+        return false;
+    }
+    state.find_scroll_key = key.clone();
+    key.is_some()
+}
+
 /// 切换文件时自动重置缩放、查找状态并回到文档顶部。
 struct ArtifactsPreviewState {
     relative_path: Option<String>,
     zoom: ImageZoom,
     zoom_generation: u64,
     markdown_scroll: ScrollHandle,
+    markdown_match_scroll: ScrollHandle,
+    text_scroll: ScrollHandle,
     image_stage: ScrollHandle,
     find_open: bool,
     find_input: Option<Entity<InputState>>,
@@ -1492,6 +1565,7 @@ struct ArtifactsPreviewState {
     find_cursor: Option<usize>,
     find_total: usize,
     find_presence: PresenceTransition,
+    find_scroll_key: Option<FindScrollKey>,
 }
 
 impl Default for ArtifactsPreviewState {
@@ -1501,6 +1575,8 @@ impl Default for ArtifactsPreviewState {
             zoom: ImageZoom::Fit,
             zoom_generation: 0,
             markdown_scroll: ScrollHandle::new(),
+            markdown_match_scroll: ScrollHandle::new(),
+            text_scroll: ScrollHandle::new(),
             image_stage: ScrollHandle::new(),
             find_open: false,
             find_input: None,
@@ -1508,6 +1584,7 @@ impl Default for ArtifactsPreviewState {
             find_cursor: None,
             find_total: 0,
             find_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            find_scroll_key: None,
         }
     }
 }
@@ -1518,6 +1595,8 @@ struct PreviewStateSnapshot {
     zoom: ImageZoom,
     zoom_generation: u64,
     markdown_scroll: ScrollHandle,
+    markdown_match_scroll: ScrollHandle,
+    text_scroll: ScrollHandle,
     image_stage: ScrollHandle,
     find_open: bool,
     find_input: Option<Entity<InputState>>,
@@ -1538,6 +1617,10 @@ fn preview_state(cx: &mut App, relative_path: &str, motion_enabled: bool) -> Pre
         state.zoom = ImageZoom::Fit;
         state.zoom_generation = state.zoom_generation.wrapping_add(1);
         state.markdown_scroll.set_offset(point(px(0.), px(0.)));
+        state
+            .markdown_match_scroll
+            .set_offset(point(px(0.), px(0.)));
+        state.text_scroll.set_offset(point(px(0.), px(0.)));
         state.image_stage.set_offset(point(px(0.), px(0.)));
         state.find_open = false;
         state.find_input = None;
@@ -1545,6 +1628,7 @@ fn preview_state(cx: &mut App, relative_path: &str, motion_enabled: bool) -> Pre
         state.find_cursor = None;
         state.find_total = 0;
         state.find_presence = PresenceTransition::new(false, DURATION_STANDARD);
+        state.find_scroll_key = None;
     }
     let find_open = state.find_open;
     state
@@ -1557,6 +1641,8 @@ fn preview_state(cx: &mut App, relative_path: &str, motion_enabled: bool) -> Pre
         zoom: state.zoom,
         zoom_generation: state.zoom_generation,
         markdown_scroll: state.markdown_scroll.clone(),
+        markdown_match_scroll: state.markdown_match_scroll.clone(),
+        text_scroll: state.text_scroll.clone(),
         image_stage: state.image_stage.clone(),
         find_open: state.find_open,
         find_input: state.find_input.clone(),
@@ -1651,6 +1737,7 @@ fn close_find(cx: &mut App, window: &mut Window) {
         state.find_open = false;
         state.find_cursor = None;
         state.find_total = 0;
+        state.find_scroll_key = None;
     }
     if let Some(input) = input {
         input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
@@ -1910,6 +1997,7 @@ fn render_text_preview(
                 text,
                 mono,
                 find_overlay.as_ref(),
+                snapshot,
                 palette,
                 selection,
                 cx,
@@ -2030,12 +2118,15 @@ fn render_find_bar(
     column.into_any_element()
 }
 
-/// 代码 / 纯文本预览：带固定行号栏的等宽行、行内查找高亮；长行不换行，横向滚动。
+/// 代码 / 纯文本预览：带固定行号栏的等宽行、行内查找高亮；长行不换行，
+/// 纵横滚动并把当前命中行滚进视野。
+#[allow(clippy::too_many_arguments)]
 fn render_numbered_text_preview(
     relative_path: &str,
     text: &str,
     mono: SharedString,
     overlay: Option<&FindOverlay>,
+    snapshot: &PreviewStateSnapshot,
     palette: &ShellPalette,
     selection: Hsla,
     cx: &mut App,
@@ -2044,10 +2135,27 @@ fn render_numbered_text_preview(
     let total_lines = lines.len();
     let active_line = overlay.and_then(|o| active_match_line(&lines, &o.results.matches, o.active));
     let window = rendered_line_window(total_lines, active_line, PREVIEW_MAX_RENDERED_LINES);
+    let scroll_to_active =
+        take_find_scroll_toggle(cx, &current_find_scroll_key(relative_path, overlay));
+    if scroll_to_active {
+        if let Some(row) = active_line.and_then(|line| line.checked_sub(window.start)) {
+            if row < window.len() {
+                snapshot.text_scroll.scroll_to_item(row);
+            }
+        }
+    }
     let inactive_bg = selection.alpha(0.7);
     let active_bg = cx.theme().warning.alpha(0.55);
     let run_font = font(mono.clone());
-    let mut rows = v_flex().flex_none();
+    let mut table = v_flex()
+        .id(SharedString::from(format!(
+            "artifact-numbered-text-scroll-{relative_path}"
+        )))
+        .w_full()
+        .max_h(px(TEXT_VIEW_MAX_HEIGHT))
+        .overflow_scroll()
+        .track_scroll(&snapshot.text_scroll)
+        .items_start();
     for line in &lines[window.clone()] {
         let line_end = line.start + line.text.len();
         let highlights = overlay
@@ -2077,11 +2185,13 @@ fn render_numbered_text_preview(
                 .with_runs(runs)
                 .into_any_element()
         };
-        rows = rows.child(
+        table = table.child(
             h_flex()
                 .flex_none()
                 .items_start()
                 .h(px(18.))
+                .pl(px(10.))
+                .pr(px(16.))
                 .child(
                     div()
                         .w(px(LINE_NUMBER_GUTTER_WIDTH))
@@ -2127,41 +2237,36 @@ fn render_numbered_text_preview(
     column
         .child(
             div()
-                .id(SharedString::from(format!(
-                    "artifact-numbered-text-scroll-{relative_path}"
-                )))
                 .w_full()
-                .overflow_x_scroll()
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .bg(selection.alpha(0.25))
-                .px(px(10.))
-                .py(px(10.))
-                .child(rows),
+                .py(px(8.))
+                .child(table),
         )
         .into_any_element()
 }
 
 /// Markdown 查找结果：列出命中所在的源文本行并把命中的片段高亮（当前命中用更醒目的底色）。
+/// 匹配行用一遍扫描映射到行号；当前命中行始终包含在列表内，并在命中变化时滚进面板视野。
+#[allow(clippy::too_many_arguments)]
 fn render_markdown_match_lines(
     relative_path: &str,
-    text: &str,
     overlay: &FindOverlay,
+    lines: &[NumberedLine<'_>],
     mono: SharedString,
+    snapshot: &PreviewStateSnapshot,
     palette: &ShellPalette,
     selection: Hsla,
+    scroll_to_active: bool,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    if overlay.results.is_empty() {
+    if overlay.results.is_empty() || lines.is_empty() {
         return None;
     }
-    let lines = numbered_lines(text);
     let mut matched: Vec<usize> = Vec::new();
-    for found in &overlay.results.matches {
-        let Some(index) = line_index_for_offset(&lines, found.start) else {
-            continue;
-        };
+    for index in match_line_indices(lines, &overlay.results.matches) {
         if matched.last() != Some(&index) {
             matched.push(index);
         }
@@ -2170,13 +2275,29 @@ fn render_markdown_match_lines(
         return None;
     }
     let total_matched_lines = matched.len();
-    let shown = total_matched_lines.min(FIND_MATCH_LINES_MAX);
-    let active_line = active_match_line(&lines, &overlay.results.matches, overlay.active);
+    let active_line = active_match_line(lines, &overlay.results.matches, overlay.active);
+    let (shown_lines, active_replaced) =
+        visible_match_lines(&matched, active_line, FIND_MATCH_LINES_MAX);
+    let active_row =
+        active_line.and_then(|line| shown_lines.iter().position(|&shown| shown == line));
+    if scroll_to_active {
+        if let Some(row) = active_row {
+            snapshot.markdown_match_scroll.scroll_to_item(row);
+        }
+    }
     let inactive_bg = selection.alpha(0.7);
     let active_bg = cx.theme().warning.alpha(0.55);
     let run_font = font(mono.clone());
-    let mut list = v_flex().flex_none().gap(px(2.));
-    for &line_index in &matched[..shown] {
+    let mut list = v_flex()
+        .id(SharedString::from(format!(
+            "artifact-markdown-find-lines-{relative_path}"
+        )))
+        .w_full()
+        .max_h(px(180.))
+        .overflow_scroll()
+        .track_scroll(&snapshot.markdown_match_scroll)
+        .items_start();
+    for &line_index in &shown_lines {
         let line = &lines[line_index];
         let line_end = line.start + line.text.len();
         let highlights = line_highlights(
@@ -2214,6 +2335,8 @@ fn render_markdown_match_lines(
                 .flex_none()
                 .items_start()
                 .h(px(18.))
+                .pl(px(4.))
+                .pr(px(8.))
                 .when(row_is_active, |this| this.bg(selection.alpha(0.35)))
                 .child(
                     div()
@@ -2258,13 +2381,16 @@ fn render_markdown_match_lines(
                     total_matched_lines
                 )),
         );
-    if total_matched_lines > shown {
-        heading = heading.child(
-            div()
-                .text_xs()
-                .text_color(palette.muted_text)
-                .child(format!("仅列出前 {shown} 行")),
-        );
+    if total_matched_lines > shown_lines.len() {
+        let note = if active_replaced {
+            format!(
+                "仅列出前 {} 行与当前命中行",
+                shown_lines.len().saturating_sub(1)
+            )
+        } else {
+            format!("仅列出前 {} 行", shown_lines.len())
+        };
+        heading = heading.child(div().text_xs().text_color(palette.muted_text).child(note));
     }
     Some(
         v_flex()
@@ -2276,16 +2402,7 @@ fn render_markdown_match_lines(
             .border_color(palette.muted_text.alpha(0.14))
             .bg(selection.alpha(0.22))
             .child(heading)
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "artifact-markdown-find-lines-{relative_path}"
-                    )))
-                    .w_full()
-                    .max_h(px(180.))
-                    .overflow_scroll()
-                    .child(list),
-            )
+            .child(list)
             .into_any_element(),
     )
 }
@@ -2302,9 +2419,25 @@ fn render_markdown_preview(
 ) -> AnyElement {
     let headings = extract_markdown_headings(text);
     let token_palette = palette_from_app(cx);
-    let match_panel = overlay.and_then(|overlay| {
+    let lines = overlay.map(|_| numbered_lines(text));
+    let active_line = overlay.zip(lines.as_deref()).and_then(|(overlay, lines)| {
+        active_match_line(lines, &overlay.results.matches, overlay.active)
+    });
+    let scroll_to_active =
+        take_find_scroll_toggle(cx, &current_find_scroll_key(relative_path, overlay));
+    let match_panel = overlay.zip(lines.as_deref()).and_then(|(overlay, lines)| {
         let mono = cx.theme().mono_font_family.clone();
-        render_markdown_match_lines(relative_path, text, overlay, mono, palette, selection, cx)
+        render_markdown_match_lines(
+            relative_path,
+            overlay,
+            lines,
+            mono,
+            snapshot,
+            palette,
+            selection,
+            scroll_to_active,
+            cx,
+        )
     });
     if headings.is_empty() {
         return v_flex()
@@ -2316,6 +2449,18 @@ fn render_markdown_preview(
     }
     let sections = split_markdown_sections(text, &headings);
     let scroll = snapshot.markdown_scroll.clone();
+    if scroll_to_active && !sections.is_empty() {
+        if let Some(active_line) = active_line {
+            let section_index = sections
+                .iter()
+                .position(|section| {
+                    active_line >= section.start_line && active_line < section.end_line
+                })
+                .unwrap_or(0)
+                .min(sections.len().saturating_sub(1));
+            scroll.scroll_to_item(section_index);
+        }
+    }
     let mut document = v_flex()
         .id(SharedString::from(format!(
             "artifact-markdown-scroll-{relative_path}"
@@ -2860,13 +3005,13 @@ mod tests {
     use super::{
         active_match_line, build_copy_payload, clamp_find_cursor, clamp_zoom, classify_preview,
         copy_text_for, extract_markdown_headings, fit_scale_for, highlight_segments,
-        image_dimensions, is_safe_relative_path, line_highlights, load_preview, next_zoom,
-        numbered_lines, parse_csv_table, parse_delimited_rows, rendered_line_window,
-        sanitize_html_source, split_markdown_sections, step_find_cursor, step_zoom, zoom_percent,
-        FindHighlightKind, FindHighlightSegment, FindResults, ImagePreviewKind, ImageZoom,
-        PreviewClassification, PreviewContent, TextPreviewKind, ZoomAction, MAX_FIND_MATCHES,
-        MAX_ZOOM, MIN_ZOOM, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TABLE_MAX_COLUMNS,
-        PREVIEW_TEXT_MAX_BYTES,
+        image_dimensions, is_safe_relative_path, line_highlights, line_index_for_offset,
+        load_preview, match_line_indices, next_zoom, numbered_lines, parse_csv_table,
+        parse_delimited_rows, rendered_line_window, sanitize_html_source, split_markdown_sections,
+        step_find_cursor, step_zoom, visible_match_lines, zoom_percent, FindHighlightKind,
+        FindHighlightSegment, FindResults, ImagePreviewKind, ImageZoom, PreviewClassification,
+        PreviewContent, TextPreviewKind, ZoomAction, MAX_FIND_MATCHES, MAX_ZOOM, MIN_ZOOM,
+        PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TABLE_MAX_COLUMNS, PREVIEW_TEXT_MAX_BYTES,
     };
     use crate::shell::pages::format_bytes;
 
@@ -3852,5 +3997,59 @@ mod tests {
             copy_text_for(TextPreviewKind::Plain, "plain\r\ntext"),
             "plain\r\ntext"
         );
+    }
+
+    #[test]
+    fn match_line_mapping_is_linear_and_keeps_active_row_in_panel() {
+        // 每行 "hit"：验证二分查找与一遍扫描的映射一致。
+        let text = "hit zero\nhit one\nhit two\nhit three\nhit four";
+        let lines = numbered_lines(text);
+        let results = FindResults::compute(text, "hit", false, MAX_FIND_MATCHES);
+        assert_eq!(results.total(), 5);
+        assert_eq!(
+            match_line_indices(&lines, &results.matches),
+            vec![0, 1, 2, 3, 4]
+        );
+        for (match_index, found) in results.matches.iter().enumerate() {
+            assert_eq!(
+                line_index_for_offset(&lines, found.start),
+                Some(match_index)
+            );
+        }
+
+        // 同一行多个命中只对应同一个行下标；空行与 CRLF 不改变映射。
+        let repeated = "hit hit\r\n\r\nhit";
+        let repeated_lines = numbered_lines(repeated);
+        let repeated_results = FindResults::compute(repeated, "hit", false, MAX_FIND_MATCHES);
+        assert_eq!(repeated_results.total(), 3);
+        assert_eq!(
+            match_line_indices(&repeated_lines, &repeated_results.matches),
+            vec![0, 0, 2]
+        );
+
+        // 边界：空行列表没有映射；偏移落在行起点/换行/末尾都落在正确行。
+        assert!(line_index_for_offset(&[], 0).is_none());
+        assert!(match_line_indices(&[], &results.matches).is_empty());
+        let crlf = "a\r\nb\r\nc";
+        let crlf_lines = numbered_lines(crlf);
+        assert_eq!(line_index_for_offset(&crlf_lines, 0), Some(0));
+        assert_eq!(line_index_for_offset(&crlf_lines, 1), Some(0));
+        assert_eq!(line_index_for_offset(&crlf_lines, 3), Some(1));
+        assert_eq!(line_index_for_offset(&crlf_lines, 6), Some(2));
+        assert_eq!(line_index_for_offset(&crlf_lines, 99), Some(2));
+
+        // 面板上限 60 行：当前命中在更后面时替换最后一行并标记 replaced。
+        let matched: Vec<usize> = (0..80).collect();
+        let (shown, replaced) = visible_match_lines(&matched, Some(3), 60);
+        assert_eq!(shown.len(), 60);
+        assert_eq!(shown.last(), Some(&59));
+        assert!(!replaced);
+        let (shown, replaced) = visible_match_lines(&matched, Some(79), 60);
+        assert_eq!(shown.len(), 60);
+        assert_eq!(shown.last(), Some(&79), "当前命中行必须出现在面板中");
+        assert!(!shown.contains(&59), "用当前命中行替换了末尾一行");
+        assert!(replaced);
+        // 上限为 0 时不展示任何行。
+        assert!(visible_match_lines(&matched, Some(79), 0).0.is_empty());
     }
 }
