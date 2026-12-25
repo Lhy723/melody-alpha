@@ -1300,10 +1300,17 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let select_all = matches!(overlay, BotOverlay::RenameGroup { .. });
         self.bot_overlay = overlay;
         self.bot_group_error = None;
-        self.bot_group_input
-            .update(cx, |input, cx| input.set_value(initial, window, cx));
+        self.bot_group_input.update(cx, |input, cx| {
+            input.set_value(initial, window, cx);
+            if select_all {
+                input.select_all(window, cx);
+            }
+        });
+        let handle = self.bot_group_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -4490,7 +4497,7 @@ mod tests {
 
     use std::collections::BTreeSet;
 
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::{AppContext as _, Focusable as _, TestAppContext};
     use melody_core::{
         clamp_sidebar_opacity, AppearanceSettings, SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX,
         SIDEBAR_OPACITY_MIN, THEME_PRESETS,
@@ -5666,5 +5673,75 @@ mod tests {
         assert_eq!(counts.idle, 13);
         assert_eq!(counts.error, 12);
         Ok(())
+    }
+
+    #[gpui_kit::test]
+    fn opening_bot_group_dialog_focuses_name_input(cx: &mut TestAppContext) {
+        use melody_core::{AppConfig, ConfigStore};
+
+        use super::{BotOverlay, ShellView, SidebarAction};
+        use crate::app_state::AppState;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let store = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, AppConfig::default())));
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| ShellView::new(app_state.clone(), window, cx));
+        cx.run_until_parked();
+
+        // 新建分组：对话框打开后焦点直接落到名称输入框，无需先点击。
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.handle_sidebar_action(
+                    SidebarAction::OpenCreateBotGroup { assign_bot: None },
+                    window,
+                    cx,
+                );
+                assert!(matches!(shell.bot_overlay, BotOverlay::CreateGroup { .. }));
+            });
+        });
+        let input_focus = shell.read_with(cx, |shell, cx| {
+            shell.bot_group_input.read(cx).focus_handle(cx)
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(input_focus),
+            "新建分组对话框打开后名称输入框必须获得焦点"
+        );
+
+        // 重命名：同样聚焦，并全选当前名称，直接键入即可替换。
+        let mut group_id = None;
+        shell.update(cx, |shell, cx| {
+            shell.update_sidebar_nav(cx, |nav| {
+                group_id = nav.create_bot_group("研究");
+            });
+        });
+        let group_id = group_id.expect("分组应创建成功");
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.handle_sidebar_action(
+                    SidebarAction::OpenRenameBotGroup(group_id.clone()),
+                    window,
+                    cx,
+                );
+                let input = shell.bot_group_input.read(cx);
+                assert_eq!(input.value().as_ref(), "研究");
+                assert_eq!(
+                    input.selected_range(),
+                    0.."研究".len(),
+                    "重命名打开时全选当前分组名"
+                );
+                assert!(matches!(shell.bot_overlay, BotOverlay::RenameGroup { .. }));
+            });
+        });
+        let input_focus = shell.read_with(cx, |shell, cx| {
+            shell.bot_group_input.read(cx).focus_handle(cx)
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(input_focus),
+            "重命名对话框打开后名称输入框必须获得焦点"
+        );
     }
 }
