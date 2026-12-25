@@ -25,7 +25,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
-use melody_core::routines::{format_utc_minute, Routine, RoutineSchedule, RoutineScheduleKind};
+use melody_core::routines::{
+    format_utc_minute, Routine, RoutineRunStatus, RoutineSchedule, RoutineScheduleKind,
+};
 
 use crate::motion::{animated_enter, transition_id};
 use crate::shell::artifacts_preview::{self, ArtifactPreview, PreviewContent};
@@ -1252,6 +1254,8 @@ pub type RoutinePresetHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, St
 /// 定时任务表单的触发方式切换回调。
 pub type RoutineScheduleKindHandler =
     Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, RoutineScheduleKind)>;
+/// 定时任务行的暂停 / 继续回调（额外携带目标暂停状态）。
+pub type RoutinePausedHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String, bool)>;
 
 /// 定时任务页所需的交互回调。
 pub struct RoutinesPageActions {
@@ -1265,6 +1269,8 @@ pub struct RoutinesPageActions {
     pub on_delete: RoutineIdHandler,
     /// 启用 / 停用指定任务。
     pub on_toggle: RoutineToggleHandler,
+    /// 暂停 / 继续指定任务（与启用开关独立）。
+    pub on_set_paused: RoutinePausedHandler,
     /// 选择表单的 Agent 预设。
     pub on_select_preset: RoutinePresetHandler,
     /// 切换表单的触发方式。
@@ -1288,6 +1294,7 @@ pub struct RoutinesPage {
     pub form_schedule_kind: RoutineScheduleKind,
     pub form_interval: Entity<InputState>,
     pub form_time: Entity<InputState>,
+    pub form_at: Entity<InputState>,
     pub form_preset: String,
     pub form_error: Option<String>,
     pub actions: RoutinesPageActions,
@@ -1371,16 +1378,33 @@ impl RenderOnce for RoutinesPage {
             .on_click(move |event, window, cx| {
                 on_kind(event, window, cx, RoutineScheduleKind::Daily);
             });
+        let on_kind = self.actions.on_select_schedule_kind.clone();
+        let at_button = Button::new("kettu-routine-schedule-at")
+            .small()
+            .when(
+                self.form_schedule_kind == RoutineScheduleKind::At,
+                |button| button.primary(),
+            )
+            .when(
+                self.form_schedule_kind != RoutineScheduleKind::At,
+                |button| button.ghost(),
+            )
+            .label("一次性")
+            .on_click(move |event, window, cx| {
+                on_kind(event, window, cx, RoutineScheduleKind::At);
+            });
 
         let schedule_input = match self.form_schedule_kind {
             RoutineScheduleKind::Every => {
                 Input::new(&self.form_interval).small().into_any_element()
             }
             RoutineScheduleKind::Daily => Input::new(&self.form_time).small().into_any_element(),
+            RoutineScheduleKind::At => Input::new(&self.form_at).small().into_any_element(),
         };
         let schedule_hint = match self.form_schedule_kind {
             RoutineScheduleKind::Every => "间隔分钟数（5–720）",
             RoutineScheduleKind::Daily => "每日时间 HH:MM（UTC）",
+            RoutineScheduleKind::At => "一次性时间 YYYY-MM-DD HH:MM（UTC），到点运行一次后自动停用",
         };
 
         let on_save = self.actions.on_save.clone();
@@ -1430,6 +1454,7 @@ impl RenderOnce for RoutinesPage {
                     .gap(px(8.))
                     .child(every_button)
                     .child(daily_button)
+                    .child(at_button)
                     .child(div().flex_1().min_w_0().child(schedule_input)),
             )
             .child(
@@ -1465,7 +1490,7 @@ impl RenderOnce for RoutinesPage {
                 div()
                     .text_xs()
                     .text_color(palette.muted_text)
-                    .child("定时任务保存在本机配置目录的 routines.json。壳层每 30 秒检查一次到期任务：启用且到期的任务会在工作台新开一个会话，按任务绑定的 Agent 发送提示词，并记录上次运行时间。"),
+                    .child("定时任务保存在本机配置目录的 routines.json。壳层每 30 秒检查一次到期任务：启用且未暂停的任务会在工作台新开一个会话，按任务绑定的 Agent 发送提示词，并记录上次运行时间与最近运行历史（成功 / 失败）。暂停与启用相互独立；一次性任务运行一次后自动停用。"),
             );
         if self.routines.is_empty() {
             body = body.child(empty_state(
@@ -1500,7 +1525,7 @@ impl RenderOnce for RoutinesPage {
         page_frame(
             "routines",
             "定时任务",
-            "本地保存的循环 / 每日任务（到期自动在工作台启动会话）",
+            "本地保存的循环 / 每日 / 一次性任务（到期自动在工作台启动会话，支持暂停 / 继续与运行历史）",
             badge,
             &palette,
             selection,
@@ -1515,7 +1540,76 @@ fn routine_schedule_label(schedule: &RoutineSchedule) -> String {
     match schedule {
         RoutineSchedule::Every { minutes } => format!("每 {minutes} 分钟"),
         RoutineSchedule::Daily { time } => format!("每日 {time} UTC"),
+        RoutineSchedule::At { at_ms } => format!("一次性 {}", format_utc_minute(*at_ms)),
     }
+}
+
+/// 定时任务当前状态的中文标签（如实反映停用 / 已完成 / 暂停 / 启用）。
+pub(crate) fn routine_state_label(routine: &Routine) -> &'static str {
+    if !routine.enabled {
+        if matches!(routine.schedule, RoutineSchedule::At { .. }) && routine.last_run_ms.is_some() {
+            "已完成"
+        } else {
+            "已停用"
+        }
+    } else if routine.paused {
+        "已暂停"
+    } else {
+        "已启用"
+    }
+}
+
+/// 运行历史的启动结果标签。
+pub(crate) fn routine_run_status_label(status: RoutineRunStatus) -> &'static str {
+    match status {
+        RoutineRunStatus::Succeeded => "成功",
+        RoutineRunStatus::Failed => "失败",
+    }
+}
+
+/// 任务行里的运行历史：最近 5 条，注明总数与调度层语义。
+fn routine_runs_section(routine: &Routine, palette: &ShellPalette) -> AnyElement {
+    const VISIBLE_RUNS: usize = 5;
+    let mut section = v_flex().w_full().gap(px(2.));
+    if routine.runs.is_empty() {
+        section = section.child(
+            div()
+                .text_xs()
+                .text_color(palette.muted_text)
+                .child("运行记录：暂无"),
+        );
+        return section.into_any_element();
+    }
+    let total = routine.runs.len();
+    let header = if total > VISIBLE_RUNS {
+        format!("运行记录（最近 {VISIBLE_RUNS} / 共 {total} 条，仅记录调度启动结果）")
+    } else {
+        format!("运行记录（共 {total} 条，仅记录调度启动结果）")
+    };
+    section = section.child(div().text_xs().text_color(palette.muted_text).child(header));
+    for run in routine.runs.iter().rev().take(VISIBLE_RUNS) {
+        let mut line = format!(
+            "{} · {}",
+            routine_run_status_label(run.status),
+            format_utc_minute(run.started_at_ms)
+        );
+        if let Some(session_id) = run.session_id.as_deref() {
+            line.push_str(&format!(" · 会话 {session_id}"));
+        }
+        if let Some(error) = run.error.as_deref() {
+            let short: String = error.chars().take(120).collect();
+            line.push_str(&format!(" · {short}"));
+        }
+        section = section.child(
+            div()
+                .w_full()
+                .truncate()
+                .text_xs()
+                .text_color(palette.muted_text)
+                .child(line),
+        );
+    }
+    section.into_any_element()
 }
 
 /// 一行定时任务：开关 + 名称 + 计划 + 下次运行 + 编辑 / 删除。
@@ -1558,13 +1652,36 @@ fn routine_row(
         .take(80)
         .collect();
     let next_run = match routine.next_run_ms(now_ms) {
+        Some(ms) if ms <= now_ms => format!("已到期：{}", format_utc_minute(ms)),
         Some(ms) => format!("下次运行：{}", format_utc_minute(ms)),
-        None => "已停用".to_string(),
+        None => routine_state_label(routine).to_string(),
     };
     let last_run = match routine.last_run_ms {
         Some(ms) => format!("上次运行：{}", format_utc_minute(ms)),
         None => "尚未运行".to_string(),
     };
+    let state_label = routine_state_label(routine);
+
+    let on_set_paused = actions.on_set_paused.clone();
+    let pause_id = routine.id.clone();
+    let target_paused = !routine.paused;
+    let pause_label = if routine.paused { "继续" } else { "暂停" };
+    let pause_tooltip = if routine.paused {
+        "继续这个定时任务"
+    } else {
+        "暂停这个定时任务（保持启用）"
+    };
+    let pause_button = Button::new(SharedString::from(format!(
+        "kettu-routine-pause-{}",
+        routine.id
+    )))
+    .ghost()
+    .xsmall()
+    .label(pause_label)
+    .tooltip(pause_tooltip)
+    .on_click(move |event, window, cx| {
+        on_set_paused(event, window, cx, pause_id.clone(), target_paused);
+    });
 
     let on_edit = actions.on_edit.clone();
     let edit_id = routine.id.clone();
@@ -1615,8 +1732,15 @@ fn routine_row(
                     div()
                         .text_xs()
                         .text_color(palette.muted_text)
+                        .child(state_label),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted_text)
                         .child(routine_schedule_label(&routine.schedule)),
                 )
+                .when(routine.enabled, |this| this.child(pause_button))
                 .child(edit_button)
                 .child(delete_button),
         )
@@ -1652,6 +1776,7 @@ fn routine_row(
                         .child(last_run),
                 ),
         )
+        .child(routine_runs_section(routine, palette))
         .into_any_element()
 }
 
@@ -2601,5 +2726,47 @@ mod tests {
         assert_eq!(format_relative_time(0, 5 * 60_000), "5 分钟前");
         assert_eq!(format_relative_time(0, 3 * 3_600_000), "3 小时前");
         assert_eq!(format_relative_time(0, 2 * 86_400_000), "2 天前");
+    }
+
+    #[test]
+    fn routine_state_and_run_labels_are_honest() {
+        use melody_core::routines::{Routine, RoutineRunStatus, RoutineSchedule};
+
+        use super::{routine_run_status_label, routine_schedule_label, routine_state_label};
+
+        let mut routine = Routine {
+            enabled: true,
+            paused: false,
+            schedule: RoutineSchedule::Every { minutes: 30 },
+            ..Routine::default()
+        };
+        assert_eq!(routine_state_label(&routine), "已启用");
+        routine.paused = true;
+        assert_eq!(routine_state_label(&routine), "已暂停");
+        routine.enabled = false;
+        assert_eq!(routine_state_label(&routine), "已停用");
+
+        let at = 1_767_225_600_000 + 3_600_000;
+        let mut once = Routine {
+            enabled: true,
+            paused: false,
+            schedule: RoutineSchedule::At { at_ms: at },
+            ..Routine::default()
+        };
+        assert_eq!(routine_state_label(&once), "已启用");
+        once.enabled = false;
+        assert_eq!(routine_state_label(&once), "已停用");
+        once.last_run_ms = Some(at);
+        assert_eq!(routine_state_label(&once), "已完成");
+
+        assert_eq!(
+            routine_schedule_label(&RoutineSchedule::At { at_ms: at }),
+            format!("一次性 {}", melody_core::routines::format_utc_minute(at))
+        );
+        assert_eq!(
+            routine_run_status_label(RoutineRunStatus::Succeeded),
+            "成功"
+        );
+        assert_eq!(routine_run_status_label(RoutineRunStatus::Failed), "失败");
     }
 }

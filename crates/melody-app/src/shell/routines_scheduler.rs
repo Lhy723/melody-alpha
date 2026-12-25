@@ -1,8 +1,12 @@
 //! 定时任务的低频调度器。
 //!
 //! 壳层用一个 30 秒定时器驱动这里：每次醒来只做一次内存里的到期判断，
-//! 没有忙等，空闲时 CPU 接近 0。到期任务由壳层交给工作台启动会话并记录
-//! `last_run_ms`，因此同一任务不会在下一个 tick 重复触发。
+//! 没有忙等，空闲时 CPU 接近 0。到期任务由壳层交给工作台启动会话，并按
+//! 启动结果写入运行历史与 `last_run_ms`：
+//! - 启动成功：记录成功历史并推进 `last_run_ms`；一次性任务随后停用（只跑一次）；
+//! - 启动失败：记录失败原因且不推进 `last_run_ms`，下一 tick 仍可重试。
+//!
+//! 暂停或停用的任务不会进入到期列表。
 
 use std::time::Duration;
 
@@ -14,10 +18,13 @@ pub const ROUTINE_TICK_INTERVAL: Duration = Duration::from_secs(30);
 /// 每 4 个 tick（约 2 分钟）顺带刷新一次用量徽标，避免频繁打开 SQLite。
 pub const USAGE_BADGE_REFRESH_TICKS: u32 = 4;
 
+/// 启动失败且工作台未给出更具体原因时的默认说明。
+pub const ROUTINE_LAUNCH_FAILED_ERROR: &str = "无法启动会话：没有活动工作区或引擎不可用";
+
 /// 一次调度检查的计划：到期任务与是否刷新用量徽标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutineTickPlan {
-    /// 当前到期的启用任务（按列表顺序）。
+    /// 当前到期的启用且未暂停任务（按列表顺序）。
     pub due: Vec<Routine>,
     /// 是否顺带刷新侧栏用量徽标。
     pub refresh_usage_badge: bool,
@@ -31,10 +38,11 @@ pub fn plan_tick(list: &RoutineList, now_ms: i64, tick: u32) -> RoutineTickPlan 
     }
 }
 
-/// 把一次 tick 里成功启动的到期任务记入 `last_run_ms`；返回是否有记录变化。
+/// 把一次 tick 的到期任务交给 `launch` 启动，并按结果写入运行历史；返回是否有记录变化。
 ///
-/// 只有 `launch` 返回 `true`（提示词真的交给引擎）才记录，避免启动失败时
-/// 假装已经运行过；记录后同一任务在下一个间隔前不会再次到期。
+/// 只有 `launch` 返回 `true`（提示词真的交给引擎）才更新 `last_run_ms` 并记录成功；
+/// 一次性任务成功后会停用，不会在下一个 tick 重复触发。`launch` 返回 `false` 时
+/// 追加一条失败记录（保留启用状态，便于下一次重试）。
 pub fn record_launched(
     list: &mut RoutineList,
     due: &[Routine],
@@ -43,7 +51,11 @@ pub fn record_launched(
 ) -> bool {
     let mut recorded = false;
     for routine in due {
-        if launch(routine) && list.record_run(&routine.id, now_ms) {
+        if launch(routine) {
+            if list.record_success(&routine.id, now_ms, None) {
+                recorded = true;
+            }
+        } else if list.record_failure(&routine.id, now_ms, ROUTINE_LAUNCH_FAILED_ERROR) {
             recorded = true;
         }
     }
@@ -52,9 +64,15 @@ pub fn record_launched(
 
 #[cfg(test)]
 mod tests {
-    use melody_core::routines::{Routine, RoutineList, RoutineSchedule};
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use super::{plan_tick, USAGE_BADGE_REFRESH_TICKS};
+    use melody_core::routines::{
+        Routine, RoutineList, RoutineRunStatus, RoutineSchedule, ROUTINE_RUN_HISTORY_MAX,
+    };
+
+    use super::{
+        plan_tick, record_launched, ROUTINE_LAUNCH_FAILED_ERROR, USAGE_BADGE_REFRESH_TICKS,
+    };
 
     #[test]
     fn plan_tick_forwards_due_routines_and_refreshes_usage_on_cadence() {
@@ -67,6 +85,7 @@ mod tests {
                     prompt: "提示词".to_string(),
                     schedule: RoutineSchedule::Every { minutes: 5 },
                     enabled: true,
+                    paused: false,
                     last_run_ms: None,
                     created_at_ms: now - 10 * 60_000,
                     updated_at_ms: now - 10 * 60_000,
@@ -78,6 +97,31 @@ mod tests {
                     prompt: "提示词".to_string(),
                     schedule: RoutineSchedule::Every { minutes: 5 },
                     enabled: false,
+                    paused: false,
+                    last_run_ms: None,
+                    created_at_ms: now - 10 * 60_000,
+                    updated_at_ms: now - 10 * 60_000,
+                    ..Routine::default()
+                },
+                Routine {
+                    id: "r-paused".to_string(),
+                    name: "已暂停".to_string(),
+                    prompt: "提示词".to_string(),
+                    schedule: RoutineSchedule::Every { minutes: 5 },
+                    enabled: true,
+                    paused: true,
+                    last_run_ms: None,
+                    created_at_ms: now - 10 * 60_000,
+                    updated_at_ms: now - 10 * 60_000,
+                    ..Routine::default()
+                },
+                Routine {
+                    id: "r-once".to_string(),
+                    name: "一次性".to_string(),
+                    prompt: "提示词".to_string(),
+                    schedule: RoutineSchedule::At { at_ms: now - 1_000 },
+                    enabled: true,
+                    paused: false,
                     last_run_ms: None,
                     created_at_ms: now - 10 * 60_000,
                     updated_at_ms: now - 10 * 60_000,
@@ -94,11 +138,126 @@ mod tests {
                 .iter()
                 .map(|routine| routine.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["r-due"]
+            vec!["r-due", "r-once"],
+            "停用与暂停的任务不进入调度"
         );
         assert!(!first.refresh_usage_badge);
 
         let refresh = plan_tick(&list, now, USAGE_BADGE_REFRESH_TICKS);
         assert!(refresh.refresh_usage_badge);
+    }
+
+    #[test]
+    fn one_time_routine_records_success_and_fires_only_once() {
+        let now = 1_767_225_600_000;
+        let mut list = RoutineList::default();
+        let id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "一次性".to_string(),
+                    prompt: "只跑一次".to_string(),
+                    schedule: RoutineSchedule::At { at_ms: now - 1_000 },
+                    agent_preset: "codex".to_string(),
+                },
+                now - 10 * 60_000,
+            )
+            .expect("新增成功");
+        let due = list.due_routines(now);
+        assert_eq!(due.len(), 1);
+
+        let recorded = record_launched(&mut list, &due, now, |_| true);
+        assert!(recorded, "成功启动应写入记录");
+        let routine = list.get(&id).expect("仍在");
+        assert!(!routine.enabled, "一次性任务成功运行后自动停用");
+        assert_eq!(routine.last_run_ms, Some(now));
+        assert_eq!(routine.runs.len(), 1);
+        assert_eq!(routine.runs[0].status, RoutineRunStatus::Succeeded);
+        assert_eq!(routine.runs[0].started_at_ms, now);
+        assert_eq!(routine.runs[0].finished_at_ms, now);
+        assert!(routine.runs[0].error.is_none());
+
+        assert!(list.due_routines(now + 30_000).is_empty(), "不会再次到期");
+        assert!(
+            !record_launched(&mut list, &[], now + 30_000, |_| true),
+            "没有到期任务时无记录变化"
+        );
+        assert_eq!(list.get(&id).map(|routine| routine.runs.len()), Some(1));
+    }
+
+    #[test]
+    fn launch_failure_records_error_and_keeps_routine_due_for_retry() {
+        let now = 1_767_225_600_000;
+        let mut list = RoutineList::default();
+        let id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "一次性".to_string(),
+                    prompt: "只跑一次".to_string(),
+                    schedule: RoutineSchedule::At { at_ms: now - 1_000 },
+                    agent_preset: "codex".to_string(),
+                },
+                now - 10 * 60_000,
+            )
+            .expect("新增成功");
+
+        let due = list.due_routines(now);
+        let recorded = record_launched(&mut list, &due, now, |_| false);
+        assert!(recorded, "失败也应写入运行历史");
+        let routine = list.get(&id).expect("仍在");
+        assert!(routine.enabled, "失败不关闭任务");
+        assert_eq!(routine.last_run_ms, None, "失败不推进 last_run_ms");
+        assert_eq!(routine.runs.len(), 1);
+        assert_eq!(routine.runs[0].status, RoutineRunStatus::Failed);
+        assert_eq!(
+            routine.runs[0].error.as_deref(),
+            Some(ROUTINE_LAUNCH_FAILED_ERROR)
+        );
+        assert!(routine.is_due(now + 30_000), "下一 tick 仍可重试");
+
+        // 重试成功：追加成功记录并停用，历史保持新旧顺序且受上限约束。
+        for step in 1..=(ROUTINE_RUN_HISTORY_MAX as i64 + 2) {
+            let due = list.due_routines(now + step * 1_000);
+            record_launched(&mut list, &due, now + step * 1_000, |_| {
+                step == ROUTINE_RUN_HISTORY_MAX as i64 + 2
+            });
+        }
+        let routine = list.get(&id).expect("仍在");
+        assert!(!routine.enabled);
+        assert_eq!(
+            routine.runs.len(),
+            ROUTINE_RUN_HISTORY_MAX,
+            "历史按上限截断"
+        );
+        assert_eq!(
+            routine.runs.last().map(|run| run.status),
+            Some(RoutineRunStatus::Succeeded)
+        );
+    }
+
+    #[test]
+    fn paused_routine_is_not_launched_and_resume_restores_due() {
+        let now = 1_767_225_600_000;
+        let mut list = RoutineList::default();
+        let id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "间隔".to_string(),
+                    prompt: "提示词".to_string(),
+                    schedule: RoutineSchedule::Every { minutes: 5 },
+                    agent_preset: "codex".to_string(),
+                },
+                now - 10 * 60_000,
+            )
+            .expect("新增成功");
+        assert!(list.pause(&id, now));
+        assert!(
+            plan_tick(&list, now, 1).due.is_empty(),
+            "暂停任务不进入调度"
+        );
+
+        assert!(list.resume(&id, now + 1_000));
+        let due = plan_tick(&list, now + 30_000, 1).due;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, id);
     }
 }
