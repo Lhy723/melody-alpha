@@ -40,6 +40,10 @@ pub const ROUTINE_INTERVAL_DEFAULT_MINUTES: u32 = 60;
 pub const ROUTINE_DAILY_DEFAULT_TIME: &str = "09:00";
 /// 最多保存的任务数。
 pub const ROUTINE_MAX_COUNT: usize = 200;
+/// 每个任务最多保留的运行历史条数。
+pub const ROUTINE_RUN_HISTORY_MAX: usize = 20;
+/// 运行失败原因最多保留的字符数。
+pub const ROUTINE_RUN_ERROR_MAX_CHARS: usize = 500;
 
 /// 一天的毫秒数。
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -61,6 +65,11 @@ pub enum RoutineSchedule {
         /// `HH:MM` 格式的 UTC 时间。
         time: String,
     },
+    /// 在 `at_ms` 运行一次（Unix 毫秒时间戳，UTC）。
+    At {
+        /// 计划运行时间（Unix 毫秒时间戳）。
+        at_ms: i64,
+    },
 }
 
 impl Default for RoutineSchedule {
@@ -79,6 +88,8 @@ pub enum RoutineScheduleKind {
     Every,
     /// 每日固定时间。
     Daily,
+    /// 一次性时间点。
+    At,
 }
 
 impl RoutineSchedule {
@@ -87,6 +98,7 @@ impl RoutineSchedule {
         match self {
             Self::Every { .. } => RoutineScheduleKind::Every,
             Self::Daily { .. } => RoutineScheduleKind::Daily,
+            Self::At { .. } => RoutineScheduleKind::At,
         }
     }
 
@@ -100,6 +112,9 @@ impl RoutineSchedule {
             Self::Daily { time } => {
                 *time = parse_daily_time(time)
                     .unwrap_or_else(|| ROUTINE_DAILY_DEFAULT_TIME.to_string());
+            }
+            Self::At { at_ms } => {
+                *at_ms = (*at_ms).max(0);
             }
         }
     }
@@ -122,6 +137,115 @@ pub fn parse_daily_time(input: &str) -> Option<String> {
     Some(format!("{hour:02}:{minute:02}"))
 }
 
+/// 解析 `YYYY-MM-DD HH:MM`（UTC，也接受 `T` 分隔与 `UTC` 后缀）成毫秒时间戳。
+pub fn parse_utc_datetime(input: &str) -> Option<i64> {
+    let trimmed = input.trim();
+    let without_suffix = trimmed
+        .strip_suffix("UTC")
+        .map(str::trim_end)
+        .unwrap_or(trimmed);
+    let (date, time) = without_suffix.split_once([' ', 'T', 't'])?;
+    let mut date_parts = date.split('-');
+    let year = date_parts.next()?;
+    let month = date_parts.next()?;
+    let day = date_parts.next()?;
+    if date_parts.next().is_some() || year.len() != 4 {
+        return None;
+    }
+    if !year.bytes().all(|byte| byte.is_ascii_digit())
+        || !month.bytes().all(|byte| byte.is_ascii_digit())
+        || !day.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    let day: u32 = day.parse().ok()?;
+    if !(1970..=9999).contains(&year) || month == 0 || month > 12 {
+        return None;
+    }
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let time = parse_daily_time(time)?;
+    let (hour, minute) = time.split_once(':')?;
+    let hour: i64 = hour.parse().ok()?;
+    let minute: i64 = minute.parse().ok()?;
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(DAY_MS)?
+        .checked_add(hour * 3_600_000 + minute * 60_000)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// 一次运行在调度层的启动结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutineRunStatus {
+    /// 会话已成功启动，提示词交给引擎。
+    Succeeded,
+    /// 启动失败（没有活动工作区 / 引擎不可用等）。
+    #[default]
+    Failed,
+}
+
+/// 一条运行历史记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutineRun {
+    /// 启动结果。
+    pub status: RoutineRunStatus,
+    /// 开始时间（毫秒时间戳）。
+    pub started_at_ms: i64,
+    /// 结束时间（毫秒时间戳）；调度启动是同步判定，通常与开始时间一致。
+    pub finished_at_ms: i64,
+    /// 关联的会话 id；调度层拿不到时为 `None`。
+    pub session_id: Option<String>,
+    /// 失败原因（仅失败时有值）。
+    pub error: Option<String>,
+}
+
+impl Default for RoutineRun {
+    fn default() -> Self {
+        Self {
+            status: RoutineRunStatus::Failed,
+            started_at_ms: 0,
+            finished_at_ms: 0,
+            session_id: None,
+            error: None,
+        }
+    }
+}
+
+impl RoutineRun {
+    fn sanitize(&mut self) {
+        self.started_at_ms = self.started_at_ms.max(0);
+        self.finished_at_ms = self.finished_at_ms.max(self.started_at_ms);
+        self.session_id = self
+            .session_id
+            .take()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        self.error = self
+            .error
+            .take()
+            .map(|error| truncate_chars(error.trim(), ROUTINE_RUN_ERROR_MAX_CHARS))
+            .filter(|error| !error.is_empty());
+    }
+}
+
 /// 一个本地定时任务。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -136,10 +260,14 @@ pub struct Routine {
     pub schedule: RoutineSchedule,
     /// 运行使用的 Agent 预设 id。
     pub agent_preset: String,
-    /// 是否启用。
+    /// 是否启用（启用开关，与暂停独立）。
     pub enabled: bool,
+    /// 是否暂停；暂停时不会到期，也不会展示下一次运行时间。
+    pub paused: bool,
     /// 上次运行时间（毫秒时间戳）；尚未运行过为 `None`。
     pub last_run_ms: Option<i64>,
+    /// 最近的运行历史（旧 → 新，最多 [`ROUTINE_RUN_HISTORY_MAX`] 条）。
+    pub runs: Vec<RoutineRun>,
     /// 创建时间（毫秒时间戳）。
     pub created_at_ms: i64,
     /// 最后修改时间（毫秒时间戳）。
@@ -155,7 +283,9 @@ impl Default for Routine {
             schedule: RoutineSchedule::default(),
             agent_preset: DEFAULT_BOT_AGENT_PRESET.to_string(),
             enabled: true,
+            paused: false,
             last_run_ms: None,
+            runs: Vec::new(),
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -176,31 +306,38 @@ impl Routine {
         if self.last_run_ms.is_some_and(|ms| ms < 0) {
             self.last_run_ms = None;
         }
+        if self.runs.len() > ROUTINE_RUN_HISTORY_MAX {
+            let excess = self.runs.len() - ROUTINE_RUN_HISTORY_MAX;
+            self.runs.drain(0..excess);
+        }
+        for run in &mut self.runs {
+            run.sanitize();
+        }
         self.created_at_ms = self.created_at_ms.max(0);
         self.updated_at_ms = self.updated_at_ms.max(0);
     }
 
-    /// 下一次计划运行时间（毫秒时间戳）；停用时返回 `None`。
+    /// 是否处于活跃调度状态：已启用且未暂停。
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.paused
+    }
+
+    /// 下一次计划运行时间（毫秒时间戳）；停用或暂停时返回 `None`。
     ///
-    /// - 间隔任务：从上次运行（或当前时间）起算；已经错过则从当前时间重新起算。
-    /// - 每日任务：严格晚于 `now_ms` 的下一个 `HH:MM`（UTC）。
-    pub fn next_run_ms(&self, now_ms: i64) -> Option<i64> {
-        if !self.enabled {
+    /// 预览与 [`Routine::is_due`] 严格一致：返回值不晚于 `now_ms` 即表示已到期。
+    ///
+    /// - 间隔任务：从上次运行（从未运行过则从创建时间）起算一个间隔；
+    /// - 每日任务：从上次运行（从未运行过则从创建时间）之后的下一个 `HH:MM`（UTC）；
+    /// - 一次性任务：`at_ms`，已经运行过该时间点后返回 `None`。
+    pub fn next_run_ms(&self, _now_ms: i64) -> Option<i64> {
+        if !self.is_active() {
             return None;
         }
+        let base = self.last_run_ms.unwrap_or(self.created_at_ms).max(0);
         match &self.schedule {
             RoutineSchedule::Every { minutes } => {
                 let interval = i64::from(*minutes) * 60_000;
-                let base = self
-                    .last_run_ms
-                    .filter(|&last| last <= now_ms)
-                    .unwrap_or(now_ms);
-                let candidate = base.saturating_add(interval);
-                Some(if candidate > now_ms {
-                    candidate
-                } else {
-                    now_ms.saturating_add(interval)
-                })
+                Some(base.saturating_add(interval))
             }
             RoutineSchedule::Daily { time } => {
                 let (hour, minute) = parse_daily_time(time)
@@ -210,50 +347,32 @@ impl Routine {
                     })
                     .unwrap_or((9, 0));
                 let target_tod = (hour * 60 + minute) * 60_000;
-                let day = now_ms.div_euclid(DAY_MS);
-                let tod = now_ms.rem_euclid(DAY_MS);
-                let day_start = if target_tod > tod { day } else { day + 1 };
-                Some(day_start * DAY_MS + target_tod)
+                let day = base.div_euclid(DAY_MS);
+                let mut candidate = day * DAY_MS + target_tod;
+                if candidate <= base {
+                    candidate = candidate.saturating_add(DAY_MS);
+                }
+                Some(candidate)
+            }
+            RoutineSchedule::At { at_ms } => {
+                let at_ms = *at_ms;
+                if at_ms <= 0 || self.last_run_ms.is_some_and(|last| last >= at_ms) {
+                    None
+                } else {
+                    Some(at_ms)
+                }
             }
         }
     }
 
-    /// 在 `now_ms` 是否到期。
+    /// 在 `now_ms` 是否到期；与 [`Routine::next_run_ms`] 一致。
     ///
-    /// - 停用任务永不到期；
-    /// - 间隔任务从上次运行（从未运行过则从创建时间）起算，满一个间隔即到期；
-    /// - 每日任务在当天（UTC）的计划时间已过、且上次运行早于该时间时到期；
-    ///   创建时间晚于该次计划时间时不补跑。
+    /// - 停用或暂停的任务永不到期；
+    /// - 下一次计划时间不晚于 `now_ms` 即到期；
+    /// - 一次性任务成功运行后会停用，同一时间点不会再次到期。
     pub fn is_due(&self, now_ms: i64) -> bool {
-        if !self.enabled {
-            return false;
-        }
         let now_ms = now_ms.max(0);
-        match &self.schedule {
-            RoutineSchedule::Every { minutes } => {
-                let interval = i64::from(*minutes) * 60_000;
-                let baseline = self.last_run_ms.unwrap_or(self.created_at_ms).max(0);
-                now_ms >= baseline.saturating_add(interval)
-            }
-            RoutineSchedule::Daily { time } => {
-                let (hour, minute) = parse_daily_time(time)
-                    .and_then(|normalized| {
-                        let (h, m) = normalized.split_once(':')?;
-                        Some((h.parse::<i64>().ok()?, m.parse::<i64>().ok()?))
-                    })
-                    .unwrap_or((9, 0));
-                let target_tod = (hour * 60 + minute) * 60_000;
-                let day = now_ms.div_euclid(DAY_MS);
-                let tod = now_ms.rem_euclid(DAY_MS);
-                let latest = if tod >= target_tod {
-                    day * DAY_MS + target_tod
-                } else {
-                    (day - 1) * DAY_MS + target_tod
-                };
-                latest > self.created_at_ms.max(0)
-                    && self.last_run_ms.is_none_or(|last| last < latest)
-            }
-        }
+        self.next_run_ms(now_ms).is_some_and(|next| now_ms >= next)
     }
 }
 
@@ -361,7 +480,9 @@ impl RoutineList {
             schedule: draft.schedule,
             agent_preset: draft.agent_preset,
             enabled: true,
+            paused: false,
             last_run_ms: None,
+            runs: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -398,7 +519,9 @@ impl RoutineList {
             schedule: draft.schedule,
             agent_preset: draft.agent_preset,
             enabled: existing.enabled,
+            paused: existing.paused,
             last_run_ms: existing.last_run_ms,
+            runs: existing.runs.clone(),
             created_at_ms: existing.created_at_ms,
             updated_at_ms: now_ms.max(0),
         };
@@ -429,6 +552,29 @@ impl RoutineList {
         true
     }
 
+    /// 设置暂停状态（与启用开关独立）；状态未变化或任务不存在时返回 `false`。
+    pub fn set_paused(&mut self, id: &str, paused: bool, now_ms: i64) -> bool {
+        let Some(routine) = self.routines.iter_mut().find(|routine| routine.id == id) else {
+            return false;
+        };
+        if routine.paused == paused {
+            return false;
+        }
+        routine.paused = paused;
+        routine.updated_at_ms = now_ms.max(0);
+        true
+    }
+
+    /// 暂停任务；状态未变化或任务不存在时返回 `false`。
+    pub fn pause(&mut self, id: &str, now_ms: i64) -> bool {
+        self.set_paused(id, true, now_ms)
+    }
+
+    /// 继续已暂停的任务；状态未变化或任务不存在时返回 `false`。
+    pub fn resume(&mut self, id: &str, now_ms: i64) -> bool {
+        self.set_paused(id, false, now_ms)
+    }
+
     /// 删除任务；任务不存在时返回 `false`。
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.routines.len();
@@ -436,15 +582,56 @@ impl RoutineList {
         self.routines.len() != before
     }
 
-    /// 记录一次运行时间（调度执行接入后使用）。
-    pub fn record_run(&mut self, id: &str, at_ms: i64) -> bool {
+    /// 记录一次成功启动：写入 `last_run_ms` 与运行历史；一次性任务随后停用。
+    pub fn record_success(&mut self, id: &str, at_ms: i64, session_id: Option<String>) -> bool {
         let Some(routine) = self.routines.iter_mut().find(|routine| routine.id == id) else {
             return false;
         };
         let at_ms = at_ms.max(0);
+        let mut run = RoutineRun {
+            status: RoutineRunStatus::Succeeded,
+            started_at_ms: at_ms,
+            finished_at_ms: at_ms,
+            session_id,
+            error: None,
+        };
+        run.sanitize();
+        push_run(routine, run);
         routine.last_run_ms = Some(at_ms);
+        if matches!(routine.schedule, RoutineSchedule::At { .. }) {
+            routine.enabled = false;
+        }
         routine.updated_at_ms = at_ms;
         true
+    }
+
+    /// 记录一次启动失败：不更新 `last_run_ms`（下一 tick 仍可重试），只追加失败历史。
+    pub fn record_failure(&mut self, id: &str, at_ms: i64, error: &str) -> bool {
+        let Some(routine) = self.routines.iter_mut().find(|routine| routine.id == id) else {
+            return false;
+        };
+        let at_ms = at_ms.max(0);
+        let message = error.trim();
+        let mut run = RoutineRun {
+            status: RoutineRunStatus::Failed,
+            started_at_ms: at_ms,
+            finished_at_ms: at_ms,
+            session_id: None,
+            error: Some(if message.is_empty() {
+                "未知错误".to_string()
+            } else {
+                truncate_chars(message, ROUTINE_RUN_ERROR_MAX_CHARS)
+            }),
+        };
+        run.sanitize();
+        push_run(routine, run);
+        routine.updated_at_ms = at_ms;
+        true
+    }
+
+    /// 兼容入口：记录一次成功运行（等价于 [`RoutineList::record_success`] 且无会话 id）。
+    pub fn record_run(&mut self, id: &str, at_ms: i64) -> bool {
+        self.record_success(id, at_ms, None)
     }
 
     /// 在 `now_ms` 到期的启用任务（按列表顺序）。
@@ -454,6 +641,14 @@ impl RoutineList {
             .filter(|routine| routine.is_due(now_ms))
             .cloned()
             .collect()
+    }
+}
+
+fn push_run(routine: &mut Routine, run: RoutineRun) {
+    routine.runs.push(run);
+    if routine.runs.len() > ROUTINE_RUN_HISTORY_MAX {
+        let excess = routine.runs.len() - ROUTINE_RUN_HISTORY_MAX;
+        routine.runs.drain(0..excess);
     }
 }
 
@@ -590,6 +785,22 @@ pub fn format_utc_minute(ms: i64) -> String {
     let hour = tod / 3_600_000;
     let minute = (tod % 3_600_000) / 60_000;
     format!("{year:04}-{month:02}-{day_of_month:02} {hour:02}:{minute:02} UTC")
+}
+
+/// 从公历年月日换算 Unix 纪元天数（Howard Hinnant 算法）。
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let adjusted_year = year - if month <= 2 { 1 } else { 0 };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let yoe = (adjusted_year - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 /// 从 Unix 纪元天数换算公历年月日（Howard Hinnant 算法）。
@@ -740,7 +951,9 @@ mod tests {
                     schedule: RoutineSchedule::Every { minutes: 1 },
                     agent_preset: "  ".to_string(),
                     enabled: true,
+                    paused: false,
                     last_run_ms: Some(-5),
+                    runs: Vec::new(),
                     created_at_ms: -1,
                     updated_at_ms: 10,
                 },
@@ -753,7 +966,9 @@ mod tests {
                     },
                     agent_preset: " codex ".to_string(),
                     enabled: false,
+                    paused: false,
                     last_run_ms: None,
+                    runs: Vec::new(),
                     created_at_ms: 1,
                     updated_at_ms: 1,
                 },
@@ -766,7 +981,9 @@ mod tests {
                     },
                     agent_preset: "claude-code".to_string(),
                     enabled: true,
+                    paused: false,
                     last_run_ms: None,
+                    runs: Vec::new(),
                     created_at_ms: 2,
                     updated_at_ms: 2,
                 },
@@ -893,17 +1110,20 @@ mod tests {
     }
 
     #[test]
-    fn next_run_for_every_uses_last_run_when_recent() {
+    fn next_run_for_every_matches_due_and_uses_created_at_when_never_run() {
         let mut routine = Routine {
             enabled: true,
+            created_at_ms: JAN_1_2026_10_00,
             schedule: RoutineSchedule::Every { minutes: 30 },
             ..Routine::default()
         };
         assert_eq!(
             routine.next_run_ms(JAN_1_2026_10_00),
             Some(JAN_1_2026_10_00 + 30 * 60_000),
-            "没有运行记录时从现在起算"
+            "从未运行过时从创建时间起算"
         );
+        assert!(!routine.is_due(JAN_1_2026_10_00 + 29 * 60_000));
+        assert!(routine.is_due(JAN_1_2026_10_00 + 30 * 60_000));
 
         routine.last_run_ms = Some(JAN_1_2026_10_00 - 10 * 60_000);
         assert_eq!(
@@ -915,18 +1135,21 @@ mod tests {
         routine.last_run_ms = Some(JAN_1_2026_10_00 - 90 * 60_000);
         assert_eq!(
             routine.next_run_ms(JAN_1_2026_10_00),
-            Some(JAN_1_2026_10_00 + 30 * 60_000),
-            "已经错过时从现在重新起算"
+            Some(JAN_1_2026_10_00 - 60 * 60_000),
+            "已经错过时预览保留原定时间（不再假装从现在重算）"
         );
+        assert!(routine.is_due(JAN_1_2026_10_00), "已错过即到期，与预览一致");
 
         routine.enabled = false;
         assert_eq!(routine.next_run_ms(JAN_1_2026_10_00), None);
+        assert!(!routine.is_due(JAN_1_2026_10_00));
     }
 
     #[test]
     fn next_run_for_daily_rolls_to_next_day() {
         let mut routine = Routine {
             enabled: true,
+            created_at_ms: JAN_1_2026_10_00,
             schedule: RoutineSchedule::Daily {
                 time: "12:30".to_string(),
             },
@@ -938,14 +1161,24 @@ mod tests {
             "当天尚未到点时落在当天"
         );
 
+        routine.created_at_ms = JAN_1_2026 + 8 * 3_600_000;
         routine.schedule = RoutineSchedule::Daily {
             time: "09:00".to_string(),
         };
         assert_eq!(
             routine.next_run_ms(JAN_1_2026_10_00),
-            Some(JAN_1_2026 + DAY_MS + 9 * 3_600_000),
-            "当天已过点时落到次日"
+            Some(JAN_1_2026 + 9 * 3_600_000),
+            "当天已过点但尚未运行：预览仍停在应运行的时间点（已到期）"
         );
+        assert!(routine.is_due(JAN_1_2026_10_00));
+
+        routine.last_run_ms = Some(JAN_1_2026 + 9 * 3_600_000);
+        assert_eq!(
+            routine.next_run_ms(JAN_1_2026_10_00),
+            Some(JAN_1_2026 + DAY_MS + 9 * 3_600_000),
+            "跑过当天后落到次日"
+        );
+        assert!(!routine.is_due(JAN_1_2026_10_00));
 
         routine.enabled = false;
         assert_eq!(routine.next_run_ms(JAN_1_2026_10_00), None);
@@ -1051,5 +1284,223 @@ mod tests {
         assert_eq!(parse_daily_time("12"), None);
         assert_eq!(parse_daily_time("12:30:00"), None);
         assert_eq!(parse_daily_time("ab:cd"), None);
+    }
+
+    #[test]
+    fn parse_utc_datetime_accepts_known_instants_and_rejects_bad_input() {
+        assert_eq!(parse_utc_datetime("2026-01-01 00:00"), Some(JAN_1_2026));
+        assert_eq!(
+            parse_utc_datetime(" 2026-01-01T10:00 UTC "),
+            Some(JAN_1_2026_10_00)
+        );
+        assert_eq!(
+            parse_utc_datetime("2024-02-29 12:30"),
+            Some(1_709_209_800_000)
+        );
+        assert_eq!(parse_utc_datetime("2025-02-29 12:30"), None);
+        assert_eq!(parse_utc_datetime("2026-13-01 00:00"), None);
+        assert_eq!(parse_utc_datetime("2026-01-32 00:00"), None);
+        assert_eq!(parse_utc_datetime("2026-01-01 24:00"), None);
+        assert_eq!(parse_utc_datetime("2026-01-01"), None);
+        assert_eq!(parse_utc_datetime("not a time"), None);
+    }
+
+    #[test]
+    fn pause_and_resume_are_independent_from_enabled() {
+        let mut list = RoutineList::default();
+        let id = list
+            .add(
+                draft("间隔", "提示词", RoutineSchedule::Every { minutes: 30 }),
+                JAN_1_2026_10_00,
+            )
+            .expect("新增成功");
+        let due_at = JAN_1_2026_10_00 + 30 * 60_000;
+        assert!(list.get(&id).is_some_and(|routine| routine.is_due(due_at)));
+
+        assert!(list.pause(&id, JAN_1_2026_10_00 + 60_000));
+        let paused = list.get(&id).expect("仍在");
+        assert!(paused.enabled, "暂停不改启用开关");
+        assert!(paused.paused);
+        assert_eq!(paused.next_run_ms(due_at), None);
+        assert!(!paused.is_due(due_at), "暂停的任务不到期");
+        assert!(
+            !list.pause(&id, JAN_1_2026_10_00 + 120_000),
+            "重复暂停返回 false"
+        );
+        assert!(!list.set_paused(&id, true, JAN_1_2026_10_00 + 120_000));
+
+        assert!(list.resume(&id, JAN_1_2026_10_00 + 180_000));
+        let resumed = list.get(&id).expect("仍在");
+        assert!(!resumed.paused);
+        assert!(resumed.enabled);
+        assert!(resumed.is_due(due_at), "继续后按原计划恢复到期判断");
+        assert!(
+            !list.resume(&id, JAN_1_2026_10_00 + 240_000),
+            "未暂停时继续返回 false"
+        );
+        assert!(!list.pause("missing", JAN_1_2026_10_00 + 240_000));
+
+        // 停用与暂停互不覆盖。
+        assert!(list.set_enabled(&id, false, JAN_1_2026_10_00 + 300_000));
+        assert!(list.pause(&id, JAN_1_2026_10_00 + 360_000));
+        assert!(!list.get(&id).is_some_and(Routine::is_active));
+        assert!(list.set_enabled(&id, true, JAN_1_2026_10_00 + 420_000));
+        assert!(
+            list.get(&id).is_some_and(|routine| !routine.is_active()),
+            "启用不改暂停"
+        );
+        assert!(list.resume(&id, JAN_1_2026_10_00 + 480_000));
+        assert!(list.get(&id).is_some_and(Routine::is_active));
+    }
+
+    #[test]
+    fn one_time_schedule_is_due_at_timestamp_and_fires_once() {
+        let mut list = RoutineList::default();
+        let at_ms = JAN_1_2026_10_00 + 15 * 60_000;
+        let id = list
+            .add(
+                draft("一次性", "只跑一次", RoutineSchedule::At { at_ms }),
+                JAN_1_2026_10_00,
+            )
+            .expect("新增成功");
+        let routine = list.get(&id).expect("新增后能取到");
+        assert_eq!(
+            routine.schedule.kind(),
+            RoutineScheduleKind::At,
+            "一次性触发方式可识别"
+        );
+        assert_eq!(routine.next_run_ms(JAN_1_2026_10_00), Some(at_ms));
+        assert!(!routine.is_due(at_ms - 1));
+        assert!(routine.is_due(at_ms));
+        assert!(routine.is_due(at_ms + 60_000), "错过时间点在补跑前仍到期");
+
+        // 启动失败：记录失败历史，但保持启用且仍到期，等待下一次重试。
+        assert!(list.record_failure(&id, at_ms, "  引擎不可用  "));
+        let failed = list.get(&id).expect("仍在");
+        assert!(failed.enabled, "失败不关闭一次性任务");
+        assert!(failed.last_run_ms.is_none());
+        assert!(failed.is_due(at_ms + 60_000));
+        let failed_run = failed.runs.last().expect("失败记录已写入");
+        assert_eq!(failed_run.status, RoutineRunStatus::Failed);
+        assert_eq!(failed_run.error.as_deref(), Some("引擎不可用"));
+        assert_eq!(failed_run.started_at_ms, at_ms);
+        assert_eq!(failed_run.finished_at_ms, at_ms);
+
+        // 启动成功：写 last_run 与成功历史，并停用（火一次）。
+        assert!(list.record_success(&id, at_ms + 90_000, Some("s-1".to_string())));
+        let fired = list.get(&id).expect("仍在");
+        assert!(!fired.enabled, "一次性任务成功后自动停用");
+        assert_eq!(fired.last_run_ms, Some(at_ms + 90_000));
+        assert_eq!(fired.next_run_ms(at_ms + 120_000), None);
+        assert!(!fired.is_due(at_ms + 120_000));
+        assert_eq!(fired.runs.len(), 2);
+        let last = fired.runs.last().expect("成功记录已写入");
+        assert_eq!(last.status, RoutineRunStatus::Succeeded);
+        assert_eq!(last.session_id.as_deref(), Some("s-1"));
+        assert!(last.error.is_none());
+
+        // 手动重新启用同一个已运行过的时间点也不会再次触发。
+        let mut re_enabled = fired.clone();
+        re_enabled.enabled = true;
+        assert_eq!(re_enabled.next_run_ms(at_ms + 120_000), None);
+        assert!(!re_enabled.is_due(at_ms + 120_000));
+    }
+
+    #[test]
+    fn next_run_preview_stays_consistent_with_is_due_for_all_schedules() {
+        for schedule in [
+            RoutineSchedule::Every { minutes: 15 },
+            RoutineSchedule::Daily {
+                time: "09:00".to_string(),
+            },
+            RoutineSchedule::At {
+                at_ms: JAN_1_2026_10_00 + 7 * 60_000,
+            },
+        ] {
+            for (last_run, created_at) in [
+                (None, JAN_1_2026_10_00),
+                (Some(JAN_1_2026_10_00), JAN_1_2026_10_00 - 3_600_000),
+                (Some(JAN_1_2026_10_00 + 3_600_000), JAN_1_2026_10_00),
+            ] {
+                for (enabled, paused) in [(true, false), (true, true), (false, false)] {
+                    let routine = Routine {
+                        enabled,
+                        paused,
+                        schedule: schedule.clone(),
+                        last_run_ms: last_run,
+                        created_at_ms: created_at,
+                        ..Routine::default()
+                    };
+                    for offset in [0, 1, 7 * 60_000, 15 * 60_000, 3 * 3_600_000] {
+                        let now = JAN_1_2026_10_00 + offset;
+                        let next = routine.next_run_ms(now);
+                        assert_eq!(
+                            routine.is_due(now),
+                            next.is_some_and(|at| now >= at),
+                            "预览与到期判断必须一致：{schedule:?} last={last_run:?} enabled={enabled} paused={paused} now={now}"
+                        );
+                        let once_already_fired = matches!(
+                            schedule,
+                            RoutineSchedule::At { at_ms }
+                                if last_run.is_some_and(|last| last >= at_ms)
+                        );
+                        if enabled && !paused && !once_already_fired {
+                            assert!(next.is_some(), "活跃任务必须有下一次运行预览");
+                        } else if !enabled || paused {
+                            assert!(next.is_none(), "停用或暂停任务不应有预览");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_history_is_capped_and_persisted_with_pause_and_once() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = RoutineStore::new(dir.path());
+        let mut list = RoutineList::default();
+        let at_ms = JAN_1_2026_10_00 + 30 * 60_000;
+        let id = list
+            .add(
+                draft("一次性", "只跑一次", RoutineSchedule::At { at_ms }),
+                JAN_1_2026_10_00,
+            )
+            .expect("新增成功");
+        list.pause(&id, JAN_1_2026_10_00 + 1_000);
+        for index in 0..(ROUTINE_RUN_HISTORY_MAX + 5) {
+            let at = JAN_1_2026_10_00 + index as i64 * 1_000;
+            if index % 2 == 0 {
+                assert!(list.record_success(&id, at, Some(format!("s-{index}"))));
+            } else {
+                assert!(list.record_failure(&id, at, &format!("失败 {index}")));
+            }
+        }
+        let routine = list.get(&id).expect("仍在");
+        assert_eq!(
+            routine.runs.len(),
+            ROUTINE_RUN_HISTORY_MAX,
+            "历史按上限截断"
+        );
+        let oldest = routine.runs.first().expect("有历史");
+        assert_eq!(
+            oldest.finished_at_ms,
+            JAN_1_2026_10_00 + 5_000,
+            "丢弃最旧的记录，保留最新的"
+        );
+
+        // 暂停状态、一次性计划与历史都能 JSON 往返。
+        store.save(&list)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded, list);
+        let loaded_routine = loaded.get(&id).expect("读回后仍在");
+        assert!(loaded_routine.paused);
+        assert_eq!(
+            loaded_routine.schedule,
+            RoutineSchedule::At { at_ms },
+            "一次性计划原样读回"
+        );
+        assert_eq!(loaded_routine.runs.len(), ROUTINE_RUN_HISTORY_MAX);
+        Ok(())
     }
 }

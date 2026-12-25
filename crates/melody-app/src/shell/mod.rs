@@ -36,8 +36,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
 use melody_core::routines::{
-    parse_daily_time, RoutineDraft, RoutineList, RoutineSchedule, RoutineScheduleKind,
-    RoutineStore, ROUTINE_INTERVAL_MAX_MINUTES, ROUTINE_INTERVAL_MIN_MINUTES,
+    format_utc_minute, parse_daily_time, parse_utc_datetime, RoutineDraft, RoutineList,
+    RoutineSchedule, RoutineScheduleKind, RoutineStore, ROUTINE_INTERVAL_MAX_MINUTES,
+    ROUTINE_INTERVAL_MIN_MINUTES,
 };
 use melody_core::{clamp_sidebar_width, ConfigError, NotificationSettings, ThemeMode, UpdateState};
 use melody_mcp_bridge::McpBridge;
@@ -71,9 +72,9 @@ use pages::{
     format_usage_badge, map_session_board, AgentPresetChoice, ArtifactOpenHandler, ArtifactsData,
     ArtifactsPage, BoardResumeHandler, BotEntry, BotLaunchHandler, BotPage, BotPageActions,
     BotPresetHandler, BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutineIdHandler,
-    RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler, RoutinesPage,
-    RoutinesPageActions, SessionBoardData, UsageData, UsagePage, ARTIFACTS_MAX_ENTRIES,
-    SESSION_BOARD_MAX_ENTRIES,
+    RoutinePausedHandler, RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler,
+    RoutinesPage, RoutinesPageActions, SessionBoardData, UsageData, UsagePage,
+    ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
 };
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
@@ -474,6 +475,8 @@ pub struct ShellView {
     routine_interval_input: Entity<InputState>,
     /// 定时任务表单：每日时间（`HH:MM`，UTC）。
     routine_time_input: Entity<InputState>,
+    /// 定时任务表单：一次性时间（`YYYY-MM-DD HH:MM`，UTC）。
+    routine_at_input: Entity<InputState>,
     /// 正在编辑的定时任务 id（`None` 表示新增）。
     routine_editing: Option<String>,
     /// 定时任务表单当前选择的触发方式。
@@ -593,11 +596,14 @@ impl ShellView {
             cx.new(|cx| InputState::new(window, cx).placeholder("60（5–720 分钟）"));
         let routine_time_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("09:00（UTC）"));
+        let routine_at_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("2026-01-02 09:30（UTC）"));
         let mut routine_input_subscriptions = Vec::new();
         for input in [
             &routine_name_input,
             &routine_interval_input,
             &routine_time_input,
+            &routine_at_input,
         ] {
             routine_input_subscriptions.push(cx.subscribe(
                 input,
@@ -821,6 +827,7 @@ impl ShellView {
             routine_prompt_input,
             routine_interval_input,
             routine_time_input,
+            routine_at_input,
             routine_editing: None,
             routine_schedule_kind: RoutineScheduleKind::Every,
             routine_preset: DEFAULT_BOT_AGENT_PRESET.to_string(),
@@ -1639,6 +1646,8 @@ impl ShellView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.routine_time_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.routine_at_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
@@ -1678,6 +1687,20 @@ impl ShellView {
                     None => {
                         self.routine_error =
                             Some("每日时间格式应为 HH:MM（00:00–23:59，UTC）".to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            RoutineScheduleKind::At => {
+                let raw = self.routine_at_input.read(cx).value().to_string();
+                match parse_utc_datetime(&raw) {
+                    Some(at_ms) => RoutineSchedule::At { at_ms },
+                    None => {
+                        self.routine_error = Some(
+                            "一次性时间格式应为 YYYY-MM-DD HH:MM（UTC，例如 2026-01-02 09:30）"
+                                .to_string(),
+                        );
                         cx.notify();
                         return;
                     }
@@ -1728,11 +1751,25 @@ impl ShellView {
                 });
                 self.routine_time_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
+                self.routine_at_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
             }
             RoutineSchedule::Daily { time } => {
                 self.routine_time_input
                     .update(cx, |input, cx| input.set_value(time.clone(), window, cx));
                 self.routine_interval_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.routine_at_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            RoutineSchedule::At { at_ms } => {
+                let formatted = format_utc_minute(*at_ms);
+                let input_value = formatted.trim_end_matches(" UTC").to_string();
+                self.routine_at_input
+                    .update(cx, |input, cx| input.set_value(input_value, window, cx));
+                self.routine_interval_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.routine_time_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
             }
         }
@@ -1756,6 +1793,16 @@ impl ShellView {
     fn toggle_routine(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
         let mut next = self.routines.clone();
         if !next.set_enabled(id, enabled, agents_db::now_ms()) {
+            return;
+        }
+        self.persist_routines(next, cx);
+        cx.notify();
+    }
+
+    /// 暂停 / 继续一个定时任务并落盘（与启用开关独立）。
+    fn set_routine_paused(&mut self, id: &str, paused: bool, cx: &mut Context<Self>) {
+        let mut next = self.routines.clone();
+        if !next.set_paused(id, paused, agents_db::now_ms()) {
             return;
         }
         self.persist_routines(next, cx);
@@ -2223,6 +2270,7 @@ impl ShellView {
                     form_schedule_kind: self.routine_schedule_kind,
                     form_interval: self.routine_interval_input.clone(),
                     form_time: self.routine_time_input.clone(),
+                    form_at: self.routine_at_input.clone(),
                     form_preset: self.routine_preset.clone(),
                     form_error: self.routine_error.clone(),
                     actions: RoutinesPageActions {
@@ -2231,6 +2279,7 @@ impl ShellView {
                         on_edit: routine_edit_handler(weak.clone()),
                         on_delete: routine_delete_handler(weak.clone()),
                         on_toggle: routine_toggle_handler(weak.clone()),
+                        on_set_paused: routine_pause_handler(weak.clone()),
                         on_select_preset: routine_preset_handler(weak.clone()),
                         on_select_schedule_kind: routine_schedule_kind_handler(weak.clone()),
                         on_workbench: sidebar_click(&dispatch, SidebarAction::OpenWorkbench),
@@ -2916,6 +2965,13 @@ fn routine_delete_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutineIdHa
 fn routine_toggle_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutineToggleHandler {
     Rc::new(move |checked, _window, cx, id| {
         let _ = shell.update(cx, |view, cx| view.toggle_routine(&id, *checked, cx));
+    })
+}
+
+/// 定时任务行的暂停 / 继续按钮。
+fn routine_pause_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutinePausedHandler {
+    Rc::new(move |_event, _window, cx, id, paused| {
+        let _ = shell.update(cx, |view, cx| view.set_routine_paused(&id, paused, cx));
     })
 }
 
