@@ -7,18 +7,21 @@
 //!   `serverInfo` 与工具列表；
 //! - **http**：向远程地址 POST 同一套 JSON-RPC 请求（`http://` 走内置的
 //!   HTTP/1.1 客户端，`https://` 走系统自带的 `curl`），支持 JSON 与 SSE 响应；
-//! - **sse**：旧版 HTTP+SSE 需要常驻事件流，当前不冒充支持，直接返回一句
-//!   诚实的「暂不支持」。
+//! - **sse**：旧版 HTTP+SSE（`http://` 走内置客户端，`https://` 走 `curl`）：先
+//!   GET 打开常驻事件流，等待 `event: endpoint` 解析 POST 地址，再依次 POST
+//!   `initialize` → `notifications/initialized` → `tools/list`，从
+//!   `event: message` 里按 id 取回 JSON-RPC 响应；超时 / 结束时关闭事件流。
 //!
 //! 探测逻辑全部放在本模块：不依赖 GPUI 的纯函数（请求构造 / 响应解析 / 工具
 //! 映射 / URL 与 HTTP 解析）与带超时的执行函数分离，便于单测覆盖。上层
 //! `McpProbeHub` 持有每个服务器的探测状态（运行中 / 报告），并用代次屏蔽
 //! 过期结果。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -55,6 +58,19 @@ const MAX_STDERR_BYTES: usize = 4096;
 const MAX_PENDING_STDOUT_LINES: usize = 64;
 /// curl 输出流读取线程向主线程排队的最大分块数。
 const MAX_PENDING_STREAM_CHUNKS: usize = 8;
+/// SSE 事件流读取线程向主线程排队的最大分块数（有界通道，满载时反压读线程）。
+const MAX_PENDING_SSE_CHUNKS: usize = 8;
+/// SSE 单行最大字节数（含超长的 data / event 行）；旧版 SSE 常把整条
+/// `tools/list` 响应放在一个 data 行里，需留足余量。
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+/// 单个 SSE 事件累计 data 的最大字节数，与 HTTP 响应上限对齐。
+const MAX_SSE_EVENT_BYTES: usize = MAX_RESPONSE_BYTES;
+/// SSE `event` 名称最大字符数。
+const MAX_SSE_EVENT_NAME_CHARS: usize = 64;
+/// SSE 握手响应头最大字节数。
+const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
+/// 探测期间从 SSE 事件流读取的原始字节上限。
+const MAX_SSE_STREAM_BYTES: usize = 4 * 1024 * 1024;
 /// 错误文案里引用原始内容的最大字符数。
 const MAX_SNIPPET_CHARS: usize = 200;
 
@@ -72,8 +88,6 @@ pub struct ProbeTool {
 pub enum ProbeStatus {
     /// 握手成功并拿到工具列表。
     Connected,
-    /// 该传输方式暂不支持连接测试。
-    Unsupported,
     /// 启动 / 连接 / 协议 / 超时失败。
     Failed,
 }
@@ -99,7 +113,7 @@ pub struct ProbeReport {
     pub has_more_tools: bool,
     /// 保留的工具名称或描述是否被文本上限截断。
     pub tool_text_truncated: bool,
-    /// 失败 / 不支持时的中文原因。
+    /// 失败时的中文原因。
     pub error: Option<String>,
     /// 从发起到结束的耗时（毫秒）。
     pub elapsed_ms: u64,
@@ -164,10 +178,6 @@ impl ProbeReport {
                 }
                 text
             }
-            ProbeStatus::Unsupported => self
-                .error
-                .clone()
-                .unwrap_or_else(|| "暂不支持该传输方式的连接测试".to_string()),
             ProbeStatus::Failed => match self.error.as_deref() {
                 Some(error) if error.starts_with("连接失败") => error.to_string(),
                 Some(error) => format!("连接失败：{error}"),
@@ -196,10 +206,9 @@ struct ServerIdentity {
     protocol_version: Option<String>,
 }
 
-/// 探测失败的内部原因（区分「不支持」与「失败」）。
+/// 探测失败的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProbeFailure {
-    Unsupported(String),
     Failed(String),
 }
 
@@ -218,10 +227,7 @@ pub fn probe_server(server: &McpServerSettings, timeout: Duration) -> ProbeRepor
         match server.transport {
             McpServerTransport::Stdio => probe_stdio(server, timeout),
             McpServerTransport::Http => probe_http(server, timeout),
-            McpServerTransport::Sse => Err(ProbeFailure::Unsupported(
-                "暂不支持 SSE 连接测试：旧版 HTTP+SSE 需要常驻事件流通道，请改用 stdio 或 Streamable HTTP 服务器"
-                    .to_string(),
-            )),
+            McpServerTransport::Sse => probe_sse(server, timeout),
         }
     };
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -237,19 +243,6 @@ pub fn probe_server(server: &McpServerSettings, timeout: Duration) -> ProbeRepor
             has_more_tools: data.has_more_tools,
             tool_text_truncated: data.tool_text_truncated,
             error: None,
-            elapsed_ms,
-        },
-        Err(ProbeFailure::Unsupported(error)) => ProbeReport {
-            status: ProbeStatus::Unsupported,
-            server_name: None,
-            server_version: None,
-            protocol_version: None,
-            tools: Vec::new(),
-            total_tools: 0,
-            tools_truncated: false,
-            has_more_tools: false,
-            tool_text_truncated: false,
-            error: Some(error),
             elapsed_ms,
         },
         Err(ProbeFailure::Failed(error)) => ProbeReport {
@@ -955,6 +948,13 @@ impl HttpScheme {
             Self::Https => 443,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1591,14 +1591,10 @@ fn extract_http_reply(
     }
 }
 
-fn http_post_tcp(
+fn connect_tcp_endpoint(
     endpoint: &HttpEndpoint,
-    body: &str,
-    session_id: Option<&str>,
-    protocol_version: Option<&str>,
     deadline: &Deadline,
-    expected_id: Option<i64>,
-) -> Result<HttpResponse, ProbeFailure> {
+) -> Result<TcpStream, ProbeFailure> {
     if deadline.remaining().is_zero() {
         return Err(ProbeFailure::failed(format!(
             "连接 {} 超时（{}）",
@@ -1626,24 +1622,36 @@ fn http_post_tcp(
             Err(error) => last_error = error.to_string(),
         }
     }
-    let Some(mut stream) = stream else {
-        if deadline.remaining().is_zero() {
-            return Err(ProbeFailure::failed(format!(
-                "连接 {} 超时（{}）",
-                endpoint.host_header,
-                format_duration(deadline.timeout)
-            )));
+    match stream {
+        Some(stream) => Ok(stream),
+        None if deadline.remaining().is_zero() => Err(ProbeFailure::failed(format!(
+            "连接 {} 超时（{}）",
+            endpoint.host_header,
+            format_duration(deadline.timeout)
+        ))),
+        None => {
+            let reason = if last_error.is_empty() {
+                "连接失败".to_string()
+            } else {
+                last_error
+            };
+            Err(ProbeFailure::failed(format!(
+                "无法连接 {}：{reason}",
+                endpoint.host_header
+            )))
         }
-        let reason = if last_error.is_empty() {
-            "连接失败".to_string()
-        } else {
-            last_error
-        };
-        return Err(ProbeFailure::failed(format!(
-            "无法连接 {}：{reason}",
-            endpoint.host_header
-        )));
-    };
+    }
+}
+
+fn http_post_tcp(
+    endpoint: &HttpEndpoint,
+    body: &str,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+    deadline: &Deadline,
+    expected_id: Option<i64>,
+) -> Result<HttpResponse, ProbeFailure> {
+    let mut stream = connect_tcp_endpoint(endpoint, deadline)?;
     let request = build_http_post_request(endpoint, body, session_id, protocol_version);
     let write_timeout = deadline.remaining().max(Duration::from_millis(1));
     let _ = stream.set_write_timeout(Some(write_timeout));
@@ -1958,6 +1966,854 @@ fn probe_http(server: &McpServerSettings, timeout: Duration) -> Result<ProbeData
     })
 }
 
+// ── 旧版 HTTP+SSE 探测 ───────────────────────────────────────────────────
+
+/// 一条解析后的 SSE 事件（`name == None` 表示未指定事件类型，按默认的 message 处理）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SseEvent {
+    name: Option<String>,
+    data: String,
+}
+
+impl SseEvent {
+    fn is_endpoint(&self) -> bool {
+        self.name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("endpoint"))
+    }
+
+    fn is_message(&self) -> bool {
+        match self.name.as_deref() {
+            None => true,
+            Some(name) => name.eq_ignore_ascii_case("message"),
+        }
+    }
+}
+
+/// 增量 SSE 行 / 事件解析器：按字节喂入，限制单行与单事件大小。
+struct SseEventParser {
+    line: Vec<u8>,
+    event_name: Option<String>,
+    data: String,
+}
+
+impl SseEventParser {
+    fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            event_name: None,
+            data: String::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, String> {
+        let mut events = Vec::new();
+        let mut rest = bytes;
+        while let Some(position) = rest.iter().position(|&byte| byte == b'\n') {
+            let chunk = &rest[..position];
+            rest = &rest[position + 1..];
+            if self.line.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BYTES {
+                return Err(format!("SSE 单行超过 {MAX_SSE_LINE_BYTES} 字节上限"));
+            }
+            self.line.extend_from_slice(chunk);
+            let line = std::mem::take(&mut self.line);
+            self.process_line(&line, &mut events)?;
+        }
+        if !rest.is_empty() {
+            if self.line.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
+                return Err(format!("SSE 单行超过 {MAX_SSE_LINE_BYTES} 字节上限"));
+            }
+            self.line.extend_from_slice(rest);
+        }
+        Ok(events)
+    }
+
+    fn process_line(&mut self, bytes: &[u8], events: &mut Vec<SseEvent>) -> Result<(), String> {
+        let bytes = match bytes.last() {
+            Some(b'\r') => &bytes[..bytes.len() - 1],
+            _ => bytes,
+        };
+        if bytes.is_empty() {
+            if self.data.is_empty() && self.event_name.is_none() {
+                return Ok(());
+            }
+            events.push(SseEvent {
+                name: self.event_name.take(),
+                data: std::mem::take(&mut self.data),
+            });
+            return Ok(());
+        }
+        if bytes[0] == b':' {
+            // 注释行（keep-alive / heartbeat）忽略。
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(bytes);
+        let line: &str = &line;
+        let (field, value) = match line.find(':') {
+            Some(index) => (&line[..index], &line[index + 1..]),
+            None => (line, ""),
+        };
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => {
+                if value.is_empty() {
+                    self.event_name = None;
+                } else if value.chars().count() > MAX_SSE_EVENT_NAME_CHARS {
+                    return Err(format!(
+                        "SSE event 名称超过 {MAX_SSE_EVENT_NAME_CHARS} 个字符上限"
+                    ));
+                } else {
+                    self.event_name = Some(value.to_string());
+                }
+            }
+            "data" => {
+                let separator = usize::from(!self.data.is_empty());
+                if self
+                    .data
+                    .len()
+                    .saturating_add(separator)
+                    .saturating_add(value.len())
+                    > MAX_SSE_EVENT_BYTES
+                {
+                    return Err(format!("SSE 事件数据超过 {MAX_SSE_EVENT_BYTES} 字节上限"));
+                }
+                if separator == 1 {
+                    self.data.push('\n');
+                }
+                self.data.push_str(value);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// 增量 HTTP chunked 传输解码器（供 TCP 上的 SSE 长连接使用）。
+struct ChunkedDecoder {
+    raw: Vec<u8>,
+    remaining: usize,
+    need_crlf: bool,
+    done: bool,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            raw: Vec::new(),
+            remaining: 0,
+            need_crlf: false,
+            done: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        if self.done {
+            return Ok(out);
+        }
+        self.raw.extend_from_slice(bytes);
+        loop {
+            if self.done {
+                break;
+            }
+            if self.remaining > 0 {
+                if self.raw.is_empty() {
+                    break;
+                }
+                let take = self.remaining.min(self.raw.len());
+                out.extend_from_slice(&self.raw[..take]);
+                self.raw.drain(..take);
+                self.remaining -= take;
+                if self.remaining == 0 {
+                    self.need_crlf = true;
+                }
+                continue;
+            }
+            if self.need_crlf {
+                if self.raw.len() < 2 {
+                    break;
+                }
+                if &self.raw[..2] != b"\r\n" {
+                    return Err("SSE 分块数据后缺少 CRLF".to_string());
+                }
+                self.raw.drain(..2);
+                self.need_crlf = false;
+                continue;
+            }
+            let Some(line_end) = find_crlf(&self.raw) else {
+                if self.raw.len() > MAX_SSE_LINE_BYTES {
+                    return Err(format!("SSE 分块大小行超过 {MAX_SSE_LINE_BYTES} 字节上限"));
+                }
+                break;
+            };
+            let size = {
+                let size_line = String::from_utf8_lossy(&self.raw[..line_end]);
+                let text = size_line.split(';').next().unwrap_or("").trim().to_string();
+                usize::from_str_radix(&text, 16)
+                    .map_err(|_| format!("SSE 分块大小非法：{}", snippet(&text, 80)))?
+            };
+            self.raw.drain(..line_end + 2);
+            if size == 0 {
+                self.done = true;
+                self.raw.clear();
+                break;
+            }
+            self.remaining = size;
+        }
+        Ok(out)
+    }
+}
+
+/// 流式响应头解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamHead {
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+impl StreamHead {
+    fn header(&self, name: &str) -> Option<&str> {
+        let wanted = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(key, _)| *key == wanted)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// 从流式缓冲区里取出一个完整的最终响应头（跳过 1xx 与代理 CONNECT 应答）。
+/// 已经把消费掉的字节从 `buffer` 移除；未到齐时返回 `Ok(None)`。
+fn take_stream_head(buffer: &mut Vec<u8>) -> Result<Option<StreamHead>, String> {
+    loop {
+        let Some((header_end, sep_len)) = find_header_end(buffer) else {
+            if buffer.len() > MAX_HTTP_HEAD_BYTES {
+                return Err(format!("响应头超过 {MAX_HTTP_HEAD_BYTES} 字节上限"));
+            }
+            return Ok(None);
+        };
+        if header_end > MAX_HTTP_HEAD_BYTES {
+            return Err(format!("响应头超过 {MAX_HTTP_HEAD_BYTES} 字节上限"));
+        }
+        let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+        let mut lines = head.lines();
+        let Some(status_line) = lines.next() else {
+            return Err("响应缺少状态行".to_string());
+        };
+        let status = parse_status_line(status_line)?;
+        buffer.drain(..header_end + sep_len);
+        if (100..200).contains(&status) || is_proxy_connect_block(status_line) {
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+            continue;
+        }
+        let mut headers = Vec::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+        return Ok(Some(StreamHead { status, headers }));
+    }
+}
+
+fn read_sse_handshake(
+    rx: &Receiver<Result<Vec<u8>, String>>,
+    stderr_rx: Option<&Receiver<Vec<u8>>>,
+    deadline: &Deadline,
+    head_buf: &mut Vec<u8>,
+) -> Result<StreamHead, ProbeFailure> {
+    loop {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return Err(ProbeFailure::failed(format!(
+                "等待 SSE 握手响应超时（{}）",
+                format_duration(deadline.timeout)
+            )));
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(chunk)) => {
+                head_buf.extend_from_slice(&chunk);
+                match take_stream_head(head_buf) {
+                    Ok(Some(head)) => return Ok(head),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        return Err(ProbeFailure::failed(format!(
+                            "解析 SSE 握手响应失败：{error}"
+                        )));
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                return Err(ProbeFailure::failed(format!(
+                    "读取 SSE 握手响应失败：{error}{}",
+                    curl_stderr_suffix(stderr_rx)
+                )));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(ProbeFailure::failed(format!(
+                    "等待 SSE 握手响应超时（{}）",
+                    format_duration(deadline.timeout)
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(ProbeFailure::failed(format!(
+                    "SSE 服务器在返回握手响应前关闭了连接{}",
+                    curl_stderr_suffix(stderr_rx)
+                )));
+            }
+        }
+    }
+}
+
+fn validate_sse_handshake(head: &StreamHead) -> Result<(), ProbeFailure> {
+    if !(200..300).contains(&head.status) {
+        return Err(ProbeFailure::failed(format!(
+            "SSE 握手被服务器拒绝：HTTP {}",
+            head.status
+        )));
+    }
+    if let Some(content_type) = head.header("content-type") {
+        if !content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream")
+        {
+            return Err(ProbeFailure::failed(format!(
+                "SSE 握手响应的 Content-Type 不是 text/event-stream：{}",
+                snippet(content_type, MAX_SNIPPET_CHARS)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_sse_get_request(endpoint: &HttpEndpoint) -> String {
+    format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
+        endpoint.path, endpoint.host_header
+    )
+}
+
+fn sse_curl_args(endpoint: &HttpEndpoint, remaining: Duration) -> Vec<String> {
+    vec![
+        "-sS".to_string(),
+        "-i".to_string(),
+        "-N".to_string(),
+        "--suppress-connect-headers".to_string(),
+        "--max-time".to_string(),
+        curl_seconds(remaining).to_string(),
+        "-X".to_string(),
+        "GET".to_string(),
+        "-H".to_string(),
+        "Accept: text/event-stream".to_string(),
+        "-H".to_string(),
+        "Cache-Control: no-cache".to_string(),
+        "-H".to_string(),
+        "Connection: keep-alive".to_string(),
+        endpoint.url.clone(),
+    ]
+}
+
+fn spawn_sse_reader(mut reader: impl Read + Send + 'static) -> Receiver<Result<Vec<u8>, String>> {
+    let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_SSE_CHUNKS);
+    thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if sender.send(Ok(chunk[..count].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = sender.send(Err(error.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    receiver
+}
+
+fn curl_stderr_suffix(stderr_rx: Option<&Receiver<Vec<u8>>>) -> String {
+    let Some(rx) = stderr_rx else {
+        return String::new();
+    };
+    let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("；curl：{}", snippet(trimmed, MAX_SNIPPET_CHARS))
+    }
+}
+
+/// 事件流连接的清理守卫：Drop 时关闭 socket / 结束 curl 并等待读取线程退出。
+struct SseStreamGuard {
+    stop: Arc<AtomicBool>,
+    reader: Option<thread::JoinHandle<()>>,
+    tcp_shutdown: Option<TcpStream>,
+    child: Option<ChildGuard>,
+}
+
+impl Drop for SseStreamGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(stream) = self.tcp_shutdown.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        if let Some(mut child) = self.child.take() {
+            child.terminate();
+        }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct SseStream {
+    // 必须先于 `_guard` 声明：Drop 时字段按声明顺序释放，先关闭接收端让可能
+    // 阻塞在背压 send 上的读取线程退出，再由 guard 关闭连接并 join，避免死锁。
+    rx: Receiver<Result<Vec<u8>, String>>,
+    _guard: SseStreamGuard,
+    stderr_rx: Option<Receiver<Vec<u8>>>,
+    chunked: Option<ChunkedDecoder>,
+    parser: SseEventParser,
+    events: VecDeque<SseEvent>,
+    total_bytes: usize,
+}
+
+impl SseStream {
+    fn open(endpoint: &HttpEndpoint, deadline: &Deadline) -> Result<Self, ProbeFailure> {
+        let (guard, rx, stderr_rx, transfer_decoded) = match endpoint.scheme {
+            HttpScheme::Http => {
+                let mut stream = connect_tcp_endpoint(endpoint, deadline)?;
+                let request = build_sse_get_request(endpoint);
+                let write_timeout = deadline.remaining().max(Duration::from_millis(1));
+                let _ = stream.set_write_timeout(Some(write_timeout));
+                stream
+                    .write_all(request.as_bytes())
+                    .and_then(|_| stream.flush())
+                    .map_err(|error| {
+                        ProbeFailure::failed(format!("发送 SSE 握手请求失败：{error}"))
+                    })?;
+                let tcp_shutdown = stream.try_clone().ok();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_thread = stop.clone();
+                let (sender, rx) = mpsc::sync_channel(MAX_PENDING_SSE_CHUNKS);
+                let reader = thread::spawn(move || {
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        if stop_thread.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(count) => {
+                                if sender.send(Ok(chunk[..count].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => {
+                                let _ = sender.send(Err(error.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                });
+                (
+                    SseStreamGuard {
+                        stop,
+                        reader: Some(reader),
+                        tcp_shutdown,
+                        child: None,
+                    },
+                    rx,
+                    None,
+                    false,
+                )
+            }
+            HttpScheme::Https => {
+                let remaining = deadline.remaining();
+                if remaining.is_zero() {
+                    return Err(ProbeFailure::failed(format!(
+                        "等待 HTTPS SSE 握手超时（{}）",
+                        format_duration(deadline.timeout)
+                    )));
+                }
+                let mut command = Command::new("curl");
+                command.args(sse_curl_args(endpoint, remaining));
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                configure_process_group(&mut command);
+                let child = command.spawn().map_err(|error| {
+                    ProbeFailure::failed(format!("无法启动 curl 发起 https SSE 握手：{error}"))
+                })?;
+                let mut child_guard = ChildGuard::new(child);
+                let streams = child_guard
+                    .child
+                    .as_mut()
+                    .and_then(|child| Some((child.stdout.take()?, child.stderr.take()?)));
+                let Some((stdout, stderr)) = streams else {
+                    return Err(ProbeFailure::failed("无法获取 curl 的标准输出管道"));
+                };
+                let rx = spawn_sse_reader(stdout);
+                let stderr_rx = spawn_raw_reader(stderr, MAX_STDERR_BYTES);
+                (
+                    SseStreamGuard {
+                        stop: Arc::new(AtomicBool::new(false)),
+                        reader: None,
+                        tcp_shutdown: None,
+                        child: Some(child_guard),
+                    },
+                    rx,
+                    Some(stderr_rx),
+                    true,
+                )
+            }
+        };
+
+        let mut head_buf: Vec<u8> = Vec::new();
+        let head = match read_sse_handshake(&rx, stderr_rx.as_ref(), deadline, &mut head_buf) {
+            Ok(head) => head,
+            Err(error) => {
+                // 先释放接收端：读取线程若被有界通道背压阻塞在 send 上，会立刻
+                // 返回错误并退出，随后 guard 关闭连接并 join 才不会互相等待。
+                drop(rx);
+                return Err(error);
+            }
+        };
+        if let Err(error) = validate_sse_handshake(&head) {
+            drop(rx);
+            return Err(error);
+        }
+        let chunked = !transfer_decoded
+            && head
+                .header("transfer-encoding")
+                .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        let mut stream = Self {
+            rx,
+            _guard: guard,
+            stderr_rx,
+            chunked: chunked.then(ChunkedDecoder::new),
+            parser: SseEventParser::new(),
+            events: VecDeque::new(),
+            total_bytes: 0,
+        };
+        if !head_buf.is_empty() {
+            stream.total_bytes = head_buf.len();
+            stream.feed_bytes(&head_buf)?;
+        }
+        Ok(stream)
+    }
+
+    fn feed_bytes(&mut self, bytes: &[u8]) -> Result<(), ProbeFailure> {
+        if let Some(decoder) = self.chunked.as_mut() {
+            let decoded = decoder
+                .push(bytes)
+                .map_err(|error| ProbeFailure::failed(format!("解析 SSE 分块传输失败：{error}")))?;
+            self.parse_bytes(&decoded)
+        } else {
+            self.parse_bytes(bytes)
+        }
+    }
+
+    fn parse_bytes(&mut self, bytes: &[u8]) -> Result<(), ProbeFailure> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let events = self
+            .parser
+            .push(bytes)
+            .map_err(|error| ProbeFailure::failed(format!("SSE 事件解析失败：{error}")))?;
+        self.events.extend(events);
+        Ok(())
+    }
+
+    fn stderr_detail(&self) -> String {
+        curl_stderr_suffix(self.stderr_rx.as_ref())
+    }
+
+    /// 取下一个事件；连接断开返回 `Ok(None)`，超时 / 协议 / 大小超限返回错误。
+    fn poll_event(
+        &mut self,
+        deadline: &Deadline,
+        label: &str,
+    ) -> Result<Option<SseEvent>, ProbeFailure> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            let remaining = deadline.remaining();
+            if remaining.is_zero() {
+                return Err(ProbeFailure::failed(format!(
+                    "等待{label}超时（{}）",
+                    format_duration(deadline.timeout)
+                )));
+            }
+            match self.rx.recv_timeout(remaining) {
+                Ok(Ok(chunk)) => {
+                    self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+                    if self.total_bytes > MAX_SSE_STREAM_BYTES {
+                        return Err(ProbeFailure::failed(format!(
+                            "SSE 流数据超过 {MAX_SSE_STREAM_BYTES} 字节上限"
+                        )));
+                    }
+                    self.feed_bytes(&chunk)?;
+                }
+                Ok(Err(error)) => {
+                    return Err(ProbeFailure::failed(format!(
+                        "读取 SSE 流失败：{error}{}",
+                        self.stderr_detail()
+                    )));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(ProbeFailure::failed(format!(
+                        "等待{label}超时（{}）",
+                        format_duration(deadline.timeout)
+                    )));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+
+    fn wait_endpoint(
+        &mut self,
+        base: &HttpEndpoint,
+        deadline: &Deadline,
+    ) -> Result<HttpEndpoint, ProbeFailure> {
+        loop {
+            match self.poll_event(deadline, " SSE endpoint 事件")? {
+                Some(event) => {
+                    if event.is_endpoint() {
+                        return resolve_sse_endpoint(base, &event.data).map_err(|error| {
+                            ProbeFailure::failed(format!("SSE endpoint 事件无效：{error}"))
+                        });
+                    }
+                }
+                None => {
+                    return Err(ProbeFailure::failed(format!(
+                        "SSE 服务器在发送 endpoint 事件前关闭了连接{}",
+                        self.stderr_detail()
+                    )));
+                }
+            }
+        }
+    }
+
+    fn wait_reply(
+        &mut self,
+        expected_id: i64,
+        step: &str,
+        deadline: &Deadline,
+    ) -> Result<RpcReply, ProbeFailure> {
+        loop {
+            match self.poll_event(deadline, &format!(" {step} 响应"))? {
+                Some(event) => {
+                    if !event.is_message() {
+                        continue;
+                    }
+                    let data = event.data.trim();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    match parse_rpc_response(data, expected_id) {
+                        Ok(Some(reply)) => return Ok(reply),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            // 少数服务器省略事件分隔或多个 JSON 写在同一事件里，逐行再试。
+                            let mut matched = None;
+                            for line in data.lines() {
+                                let line = line.trim();
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(Some(reply)) = parse_rpc_response(line, expected_id) {
+                                    matched = Some(reply);
+                                    break;
+                                }
+                            }
+                            if let Some(reply) = matched {
+                                return Ok(reply);
+                            }
+                            return Err(ProbeFailure::failed(format!(
+                                "{step} 的 SSE 消息格式错误：{error}"
+                            )));
+                        }
+                    }
+                }
+                None => {
+                    return Err(ProbeFailure::failed(format!(
+                        "SSE 服务器在返回 {step} 响应前关闭了连接（未收到匹配 id {expected_id} 的消息）{}",
+                        self.stderr_detail()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// 把 endpoint 事件里的地址解析成 POST 端点：支持相对路径、绝对路径与同源绝对地址。
+fn resolve_sse_endpoint(base: &HttpEndpoint, data: &str) -> Result<HttpEndpoint, String> {
+    let raw = data.trim();
+    if raw.is_empty() {
+        return Err("endpoint 事件缺少地址".to_string());
+    }
+    if raw
+        .chars()
+        .any(|character| matches!(character, '\r' | '\n' | '\0'))
+    {
+        return Err("endpoint 地址含非法控制字符".to_string());
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return Err("endpoint 地址含空白字符".to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+        raw.to_string()
+    } else if raw.starts_with("//") {
+        format!("{}:{raw}", base.scheme.as_str())
+    } else if raw.contains("://") {
+        return Err(format!(
+            "endpoint 使用了不支持的协议：{}",
+            snippet(raw, MAX_SNIPPET_CHARS)
+        ));
+    } else if raw.starts_with('/') {
+        format!("{}://{}{raw}", base.scheme.as_str(), base.host_header)
+    } else if raw.starts_with('?') {
+        format!(
+            "{}://{}{}{raw}",
+            base.scheme.as_str(),
+            base.host_header,
+            base.path
+        )
+    } else {
+        let base_path = base.path.split('?').next().unwrap_or("/");
+        let directory = match base_path.rfind('/') {
+            Some(index) => &base_path[..=index],
+            None => "/",
+        };
+        format!(
+            "{}://{}{directory}{raw}",
+            base.scheme.as_str(),
+            base.host_header
+        )
+    };
+    let resolved =
+        parse_http_url(&candidate).map_err(|error| format!("endpoint 地址非法：{error}"))?;
+    if resolved.scheme != base.scheme
+        || !resolved.host.eq_ignore_ascii_case(&base.host)
+        || resolved.port != base.port
+    {
+        return Err(format!("endpoint 指向了不同的服务器：{}", resolved.url));
+    }
+    Ok(resolved)
+}
+
+/// 向 SSE 握手得到的端点 POST 一条 JSON-RPC 消息，只要求 2xx（响应正文走事件流）。
+fn sse_post(
+    endpoint: &HttpEndpoint,
+    body: &str,
+    deadline: &Deadline,
+    step: &str,
+) -> Result<(), ProbeFailure> {
+    let response = http_post(endpoint, body, None, None, deadline, None)?;
+    if !(200..300).contains(&response.status) {
+        let preview = snippet(response.body.trim(), 160);
+        let suffix = if preview.is_empty() {
+            String::new()
+        } else {
+            format!("：{preview}")
+        };
+        return Err(ProbeFailure::failed(format!(
+            "{step} 被服务器拒绝：HTTP {}{suffix}",
+            response.status
+        )));
+    }
+    Ok(())
+}
+
+fn probe_sse(server: &McpServerSettings, timeout: Duration) -> Result<ProbeData, ProbeFailure> {
+    let deadline = Deadline::new(timeout);
+    let base = parse_http_url(&server.url).map_err(ProbeFailure::Failed)?;
+    let mut stream = SseStream::open(&base, &deadline)?;
+    let post_endpoint = stream.wait_endpoint(&base, &deadline)?;
+
+    let init_body = initialize_request(1).to_string();
+    sse_post(&post_endpoint, &init_body, &deadline, "initialize")?;
+    let init_reply = stream.wait_reply(1, "initialize", &deadline)?;
+    let identity = parse_initialize_reply(&init_reply).map_err(ProbeFailure::Failed)?;
+
+    let notification_body = initialized_notification().to_string();
+    sse_post(
+        &post_endpoint,
+        &notification_body,
+        &deadline,
+        "notifications/initialized",
+    )?;
+
+    let mut tools = Vec::new();
+    let mut total_tools = 0usize;
+    let mut list_truncated = false;
+    let mut text_truncated = false;
+    let mut has_more_tools = false;
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let request_id = 1 + i64::try_from(pages).unwrap_or(i64::MAX - 1);
+        let request_body = tools_list_request(request_id, cursor.as_deref()).to_string();
+        sse_post(&post_endpoint, &request_body, &deadline, "tools/list")?;
+        let reply = stream.wait_reply(request_id, "tools/list", &deadline)?;
+        let page = parse_tools_page(&reply, MAX_PROBE_TOOLS.saturating_sub(tools.len()))
+            .map_err(ProbeFailure::Failed)?;
+        total_tools = total_tools.saturating_add(page.listed);
+        tools.extend(page.tools);
+        list_truncated |= page.list_truncated;
+        text_truncated |= page.text_truncated;
+        match page.next_cursor {
+            Some(next) if pages < MAX_TOOL_PAGES && tools.len() < MAX_PROBE_TOOLS => {
+                cursor = Some(next);
+            }
+            Some(_) => {
+                has_more_tools = true;
+                break;
+            }
+            None => break,
+        }
+    }
+    let tools_truncated = list_truncated || has_more_tools || tools.len() < total_tools;
+    Ok(ProbeData {
+        identity,
+        tools,
+        total_tools,
+        tools_truncated,
+        has_more_tools,
+        tool_text_truncated: text_truncated,
+    })
+}
+
 // ── 小工具 ───────────────────────────────────────────────────────────────
 
 fn snippet(text: &str, max_chars: usize) -> String {
@@ -2087,13 +2943,15 @@ mod tests {
     // 逐个导入被测项：`use super::*` 会把父模块的 `use gpui_kit::*` 带进来，
     // 让 `#[test]` 解析到 GPUI 的 `test` 属性宏上。
     use super::{
-        build_http_post_request, curl_args, encode_jsonrpc_line, find_header_end,
-        initialize_request, initialized_notification, parse_http_response,
+        build_http_post_request, build_sse_get_request, curl_args, encode_jsonrpc_line,
+        find_header_end, initialize_request, initialized_notification, parse_http_response,
         parse_http_response_transfer_decoded, parse_http_url, parse_initialize_reply,
         parse_rpc_response, parse_sse_messages, parse_sse_reply, parse_tools_page, probe_server,
-        response_is_complete, response_is_complete_mode, tools_list_request, HttpScheme,
-        ProbeReport, ProbeStatus, ProbeTool, RpcReply, ServerIdentity, MAX_PROBE_TOOLS,
-        MAX_TOOL_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS, PROTOCOL_VERSION,
+        resolve_sse_endpoint, response_is_complete, response_is_complete_mode, sse_curl_args,
+        tools_list_request, ChunkedDecoder, HttpScheme, ProbeReport, ProbeStatus, ProbeTool,
+        RpcReply, ServerIdentity, SseEventParser, SseStream, SseStreamGuard, MAX_PROBE_TOOLS,
+        MAX_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES, MAX_SSE_LINE_BYTES, MAX_TOOL_DESCRIPTION_CHARS,
+        MAX_TOOL_NAME_CHARS, PROTOCOL_VERSION,
     };
     use melody_core::config::{McpServerSettings, McpServerTransport};
     use serde_json::{json, Value};
@@ -2544,25 +3402,175 @@ mod tests {
     }
 
     #[test]
-    fn sse_probe_reports_unsupported_honestly() {
-        let server = McpServerSettings {
-            id: "mcp-sse".to_string(),
-            name: "Old SSE".to_string(),
-            transport: McpServerTransport::Sse,
-            command: String::new(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            url: "https://example.com/sse".to_string(),
-            enabled: true,
+    fn sse_event_parser_handles_comments_multiline_data_and_caps() {
+        let mut parser = SseEventParser::new();
+        let events = parser
+            .push(b": keep-alive\n\nevent: endpoint\ndata: /messages?sessionId=1\n\n")
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name.as_deref(), Some("endpoint"));
+        assert!(events[0].is_endpoint());
+        assert!(!events[0].is_message());
+        assert_eq!(events[0].data, "/messages?sessionId=1");
+
+        let events = parser
+            .push(b"event: message\r\ndata: {\"a\":1}\r\ndata: {\"b\":2}\r\n\r\n: ping\n\n")
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].is_message());
+        assert_eq!(events[0].data, "{\"a\":1}\n{\"b\":2}");
+
+        // 未指定事件类型时按 message 处理；半行缓冲到下一次 push。
+        assert!(parser.push(b"data: {\"a\":").unwrap().is_empty());
+        let events = parser.push(b"2}\n\n").unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].is_message());
+        assert_eq!(events[0].data, "{\"a\":2}");
+
+        // 大体积单行 payload（旧版 SSE 常把整条 tools/list 响应放进一个 data 行）
+        // 不应被旧上限误杀；上限与 HTTP 响应上限对齐。
+        assert_eq!(MAX_SSE_EVENT_BYTES, MAX_RESPONSE_BYTES);
+        let mut parser = SseEventParser::new();
+        let big_payload = "z".repeat(512 * 1024);
+        let raw = format!("event: message\ndata: {big_payload}\n\n");
+        let events = parser.push(raw.as_bytes()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.len(), big_payload.len());
+
+        // 超出单行上限报错。
+        let mut parser = SseEventParser::new();
+        let long_line = format!("data: {}\n", "x".repeat(MAX_SSE_LINE_BYTES));
+        assert!(parser
+            .push(long_line.as_bytes())
+            .unwrap_err()
+            .contains("单行"));
+
+        // 多行 data 累计超过事件上限报错。
+        let mut parser = SseEventParser::new();
+        let line_bytes = MAX_SSE_LINE_BYTES - 32;
+        let line = format!("data: {}\n", "y".repeat(line_bytes));
+        let mut payload = String::new();
+        for _ in 0..(MAX_SSE_EVENT_BYTES / line_bytes + 2) {
+            payload.push_str(&line);
+        }
+        assert!(parser
+            .push(payload.as_bytes())
+            .unwrap_err()
+            .contains("事件数据"));
+    }
+
+    #[test]
+    fn sse_stream_drop_unblocks_bounded_reader_before_joining() {
+        let (sender, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // 第一条填满队列，第二条阻塞在 send 上，直到接收端被释放。
+            let _ = sender.send(Ok(vec![b'a']));
+            let blocked = sender.send(Ok(vec![b'b']));
+            let _ = done_tx.send(blocked.is_err());
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let stream = SseStream {
+            rx,
+            _guard: SseStreamGuard {
+                stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                reader: Some(reader),
+                tcp_shutdown: None,
+                child: None,
+            },
+            stderr_rx: None,
+            chunked: None,
+            parser: SseEventParser::new(),
+            events: std::collections::VecDeque::new(),
+            total_bytes: 0,
         };
-        let report = probe_server(&server, Duration::from_millis(50));
-        assert_eq!(report.status, ProbeStatus::Unsupported);
-        assert!(!report.is_connected());
-        assert!(report.tools.is_empty());
-        let error = report.error.as_deref().unwrap();
-        assert!(error.contains("暂不支持"), "{error}");
-        assert!(error.contains("SSE"), "{error}");
-        assert_eq!(report.status_text(), error);
+        drop(stream);
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(true)
+        ));
+    }
+
+    #[test]
+    fn chunked_decoder_handles_split_frames_and_rejects_bad_sizes() {
+        let raw = b"5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\nX-Check: ok\r\n\r\n";
+        let mut decoder = ChunkedDecoder::new();
+        let mut out = Vec::new();
+        for piece in raw.chunks(3) {
+            out.extend_from_slice(&decoder.push(piece).unwrap());
+        }
+        assert_eq!(out, b"{\"a\":1}");
+
+        let mut bad = ChunkedDecoder::new();
+        assert!(bad.push(b"zz\r\n").unwrap_err().contains("分块大小"));
+    }
+
+    #[test]
+    fn sse_endpoint_resolution_handles_relative_absolute_and_invalid_values() {
+        let base = parse_http_url("http://127.0.0.1:8123/sse").unwrap();
+        let relative = resolve_sse_endpoint(&base, "messages?sessionId=abc").unwrap();
+        assert_eq!(relative.url, "http://127.0.0.1:8123/messages?sessionId=abc");
+        assert_eq!(relative.path, "/messages?sessionId=abc");
+        assert_eq!(relative.port, 8123);
+
+        let rooted = resolve_sse_endpoint(&base, "/rpc").unwrap();
+        assert_eq!(rooted.path, "/rpc");
+
+        let query = resolve_sse_endpoint(&base, "?token=1").unwrap();
+        assert_eq!(query.path, "/sse?token=1");
+
+        let absolute = resolve_sse_endpoint(&base, "http://127.0.0.1:8123/custom").unwrap();
+        assert_eq!(absolute.path, "/custom");
+
+        let nested_base = parse_http_url("https://example.com/api/sse").unwrap();
+        let nested = resolve_sse_endpoint(&nested_base, "messages").unwrap();
+        assert_eq!(nested.url, "https://example.com/api/messages");
+        let nested_abs = resolve_sse_endpoint(&nested_base, "https://example.com/m2").unwrap();
+        assert_eq!(nested_abs.url, "https://example.com/m2");
+
+        assert!(resolve_sse_endpoint(&base, "  ")
+            .unwrap_err()
+            .contains("缺少"));
+        assert!(resolve_sse_endpoint(&base, "http://evil.example/x")
+            .unwrap_err()
+            .contains("不同"));
+        assert!(resolve_sse_endpoint(&base, "https://127.0.0.1:8123/x")
+            .unwrap_err()
+            .contains("不同"));
+        assert!(resolve_sse_endpoint(&base, "ftp://host/x")
+            .unwrap_err()
+            .contains("协议"));
+        assert!(resolve_sse_endpoint(&base, "/bad\npath")
+            .unwrap_err()
+            .contains("控制字符"));
+        assert!(resolve_sse_endpoint(&base, "/bad path")
+            .unwrap_err()
+            .contains("空白"));
+    }
+
+    #[test]
+    fn sse_get_and_curl_requests_target_the_stream() {
+        let endpoint = parse_http_url("http://127.0.0.1:8080/sse?x=1").unwrap();
+        let request = build_sse_get_request(&endpoint);
+        assert!(
+            request.starts_with("GET /sse?x=1 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request.contains("Host: 127.0.0.1:8080\r\n"), "{request}");
+        assert!(
+            request.contains("Accept: text/event-stream\r\n"),
+            "{request}"
+        );
+        assert!(request.ends_with("\r\n\r\n"), "{request}");
+
+        let https = parse_http_url("https://example.com/sse").unwrap();
+        let args = sse_curl_args(&https, Duration::from_secs(2));
+        assert!(args.iter().any(|arg| arg == "-N"), "{args:?}");
+        assert!(args.contains(&"Accept: text/event-stream".to_string()));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://example.com/sse")
+        );
     }
 
     #[test]
@@ -2866,5 +3874,384 @@ cat >/dev/null
         assert_eq!(report.tools[0].name, "ping");
         assert_eq!(report.tools[0].description, "Ping 工具");
         assert!(server.join().unwrap(), "后续请求应回带 Mcp-Session-Id");
+    }
+
+    fn sse_settings(url: String) -> McpServerSettings {
+        McpServerSettings {
+            id: "mcp-sse".to_string(),
+            name: "SSE Demo".to_string(),
+            transport: McpServerTransport::Sse,
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url,
+            enabled: true,
+        }
+    }
+
+    fn bind_local_listener() -> (TcpListener, std::net::SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        (listener, addr)
+    }
+
+    fn accept_sse_connection(
+        listener: &TcpListener,
+        deadline: Instant,
+    ) -> Option<std::net::TcpStream> {
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // macOS 上 listener 的非阻塞标志会被 accept 出的 stream 继承，
+                    // 必须先切回阻塞模式，否则 read 立刻返回 WouldBlock 被当成 EOF。
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                    return Some(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end: Option<(usize, usize)> = None;
+        let mut content_length = 0usize;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    buffer.extend_from_slice(&chunk[..count]);
+                    if header_end.is_none() {
+                        if let Some((end, sep)) = find_header_end(&buffer) {
+                            header_end = Some((end, sep));
+                            let head = String::from_utf8_lossy(&buffer[..end]);
+                            for line in head.lines() {
+                                if let Some((name, value)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((end, sep)) = header_end {
+                        if buffer.len() >= end + sep + content_length {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let (end, sep) = header_end?;
+        let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+        let body = String::from_utf8_lossy(&buffer[end + sep..]).to_string();
+        Some((head, body))
+    }
+
+    fn write_sse_head(stream: &mut std::net::TcpStream, chunked: bool) -> std::io::Result<()> {
+        let transfer = if chunked {
+            "Transfer-Encoding: chunked\r\n"
+        } else {
+            ""
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{transfer}\r\n"
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.flush()
+    }
+
+    fn write_sse(
+        stream: &mut std::net::TcpStream,
+        chunked: bool,
+        raw: &str,
+    ) -> std::io::Result<()> {
+        if chunked {
+            let frame = format!("{:x}\r\n{raw}\r\n", raw.len());
+            stream.write_all(frame.as_bytes())?;
+        } else {
+            stream.write_all(raw.as_bytes())?;
+        }
+        stream.flush()
+    }
+
+    fn wait_for_client_close(stream: &mut std::net::TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        let mut scratch = [0u8; 1];
+        let _ = stream.read(&mut scratch);
+    }
+
+    #[test]
+    fn sse_probe_handshakes_against_a_local_server() {
+        let (listener, addr) = bind_local_listener();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let Some(mut stream) = accept_sse_connection(&listener, deadline) else {
+                return (String::new(), Vec::new());
+            };
+            let Some((get_head, _)) = read_http_request(&mut stream) else {
+                return (String::new(), Vec::new());
+            };
+            let _ = write_sse_head(&mut stream, true);
+            let _ = write_sse(&mut stream, true, ": keep-alive\n\n");
+            let _ = write_sse(
+                &mut stream,
+                true,
+                "event: endpoint\ndata: messages?sessionId=abc\n\n",
+            );
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let Some(mut post_stream) = accept_sse_connection(&listener, deadline) else {
+                    break;
+                };
+                let Some((head, body)) = read_http_request(&mut post_stream) else {
+                    continue;
+                };
+                requests.push((head, body.clone()));
+                let _ = post_stream.write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = post_stream.flush();
+                drop(post_stream);
+                if body.contains("\"method\":\"initialize\"") {
+                    let _ = write_sse(&mut stream, true, ": heartbeat\n\n");
+                    let _ = write_sse(
+                        &mut stream,
+                        true,
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
+                    );
+                    let _ = write_sse(
+                        &mut stream,
+                        true,
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"sse-demo\",\"version\":\"3.0\"}}}\n\n",
+                    );
+                } else if body.contains("notifications/initialized") {
+                    let _ = write_sse(&mut stream, true, ": ping\n\n");
+                } else if body.contains("\"method\":\"tools/list\"") {
+                    let _ = write_sse(
+                        &mut stream,
+                        true,
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"read_file\",\"description\":\"读取文件\"},{\"name\":\"ping\"}]}}\n\n",
+                    );
+                }
+            }
+            wait_for_client_close(&mut stream);
+            (get_head, requests)
+        });
+
+        let report = probe_server(
+            &sse_settings(format!("http://{addr}/sse")),
+            Duration::from_secs(5),
+        );
+        assert_eq!(report.status, ProbeStatus::Connected, "{report:?}");
+        assert_eq!(report.server_name.as_deref(), Some("sse-demo"));
+        assert_eq!(report.server_version.as_deref(), Some("3.0"));
+        assert_eq!(report.protocol_version.as_deref(), Some(PROTOCOL_VERSION));
+        assert_eq!(report.total_tools, 2);
+        assert!(!report.tools_truncated);
+        assert_eq!(report.tools[0].name, "read_file");
+        assert_eq!(report.tools[0].description, "读取文件");
+        assert_eq!(report.tools[1].name, "ping");
+        assert!(
+            report.status_text().contains("连接成功 · sse-demo 3.0"),
+            "{report:?}"
+        );
+
+        let (get_head, requests) = server.join().unwrap();
+        assert!(get_head.starts_with("GET /sse HTTP/1.1"), "{get_head}");
+        assert!(
+            get_head
+                .to_ascii_lowercase()
+                .contains("accept: text/event-stream"),
+            "{get_head}"
+        );
+        assert_eq!(requests.len(), 3);
+        for (head, _) in &requests {
+            assert!(
+                head.starts_with("POST /messages?sessionId=abc HTTP/1.1"),
+                "{head}"
+            );
+        }
+        assert_eq!(requests[0].1, initialize_request(1).to_string());
+        assert_eq!(requests[1].1, initialized_notification().to_string());
+        assert!(requests[2].1.contains("\"method\":\"tools/list\""));
+    }
+
+    #[test]
+    fn sse_probe_times_out_without_endpoint_event_and_cleans_up() {
+        let (listener, addr) = bind_local_listener();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let Some(mut stream) = accept_sse_connection(&listener, deadline) else {
+                return false;
+            };
+            let _ = read_http_request(&mut stream);
+            let _ = write_sse_head(&mut stream, false);
+            let _ = write_sse(&mut stream, false, ": keep-alive\n\n");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut scratch = [0u8; 1];
+            matches!(stream.read(&mut scratch), Ok(0) | Err(_))
+        });
+
+        let started = Instant::now();
+        let report = probe_server(
+            &sse_settings(format!("http://{addr}/sse")),
+            Duration::from_millis(200),
+        );
+        assert_eq!(report.status, ProbeStatus::Failed, "{report:?}");
+        let text = report.status_text();
+        assert!(text.contains("超时"), "{text}");
+        assert!(text.contains("endpoint"), "{text}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "超时后应尽快返回，实际 {:?}",
+            started.elapsed()
+        );
+        let joined_at = Instant::now();
+        assert!(server.join().unwrap(), "探测端超时后应关闭 SSE 连接");
+        assert!(
+            joined_at.elapsed() < Duration::from_secs(1),
+            "服务端读取未及时结束：{:?}",
+            joined_at.elapsed()
+        );
+    }
+
+    #[test]
+    fn sse_probe_reports_eof_before_reply() {
+        let (listener, addr) = bind_local_listener();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let Some(mut stream) = accept_sse_connection(&listener, deadline) else {
+                return false;
+            };
+            let _ = read_http_request(&mut stream);
+            let _ = write_sse_head(&mut stream, false);
+            let _ = write_sse(&mut stream, false, "event: endpoint\ndata: /messages\n\n");
+            let Some(mut post_stream) = accept_sse_connection(&listener, deadline) else {
+                return false;
+            };
+            let Some((head, _)) = read_http_request(&mut post_stream) else {
+                return false;
+            };
+            let _ = post_stream.write_all(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = post_stream.flush();
+            drop(post_stream);
+            // 不发送 initialize 的 message 事件，直接关闭 SSE 流。
+            drop(stream);
+            head.starts_with("POST /messages HTTP/1.1")
+        });
+
+        let report = probe_server(
+            &sse_settings(format!("http://{addr}/sse")),
+            Duration::from_secs(3),
+        );
+        assert_eq!(report.status, ProbeStatus::Failed, "{report:?}");
+        let text = report.status_text();
+        assert!(text.contains("关闭"), "{text}");
+        assert!(text.contains("initialize"), "{text}");
+        assert!(server.join().unwrap());
+    }
+
+    #[test]
+    fn sse_probe_reports_non_2xx_handshake() {
+        let (listener, addr) = bind_local_listener();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let Some(mut stream) = accept_sse_connection(&listener, deadline) else {
+                return;
+            };
+            let _ = read_http_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        });
+        let report = probe_server(
+            &sse_settings(format!("http://{addr}/sse")),
+            Duration::from_secs(2),
+        );
+        assert_eq!(report.status, ProbeStatus::Failed, "{report:?}");
+        assert!(report.status_text().contains("HTTP 404"), "{report:?}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sse_probe_rejects_cross_origin_endpoint_event() {
+        let (listener, addr) = bind_local_listener();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let Some(mut stream) = accept_sse_connection(&listener, deadline) else {
+                return;
+            };
+            let _ = read_http_request(&mut stream);
+            let _ = write_sse_head(&mut stream, false);
+            let _ = write_sse(
+                &mut stream,
+                false,
+                "event: endpoint\ndata: http://evil.example/messages\n\n",
+            );
+            wait_for_client_close(&mut stream);
+        });
+        let report = probe_server(
+            &sse_settings(format!("http://{addr}/sse")),
+            Duration::from_secs(2),
+        );
+        assert_eq!(report.status, ProbeStatus::Failed, "{report:?}");
+        let text = report.status_text();
+        assert!(text.contains("endpoint"), "{text}");
+        assert!(text.contains("不同的服务器"), "{text}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sse_probe_reports_rejected_post() {
+        let (listener, addr) = bind_local_listener();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let Some(mut stream) = accept_sse_connection(&listener, deadline) else {
+                return false;
+            };
+            let _ = read_http_request(&mut stream);
+            let _ = write_sse_head(&mut stream, false);
+            let _ = write_sse(&mut stream, false, "event: endpoint\ndata: /messages\n\n");
+            let Some(mut post_stream) = accept_sse_connection(&listener, deadline) else {
+                return false;
+            };
+            let Some((head, _)) = read_http_request(&mut post_stream) else {
+                return false;
+            };
+            let body = "bad request";
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = post_stream.write_all(response.as_bytes());
+            let _ = post_stream.flush();
+            drop(post_stream);
+            wait_for_client_close(&mut stream);
+            head.starts_with("POST /messages HTTP/1.1")
+        });
+        let report = probe_server(
+            &sse_settings(format!("http://{addr}/sse")),
+            Duration::from_secs(2),
+        );
+        assert_eq!(report.status, ProbeStatus::Failed, "{report:?}");
+        let text = report.status_text();
+        assert!(text.contains("initialize 被服务器拒绝"), "{text}");
+        assert!(text.contains("HTTP 400"), "{text}");
+        assert!(text.contains("bad request"), "{text}");
+        assert!(server.join().unwrap());
     }
 }
