@@ -638,6 +638,45 @@ impl SidebarNavSettings {
     }
 }
 
+/// 本机月度 token 预算的下限（`0` 与负数一律视为未设置）。
+pub const MONTHLY_TOKEN_BUDGET_MIN: i64 = 1;
+/// 本机月度 token 预算的上限（1 万亿 token）：防止脏数据把百分比算成 0 或溢出。
+pub const MONTHLY_TOKEN_BUDGET_MAX: i64 = 1_000_000_000_000;
+
+/// 用量页的本机偏好（目前只有可选的月度 token 预算）。
+///
+/// 预算只用于用量页的进度环，按 `token_usage` 表的 UTC 自然月合计与本机时间
+/// 比较；它只读本地数据，不会拦截任何请求，也不代表任何厂商的配额。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageSettings {
+    /// 本机月度 token 预算；`None` 表示未设置。
+    pub monthly_token_budget: Option<i64>,
+}
+
+impl UsageSettings {
+    /// 修正越界值：非正数视为未设置，超出上限按上限钳制。
+    pub fn sanitize(&mut self) {
+        self.monthly_token_budget = self
+            .monthly_token_budget
+            .filter(|budget| *budget >= MONTHLY_TOKEN_BUDGET_MIN)
+            .map(|budget| budget.min(MONTHLY_TOKEN_BUDGET_MAX));
+    }
+
+    /// 生效的本机月度 token 预算（未设置 / 非正数均为 `None`）。
+    pub fn monthly_budget(&self) -> Option<i64> {
+        self.monthly_token_budget
+            .filter(|budget| *budget >= MONTHLY_TOKEN_BUDGET_MIN)
+            .map(|budget| budget.min(MONTHLY_TOKEN_BUDGET_MAX))
+    }
+
+    /// 设置或清除月度预算；非正数按清除处理。
+    pub fn set_monthly_budget(&mut self, budget: Option<i64>) {
+        self.monthly_token_budget = budget;
+        self.sanitize();
+    }
+}
+
 /// 工作流名称最大字符数。
 pub const WORKFLOW_NAME_MAX_CHARS: usize = 80;
 /// 工作流描述最大字符数。
@@ -1014,6 +1053,9 @@ pub struct AppConfig {
     /// 工作流定义与上次选中项（内置模板 + 用户可编辑步骤）。
     #[serde(default)]
     pub workflows: WorkflowSettings,
+    /// 用量页的本机偏好（可选的月度 token 预算）。
+    #[serde(default)]
+    pub usage: UsageSettings,
 }
 
 impl Default for AppConfig {
@@ -1033,6 +1075,7 @@ impl Default for AppConfig {
             mcp_disabled_plugins: Vec::new(),
             mcp_servers: Vec::new(),
             workflows: WorkflowSettings::default(),
+            usage: UsageSettings::default(),
         }
     }
 }
@@ -1050,6 +1093,7 @@ impl AppConfig {
         self.workbench.sanitize();
         self.sidebar_nav.sanitize();
         self.workflows.sanitize();
+        self.usage.sanitize();
         self.mcp_disabled_plugins
             .retain(|plugin_id| !plugin_id.trim().is_empty());
         self.mcp_disabled_plugins.sort();
@@ -1505,6 +1549,57 @@ mod tests {
         fs::write(store.config_path(), br#"{"layout":{"sidebar_width":240}}"#)?;
         let legacy = store.read()?;
         assert_eq!(legacy.workbench, WorkbenchSettings::default());
+        Ok(())
+    }
+
+    #[test]
+    fn usage_settings_budget_sanitizes_and_roundtrips() -> TestResult {
+        // 默认未设置预算；旧版 config.json 没有 `usage` 字段时同样为未设置。
+        let defaults = UsageSettings::default();
+        assert_eq!(defaults.monthly_token_budget, None);
+        assert_eq!(defaults.monthly_budget(), None);
+        let loaded: AppConfig = serde_json::from_str("{}")?;
+        assert_eq!(loaded.usage, UsageSettings::default());
+
+        // 非正数一律视为未设置（不留 0 或负数）。
+        let mut zero = UsageSettings {
+            monthly_token_budget: Some(0),
+        };
+        zero.sanitize();
+        assert_eq!(zero.monthly_token_budget, None);
+        zero.set_monthly_budget(Some(-5));
+        assert_eq!(zero.monthly_token_budget, None);
+
+        // 超上限按上限钳制，设置后可以读取。
+        zero.set_monthly_budget(Some(i64::MAX));
+        assert_eq!(zero.monthly_token_budget, Some(MONTHLY_TOKEN_BUDGET_MAX));
+        assert_eq!(zero.monthly_budget(), Some(MONTHLY_TOKEN_BUDGET_MAX));
+
+        // 落盘 → 读回：合法预算原样保留，越界预算被 normalize 钳制。
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let mut config = AppConfig::default();
+        config.usage.monthly_token_budget = Some(5_000_000);
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.usage.monthly_budget(), Some(5_000_000));
+
+        fs::write(
+            store.config_path(),
+            br#"{"usage":{"monthly_token_budget":-12}}"#,
+        )?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.usage.monthly_token_budget, None);
+
+        fs::write(
+            store.config_path(),
+            br#"{"usage":{"monthly_token_budget":999999999999999999}}"#,
+        )?;
+        let loaded = store.read()?;
+        assert_eq!(
+            loaded.usage.monthly_token_budget,
+            Some(MONTHLY_TOKEN_BUDGET_MAX)
+        );
         Ok(())
     }
 
