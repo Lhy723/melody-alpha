@@ -70,11 +70,13 @@ use artifacts_preview::ArtifactPreview;
 use icon_rail::IconRail;
 use pages::{
     format_usage_badge, map_session_board, parse_monthly_budget_input, AgentPresetChoice,
-    ArtifactOpenHandler, ArtifactsData, ArtifactsPage, BoardResumeHandler, BotEntry,
-    BotLaunchHandler, BotPage, BotPageActions, BotPresetHandler, BotRemoveHandler, OverviewData,
-    OverviewPage, PageActions, RoutineIdHandler, RoutinePausedHandler, RoutinePresetHandler,
-    RoutineScheduleKindHandler, RoutineToggleHandler, RoutinesPage, RoutinesPageActions,
-    SessionBoardData, UsageData, UsagePage, ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
+    ArtifactOpenHandler, ArtifactsData, ArtifactsPage, BoardResumeHandler, BoardSort,
+    BoardSortHandler, BoardStatusFilter, BoardStatusFilterHandler, BoardViewState,
+    BoardWorkspaceHandler, BotEntry, BotLaunchHandler, BotPage, BotPageActions, BotPresetHandler,
+    BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutineIdHandler,
+    RoutinePausedHandler, RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler,
+    RoutinesPage, RoutinesPageActions, SessionBoardData, UsageData, UsagePage,
+    ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
 };
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
@@ -465,6 +467,16 @@ pub struct ShellView {
     ///
     /// 只在进入总览页 / 点「刷新」/ 低频调度器 tick 时重建。
     session_board: SessionBoardData,
+    /// 总览会话看板的搜索输入框（跨重绘保留查询词）。
+    board_search_input: Entity<InputState>,
+    /// 看板搜索输入的订阅（输入变化即重绘过滤结果）。
+    _board_search_subscription: Subscription,
+    /// 看板状态筛选（全部 / 运行中 / 等待审批 / 空闲 / 错误）。
+    board_status_filter: BoardStatusFilter,
+    /// 看板排序方式（最近活动 / 创建时间 / 标题）。
+    board_sort: BoardSort,
+    /// 看板工作区筛选（`None` 表示全部工作区）。
+    board_workspace_filter: Option<String>,
     /// 定时任务页的本地持久化列表（`<config_root>/routines.json`）。
     routines: RoutineList,
     /// 低频调度器的 tick 计数（决定何时顺带刷新用量徽标）。
@@ -594,6 +606,16 @@ impl ShellView {
         let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置项"));
         let settings_search_observation =
             cx.subscribe(&settings_search, |_, _, _: &InputEvent, cx| cx.notify());
+
+        // 总览会话看板搜索框：实体挂在壳层上，切换路由 / 重绘后保留查询词。
+        let board_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索标题、工作区或 Agent"));
+        let board_search_subscription =
+            cx.subscribe(&board_search_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
 
         // 定时任务表单输入：实体挂在壳层上，跨路由切换保留未提交的草稿。
         let routine_name_input =
@@ -842,6 +864,11 @@ impl ShellView {
             artifacts: ArtifactsData::default(),
             artifacts_preview: None,
             session_board: SessionBoardData::default(),
+            board_search_input,
+            _board_search_subscription: board_search_subscription,
+            board_status_filter: BoardStatusFilter::All,
+            board_sort: BoardSort::Recent,
+            board_workspace_filter: None,
             routines,
             routine_tick: 1,
             _routine_task: routine_task,
@@ -1669,6 +1696,56 @@ impl ShellView {
             (view.statuses.clone(), hidden)
         };
         self.session_board = read_session_board_snapshot(&config_root, &live_statuses, &hidden);
+        // 工作区选项来自当前快照：读取成功且原筛选工作区已不在快照里时清掉，避免停留在空结果。
+        if self.session_board.error.is_none() {
+            if let Some(workspace_id) = self.board_workspace_filter.as_deref() {
+                let still_present = self
+                    .session_board
+                    .sessions
+                    .iter()
+                    .any(|entry| entry.workspace_id == workspace_id);
+                if !still_present {
+                    self.board_workspace_filter = None;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 切换看板状态筛选。
+    fn set_board_status_filter(&mut self, filter: BoardStatusFilter, cx: &mut Context<Self>) {
+        if self.board_status_filter == filter {
+            return;
+        }
+        self.board_status_filter = filter;
+        cx.notify();
+    }
+
+    /// 切换看板排序方式。
+    fn set_board_sort(&mut self, sort: BoardSort, cx: &mut Context<Self>) {
+        if self.board_sort == sort {
+            return;
+        }
+        self.board_sort = sort;
+        cx.notify();
+    }
+
+    /// 切换看板工作区筛选（`None` 表示全部工作区）。
+    fn set_board_workspace_filter(&mut self, workspace_id: Option<String>, cx: &mut Context<Self>) {
+        if self.board_workspace_filter == workspace_id {
+            return;
+        }
+        self.board_workspace_filter = workspace_id;
+        cx.notify();
+    }
+
+    /// 清除看板全部搜索 / 筛选 / 排序条件，回到默认视图。
+    fn clear_board_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.board_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.board_status_filter = BoardStatusFilter::All;
+        self.board_sort = BoardSort::Recent;
+        self.board_workspace_filter = None;
         cx.notify();
     }
 
@@ -2322,6 +2399,7 @@ impl ShellView {
                 let config = state.config_snapshot();
                 let actions = page_actions_from(&dispatch);
                 let weak = cx.weak_entity();
+                let board_query = self.board_search_input.read(cx).value().to_string();
                 OverviewPage {
                     data: OverviewData {
                         enabled_plugins: self.plugin_center.read(cx).enabled_summaries(cx).len(),
@@ -2332,7 +2410,18 @@ impl ShellView {
                     },
                     actions,
                     on_refresh_board: session_board_refresh_handler(weak.clone()),
-                    on_resume_session: session_board_resume_handler(weak),
+                    on_resume_session: session_board_resume_handler(weak.clone()),
+                    board_search: self.board_search_input.clone(),
+                    board_view: BoardViewState {
+                        query: board_query,
+                        status: self.board_status_filter,
+                        sort: self.board_sort,
+                        workspace_id: self.board_workspace_filter.clone(),
+                    },
+                    on_board_status_filter: session_board_status_filter_handler(weak.clone()),
+                    on_board_sort: session_board_sort_handler(weak.clone()),
+                    on_board_workspace: session_board_workspace_handler(weak.clone()),
+                    on_board_clear_filters: session_board_clear_filters_handler(weak),
                     palette: ShellPalette::new(cx, state.appearance()),
                     motion_enabled,
                 }
@@ -3048,6 +3137,40 @@ fn session_board_resume_handler(shell: gpui_kit::WeakEntity<ShellView>) -> Board
     })
 }
 
+/// 会话看板状态筛选条点击。
+fn session_board_status_filter_handler(
+    shell: gpui_kit::WeakEntity<ShellView>,
+) -> BoardStatusFilterHandler {
+    Rc::new(move |_event, _window, cx, filter| {
+        let _ = shell.update(cx, |view, cx| view.set_board_status_filter(filter, cx));
+    })
+}
+
+/// 会话看板排序方式选择。
+fn session_board_sort_handler(shell: gpui_kit::WeakEntity<ShellView>) -> BoardSortHandler {
+    Rc::new(move |_event, _window, cx, sort| {
+        let _ = shell.update(cx, |view, cx| view.set_board_sort(sort, cx));
+    })
+}
+
+/// 会话看板工作区筛选选择。
+fn session_board_workspace_handler(
+    shell: gpui_kit::WeakEntity<ShellView>,
+) -> BoardWorkspaceHandler {
+    Rc::new(move |_event, _window, cx, workspace_id| {
+        let _ = shell.update(cx, |view, cx| {
+            view.set_board_workspace_filter(workspace_id, cx);
+        });
+    })
+}
+
+/// 会话看板「清除筛选」。
+fn session_board_clear_filters_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
+    Rc::new(move |_event, window, cx| {
+        let _ = shell.update(cx, |view, cx| view.clear_board_filters(window, cx));
+    })
+}
+
 /// 定时任务表单的「保存」。
 fn routine_save_handler(shell: gpui_kit::WeakEntity<ShellView>) -> ClickHandler {
     Rc::new(move |_event, window, cx| {
@@ -3436,9 +3559,10 @@ mod tests {
 
     use super::{
         fallback_route_for, read_session_board_snapshot, sidebar_content_opacity, start_route_for,
-        MotionGenerations, ShellRoute, SidebarRouteWidth,
+        MotionGenerations, ShellRoute, SidebarRouteWidth, SESSION_BOARD_MAX_ENTRIES,
     };
     use crate::plugins::pages::PluginSummary;
+    use crate::shell::pages::board_status_counts;
     use crate::theme_bridge::ShellPalette;
 
     fn plugin_summary(id: &str, order: i32) -> PluginSummary {
@@ -4248,6 +4372,71 @@ mod tests {
         let hidden: std::collections::HashSet<String> = ["s-1".to_string()].into_iter().collect();
         let filtered = read_session_board_snapshot(dir.path(), &live, &hidden);
         assert!(filtered.sessions.is_empty(), "待删会话不得出现在总览看板");
+        Ok(())
+    }
+
+    #[test]
+    fn session_board_snapshot_caps_at_fifty_and_counts_match_snapshot(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use agents_db::SessionStatus;
+
+        let dir = tempfile::TempDir::new()?;
+        let workbench_dir = dir.path().join("workbench");
+        std::fs::create_dir_all(&workbench_dir)?;
+        let db = agents_db::Db::open(&workbench_dir.join("workbench.db"))?;
+        db.migrate()?;
+        let mut workspace = agents_db::Workspace::new("melody", "/tmp/melody");
+        workspace.id = "ws-1".to_string();
+        agents_db::WorkspaceRepo::new(db.clone()).insert(&workspace)?;
+        let statuses = [
+            SessionStatus::Running,
+            SessionStatus::WaitingApproval,
+            SessionStatus::Idle,
+            SessionStatus::Error,
+        ];
+        let session_repo = agents_db::SessionRepo::new(db);
+        let total = SESSION_BOARD_MAX_ENTRIES + 5;
+        for index in 0..total {
+            let mut session =
+                agents_db::Session::new("ws-1", "claude-code", format!("会话 {index}"));
+            session.id = format!("s-{index:03}");
+            session.status = statuses[index % statuses.len()];
+            session.created_at = 10_000 + index as i64;
+            session.updated_at = 1_000_000 + index as i64;
+            session_repo.insert(&session)?;
+        }
+
+        let empty = std::collections::HashSet::new();
+        let snapshot =
+            read_session_board_snapshot(dir.path(), &std::collections::HashMap::new(), &empty);
+        assert!(snapshot.error.is_none());
+        assert_eq!(
+            snapshot.sessions.len(),
+            SESSION_BOARD_MAX_ENTRIES,
+            "看板快照截断到上限 50 条"
+        );
+        assert!(snapshot.truncated, "数据库里有更多会话时必须如实标记截断");
+        assert_eq!(snapshot.sessions[0].session_id, "s-054");
+        assert_eq!(
+            snapshot.sessions[0].created_at, 10_054,
+            "创建时间随快照保留"
+        );
+        assert!(snapshot
+            .sessions
+            .windows(2)
+            .all(|pair| pair[0].updated_at >= pair[1].updated_at));
+
+        let counts = board_status_counts(&snapshot.sessions);
+        assert_eq!(counts.total, SESSION_BOARD_MAX_ENTRIES, "计数基于快照条目");
+        assert_eq!(
+            counts.running + counts.waiting_approval + counts.idle + counts.error,
+            counts.total,
+            "各状态计数之和等于快照总数"
+        );
+        assert_eq!(counts.running, 12);
+        assert_eq!(counts.waiting_approval, 13);
+        assert_eq!(counts.idle, 13);
+        assert_eq!(counts.error, 12);
         Ok(())
     }
 }

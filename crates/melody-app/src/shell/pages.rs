@@ -17,7 +17,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Escape, Input, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     progress::ProgressCircle,
     switch::Switch,
@@ -32,7 +32,7 @@ use melody_core::routines::{
     RoutineScheduleKind,
 };
 
-use crate::motion::{animated_enter, transition_id};
+use crate::motion::{animated_enter, animated_enter_flow, transition_id};
 use crate::shell::artifacts_preview::{self, ArtifactPreview, PreviewContent};
 use crate::shell::ClickHandler;
 use crate::theme_bridge::ShellPalette;
@@ -53,7 +53,7 @@ pub struct OverviewData {
 }
 
 /// 会话看板最多展示的会话数。
-pub const SESSION_BOARD_MAX_ENTRIES: usize = 20;
+pub const SESSION_BOARD_MAX_ENTRIES: usize = 50;
 
 /// 会话看板的一行：跨工作区的真实会话。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +70,8 @@ pub struct BoardSession {
     pub agent_id: String,
     /// 实时状态（优先取工作台内存里的实时状态，缺省回落到落库状态）。
     pub status: SessionStatus,
+    /// 创建时间（Unix 毫秒）。
+    pub created_at: i64,
     /// 最后活动时间（Unix 毫秒）。
     pub updated_at: i64,
 }
@@ -133,6 +135,7 @@ pub fn map_session_board(
                     .get(&session.id)
                     .copied()
                     .unwrap_or(session.status),
+                created_at: session.created_at,
                 updated_at: session.updated_at,
             }
         })
@@ -145,6 +148,253 @@ pub fn map_session_board(
     });
     entries.truncate(cap);
     entries
+}
+
+/// 会话看板的排序方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoardSort {
+    /// 最近活动时间倒序（默认）。
+    #[default]
+    Recent,
+    /// 创建时间倒序。
+    Created,
+    /// 标题升序（忽略大小写）。
+    Title,
+}
+
+impl BoardSort {
+    /// 全部排序方式（下拉菜单按此顺序展示）。
+    pub const ALL: [BoardSort; 3] = [Self::Recent, Self::Created, Self::Title];
+
+    /// 中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "最近活动",
+            Self::Created => "创建时间",
+            Self::Title => "标题",
+        }
+    }
+
+    /// 稳定的元素 id 片段。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::Created => "created",
+            Self::Title => "title",
+        }
+    }
+}
+
+/// 会话看板的状态筛选。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoardStatusFilter {
+    /// 不按状态过滤。
+    #[default]
+    All,
+    /// 运行中。
+    Running,
+    /// 等待审批。
+    WaitingApproval,
+    /// 空闲。
+    Idle,
+    /// 错误。
+    Error,
+}
+
+impl BoardStatusFilter {
+    /// 全部筛选选项（状态筛选条按此顺序展示）。
+    pub const ALL: [BoardStatusFilter; 5] = [
+        Self::All,
+        Self::Running,
+        Self::WaitingApproval,
+        Self::Idle,
+        Self::Error,
+    ];
+
+    /// 中文标签（与任务卡的筛选条文案一致）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Running => "运行中",
+            Self::WaitingApproval => "等待审批",
+            Self::Idle => "空闲",
+            Self::Error => "错误",
+        }
+    }
+
+    /// 稳定的元素 id 片段。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Running => "running",
+            Self::WaitingApproval => "waiting",
+            Self::Idle => "idle",
+            Self::Error => "error",
+        }
+    }
+
+    /// 会话状态是否落在该筛选内。
+    pub fn matches(self, status: SessionStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => status == SessionStatus::Running,
+            Self::WaitingApproval => status == SessionStatus::WaitingApproval,
+            Self::Idle => status == SessionStatus::Idle,
+            Self::Error => status == SessionStatus::Error,
+        }
+    }
+}
+
+/// 看板快照里的真实状态计数（用于筛选条徽标）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoardStatusCounts {
+    /// 全部会话数。
+    pub total: usize,
+    /// 运行中。
+    pub running: usize,
+    /// 等待审批。
+    pub waiting_approval: usize,
+    /// 空闲。
+    pub idle: usize,
+    /// 错误。
+    pub error: usize,
+}
+
+impl BoardStatusCounts {
+    /// 指定筛选对应的数量。
+    pub fn count(&self, filter: BoardStatusFilter) -> usize {
+        match filter {
+            BoardStatusFilter::All => self.total,
+            BoardStatusFilter::Running => self.running,
+            BoardStatusFilter::WaitingApproval => self.waiting_approval,
+            BoardStatusFilter::Idle => self.idle,
+            BoardStatusFilter::Error => self.error,
+        }
+    }
+}
+
+/// 统计看板快照里每个状态的会话数（基于完整快照，不受当前筛选影响）。
+pub fn board_status_counts(sessions: &[BoardSession]) -> BoardStatusCounts {
+    let mut counts = BoardStatusCounts {
+        total: sessions.len(),
+        ..BoardStatusCounts::default()
+    };
+    for entry in sessions {
+        match entry.status {
+            SessionStatus::Running => counts.running += 1,
+            SessionStatus::WaitingApproval => counts.waiting_approval += 1,
+            SessionStatus::Idle => counts.idle += 1,
+            SessionStatus::Error => counts.error += 1,
+        }
+    }
+    counts
+}
+
+/// 会话看板当前的搜索 / 筛选 / 排序条件。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardViewState {
+    /// 搜索词（匹配标题、工作区名或 Agent id，忽略大小写）。
+    pub query: String,
+    /// 状态筛选。
+    pub status: BoardStatusFilter,
+    /// 排序方式。
+    pub sort: BoardSort,
+    /// 工作区筛选（`None` 表示全部工作区）。
+    pub workspace_id: Option<String>,
+}
+
+impl BoardViewState {
+    /// 是否处于默认视图（无搜索词、全部状态、全部工作区、最近活动排序）。
+    pub fn is_default(&self) -> bool {
+        self.query.trim().is_empty()
+            && self.status == BoardStatusFilter::All
+            && self.sort == BoardSort::Recent
+            && self.workspace_id.is_none()
+    }
+
+    /// 是否有过滤条件（不含排序）命中当前视图。
+    pub fn has_active_filters(&self) -> bool {
+        !self.query.trim().is_empty()
+            || self.status != BoardStatusFilter::All
+            || self.workspace_id.is_some()
+    }
+
+    /// 过滤 / 排序切换的动效键（不含搜索词，避免每次键入都重播入场）。
+    pub fn motion_key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.status.key(),
+            self.sort.key(),
+            self.workspace_id.as_deref().unwrap_or("all")
+        )
+    }
+}
+
+/// 看板条目是否匹配搜索词（标题 / 工作区名 / Agent id，忽略大小写与首尾空白）。
+pub fn board_session_matches_query(entry: &BoardSession, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    entry.title.to_lowercase().contains(&needle)
+        || entry.workspace_name.to_lowercase().contains(&needle)
+        || entry.agent_id.to_lowercase().contains(&needle)
+}
+
+/// 按搜索词、状态与工作区过滤并排序看板条目。
+///
+/// 排序只在过滤结果内进行；同值用会话 id 倒序兜底，保证顺序稳定。
+pub fn filter_board_sessions<'a>(
+    sessions: &'a [BoardSession],
+    view: &BoardViewState,
+) -> Vec<&'a BoardSession> {
+    let mut entries: Vec<&BoardSession> = sessions
+        .iter()
+        .filter(|entry| view.status.matches(entry.status))
+        .filter(|entry| {
+            view.workspace_id
+                .as_deref()
+                .is_none_or(|workspace_id| entry.workspace_id == workspace_id)
+        })
+        .filter(|entry| board_session_matches_query(entry, &view.query))
+        .collect();
+    entries.sort_by(|left, right| match view.sort {
+        BoardSort::Recent => right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| right.session_id.cmp(&left.session_id)),
+        BoardSort::Created => right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| right.session_id.cmp(&left.session_id)),
+        BoardSort::Title => left
+            .title
+            .to_lowercase()
+            .cmp(&right.title.to_lowercase())
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| right.session_id.cmp(&left.session_id)),
+    });
+    entries
+}
+
+/// 从看板快照里提取去重后的工作区选项 `(workspace_id, workspace_name)`，按名称排序。
+pub fn board_workspace_options(sessions: &[BoardSession]) -> Vec<(String, String)> {
+    let mut options: Vec<(String, String)> = Vec::new();
+    for entry in sessions {
+        if !options
+            .iter()
+            .any(|(workspace_id, _)| workspace_id == &entry.workspace_id)
+        {
+            options.push((entry.workspace_id.clone(), entry.workspace_name.clone()));
+        }
+    }
+    options.sort_by(|left, right| {
+        left.1
+            .to_lowercase()
+            .cmp(&right.1.to_lowercase())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    options
 }
 
 /// 榜单最多展示的条目数。
@@ -664,6 +914,16 @@ fn empty_state(
 /// 会话看板点击「切换 / 继续」的回调（额外携带工作区 id 与会话 id）。
 pub type BoardResumeHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String, String)>;
 
+/// 会话看板状态筛选切换回调。
+pub type BoardStatusFilterHandler =
+    Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, BoardStatusFilter)>;
+
+/// 会话看板排序选择回调。
+pub type BoardSortHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, BoardSort)>;
+
+/// 会话看板工作区筛选回调（`None` 表示全部工作区）。
+pub type BoardWorkspaceHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, Option<String>)>;
+
 /// 总览页（总览）：把宿主真实持有的工作台与扩展状态汇成一屏。
 #[derive(IntoElement)]
 pub struct OverviewPage {
@@ -673,6 +933,18 @@ pub struct OverviewPage {
     pub on_refresh_board: ClickHandler,
     /// 在工作台切换并继续某个会话。
     pub on_resume_session: BoardResumeHandler,
+    /// 看板搜索框（实体由壳层持有，跨重绘保留输入）。
+    pub board_search: Entity<InputState>,
+    /// 看板当前的搜索 / 筛选 / 排序条件。
+    pub board_view: BoardViewState,
+    /// 切换状态筛选。
+    pub on_board_status_filter: BoardStatusFilterHandler,
+    /// 切换排序方式。
+    pub on_board_sort: BoardSortHandler,
+    /// 切换工作区筛选。
+    pub on_board_workspace: BoardWorkspaceHandler,
+    /// 清除全部筛选条件。
+    pub on_board_clear_filters: ClickHandler,
     pub palette: ShellPalette,
     pub motion_enabled: bool,
 }
@@ -745,11 +1017,18 @@ impl RenderOnce for OverviewPage {
             );
         let board = session_board_section(
             &self.data.board,
+            &self.board_search,
+            &self.board_view,
             &self.actions,
             &self.on_refresh_board,
             &self.on_resume_session,
+            &self.on_board_status_filter,
+            &self.on_board_sort,
+            &self.on_board_workspace,
+            &self.on_board_clear_filters,
             &palette,
             selection,
+            self.motion_enabled,
             cx,
         );
         page_frame(
@@ -772,13 +1051,24 @@ impl RenderOnce for OverviewPage {
 }
 
 /// 会话看板区块：跨工作区列出真实会话、实时状态、工作区与最近活动时间。
+///
+/// 支持按标题 / 工作区 / Agent 搜索、按真实状态计数筛选、按最近活动 / 创建时间 / 标题
+/// 排序，以及按工作区筛选。搜索与筛选只作用于已读取的快照，截断时如实说明。
+#[allow(clippy::too_many_arguments)]
 fn session_board_section(
     board: &SessionBoardData,
+    board_search: &Entity<InputState>,
+    view: &BoardViewState,
     actions: &PageActions,
     on_refresh: &ClickHandler,
     on_resume: &BoardResumeHandler,
+    on_status_filter: &BoardStatusFilterHandler,
+    on_sort: &BoardSortHandler,
+    on_workspace: &BoardWorkspaceHandler,
+    on_clear_filters: &ClickHandler,
     palette: &ShellPalette,
     selection: Hsla,
+    motion_enabled: bool,
     cx: &App,
 ) -> AnyElement {
     let on_refresh = on_refresh.clone();
@@ -790,10 +1080,15 @@ fn session_board_section(
         .tooltip("重新读取工作台会话与实时状态")
         .on_click(move |event, window, cx| on_refresh(event, window, cx));
 
-    let badge = if board.error.is_some() || board.sessions.is_empty() {
+    let counts = board_status_counts(&board.sessions);
+    let filtered = filter_board_sessions(&board.sessions, view);
+    let has_sessions = board.error.is_none() && !board.sessions.is_empty();
+    let badge = if !has_sessions {
         None
+    } else if view.has_active_filters() {
+        Some(format!("{} / {} 个会话", filtered.len(), counts.total))
     } else {
-        Some(format!("{} 个会话", board.sessions.len()))
+        Some(format!("{} 个会话", counts.total))
     };
 
     let mut section = v_flex().w_full().gap(px(10.)).child(
@@ -834,7 +1129,10 @@ fn session_board_section(
                         .child(error.to_string()),
                 ),
         );
-    } else if board.sessions.is_empty() {
+        return section.into_any_element();
+    }
+
+    if board.sessions.is_empty() {
         let on_new = actions.on_new_session.clone();
         section = section.child(
             v_flex()
@@ -870,6 +1168,161 @@ fn session_board_section(
                         .on_click(move |event, window, cx| on_new(event, window, cx)),
                 ),
         );
+        return section.into_any_element();
+    }
+
+    let escape_search = board_search.clone();
+    let search = div()
+        .flex_1()
+        .min_w(px(200.))
+        .on_action(move |_: &Escape, window, cx| {
+            escape_search.update(cx, |input, cx| input.clean(window, cx));
+        })
+        .child(
+            Input::new(board_search)
+                .small()
+                .cleanable(true)
+                .prefix(Icon::new(IconName::Search).size_4()),
+        );
+
+    let current_sort = view.sort;
+    let on_select_sort = on_sort.clone();
+    let sort_button = Button::new("kettu-board-sort")
+        .ghost()
+        .small()
+        .label(format!("排序：{}", current_sort.label()))
+        .icon(Icon::new(IconName::ArrowUpDown).size_4())
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            BoardSort::ALL.iter().fold(menu, |menu, choice| {
+                let on_select = on_select_sort.clone();
+                let sort = *choice;
+                menu.item(
+                    PopupMenuItem::new(sort.label())
+                        .checked(sort == current_sort)
+                        .on_click(move |event, window, cx| {
+                            on_select(event, window, cx, sort);
+                        }),
+                )
+            })
+        });
+
+    let workspace_options = board_workspace_options(&board.sessions);
+    let current_workspace = view.workspace_id.clone();
+    let workspace_label = match current_workspace.as_deref() {
+        None => "全部".to_string(),
+        Some(id) => workspace_options
+            .iter()
+            .find(|(candidate, _)| candidate == id)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| id.to_string()),
+    };
+    let on_select_workspace = on_workspace.clone();
+    let current_workspace_for_menu = current_workspace.clone();
+    let workspace_button = Button::new("kettu-board-workspace")
+        .ghost()
+        .small()
+        .label(format!("工作区：{workspace_label}"))
+        .icon(Icon::new(IconName::FolderGit2).size_4())
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            let on_select_all = on_select_workspace.clone();
+            let menu = menu.item(
+                PopupMenuItem::new("全部工作区")
+                    .checked(current_workspace_for_menu.is_none())
+                    .on_click(move |event, window, cx| {
+                        on_select_all(event, window, cx, None);
+                    }),
+            );
+            workspace_options
+                .iter()
+                .fold(menu, |menu, (workspace_id, name)| {
+                    let on_select = on_select_workspace.clone();
+                    let selected =
+                        current_workspace_for_menu.as_deref() == Some(workspace_id.as_str());
+                    let target = workspace_id.clone();
+                    let label = name.clone();
+                    menu.item(PopupMenuItem::new(label).checked(selected).on_click(
+                        move |event, window, cx| {
+                            on_select(event, window, cx, Some(target.clone()));
+                        },
+                    ))
+                })
+        });
+
+    let on_clear = on_clear_filters.clone();
+    let clear_button = Button::new("kettu-board-clear-filters")
+        .ghost()
+        .small()
+        .label("清除筛选")
+        .icon(Icon::new(IconName::X).size_4())
+        .disabled(view.is_default())
+        .on_click(move |event, window, cx| on_clear(event, window, cx));
+
+    let toolbar = h_flex()
+        .w_full()
+        .items_center()
+        .gap(px(8.))
+        .child(search)
+        .child(sort_button)
+        .child(workspace_button)
+        .child(clear_button);
+
+    let mut chips = h_flex().w_full().flex_wrap().items_center().gap(px(6.));
+    for filter in BoardStatusFilter::ALL {
+        let on_select = on_status_filter.clone();
+        let active = view.status == filter;
+        chips = chips.child(
+            Button::new(ElementId::Name(SharedString::from(format!(
+                "kettu-board-status-{}",
+                filter.key()
+            ))))
+            .small()
+            .when(active, |button| button.primary())
+            .when(!active, |button| button.ghost())
+            .label(format!("{} {}", filter.label(), counts.count(filter)))
+            .on_click(move |event, window, cx| on_select(event, window, cx, filter)),
+        );
+    }
+
+    let mut content = v_flex().w_full().gap(px(10.)).child(toolbar).child(chips);
+
+    if filtered.is_empty() {
+        let on_clear = on_clear_filters.clone();
+        content = content.child(
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .p(px(22.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(palette.muted_text.alpha(0.14))
+                .child(
+                    Icon::new(IconName::ListFilter)
+                        .size_6()
+                        .text_color(palette.muted_text),
+                )
+                .child(div().text_sm().font_semibold().child("没有匹配的会话"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted_text)
+                        .text_center()
+                        .max_w(px(380.))
+                        .child(
+                            "当前搜索词、状态或工作区筛选下没有会话；可以调整条件或清除筛选查看全部会话。",
+                        ),
+                )
+                .child(
+                    Button::new("kettu-board-empty-clear-filters")
+                        .primary()
+                        .small()
+                        .label("清除筛选")
+                        .icon(Icon::new(IconName::X).size_4())
+                        .on_click(move |event, window, cx| on_clear(event, window, cx)),
+                ),
+        );
     } else {
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
@@ -879,7 +1332,7 @@ fn session_board_section(
             .rounded(px(10.))
             .border_1()
             .border_color(palette.muted_text.alpha(0.14));
-        for entry in &board.sessions {
+        for entry in &filtered {
             let on_resume = on_resume.clone();
             let workspace_id = entry.workspace_id.clone();
             let session_id = entry.session_id.clone();
@@ -951,25 +1404,33 @@ fn session_board_section(
                     ),
             );
         }
-        section = section.child(list).child(
-            div()
-                .text_xs()
-                .text_color(palette.muted_text)
-                .child("点击任意会话可在工作台切换并继续；状态来自工作台实时运行态。"),
-        );
-        if board.truncated {
-            section = section.child(
+        content = content
+            .child(animated_enter_flow(
+                transition_id("kettu-board-list", &view.motion_key(), 0),
+                motion_enabled,
+                list.into_any_element(),
+            ))
+            .child(
                 div()
                     .text_xs()
                     .text_color(palette.muted_text)
-                    .child(format!(
-                        "按最近活动倒序，最多展示 {} 条；更多会话请到工作台查看。",
-                        SESSION_BOARD_MAX_ENTRIES
-                    )),
+                    .child("点击任意会话可在工作台切换并继续；状态来自工作台实时运行态。"),
             );
-        }
     }
-    section.into_any_element()
+
+    if board.truncated {
+        content = content.child(
+            div()
+                .text_xs()
+                .text_color(palette.muted_text)
+                .child(format!(
+                    "看板最多读取 {} 条会话（按最近活动取前 {} 条）；搜索、筛选与排序只作用于已读取的会话，更多会话请到工作台查看。",
+                    SESSION_BOARD_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES
+                )),
+        );
+    }
+
+    section.child(content).into_any_element()
 }
 
 /// 产物页最多展示的最近修改文件数。
@@ -2840,11 +3301,13 @@ mod tests {
     use agents_db::{day_start_ms, Db, TokenUsage, TokenUsageRepo, DAY_MS};
 
     use super::{
-        budget_level, budget_percent, budget_percent_label, budget_ring_value, budget_summary_text,
-        format_bytes, format_relative_time, format_tokens, format_usage_badge, load_usage_snapshot,
-        map_artifact_entries, map_daily_buckets, map_session_board, month_start_ms,
-        parse_monthly_budget_input, scan_workspace_artifacts, session_status_label,
-        short_day_label, ArtifactEntry, BoardSession, BudgetLevel, OverviewData, SessionBoardData,
+        board_session_matches_query, board_status_counts, board_workspace_options, budget_level,
+        budget_percent, budget_percent_label, budget_ring_value, budget_summary_text,
+        filter_board_sessions, format_bytes, format_relative_time, format_tokens,
+        format_usage_badge, load_usage_snapshot, map_artifact_entries, map_daily_buckets,
+        map_session_board, month_start_ms, parse_monthly_budget_input, scan_workspace_artifacts,
+        session_status_label, short_day_label, ArtifactEntry, BoardSession, BoardSort,
+        BoardStatusFilter, BoardViewState, BudgetLevel, OverviewData, SessionBoardData,
         TokenTotals, UsageDay, SESSION_BOARD_MAX_ENTRIES, USAGE_DAILY_DAYS,
     };
 
@@ -2981,10 +3444,345 @@ mod tests {
             title: "会话".to_string(),
             agent_id: "claude-code".to_string(),
             status: agents_db::SessionStatus::Idle,
+            created_at: 7,
             updated_at: 42,
         };
         assert_eq!(entry.workspace_name, "melody");
+        assert_eq!(entry.created_at, 7);
         assert_eq!(entry.updated_at, 42);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn board_row(
+        id: &str,
+        workspace_id: &str,
+        workspace_name: &str,
+        title: &str,
+        agent_id: &str,
+        status: agents_db::SessionStatus,
+        created_at: i64,
+        updated_at: i64,
+    ) -> BoardSession {
+        BoardSession {
+            workspace_id: workspace_id.to_string(),
+            workspace_name: workspace_name.to_string(),
+            session_id: id.to_string(),
+            title: title.to_string(),
+            agent_id: agent_id.to_string(),
+            status,
+            created_at,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn board_status_counts_match_snapshot_statuses() {
+        use agents_db::SessionStatus;
+
+        let rows = vec![
+            board_row(
+                "s-1",
+                "ws-a",
+                "melody",
+                "甲",
+                "claude-code",
+                SessionStatus::Running,
+                1,
+                10,
+            ),
+            board_row(
+                "s-2",
+                "ws-a",
+                "melody",
+                "乙",
+                "codex",
+                SessionStatus::WaitingApproval,
+                2,
+                20,
+            ),
+            board_row(
+                "s-3",
+                "ws-b",
+                "kettu",
+                "丙",
+                "claude-code",
+                SessionStatus::Idle,
+                3,
+                30,
+            ),
+            board_row(
+                "s-4",
+                "ws-b",
+                "kettu",
+                "丁",
+                "codex",
+                SessionStatus::Error,
+                4,
+                40,
+            ),
+            board_row(
+                "s-5",
+                "ws-b",
+                "kettu",
+                "戊",
+                "codex",
+                SessionStatus::Idle,
+                5,
+                50,
+            ),
+        ];
+        let counts = board_status_counts(&rows);
+        assert_eq!(counts.total, 5);
+        assert_eq!(counts.running, 1);
+        assert_eq!(counts.waiting_approval, 1);
+        assert_eq!(counts.idle, 2);
+        assert_eq!(counts.error, 1);
+        for filter in BoardStatusFilter::ALL {
+            let expected = match filter {
+                BoardStatusFilter::All => 5,
+                BoardStatusFilter::Running => 1,
+                BoardStatusFilter::WaitingApproval => 1,
+                BoardStatusFilter::Idle => 2,
+                BoardStatusFilter::Error => 1,
+            };
+            assert_eq!(counts.count(filter), expected, "{filter:?}");
+        }
+        assert_eq!(board_status_counts(&[]), Default::default());
+    }
+
+    #[test]
+    fn board_filter_matches_title_workspace_and_agent_case_insensitively() {
+        use agents_db::SessionStatus;
+
+        let rows = vec![
+            board_row(
+                "s-1",
+                "ws-a",
+                "Melody",
+                "Fix LOGIN crash",
+                "Claude-Code",
+                SessionStatus::Running,
+                1,
+                30,
+            ),
+            board_row(
+                "s-2",
+                "ws-b",
+                "kettu",
+                "重构看板",
+                "codex",
+                SessionStatus::Idle,
+                2,
+                20,
+            ),
+        ];
+        assert!(board_session_matches_query(&rows[0], "  login "));
+        assert!(board_session_matches_query(&rows[0], "MELODY"));
+        assert!(board_session_matches_query(&rows[0], "claude"));
+        assert!(board_session_matches_query(&rows[1], "看板"));
+        assert!(!board_session_matches_query(&rows[1], "login"));
+        assert!(
+            board_session_matches_query(&rows[0], "   "),
+            "空搜索词匹配全部"
+        );
+
+        let view = BoardViewState {
+            query: "CLAUDE".to_string(),
+            ..BoardViewState::default()
+        };
+        let shown = filter_board_sessions(&rows, &view);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].session_id, "s-1");
+    }
+
+    #[test]
+    fn board_filter_applies_status_and_workspace_with_real_counts() {
+        use agents_db::SessionStatus;
+
+        let rows = vec![
+            board_row(
+                "s-1",
+                "ws-a",
+                "melody",
+                "甲",
+                "claude-code",
+                SessionStatus::Running,
+                1,
+                30,
+            ),
+            board_row(
+                "s-2",
+                "ws-a",
+                "melody",
+                "乙",
+                "codex",
+                SessionStatus::Idle,
+                2,
+                20,
+            ),
+            board_row(
+                "s-3",
+                "ws-b",
+                "kettu",
+                "丙",
+                "codex",
+                SessionStatus::Idle,
+                3,
+                10,
+            ),
+        ];
+        let running = BoardViewState {
+            status: BoardStatusFilter::Running,
+            ..BoardViewState::default()
+        };
+        let shown = filter_board_sessions(&rows, &running);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].session_id, "s-1");
+
+        let workspace = BoardViewState {
+            workspace_id: Some("ws-a".to_string()),
+            ..BoardViewState::default()
+        };
+        let shown = filter_board_sessions(&rows, &workspace);
+        let ids: Vec<&str> = shown
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-1", "s-2"]);
+
+        let combined = BoardViewState {
+            status: BoardStatusFilter::Idle,
+            workspace_id: Some("ws-a".to_string()),
+            sort: BoardSort::Title,
+            query: "乙".to_string(),
+        };
+        let shown = filter_board_sessions(&rows, &combined);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].session_id, "s-2");
+
+        let none = BoardViewState {
+            status: BoardStatusFilter::Error,
+            ..BoardViewState::default()
+        };
+        assert!(filter_board_sessions(&rows, &none).is_empty());
+        assert!(combined.has_active_filters());
+        assert!(!BoardViewState::default().has_active_filters());
+        assert!(BoardViewState::default().is_default());
+        assert!(!combined.is_default());
+    }
+
+    #[test]
+    fn board_sort_orders_by_recent_created_and_title() {
+        use agents_db::SessionStatus;
+
+        let rows = vec![
+            board_row(
+                "s-b",
+                "ws-b",
+                "kettu",
+                "beta",
+                "codex",
+                SessionStatus::Idle,
+                30,
+                10,
+            ),
+            board_row(
+                "s-a",
+                "ws-a",
+                "melody",
+                "Alpha",
+                "claude-code",
+                SessionStatus::Running,
+                10,
+                30,
+            ),
+            board_row(
+                "s-c",
+                "ws-a",
+                "melody",
+                "gamma",
+                "codex",
+                SessionStatus::Idle,
+                20,
+                20,
+            ),
+        ];
+        let ids_for = |sort: BoardSort| -> Vec<&'static str> {
+            let view = BoardViewState {
+                sort,
+                ..BoardViewState::default()
+            };
+            filter_board_sessions(&rows, &view)
+                .iter()
+                .map(|entry| match entry.session_id.as_str() {
+                    "s-a" => "s-a",
+                    "s-b" => "s-b",
+                    "s-c" => "s-c",
+                    other => panic!("unexpected id {other}"),
+                })
+                .collect()
+        };
+        assert_eq!(ids_for(BoardSort::Recent), vec!["s-a", "s-c", "s-b"]);
+        assert_eq!(ids_for(BoardSort::Created), vec!["s-b", "s-c", "s-a"]);
+        assert_eq!(
+            ids_for(BoardSort::Title),
+            vec!["s-a", "s-b", "s-c"],
+            "标题排序忽略大小写"
+        );
+        assert_eq!(BoardSort::ALL.len(), 3);
+        assert_eq!(BoardSort::Recent.label(), "最近活动");
+        assert_eq!(BoardSort::Created.label(), "创建时间");
+        assert_eq!(BoardSort::Title.label(), "标题");
+        assert_eq!(BoardStatusFilter::ALL.len(), 5);
+        assert_eq!(BoardStatusFilter::Error.label(), "错误");
+        assert_eq!(BoardStatusFilter::WaitingApproval.label(), "等待审批");
+    }
+
+    #[test]
+    fn board_workspace_options_dedupe_and_sort_by_name() {
+        use agents_db::SessionStatus;
+
+        let rows = vec![
+            board_row(
+                "s-1",
+                "ws-b",
+                "zeta",
+                "甲",
+                "codex",
+                SessionStatus::Idle,
+                1,
+                1,
+            ),
+            board_row(
+                "s-2",
+                "ws-a",
+                "Alpha",
+                "乙",
+                "codex",
+                SessionStatus::Idle,
+                1,
+                1,
+            ),
+            board_row(
+                "s-3",
+                "ws-b",
+                "zeta",
+                "丙",
+                "codex",
+                SessionStatus::Idle,
+                1,
+                1,
+            ),
+        ];
+        let options = board_workspace_options(&rows);
+        assert_eq!(
+            options,
+            vec![
+                ("ws-a".to_string(), "Alpha".to_string()),
+                ("ws-b".to_string(), "zeta".to_string()),
+            ]
+        );
+        assert!(board_workspace_options(&[]).is_empty());
     }
 
     #[test]
