@@ -6,6 +6,8 @@ mod ascii_wordmark;
 mod attachments;
 mod chat;
 mod context_panel;
+mod export;
+mod find;
 mod handoff;
 mod home;
 mod home_composer;

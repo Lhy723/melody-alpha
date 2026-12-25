@@ -17,6 +17,7 @@ use std::{
 };
 
 use agents_db::{Delegation, Session, SessionStatus};
+use gpui::{StyledText, TextRun};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     box_shadow,
@@ -49,6 +50,8 @@ use melody_pty::PtySession;
 use super::attachments::{self, AttachedImage};
 use super::chat::{Block, ChatDefaults, ChatState};
 use super::context_panel::ContextPanel;
+use super::export;
+use super::find::{self, FindDirection, FindField, FindOverlay, FindResults};
 use super::handoff::{self, ForkPoint, HandoffLine};
 use super::home::{HomeState, OptionChip};
 use super::import::ImportState;
@@ -323,6 +326,19 @@ pub(crate) struct WorkbenchView {
     /// 斜杠命令浮层里按下的 Enter：等下一次渲染拿到窗口再替换输入框内容。
     pub(super) pending_slash_accept: bool,
     _composer_subscription: Subscription,
+    /// 会话内查找条是否打开（关闭后渐出期间仍由 `find_presence` 挂载）。
+    pub(super) find_open: bool,
+    /// 查找输入框。
+    pub(super) find_input: Entity<InputState>,
+    _find_subscription: Subscription,
+    /// 当前查询的实时命中（从对话流正文重算，不落库）。
+    pub(super) find_results: FindResults,
+    /// 当前激活命中的全局下标（`find_results.matches` 下标）。
+    pub(super) find_cursor: Option<usize>,
+    /// 查找条显隐过渡（有限入场 / 退场动画，reduce_motion 瞬切）。
+    find_presence: crate::motion::PresenceTransition,
+    /// 上次计算命中的快照签名（会话、查询、块数、正文总字节），避免每帧重算。
+    find_signature: Option<(String, String, usize, usize)>,
     /// 右栏上下文面板状态。
     pub(super) context_panel: ContextPanel,
     /// 右栏是否展开（持久化在 `WorkbenchSettings`）。
@@ -470,6 +486,408 @@ impl WorkbenchView {
         self.on_composer_event(event, cx);
     }
 
+    /// 查找输入框事件：输入变化实时重算命中，Enter / Shift+Enter 步进。
+    fn on_find_input_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+        match event {
+            InputEvent::Change if self.find_open => {
+                self.sync_find_results(cx);
+                cx.notify();
+            }
+            InputEvent::PressEnter { shift, .. } if self.find_open => {
+                let direction = if *shift {
+                    FindDirection::Previous
+                } else {
+                    FindDirection::Next
+                };
+                self.step_find(direction, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// 工作台根级按键捕获（捕获阶段先于输入框，焦点在 Composer 或查找框都生效）：
+    /// `Cmd/Ctrl+F` 打开查找、`Cmd/Ctrl+G` / `Shift+Cmd/Ctrl+G` 步进、`Esc` 关闭。
+    fn on_workbench_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if key == "escape" && modifiers.number_of_modifiers() == 0 {
+            if self.find_open {
+                self.close_find(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key == "f" && modifiers.secondary(cx) && modifiers.number_of_modifiers() == 1 {
+            if self.open_find(window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key == "g"
+            && self.find_open
+            && modifiers.secondary(cx)
+            && (modifiers.number_of_modifiers() == 1
+                || (modifiers.shift && modifiers.number_of_modifiers() == 2))
+        {
+            let direction = if modifiers.shift {
+                FindDirection::Previous
+            } else {
+                FindDirection::Next
+            };
+            self.step_find(direction, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// 在对话路由上打开查找条；已打开时聚焦输入框并全选现有查询。
+    ///
+    /// 返回 `false` 表示当前不在对话路由（首页 / 没有活动会话）。
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active_session.is_none() || self.home_view_active() {
+            return false;
+        }
+        if !self.find_open {
+            // 清空输入后再置打开态：Change 回调此时不会触发重算。
+            self.find_input
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            self.find_open = true;
+            self.find_results = FindResults::default();
+            self.find_cursor = None;
+            self.find_signature = None;
+        }
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        self.find_presence
+            .set_open(true, Instant::now(), reduce_motion);
+        let handle = self.find_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        self.find_input
+            .update(cx, |state, cx| state.select_all(window, cx));
+        self.sync_find_results(cx);
+        cx.notify();
+        true
+    }
+
+    /// 关闭查找条：清空查询与命中，焦点还给 Composer。
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        self.reset_find_state(cx);
+        self.find_input
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        let composer = self.composer.read(cx).focus_handle(cx);
+        window.focus(&composer, cx);
+        cx.notify();
+    }
+
+    /// 立刻收起查找状态（会话切换 / 回到首页时用，不需要窗口）。
+    fn reset_find_state(&mut self, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        self.find_open = false;
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        self.find_presence
+            .set_open(false, Instant::now(), reduce_motion);
+        self.find_results = FindResults::default();
+        self.find_cursor = None;
+        self.find_signature = None;
+    }
+
+    /// 根据当前查询与对话流重算命中；会话 / 查询 / 正文变化时才重算。
+    fn sync_find_results(&mut self, cx: &mut Context<Self>) {
+        if !self.find_open {
+            if !self.find_results.is_empty()
+                || self.find_cursor.is_some()
+                || self.find_signature.is_some()
+            {
+                self.find_results = FindResults::default();
+                self.find_cursor = None;
+                self.find_signature = None;
+            }
+            return;
+        }
+        let Some(session_id) = self.active_session.clone() else {
+            self.find_results = FindResults::default();
+            self.find_cursor = None;
+            self.find_signature = None;
+            return;
+        };
+        let query = self.find_input.read(cx).value().trim().to_string();
+        let (block_count, text_bytes) = self
+            .chats
+            .get(&session_id)
+            .map(|chat| {
+                let bytes = chat
+                    .blocks
+                    .iter()
+                    .map(|block| match block {
+                        Block::User { text, .. } => text.len(),
+                        Block::Assistant(assistant) => assistant.text.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                (chat.blocks.len(), bytes)
+            })
+            .unwrap_or((0, 0));
+        let signature = (session_id.clone(), query.clone(), block_count, text_bytes);
+        if self.find_signature.as_ref() == Some(&signature) {
+            return;
+        }
+        let query_changed = self.find_results.query != query;
+        let blocks = self
+            .chats
+            .get(&session_id)
+            .map(|chat| chat.blocks.as_slice())
+            .unwrap_or(&[]);
+        let results = FindResults::compute(blocks, &query);
+        self.find_cursor = if results.is_empty() {
+            None
+        } else if query_changed {
+            Some(0)
+        } else {
+            Some(self.find_cursor.unwrap_or(0).min(results.total() - 1))
+        };
+        self.find_results = results;
+        self.find_signature = Some(signature);
+        if query_changed {
+            self.scroll_to_find_cursor();
+        }
+    }
+
+    /// 步进当前命中并把它所属的块滚进视野。
+    fn step_find(&mut self, direction: FindDirection, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        self.sync_find_results(cx);
+        let total = self.find_results.total();
+        self.find_cursor = find::step_cursor(total, self.find_cursor, direction);
+        self.scroll_to_find_cursor();
+        cx.notify();
+    }
+
+    /// 把当前命中所在的对话块滚进视野（并暂停自动贴底，避免下一帧被拉回底部）。
+    fn scroll_to_find_cursor(&mut self) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        let Some(block) = self.find_results.cursor_block(self.find_cursor) else {
+            return;
+        };
+        if let Some(chat) = self.chats.get_mut(&session_id) {
+            chat.stick = false;
+            chat.scroll.scroll_to_item(block);
+        }
+    }
+
+    /// 查找条：紧贴 Composer 上方，含查询输入、真实计数、上一项 / 下一项 / 关闭。
+    fn render_find_bar(
+        &self,
+        weak: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let now = Instant::now();
+        if !self.find_presence.is_mounted(now) {
+            return None;
+        }
+        if self.find_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let progress = self.find_presence.progress(now);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let surface = theme.muted;
+        let danger = theme.danger;
+        let count_text = if self.find_open {
+            self.find_results.count_label(self.find_cursor)
+        } else {
+            String::new()
+        };
+        let has_matches = self.find_open && !self.find_results.is_empty();
+        let count_color =
+            if !count_text.is_empty() && !has_matches && !self.find_results.query.is_empty() {
+                danger
+            } else {
+                muted
+            };
+
+        let prev = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-find-prev")
+                    .ghost()
+                    .xsmall()
+                    .disabled(!has_matches)
+                    .tooltip("上一项 Shift+Enter")
+                    .icon(Icon::new(IconName::ArrowUp).with_size(px(12.)))
+                    .on_click(move |_, _, cx| {
+                        let _ =
+                            weak.update(cx, |view, cx| view.step_find(FindDirection::Previous, cx));
+                    }),
+                "wb-find-prev",
+            )
+        };
+        let next = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-find-next")
+                    .ghost()
+                    .xsmall()
+                    .disabled(!has_matches)
+                    .tooltip("下一项 Enter")
+                    .icon(Icon::new(IconName::ArrowDown).with_size(px(12.)))
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.step_find(FindDirection::Next, cx));
+                    }),
+                "wb-find-next",
+            )
+        };
+        let close = {
+            let weak = weak.clone();
+            probe(
+                Button::new("wb-find-close")
+                    .ghost()
+                    .xsmall()
+                    .tooltip("关闭 Esc")
+                    .icon(Icon::new(IconName::X).with_size(px(12.)))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |view, cx| view.close_find(window, cx));
+                    }),
+                "wb-find-close",
+            )
+        };
+        let input = Input::new(&self.find_input)
+            .small()
+            .w_full()
+            .into_any_element();
+        let bar = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(18.))
+            .pb(px(6.))
+            .child(probe(
+                h_flex()
+                    .id("wb-find-bar")
+                    .w_full()
+                    .h(px(34.))
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border.alpha(0.8))
+                    .bg(surface.alpha(0.35))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .with_size(px(12.))
+                            .text_color(muted),
+                    )
+                    .child(div().flex_1().min_w_0().child(input))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(count_color)
+                            .child(count_text),
+                    )
+                    .child(prev)
+                    .child(next)
+                    .child(close),
+                "wb-find-bar",
+            ))
+            .into_any_element();
+        if progress >= 0.999 {
+            Some(bar)
+        } else {
+            Some(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .opacity(crate::motion::presence_opacity(progress))
+                    .relative()
+                    .top(px(4.0 * (1.0 - progress)))
+                    .child(bar)
+                    .into_any_element(),
+            )
+        }
+    }
+
+    /// 把一个会话导出成 Markdown 文件：读取真实存储历史 + 对话流实时块，
+    /// 写到 Downloads（回退配置目录 `exports/`），结果通过应用内 Toast 报告。
+    pub(super) fn export_session_markdown(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session_by_id(session_id).cloned() else {
+            export::notify_error(window, cx, "找不到要导出的会话");
+            return;
+        };
+        let config_root = self.app_state.read(cx).config_root();
+        let stored = match export::load_stored_messages(&config_root, &session.id) {
+            Ok(messages) => messages,
+            Err(error) => {
+                export::notify_error(window, cx, &error);
+                return;
+            }
+        };
+        let identity_model = if self.active_session.as_deref() == Some(session.id.as_str()) {
+            self.app_state.read(cx).workbench().composer_model.clone()
+        } else {
+            None
+        };
+        let model_id = session
+            .model
+            .clone()
+            .filter(|model| !model.trim().is_empty())
+            .or_else(|| identity_model.filter(|model| !model.trim().is_empty()));
+        let model = model_id.map(|id| {
+            self.options
+                .get(&session.id)
+                .and_then(|options| options.models.iter().find(|choice| choice.id == id))
+                .map(|choice| choice.name.clone())
+                .unwrap_or(id)
+        });
+        let agent = self
+            .agents
+            .iter()
+            .find(|agent| agent.id == session.agent_id)
+            .map(|agent| agent.name.clone())
+            .unwrap_or_else(|| session.agent_id.clone());
+        let project = self
+            .nodes
+            .iter()
+            .find(|node| node.workspace.id == session.workspace_id)
+            .map(|node| node.workspace.root_path.clone());
+        let blocks = self
+            .chats
+            .get(&session.id)
+            .map(|chat| chat.blocks.as_slice())
+            .unwrap_or(&[]);
+        let now = export::now_ms();
+        let markdown = export::conversation_markdown(
+            &export::ExportMeta {
+                title: &session.title,
+                agent: &agent,
+                model: model.as_deref(),
+                project: project.as_deref(),
+                exported_at_ms: now,
+            },
+            &stored,
+            blocks,
+        );
+        export::export_to_file(&config_root, &session.title, &markdown, now, window, cx);
+    }
+
     /// 当前空会话的首条消息走首页输入框，已有对话走贴底 Composer。
     pub(super) fn composer_state(&self, _cx: &App) -> Entity<TextareaState> {
         let home = self
@@ -550,6 +968,10 @@ impl WorkbenchView {
             cx.subscribe(&home_composer, |this, _, event: &InputEvent, cx| {
                 this.on_home_composer_event(event, cx);
             });
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("在对话中查找"));
+        let find_subscription = cx.subscribe(&find_input, |this, _, event: &InputEvent, cx| {
+            this.on_find_input_event(event, cx);
+        });
         let engine = Rc::new(RefCell::new(None));
         if store.is_some() {
             let mut engine_config =
@@ -685,6 +1107,16 @@ impl WorkbenchView {
             slash_suppressed: None,
             pending_slash_accept: false,
             _composer_subscription: composer_subscription,
+            find_open: false,
+            find_input,
+            _find_subscription: find_subscription,
+            find_results: FindResults::default(),
+            find_cursor: None,
+            find_presence: crate::motion::PresenceTransition::new(
+                false,
+                crate::motion::DURATION_STANDARD,
+            ),
+            find_signature: None,
             context_panel,
             context_panel_open: settings.context_panel_open,
             context_panel_drag_origin: None,
@@ -1001,6 +1433,7 @@ impl WorkbenchView {
         if self.pending_deletes.contains_key(session_id) {
             return;
         }
+        self.reset_find_state(cx);
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session_id.to_string());
         self.draft_session = None;
@@ -1136,6 +1569,7 @@ impl WorkbenchView {
     pub(super) fn create_session(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
         // 先不落库：用户在这个会话里发出第一条消息时才写 SQLite。
         // 否则每点一次「新会话」左栏就多一行永远为空的会话。
+        self.reset_find_state(cx);
         let session = Session::new(workspace_id, "workbench", "新会话");
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session.id.clone());
@@ -4059,6 +4493,37 @@ impl WorkbenchView {
             )
         };
         let split_control = self.render_split_control();
+        let session_menu = {
+            let weak = weak.clone();
+            let session_id = self.active_session.clone();
+            let enabled = session_id.is_some();
+            probe(
+                Button::new("wb-header-session-menu")
+                    .ghost()
+                    .small()
+                    .disabled(!enabled)
+                    .tooltip("会话操作")
+                    .icon(Icon::new(IconName::Ellipsis).with_size(px(16.))),
+                "wb-header-session-menu",
+            )
+            .dropdown_menu(move |menu, _, _| {
+                let Some(session_id) = session_id.clone() else {
+                    return menu;
+                };
+                let weak = weak.clone();
+                menu.item(
+                    PopupMenuItem::new("导出为 Markdown")
+                        .icon(Icon::new(IconName::FileDown).with_size(px(12.)))
+                        .on_click(move |_, window, cx| {
+                            let session_id = session_id.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.export_session_markdown(&session_id, window, cx);
+                            });
+                        }),
+                )
+            })
+            .into_any_element()
+        };
         h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
@@ -4109,6 +4574,7 @@ impl WorkbenchView {
             .child(context_toggle)
             .child(split_control)
             .child(terminal)
+            .child(session_menu)
             .into_any_element()
     }
 
@@ -4499,6 +4965,9 @@ impl WorkbenchView {
         }
         let new_conversation = self.is_new_conversation(&session_id);
         let show_home = new_conversation || leaving;
+        if show_home {
+            self.reset_find_state(cx);
+        }
         if leaving {
             // 离开过渡按真实时间推进：每帧重绘一次，180ms 后切到对话流。
             window.request_animation_frame();
@@ -4518,9 +4987,11 @@ impl WorkbenchView {
                     cx,
                 ))
         } else {
+            self.sync_find_results(cx);
             let transcript = self.render_transcript(weak, &session_id, &workspace_path, cx);
             let approvals = self.render_approvals(weak, &session_id, cx);
             let plan = self.render_plan(&session_id, cx);
+            let find_bar = self.render_find_bar(weak, window, cx);
             let composer = self.render_composer(weak, &session_id, window, cx);
             let workflow_progress = self.render_workflow_progress(weak, &session_id, cx);
             // 对话区必须撑满主区：横排行默认 `items_center`，`flex_1` 只作用于主轴
@@ -4535,6 +5006,7 @@ impl WorkbenchView {
                 .child(transcript)
                 .child(approvals)
                 .when_some(plan, |this, plan| this.child(plan))
+                .when_some(find_bar, |this, bar| this.child(bar))
                 .child(composer);
             let column = match self.chat_max_width(cx) {
                 Some(max_width) => column.max_w(max_width).mx_auto(),
@@ -4737,6 +5209,10 @@ impl WorkbenchView {
                 .into_any_element();
         }
 
+        let find_overlay = self.find_open.then_some(FindOverlay {
+            results: &self.find_results,
+            cursor: self.find_cursor,
+        });
         let Some(chat) = self.chats.get_mut(session_id) else {
             return div().flex_1().min_h_0().into_any_element();
         };
@@ -4764,6 +5240,7 @@ impl WorkbenchView {
                 block,
                 &palette,
                 &self.delegations,
+                find_overlay.as_ref(),
                 cx,
             ));
         }
@@ -6480,6 +6957,7 @@ fn render_block(
     block: &Block,
     palette: &TokenPalette,
     delegations: &HashMap<String, DelegationCard>,
+    find: Option<&FindOverlay<'_>>,
     cx: &mut Context<WorkbenchView>,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -6488,6 +6966,24 @@ fn render_block(
     match block {
         Block::User { text, .. } => {
             let copy_text = text.clone();
+            let highlight = find.and_then(|overlay| overlay.highlight(index, FindField::UserText));
+            let body =
+                match highlight {
+                    Some(highlight) => div().text_size(px(13.)).line_height(px(20.)).child(
+                        highlighted_styled_text(
+                            text,
+                            &highlight,
+                            theme.font_family.clone(),
+                            theme.foreground,
+                            theme.warning.alpha(0.30),
+                            theme.warning.alpha(0.75),
+                        ),
+                    ),
+                    None => div()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .child(text.clone()),
+                };
             let bubble = probe_dynamic(
                 v_flex()
                     .max_w(px(600.))
@@ -6495,12 +6991,7 @@ fn render_block(
                     .bg(theme.muted.alpha(0.40))
                     .px_3()
                     .py_2()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .child(text.clone()),
-                    ),
+                    .child(body),
                 move || format!("wb-user-bubble-{index}"),
             );
             let weak_fork = weak.clone();
@@ -6602,6 +7093,37 @@ fn render_block(
                     );
                 }
                 column = column.child(thinking);
+            }
+            let assistant_highlight =
+                find.and_then(|overlay| overlay.highlight(index, FindField::AssistantText));
+            if let Some(highlight) = assistant_highlight {
+                let active = highlight.active.is_some();
+                column = column.child(probe_dynamic(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .text_size(px(11.))
+                        .text_color(theme.warning)
+                        .child(Icon::new(IconName::Search).with_size(px(11.)))
+                        .child(if active {
+                            format!("当前匹配 · {} 处", highlight.ranges.len())
+                        } else {
+                            format!("{} 处匹配", highlight.ranges.len())
+                        }),
+                    move || format!("wb-find-marker-{index}"),
+                ));
+                let tint = if active { 0.08 } else { 0.04 };
+                let border = if active {
+                    theme.warning
+                } else {
+                    theme.warning.alpha(0.35)
+                };
+                column = column
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(border)
+                    .rounded(px(6.))
+                    .bg(theme.warning.alpha(tint));
             }
             if !assistant.text.is_empty() {
                 column = column.child(
@@ -6825,6 +7347,34 @@ fn render_block(
             )
             .into_any_element(),
     }
+}
+
+/// 把一段文本按查找命中切成 `StyledText` 的高亮 run（未命中部分保持原样式）。
+fn highlighted_styled_text(
+    text: &str,
+    highlight: &find::FindHighlight,
+    font_family: SharedString,
+    color: Hsla,
+    inactive_bg: Hsla,
+    active_bg: Hsla,
+) -> StyledText {
+    let run_font = font(font_family);
+    let runs: Vec<TextRun> = find::highlight_segments(text, &highlight.ranges, highlight.active)
+        .into_iter()
+        .map(|segment| TextRun {
+            len: segment.text.len(),
+            font: run_font.clone(),
+            color,
+            background_color: match segment.kind {
+                Some(find::HighlightKind::Active) => Some(active_bg),
+                Some(find::HighlightKind::Inactive) => Some(inactive_bg),
+                None => None,
+            },
+            underline: None,
+            strikethrough: None,
+        })
+        .collect();
+    StyledText::new(text.to_string()).with_runs(runs)
 }
 
 /// 「委派」下拉：列出可用的 Agent，选中后把当前输入交给它另起子会话。
@@ -8107,6 +8657,7 @@ impl Render for WorkbenchView {
             .min_h_0()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::on_workbench_key_down))
             .on_drag_move(cx.listener(Self::on_drag_move))
             .when_some(header, |this, header| this.child(header))
             .child(
@@ -8166,7 +8717,8 @@ pub(super) fn centered_empty(
 
 /// 一个会话的菜单条目：悬停省略号与右键菜单共用（Kettu `sessionMenuGroups` 的本地子集）。
 ///
-/// 当前工作台真实支持的动作只有重命名与删除；未实现的 pin / fork / archive 等不摆假入口。
+/// 当前工作台真实支持的动作：重命名、导出为 Markdown、删除；未实现的 pin / fork / archive
+/// 等不摆假入口。
 fn session_menu_items(
     weak: &WeakEntity<WorkbenchView>,
     session_id: &str,
@@ -8184,6 +8736,18 @@ fn session_menu_items(
                 let title = title.clone();
                 let _ = weak.update(cx, |view, cx| {
                     view.start_rename(&session_id, &title, window, cx)
+                });
+            })
+    };
+    let export = {
+        let weak = weak.clone();
+        let session_id = session_id.to_string();
+        PopupMenuItem::new("导出为 Markdown")
+            .icon(Icon::new(IconName::FileDown).size_3())
+            .on_click(move |_, window, cx| {
+                let session_id = session_id.clone();
+                let _ = weak.update(cx, |view, cx| {
+                    view.export_session_markdown(&session_id, window, cx);
                 });
             })
     };
@@ -8209,6 +8773,7 @@ fn session_menu_items(
         items.push(PopupMenuItem::separator());
     }
     items.push(rename);
+    items.push(export);
     items.push(delete);
     items
 }
@@ -13430,6 +13995,123 @@ mod layout_tests {
                 cx
             )),
             "撤销后应能再次启动工作流"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cmd_f_opens_find_bar_and_steps_matches_without_motion(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut config = AppConfig::default();
+        config.appearance.reduce_motion = true;
+        let app_state =
+            cx.update(|cx| cx.new(|_| AppState::new(blocked_config_store(dir.path()), config)));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("find-workspace");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("find", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "查找测试");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.blocks.push(Block::User {
+            text: "Apple pie".to_string(),
+            message_id: None,
+        });
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: "Another apple here".to_string(),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+            message_id: None,
+        }));
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        cx.simulate_keystrokes("secondary-f");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.find_open),
+            "Cmd/Ctrl+F 应打开查找条"
+        );
+        assert!(
+            cx.debug_bounds("wb-find-bar").is_some(),
+            "查找条应显示在 Composer 上方"
+        );
+
+        cx.simulate_input("apple");
+        cx.run_until_parked();
+        let state = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let view = view.read(cx);
+                (
+                    view.find_results.total(),
+                    view.find_cursor,
+                    view.find_results.query.clone(),
+                )
+            })
+        };
+        assert_eq!(state(cx), (2, Some(0), "apple".to_string()));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-find-marker-1").is_some(),
+            "命中的助手块应保留 Markdown 并显示查找标记"
+        );
+        assert!(
+            cx.debug_bounds("wb-find-marker-0").is_none(),
+            "用户块用行内高亮，不显示助手块标记"
+        );
+        // Enter 前进到第二个命中，再 Enter 回绕到第一个。
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(cx).1, Some(1));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(state(cx).1, Some(0));
+        // Shift+Enter 反向回绕，Cmd/Ctrl+G 双向步进。
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(state(cx).1, Some(1));
+        cx.simulate_keystrokes("secondary-g");
+        assert_eq!(state(cx).1, Some(0));
+        cx.simulate_keystrokes("secondary-shift-g");
+        assert_eq!(state(cx).1, Some(1));
+
+        // Esc 关闭并清空查询与命中；reduce_motion 下立即卸载。
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!view.read_with(cx, |view, _| view.find_open));
+        assert_eq!(state(cx), (0, None, String::new()));
+        assert!(
+            cx.debug_bounds("wb-find-bar").is_none(),
+            "关闭后查找条应卸载"
+        );
+        assert!(
+            cx.debug_bounds("wb-find-marker-1").is_none(),
+            "关闭后助手块查找标记一并移除"
         );
     }
 }
