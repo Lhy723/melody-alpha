@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use agents_acp::ImportedTranscript;
+#[cfg(test)]
+use agents_db::schema::SessionPinArchive;
 use agents_db::schema::{QueuedPromptDraft, QueuedPromptRepo};
 use agents_db::{
     Db, DbResult, Delegation, DelegationRepo, MessageRepo, Session, SessionRepo, Workspace,
@@ -31,13 +33,24 @@ pub(crate) fn workbench_db_path(config_root: &Path) -> PathBuf {
     config_root.join(WORKBENCH_DIR).join(WORKBENCH_DB)
 }
 
-/// 一个工作区及其会话（按最近活动排序）。
+/// 一个工作区及其会话（只含活动会话；按置顶优先、最近活动排序）。
 #[derive(Debug, Clone)]
 pub struct WorkspaceNode {
     /// 工作区实体。
     pub workspace: Workspace,
-    /// 会话，最近活动的在前。
+    /// 活动会话，置顶的在前。
     pub sessions: Vec<Session>,
+}
+
+/// 一条已归档会话及其所属工作区（侧栏「已归档」列表用）。
+#[derive(Debug, Clone)]
+pub struct ArchivedSession {
+    /// 所属工作区 id。
+    pub workspace_id: String,
+    /// 所属工作区名称（跨工作区列表里标明来源）。
+    pub workspace_name: String,
+    /// 已归档的会话实体。
+    pub session: Session,
 }
 
 /// 一条被持久化的排队消息（只含内容，顺序由数组下标决定）。
@@ -96,14 +109,14 @@ impl WorkbenchStore {
         }
     }
 
-    /// 全部工作区 + 会话。
+    /// 全部工作区 + 活动会话（已归档会话不在其中，置顶行排最前）。
     pub fn list(&self) -> DbResult<Vec<WorkspaceNode>> {
         let workspaces = self.workspaces.list(0, PAGE_LIMIT)?;
         let mut nodes = Vec::with_capacity(workspaces.len());
         for workspace in workspaces {
-            let mut sessions = self
-                .sessions
-                .list_by_workspace(&workspace.id, 0, PAGE_LIMIT)?;
+            let mut sessions =
+                self.sessions
+                    .list_by_workspace_active(&workspace.id, 0, PAGE_LIMIT)?;
             // 委托子会话只在发起它的主会话里以卡片形式出现，不再占侧栏一行。
             sessions.retain(|session| session.parent_session_id.is_none());
             nodes.push(WorkspaceNode {
@@ -112,6 +125,55 @@ impl WorkbenchStore {
             });
         }
         Ok(nodes)
+    }
+
+    /// 全部已归档会话（跨工作区，最近归档的在前）。
+    ///
+    /// 与 [`Self::list`] 同一套口径：委托子会话不进侧栏，已归档会话只在
+    /// 「已归档」区出现，不回到活动树 / 首页 Pickup。
+    pub fn list_archived(&self) -> DbResult<Vec<ArchivedSession>> {
+        let workspaces = self.workspaces.list(0, PAGE_LIMIT)?;
+        let mut archived = Vec::new();
+        for workspace in workspaces {
+            let mut sessions =
+                self.sessions
+                    .list_archived_by_workspace(&workspace.id, 0, PAGE_LIMIT)?;
+            sessions.retain(|session| session.parent_session_id.is_none());
+            for session in sessions {
+                archived.push(ArchivedSession {
+                    workspace_id: workspace.id.clone(),
+                    workspace_name: workspace.name.clone(),
+                    session,
+                });
+            }
+        }
+        Ok(archived)
+    }
+
+    /// 活动会话中已置顶的 id 集合。
+    pub fn pinned_session_ids(&self) -> DbResult<HashSet<String>> {
+        Ok(self.sessions.pinned_ids()?.into_iter().collect())
+    }
+
+    /// 置顶 / 取消置顶会话。
+    pub fn set_session_pinned(&self, id: &str, pinned: bool) -> DbResult<bool> {
+        self.sessions.set_pinned(id, pinned)
+    }
+
+    /// 归档会话（写入 `archived_at`，从活动树移出）。
+    pub fn archive_session(&self, id: &str) -> DbResult<bool> {
+        self.sessions.set_archived(id, true)
+    }
+
+    /// 恢复已归档会话（清空 `archived_at`）。
+    pub fn restore_session(&self, id: &str) -> DbResult<bool> {
+        self.sessions.set_archived(id, false)
+    }
+
+    /// 读取会话的置顶 / 归档时间戳（测试断言持久化状态用）。
+    #[cfg(test)]
+    pub fn session_activity(&self, id: &str) -> DbResult<Option<SessionPinArchive>> {
+        self.sessions.activity(id)
     }
 
     /// 添加本地仓库；同一路径已存在时直接返回原有工作区。
@@ -152,7 +214,7 @@ impl WorkbenchStore {
         for workspace in self.workspaces.list(0, PAGE_LIMIT)? {
             for session in self
                 .sessions
-                .list_by_workspace(&workspace.id, 0, PAGE_LIMIT)?
+                .list_by_workspace_active(&workspace.id, 0, PAGE_LIMIT)?
             {
                 if session.title != "新会话"
                     || self.messages.count(&session.id)? > 0
@@ -531,6 +593,66 @@ mod tests {
             .ok_or("缺少工作区必须报错")?;
         assert!(error.contains("工作区不存在"), "{error}");
         assert!(store.list()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pin_and_archive_roundtrip_with_active_filter_and_restore(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkbenchStore::open_in_memory()?;
+        let workspace = store.add_workspace(Path::new("/tmp/melody-pin-archive"))?;
+        let first = store.create_session(&workspace.id)?;
+        let second = store.create_session(&workspace.id)?;
+
+        assert!(store.set_session_pinned(&first.id, true)?);
+        assert!(store.pinned_session_ids()?.contains(&first.id));
+        let activity = store.session_activity(&first.id)?.ok_or("会话应当存在")?;
+        assert!(activity.pinned_at.is_some(), "置顶时间戳应落库");
+        assert_eq!(activity.archived_at, None);
+        let nodes = store.list()?;
+        assert_eq!(nodes[0].sessions[0].id, first.id, "置顶会话排最前");
+        assert!(nodes[0]
+            .sessions
+            .iter()
+            .any(|session| session.id == second.id));
+
+        assert!(store.archive_session(&first.id)?);
+        let activity = store.session_activity(&first.id)?.ok_or("会话应当存在")?;
+        assert!(activity.archived_at.is_some(), "归档时间戳应落库");
+        let nodes = store.list()?;
+        assert!(
+            nodes[0]
+                .sessions
+                .iter()
+                .all(|session| session.id != first.id),
+            "已归档会话不得出现在活动列表"
+        );
+        assert!(nodes[0]
+            .sessions
+            .iter()
+            .any(|session| session.id == second.id));
+        assert!(
+            !store.pinned_session_ids()?.contains(&first.id),
+            "归档会话不再计入活动置顶"
+        );
+        let archived = store.list_archived()?;
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].session.id, first.id);
+        assert_eq!(archived[0].workspace_id, workspace.id);
+        assert_eq!(archived[0].workspace_name, workspace.name);
+
+        // 启动清理不得删掉已归档会话（即便标题仍是默认的「新会话」）。
+        assert_eq!(store.prune_empty_sessions()?, 1, "只清理活动空会话");
+        assert!(store.get_session(&first.id)?.is_some());
+
+        assert!(store.restore_session(&first.id)?);
+        let activity = store.session_activity(&first.id)?.ok_or("会话应当存在")?;
+        assert_eq!(activity.archived_at, None, "恢复必须清空归档时间戳");
+        assert!(store.list()?[0]
+            .sessions
+            .iter()
+            .any(|session| session.id == first.id));
+        assert!(store.list_archived()?.is_empty());
         Ok(())
     }
 
