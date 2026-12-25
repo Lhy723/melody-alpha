@@ -3802,6 +3802,24 @@ impl WorkbenchView {
                 CopyTarget::CodeBlock { .. } => {
                     code.as_deref().and_then(copy_action::code_copy_payload)
                 }
+                CopyTarget::ToolInput { block } => match chat.blocks.get(block) {
+                    Some(Block::Tool { view, .. }) => view
+                        .input
+                        .as_deref()
+                        .and_then(copy_action::tool_copy_payload),
+                    _ => None,
+                },
+                CopyTarget::ToolOutput { block } => match chat.blocks.get(block) {
+                    Some(Block::Tool { view, .. }) => view
+                        .output
+                        .as_deref()
+                        .and_then(copy_action::tool_copy_payload),
+                    _ => None,
+                },
+                CopyTarget::ToolContent { block } => match chat.blocks.get(block) {
+                    Some(Block::Tool { view, .. }) => copy_action::tool_copy_payload(&view.content),
+                    _ => None,
+                },
             }
         };
         let outcome = match payload {
@@ -10915,6 +10933,36 @@ fn render_block(
                         .child(Icon::new(caret).with_size(px(11.)).text_color(muted)),
                 );
             if *expanded {
+                let section_copy = |key: &'static str,
+                                    idle_label: &'static str,
+                                    target: CopyTarget,
+                                    enabled: bool|
+                 -> AnyElement {
+                    let phase = copy_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
+                    let weak_copy = weak.clone();
+                    let session_copy = session_id.to_string();
+                    let id = format!("wb-tool-{key}-copy-{index}");
+                    let button = copy_action::copy_button(
+                        CopyButtonSpec {
+                            id: SharedString::from(id.clone()),
+                            idle_label,
+                            phase,
+                            show_text: true,
+                            show_idle_text: true,
+                            enabled,
+                            compact: false,
+                            icon_size: px(12.),
+                            palette,
+                            reduce_motion,
+                        },
+                        move |_window, cx| {
+                            let _ = weak_copy.update(cx, |view, cx| {
+                                view.apply_copy_target(&session_copy, target, None, cx);
+                            });
+                        },
+                    );
+                    probe_dynamic(button, move || id.clone()).into_any_element()
+                };
                 let mut details = v_flex().w_full().gap_1();
                 for path in &view.locations {
                     let weak_path = weak.clone();
@@ -10948,20 +10996,51 @@ fn render_block(
                     );
                 }
                 if let Some(input) = view.input.as_ref() {
-                    details =
-                        details.child(preview_block("入参", input, &mono, muted, theme.muted));
+                    let action = section_copy(
+                        "input",
+                        "复制入参",
+                        CopyTarget::ToolInput { block: index },
+                        copy_action::has_copyable_text(input),
+                    );
+                    details = details.child(preview_block(
+                        "入参",
+                        input,
+                        &mono,
+                        muted,
+                        theme.muted,
+                        Some(action),
+                    ));
                 }
                 if let Some(output) = view.output.as_ref() {
-                    details =
-                        details.child(preview_block("输出", output, &mono, muted, theme.muted));
+                    let action = section_copy(
+                        "output",
+                        "复制输出",
+                        CopyTarget::ToolOutput { block: index },
+                        copy_action::has_copyable_text(output),
+                    );
+                    details = details.child(preview_block(
+                        "输出",
+                        output,
+                        &mono,
+                        muted,
+                        theme.muted,
+                        Some(action),
+                    ));
                 }
                 if !view.content.is_empty() {
+                    let action = section_copy(
+                        "content",
+                        "复制内容",
+                        CopyTarget::ToolContent { block: index },
+                        copy_action::has_copyable_text(&view.content),
+                    );
                     details = details.child(preview_block(
                         "内容",
                         &view.content,
                         &mono,
                         muted,
                         theme.muted,
+                        Some(action),
                     ));
                 }
                 for diff in &view.diffs {
@@ -11520,13 +11599,14 @@ fn tool_icon(kind: &str) -> gpui_kit::assets::IconName {
     }
 }
 
-/// 单侧预览块：标题 + 等宽正文，超过 [`TOOL_PREVIEW_LINES`] 行只留前几行。
+/// 单侧预览块：标题（可带复制按钮）+ 等宽正文，超过 [`TOOL_PREVIEW_LINES`] 行只留前几行。
 fn preview_block(
     label: &str,
     text: &str,
     mono: &SharedString,
     muted: Hsla,
     surface: Hsla,
+    action: Option<AnyElement>,
 ) -> AnyElement {
     let lines: Vec<&str> = text.lines().collect();
     let shown = lines.len().min(TOOL_PREVIEW_LINES);
@@ -11542,10 +11622,18 @@ fn preview_block(
         .w_full()
         .gap_1()
         .child(
-            div()
-                .text_size(px(10.))
-                .text_color(muted)
-                .child(label.to_string()),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(muted)
+                        .child(label.to_string()),
+                )
+                .when_some(action, |header, action| header.child(action)),
         )
         .child(
             div()
@@ -12890,7 +12978,7 @@ mod layout_tests {
     };
     use melody_core::routines::{Routine, RoutineList, RoutineSchedule};
     use melody_core::{AppConfig, ConfigStore, CustomAgentConfig};
-    use melody_engine::types::{ForkMethod, ForkResult, SteerResult};
+    use melody_engine::types::{ForkMethod, ForkResult, SteerResult, ToolCallView};
     use melody_engine::{
         AgentAcpState, AgentDistribution, AgentSummary, EngineCmd, EngineEvent, GitOutcome, RpcId,
         SessionChoice,
@@ -13410,6 +13498,214 @@ mod layout_tests {
             cx.debug_bounds("wb-copy-feedback-0").is_none(),
             "复制反馈结束后用户消息不残留任何浮层"
         );
+    }
+
+    /// 建一个展开的工具卡片：入参 / 输出 / 内容按需提供，供工具卡复制测试复用。
+    fn tool_copy_fixture(
+        cx: &mut TestAppContext,
+        reduce_motion: bool,
+        input: Option<String>,
+        output: Option<String>,
+        content: String,
+    ) -> (
+        Entity<WorkbenchView>,
+        &mut VisualTestContext,
+        String,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut config = AppConfig::default();
+        config.appearance.reduce_motion = reduce_motion;
+        let app_state =
+            cx.update(|cx| cx.new(|_| AppState::new(blocked_config_store(dir.path()), config)));
+        let (view, window_cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        window_cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let workspace = Workspace::new("tst", root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.blocks.push(Block::Tool {
+            view: ToolCallView {
+                id: "tool-copy".to_string(),
+                tool_name: Some("bash".to_string()),
+                plugin_name: None,
+                title: "运行命令".to_string(),
+                kind: "execute".to_string(),
+                status: "completed".to_string(),
+                content,
+                input,
+                output,
+                diffs: Vec::new(),
+                locations: vec!["src/main.rs".to_string()],
+                duration_ms: Some(12),
+            },
+            expanded: true,
+        });
+        view.update(window_cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        window_cx.run_until_parked();
+        window_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (view, window_cx, session_id, dir)
+    }
+
+    /// 工具卡片的入参 / 输出 / 内容都能复制真实文本，并走同一套 1.5 秒短时反馈；
+    /// 默认动效与 `reduce_motion` 下都必须成立。
+    #[gpui_kit::test]
+    fn tool_copy_actions_copy_input_output_and_content_with_feedback(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let input = "  {\n  \"command\": \"ls -la\"\n}\n".to_string();
+        let output = "\n第一行\n  第二行\n".to_string();
+        let content = "  结果正文  \n".to_string();
+        for reduce_motion in [false, true] {
+            let (view, cx, session_id, _dir) = tool_copy_fixture(
+                cx,
+                reduce_motion,
+                Some(input.clone()),
+                Some(output.clone()),
+                content.clone(),
+            );
+            let draw = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            draw(cx);
+            draw(cx);
+
+            let clipboard = |cx: &mut VisualTestContext| {
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            };
+            let phase = |cx: &mut VisualTestContext, target: CopyTarget| {
+                view.read_with(cx, |view, _| {
+                    view.chats
+                        .get(&session_id)
+                        .and_then(|chat| chat.copy_phases(Instant::now()).get(&target).copied())
+                })
+            };
+
+            let input_copy = cx
+                .debug_bounds("wb-tool-input-copy-0")
+                .expect("入参复制按钮应渲染");
+            assert!(input_copy.size.width > px(0.) && input_copy.size.height > px(0.));
+            cx.simulate_click(input_copy.center(), Modifiers::default());
+            draw(cx);
+            assert_eq!(
+                clipboard(cx).as_deref(),
+                Some("{\n  \"command\": \"ls -la\"\n}"),
+                "reduce_motion={reduce_motion} 复制入参应写入完整入参并去掉首尾空白"
+            );
+            let input_target = CopyTarget::ToolInput { block: 0 };
+            assert_eq!(phase(cx, input_target), Some(CopyPhase::Copied));
+
+            let output_copy = cx
+                .debug_bounds("wb-tool-output-copy-0")
+                .expect("输出复制按钮应渲染");
+            assert!(output_copy.size.width > px(0.) && output_copy.size.height > px(0.));
+            cx.simulate_click(output_copy.center(), Modifiers::default());
+            draw(cx);
+            assert_eq!(
+                clipboard(cx).as_deref(),
+                Some("第一行\n  第二行"),
+                "reduce_motion={reduce_motion} 复制输出应保留内部换行与缩进"
+            );
+            let output_target = CopyTarget::ToolOutput { block: 0 };
+            assert_eq!(phase(cx, output_target), Some(CopyPhase::Copied));
+
+            let content_copy = cx
+                .debug_bounds("wb-tool-content-copy-0")
+                .expect("内容复制按钮应渲染");
+            assert!(content_copy.size.width > px(0.) && content_copy.size.height > px(0.));
+            cx.simulate_click(content_copy.center(), Modifiers::default());
+            draw(cx);
+            assert_eq!(
+                clipboard(cx).as_deref(),
+                Some("结果正文"),
+                "reduce_motion={reduce_motion} 复制内容应写入去掉首尾空白的内容"
+            );
+            let content_target = CopyTarget::ToolContent { block: 0 };
+            assert_eq!(phase(cx, content_target), Some(CopyPhase::Copied));
+
+            cx.executor().advance_clock(
+                super::copy_action::COPY_FEEDBACK_DURATION + std::time::Duration::from_millis(50),
+            );
+            cx.run_until_parked();
+            draw(cx);
+            let remaining = view.read_with(cx, |view, _| {
+                view.chats
+                    .get(&session_id)
+                    .map(|chat| chat.copy_phases(Instant::now()).len())
+                    .unwrap_or(0)
+            });
+            assert_eq!(
+                remaining, 0,
+                "reduce_motion={reduce_motion} 1.5 秒后工具卡复制反馈应收起"
+            );
+        }
+    }
+
+    /// 没有输出时不渲染复制按钮；空白入参 / 内容显示禁用按钮且点击不假装成功。
+    #[gpui_kit::test]
+    fn tool_copy_buttons_hide_missing_sections_and_disable_blank_ones(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx, session_id, _dir) = tool_copy_fixture(
+            cx,
+            false,
+            Some(" \n\t ".to_string()),
+            None,
+            "   ".to_string(),
+        );
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(cx);
+        draw(cx);
+
+        let input_copy = cx
+            .debug_bounds("wb-tool-input-copy-0")
+            .expect("空入参仍诚实展示禁用按钮");
+        assert!(
+            cx.debug_bounds("wb-tool-output-copy-0").is_none(),
+            "没有输出时不应渲染输出复制按钮"
+        );
+        let content_copy = cx
+            .debug_bounds("wb-tool-content-copy-0")
+            .expect("空白内容仍诚实展示禁用按钮");
+        let before = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        cx.simulate_click(input_copy.center(), Modifiers::default());
+        cx.simulate_click(content_copy.center(), Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            before,
+            "空白入参 / 内容不得改写剪贴板"
+        );
+        let phases = view.read_with(cx, |view, _| {
+            view.chats
+                .get(&session_id)
+                .map(|chat| chat.copy_phases(Instant::now()).len())
+                .unwrap_or(0)
+        });
+        assert_eq!(phases, 0, "空白内容不假装复制成功");
     }
 
     /// 用户消息复制按钮与反馈在默认动效与 `reduce_motion` 下都必须留在
