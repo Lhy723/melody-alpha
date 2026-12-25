@@ -5,6 +5,7 @@
 //! 报告真实路径或错误原因。
 
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -241,40 +242,27 @@ pub(super) fn conversation_markdown(
             _ => {}
         }
     }
-    // 实时块不保证带 message_id（引擎落库后不回写 id），因此按顺序把块与存储消息
-    // 对账：命中已落库消息的块跳过，其余才是真正尚未落库的实时内容。
+    // 实时块不保证带 message_id（引擎落库后不回写 id），而且工具调用会把一段
+    // 助手回复切成多个 Assistant 块（[Assistant, Tool, Assistant]），存储里却
+    // 是拼接好的单条助手消息。因此把 User 之后连续的 Assistant / Tool 块按
+    // 回合缓冲，拼接正文后再与下一条未消费的存储助手消息对账。
     let mut cursor = 0usize;
-    let mut pending_tools: Vec<ToolCallView> = Vec::new();
+    let mut turn: Vec<TurnItem<'_>> = Vec::new();
     for block in blocks {
         match block {
             Block::User { text, .. } => {
-                pending_tools.clear();
+                flush_turn(&mut body, &stored_items, &mut cursor, &mut turn);
                 if consume_user(&stored_items, &mut cursor, text) {
                     continue;
                 }
                 body.user(text);
             }
-            Block::Assistant(assistant) => {
-                pending_tools.clear();
-                if let Some(tools) = consume_assistant(&stored_items, &mut cursor, &assistant.text)
-                {
-                    pending_tools = tools;
-                    continue;
-                }
-                body.assistant_text(&assistant.text);
-            }
-            Block::Tool { view, .. } => {
-                if consume_tool(&mut pending_tools, view) {
-                    continue;
-                }
-                if consume_stored_tool(&stored_items, cursor, view, &mut pending_tools) {
-                    continue;
-                }
-                body.tool(view);
-            }
+            Block::Assistant(assistant) => turn.push(TurnItem::Text(&assistant.text)),
+            Block::Tool { view, .. } => turn.push(TurnItem::Tool(view)),
             Block::Notice { .. } | Block::Delegation { .. } => {}
         }
     }
+    flush_turn(&mut body, &stored_items, &mut cursor, &mut turn);
 
     let title = {
         let line = one_line(meta.title);
@@ -338,21 +326,51 @@ fn consume_user(stored: &[StoredItem<'_>], cursor: &mut usize, text: &str) -> bo
     false
 }
 
-/// 消费一条与实时助手块匹配的存储助手消息，并返回它待对账的工具卡。
-fn consume_assistant(
-    stored: &[StoredItem<'_>],
-    cursor: &mut usize,
-    text: &str,
-) -> Option<Vec<ToolCallView>> {
-    for (index, item) in stored.iter().enumerate().skip(*cursor) {
+/// 回合缓冲里的一个对话流块：助手正文片段或工具卡。
+#[derive(Clone, Copy)]
+enum TurnItem<'a> {
+    Text(&'a str),
+    Tool(&'a ToolCallView),
+}
+
+/// 把连续的助手 / 工具块按「助手片段」分组：每个文本片段开一组，紧随其后的
+/// 工具块归入该组；开头没有文本的工具块单独成组。
+fn turn_groups(items: &[TurnItem<'_>]) -> Vec<Range<usize>> {
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            TurnItem::Text(_) => groups.push(index..index + 1),
+            TurnItem::Tool(_) => {
+                if let Some(last) = groups.last_mut() {
+                    last.end = index + 1;
+                } else {
+                    groups.push(index..index + 1);
+                }
+            }
+        }
+    }
+    groups
+}
+
+fn combined_assistant_text(items: &[TurnItem<'_>]) -> String {
+    let mut combined = String::new();
+    for item in items {
+        if let TurnItem::Text(fragment) = item {
+            combined.push_str(fragment);
+        }
+    }
+    combined.trim().to_string()
+}
+
+/// 在未消费的存储消息里找正文匹配的助手消息，返回其下标；不前进游标。
+fn find_stored_assistant(stored: &[StoredItem<'_>], cursor: usize, text: &str) -> Option<usize> {
+    for (index, item) in stored.iter().enumerate().skip(cursor) {
         if let StoredItem::Assistant {
-            text: stored_text,
-            tools,
+            text: stored_text, ..
         } = item
         {
             if same_content(stored_text, text) {
-                *cursor = index + 1;
-                return Some(tools.clone());
+                return Some(index);
             }
         }
     }
@@ -376,26 +394,59 @@ fn consume_tool(pending: &mut Vec<ToolCallView>, view: &ToolCallView) -> bool {
     true
 }
 
-/// 匹配尚未消费的存储助手消息里的工具卡（纯工具回合，或工具块先于正文块到达）。
-fn consume_stored_tool(
+/// 处理一个回合缓冲：从最长的助手片段前缀开始，拼出正文并匹配下一条未消费
+/// 的存储助手消息；命中则消耗该存储消息、吞掉已落库片段与工具卡，只保留
+/// 额外未落库的工具卡；整段都匹配不上才按原顺序作为实时内容输出。
+fn flush_turn(
+    body: &mut MarkdownBuilder,
     stored: &[StoredItem<'_>],
-    cursor: usize,
-    view: &ToolCallView,
-    pending: &mut Vec<ToolCallView>,
-) -> bool {
-    for item in stored.iter().skip(cursor) {
-        let StoredItem::Assistant { tools, .. } = item else {
-            continue;
-        };
-        let Some(index) = tools.iter().position(|stored| tool_matches(stored, view)) else {
-            continue;
-        };
-        let mut remaining = tools.clone();
-        remaining.remove(index);
-        *pending = remaining;
-        return true;
+    cursor: &mut usize,
+    turn: &mut Vec<TurnItem<'_>>,
+) {
+    if turn.is_empty() {
+        return;
     }
-    false
+    let items = std::mem::take(turn);
+    let groups = turn_groups(&items);
+    let mut position = 0usize;
+    while position < items.len() {
+        let mut matched: Option<(usize, usize)> = None;
+        for group in groups.iter().rev() {
+            if group.end <= position {
+                continue;
+            }
+            let end = group.end;
+            let text = combined_assistant_text(&items[position..end]);
+            if let Some(stored_index) = find_stored_assistant(stored, *cursor, &text) {
+                matched = Some((end, stored_index));
+                break;
+            }
+        }
+        if let Some((end, stored_index)) = matched {
+            let mut remaining_tools = match &stored[stored_index] {
+                StoredItem::Assistant { tools, .. } => tools.clone(),
+                StoredItem::User { .. } => Vec::new(),
+            };
+            *cursor = stored_index + 1;
+            for item in &items[position..end] {
+                if let TurnItem::Tool(view) = item {
+                    if consume_tool(&mut remaining_tools, view) {
+                        continue;
+                    }
+                    body.tool(view);
+                }
+            }
+            position = end;
+        } else {
+            for item in &items[position..] {
+                match item {
+                    TurnItem::Text(text) => body.assistant_text(text),
+                    TurnItem::Tool(view) => body.tool(view),
+                }
+            }
+            position = items.len();
+        }
+    }
 }
 
 fn parse_tools(json: Option<&str>) -> Vec<ToolCallView> {
@@ -745,6 +796,34 @@ mod tests {
         assert_eq!(format_utc(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(format_utc(1_700_000_000_000), "2023-11-14 22:13:20 UTC");
         assert_eq!(format_utc(951_782_400_000), "2000-02-29 00:00:00 UTC");
+    }
+
+    #[test]
+    fn conversation_markdown_reconciles_text_tool_text_turn() {
+        let tool = ToolCallView {
+            id: "t1".to_string(),
+            title: "查看文件".to_string(),
+            kind: "read".to_string(),
+            status: "completed".to_string(),
+            ..ToolCallView::default()
+        };
+        let mut assistant = Message::new("s1", MessageRole::Assistant, "前半后半");
+        assistant.tool_calls_json = Some(serde_json::to_string(&vec![tool.clone()]).unwrap());
+        let stored = vec![Message::new("s1", MessageRole::User, "问题"), assistant];
+        let blocks = vec![
+            user_block("问题", None),
+            assistant_block("前半", None),
+            tool_block(tool),
+            assistant_block("后半", None),
+        ];
+
+        let markdown = conversation_markdown(&meta(), &stored, &blocks);
+        assert_eq!(markdown.matches("问题").count(), 1);
+        assert_eq!(markdown.matches("前半后半").count(), 1);
+        assert_eq!(markdown.matches("前半").count(), 1);
+        assert_eq!(markdown.matches("后半").count(), 1);
+        assert_eq!(markdown.matches("### 工具：查看文件").count(), 1);
+        assert_eq!(markdown.matches("## 助手").count(), 1);
     }
 
     #[test]
