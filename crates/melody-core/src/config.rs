@@ -501,6 +501,24 @@ pub const DEFAULT_BOT_AGENT_PRESET: &str = "claude-code";
 /// Bot 开场提示词最大字符数。
 pub const BOT_STARTER_PROMPT_MAX_CHARS: usize = 20_000;
 
+/// 内置侧栏导航项 id，顺序即默认展示顺序。
+///
+/// 使用稳定的字符串 id 落盘（而非索引或本地化文案），因此重排 / 增删内置项
+/// 或切换语言都不会让旧配置错位。
+pub const SIDEBAR_NAV_IDS: [&str; 6] = [
+    "overview",
+    "artifacts",
+    "routines",
+    "marketplace",
+    "usage",
+    "bot",
+];
+
+/// 默认的可见侧栏导航顺序：全部内置项按 [`SIDEBAR_NAV_IDS`] 排列。
+pub fn default_sidebar_nav_order() -> Vec<String> {
+    SIDEBAR_NAV_IDS.iter().map(|id| (*id).to_string()).collect()
+}
+
 /// Kettu 风格工作台侧栏的导航偏好。
 ///
 /// 只存纯界面状态（钉住、折叠区块、更新卡关闭、用户展示名与 Bot 列表）；
@@ -533,6 +551,15 @@ pub struct SidebarNavSettings {
     /// 历史配置可以无损升级；空提示词不落盘。
     #[serde(default)]
     pub bot_starter_prompts: BTreeMap<String, String>,
+    /// 可见的内置导航项 id（按用户配置的展示顺序）。
+    ///
+    /// 旧版配置没有该字段时回落到默认顺序；未知 / 重复 id 在
+    /// [`Self::sanitize`] 中剔除，缺失的已知 id 按默认顺序补齐。
+    #[serde(default = "default_sidebar_nav_order")]
+    pub nav_order: Vec<String>,
+    /// 被隐藏的内置导航项 id；隐藏项优先于 `nav_order`（同 id 不渲染）。
+    #[serde(default)]
+    pub nav_hidden: Vec<String>,
 }
 
 impl Default for SidebarNavSettings {
@@ -546,6 +573,8 @@ impl Default for SidebarNavSettings {
             bots: Vec::new(),
             bot_agent_presets: BTreeMap::new(),
             bot_starter_prompts: BTreeMap::new(),
+            nav_order: default_sidebar_nav_order(),
+            nav_hidden: Vec::new(),
         }
     }
 }
@@ -565,6 +594,99 @@ impl SidebarNavSettings {
         self.bots.retain(|name| seen.insert(name.clone()));
         self.sanitize_bot_presets();
         self.sanitize_bot_prompts();
+        self.sanitize_nav();
+    }
+
+    /// 清理导航顺序与隐藏集合：只保留已知内置 id、去重、隐藏项优先，
+    /// 并把配置里缺失的已知 id 按默认顺序补到可见列表末尾。
+    ///
+    /// 因此旧配置（缺字段）会得到完整默认顺序，被隐藏的项也不会因为
+    /// 「补齐缺失 id」重新出现。
+    fn sanitize_nav(&mut self) {
+        let mut hidden: Vec<String> = Vec::new();
+        for id in std::mem::take(&mut self.nav_hidden) {
+            if SIDEBAR_NAV_IDS.contains(&id.as_str()) && !hidden.iter().any(|item| item == &id) {
+                hidden.push(id);
+            }
+        }
+        let mut order: Vec<String> = Vec::new();
+        for id in std::mem::take(&mut self.nav_order) {
+            if SIDEBAR_NAV_IDS.contains(&id.as_str())
+                && !hidden.iter().any(|item| item == &id)
+                && !order.iter().any(|item| item == &id)
+            {
+                order.push(id);
+            }
+        }
+        for id in SIDEBAR_NAV_IDS {
+            if !hidden.iter().any(|item| item == id) && !order.iter().any(|item| item == id) {
+                order.push(id.to_string());
+            }
+        }
+        self.nav_order = order;
+        self.nav_hidden = hidden;
+    }
+
+    /// 隐藏或显示一个内置导航项；未知 id 直接忽略。
+    ///
+    /// 重新显示时按默认顺序插回相对位置（使隐藏再显示尽量回到原位，
+    /// 而不是一律沉到底部）；隐藏时同时从可见顺序移除。
+    pub fn toggle_nav(&mut self, id: &str) {
+        if !SIDEBAR_NAV_IDS.contains(&id) {
+            return;
+        }
+        self.sanitize_nav();
+        if self.nav_hidden.iter().any(|item| item == id) {
+            self.nav_hidden.retain(|item| item != id);
+            if !self.nav_order.iter().any(|item| item == id) {
+                let rank = SIDEBAR_NAV_IDS
+                    .iter()
+                    .position(|item| *item == id)
+                    .unwrap_or(usize::MAX);
+                let insert_at = self
+                    .nav_order
+                    .iter()
+                    .position(|item| {
+                        SIDEBAR_NAV_IDS
+                            .iter()
+                            .position(|known| known == item)
+                            .unwrap_or(usize::MAX)
+                            > rank
+                    })
+                    .unwrap_or(self.nav_order.len());
+                self.nav_order.insert(insert_at, id.to_string());
+            }
+        } else {
+            self.nav_order.retain(|item| item != id);
+            self.nav_hidden.push(id.to_string());
+        }
+    }
+
+    /// 在可见顺序中把 `id` 移动 `delta` 个位置（上移为负、下移为正）。
+    ///
+    /// 未知 / 隐藏项或越界移动返回 `false` 且不修改配置。
+    pub fn move_nav(&mut self, id: &str, delta: isize) -> bool {
+        self.sanitize_nav();
+        let Some(index) = self.nav_order.iter().position(|item| item == id) else {
+            return false;
+        };
+        let target = index as isize + delta;
+        if target < 0 || target >= self.nav_order.len() as isize {
+            return false;
+        }
+        let target = target as usize;
+        if target == index {
+            return false;
+        }
+        self.nav_order.remove(index);
+        self.nav_order.insert(target, id.to_string());
+        true
+    }
+
+    /// 恢复默认可见顺序并清空隐藏集合。
+    pub fn reset_nav(&mut self) {
+        self.nav_order = default_sidebar_nav_order();
+        self.nav_hidden.clear();
     }
 
     /// 某个 Bot 的 Agent 预设；缺失（旧配置 / 刚新建）时回退到默认预设。
@@ -1923,6 +2045,147 @@ mod tests {
         store.save(&config)?;
         let loaded = store.read()?;
         assert_eq!(loaded.sidebar_nav.bot_starter_prompt("Bot 1"), "总结今天");
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_nav_order_defaults_and_sanitizes_dirty_configs() -> TestResult {
+        let default = SidebarNavSettings::default();
+        assert_eq!(
+            default.nav_order,
+            SIDEBAR_NAV_IDS
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(default.nav_hidden.is_empty());
+
+        // 旧配置既没有 nav_order 也没有 nav_hidden：回落到完整默认顺序。
+        let mut legacy: AppConfig = serde_json::from_str(r#"{"sidebar_nav":{"bots":["Bot 1"]}}"#)?;
+        legacy.normalize();
+        assert_eq!(legacy.sidebar_nav.nav_order, default.nav_order);
+        assert!(legacy.sidebar_nav.nav_hidden.is_empty());
+
+        // 未知 id、重复项被忽略；隐藏项不会出现在可见顺序里；缺失的内置项补齐。
+        let mut config: AppConfig = serde_json::from_str(
+            r#"{"sidebar_nav":{
+                "nav_order":["usage","ghost","overview","usage","artifacts"],
+                "nav_hidden":["artifacts","ghost","artifacts","bot"]
+            }}"#,
+        )?;
+        config.normalize();
+        assert_eq!(
+            config.sidebar_nav.nav_order,
+            vec![
+                "usage".to_string(),
+                "overview".to_string(),
+                "routines".to_string(),
+                "marketplace".to_string(),
+            ]
+        );
+        assert_eq!(
+            config.sidebar_nav.nav_hidden,
+            vec!["artifacts".to_string(), "bot".to_string()]
+        );
+
+        // 全部隐藏：可见顺序为空，但不能再被「补齐缺失项」复活。
+        let mut all_hidden: AppConfig = serde_json::from_str(
+            r#"{"sidebar_nav":{"nav_order":[],"nav_hidden":["overview","artifacts","routines","marketplace","usage","bot"]}}"#,
+        )?;
+        all_hidden.normalize();
+        assert!(all_hidden.sidebar_nav.nav_order.is_empty());
+        assert_eq!(
+            all_hidden.sidebar_nav.nav_hidden.len(),
+            SIDEBAR_NAV_IDS.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_nav_toggle_move_and_reset_helpers() {
+        let mut nav = SidebarNavSettings::default();
+
+        // 隐藏：从可见顺序移除并记入隐藏集合；未知 id 不产生任何变化。
+        nav.toggle_nav("artifacts");
+        assert_eq!(
+            nav.nav_order,
+            vec!["overview", "routines", "marketplace", "usage", "bot"]
+        );
+        assert_eq!(nav.nav_hidden, vec!["artifacts"]);
+        let untouched = nav.clone();
+        nav.toggle_nav("ghost");
+        assert_eq!(nav, untouched);
+
+        // 重新显示：按默认顺序的相对位置插回，而不是沉到底部。
+        nav.toggle_nav("artifacts");
+        assert_eq!(nav.nav_order, default_sidebar_nav_order());
+        assert!(nav.nav_hidden.is_empty());
+
+        // 隐藏项不参与重排（直接返回 false）。
+        nav.toggle_nav("bot");
+        assert!(!nav.move_nav("bot", -1));
+        assert!(!nav.move_nav("ghost", 1));
+
+        // 上移 / 下移 / 越界 / 大步长。
+        let mut nav = SidebarNavSettings::default();
+        assert!(nav.move_nav("bot", -1));
+        assert_eq!(
+            nav.nav_order,
+            vec![
+                "overview",
+                "artifacts",
+                "routines",
+                "marketplace",
+                "bot",
+                "usage"
+            ]
+        );
+        assert!(!nav.move_nav("overview", -1), "首项不能再上移");
+        assert!(!nav.move_nav("usage", 1), "末项不能再下移");
+        assert!(!nav.move_nav("overview", 0), "零位移不算变化");
+        assert!(nav.move_nav("overview", 2));
+        assert_eq!(
+            nav.nav_order,
+            vec![
+                "artifacts",
+                "routines",
+                "overview",
+                "marketplace",
+                "bot",
+                "usage"
+            ]
+        );
+        assert!(!nav.move_nav("overview", 99));
+
+        // 恢复默认：顺序与隐藏集合一起复位。
+        nav.toggle_nav("usage");
+        nav.reset_nav();
+        assert_eq!(nav.nav_order, default_sidebar_nav_order());
+        assert!(nav.nav_hidden.is_empty());
+    }
+
+    #[test]
+    fn sidebar_nav_order_roundtrips_through_config_store() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+
+        let mut config = AppConfig::default();
+        config.sidebar_nav.move_nav("usage", -1);
+        config.sidebar_nav.move_nav("overview", 2);
+        config.sidebar_nav.toggle_nav("bot");
+        let expected_order = config.sidebar_nav.nav_order.clone();
+        store.save(&config)?;
+
+        let loaded = store.read()?;
+        assert_eq!(loaded.sidebar_nav.nav_order, expected_order);
+        assert_eq!(loaded.sidebar_nav.nav_hidden, vec!["bot".to_string()]);
+
+        // 纯 serde 往返同样保持顺序与隐藏集合。
+        let raw = serde_json::to_string(&config)?;
+        let mut roundtripped: AppConfig = serde_json::from_str(&raw)?;
+        roundtripped.normalize();
+        assert_eq!(roundtripped.sidebar_nav.nav_order, expected_order);
+        assert_eq!(roundtripped.sidebar_nav.nav_hidden, vec!["bot".to_string()]);
         Ok(())
     }
 

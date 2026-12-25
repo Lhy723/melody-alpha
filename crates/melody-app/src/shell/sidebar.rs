@@ -11,13 +11,17 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState},
     sidebar::{Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenuItem},
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+    StyledExt as _,
 };
 use gpui_kit::*;
+
+use melody_core::config::SIDEBAR_NAV_IDS;
 
 use crate::motion::{
     animated_fade, animated_fade_overlay, ease_out, enter_opacity, pulse_opacity, transition_id,
@@ -26,7 +30,8 @@ use crate::motion::{
 };
 use crate::plugins::pages::PluginSummary;
 use crate::settings::{SettingsEntry, SettingsSection};
-use crate::shell::titlebar::SidebarTitleBar;
+use crate::shell::icon_rail::ICON_RAIL_WIDTH;
+use crate::shell::titlebar::{SidebarTitleBar, TITLEBAR_HEIGHT};
 use crate::shell::{ClickHandler, SidebarActionHandler};
 use crate::theme_bridge::ShellPalette;
 
@@ -71,6 +76,177 @@ pub enum WorkbenchNav {
     Usage,
     /// Bot。
     Bot,
+}
+
+/// 可自定义的内置导航项（`id` 与 [`SIDEBAR_NAV_IDS`] 一一对应）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BuiltinNavEntry {
+    id: &'static str,
+    nav: WorkbenchNav,
+    label: &'static str,
+    icon: IconName,
+}
+
+/// 六个内置导航项的展示元数据；顺序与默认顺序一致。
+const BUILTIN_NAV: [BuiltinNavEntry; 6] = [
+    BuiltinNavEntry {
+        id: "overview",
+        nav: WorkbenchNav::Overview,
+        label: "总览",
+        icon: IconName::LayoutDashboard,
+    },
+    BuiltinNavEntry {
+        id: "artifacts",
+        nav: WorkbenchNav::Artifacts,
+        label: "产物",
+        icon: IconName::Package,
+    },
+    BuiltinNavEntry {
+        id: "routines",
+        nav: WorkbenchNav::Routines,
+        label: "定时任务",
+        icon: IconName::CalendarClock,
+    },
+    BuiltinNavEntry {
+        id: "marketplace",
+        nav: WorkbenchNav::Marketplace,
+        label: "市场",
+        icon: IconName::Store,
+    },
+    BuiltinNavEntry {
+        id: "usage",
+        nav: WorkbenchNav::Usage,
+        label: "用量",
+        icon: IconName::ChartPie,
+    },
+    BuiltinNavEntry {
+        id: "bot",
+        nav: WorkbenchNav::Bot,
+        label: "Bot",
+        icon: IconName::Bot,
+    },
+];
+
+fn builtin_nav(id: &str) -> Option<BuiltinNavEntry> {
+    BUILTIN_NAV.iter().copied().find(|entry| entry.id == id)
+}
+
+fn workbench_nav_action(nav: WorkbenchNav) -> SidebarAction {
+    match nav {
+        WorkbenchNav::NewSession => SidebarAction::NewSession,
+        WorkbenchNav::Overview => SidebarAction::OpenOverview,
+        WorkbenchNav::Artifacts => SidebarAction::OpenArtifacts,
+        WorkbenchNav::Routines => SidebarAction::OpenRoutines,
+        WorkbenchNav::Marketplace => SidebarAction::OpenMarketplace,
+        WorkbenchNav::Usage => SidebarAction::OpenUsage,
+        WorkbenchNav::Bot => SidebarAction::OpenBot,
+    }
+}
+
+/// 按配置的可见顺序解析真实内置导航项。
+///
+/// 未知 id、隐藏项与重复 id 一律忽略；配置中缺失的已知 id 按默认顺序补到
+/// 末尾（与 `SidebarNavSettings::sanitize` 同规则），保证内置项不会因坏配置
+/// 从侧栏消失。
+fn visible_nav_entries(order: &[String], hidden: &[String]) -> Vec<BuiltinNavEntry> {
+    let mut entries: Vec<BuiltinNavEntry> = Vec::with_capacity(BUILTIN_NAV.len());
+    for id in order {
+        if hidden.iter().any(|hidden_id| hidden_id == id) {
+            continue;
+        }
+        if entries.iter().any(|entry| entry.id == id) {
+            continue;
+        }
+        if let Some(entry) = builtin_nav(id) {
+            entries.push(entry);
+        }
+    }
+    for id in SIDEBAR_NAV_IDS {
+        if hidden.iter().any(|hidden_id| hidden_id == id) {
+            continue;
+        }
+        if entries.iter().any(|entry| entry.id == id) {
+            continue;
+        }
+        if let Some(entry) = builtin_nav(id) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+/// 自定义菜单里的一行：内置导航项及其当前显隐 / 可移动状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavCustomizeEntry {
+    /// 内置导航项 id。
+    pub id: &'static str,
+    /// 展示文案。
+    pub label: &'static str,
+    /// 图标。
+    pub icon: IconName,
+    /// 当前是否显示在侧栏。
+    pub visible: bool,
+    /// 是否还能上移（仅可见项参与排序）。
+    pub can_move_up: bool,
+    /// 是否还能下移。
+    pub can_move_down: bool,
+}
+
+/// 组装自定义菜单的全部内置导航项：先列可见项（配置顺序），再补隐藏项（默认顺序）。
+pub fn nav_customize_entries(order: &[String], hidden: &[String]) -> Vec<NavCustomizeEntry> {
+    let visible = visible_nav_entries(order, hidden);
+    let visible_count = visible.len();
+    let mut entries: Vec<NavCustomizeEntry> = visible
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| NavCustomizeEntry {
+            id: entry.id,
+            label: entry.label,
+            icon: entry.icon,
+            visible: true,
+            can_move_up: index > 0,
+            can_move_down: index + 1 < visible_count,
+        })
+        .collect();
+    for id in SIDEBAR_NAV_IDS {
+        let is_hidden = hidden.iter().any(|hidden_id| hidden_id == id);
+        let already_visible = entries.iter().any(|entry| entry.id == id);
+        if let Some(entry) = builtin_nav(id).filter(|_| is_hidden && !already_visible) {
+            entries.push(NavCustomizeEntry {
+                id: entry.id,
+                label: entry.label,
+                icon: entry.icon,
+                visible: false,
+                can_move_up: false,
+                can_move_down: false,
+            });
+        }
+    }
+    entries
+}
+
+/// 自定义菜单是否处于默认状态（全部显示且顺序与默认一致）。
+fn nav_customize_is_default(entries: &[NavCustomizeEntry]) -> bool {
+    entries.len() == SIDEBAR_NAV_IDS.len()
+        && entries
+            .iter()
+            .zip(SIDEBAR_NAV_IDS)
+            .all(|(entry, id)| entry.visible && entry.id == id)
+}
+
+/// 自定义菜单的宽度（固定）。
+pub const NAV_CUSTOMIZE_WIDTH: Pixels = px(236.);
+/// 自定义菜单的最大高度：超过后列表纵向滚动。
+const NAV_CUSTOMIZE_MAX_HEIGHT: Pixels = px(360.);
+
+/// 自定义菜单弹出位置的左上角（窗口坐标）：贴在侧栏导航区底部滑杆按钮下方。
+pub fn nav_customize_menu_origin(visible_rows: usize) -> Point<Pixels> {
+    let rows = visible_rows.max(1) as f32;
+    let nav_height = rows * NAV_ROW_HEIGHT + (rows - 1.0) * ROW_GAP;
+    point(
+        ICON_RAIL_WIDTH + px(10.),
+        TITLEBAR_HEIGHT + px(4.) + px(nav_height) + px(ROW_GAP + 26.),
+    )
 }
 
 /// 指针进出回调（只带悬停布尔值，不参与逐帧布局）。
@@ -146,6 +322,12 @@ pub struct WorkbenchSidebarData {
     pub update_card_dismissed: bool,
     /// 「用量」导航行尾部的紧凑 token 徽标；`None` 表示零用量或读取失败，不显示。
     pub usage_badge: Option<String>,
+    /// 可见的内置导航项 id（按配置顺序；未知 / 重复 id 由渲染层忽略）。
+    pub nav_order: Vec<String>,
+    /// 被隐藏的内置导航项 id。
+    pub nav_hidden: Vec<String>,
+    /// 导航自定义菜单是否展开（决定滑杆按钮的选中态）。
+    pub nav_customize_open: bool,
     /// 工作台原生的项目 / 会话树（由 `WorkbenchSidebar` 提供）。
     pub workbench_tree: AnyElement,
 }
@@ -209,6 +391,19 @@ pub enum SidebarAction {
     AddBot,
     /// 删除指定 Bot 条目。
     RemoveBot(String),
+    /// 打开 / 关闭侧栏导航自定义菜单。
+    ToggleNavCustomize,
+    /// 切换某个内置导航项的显隐。
+    ToggleNavEntry(String),
+    /// 在可见顺序中上移 / 下移某个内置导航项。
+    MoveNavEntry {
+        /// 内置导航项 id。
+        id: String,
+        /// 位移：负数为上移，正数为下移。
+        delta: i32,
+    },
+    /// 恢复默认导航顺序与显隐。
+    ResetNavEntries,
 }
 
 // ── Kettu 侧栏动效（A18 / A20 / A25 / A26）──────────────────────────────────
@@ -435,6 +630,8 @@ struct MotionInput {
     nav_len: usize,
     bots_len: usize,
     active: WorkbenchNav,
+    /// 当前激活项在可见导航行中的位置（隐藏或不存在时为 `None`）。
+    active_index: Option<usize>,
     /// 各折叠分组是否展开（收起时清掉残留的悬停标记）。
     folds_open: [bool; FOLD_COUNT],
 }
@@ -515,10 +712,16 @@ impl SidebarMotionState {
             nav_len,
             bots_len,
             active,
+            active_index,
             folds_open,
         } = *input;
         resize_tools(&mut self.nav_tools, nav_len);
         resize_tools(&mut self.bots_tools, bots_len);
+
+        // 导航项可隐藏 / 重排：行号超出当前行数时同样视作「已离开」，避免
+        // 列表再长回来时旧行号「复活」（与 Bot 子行同一处理）。
+        self.nav_row = self.nav_row.filter(|index| *index < nav_len);
+        self.nav_hover = self.nav_hover.filter(|index| *index < nav_len);
 
         // Bot 条目会被配置增删：行号超出当前行数时视作「已离开」，并把过滤后的
         // 结果写回，避免列表再长回来时旧行号「复活」。
@@ -563,9 +766,8 @@ impl SidebarMotionState {
         }
 
         // A18：填充几何跟着「最后停留行」，可见性还要排除当前激活行（ownsFill）。
-        let active_index = workbench_nav_index(active);
         let nav_placed = self.nav_over && self.nav_row.is_some();
-        let nav_visible = nav_placed && self.nav_row != Some(active_index);
+        let nav_visible = nav_placed && self.nav_row != active_index;
         let nav_rect = match self.nav_row {
             Some(index) => nav_fill_rect(index),
             None => self.nav.rect_at(now),
@@ -757,19 +959,6 @@ fn resize_tools(tools: &mut Vec<InterruptibleTransition>, len: usize) {
         return;
     }
     tools.resize_with(len, || InterruptibleTransition::new(0.0, DURATION_FAST));
-}
-
-/// 导航项在列表中的行号（与 `render_workbench` 的行序一致）。
-fn workbench_nav_index(nav: WorkbenchNav) -> usize {
-    match nav {
-        WorkbenchNav::NewSession => 0,
-        WorkbenchNav::Overview => 1,
-        WorkbenchNav::Artifacts => 2,
-        WorkbenchNav::Routines => 3,
-        WorkbenchNav::Marketplace => 4,
-        WorkbenchNav::Usage => 5,
-        WorkbenchNav::Bot => 6,
-    }
 }
 
 /// 悬停开关到插值目标的映射：`true → 1.0`（完全显形），`false → 0.0`。
@@ -1150,8 +1339,10 @@ impl SidebarView {
             .map(|spec| crate::shortcuts::keycaps_text(&spec.keycaps(), spec.uses_mac_symbols()))
             .unwrap_or_default();
 
-        // 导航 7 行：新建会话 + 6 个入口；行序就是滑行填充的悬停索引。
-        let mut rows: Vec<NavRow> = Vec::with_capacity(7);
+        // 导航行：新建会话固定第一，其后按配置的可见顺序渲染内置导航项；
+        // 行序就是滑行填充的悬停索引，激活行号按当前可见行实时解析。
+        let visible_entries = visible_nav_entries(&wb.nav_order, &wb.nav_hidden);
+        let mut rows: Vec<NavRow> = Vec::with_capacity(visible_entries.len() + 1);
         rows.push(NavRow {
             nav: WorkbenchNav::NewSession,
             label: "新建会话",
@@ -1167,50 +1358,13 @@ impl SidebarView {
             ),
             badge: None,
         });
-        let items: [(WorkbenchNav, &str, IconName, SidebarAction); 6] = [
-            (
-                WorkbenchNav::Overview,
-                "总览",
-                IconName::LayoutDashboard,
-                SidebarAction::OpenOverview,
-            ),
-            (
-                WorkbenchNav::Artifacts,
-                "产物",
-                IconName::Package,
-                SidebarAction::OpenArtifacts,
-            ),
-            (
-                WorkbenchNav::Routines,
-                "定时任务",
-                IconName::CalendarClock,
-                SidebarAction::OpenRoutines,
-            ),
-            (
-                WorkbenchNav::Marketplace,
-                "市场",
-                IconName::Store,
-                SidebarAction::OpenMarketplace,
-            ),
-            (
-                WorkbenchNav::Usage,
-                "用量",
-                IconName::ChartPie,
-                SidebarAction::OpenUsage,
-            ),
-            (
-                WorkbenchNav::Bot,
-                "Bot",
-                IconName::Bot,
-                SidebarAction::OpenBot,
-            ),
-        ];
-        rows.extend(items.into_iter().map(|(nav, label, icon, action)| {
+        rows.extend(visible_entries.into_iter().map(|entry| {
+            let nav = entry.nav;
             NavRow {
                 nav,
-                label,
-                icon,
-                action,
+                label: entry.label,
+                icon: entry.icon,
+                action: workbench_nav_action(nav),
                 active: wb.active == nav,
                 end: None,
                 badge: (nav == WorkbenchNav::Usage)
@@ -1227,6 +1381,7 @@ impl SidebarView {
             }
         }));
         let nav_len = rows.len();
+        let active_index = rows.iter().position(|row| row.active);
 
         // 每帧只推进一次状态机：目标没变时所有 `retarget` 都是空操作，
         // 全部播完后 `is_running` 返回 false，空闲时不再申请下一帧。
@@ -1236,6 +1391,7 @@ impl SidebarView {
             nav_len,
             bots_len: wb.bots.len(),
             active: wb.active,
+            active_index,
             folds_open: [wb.bots_expanded, wb.projects_expanded],
         };
         motion.update(cx, |state, _| state.sync(now, &input));
@@ -1287,7 +1443,24 @@ impl SidebarView {
             .pt(px(4.))
             .pb(px(10.))
             .child(nav_host)
-            .child(div().mt(px(ROW_GAP)).h(px(1.)).w_full().bg(hairline));
+            .child(
+                h_flex()
+                    .w_full()
+                    .mt(px(ROW_GAP))
+                    .h(px(22.))
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().h(px(1.)).bg(hairline))
+                    .child(
+                        Button::new("kettu-nav-customize")
+                            .ghost()
+                            .xsmall()
+                            .selected(wb.nav_customize_open)
+                            .icon(Icon::new(IconName::SlidersHorizontal).size_3())
+                            .tooltip("自定义导航")
+                            .on_click(self.dispatch(SidebarAction::ToggleNavCustomize)),
+                    ),
+            );
 
         // Bot 行：空态与有内容都渲染「新增 Bot」按钮；Bot 目前只是本地配置
         // 标签（尚无运行时后端），文案如实说明。子行同样由一条滑行填充托管。
@@ -1836,6 +2009,199 @@ fn workbench_nav_id(nav: WorkbenchNav) -> &'static str {
     }
 }
 
+/// 侧栏导航自定义菜单：列出全部真实内置导航项，支持显隐切换、上下移与恢复默认。
+///
+/// 只负责「长什么样」；顺序 / 显隐变更通过 [`SidebarAction`] 派发回壳层，由
+/// `SidebarNavSettings` 走既有的防抖配置落盘。
+#[derive(IntoElement)]
+pub struct NavCustomizeMenu {
+    /// 全部内置导航项（可见项按当前顺序在前、隐藏项在后）。
+    pub entries: Vec<NavCustomizeEntry>,
+    /// 统一动作回调（`ToggleNavEntry` / `MoveNavEntry` / `ResetNavEntries`）。
+    pub on_action: SidebarActionHandler,
+}
+
+impl RenderOnce for NavCustomizeMenu {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_default = nav_customize_is_default(&self.entries);
+        let rows: Vec<AnyElement> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let on_toggle = self.on_action.clone();
+                let toggle_id = entry.id.to_string();
+                let on_move_up = self.on_action.clone();
+                let up_id = entry.id.to_string();
+                let on_move_down = self.on_action.clone();
+                let down_id = entry.id.to_string();
+                let label_color = if entry.visible {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
+                h_flex()
+                    .id(("kettu-nav-customize-row", index))
+                    .w_full()
+                    .h(px(32.))
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(6.))
+                    .rounded(px(7.))
+                    .child(
+                        Button::new(("kettu-nav-customize-visibility", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(
+                                Icon::new(if entry.visible {
+                                    IconName::Eye
+                                } else {
+                                    IconName::EyeOff
+                                })
+                                .size_3(),
+                            )
+                            .tooltip(if entry.visible {
+                                "隐藏导航项"
+                            } else {
+                                "显示导航项"
+                            })
+                            .on_click(move |event, window, cx| {
+                                on_toggle(
+                                    SidebarAction::ToggleNavEntry(toggle_id.clone()),
+                                    event,
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+                    .child(Icon::new(entry.icon).size_3p5().text_color(label_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(label_color)
+                            .child(entry.label),
+                    )
+                    .child(
+                        Button::new(("kettu-nav-customize-up", index))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!entry.can_move_up)
+                            .icon(Icon::new(IconName::ArrowUp).size_3())
+                            .tooltip("上移")
+                            .on_click(move |event, window, cx| {
+                                on_move_up(
+                                    SidebarAction::MoveNavEntry {
+                                        id: up_id.clone(),
+                                        delta: -1,
+                                    },
+                                    event,
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new(("kettu-nav-customize-down", index))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!entry.can_move_down)
+                            .icon(Icon::new(IconName::ArrowDown).size_3())
+                            .tooltip("下移")
+                            .on_click(move |event, window, cx| {
+                                on_move_down(
+                                    SidebarAction::MoveNavEntry {
+                                        id: down_id.clone(),
+                                        delta: 1,
+                                    },
+                                    event,
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let on_reset = self.on_action.clone();
+        v_flex()
+            .id("kettu-nav-customize-menu")
+            .w(NAV_CUSTOMIZE_WIDTH)
+            .max_h(NAV_CUSTOMIZE_MAX_HEIGHT)
+            .rounded(px(12.))
+            .bg(theme.popover)
+            .text_color(theme.foreground)
+            .border_1()
+            .border_color(theme.border)
+            .shadow(vec![box_shadow(
+                0.,
+                12.,
+                32.,
+                0.,
+                theme.foreground.alpha(0.16),
+            )])
+            .overflow_hidden()
+            // 菜单内部点击不冒泡到遮罩（遮罩负责「点外部关闭」）。
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .pb(px(6.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child("自定义导航"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} 项", self.entries.len())),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("kettu-nav-customize-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(6.))
+                    .pb(px(6.))
+                    .children(rows),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        Button::new("kettu-nav-customize-reset")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .disabled(is_default)
+                            .icon(Icon::new(IconName::RotateCcw).size_3())
+                            .label("恢复默认")
+                            .on_click(move |event, window, cx| {
+                                on_reset(SidebarAction::ResetNavEntries, event, window, cx)
+                            }),
+                    ),
+            )
+    }
+}
+
 /// 给布局测试挂 `debug_selector`（仅测试构建记录边界，生产构建原样返回）。
 #[cfg(test)]
 fn probe<E: InteractiveElement>(el: E, selector: &'static str) -> E {
@@ -1862,15 +2228,30 @@ fn probe_dynamic<E>(el: E, _selector: impl Fn() -> String + 'static) -> E {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use gpui_kit::px;
+
     use super::{
-        bot_fill_rect, footer_fill_rect, nav_fill_rect, FoldGlide, MotionInput, SidebarMotionState,
-        WorkbenchNav, BOT_ROW_HEIGHT, DURATION_FAST, DURATION_GLIDE, DURATION_PULSE_REVEAL,
-        DURATION_XS, FOOTER_FILL_HEIGHT, NAV_ROW_HEIGHT, ROW_GAP,
+        bot_fill_rect, builtin_nav, footer_fill_rect, nav_customize_entries,
+        nav_customize_is_default, nav_customize_menu_origin, nav_fill_rect, visible_nav_entries,
+        FoldGlide, MotionInput, SidebarMotionState, WorkbenchNav, BOT_ROW_HEIGHT, DURATION_FAST,
+        DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS, FOOTER_FILL_HEIGHT,
+        NAV_CUSTOMIZE_WIDTH, NAV_ROW_HEIGHT, ROW_GAP,
     };
     use crate::motion::{DURATION_BASE, DURATION_OPEN};
 
     fn step(millis: u64) -> Duration {
         Duration::from_millis(millis)
+    }
+
+    /// 默认顺序下激活项所在的行号（合成输入只用来验证状态机对行号的响应）。
+    fn default_nav_index(active: WorkbenchNav) -> Option<usize> {
+        if active == WorkbenchNav::NewSession {
+            return Some(0);
+        }
+        melody_core::config::SIDEBAR_NAV_IDS
+            .iter()
+            .position(|id| builtin_nav(id).is_some_and(|entry| entry.nav == active))
+            .map(|index| index + 1)
     }
 
     /// 默认输入：7 行导航、无 Bot、两个折叠分组都展开、动效开启。
@@ -1880,6 +2261,7 @@ mod tests {
             nav_len: 7,
             bots_len: 0,
             active,
+            active_index: default_nav_index(active),
             folds_open: [true, true],
         }
     }
@@ -2002,6 +2384,116 @@ mod tests {
             "滑到行间空隙时行尾工具必须收起"
         );
         assert!(!state.is_running(after));
+    }
+
+    #[test]
+    fn nav_ordering_helper_filters_hidden_unknown_and_duplicates() {
+        // 可见顺序按配置执行；未知 / 重复 / 隐藏项被忽略；缺失的已知项按默认顺序补齐。
+        let order = vec![
+            "usage".to_string(),
+            "ghost".to_string(),
+            "overview".to_string(),
+            "usage".to_string(),
+            "bot".to_string(),
+        ];
+        let hidden = vec!["artifacts".to_string(), "bot".to_string()];
+        let entries = visible_nav_entries(&order, &hidden);
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            ids,
+            vec!["usage", "overview", "routines", "marketplace"],
+            "缺失项按默认顺序补齐，隐藏项不得出现"
+        );
+
+        // 全部隐藏时返回空列表，不把内置项复活。
+        let all_hidden = vec![
+            "overview".to_string(),
+            "artifacts".to_string(),
+            "routines".to_string(),
+            "marketplace".to_string(),
+            "usage".to_string(),
+            "bot".to_string(),
+        ];
+        assert!(visible_nav_entries(&[], &all_hidden).is_empty());
+    }
+
+    #[test]
+    fn nav_customize_entries_show_visible_then_hidden_with_move_bounds() {
+        let order = vec![
+            "usage".to_string(),
+            "overview".to_string(),
+            "artifacts".to_string(),
+            "routines".to_string(),
+            "marketplace".to_string(),
+            "bot".to_string(),
+        ];
+        let hidden = vec![
+            "artifacts".to_string(),
+            "bot".to_string(),
+            "ghost".to_string(),
+        ];
+        let entries = nav_customize_entries(&order, &hidden);
+        let visible: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.visible)
+            .map(|entry| entry.id)
+            .collect();
+        let hidden_ids: Vec<&str> = entries
+            .iter()
+            .filter(|entry| !entry.visible)
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(
+            visible,
+            vec!["usage", "overview", "routines", "marketplace"],
+            "可见项保持配置顺序，缺失项补齐"
+        );
+        assert_eq!(hidden_ids, vec!["artifacts", "bot"], "隐藏项按默认顺序列出");
+        assert_eq!(entries.len(), 6, "每个内置项只出现一次，未知 id 不出现");
+        assert!(!nav_customize_is_default(&entries));
+
+        // 首项不能上移、末项不能下移；隐藏项不参与排序。
+        let Some(first) = entries.iter().find(|entry| entry.id == "usage") else {
+            panic!("自定义菜单必须列出 usage");
+        };
+        assert!(!first.can_move_up && first.can_move_down);
+        let Some(last) = entries.iter().find(|entry| entry.id == "marketplace") else {
+            panic!("自定义菜单必须列出 marketplace");
+        };
+        assert!(last.can_move_up && !last.can_move_down);
+        for entry in entries.iter().filter(|entry| !entry.visible) {
+            assert!(!entry.can_move_up && !entry.can_move_down);
+        }
+
+        let default_entries =
+            nav_customize_entries(&melody_core::config::default_sidebar_nav_order(), &[]);
+        assert!(nav_customize_is_default(&default_entries));
+    }
+
+    #[test]
+    fn nav_customize_menu_sits_below_the_nav_rows() {
+        let three = nav_customize_menu_origin(3);
+        let six = nav_customize_menu_origin(6);
+        assert!(six.y > three.y, "可见行越多，菜单锚点越往下");
+        assert!(three.x > crate::shell::icon_rail::ICON_RAIL_WIDTH);
+        assert_eq!(NAV_CUSTOMIZE_WIDTH, px(236.));
+    }
+
+    #[test]
+    fn hidden_active_entry_keeps_the_glide_fill_visible() {
+        let start = Instant::now();
+        let mut state = SidebarMotionState::new();
+        state.set_nav_over(true);
+        state.enter_nav_row(0);
+        let mut hidden_active = input(WorkbenchNav::Bot);
+        hidden_active.active_index = None;
+        state.sync(start, &hidden_active);
+        let shown = state.frame(start + DURATION_GLIDE).nav_fill;
+        assert_eq!(shown.rect, nav_fill_rect(0));
+        assert!(
+            (shown.opacity - 1.0).abs() < f32::EPSILON,
+            "激活项被隐藏时没有 ownsFill 行，填充应正常显示"
+        );
     }
 
     #[test]
@@ -2556,6 +3048,18 @@ mod render_tests {
     /// 让测试真正走一遍带 `use_keyed_state` 的渲染路径。
     struct SidebarHarness {
         active: WorkbenchNav,
+        nav_order: Vec<String>,
+        nav_hidden: Vec<String>,
+    }
+
+    impl SidebarHarness {
+        fn new(active: WorkbenchNav) -> Self {
+            Self {
+                active,
+                nav_order: melody_core::config::default_sidebar_nav_order(),
+                nav_hidden: Vec::new(),
+            }
+        }
     }
 
     impl Render for SidebarHarness {
@@ -2584,6 +3088,9 @@ mod render_tests {
                     update_detail: String::new(),
                     update_card_dismissed: true,
                     usage_badge: None,
+                    nav_order: self.nav_order.clone(),
+                    nav_hidden: self.nav_hidden.clone(),
+                    nav_customize_open: false,
                     workbench_tree: div().into_any_element(),
                 }),
                 motion_enabled: true,
@@ -2603,9 +3110,8 @@ mod render_tests {
     #[gpui_kit::test]
     fn workbench_rows_sit_on_the_glide_grid(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (_harness, cx) = cx.add_window_view(|_window, _cx| SidebarHarness {
-            active: WorkbenchNav::Overview,
-        });
+        let (_harness, cx) =
+            cx.add_window_view(|_window, _cx| SidebarHarness::new(WorkbenchNav::Overview));
         cx.simulate_resize(size(px(240.), px(720.)));
         cx.update(|window, cx| {
             let _ = window.draw(cx);
@@ -2631,5 +3137,44 @@ mod render_tests {
             let _ = window.draw(cx);
         });
         assert_eq!(row_bounds(cx, "kettu-nav-overview"), overview);
+    }
+
+    #[gpui_kit::test]
+    fn workbench_rows_follow_configured_order_and_hidden_entries(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_harness, cx) = cx.add_window_view(|_window, _cx| SidebarHarness {
+            active: WorkbenchNav::Overview,
+            nav_order: vec![
+                "usage".to_string(),
+                "overview".to_string(),
+                "artifacts".to_string(),
+                "routines".to_string(),
+                "marketplace".to_string(),
+                "bot".to_string(),
+            ],
+            nav_hidden: vec!["usage".to_string()],
+        });
+        cx.simulate_resize(size(px(240.), px(720.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 隐藏的用量行不渲染；其余项按配置顺序排在新建会话之后。
+        assert!(
+            cx.debug_bounds("kettu-nav-usage").is_none(),
+            "隐藏的内置导航项不得渲染"
+        );
+        let new_session = row_bounds(cx, "kettu-nav-new-session");
+        let overview = row_bounds(cx, "kettu-nav-overview");
+        let artifacts = row_bounds(cx, "kettu-nav-artifacts");
+        assert_eq!(
+            overview.origin.y - new_session.origin.y,
+            px(NAV_ROW_HEIGHT + ROW_GAP)
+        );
+        assert_eq!(
+            artifacts.origin.y - overview.origin.y,
+            px(NAV_ROW_HEIGHT + ROW_GAP)
+        );
+        assert!(row_bounds(cx, "kettu-nav-bot").origin.y > artifacts.origin.y);
     }
 }
