@@ -5,6 +5,7 @@
 //! 报告真实路径或错误原因。
 
 use std::{
+    collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -223,14 +224,18 @@ pub(super) fn conversation_markdown(
 ) -> String {
     let mut body = MarkdownBuilder::default();
     let mut stored_items: Vec<StoredItem<'_>> = Vec::with_capacity(stored.len());
+    let mut stored_ids: HashSet<&str> = HashSet::with_capacity(stored.len());
     for message in stored {
+        stored_ids.insert(message.id.as_str());
+        // 与 ChatState::history 的角色映射一致：只有 user 是用户块，其余
+        // （assistant / system / tool）都按助手块导出。
         match message.role {
             MessageRole::User => {
                 let text = message.content_md.as_str();
                 body.user(text);
                 stored_items.push(StoredItem::User { text });
             }
-            MessageRole::Assistant => {
+            MessageRole::Assistant | MessageRole::System | MessageRole::Tool => {
                 let text = message.content_md.as_str();
                 let tools = parse_tools(message.tool_calls_json.as_deref());
                 body.assistant_text(text);
@@ -239,26 +244,56 @@ pub(super) fn conversation_markdown(
                 }
                 stored_items.push(StoredItem::Assistant { text, tools });
             }
-            _ => {}
         }
     }
     // 实时块不保证带 message_id（引擎落库后不回写 id），而且工具调用会把一段
     // 助手回复切成多个 Assistant 块（[Assistant, Tool, Assistant]），存储里却
-    // 是拼接好的单条助手消息。因此把 User 之后连续的 Assistant / Tool 块按
-    // 回合缓冲，拼接正文后再与下一条未消费的存储助手消息对账。
+    // 是拼接好的单条助手消息。因此：
+    // - 带 message_id 且该 id 已在存储里的历史块直接跳过（含其后的历史工具块）；
+    // - 带 message_id 但不在存储里的块原样输出，不参与正文对账；
+    // - 只有不带 message_id 的实时块才按回合缓冲，拼接正文后与下一条未消费
+    //   的存储助手消息对账。
     let mut cursor = 0usize;
-    let mut turn: Vec<TurnItem<'_>> = Vec::new();
+    let mut turn = TurnBuffer::default();
+    let mut skip_history_tools = false;
     for block in blocks {
         match block {
-            Block::User { text, .. } => {
+            Block::User { text, message_id } => {
                 flush_turn(&mut body, &stored_items, &mut cursor, &mut turn);
+                skip_history_tools = false;
+                if let Some(id) = message_id.as_deref() {
+                    if stored_ids.contains(id) {
+                        continue;
+                    }
+                    body.user(text);
+                    continue;
+                }
                 if consume_user(&stored_items, &mut cursor, text) {
                     continue;
                 }
                 body.user(text);
             }
-            Block::Assistant(assistant) => turn.push(TurnItem::Text(&assistant.text)),
-            Block::Tool { view, .. } => turn.push(TurnItem::Tool(view)),
+            Block::Assistant(assistant) => {
+                if let Some(id) = assistant.message_id.as_deref() {
+                    flush_turn(&mut body, &stored_items, &mut cursor, &mut turn);
+                    if stored_ids.contains(id) {
+                        skip_history_tools = true;
+                        continue;
+                    }
+                    skip_history_tools = false;
+                    turn.foreign_history = true;
+                    turn.push(TurnItem::Text(&assistant.text));
+                    continue;
+                }
+                skip_history_tools = false;
+                turn.push(TurnItem::Text(&assistant.text));
+            }
+            Block::Tool { view, .. } => {
+                if skip_history_tools {
+                    continue;
+                }
+                turn.push(TurnItem::Tool(view));
+            }
             Block::Notice { .. } | Block::Delegation { .. } => {}
         }
     }
@@ -333,6 +368,29 @@ enum TurnItem<'a> {
     Tool(&'a ToolCallView),
 }
 
+/// 一个实时回合的缓冲：不带 message_id 的助手片段与工具卡。
+#[derive(Default)]
+struct TurnBuffer<'a> {
+    items: Vec<TurnItem<'a>>,
+    /// 本回合含有带 message_id 但不在存储里的历史块：原样输出，不做正文对账。
+    foreign_history: bool,
+}
+
+impl<'a> TurnBuffer<'a> {
+    fn push(&mut self, item: TurnItem<'a>) {
+        self.items.push(item);
+    }
+}
+
+fn emit_turn_items(body: &mut MarkdownBuilder, items: &[TurnItem<'_>]) {
+    for item in items {
+        match item {
+            TurnItem::Text(text) => body.assistant_text(text),
+            TurnItem::Tool(view) => body.tool(view),
+        }
+    }
+}
+
 /// 把连续的助手 / 工具块按「助手片段」分组：每个文本片段开一组，紧随其后的
 /// 工具块归入该组；开头没有文本的工具块单独成组。
 fn turn_groups(items: &[TurnItem<'_>]) -> Vec<Range<usize>> {
@@ -394,19 +452,25 @@ fn consume_tool(pending: &mut Vec<ToolCallView>, view: &ToolCallView) -> bool {
     true
 }
 
-/// 处理一个回合缓冲：从最长的助手片段前缀开始，拼出正文并匹配下一条未消费
-/// 的存储助手消息；命中则消耗该存储消息、吞掉已落库片段与工具卡，只保留
+/// 处理一个实时回合缓冲：从最长的助手片段前缀开始，拼出正文并匹配下一条
+/// 未消费的存储助手消息；命中则消耗该存储消息、吞掉已落库片段与工具卡，只保留
 /// 额外未落库的工具卡；整段都匹配不上才按原顺序作为实时内容输出。
 fn flush_turn(
     body: &mut MarkdownBuilder,
     stored: &[StoredItem<'_>],
     cursor: &mut usize,
-    turn: &mut Vec<TurnItem<'_>>,
+    turn: &mut TurnBuffer<'_>,
 ) {
-    if turn.is_empty() {
+    let emit_all = turn.foreign_history;
+    turn.foreign_history = false;
+    let items = std::mem::take(&mut turn.items);
+    if items.is_empty() {
         return;
     }
-    let items = std::mem::take(turn);
+    if emit_all {
+        emit_turn_items(body, &items);
+        return;
+    }
     let groups = turn_groups(&items);
     let mut position = 0usize;
     while position < items.len() {
@@ -438,12 +502,7 @@ fn flush_turn(
             }
             position = end;
         } else {
-            for item in &items[position..] {
-                match item {
-                    TurnItem::Text(text) => body.assistant_text(text),
-                    TurnItem::Tool(view) => body.tool(view),
-                }
-            }
+            emit_turn_items(body, &items[position..]);
             position = items.len();
         }
     }
@@ -796,6 +855,60 @@ mod tests {
         assert_eq!(format_utc(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(format_utc(1_700_000_000_000), "2023-11-14 22:13:20 UTC");
         assert_eq!(format_utc(951_782_400_000), "2000-02-29 00:00:00 UTC");
+    }
+
+    #[test]
+    fn conversation_markdown_reconciles_stored_system_message_history() {
+        let stored = vec![
+            Message::new("s1", MessageRole::User, "用户问题"),
+            Message::new("s1", MessageRole::System, "系统提示"),
+            Message::new("s1", MessageRole::Assistant, "助手回答"),
+        ];
+        let blocks = vec![
+            user_block("用户问题", Some(stored[0].id.as_str())),
+            assistant_block("系统提示", Some(stored[1].id.as_str())),
+            assistant_block("助手回答", Some(stored[2].id.as_str())),
+        ];
+
+        for markdown in [
+            conversation_markdown(&meta(), &stored, &blocks),
+            conversation_markdown(&meta(), &stored, &[]),
+        ] {
+            assert_eq!(markdown.matches("用户问题").count(), 1, "{markdown}");
+            assert_eq!(markdown.matches("系统提示").count(), 1, "{markdown}");
+            assert_eq!(markdown.matches("助手回答").count(), 1, "{markdown}");
+            let user_at = markdown.find("用户问题").expect("用户内容");
+            let system_at = markdown.find("系统提示").expect("系统内容");
+            let assistant_at = markdown.find("助手回答").expect("助手内容");
+            assert!(
+                user_at < system_at && system_at < assistant_at,
+                "顺序应与存储一致：{markdown}"
+            );
+        }
+    }
+
+    #[test]
+    fn conversation_markdown_reconciles_stored_tool_role_history() {
+        let stored = vec![
+            Message::new("s1", MessageRole::Tool, "工具输出文本"),
+            Message::new("s1", MessageRole::Assistant, "助手回答"),
+        ];
+        let blocks = vec![
+            assistant_block("工具输出文本", Some(stored[0].id.as_str())),
+            assistant_block("助手回答", Some(stored[1].id.as_str())),
+        ];
+
+        for markdown in [
+            conversation_markdown(&meta(), &stored, &blocks),
+            conversation_markdown(&meta(), &stored, &[]),
+        ] {
+            assert_eq!(markdown.matches("工具输出文本").count(), 1, "{markdown}");
+            assert_eq!(markdown.matches("助手回答").count(), 1, "{markdown}");
+            assert_eq!(markdown.matches("## 助手").count(), 1, "{markdown}");
+            let tool_at = markdown.find("工具输出文本").expect("工具角色内容");
+            let assistant_at = markdown.find("助手回答").expect("助手内容");
+            assert!(tool_at < assistant_at, "顺序应与存储一致：{markdown}");
+        }
     }
 
     #[test]
