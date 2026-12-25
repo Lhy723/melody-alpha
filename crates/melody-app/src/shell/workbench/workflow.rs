@@ -18,7 +18,7 @@ use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
 use melody_engine::EngineCmd;
 
 use super::agent_icon;
-use super::chat::ChatState;
+use super::chat::{Block, ChatState};
 use super::view::{probe, probe_dynamic, Palette, WorkbenchView};
 use crate::motion;
 
@@ -124,6 +124,23 @@ pub(super) fn preset_launch_error(
     None
 }
 
+/// 从指定块基线之后找最后一条非空助手正文。
+///
+/// 交接摘要借此限定在刚结束的步骤内：上一步只有工具调用或空正文时返回 `None`，
+/// 不会把更早步骤的回复冒充成上一步结果。
+pub(super) fn last_assistant_text_since(chat: &ChatState, baseline: usize) -> Option<String> {
+    chat.blocks
+        .iter()
+        .skip(baseline)
+        .rev()
+        .find_map(|block| match block {
+            Block::Assistant(assistant) if !assistant.text.trim().is_empty() => {
+                Some(assistant.text.clone())
+            }
+            _ => None,
+        })
+}
+
 /// 裁剪上一步的最终回复，最多保留 [`HANDOFF_SUMMARY_MAX_CHARS`] 个字符。
 pub(super) fn capped_handoff_summary(text: &str) -> String {
     let trimmed = text.trim();
@@ -224,10 +241,12 @@ pub(super) struct WorkflowRunner {
     current: usize,
     phase: WorkflowRunPhase,
     session_id: String,
-    /// 当前会话实际使用的 Agent 预设（每次切换到新会话后更新）。
+    /// 当前会话实际使用的 Agent 预设（切换成功后才更新）。
     current_preset: Option<String>,
     /// 从起始会话预设算出的每步会话形态。
     step_plans: Vec<StepSessionPlan>,
+    /// 当前步骤开始派发时的对话块基线；交接摘要只扫描这之后的内容。
+    step_block_baseline: usize,
 }
 
 impl WorkflowRunner {
@@ -246,6 +265,7 @@ impl WorkflowRunner {
             session_id: session_id.to_string(),
             current_preset,
             step_plans,
+            step_block_baseline: 0,
         }
     }
 
@@ -288,13 +308,12 @@ impl WorkflowRunner {
         };
         let agent_preset = match &plan {
             StepSessionPlan::SwitchSession { preset } => Some(preset.clone()),
-            StepSessionPlan::ReuseSession => {
-                normalize_preset(step.agent_preset.as_deref()).map(str::to_string)
-            }
+            // 复用当前会话时显式下发当前会话的预设，避免未设预设的步骤退回 Composer 的 Agent。
+            StepSessionPlan::ReuseSession => match self.current_preset.as_deref() {
+                Some(preset) => Some(preset.to_string()),
+                None => normalize_preset(step.agent_preset.as_deref()).map(str::to_string),
+            },
         };
-        if let StepSessionPlan::SwitchSession { preset } = &plan {
-            self.current_preset = Some(preset.clone());
-        }
         WorkflowAction::SendStep {
             index,
             prompt: step.prompt,
@@ -305,8 +324,21 @@ impl WorkflowRunner {
     }
 
     /// 视图为新会话落库并激活后，把 runner 当前会话改绑过去。
-    pub(super) fn rebind_session(&mut self, session_id: String) {
+    ///
+    /// 只有切换真正成功才更新当前预设：失败的切换保留原会话预设，进度卡上的
+    /// 当前 Agent 才不会显示一个从未启动过的预设。
+    pub(super) fn rebind_session(&mut self, session_id: String, preset: String) {
         self.session_id = session_id;
+        self.current_preset = normalize_preset(Some(preset.as_str())).map(str::to_string);
+    }
+
+    /// 当前步骤派发时的对话块基线。
+    pub(super) fn step_block_baseline(&self) -> usize {
+        self.step_block_baseline
+    }
+
+    pub(super) fn set_step_block_baseline(&mut self, baseline: usize) {
+        self.step_block_baseline = baseline;
     }
 
     /// 当前步骤的回合正常结束：有闸门就暂停，否则推进到下一步或完成。
@@ -666,7 +698,7 @@ impl WorkbenchView {
             cx.notify();
             return;
         };
-        let Some((workflow_name, current_session_id, step_name)) =
+        let Some((workflow_name, current_session_id, step_name, previous_baseline)) =
             self.workflow_run.as_ref().map(|runner| {
                 let step_name = runner
                     .steps()
@@ -677,6 +709,7 @@ impl WorkbenchView {
                     runner.workflow_name().to_string(),
                     runner.session_id().to_string(),
                     step_name,
+                    runner.step_block_baseline(),
                 )
             })
         else {
@@ -697,75 +730,88 @@ impl WorkbenchView {
             return;
         };
 
-        let (target_session, target_workspace, effective_prompt, skip_home_transition) =
-            match session {
-                StepSessionPlan::ReuseSession => {
-                    self.flush_draft_session(cx);
-                    (current_session, current_workspace, prompt, false)
-                }
-                StepSessionPlan::SwitchSession { preset } => {
-                    let previous_summary = self
+        let (
+            target_session,
+            target_workspace,
+            effective_prompt,
+            skip_home_transition,
+            next_baseline,
+        ) = match session {
+            StepSessionPlan::ReuseSession => {
+                self.flush_draft_session(cx);
+                let baseline = self
+                    .chats
+                    .get(&current_session_id)
+                    .map_or(0, |chat| chat.blocks.len());
+                (current_session, current_workspace, prompt, false, baseline)
+            }
+            StepSessionPlan::SwitchSession { preset } => {
+                let previous_summary = self
+                    .chats
+                    .get(&current_session_id)
+                    .and_then(|chat| last_assistant_text_since(chat, previous_baseline));
+                let effective_prompt = match handoff.as_ref() {
+                    Some(handoff) => {
+                        build_handoff_prompt(&prompt, handoff, previous_summary.as_deref())
+                    }
+                    None => prompt,
+                };
+                let draft_is_current = self
+                    .draft_session
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == current_session_id);
+                let replacing_empty_draft = draft_is_current
+                    && self
                         .chats
                         .get(&current_session_id)
-                        .and_then(ChatState::last_assistant_text);
-                    let effective_prompt = match handoff.as_ref() {
-                        Some(handoff) => {
-                            build_handoff_prompt(&prompt, handoff, previous_summary.as_deref())
-                        }
-                        None => prompt,
-                    };
-                    let draft_is_current = self
-                        .draft_session
-                        .as_ref()
-                        .is_some_and(|draft| draft.id == current_session_id);
-                    let replacing_empty_draft = draft_is_current
-                        && self
-                            .chats
-                            .get(&current_session_id)
-                            .is_none_or(|chat| chat.blocks.is_empty());
-                    // 草稿里有内容才落库；空草稿等新会话创建成功后再丢弃，失败时保留原会话。
-                    if draft_is_current && !replacing_empty_draft {
-                        self.flush_draft_session(cx);
-                    }
-                    let new_session = match self.start_workflow_session(
-                        &current_session.workspace_id,
-                        &preset,
-                        &workflow_name,
-                        &step_name,
-                        cx,
-                    ) {
-                        Ok(session) => session,
-                        Err(message) => {
-                            if let Some(runner) = self.workflow_run.as_mut() {
-                                runner.fail(message);
-                            }
-                            cx.notify();
-                            return;
-                        }
-                    };
-                    if replacing_empty_draft {
-                        self.chats.remove(&current_session_id);
-                    } else {
-                        if let Some(chat) = self.chats.get_mut(&current_session_id) {
-                            chat.notice(format!(
-                            "工作流「{workflow_name}」已切换到新会话继续执行（Agent：{preset}）。"
-                        ));
-                        }
-                    }
-                    if let Some(runner) = self.workflow_run.as_mut() {
-                        runner.rebind_session(new_session.id.clone());
-                    }
-                    let Some(workspace) = self.workspace_path_for(&new_session.workspace_id) else {
+                        .is_none_or(|chat| chat.blocks.is_empty());
+                // 草稿里有内容才落库；空草稿等新会话创建成功后再丢弃，失败时保留原会话。
+                if draft_is_current && !replacing_empty_draft {
+                    self.flush_draft_session(cx);
+                }
+                let new_session = match self.start_workflow_session(
+                    &current_session.workspace_id,
+                    &preset,
+                    &workflow_name,
+                    &step_name,
+                    cx,
+                ) {
+                    Ok(session) => session,
+                    Err(message) => {
                         if let Some(runner) = self.workflow_run.as_mut() {
-                            runner.fail("工作区不存在，无法继续工作流".to_string());
+                            runner.fail(message);
                         }
                         cx.notify();
                         return;
+                    }
+                };
+                let moved = self.transfer_queued_prompts(&current_session_id, &new_session.id);
+                if replacing_empty_draft {
+                    self.chats.remove(&current_session_id);
+                } else if let Some(chat) = self.chats.get_mut(&current_session_id) {
+                    let queued_note = if moved > 0 {
+                        format!("，{moved} 条排队消息已转到新会话")
+                    } else {
+                        String::new()
                     };
-                    (new_session, workspace, effective_prompt, true)
+                    chat.notice(format!(
+                        "工作流「{workflow_name}」已切换到新会话继续执行（Agent：{preset}）{queued_note}。"
+                    ));
                 }
-            };
-        if !self.dispatch_prompt_with_agent(
+                if let Some(runner) = self.workflow_run.as_mut() {
+                    runner.rebind_session(new_session.id.clone(), preset.clone());
+                }
+                let Some(workspace) = self.workspace_path_for(&new_session.workspace_id) else {
+                    if let Some(runner) = self.workflow_run.as_mut() {
+                        runner.fail("工作区不存在，无法继续工作流".to_string());
+                    }
+                    cx.notify();
+                    return;
+                };
+                (new_session, workspace, effective_prompt, true, 0)
+            }
+        };
+        if self.dispatch_prompt_with_agent(
             &target_session,
             target_workspace,
             effective_prompt,
@@ -776,8 +822,10 @@ impl WorkbenchView {
             cx,
         ) {
             if let Some(runner) = self.workflow_run.as_mut() {
-                runner.fail("引擎不可用，无法发送步骤提示词".to_string());
+                runner.set_step_block_baseline(next_baseline);
             }
+        } else if let Some(runner) = self.workflow_run.as_mut() {
+            runner.fail("引擎不可用，无法发送步骤提示词".to_string());
         }
         cx.notify();
     }
@@ -2081,10 +2129,12 @@ mod tests {
     use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
 
     use super::{
-        build_handoff_prompt, capped_handoff_summary, plan_step_session, plan_step_sessions,
-        preset_launch_error, StepHandoff, StepSessionPlan, WorkflowAction, WorkflowRunPhase,
-        WorkflowRunner, WorkflowStepState, HANDOFF_SUMMARY_MAX_CHARS,
+        build_handoff_prompt, capped_handoff_summary, last_assistant_text_since, plan_step_session,
+        plan_step_sessions, preset_launch_error, StepHandoff, StepSessionPlan, WorkflowAction,
+        WorkflowRunPhase, WorkflowRunner, WorkflowStepState, HANDOFF_SUMMARY_MAX_CHARS,
     };
+    use crate::shell::workbench::chat::{AssistantBlock, Block, ChatState};
+    use melody_engine::ToolCallView;
 
     fn step(id: &str, gate: bool) -> WorkflowStepConfig {
         WorkflowStepConfig {
@@ -2361,9 +2411,15 @@ mod tests {
             Some(switch(0, "执行 a", "codex", None)),
             "第一步预设与当前会话不同也要新开会话"
         );
-        assert_eq!(switched.session_preset(), Some("codex"));
+        assert_eq!(
+            switched.session_preset(),
+            Some("claude-code"),
+            "切换尚未成功前不能把当前预设改成目标 Agent"
+        );
         assert_eq!(switched.step_switch_preset(0), Some("codex"));
         assert!(switched.progress_label().contains("新会话 codex"));
+        switched.rebind_session("sess-2".to_string(), "codex".to_string());
+        assert_eq!(switched.session_preset(), Some("codex"));
 
         let mut same = WorkflowRunner::new(&definition, "sess-1", Some("codex".to_string()));
         assert_eq!(same.start(), Some(reuse(0, "执行 a", Some("codex"))));
@@ -2373,7 +2429,11 @@ mod tests {
 
         let unset_steps = workflow(vec![step_with_preset("a", false, None)]);
         let mut unset = WorkflowRunner::new(&unset_steps, "sess-1", Some("codex".to_string()));
-        assert_eq!(unset.start(), Some(reuse(0, "执行 a", None)));
+        assert_eq!(
+            unset.start(),
+            Some(reuse(0, "执行 a", Some("codex"))),
+            "未设预设的步骤显式沿用当前会话预设，而不是退回 Composer"
+        );
         assert_eq!(unset.session_preset(), Some("codex"));
     }
 
@@ -2388,7 +2448,10 @@ mod tests {
         ]);
         let mut runner =
             WorkflowRunner::new(&definition, "sess-1", Some("claude-code".to_string()));
-        assert_eq!(runner.start(), Some(reuse(0, "执行 a", None)));
+        assert_eq!(
+            runner.start(),
+            Some(reuse(0, "执行 a", Some("claude-code")))
+        );
 
         assert_eq!(
             runner.on_turn_finished(),
@@ -2406,15 +2469,16 @@ mod tests {
                 }),
             ))
         );
-        assert_eq!(runner.session_preset(), Some("codex"));
+        assert_eq!(runner.session_preset(), Some("claude-code"));
         assert!(runner.progress_label().contains("新会话 codex"));
-        runner.rebind_session("sess-2".to_string());
+        runner.rebind_session("sess-2".to_string(), "codex".to_string());
         assert_eq!(runner.session_id(), "sess-2");
+        assert_eq!(runner.session_preset(), Some("codex"));
 
         assert_eq!(
             runner.on_turn_finished(),
-            Some(reuse(2, "执行 c", None)),
-            "未指定预设的步骤沿用当前（已切换的）会话"
+            Some(reuse(2, "执行 c", Some("codex"))),
+            "未指定预设的步骤沿用当前（已切换的）会话预设"
         );
         assert_eq!(
             runner.on_turn_finished(),
@@ -2439,9 +2503,14 @@ mod tests {
                 }),
             ))
         );
-        assert_eq!(runner.session_preset(), Some("claude-code"));
-        runner.rebind_session("sess-3".to_string());
+        assert_eq!(
+            runner.session_preset(),
+            Some("codex"),
+            "切换未确认前当前预设仍为 codex"
+        );
+        runner.rebind_session("sess-3".to_string(), "claude-code".to_string());
         assert_eq!(runner.session_id(), "sess-3");
+        assert_eq!(runner.session_preset(), Some("claude-code"));
         assert_eq!(runner.on_turn_finished(), Some(WorkflowAction::Completed));
     }
 
@@ -2453,7 +2522,10 @@ mod tests {
         ]);
         let mut runner =
             WorkflowRunner::new(&definition, "sess-1", Some("claude-code".to_string()));
-        assert_eq!(runner.start(), Some(reuse(0, "执行 plan", None)));
+        assert_eq!(
+            runner.start(),
+            Some(reuse(0, "执行 plan", Some("claude-code")))
+        );
         assert_eq!(
             runner.on_turn_finished(),
             Some(WorkflowAction::AwaitApproval { index: 0 })
@@ -2482,9 +2554,64 @@ mod tests {
                 }),
             )
         );
+        assert_eq!(
+            runner.session_preset(),
+            Some("claude-code"),
+            "确认后、切换成功前当前预设仍是 claude-code"
+        );
+        runner.rebind_session("sess-2".to_string(), "codex".to_string());
         assert_eq!(runner.session_preset(), Some("codex"));
         assert_eq!(runner.step_state(0), WorkflowStepState::Done);
         assert_eq!(runner.step_state(1), WorkflowStepState::Running);
+    }
+
+    #[test]
+    fn last_assistant_text_since_ignores_earlier_steps_and_tool_only_turns() {
+        let chat = ChatState {
+            blocks: vec![
+                Block::Assistant(AssistantBlock {
+                    text: "更早步骤的结论".to_string(),
+                    thinking: String::new(),
+                    thinking_open: false,
+                    streaming: false,
+                    usage: None,
+                    duration_ms: 0,
+                    message_id: None,
+                }),
+                Block::User {
+                    text: "执行 b".to_string(),
+                    message_id: None,
+                },
+                Block::Tool {
+                    view: ToolCallView {
+                        id: "t1".to_string(),
+                        tool_name: Some("bash".to_string()),
+                        plugin_name: None,
+                        title: "运行测试".to_string(),
+                        kind: "execute".to_string(),
+                        status: "completed".to_string(),
+                        content: "ok".to_string(),
+                        input: None,
+                        output: None,
+                        diffs: Vec::new(),
+                        locations: Vec::new(),
+                        duration_ms: Some(1),
+                    },
+                    expanded: false,
+                },
+            ],
+            ..ChatState::new()
+        };
+        assert_eq!(
+            last_assistant_text_since(&chat, 0).as_deref(),
+            Some("更早步骤的结论")
+        );
+        assert_eq!(
+            last_assistant_text_since(&chat, 1),
+            None,
+            "基线之后只有工具调用时必须返回 None，不能拿更早步骤的助手回复充数"
+        );
+        assert_eq!(last_assistant_text_since(&chat, 99), None);
     }
 
     #[test]
