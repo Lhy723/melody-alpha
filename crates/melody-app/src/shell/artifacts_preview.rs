@@ -9,18 +9,26 @@
 //! 单个预览的交互，不伪造任何文件内容。
 
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Component, Path};
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    h_flex,
+    input::{Escape, Input, InputEvent, InputState},
+    notification::{Notification, NotificationType},
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::motion::{ease_out, DURATION_FAST};
+use crate::motion::{
+    ease_out, presence_offset, presence_opacity, PresenceTransition, DURATION_FAST,
+    DURATION_STANDARD,
+};
 use crate::plugins::renderer::{palette_from_app, render_markdown_readonly};
 use crate::theme_bridge::ShellPalette;
 
@@ -44,6 +52,8 @@ pub const MAX_ZOOM: f32 = 4.0;
 const ZOOM_LEVELS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 /// Markdown 文档内滚动区的高度上限（px），大纲点击跳转需要独立的滚动容器。
 const MARKDOWN_VIEW_MAX_HEIGHT: f32 = 540.0;
+/// 代码 / 纯文本预览滚动区的高度上限（px），查找步进时把当前命中行滚进视野。
+const TEXT_VIEW_MAX_HEIGHT: f32 = 540.0;
 /// 图片舞台高度（px）。
 const IMAGE_STAGE_HEIGHT: f32 = 420.0;
 /// 图片舞台内边距（px）；显示尺寸按 420px 高舞台减去内边距与边框计算。
@@ -61,6 +71,16 @@ const TABLE_COLUMN_WIDTH: f32 = 168.0;
 const TABLE_ROW_HEAD_WIDTH: f32 = 44.0;
 /// CSV / TSV 表格每行高度（px）。
 const TABLE_ROW_HEIGHT: f32 = 28.0;
+/// 预览查找最多计数 / 高亮的命中数；超出时计数带 `+` 并如实说明已封顶。
+pub const MAX_FIND_MATCHES: usize = 2_000;
+/// 行号栏宽度（px），固定宽度让所有行正文起点对齐。
+const LINE_NUMBER_GUTTER_WIDTH: f32 = 44.0;
+/// 代码 / 文本预览一次最多渲染的行数；长文件只渲染一段真实行号并如实说明。
+const PREVIEW_MAX_RENDERED_LINES: usize = 1_200;
+/// Markdown 查找结果面板最多列出的匹配行数（避免长文档一次渲染上千行）。
+const FIND_MATCH_LINES_MAX: usize = 60;
+/// 查找条高度（px）。
+const FIND_BAR_HEIGHT: f32 = 34.0;
 
 /// 文本预览的排版类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1007,14 +1027,566 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 /// 预览交互状态（缩放档位与 Markdown 滚动句柄）。
 ///
 /// 只在 [`artifacts_preview`] 内部使用：壳层每次渲染预览都会读取同一份全局状态，
-/// 切换文件时自动重置缩放并回到文档顶部。
-#[derive(Default)]
+/// 一次查找命中：原文里的字节区间 `start..end`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FindMatch {
+    /// 命中起点（原文字节偏移）。
+    pub start: usize,
+    /// 命中终点（不含，原文字节偏移）。
+    pub end: usize,
+}
+
+/// 对当前预览文本的一次大小写不敏感查找结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindResults {
+    /// 当前查询（原样保留，仅空查询不产生命中）。
+    pub query: String,
+    /// 按文档顺序排列的非重叠命中。
+    pub matches: Vec<FindMatch>,
+    /// 命中数超过上限，后续命中未统计。
+    pub capped: bool,
+    /// 预览内容本身已因大小上限截断：计数只是已显示前缀内的下界。
+    pub source_truncated: bool,
+}
+
+impl FindResults {
+    /// 在 `text` 中查找 `query`：大小写不敏感、非重叠、按文档顺序，最多保留 `limit` 个命中。
+    pub fn compute(text: &str, query: &str, source_truncated: bool, limit: usize) -> Self {
+        let mut results = Self {
+            query: query.to_string(),
+            matches: Vec::new(),
+            capped: false,
+            source_truncated,
+        };
+        if query.is_empty() || limit == 0 || text.is_empty() {
+            return results;
+        }
+        let needle = fold_query(query);
+        if needle.is_empty() {
+            return results;
+        }
+        let folded = fold_text(text);
+        let mut at = 0usize;
+        while at < folded.text.len() {
+            let Some(offset) = folded.text[at..].find(&needle) else {
+                break;
+            };
+            let start = at + offset;
+            let end = start + needle.len();
+            let original_start = folded.from.get(start).copied().unwrap_or(0);
+            let original_end = folded_original_end(&folded, end, text.len());
+            if original_end > original_start {
+                if results.matches.len() == limit {
+                    results.capped = true;
+                    break;
+                }
+                results.matches.push(FindMatch {
+                    start: original_start,
+                    end: original_end,
+                });
+            }
+            at = end;
+        }
+        results
+    }
+
+    /// 命中总数（已封顶时是统计到的前 `limit` 个）。
+    pub fn total(&self) -> usize {
+        self.matches.len()
+    }
+
+    /// 查询是否非空。
+    pub fn has_query(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    /// 是否没有命中。
+    pub fn is_empty(&self) -> bool {
+        self.matches.is_empty()
+    }
+
+    /// 查找条计数文案：空查询为空串，无命中为「无结果」，否则 `当前 / 总数`。
+    /// 命中封顶或预览内容截断时追加 `+`，表示后面还可能有更多命中。
+    pub fn count_label(&self, cursor: Option<usize>) -> String {
+        if self.query.is_empty() {
+            return String::new();
+        }
+        let total = self.matches.len();
+        if total == 0 {
+            return "无结果".to_string();
+        }
+        let current = cursor
+            .filter(|index| *index < total)
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let more = if self.capped || self.source_truncated {
+            "+"
+        } else {
+            ""
+        };
+        format!("{current} / {total}{more}")
+    }
+
+    /// 需要如实告诉用户的截断 / 封顶说明；没有查询或没有截断时返回 `None`。
+    pub fn limit_note(&self) -> Option<String> {
+        if !self.has_query() {
+            return None;
+        }
+        match (self.source_truncated, self.capped) {
+            (true, true) => Some(format!(
+                "文件已截断，仅在前 {} 中查找；命中较多，仅统计前 {} 个。",
+                format_bytes(PREVIEW_TEXT_MAX_BYTES),
+                self.matches.len()
+            )),
+            (true, false) => Some(format!(
+                "文件已截断，仅在前 {} 中查找，计数可能偏少。",
+                format_bytes(PREVIEW_TEXT_MAX_BYTES)
+            )),
+            (false, true) => Some(format!("命中较多，仅统计前 {} 个。", self.matches.len())),
+            (false, false) => None,
+        }
+    }
+}
+
+/// 折叠后的文本，以及每个折叠字节位置对应的原文字节起点。
+struct FoldedText {
+    text: String,
+    from: Vec<usize>,
+}
+
+fn fold_query(query: &str) -> String {
+    query.chars().flat_map(char::to_lowercase).collect()
+}
+
+fn fold_text(text: &str) -> FoldedText {
+    let mut folded = String::with_capacity(text.len());
+    let mut from = Vec::with_capacity(text.len() + 1);
+    for (index, ch) in text.char_indices() {
+        for lower in ch.to_lowercase() {
+            let len = lower.len_utf8();
+            folded.push(lower);
+            from.extend(std::iter::repeat_n(index, len));
+        }
+    }
+    from.push(text.len());
+    FoldedText { text: folded, from }
+}
+
+fn folded_original_end(folded: &FoldedText, index: usize, text_len: usize) -> usize {
+    if index >= folded.text.len() {
+        return text_len;
+    }
+    let start = folded.from[index];
+    let previous = index
+        .checked_sub(1)
+        .and_then(|at| folded.from.get(at).copied());
+    if previous.is_none_or(|previous| start > previous) {
+        return start;
+    }
+    // 匹配终点落在同一个原字符的多字符小写展开里：把整个原字符算进命中。
+    if let Some(mapped) = folded
+        .from
+        .iter()
+        .take(folded.text.len())
+        .skip(index + 1)
+        .copied()
+        .find(|mapped| *mapped > start)
+    {
+        return mapped;
+    }
+    text_len
+}
+
+/// 步进一个命中：正方向前进、负方向后退，首尾回绕；没有命中时返回 `None`。
+pub fn step_find_cursor(total: usize, current: Option<usize>, direction: i32) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let current = current.filter(|index| *index < total);
+    Some(match (direction >= 0, current) {
+        (_, None) => {
+            if direction >= 0 {
+                0
+            } else {
+                total - 1
+            }
+        }
+        (true, Some(index)) => (index + 1) % total,
+        (false, Some(index)) => (index + total - 1) % total,
+    })
+}
+
+/// 把游标钳制到有效命中下标；有命中而没有游标时落在第一个命中，没有命中时为 `None`。
+pub fn clamp_find_cursor(total: usize, current: Option<usize>) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    Some(current.unwrap_or(0).min(total - 1))
+}
+
+/// 高亮片段的类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindHighlightKind {
+    /// 普通命中。
+    Inactive,
+    /// 当前激活的命中。
+    Active,
+}
+
+/// 一段连续文本：要么是普通文本，要么是某次命中。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FindHighlightSegment<'a> {
+    /// 片段文本（原文切片）。
+    pub text: &'a str,
+    /// 命中类型；普通文本为 `None`。
+    pub kind: Option<FindHighlightKind>,
+}
+
+/// 把整段文本按命中范围切成首尾相接的片段，供 `StyledText` 拼高亮 run 用。
+pub fn highlight_segments<'a>(
+    text: &'a str,
+    ranges: &[Range<usize>],
+    active: Option<usize>,
+) -> Vec<FindHighlightSegment<'a>> {
+    let mut segments = Vec::new();
+    let mut at = 0usize;
+    for (index, range) in ranges.iter().enumerate() {
+        let start = range.start.min(text.len());
+        let end = range.end.min(text.len());
+        if start < at || end <= start {
+            continue;
+        }
+        if start > at {
+            segments.push(FindHighlightSegment {
+                text: &text[at..start],
+                kind: None,
+            });
+        }
+        segments.push(FindHighlightSegment {
+            text: &text[start..end],
+            kind: Some(if Some(index) == active {
+                FindHighlightKind::Active
+            } else {
+                FindHighlightKind::Inactive
+            }),
+        });
+        at = end;
+    }
+    if at < text.len() {
+        segments.push(FindHighlightSegment {
+            text: &text[at..],
+            kind: None,
+        });
+    }
+    if segments.is_empty() && !text.is_empty() {
+        segments.push(FindHighlightSegment { text, kind: None });
+    }
+    segments
+}
+
+/// 一行文本上的高亮范围与当前激活命中（行内下标）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineHighlights {
+    /// 相对行首的字节范围。
+    pub ranges: Vec<Range<usize>>,
+    /// 激活命中在 `ranges` 里的下标；不在本行时为 `None`。
+    pub active: Option<usize>,
+}
+
+/// 把整段命中裁剪到 `line_start..line_end` 这一行的局部字节范围，并标出哪一个是当前命中。
+pub fn line_highlights(
+    line_start: usize,
+    line_end: usize,
+    matches: &[FindMatch],
+    active_match: Option<usize>,
+) -> LineHighlights {
+    if line_end < line_start {
+        return LineHighlights::default();
+    }
+    let mut ranges = Vec::new();
+    let mut active = None;
+    for (index, found) in matches.iter().enumerate() {
+        if found.end <= line_start || found.start >= line_end {
+            continue;
+        }
+        let start = found.start.max(line_start) - line_start;
+        let end = found.end.min(line_end) - line_start;
+        if start < end {
+            if Some(index) == active_match {
+                active = Some(ranges.len());
+            }
+            ranges.push(start..end);
+        }
+    }
+    LineHighlights { ranges, active }
+}
+
+/// 带真实行号的一行文本（保留原文切片，换行符不属于行内容）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumberedLine<'a> {
+    /// 1 起的行号。
+    pub number: usize,
+    /// 行内容（不含 `\r\n` / `\n` / `\r`）。
+    pub text: &'a str,
+    /// 行首在原文字节偏移。
+    pub start: usize,
+}
+
+/// 按物理换行（`\r\n`、`\n`、单独的 `\r`）拆出带真实行号的行；
+/// 保留中间的空白行，末尾换行不会多出幽灵行，空文本返回空列表。
+pub fn numbered_lines(text: &str) -> Vec<NumberedLine<'_>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut line_start = 0usize;
+    let mut index = 0usize;
+    let mut number = 1usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\n' => {
+                lines.push(NumberedLine {
+                    number,
+                    text: &text[line_start..index],
+                    start: line_start,
+                });
+                number += 1;
+                index += 1;
+                line_start = index;
+            }
+            b'\r' => {
+                lines.push(NumberedLine {
+                    number,
+                    text: &text[line_start..index],
+                    start: line_start,
+                });
+                number += 1;
+                index += if bytes.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                line_start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    if line_start < text.len() {
+        lines.push(NumberedLine {
+            number,
+            text: &text[line_start..],
+            start: line_start,
+        });
+    }
+    lines
+}
+
+/// 原文字节偏移所在的行下标（0 起，二分查找）；越界时落在最后一行。
+pub fn line_index_for_offset(lines: &[NumberedLine<'_>], offset: usize) -> Option<usize> {
+    let last = lines.len().checked_sub(1)?;
+    // 行首偏移严格递增：找到最后一个 start <= offset 的行。
+    let index = lines.partition_point(|line| line.start <= offset);
+    Some(index.saturating_sub(1).min(last))
+}
+
+/// 一次遍历把按偏移递增的命中映射到所在行下标（与 `matches` 一一对应）。
+/// 遇到乱序输入时退回二分查找，保证结果仍正确。
+pub fn match_line_indices(lines: &[NumberedLine<'_>], matches: &[FindMatch]) -> Vec<usize> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(matches.len());
+    let mut line = 0usize;
+    for found in matches {
+        if found.start < lines[line].start {
+            let Some(index) = line_index_for_offset(lines, found.start) else {
+                continue;
+            };
+            line = index;
+        } else {
+            while line + 1 < lines.len() && found.start >= lines[line + 1].start {
+                line += 1;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// 匹配行面板实际展示的唯一行列表：默认前 `cap` 行；当前命中行在更后面时，
+/// 用当前命中行替换最后一行，保证当前命中始终出现在面板里并可被滚进视野。
+/// 返回 `(展示行, 是否用当前命中行替换了末尾)`。
+pub fn visible_match_lines(
+    matched: &[usize],
+    active_line: Option<usize>,
+    cap: usize,
+) -> (Vec<usize>, bool) {
+    let mut shown: Vec<usize> = matched.iter().copied().take(cap).collect();
+    let mut replaced = false;
+    if cap == 0 {
+        return (shown, replaced);
+    }
+    if let Some(active) = active_line {
+        if matched.binary_search(&active).is_ok() && !shown.contains(&active) {
+            if shown.len() == cap {
+                shown.pop();
+            }
+            shown.push(active);
+            replaced = true;
+        }
+    }
+    (shown, replaced)
+}
+
+/// 当前激活命中所在的行下标（0 起），用于把命中行滚进可见的行窗口。
+pub fn active_match_line(
+    lines: &[NumberedLine<'_>],
+    matches: &[FindMatch],
+    active: Option<usize>,
+) -> Option<usize> {
+    let found = matches.get(active?)?;
+    line_index_for_offset(lines, found.start)
+}
+
+/// 长文本预览实际渲染的行窗口：能放下时全渲染；放不下时以当前命中行居中，
+/// 让激活命中一定落在可见行内，并如实报告窗口起止。
+pub fn rendered_line_window(
+    total: usize,
+    active_line: Option<usize>,
+    max_lines: usize,
+) -> Range<usize> {
+    if total <= max_lines {
+        return 0..total;
+    }
+    if max_lines == 0 {
+        return 0..0;
+    }
+    let Some(active) = active_line.filter(|line| *line < total) else {
+        return 0..max_lines;
+    };
+    if active < max_lines {
+        return 0..max_lines;
+    }
+    let start = active.saturating_sub(max_lines / 2).min(total - max_lines);
+    start..start + max_lines
+}
+
+/// 一次复制动作的载荷与 Toast 文案。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyPayload {
+    /// 写入剪贴板的文本。
+    pub text: String,
+    /// Toast 正文：如实说明复制了多少，截断时说明只复制了当前预览前缀。
+    pub notice: String,
+}
+
+/// 当前预览里实际展示的文本：HTML 复制的是展示用的净化源码，其余原样复制。
+pub fn copy_text_for(kind: TextPreviewKind, text: &str) -> String {
+    match kind {
+        TextPreviewKind::Html => sanitize_html_source(text),
+        _ => text.to_string(),
+    }
+}
+
+/// 生成复制载荷：始终复制当前预览展示的完整文本；预览被大小上限截断时明确说明。
+pub fn build_copy_payload(
+    kind: TextPreviewKind,
+    text: &str,
+    truncated: bool,
+    total_bytes: u64,
+) -> CopyPayload {
+    let text = copy_text_for(kind, text);
+    let notice = if truncated {
+        format!(
+            "文件较大，预览已截断：仅复制了已显示的前 {}（文件共 {}）。",
+            format_bytes(PREVIEW_TEXT_MAX_BYTES),
+            format_bytes(total_bytes.max(text.len() as u64))
+        )
+    } else {
+        format!(
+            "已复制 {}（{} 个字符）。",
+            kind.label(),
+            text.chars().count()
+        )
+    };
+    CopyPayload { text, notice }
+}
+
+/// 一次查找的渲染叠加层：命中、当前激活命中与计数。
+#[derive(Clone)]
+struct FindOverlay {
+    results: FindResults,
+    active: Option<usize>,
+}
+
+/// 已滚动到的查找目标：路径、查询与当前命中的字节区间；任一变化就重新滚进视野。
+type FindScrollKey = (String, String, usize, usize);
+
+fn current_find_scroll_key(
+    relative_path: &str,
+    overlay: Option<&FindOverlay>,
+) -> Option<FindScrollKey> {
+    let overlay = overlay?;
+    let found = overlay.results.matches.get(overlay.active?)?;
+    Some((
+        relative_path.to_string(),
+        overlay.results.query.clone(),
+        found.start,
+        found.end,
+    ))
+}
+
+/// 当前激活命中变化时返回 true 并记下已处理；同一命中重复渲染不会再次抢滚动位置。
+fn take_find_scroll_toggle(cx: &mut App, key: &Option<FindScrollKey>) -> bool {
+    if !cx.has_global::<ArtifactsPreviewState>() {
+        return false;
+    }
+    let state = cx.global_mut::<ArtifactsPreviewState>();
+    if &state.find_scroll_key == key {
+        return false;
+    }
+    state.find_scroll_key = key.clone();
+    key.is_some()
+}
+
+/// 切换文件时自动重置缩放、查找状态并回到文档顶部。
 struct ArtifactsPreviewState {
     relative_path: Option<String>,
     zoom: ImageZoom,
     zoom_generation: u64,
     markdown_scroll: ScrollHandle,
+    markdown_match_scroll: ScrollHandle,
+    text_scroll: ScrollHandle,
     image_stage: ScrollHandle,
+    find_open: bool,
+    find_input: Option<Entity<InputState>>,
+    _find_subscription: Option<Subscription>,
+    find_cursor: Option<usize>,
+    find_total: usize,
+    find_presence: PresenceTransition,
+    find_scroll_key: Option<FindScrollKey>,
+}
+
+impl Default for ArtifactsPreviewState {
+    fn default() -> Self {
+        Self {
+            relative_path: None,
+            zoom: ImageZoom::Fit,
+            zoom_generation: 0,
+            markdown_scroll: ScrollHandle::new(),
+            markdown_match_scroll: ScrollHandle::new(),
+            text_scroll: ScrollHandle::new(),
+            image_stage: ScrollHandle::new(),
+            find_open: false,
+            find_input: None,
+            _find_subscription: None,
+            find_cursor: None,
+            find_total: 0,
+            find_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            find_scroll_key: None,
+        }
+    }
 }
 
 impl Global for ArtifactsPreviewState {}
@@ -1023,26 +1595,61 @@ struct PreviewStateSnapshot {
     zoom: ImageZoom,
     zoom_generation: u64,
     markdown_scroll: ScrollHandle,
+    markdown_match_scroll: ScrollHandle,
+    text_scroll: ScrollHandle,
     image_stage: ScrollHandle,
+    find_open: bool,
+    find_input: Option<Entity<InputState>>,
+    find_cursor: Option<usize>,
+    find_mounted: bool,
+    find_progress: f32,
+    find_running: bool,
 }
 
-fn preview_state(cx: &mut App, relative_path: &str) -> PreviewStateSnapshot {
+fn preview_state(cx: &mut App, relative_path: &str, motion_enabled: bool) -> PreviewStateSnapshot {
     if !cx.has_global::<ArtifactsPreviewState>() {
         cx.set_global(ArtifactsPreviewState::default());
     }
+    let now = Instant::now();
     let state = cx.global_mut::<ArtifactsPreviewState>();
     if state.relative_path.as_deref() != Some(relative_path) {
         state.relative_path = Some(relative_path.to_string());
         state.zoom = ImageZoom::Fit;
         state.zoom_generation = state.zoom_generation.wrapping_add(1);
         state.markdown_scroll.set_offset(point(px(0.), px(0.)));
+        state
+            .markdown_match_scroll
+            .set_offset(point(px(0.), px(0.)));
+        state.text_scroll.set_offset(point(px(0.), px(0.)));
         state.image_stage.set_offset(point(px(0.), px(0.)));
+        state.find_open = false;
+        state.find_input = None;
+        state._find_subscription = None;
+        state.find_cursor = None;
+        state.find_total = 0;
+        state.find_presence = PresenceTransition::new(false, DURATION_STANDARD);
+        state.find_scroll_key = None;
     }
+    let find_open = state.find_open;
+    state
+        .find_presence
+        .set_open(find_open, now, !motion_enabled);
+    let find_running = state.find_presence.is_running(now);
+    let find_mounted = state.find_presence.is_mounted(now);
+    let find_progress = state.find_presence.progress(now);
     PreviewStateSnapshot {
         zoom: state.zoom,
         zoom_generation: state.zoom_generation,
         markdown_scroll: state.markdown_scroll.clone(),
+        markdown_match_scroll: state.markdown_match_scroll.clone(),
+        text_scroll: state.text_scroll.clone(),
         image_stage: state.image_stage.clone(),
+        find_open: state.find_open,
+        find_input: state.find_input.clone(),
+        find_cursor: state.find_cursor,
+        find_mounted,
+        find_progress,
+        find_running,
     }
 }
 
@@ -1064,15 +1671,105 @@ fn apply_zoom_action(cx: &mut App, action: ZoomAction, dimensions: Option<(u32, 
     cx.refresh_windows();
 }
 
+/// 惰性创建查找输入框并订阅它的 Change / Enter 事件；输入变化重置游标，
+/// Enter / Shift+Enter 在命中间步进（计数由上一帧渲染写入全局状态）。
+fn find_input_entity(cx: &mut App, window: &mut Window) -> Entity<InputState> {
+    if !cx.has_global::<ArtifactsPreviewState>() {
+        cx.set_global(ArtifactsPreviewState::default());
+    }
+    if let Some(input) = cx.global::<ArtifactsPreviewState>().find_input.clone() {
+        return input;
+    }
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder("在预览中查找"));
+    let subscription = cx.subscribe(&input, |_input, event: &InputEvent, cx| {
+        if cx.has_global::<ArtifactsPreviewState>() {
+            match event {
+                InputEvent::Change => {
+                    cx.global_mut::<ArtifactsPreviewState>().find_cursor = None;
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    let state = cx.global_mut::<ArtifactsPreviewState>();
+                    state.find_cursor = step_find_cursor(
+                        state.find_total,
+                        state.find_cursor,
+                        if *shift { -1 } else { 1 },
+                    );
+                }
+                _ => {}
+            }
+        }
+        cx.refresh_windows();
+    });
+    let state = cx.global_mut::<ArtifactsPreviewState>();
+    state.find_input = Some(input.clone());
+    state._find_subscription = Some(subscription);
+    input
+}
+
+/// 打开查找条：清空旧查询并把焦点交给输入框。
+fn open_find(cx: &mut App, window: &mut Window) {
+    let input = find_input_entity(cx, window);
+    input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    {
+        let state = cx.global_mut::<ArtifactsPreviewState>();
+        state.find_open = true;
+        state.find_cursor = None;
+        state.find_total = 0;
+    }
+    let handle = input.read(cx).focus_handle(cx);
+    window.focus(&handle, cx);
+    input.update(cx, |state, cx| state.select_all(window, cx));
+    cx.refresh_windows();
+}
+
+/// 关闭查找条并清空查询（Esc / 关闭按钮 / 再次点击查找）。
+fn close_find(cx: &mut App, window: &mut Window) {
+    if !cx.has_global::<ArtifactsPreviewState>() {
+        return;
+    }
+    let input = cx.global::<ArtifactsPreviewState>().find_input.clone();
+    let was_open = cx.global_mut::<ArtifactsPreviewState>().find_open;
+    if !was_open {
+        return;
+    }
+    {
+        let state = cx.global_mut::<ArtifactsPreviewState>();
+        state.find_open = false;
+        state.find_cursor = None;
+        state.find_total = 0;
+        state.find_scroll_key = None;
+    }
+    if let Some(input) = input {
+        input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    }
+    cx.refresh_windows();
+}
+
+/// 在命中间步进（上一项 / 下一项），首尾回绕。
+fn step_find_in_preview(cx: &mut App, direction: i32) {
+    if !cx.has_global::<ArtifactsPreviewState>() {
+        return;
+    }
+    {
+        let state = cx.global_mut::<ArtifactsPreviewState>();
+        state.find_cursor = step_find_cursor(state.find_total, state.find_cursor, direction);
+    }
+    cx.refresh_windows();
+}
+
 /// 预览正文：文本 / Markdown / 代码 / 表格 / HTML 源码 / 图片，或二进制、超大、错误的诚实说明。
 pub fn render_preview(
     preview: &ArtifactPreview,
     palette: &ShellPalette,
     selection: Hsla,
     motion_enabled: bool,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let snapshot = preview_state(cx, &preview.relative_path);
+    let snapshot = preview_state(cx, &preview.relative_path, motion_enabled);
+    if snapshot.find_running {
+        window.request_animation_frame();
+    }
     match &preview.content {
         PreviewContent::Text {
             kind,
@@ -1129,6 +1826,13 @@ pub fn render_preview(
     }
 }
 
+fn text_preview_supports_find(kind: TextPreviewKind) -> bool {
+    matches!(
+        kind,
+        TextPreviewKind::Markdown | TextPreviewKind::Code | TextPreviewKind::Plain
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_text_preview(
     relative_path: &str,
@@ -1141,13 +1845,89 @@ fn render_text_preview(
     selection: Hsla,
     cx: &mut App,
 ) -> AnyElement {
-    let mut body = v_flex().w_full().gap(px(8.)).child(
+    let findable = text_preview_supports_find(kind);
+    let query = snapshot
+        .find_input
+        .as_ref()
+        .map(|input| input.read(cx).value().to_string())
+        .unwrap_or_default();
+    let find_overlay = if findable && !query.is_empty() {
+        let results = FindResults::compute(text, &query, truncated, MAX_FIND_MATCHES);
+        let active = clamp_find_cursor(results.total(), snapshot.find_cursor);
+        Some(FindOverlay { results, active })
+    } else {
+        None
+    };
+    if cx.has_global::<ArtifactsPreviewState>() {
+        let state = cx.global_mut::<ArtifactsPreviewState>();
+        state.find_total = find_overlay
+            .as_ref()
+            .map(|o| o.results.total())
+            .unwrap_or(0);
+        state.find_cursor = find_overlay.as_ref().and_then(|o| o.active);
+    }
+
+    let mut meta = format!("{} · {}", kind.label(), format_bytes(total_bytes));
+    if matches!(kind, TextPreviewKind::Code | TextPreviewKind::Plain) {
+        meta.push_str(&format!(" · {} 行", numbered_lines(text).len()));
+    }
+    let mut toolbar = h_flex().w_full().items_center().gap(px(6.)).child(
         div()
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .text_xs()
             .text_color(palette.muted_text)
-            .child(format!("{} · {}", kind.label(), format_bytes(total_bytes))),
+            .child(meta),
     );
+    if findable {
+        let find_open = snapshot.find_open;
+        let find_disabled = text.is_empty();
+        toolbar = toolbar.child(
+            Button::new(SharedString::from(format!(
+                "artifact-preview-find-{relative_path}"
+            )))
+            .ghost()
+            .small()
+            .label(if find_open { "收起查找" } else { "查找" })
+            .icon(Icon::new(IconName::Search).size_4())
+            .tooltip("在预览内容中查找（大小写不敏感）")
+            .disabled(find_disabled)
+            .on_click(move |_, window, cx| {
+                if find_open {
+                    close_find(cx, window);
+                } else {
+                    open_find(cx, window);
+                }
+                window.refresh();
+            }),
+        );
+    }
+    let payload = build_copy_payload(kind, text, truncated, total_bytes);
+    let copy_disabled = text.is_empty();
+    toolbar = toolbar.child(
+        Button::new(SharedString::from(format!(
+            "artifact-preview-copy-{relative_path}"
+        )))
+        .ghost()
+        .small()
+        .label("复制")
+        .icon(Icon::new(IconName::Copy).size_4())
+        .tooltip("复制当前预览的完整文本")
+        .disabled(copy_disabled)
+        .on_click(move |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(payload.text.clone()));
+            window.push_notification(
+                Notification::new()
+                    .with_type(NotificationType::Success)
+                    .title("已复制预览内容")
+                    .message(payload.notice.clone())
+                    .autohide(true),
+                cx,
+            );
+        }),
+    );
+
+    let mut body = v_flex().w_full().gap(px(8.)).child(toolbar);
     if truncated {
         body = body.child(
             div()
@@ -1171,55 +1951,467 @@ fn render_text_preview(
             )
             .into_any_element();
     }
-    let content = match kind {
-        TextPreviewKind::Markdown => {
-            render_markdown_preview(relative_path, text, snapshot, palette, selection, cx)
+    if findable && snapshot.find_mounted {
+        if let Some(input) = snapshot.find_input.as_ref() {
+            let bar = render_find_bar(
+                relative_path,
+                input,
+                find_overlay.as_ref(),
+                snapshot,
+                palette,
+                selection,
+                cx,
+            );
+            let progress = snapshot.find_progress;
+            body = body.child(if progress >= 0.999 {
+                bar
+            } else {
+                div()
+                    .w_full()
+                    .opacity(presence_opacity(progress))
+                    .relative()
+                    .top(presence_offset(progress))
+                    .child(bar)
+                    .into_any_element()
+            });
         }
+    }
+    let content = match kind {
+        TextPreviewKind::Markdown => render_markdown_preview(
+            relative_path,
+            text,
+            find_overlay.as_ref(),
+            snapshot,
+            palette,
+            selection,
+            cx,
+        ),
         TextPreviewKind::Csv | TextPreviewKind::Tsv => {
             render_csv_preview(text, kind, palette, selection)
         }
         TextPreviewKind::Html => render_html_source_preview(text, palette, selection, cx),
-        TextPreviewKind::Code => {
+        TextPreviewKind::Code | TextPreviewKind::Plain => {
             let mono = cx.theme().mono_font_family.clone();
+            render_numbered_text_preview(
+                relative_path,
+                text,
+                mono,
+                find_overlay.as_ref(),
+                snapshot,
+                palette,
+                selection,
+                cx,
+            )
+        }
+    };
+    body.child(content).into_any_element()
+}
+
+/// 预览查找条：输入框、真实计数（无结果时用危险色）、上一项 / 下一项 / 关闭，Esc 清空关闭。
+fn render_find_bar(
+    relative_path: &str,
+    input: &Entity<InputState>,
+    overlay: Option<&FindOverlay>,
+    snapshot: &PreviewStateSnapshot,
+    palette: &ShellPalette,
+    selection: Hsla,
+    cx: &mut App,
+) -> AnyElement {
+    let count_text = if snapshot.find_open {
+        overlay
+            .map(|o| o.results.count_label(o.active))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let has_matches = snapshot.find_open
+        && overlay.is_some_and(|o| o.results.has_query() && !o.results.is_empty());
+    let no_results = snapshot.find_open
+        && overlay.is_some_and(|o| o.results.has_query() && o.results.is_empty());
+    let count_color = if no_results {
+        cx.theme().danger
+    } else {
+        palette.muted_text
+    };
+    let prev = Button::new(SharedString::from(format!(
+        "artifact-preview-find-prev-{relative_path}"
+    )))
+    .ghost()
+    .xsmall()
+    .disabled(!has_matches)
+    .tooltip("上一项 Shift+Enter")
+    .icon(Icon::new(IconName::ArrowUp).with_size(px(12.)))
+    .on_click(move |_, window, cx| {
+        step_find_in_preview(cx, -1);
+        window.refresh();
+    });
+    let next = Button::new(SharedString::from(format!(
+        "artifact-preview-find-next-{relative_path}"
+    )))
+    .ghost()
+    .xsmall()
+    .disabled(!has_matches)
+    .tooltip("下一项 Enter")
+    .icon(Icon::new(IconName::ArrowDown).with_size(px(12.)))
+    .on_click(move |_, window, cx| {
+        step_find_in_preview(cx, 1);
+        window.refresh();
+    });
+    let close = Button::new(SharedString::from(format!(
+        "artifact-preview-find-close-{relative_path}"
+    )))
+    .ghost()
+    .xsmall()
+    .tooltip("关闭 Esc")
+    .icon(Icon::new(IconName::X).with_size(px(12.)))
+    .on_click(move |_, window, cx| close_find(cx, window));
+    let input_element = Input::new(input)
+        .small()
+        .w_full()
+        .cleanable(false)
+        .into_any_element();
+    let bar = h_flex()
+        .id(SharedString::from(format!(
+            "artifact-preview-find-bar-{relative_path}"
+        )))
+        .w_full()
+        .h(px(FIND_BAR_HEIGHT))
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.muted_text.alpha(0.18))
+        .bg(selection.alpha(0.35))
+        .capture_action(move |_: &Escape, window, cx| {
+            cx.stop_propagation();
+            close_find(cx, window);
+        })
+        .child(
+            Icon::new(IconName::Search)
+                .with_size(px(12.))
+                .text_color(palette.muted_text),
+        )
+        .child(div().flex_1().min_w_0().child(input_element))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .text_color(count_color)
+                .child(count_text),
+        )
+        .child(prev)
+        .child(next)
+        .child(close);
+    let mut column = v_flex().w_full().gap(px(4.)).child(bar);
+    if snapshot.find_open {
+        if let Some(note) = overlay.and_then(|o| o.results.limit_note()) {
+            column = column.child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child(note),
+            );
+        }
+    }
+    column.into_any_element()
+}
+
+/// 代码 / 纯文本预览：带固定行号栏的等宽行、行内查找高亮；长行不换行，
+/// 纵横滚动并把当前命中行滚进视野。
+#[allow(clippy::too_many_arguments)]
+fn render_numbered_text_preview(
+    relative_path: &str,
+    text: &str,
+    mono: SharedString,
+    overlay: Option<&FindOverlay>,
+    snapshot: &PreviewStateSnapshot,
+    palette: &ShellPalette,
+    selection: Hsla,
+    cx: &mut App,
+) -> AnyElement {
+    let lines = numbered_lines(text);
+    let total_lines = lines.len();
+    let active_line = overlay.and_then(|o| active_match_line(&lines, &o.results.matches, o.active));
+    let window = rendered_line_window(total_lines, active_line, PREVIEW_MAX_RENDERED_LINES);
+    let scroll_to_active =
+        take_find_scroll_toggle(cx, &current_find_scroll_key(relative_path, overlay));
+    if scroll_to_active {
+        if let Some(row) = active_line.and_then(|line| line.checked_sub(window.start)) {
+            if row < window.len() {
+                snapshot.text_scroll.scroll_to_item(row);
+            }
+        }
+    }
+    let inactive_bg = selection.alpha(0.7);
+    let active_bg = cx.theme().warning.alpha(0.55);
+    let run_font = font(mono.clone());
+    let mut table = v_flex()
+        .id(SharedString::from(format!(
+            "artifact-numbered-text-scroll-{relative_path}"
+        )))
+        .w_full()
+        .max_h(px(TEXT_VIEW_MAX_HEIGHT))
+        .overflow_scroll()
+        .track_scroll(&snapshot.text_scroll)
+        .items_start();
+    for line in &lines[window.clone()] {
+        let line_end = line.start + line.text.len();
+        let highlights = overlay
+            .map(|o| line_highlights(line.start, line_end, &o.results.matches, o.active))
+            .unwrap_or_default();
+        let line_is_active = highlights.active.is_some();
+        let content: AnyElement = if highlights.ranges.is_empty() {
+            line.text.to_string().into_any_element()
+        } else {
+            let runs: Vec<TextRun> =
+                highlight_segments(line.text, &highlights.ranges, highlights.active)
+                    .into_iter()
+                    .map(|segment| TextRun {
+                        len: segment.text.len(),
+                        font: run_font.clone(),
+                        color: palette.text,
+                        background_color: match segment.kind {
+                            Some(FindHighlightKind::Active) => Some(active_bg),
+                            Some(FindHighlightKind::Inactive) => Some(inactive_bg),
+                            None => None,
+                        },
+                        underline: None,
+                        strikethrough: None,
+                    })
+                    .collect();
+            StyledText::new(line.text.to_string())
+                .with_runs(runs)
+                .into_any_element()
+        };
+        table = table.child(
+            h_flex()
+                .flex_none()
+                .items_start()
+                .h(px(18.))
+                .pl(px(10.))
+                .pr(px(16.))
+                .child(
+                    div()
+                        .w(px(LINE_NUMBER_GUTTER_WIDTH))
+                        .flex_shrink_0()
+                        .pr(px(10.))
+                        .text_right()
+                        .text_size(px(11.))
+                        .font_family(mono.clone())
+                        .line_height(px(18.))
+                        .text_color(if line_is_active {
+                            palette.text
+                        } else {
+                            palette.muted_text
+                        })
+                        .child(format!("{}", line.number)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_family(mono.clone())
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(palette.text)
+                        .child(content),
+                ),
+        );
+    }
+    let mut column = v_flex().w_full().gap(px(6.));
+    if window.len() < total_lines {
+        column = column.child(
+            div()
+                .w_full()
+                .text_xs()
+                .text_color(palette.muted_text)
+                .child(format!(
+                    "共 {total_lines} 行，当前显示第 {}–{} 行（跟随当前命中）；查找仍覆盖已读取的全部内容。",
+                    window.start + 1,
+                    window.end
+                )),
+        );
+    }
+    column
+        .child(
             div()
                 .w_full()
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .bg(selection.alpha(0.25))
-                .p(px(12.))
-                .overflow_x_hidden()
-                .child(
-                    div()
-                        .w_full()
-                        .font_family(mono)
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .child(text.to_string()),
-                )
-                .into_any_element()
-        }
-        TextPreviewKind::Plain => div()
-            .w_full()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(palette.muted_text.alpha(0.14))
-            .p(px(12.))
-            .child(
-                div()
-                    .w_full()
-                    .text_sm()
-                    .line_height(px(20.))
-                    .child(text.to_string()),
-            )
-            .into_any_element(),
-    };
-    body.child(content).into_any_element()
+                .py(px(8.))
+                .child(table),
+        )
+        .into_any_element()
 }
 
+/// Markdown 查找结果：列出命中所在的源文本行并把命中的片段高亮（当前命中用更醒目的底色）。
+/// 匹配行用一遍扫描映射到行号；当前命中行始终包含在列表内，并在命中变化时滚进面板视野。
+#[allow(clippy::too_many_arguments)]
+fn render_markdown_match_lines(
+    relative_path: &str,
+    overlay: &FindOverlay,
+    lines: &[NumberedLine<'_>],
+    mono: SharedString,
+    snapshot: &PreviewStateSnapshot,
+    palette: &ShellPalette,
+    selection: Hsla,
+    scroll_to_active: bool,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    if overlay.results.is_empty() || lines.is_empty() {
+        return None;
+    }
+    let mut matched: Vec<usize> = Vec::new();
+    for index in match_line_indices(lines, &overlay.results.matches) {
+        if matched.last() != Some(&index) {
+            matched.push(index);
+        }
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    let total_matched_lines = matched.len();
+    let active_line = active_match_line(lines, &overlay.results.matches, overlay.active);
+    let (shown_lines, active_replaced) =
+        visible_match_lines(&matched, active_line, FIND_MATCH_LINES_MAX);
+    let active_row =
+        active_line.and_then(|line| shown_lines.iter().position(|&shown| shown == line));
+    if scroll_to_active {
+        if let Some(row) = active_row {
+            snapshot.markdown_match_scroll.scroll_to_item(row);
+        }
+    }
+    let inactive_bg = selection.alpha(0.7);
+    let active_bg = cx.theme().warning.alpha(0.55);
+    let run_font = font(mono.clone());
+    let mut list = v_flex()
+        .id(SharedString::from(format!(
+            "artifact-markdown-find-lines-{relative_path}"
+        )))
+        .w_full()
+        .max_h(px(180.))
+        .overflow_scroll()
+        .track_scroll(&snapshot.markdown_match_scroll)
+        .items_start();
+    for &line_index in &shown_lines {
+        let line = &lines[line_index];
+        let line_end = line.start + line.text.len();
+        let highlights = line_highlights(
+            line.start,
+            line_end,
+            &overlay.results.matches,
+            overlay.active,
+        );
+        let row_is_active = active_line == Some(line_index) && highlights.active.is_some();
+        let content: AnyElement = if highlights.ranges.is_empty() {
+            line.text.to_string().into_any_element()
+        } else {
+            let runs: Vec<TextRun> =
+                highlight_segments(line.text, &highlights.ranges, highlights.active)
+                    .into_iter()
+                    .map(|segment| TextRun {
+                        len: segment.text.len(),
+                        font: run_font.clone(),
+                        color: palette.text,
+                        background_color: match segment.kind {
+                            Some(FindHighlightKind::Active) => Some(active_bg),
+                            Some(FindHighlightKind::Inactive) => Some(inactive_bg),
+                            None => None,
+                        },
+                        underline: None,
+                        strikethrough: None,
+                    })
+                    .collect();
+            StyledText::new(line.text.to_string())
+                .with_runs(runs)
+                .into_any_element()
+        };
+        list = list.child(
+            h_flex()
+                .flex_none()
+                .items_start()
+                .h(px(18.))
+                .pl(px(4.))
+                .pr(px(8.))
+                .when(row_is_active, |this| this.bg(selection.alpha(0.35)))
+                .child(
+                    div()
+                        .w(px(36.))
+                        .flex_shrink_0()
+                        .pr(px(8.))
+                        .text_right()
+                        .text_size(px(11.))
+                        .font_family(mono.clone())
+                        .line_height(px(18.))
+                        .text_color(if row_is_active {
+                            palette.text
+                        } else {
+                            palette.muted_text
+                        })
+                        .child(format!("{}", line.number)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_family(mono.clone())
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(palette.text)
+                        .child(content),
+                ),
+        );
+    }
+    let mut heading = h_flex()
+        .w_full()
+        .items_center()
+        .gap(px(6.))
+        .child(div().text_xs().font_semibold().child("匹配行"))
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.muted_text)
+                .child(format!(
+                    "{} 个命中 · {} 行",
+                    overlay.results.total(),
+                    total_matched_lines
+                )),
+        );
+    if total_matched_lines > shown_lines.len() {
+        let note = if active_replaced {
+            format!(
+                "仅列出前 {} 行与当前命中行",
+                shown_lines.len().saturating_sub(1)
+            )
+        } else {
+            format!("仅列出前 {} 行", shown_lines.len())
+        };
+        heading = heading.child(div().text_xs().text_color(palette.muted_text).child(note));
+    }
+    Some(
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.muted_text.alpha(0.14))
+            .bg(selection.alpha(0.22))
+            .child(heading)
+            .child(list)
+            .into_any_element(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_markdown_preview(
     relative_path: &str,
     text: &str,
+    overlay: Option<&FindOverlay>,
     snapshot: &PreviewStateSnapshot,
     palette: &ShellPalette,
     selection: Hsla,
@@ -1227,19 +2419,53 @@ fn render_markdown_preview(
 ) -> AnyElement {
     let headings = extract_markdown_headings(text);
     let token_palette = palette_from_app(cx);
+    let lines = overlay.map(|_| numbered_lines(text));
+    let active_line = overlay.zip(lines.as_deref()).and_then(|(overlay, lines)| {
+        active_match_line(lines, &overlay.results.matches, overlay.active)
+    });
+    let scroll_to_active =
+        take_find_scroll_toggle(cx, &current_find_scroll_key(relative_path, overlay));
+    let match_panel = overlay.zip(lines.as_deref()).and_then(|(overlay, lines)| {
+        let mono = cx.theme().mono_font_family.clone();
+        render_markdown_match_lines(
+            relative_path,
+            overlay,
+            lines,
+            mono,
+            snapshot,
+            palette,
+            selection,
+            scroll_to_active,
+            cx,
+        )
+    });
     if headings.is_empty() {
-        return div()
+        return v_flex()
             .w_full()
+            .gap(px(8.))
+            .when_some(match_panel, |this, panel| this.child(panel))
             .child(render_markdown_readonly(text, &token_palette))
             .into_any_element();
     }
     let sections = split_markdown_sections(text, &headings);
     let scroll = snapshot.markdown_scroll.clone();
+    if scroll_to_active && !sections.is_empty() {
+        if let Some(active_line) = active_line {
+            let section_index = sections
+                .iter()
+                .position(|section| {
+                    active_line >= section.start_line && active_line < section.end_line
+                })
+                .unwrap_or(0)
+                .min(sections.len().saturating_sub(1));
+            scroll.scroll_to_item(section_index);
+        }
+    }
     let mut document = v_flex()
         .id(SharedString::from(format!(
             "artifact-markdown-scroll-{relative_path}"
         )))
-        .flex_1()
+        .w_full()
         .min_w_0()
         .max_h(px(MARKDOWN_VIEW_MAX_HEIGHT))
         .overflow_y_scroll()
@@ -1316,12 +2542,17 @@ fn render_markdown_preview(
                 ),
         );
     }
+    let mut right = v_flex().flex_1().min_w_0().gap(px(8.));
+    if let Some(panel) = match_panel {
+        right = right.child(panel);
+    }
+    right = right.child(document);
     h_flex()
         .w_full()
         .items_start()
         .gap(px(14.))
         .child(outline)
-        .child(document)
+        .child(right)
         .into_any_element()
 }
 
@@ -1772,12 +3003,17 @@ fn preview_note(icon: IconName, title: &str, body: &str, palette: &ShellPalette)
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_zoom, classify_preview, extract_markdown_headings, fit_scale_for, image_dimensions,
-        is_safe_relative_path, load_preview, next_zoom, parse_csv_table, parse_delimited_rows,
-        sanitize_html_source, split_markdown_sections, step_zoom, zoom_percent, ImagePreviewKind,
-        ImageZoom, PreviewClassification, PreviewContent, TextPreviewKind, ZoomAction, MAX_ZOOM,
-        MIN_ZOOM, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TABLE_MAX_COLUMNS, PREVIEW_TEXT_MAX_BYTES,
+        active_match_line, build_copy_payload, clamp_find_cursor, clamp_zoom, classify_preview,
+        copy_text_for, extract_markdown_headings, fit_scale_for, highlight_segments,
+        image_dimensions, is_safe_relative_path, line_highlights, line_index_for_offset,
+        load_preview, match_line_indices, next_zoom, numbered_lines, parse_csv_table,
+        parse_delimited_rows, rendered_line_window, sanitize_html_source, split_markdown_sections,
+        step_find_cursor, step_zoom, visible_match_lines, zoom_percent, FindHighlightKind,
+        FindHighlightSegment, FindResults, ImagePreviewKind, ImageZoom, PreviewClassification,
+        PreviewContent, TextPreviewKind, ZoomAction, MAX_FIND_MATCHES, MAX_ZOOM, MIN_ZOOM,
+        PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TABLE_MAX_COLUMNS, PREVIEW_TEXT_MAX_BYTES,
     };
+    use crate::shell::pages::format_bytes;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -2474,5 +3710,346 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn find_counts_case_insensitive_non_overlapping_matches() {
+        let text = "Apple and apple, APPLE pie";
+        let results = FindResults::compute(text, "apple", false, MAX_FIND_MATCHES);
+        assert_eq!(results.total(), 3);
+        assert!(!results.capped);
+        let slices: Vec<&str> = results
+            .matches
+            .iter()
+            .map(|found| &text[found.start..found.end])
+            .collect();
+        assert_eq!(slices, vec!["Apple", "apple", "APPLE"]);
+        assert_eq!(results.count_label(Some(0)), "1 / 3");
+        assert_eq!(results.count_label(Some(2)), "3 / 3");
+        assert_eq!(results.count_label(None), "0 / 3");
+        assert_eq!(results.limit_note(), None);
+
+        // 非重叠：每次从上一命中的终点继续。
+        assert_eq!(
+            FindResults::compute("aaaa", "aa", false, MAX_FIND_MATCHES).total(),
+            2
+        );
+
+        // 多字节文本保留原文字节偏移，切片仍是正确文字。
+        let chinese = "你好 Melody，MELODY";
+        let results = FindResults::compute(chinese, "melody", false, MAX_FIND_MATCHES);
+        assert_eq!(results.total(), 2);
+        assert_eq!(
+            &chinese[results.matches[0].start..results.matches[0].end],
+            "Melody"
+        );
+        assert_eq!(
+            &chinese[results.matches[1].start..results.matches[1].end],
+            "MELODY"
+        );
+
+        // 空查询不产生命中与计数；无命中如实显示「无结果」。
+        let empty = FindResults::compute(text, "", false, MAX_FIND_MATCHES);
+        assert_eq!(empty.total(), 0);
+        assert_eq!(empty.count_label(None), "");
+        let missing = FindResults::compute(text, "absent", false, MAX_FIND_MATCHES);
+        assert!(missing.is_empty());
+        assert_eq!(missing.count_label(None), "无结果");
+        assert_eq!(missing.limit_note(), None);
+    }
+
+    #[test]
+    fn find_reports_capped_and_truncated_content_honestly() {
+        let capped = FindResults::compute("aaaa", "a", false, 2);
+        assert_eq!(capped.total(), 2);
+        assert!(capped.capped);
+        assert_eq!(capped.count_label(Some(1)), "2 / 2+");
+        let note = capped.limit_note().unwrap_or_default();
+        assert!(note.contains("仅统计前 2 个"), "note={note}");
+
+        // 预览本身截断时即使没有封顶，计数也带 `+` 并在说明里写明只看已显示前缀。
+        let truncated = FindResults::compute("hello world", "l", true, MAX_FIND_MATCHES);
+        assert_eq!(truncated.total(), 3);
+        assert_eq!(truncated.count_label(Some(0)), "1 / 3+");
+        let note = truncated.limit_note().unwrap_or_default();
+        assert!(note.contains("文件已截断"), "note={note}");
+        assert!(
+            note.contains(&format_bytes(PREVIEW_TEXT_MAX_BYTES)),
+            "note={note}"
+        );
+        // 空查询不显示截断说明。
+        let idle = FindResults::compute("hello", "", true, MAX_FIND_MATCHES);
+        assert_eq!(idle.limit_note(), None);
+    }
+
+    #[test]
+    fn find_cursor_steps_and_wraps_in_both_directions() {
+        assert_eq!(step_find_cursor(0, None, 1), None);
+        assert_eq!(step_find_cursor(0, Some(0), -1), None);
+        assert_eq!(step_find_cursor(3, None, 1), Some(0));
+        assert_eq!(step_find_cursor(3, None, -1), Some(2));
+        assert_eq!(step_find_cursor(3, Some(0), 1), Some(1));
+        assert_eq!(step_find_cursor(3, Some(2), 1), Some(0));
+        assert_eq!(step_find_cursor(3, Some(1), -1), Some(0));
+        assert_eq!(step_find_cursor(3, Some(0), -1), Some(2));
+        assert_eq!(step_find_cursor(1, Some(0), 1), Some(0));
+        assert_eq!(step_find_cursor(1, Some(0), -1), Some(0));
+        // 越界游标按「无当前游标」处理。
+        assert_eq!(step_find_cursor(3, Some(9), 1), Some(0));
+        assert_eq!(step_find_cursor(3, Some(9), -1), Some(2));
+
+        assert_eq!(clamp_find_cursor(0, Some(3)), None);
+        assert_eq!(clamp_find_cursor(3, None), Some(0));
+        assert_eq!(clamp_find_cursor(3, Some(9)), Some(2));
+        assert_eq!(clamp_find_cursor(3, Some(1)), Some(1));
+    }
+
+    #[test]
+    fn highlight_segments_split_text_and_mark_active_match() {
+        let segments = highlight_segments("a abc abc z", &[2..5, 6..9], Some(1));
+        assert_eq!(
+            segments,
+            vec![
+                FindHighlightSegment {
+                    text: "a ",
+                    kind: None
+                },
+                FindHighlightSegment {
+                    text: "abc",
+                    kind: Some(FindHighlightKind::Inactive)
+                },
+                FindHighlightSegment {
+                    text: " ",
+                    kind: None
+                },
+                FindHighlightSegment {
+                    text: "abc",
+                    kind: Some(FindHighlightKind::Active)
+                },
+                FindHighlightSegment {
+                    text: " z",
+                    kind: None
+                },
+            ]
+        );
+        let joined: String = segments.iter().map(|segment| segment.text).collect();
+        assert_eq!(joined, "a abc abc z");
+
+        assert_eq!(
+            highlight_segments("hello", &[], None),
+            vec![FindHighlightSegment {
+                text: "hello",
+                kind: None
+            }]
+        );
+        assert!(highlight_segments("", &[], None).is_empty());
+
+        // 连续多个命中（无间隔）也能切成首尾相接的片段。
+        let adjacent = highlight_segments("abab", &[0..2, 2..4], Some(0));
+        assert_eq!(
+            adjacent,
+            vec![
+                FindHighlightSegment {
+                    text: "ab",
+                    kind: Some(FindHighlightKind::Active)
+                },
+                FindHighlightSegment {
+                    text: "ab",
+                    kind: Some(FindHighlightKind::Inactive)
+                },
+            ]
+        );
+
+        // 行内高亮把整段命中的字节范围投影到当前行，并标出当前命中。
+        let text = "Apple and apple, APPLE pie";
+        let results = FindResults::compute(text, "apple", false, MAX_FIND_MATCHES);
+        let line = line_highlights(0, text.len(), &results.matches, Some(2));
+        assert_eq!(line.ranges, vec![0..5, 10..15, 17..22]);
+        assert_eq!(line.active, Some(2));
+        let line_segments = highlight_segments(text, &line.ranges, line.active);
+        assert_eq!(
+            line_segments
+                .iter()
+                .filter(|segment| segment.kind.is_some())
+                .count(),
+            3
+        );
+        // 不含命中的行没有高亮范围。
+        let other = line_highlights(0, 5, &results.matches, Some(2));
+        assert_eq!(other.ranges, vec![0..5]);
+        assert_eq!(other.active, None);
+    }
+
+    #[test]
+    fn numbered_lines_handle_crlf_blank_lines_and_trailing_breaks() {
+        let lines = numbered_lines("first\r\n\r\nthird\n\nlast\n");
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            (lines[0].number, lines[0].text, lines[0].start),
+            (1, "first", 0)
+        );
+        assert_eq!((lines[1].number, lines[1].text), (2, ""));
+        assert_eq!(
+            (lines[2].number, lines[2].text, lines[2].start),
+            (3, "third", 9)
+        );
+        assert_eq!((lines[3].number, lines[3].text), (4, ""));
+        assert_eq!(
+            (lines[4].number, lines[4].text, lines[4].start),
+            (5, "last", 16)
+        );
+
+        // 末尾换行不会多出幽灵行；只有换行的文件是一行空行。
+        assert_eq!(numbered_lines("one\n").len(), 1);
+        assert_eq!(numbered_lines("\n").len(), 1);
+        assert_eq!(
+            numbered_lines("\n")
+                .iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>(),
+            vec![""]
+        );
+        assert!(numbered_lines("").is_empty());
+        // 单独的 \r 也按物理换行拆分。
+        assert_eq!(
+            numbered_lines("a\rb")
+                .iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        // 中间空白行保留真实行号。
+        let gapped = numbered_lines("alpha\n\nbeta\ngamma");
+        assert_eq!(gapped.len(), 4);
+        assert_eq!(gapped[1].number, 2);
+        assert_eq!(gapped[1].text, "");
+        assert_eq!(gapped[2].number, 3);
+
+        // 激活命中映射到所在行；长文本窗口会跟随命中行，但不超出真实行数。
+        let results =
+            FindResults::compute("alpha\n\nbeta\ngamma", "gamma", false, MAX_FIND_MATCHES);
+        assert_eq!(
+            active_match_line(&gapped, &results.matches, Some(0)),
+            Some(3)
+        );
+        assert_eq!(rendered_line_window(10, None, 4), 0..4);
+        assert_eq!(rendered_line_window(10, Some(2), 4), 0..4);
+        assert_eq!(rendered_line_window(10, Some(8), 4), 6..10);
+        assert_eq!(rendered_line_window(3, None, 4), 0..3);
+        assert_eq!(rendered_line_window(10, None, 0), 0..0);
+    }
+
+    #[test]
+    fn copy_payload_selects_full_preview_text_and_notes_truncation() {
+        let markdown = "# 标题\n\n正文 body\n";
+        let payload = build_copy_payload(
+            TextPreviewKind::Markdown,
+            markdown,
+            false,
+            markdown.len() as u64,
+        );
+        assert_eq!(payload.text, markdown);
+        assert!(
+            payload.notice.contains("已复制"),
+            "notice={}",
+            payload.notice
+        );
+        assert!(
+            payload.notice.contains("Markdown"),
+            "notice={}",
+            payload.notice
+        );
+        assert!(
+            !payload.notice.contains("截断"),
+            "notice={}",
+            payload.notice
+        );
+
+        // 代码 / 纯文本原样复制，保留换行与空白。
+        let code = "fn main() {\r\n\tprintln!(\"hi\");\r\n}\r\n";
+        let payload = build_copy_payload(TextPreviewKind::Code, code, false, code.len() as u64);
+        assert_eq!(payload.text, code);
+
+        // 预览因大小上限截断时：只复制当前预览文本，并在 Toast 里如实说明。
+        let capped_text = "x".repeat(12);
+        let total = PREVIEW_TEXT_MAX_BYTES * 2;
+        let payload = build_copy_payload(TextPreviewKind::Code, &capped_text, true, total);
+        assert_eq!(payload.text, capped_text);
+        assert!(payload.notice.contains("截断"), "notice={}", payload.notice);
+        assert!(
+            payload
+                .notice
+                .contains(&format_bytes(PREVIEW_TEXT_MAX_BYTES)),
+            "notice={}",
+            payload.notice
+        );
+        assert!(
+            payload.notice.contains(&format_bytes(total)),
+            "notice={}",
+            payload.notice
+        );
+
+        // HTML 预览展示的是净化后的源码：复制与展示保持一致。
+        let html = "<p>hi\u{7}\r\n</p>";
+        let payload = build_copy_payload(TextPreviewKind::Html, html, false, html.len() as u64);
+        assert_eq!(payload.text, "<p>hi\n</p>");
+        assert_eq!(
+            copy_text_for(TextPreviewKind::Plain, "plain\r\ntext"),
+            "plain\r\ntext"
+        );
+    }
+
+    #[test]
+    fn match_line_mapping_is_linear_and_keeps_active_row_in_panel() {
+        // 每行 "hit"：验证二分查找与一遍扫描的映射一致。
+        let text = "hit zero\nhit one\nhit two\nhit three\nhit four";
+        let lines = numbered_lines(text);
+        let results = FindResults::compute(text, "hit", false, MAX_FIND_MATCHES);
+        assert_eq!(results.total(), 5);
+        assert_eq!(
+            match_line_indices(&lines, &results.matches),
+            vec![0, 1, 2, 3, 4]
+        );
+        for (match_index, found) in results.matches.iter().enumerate() {
+            assert_eq!(
+                line_index_for_offset(&lines, found.start),
+                Some(match_index)
+            );
+        }
+
+        // 同一行多个命中只对应同一个行下标；空行与 CRLF 不改变映射。
+        let repeated = "hit hit\r\n\r\nhit";
+        let repeated_lines = numbered_lines(repeated);
+        let repeated_results = FindResults::compute(repeated, "hit", false, MAX_FIND_MATCHES);
+        assert_eq!(repeated_results.total(), 3);
+        assert_eq!(
+            match_line_indices(&repeated_lines, &repeated_results.matches),
+            vec![0, 0, 2]
+        );
+
+        // 边界：空行列表没有映射；偏移落在行起点/换行/末尾都落在正确行。
+        assert!(line_index_for_offset(&[], 0).is_none());
+        assert!(match_line_indices(&[], &results.matches).is_empty());
+        let crlf = "a\r\nb\r\nc";
+        let crlf_lines = numbered_lines(crlf);
+        assert_eq!(line_index_for_offset(&crlf_lines, 0), Some(0));
+        assert_eq!(line_index_for_offset(&crlf_lines, 1), Some(0));
+        assert_eq!(line_index_for_offset(&crlf_lines, 3), Some(1));
+        assert_eq!(line_index_for_offset(&crlf_lines, 6), Some(2));
+        assert_eq!(line_index_for_offset(&crlf_lines, 99), Some(2));
+
+        // 面板上限 60 行：当前命中在更后面时替换最后一行并标记 replaced。
+        let matched: Vec<usize> = (0..80).collect();
+        let (shown, replaced) = visible_match_lines(&matched, Some(3), 60);
+        assert_eq!(shown.len(), 60);
+        assert_eq!(shown.last(), Some(&59));
+        assert!(!replaced);
+        let (shown, replaced) = visible_match_lines(&matched, Some(79), 60);
+        assert_eq!(shown.len(), 60);
+        assert_eq!(shown.last(), Some(&79), "当前命中行必须出现在面板中");
+        assert!(!shown.contains(&59), "用当前命中行替换了末尾一行");
+        assert!(replaced);
+        // 上限为 0 时不展示任何行。
+        assert!(visible_match_lines(&matched, Some(79), 0).0.is_empty());
     }
 }
