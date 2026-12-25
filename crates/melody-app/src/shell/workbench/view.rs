@@ -9645,35 +9645,6 @@ fn render_block(
                 .child(probe_dynamic(copy_button, move || {
                     format!("wb-copy-{index}")
                 }));
-            if let Some(label) = copy_action::feedback_label(phase) {
-                let color = if phase == CopyPhase::Failed {
-                    palette.danger
-                } else {
-                    palette.success
-                };
-                let pill = probe_dynamic(
-                    div()
-                        .id(SharedString::from(format!("wb-copy-feedback-{index}")))
-                        .absolute()
-                        .right(px(20.))
-                        .bottom(px(4.))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .text_size(px(10.))
-                        .text_color(color)
-                        .child(label),
-                    move || format!("wb-copy-feedback-{index}"),
-                );
-                row = row.child(crate::motion::animated_fade(
-                    SharedString::from(format!("wb-copy-feedback-{index}")),
-                    !reduce_motion,
-                    pill,
-                ));
-            }
             row = row.child(probe_dynamic(
                 div()
                     .id(SharedString::from(format!("wb-fork-{index}")))
@@ -12056,6 +12027,52 @@ mod layout_tests {
         ConfigStore::new(blocker.join("config"))
     }
 
+    /// 建一个只含一条用户消息的工作台视图（供复制按钮布局 / 反馈几何测试复用）。
+    fn copy_fixture(
+        cx: &mut TestAppContext,
+        reduce_motion: bool,
+        user_text: String,
+    ) -> (
+        Entity<WorkbenchView>,
+        &mut VisualTestContext,
+        String,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut config = AppConfig::default();
+        config.appearance.reduce_motion = reduce_motion;
+        let app_state =
+            cx.update(|cx| cx.new(|_| AppState::new(blocked_config_store(dir.path()), config)));
+        let (view, window_cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        window_cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let root = dir.path().join("tst");
+        std::fs::create_dir_all(&root).expect("工作区目录");
+        let workspace = Workspace::new("tst", root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.push_user(user_text);
+        view.update(window_cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        window_cx.run_until_parked();
+        window_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (view, window_cx, session_id, dir)
+    }
+
     fn scroll_state(
         cx: &mut VisualTestContext,
         view: &Entity<WorkbenchView>,
@@ -12440,8 +12457,8 @@ mod layout_tests {
         let user_target = CopyTarget::UserMessage { block: 0 };
         assert_eq!(phase(cx, user_target), Some(CopyPhase::Copied));
         assert!(
-            cx.debug_bounds("wb-copy-feedback-0").is_some(),
-            "用户消息复制后应显示已复制反馈"
+            cx.debug_bounds("wb-copy-feedback-0").is_none(),
+            "紧凑用户消息只切换勾选图标与 aria/tooltip，不渲染悬浮文字"
         );
 
         // 助手回复：复制完整 Markdown 正文。
@@ -12497,8 +12514,82 @@ mod layout_tests {
         assert_eq!(remaining, 0, "1.5 秒后复制反馈应全部收起");
         assert!(
             cx.debug_bounds("wb-copy-feedback-0").is_none(),
-            "用户消息的已复制提示应随反馈结束消失"
+            "复制反馈结束后用户消息不残留任何浮层"
         );
+    }
+
+    /// 用户消息复制按钮与反馈在默认动效与 `reduce_motion` 下都必须留在
+    /// 右侧窄槽里，不得压到消息气泡或越出行边界。
+    #[gpui_kit::test]
+    fn user_copy_feedback_stays_clear_of_bubble_in_both_motion_modes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for reduce_motion in [false, true] {
+            let (view, cx, session_id, _dir) =
+                copy_fixture(cx, reduce_motion, "你好，世界".to_string());
+            let draw = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            draw(cx);
+            draw(cx);
+
+            let row = cx.debug_bounds("wb-user-row-0").expect("wb-user-row-0");
+            let bubble = cx
+                .debug_bounds("wb-user-bubble-0")
+                .expect("wb-user-bubble-0");
+            let copy = cx.debug_bounds("wb-copy-0").expect("wb-copy-0");
+            assert!(copy.size.width > px(0.) && copy.size.height > px(0.));
+            assert!(
+                copy.left() >= bubble.right(),
+                "reduce_motion={reduce_motion} 复制按钮压到消息：copy {copy:?} bubble {bubble:?}"
+            );
+            assert!(
+                copy.right() <= row.right() + px(1.),
+                "reduce_motion={reduce_motion} 复制按钮越出右边界：copy {copy:?} row {row:?}"
+            );
+            assert!(
+                copy.top() >= row.top() - px(1.) && copy.bottom() <= row.bottom() + px(1.),
+                "reduce_motion={reduce_motion} 复制按钮越出纵向行边界：copy {copy:?} row {row:?}"
+            );
+
+            cx.simulate_click(copy.center(), Modifiers::default());
+            draw(cx);
+
+            let copied_row = cx.debug_bounds("wb-user-row-0").expect("wb-user-row-0");
+            let copied_bubble = cx
+                .debug_bounds("wb-user-bubble-0")
+                .expect("wb-user-bubble-0");
+            let copied_copy = cx.debug_bounds("wb-copy-0").expect("wb-copy-0");
+            assert!(
+                copied_copy.left() >= copied_bubble.right(),
+                "reduce_motion={reduce_motion} 已复制状态压到消息：copy {copied_copy:?} bubble {copied_bubble:?}"
+            );
+            assert!(
+                copied_copy.right() <= copied_row.right() + px(1.)
+                    && copied_copy.top() >= copied_row.top() - px(1.)
+                    && copied_copy.bottom() <= copied_row.bottom() + px(1.),
+                "reduce_motion={reduce_motion} 已复制状态越出行边界：copy {copied_copy:?} row {copied_row:?}"
+            );
+            assert!(
+                cx.debug_bounds("wb-copy-feedback-0").is_none(),
+                "reduce_motion={reduce_motion} 紧凑用户消息不渲染悬浮文字 pill"
+            );
+            assert!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref()
+                    == Some("你好，世界")
+            );
+            let phase = view.read_with(cx, |view, _| {
+                view.chats.get(&session_id).and_then(|chat| {
+                    chat.copy_phases(Instant::now())
+                        .get(&CopyTarget::UserMessage { block: 0 })
+                        .copied()
+                })
+            });
+            assert_eq!(phase, Some(CopyPhase::Copied));
+        }
     }
 
     #[test]
