@@ -689,6 +689,16 @@ impl SidebarNavSettings {
         self.nav_hidden.clear();
     }
 
+    /// 当前配置里的真实 Bot 名称列表（按侧栏顺序）。
+    pub fn bot_names(&self) -> &[String] {
+        &self.bots
+    }
+
+    /// 配置里是否存在名为 `name` 的 Bot。
+    pub fn has_bot(&self, name: &str) -> bool {
+        self.bots.iter().any(|bot| bot == name)
+    }
+
     /// 某个 Bot 的 Agent 预设；缺失（旧配置 / 刚新建）时回退到默认预设。
     pub fn bot_agent_preset(&self, name: &str) -> &str {
         self.bot_agent_presets
