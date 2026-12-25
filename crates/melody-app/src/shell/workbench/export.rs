@@ -5,7 +5,7 @@
 //! 报告真实路径或错误原因。
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -224,9 +224,9 @@ pub(super) fn conversation_markdown(
 ) -> String {
     let mut body = MarkdownBuilder::default();
     let mut stored_items: Vec<StoredItem<'_>> = Vec::with_capacity(stored.len());
-    let mut stored_ids: HashSet<&str> = HashSet::with_capacity(stored.len());
+    let mut stored_index: HashMap<&str, usize> = HashMap::with_capacity(stored.len());
     for message in stored {
-        stored_ids.insert(message.id.as_str());
+        stored_index.insert(message.id.as_str(), stored_items.len());
         // 与 ChatState::history 的角色映射一致：只有 user 是用户块，其余
         // （assistant / system / tool）都按助手块导出。
         match message.role {
@@ -262,7 +262,8 @@ pub(super) fn conversation_markdown(
                 flush_turn(&mut body, &stored_items, &mut cursor, &mut turn);
                 skip_history_tools = false;
                 if let Some(id) = message_id.as_deref() {
-                    if stored_ids.contains(id) {
+                    if let Some(index) = stored_index.get(id).copied() {
+                        cursor = cursor.max(index + 1);
                         continue;
                     }
                     body.user(text);
@@ -276,7 +277,8 @@ pub(super) fn conversation_markdown(
             Block::Assistant(assistant) => {
                 if let Some(id) = assistant.message_id.as_deref() {
                     flush_turn(&mut body, &stored_items, &mut cursor, &mut turn);
-                    if stored_ids.contains(id) {
+                    if let Some(index) = stored_index.get(id).copied() {
+                        cursor = cursor.max(index + 1);
                         skip_history_tools = true;
                         continue;
                     }
@@ -855,6 +857,59 @@ mod tests {
         assert_eq!(format_utc(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(format_utc(1_700_000_000_000), "2023-11-14 22:13:20 UTC");
         assert_eq!(format_utc(951_782_400_000), "2000-02-29 00:00:00 UTC");
+    }
+
+    #[test]
+    fn conversation_markdown_live_turn_repeating_stored_history_is_not_swallowed() {
+        let stored = vec![
+            Message::new("s1", MessageRole::User, "hi"),
+            Message::new("s1", MessageRole::Assistant, "hello"),
+            Message::new("s1", MessageRole::User, "hi"),
+        ];
+        let blocks = vec![
+            user_block("hi", Some(stored[0].id.as_str())),
+            assistant_block("hello", Some(stored[1].id.as_str())),
+            user_block("hi", None),
+            assistant_block("hello", None),
+        ];
+
+        let markdown = conversation_markdown(&meta(), &stored, &blocks);
+        assert_eq!(
+            markdown.matches("## 用户\n\nhi").count(),
+            2,
+            "两次用户 hi 都应出现：{markdown}"
+        );
+        assert_eq!(
+            markdown.matches("## 助手\n\nhello").count(),
+            2,
+            "存储的历史 hello 与尚未落库的实时 hello 都应出现：{markdown}"
+        );
+    }
+
+    #[test]
+    fn conversation_markdown_live_turn_repeating_stored_text_remains_exported() {
+        let stored = vec![
+            Message::new("s1", MessageRole::User, "hi"),
+            Message::new("s1", MessageRole::Assistant, "hello"),
+        ];
+        let blocks = vec![
+            user_block("hi", Some(stored[0].id.as_str())),
+            assistant_block("hello", Some(stored[1].id.as_str())),
+            user_block("hi", None),
+            assistant_block("hello", None),
+        ];
+
+        let markdown = conversation_markdown(&meta(), &stored, &blocks);
+        assert_eq!(
+            markdown.matches("## 用户\n\nhi").count(),
+            2,
+            "历史用户与重复文本的实时用户都应出现：{markdown}"
+        );
+        assert_eq!(
+            markdown.matches("## 助手\n\nhello").count(),
+            2,
+            "历史助手与重复文本的实时助手都应出现：{markdown}"
+        );
     }
 
     #[test]
