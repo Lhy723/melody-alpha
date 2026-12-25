@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
 use agents_db::{
-    day_start_ms, DbResult, Session, SessionStatus, TokenFilter, TokenSummary, TokenUsageRepo,
-    UsageBucket, Workspace, DAY_MS,
+    date_key, date_key_to_day_start, day_start_ms, DbResult, Session, SessionStatus, TokenFilter,
+    TokenSummary, TokenUsageRepo, UsageBucket, Workspace, DAY_MS,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -19,12 +19,13 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    progress::ProgressCircle,
     switch::Switch,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use melody_core::config::DEFAULT_BOT_AGENT_PRESET;
+use melody_core::config::{DEFAULT_BOT_AGENT_PRESET, MONTHLY_TOKEN_BUDGET_MAX};
 use melody_core::routines::{
     format_utc_minute, Routine, RoutineRunStatus, RoutineSchedule, RoutineScheduleKind,
 };
@@ -194,6 +195,18 @@ pub struct UsageEntry {
     pub totals: TokenTotals,
 }
 
+/// 柱状图展示的天数（含今天）。
+pub const USAGE_DAILY_DAYS: usize = 7;
+
+/// 用量页 7 日柱状图的一天（UTC 日桶）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageDay {
+    /// UTC 日期 `YYYY-MM-DD`（与 `token_usage.date` 日桶一致）。
+    pub date: String,
+    /// 该日的汇总；没有记录的日子为零，仍占一格真实日期。
+    pub totals: TokenTotals,
+}
+
 /// 用量页的真实数据快照（由 `ShellView` 从本地 `token_usage` 表组装）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsageData {
@@ -203,6 +216,12 @@ pub struct UsageData {
     pub today: TokenTotals,
     /// 最近 7 天（含今天，同样按日桶闭区间）。
     pub last_7_days: TokenTotals,
+    /// 最近 7 天逐日（老 → 新，含今天；没有记录的日子补零，仍保留真实日期）。
+    pub daily: Vec<UsageDay>,
+    /// 本月（UTC 自然月）截至今天的合计，用于月度预算进度环。
+    pub month_to_date: TokenTotals,
+    /// 本月对应的 UTC 月份 `YYYY-MM`（空串表示还没读到快照）。
+    pub month_key: String,
     /// 最近 7 天的 Agent 榜单（按 token 合计降序，最多 [`USAGE_TOP_ENTRIES`] 条）。
     pub top_agents: Vec<UsageEntry>,
     /// 最近 7 天的模型榜单（同上）。
@@ -226,7 +245,7 @@ impl UsageData {
             last_7_days: TokenTotals::from_summary(last_7_days),
             top_agents: top_entries(agents, "未知 Agent"),
             top_models: top_entries(models, "未知模型"),
-            error: None,
+            ..Self::default()
         }
     }
 
@@ -234,6 +253,38 @@ impl UsageData {
     pub fn is_empty(&self) -> bool {
         self.error.is_none() && self.all_time.is_empty()
     }
+}
+
+/// 把时刻归到所在 UTC 自然月 1 日 00:00（与 `token_usage.date` 的日桶语义一致）。
+pub fn month_start_ms(now_ms: i64) -> i64 {
+    let today_start = day_start_ms(now_ms);
+    let key = date_key(today_start);
+    let month_start_key = format!("{}-01", key.get(..7).unwrap_or_default());
+    date_key_to_day_start(&month_start_key).unwrap_or(today_start)
+}
+
+/// 把 `TokenUsageRepo::summary_by_day` 的按日桶映射成连续 `days` 天（老 → 新，含今天）。
+///
+/// 仓储只返回有记录的日子；这里按真实日期补齐缺失的格子（零用量），所以柱状图
+/// 的 X 轴永远是连续的 7 个真实日期，不会因为某天没有记录而错位。
+pub fn map_daily_buckets(
+    buckets: Vec<UsageBucket>,
+    today_start_ms: i64,
+    days: usize,
+) -> Vec<UsageDay> {
+    let mut by_key: HashMap<String, TokenTotals> = buckets
+        .into_iter()
+        .map(|bucket| (bucket.key, TokenTotals::from_summary(&bucket.summary)))
+        .collect();
+    let days = days.max(1);
+    let first_day = today_start_ms - (days as i64 - 1) * DAY_MS;
+    (0..days)
+        .map(|offset| {
+            let date = date_key(first_day + offset as i64 * DAY_MS);
+            let totals = by_key.remove(&date).unwrap_or_default();
+            UsageDay { date, totals }
+        })
+        .collect()
 }
 
 /// 把分组聚合转成榜单：丢掉零 token 的组，按合计降序（同值按名称稳定排序）。
@@ -275,7 +326,8 @@ fn top_entries(buckets: Vec<UsageBucket>, unknown_label: &str) -> Vec<UsageEntry
 /// 「最近 7 天」不会因为本地时区偏移漏算或重复统计。
 pub fn load_usage_snapshot(repo: &TokenUsageRepo, now_ms: i64) -> DbResult<UsageData> {
     let today_start = day_start_ms(now_ms);
-    let week_start = today_start - 6 * DAY_MS;
+    let week_start = today_start - (USAGE_DAILY_DAYS as i64 - 1) * DAY_MS;
+    let month_start = month_start_ms(now_ms);
     let today_filter = TokenFilter {
         from_ms: Some(today_start),
         to_ms: Some(now_ms),
@@ -286,13 +338,120 @@ pub fn load_usage_snapshot(repo: &TokenUsageRepo, now_ms: i64) -> DbResult<Usage
         to_ms: Some(now_ms),
         ..TokenFilter::default()
     };
-    Ok(UsageData::from_usage(
+    let month_filter = TokenFilter {
+        from_ms: Some(month_start),
+        to_ms: Some(now_ms),
+        ..TokenFilter::default()
+    };
+
+    let mut data = UsageData::from_usage(
         &repo.summary()?,
         &repo.summary_filtered(&today_filter)?,
         &repo.summary_filtered(&week_filter)?,
         repo.summary_by_agent_filtered(&week_filter)?,
         repo.summary_by_model_filtered(&week_filter)?,
-    ))
+    );
+    data.month_to_date = TokenTotals::from_summary(&repo.summary_filtered(&month_filter)?);
+    data.month_key = date_key(today_start)
+        .get(..7)
+        .unwrap_or_default()
+        .to_string();
+    data.daily = map_daily_buckets(
+        repo.summary_by_day(week_start, today_start)?,
+        today_start,
+        USAGE_DAILY_DAYS,
+    );
+    Ok(data)
+}
+
+/// 月度预算的进度等级（进度环配色与文案用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetLevel {
+    /// 用量低于预算的 75%。
+    Normal,
+    /// 用量达到预算的 75% 但未超出。
+    Warning,
+    /// 用量达到或超出预算。
+    Over,
+}
+
+/// 月度预算用量百分比（不封顶，方便文案提示已超出）；未设置或预算非正数返回 `None`。
+pub fn budget_percent(used: i64, budget: Option<i64>) -> Option<f64> {
+    let budget = budget.filter(|value| *value > 0)?;
+    let used = used.max(0) as f64;
+    Some(used / budget as f64 * 100.0)
+}
+
+/// 进度环的填充值（0..=100）；未设置预算返回 `None`。
+pub fn budget_ring_value(used: i64, budget: Option<i64>) -> Option<f32> {
+    budget_percent(used, budget).map(|percent| percent.clamp(0.0, 100.0) as f32)
+}
+
+/// 预算等级；未设置预算返回 `None`。
+pub fn budget_level(used: i64, budget: Option<i64>) -> Option<BudgetLevel> {
+    let percent = budget_percent(used, budget)?;
+    Some(if percent >= 100.0 {
+        BudgetLevel::Over
+    } else if percent >= 75.0 {
+        BudgetLevel::Warning
+    } else {
+        BudgetLevel::Normal
+    })
+}
+
+/// 进度环中央的百分比文字：四舍五入到整数；未设置预算时是「—」。
+pub fn budget_percent_label(used: i64, budget: Option<i64>) -> String {
+    match budget_percent(used, budget) {
+        Some(percent) => format!("{}%", percent.round() as i64),
+        None => "—".to_string(),
+    }
+}
+
+/// 预算卡片的说明文案：本月已用 / 预算 / 剩余，超出时如实写明超出量。
+pub fn budget_summary_text(used: i64, budget: i64) -> String {
+    if budget <= 0 {
+        return "未设置月度预算".to_string();
+    }
+    let used = used.max(0);
+    let percent = used as f64 / budget as f64 * 100.0;
+    if used > budget {
+        format!(
+            "已超出 {}（{}%）· {} / {}",
+            format_tokens(used - budget),
+            percent.round() as i64,
+            format_tokens(used),
+            format_tokens(budget)
+        )
+    } else {
+        format!(
+            "已用 {} / {}（{}%）· 剩余 {}",
+            format_tokens(used),
+            format_tokens(budget),
+            percent.round() as i64,
+            format_tokens(budget - used)
+        )
+    }
+}
+
+/// 解析预算输入框文本：留空表示清除预算；其余必须是正整数（允许 `,` / `_` / 空格分隔）。
+pub fn parse_monthly_budget_input(text: &str) -> Result<Option<i64>, &'static str> {
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, ',' | '_' | ' ' | '\t'))
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    let Ok(value) = cleaned.parse::<i64>() else {
+        return Err("请输入正整数 token 数（例如 5000000）；留空表示清除预算");
+    };
+    if value <= 0 {
+        return Err("月度预算必须大于 0；留空表示清除预算");
+    }
+    if value > MONTHLY_TOKEN_BUDGET_MAX {
+        return Err("月度预算超出上限（最多 1 万亿 token）");
+    }
+    Ok(Some(value))
 }
 
 /// Bot 页的删除回调（额外携带 Bot 名称）。
@@ -1780,10 +1939,20 @@ fn routine_row(
         .into_any_element()
 }
 
-/// 用量页：本地 `token_usage` 表的真实统计（累计 / 今天 / 最近 7 天 + 榜单）。
+/// 用量页：本地 `token_usage` 表的真实统计（累计 / 今天 / 最近 7 天 + 每日柱状图 + 月度预算 + 榜单）。
 #[derive(IntoElement)]
 pub struct UsagePage {
     pub data: UsageData,
+    /// 本机月度 token 预算（`None` 表示未设置）。
+    pub budget: Option<i64>,
+    /// 月度预算输入框（由壳层持有，跨重绘保留草稿）。
+    pub budget_input: Entity<InputState>,
+    /// 上次提交预算时的校验错误（`None` 表示没有错误）。
+    pub budget_error: Option<String>,
+    /// 保存输入框里的月度预算。
+    pub on_save_budget: ClickHandler,
+    /// 清除月度预算（回到未设置）。
+    pub on_clear_budget: ClickHandler,
     pub actions: PageActions,
     /// 重新读取本地用量库。
     pub on_refresh: ClickHandler,
@@ -1829,19 +1998,28 @@ impl RenderOnce for UsagePage {
             )
         } else if self.data.is_empty() {
             let on_retry = self.on_refresh.clone();
-            empty_state(
-                IconName::ChartPie,
-                "还没有 Token 用量记录",
-                "本地 SQLite 的 token_usage 表还是空的。Agent 产生用量后会按天汇总到这里；Melody 不展示估算或伪造的数字。",
-                Some(EmptyPrimaryAction {
-                    label: "重新读取",
-                    icon: IconName::RefreshCw,
-                    on_click: on_retry,
-                }),
-                self.actions.on_workbench.clone(),
-                &palette,
-            )
+            let budget_card = usage_budget_card(&self, &palette, cx);
+            v_flex()
+                .w_full()
+                .flex_1()
+                .gap(px(18.))
+                .child(empty_state(
+                    IconName::ChartPie,
+                    "还没有 Token 用量记录",
+                    "本地 SQLite 的 token_usage 表还是空的。Agent 产生用量后会按天汇总到这里；Melody 不展示估算或伪造的数字。",
+                    Some(EmptyPrimaryAction {
+                        label: "重新读取",
+                        icon: IconName::RefreshCw,
+                        on_click: on_retry,
+                    }),
+                    self.actions.on_workbench.clone(),
+                    &palette,
+                ))
+                .child(budget_card)
+                .into_any_element()
         } else {
+            let budget_card = usage_budget_card(&self, &palette, cx);
+            let daily_chart = usage_daily_chart(&self.data.daily, &palette, cx);
             let cards = h_flex()
                 .w_full()
                 .gap(px(10.))
@@ -1894,6 +2072,8 @@ impl RenderOnce for UsagePage {
                 .gap(px(18.))
                 .child(note_row)
                 .child(cards)
+                .child(budget_card)
+                .child(daily_chart)
                 .child(usage_totals_table(&self.data, &palette))
                 .child(usage_rank_section(
                     "按 Agent（最近 7 天）",
@@ -1923,6 +2103,314 @@ impl RenderOnce for UsagePage {
             body,
         )
     }
+}
+
+/// 柱状图柱体的最大高度（逻辑像素）。
+const USAGE_BAR_MAX_HEIGHT: f32 = 116.0;
+/// 非零用量柱体的最小可见高度（避免小用量日看起来像没记录）。
+const USAGE_BAR_MIN_HEIGHT: f32 = 4.0;
+
+/// 日期键 `YYYY-MM-DD` 的短标签 `MM-DD`；不是合法日期键时原样返回。
+fn short_day_label(date: &str) -> &str {
+    date.get(5..)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(date)
+}
+
+/// 堆叠柱的一段：高度为 0 的段不画。
+fn usage_bar_segment(height: f32, color: Hsla) -> Option<AnyElement> {
+    (height > 0.0).then(|| div().w_full().h(px(height)).bg(color).into_any_element())
+}
+
+/// 最近 7 天的堆叠柱状图：每一天一根柱（输入 / 输出 / 缓存），X 轴是真实 UTC 日期。
+///
+/// 没有记录的日子保留零柱与真实日期，不跳过、不伪造；整段 7 天为零时给出明确提示。
+fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> AnyElement {
+    let selection = cx.theme().sidebar_accent;
+    let output_color = cx.theme().info;
+    let cache_color = palette.muted_text.alpha(0.55);
+    let max_total = days
+        .iter()
+        .map(|day| day.totals.total().max(0))
+        .max()
+        .unwrap_or(0);
+    let all_zero = max_total <= 0;
+    let last_index = days.len().saturating_sub(1);
+
+    let legend_dot = |color: Hsla, label: &'static str| {
+        h_flex()
+            .items_center()
+            .gap(px(4.))
+            .child(div().size(px(8.)).rounded_full().bg(color))
+            .child(div().text_xs().text_color(palette.muted_text).child(label))
+    };
+
+    let legend = h_flex()
+        .items_center()
+        .gap(px(12.))
+        .child(legend_dot(selection, "输入"))
+        .child(legend_dot(output_color, "输出"))
+        .child(legend_dot(cache_color, "缓存"));
+
+    let mut columns = h_flex().w_full().items_end().gap(px(8.));
+    if days.is_empty() {
+        columns = columns.child(
+            div()
+                .text_sm()
+                .text_color(palette.muted_text)
+                .child("还没有可展示的每日用量。"),
+        );
+    } else {
+        for (index, day) in days.iter().enumerate() {
+            let totals = day.totals;
+            let total = totals.total().max(0);
+            let bar_height = if total > 0 && max_total > 0 {
+                ((total as f64 / max_total as f64) * USAGE_BAR_MAX_HEIGHT as f64)
+                    .clamp(USAGE_BAR_MIN_HEIGHT as f64, USAGE_BAR_MAX_HEIGHT as f64)
+                    as f32
+            } else {
+                0.0
+            };
+            let cache = totals.cache_read.max(0) + totals.cache_write.max(0);
+            let segment_height = |value: i64| -> f32 {
+                if total > 0 && value > 0 {
+                    bar_height * (value as f32 / total as f32)
+                } else {
+                    0.0
+                }
+            };
+            let is_today = index == last_index;
+            let mut bar = v_flex()
+                .w(px(28.))
+                .rounded_t(px(4.))
+                .overflow_hidden()
+                .justify_end();
+            if let Some(segment) = usage_bar_segment(segment_height(totals.input), selection) {
+                bar = bar.child(segment);
+            }
+            if let Some(segment) = usage_bar_segment(segment_height(totals.output), output_color) {
+                bar = bar.child(segment);
+            }
+            if let Some(segment) = usage_bar_segment(segment_height(cache), cache_color) {
+                bar = bar.child(segment);
+            }
+            let date_label = if is_today {
+                format!("{} 今天", short_day_label(&day.date))
+            } else {
+                short_day_label(&day.date).to_string()
+            };
+            columns = columns.child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(if total > 0 {
+                                palette.text
+                            } else {
+                                palette.muted_text
+                            })
+                            .child(format_tokens(total)),
+                    )
+                    .child(
+                        v_flex()
+                            .h(px(USAGE_BAR_MAX_HEIGHT))
+                            .w_full()
+                            .items_center()
+                            .justify_end()
+                            .rounded(px(6.))
+                            .bg(palette.muted_text.alpha(0.07))
+                            .child(bar),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if is_today {
+                                selection
+                            } else {
+                                palette.muted_text
+                            })
+                            .child(date_label),
+                    ),
+            );
+        }
+    }
+
+    v_flex()
+        .w_full()
+        .gap(px(10.))
+        .p(px(14.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(palette.muted_text.alpha(0.14))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .font_semibold()
+                        .child("最近 7 天每日用量（UTC 日桶）"),
+                )
+                .child(legend),
+        )
+        .when(all_zero, |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child("最近 7 天没有用量记录；每一列仍是真实的 UTC 日期。"),
+            )
+        })
+        .child(columns)
+        .into_any_element()
+}
+
+/// 月度预算卡片：已配置时是真实进度环（本月合计 vs 预算）；未配置时是诚实的未设置提示。
+fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyElement {
+    let selection = cx.theme().sidebar_accent;
+    let warning = cx.theme().warning;
+    let danger = cx.theme().danger;
+    let used = page.data.month_to_date.total().max(0);
+    let budget = page.budget.filter(|value| *value > 0);
+    let month_suffix = if page.data.month_key.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", page.data.month_key)
+    };
+
+    let ring_value = budget_ring_value(used, budget).unwrap_or(0.0);
+    let ring_color = match budget_level(used, budget) {
+        Some(BudgetLevel::Over) => danger,
+        Some(BudgetLevel::Warning) => warning,
+        _ if budget.is_some() => selection,
+        _ => palette.muted_text,
+    };
+    let ring =
+        ProgressCircle::new("kettu-usage-budget-ring")
+            .value(ring_value)
+            .color(ring_color)
+            .size(px(120.))
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_semibold()
+                            .child(budget_percent_label(used, budget)),
+                    )
+                    .child(div().text_xs().text_color(palette.muted_text).child(
+                        if budget.is_some() {
+                            "已用"
+                        } else {
+                            "未设置"
+                        },
+                    )),
+            );
+
+    let (value_text, hint_text) = match budget {
+        Some(budget) => (
+            budget_summary_text(used, budget),
+            "预算只与本机 token_usage 表的本月合计比较，不拦截任何请求，也不代表任何厂商的配额。"
+                .to_string(),
+        ),
+        None => (
+            format!("本月已用 {}", format_tokens(used)),
+            "尚未设置月度 token 预算：填写下方的月度上限后，这里会显示本月已用与预算的进度环。预算只在本机计算，不影响任何请求。"
+                .to_string(),
+        ),
+    };
+
+    let on_save = page.on_save_budget.clone();
+    let save_button = Button::new("kettu-usage-budget-save")
+        .primary()
+        .small()
+        .label("保存预算")
+        .on_click(move |event, window, cx| on_save(event, window, cx));
+    let on_clear = page.on_clear_budget.clone();
+    let clear_button = Button::new("kettu-usage-budget-clear")
+        .ghost()
+        .small()
+        .label("清除预算")
+        .on_click(move |event, window, cx| on_clear(event, window, cx));
+
+    let mut controls = h_flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            Input::new(&page.budget_input)
+                .small()
+                .cleanable(true)
+                .w(px(240.)),
+        )
+        .child(save_button);
+    if budget.is_some() {
+        controls = controls.child(clear_button);
+    }
+
+    v_flex()
+        .w_full()
+        .gap(px(10.))
+        .p(px(14.))
+        .rounded(px(10.))
+        .bg(selection.alpha(0.35))
+        .border_1()
+        .border_color(palette.muted_text.alpha(0.14))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child(format!("月度预算{month_suffix}")),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .bg(selection.alpha(0.8))
+                        .text_xs()
+                        .child("本机统计"),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(16.))
+                .child(ring)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(6.))
+                        .child(div().text_size(px(16.)).font_semibold().child(value_text))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted_text)
+                                .child(hint_text),
+                        )
+                        .child(controls),
+                ),
+        )
+        .when_some(page.budget_error.clone(), |this, error| {
+            this.child(div().text_xs().text_color(danger).child(error))
+        })
+        .into_any_element()
 }
 
 /// token 数的紧凑展示：万位以上用 `k` / `M`，避免长数字撑破列宽。
@@ -2301,10 +2789,12 @@ mod tests {
     use agents_db::{day_start_ms, Db, TokenUsage, TokenUsageRepo, DAY_MS};
 
     use super::{
+        budget_level, budget_percent, budget_percent_label, budget_ring_value, budget_summary_text,
         format_bytes, format_relative_time, format_tokens, format_usage_badge, load_usage_snapshot,
-        map_artifact_entries, map_session_board, scan_workspace_artifacts, session_status_label,
-        ArtifactEntry, BoardSession, OverviewData, SessionBoardData, TokenTotals,
-        SESSION_BOARD_MAX_ENTRIES,
+        map_artifact_entries, map_daily_buckets, map_session_board, month_start_ms,
+        parse_monthly_budget_input, scan_workspace_artifacts, session_status_label,
+        short_day_label, ArtifactEntry, BoardSession, BudgetLevel, OverviewData, SessionBoardData,
+        TokenTotals, UsageDay, SESSION_BOARD_MAX_ENTRIES, USAGE_DAILY_DAYS,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -2768,5 +3258,208 @@ mod tests {
             "成功"
         );
         assert_eq!(routine_run_status_label(RoutineRunStatus::Failed), "失败");
+    }
+
+    #[test]
+    fn daily_buckets_map_to_seven_real_dates_with_zero_gaps() -> TestResult {
+        let repo = memory_repo()?;
+        let today = day_start_ms(1_750_000_000_000);
+
+        let mut row = TokenUsage::new(today);
+        row.input_tokens = 100;
+        row.output_tokens = 50;
+        row.cache_read = 10;
+        row.cache_write = 5;
+        repo.insert(&row)?;
+
+        let mut row = TokenUsage::new(today - 2 * DAY_MS);
+        row.input_tokens = 40;
+        repo.insert(&row)?;
+
+        let mut row = TokenUsage::new(today - 6 * DAY_MS);
+        row.input_tokens = 7;
+        repo.insert(&row)?;
+
+        // 7 天窗口之外（第 8 天前）：不进 daily，只进累计。
+        let mut row = TokenUsage::new(today - 7 * DAY_MS);
+        row.input_tokens = 999;
+        repo.insert(&row)?;
+
+        let data = load_usage_snapshot(&repo, today + 3_600_000)?;
+        assert_eq!(data.daily.len(), USAGE_DAILY_DAYS);
+        let dates: Vec<&str> = data.daily.iter().map(|day| day.date.as_str()).collect();
+        assert_eq!(dates[0], agents_db::date_key(today - 6 * DAY_MS));
+        assert_eq!(dates[6], agents_db::date_key(today));
+        assert_eq!(dates[6], "2025-06-15", "测试时间戳落在 2025-06-15 UTC");
+        assert!(
+            dates.windows(2).all(|pair| pair[0] < pair[1]),
+            "7 个真实日期必须严格递增"
+        );
+
+        // 有记录的日子按真实日桶对齐；没记录的日子补零，但仍占一格真实日期。
+        assert_eq!(data.daily[0].totals.total(), 7);
+        assert_eq!(data.daily[1].totals, TokenTotals::default());
+        assert_eq!(data.daily[1].totals.records, 0);
+        assert_eq!(data.daily[2].totals, TokenTotals::default());
+        assert_eq!(data.daily[4].totals.total(), 40);
+        assert_eq!(data.daily[6].totals.input, 100);
+        assert_eq!(data.daily[6].totals.output, 50);
+        assert_eq!(data.daily[6].totals.cache_read, 10);
+        assert_eq!(data.daily[6].totals.cache_write, 5);
+        assert_eq!(data.daily[6].totals.total(), 165);
+        assert_eq!(
+            data.daily.iter().map(|day| day.totals.total()).sum::<i64>(),
+            data.last_7_days.total(),
+            "每日柱之和必须等于最近 7 天合计"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn map_daily_buckets_ignores_unknown_keys_and_clamps_days() {
+        // 仓储返回了窗口之外 / 不存在的键：映射时忽略，不会偏移任何一格。
+        let today = day_start_ms(1_750_000_000_000);
+        let buckets = vec![
+            agents_db::UsageBucket {
+                key: agents_db::date_key(today),
+                summary: agents_db::TokenSummary {
+                    input_tokens: 12,
+                    output_tokens: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    estimated_cost_usd: 0.0,
+                    records: 1,
+                },
+            },
+            agents_db::UsageBucket {
+                key: "1999-01-01".to_string(),
+                summary: agents_db::TokenSummary {
+                    input_tokens: 500,
+                    output_tokens: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    estimated_cost_usd: 0.0,
+                    records: 1,
+                },
+            },
+        ];
+        let days = map_daily_buckets(buckets.clone(), today, USAGE_DAILY_DAYS);
+        assert_eq!(days.len(), USAGE_DAILY_DAYS);
+        assert_eq!(days[6].totals.total(), 12);
+        assert!(days[..6].iter().all(|day| day.totals.is_empty()));
+
+        // 不足 7 个桶的输入返回空；`days = 0` 至少保留今天一格。
+        assert!(map_daily_buckets(Vec::new(), today, 0).len() == 1);
+        assert_eq!(
+            map_daily_buckets(Vec::new(), today, 0)[0].date,
+            agents_db::date_key(today)
+        );
+        let mapped: Vec<UsageDay> = map_daily_buckets(Vec::new(), today, 3);
+        assert_eq!(mapped.len(), 3);
+    }
+
+    #[test]
+    fn month_start_and_month_to_date_follow_utc_month() -> TestResult {
+        let repo = memory_repo()?;
+        let today = day_start_ms(1_750_000_000_000);
+        assert_eq!(agents_db::date_key(today), "2025-06-15");
+        let month_start = month_start_ms(today);
+        assert_eq!(agents_db::date_key(month_start), "2025-06-01");
+
+        // 上月最后一天：不算本月。
+        let mut row = TokenUsage::new(month_start - DAY_MS);
+        row.input_tokens = 5;
+        repo.insert(&row)?;
+        // 本月 1 日：算本月。
+        let mut row = TokenUsage::new(month_start);
+        row.input_tokens = 10;
+        repo.insert(&row)?;
+        // 今天：算本月。
+        let mut row = TokenUsage::new(today);
+        row.input_tokens = 20;
+        repo.insert(&row)?;
+
+        let data = load_usage_snapshot(&repo, today + 3_600_000)?;
+        assert_eq!(data.month_key, "2025-06");
+        assert_eq!(data.month_to_date.input, 30);
+        assert_eq!(data.month_to_date.records, 2);
+        assert_eq!(data.all_time.input, 35, "累计仍包含上月记录");
+        Ok(())
+    }
+
+    #[test]
+    fn budget_percent_ring_and_levels_are_honest() {
+        assert_eq!(budget_percent(50, Some(200)), Some(25.0));
+        assert_eq!(budget_percent(-5, Some(100)), Some(0.0));
+        assert_eq!(budget_percent(50, None), None);
+        assert_eq!(budget_percent(50, Some(0)), None);
+        assert_eq!(budget_percent(50, Some(-10)), None);
+
+        assert_eq!(budget_ring_value(50, Some(200)), Some(25.0));
+        assert_eq!(
+            budget_ring_value(250, Some(200)),
+            Some(100.0),
+            "超出预算的环封顶 100%"
+        );
+        assert_eq!(budget_ring_value(0, Some(100)), Some(0.0));
+        assert_eq!(budget_ring_value(10, None), None);
+
+        assert_eq!(budget_level(50, Some(200)), Some(BudgetLevel::Normal));
+        assert_eq!(budget_level(149, Some(200)), Some(BudgetLevel::Normal));
+        assert_eq!(budget_level(150, Some(200)), Some(BudgetLevel::Warning));
+        assert_eq!(budget_level(200, Some(200)), Some(BudgetLevel::Over));
+        assert_eq!(budget_level(400, Some(200)), Some(BudgetLevel::Over));
+        assert_eq!(budget_level(400, None), None);
+
+        assert_eq!(budget_percent_label(50, Some(200)), "25%");
+        assert_eq!(budget_percent_label(1, Some(3)), "33%");
+        assert_eq!(budget_percent_label(300, Some(200)), "150%");
+        assert_eq!(
+            budget_percent_label(0, None),
+            "—",
+            "未设置预算不显示假百分比"
+        );
+    }
+
+    #[test]
+    fn budget_summary_text_reports_used_remaining_and_overrun() {
+        assert_eq!(
+            budget_summary_text(1_200_000, 3_000_000),
+            "已用 1.2M / 3.0M（40%）· 剩余 1.8M"
+        );
+        assert_eq!(
+            budget_summary_text(0, 2_000_000),
+            "已用 0 / 2.0M（0%）· 剩余 2.0M"
+        );
+        assert_eq!(
+            budget_summary_text(3_400_000, 3_000_000),
+            "已超出 400.0k（113%）· 3.4M / 3.0M"
+        );
+        assert_eq!(budget_summary_text(10, 0), "未设置月度预算");
+    }
+
+    #[test]
+    fn monthly_budget_input_parses_and_rejects_garbage() {
+        assert_eq!(parse_monthly_budget_input(""), Ok(None));
+        assert_eq!(parse_monthly_budget_input("   "), Ok(None));
+        assert_eq!(parse_monthly_budget_input("5000000"), Ok(Some(5_000_000)));
+        assert_eq!(parse_monthly_budget_input("5,000,000"), Ok(Some(5_000_000)));
+        assert_eq!(parse_monthly_budget_input(" 1_000 "), Ok(Some(1_000)));
+        assert!(parse_monthly_budget_input("abc").is_err());
+        assert!(parse_monthly_budget_input("0").is_err());
+        assert!(parse_monthly_budget_input("-10").is_err());
+        assert!(parse_monthly_budget_input("1.5").is_err());
+        assert!(
+            parse_monthly_budget_input("1000000000000000").is_err(),
+            "超出上限要拒绝"
+        );
+    }
+
+    #[test]
+    fn short_day_label_strips_year_prefix_only_for_date_keys() {
+        assert_eq!(short_day_label("2026-12-25"), "12-25");
+        assert_eq!(short_day_label("2025-06-15"), "06-15");
+        assert_eq!(short_day_label(""), "");
+        assert_eq!(short_day_label("2026"), "2026");
     }
 }
