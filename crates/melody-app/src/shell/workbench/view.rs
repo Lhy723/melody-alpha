@@ -807,16 +807,18 @@ impl WorkbenchView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         // 待回答的提问卡优先接键盘：数字选项、←/→ 切题、Enter 前进 / 提交、
-        // Esc 取消。焦点在 Composer 或提问输入框里时让位给输入，只拦截
-        // Cmd/Ctrl+Enter（前进 / 提交）与纯 Esc（取消）；其余组合键（如
-        // Cmd/Ctrl+←/→、Cmd/Ctrl+1）交还输入框处理。查找条打开时也让位。
+        // Esc 取消。焦点在 Composer 输入框内时让位给输入，仅拦截
+        // Cmd/Ctrl+Enter（前进 / 提交），纯 Esc 仍归 Composer 处理；焦点在
+        // 提问输入框内时仅拦截 Cmd/Ctrl+Enter 与纯 Esc（取消），其余组合键
+        // （如 Cmd/Ctrl+←/→、Cmd/Ctrl+1）交还输入框处理。查找条打开时也让位。
         if self.question_active() && !self.home_view_active() && !self.find_open {
             let secondary = modifiers.secondary(cx);
             let plain = modifiers.number_of_modifiers() == 0;
             let secondary_enter =
                 key == "enter" && secondary && modifiers.number_of_modifiers() == 1;
-            let typing = self.composer_focused || self.question_input_focused;
-            let question_key = if typing {
+            let question_key = if self.composer_focused {
+                secondary_enter
+            } else if self.question_input_focused {
                 secondary_enter || (key == "escape" && plain)
             } else {
                 plain || secondary_enter
@@ -21044,7 +21046,7 @@ mod layout_tests {
 
     /// 提问输入框聚焦时：普通按键照常输入，只有 Cmd/Ctrl+Enter（前进 / 提交）
     /// 与纯 Esc（取消）交给提问卡；Cmd/Ctrl+←/→/1 等组合键交还输入框，
-    /// 不得切题、回退或选中选项。
+    /// 不得切题、回退或选中选项；Composer 聚焦时纯 Esc 归 Composer，不取消提问卡。
     #[gpui_kit::test]
     fn question_input_lets_modified_keys_through_and_submits_with_secondary_enter(
         cx: &mut TestAppContext,
@@ -21115,6 +21117,17 @@ mod layout_tests {
         let focus_question_input = |cx: &mut VisualTestContext| {
             let input = cx.debug_bounds("wb-question-input").expect("提问输入框");
             cx.simulate_click(input.center(), Modifiers::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let focus_composer = |cx: &mut VisualTestContext| {
+            let focus = view.read_with(cx, |view, cx| {
+                view.composer_state(cx).read(cx).focus_handle(cx)
+            });
+            cx.update(|window, cx| window.focus(&focus, cx));
             cx.run_until_parked();
             cx.update(|window, cx| {
                 let _ = window.draw(cx);
@@ -21258,7 +21271,39 @@ mod layout_tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+
+        // Composer 聚焦时纯 Esc 属于 Composer（关浮层 / 清引用 / 取消长按），
+        // 不得取消待答提问卡。
+        focus_composer(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.composer_focused, "Composer 应获得焦点");
+            assert!(!view.question_input_focused, "提问输入框应已失焦");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话状态");
+            assert_eq!(
+                chat.questions.len(),
+                1,
+                "Composer 聚焦时 Esc 不应取消待答提问卡"
+            );
+            assert!(
+                !view.sent_commands.iter().any(|command| matches!(
+                    command,
+                    EngineCmd::RespondQuestion { request_id, .. }
+                        if request_id == &RpcId::Number(10)
+                )),
+                "Composer 聚焦时 Esc 不应下发提问答复"
+            );
+        });
+
+        // 焦点回到提问输入框后，纯 Esc 才按提问卡语义取消。
         focus_question_input(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.question_input_focused, "提问输入框应获得焦点");
+            assert!(!view.composer_focused);
+        });
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         let (pending, notices, command) = view.read_with(cx, |view, _| {
