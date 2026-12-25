@@ -1,4 +1,4 @@
-//! 消息与代码块复制动作：统一的载荷提取、结果状态与短时反馈。
+//! 消息、代码块与工具卡复制动作：统一的载荷提取、结果状态与短时反馈。
 //!
 //! 文本归一化 / 截断、复制结果与有限时长的反馈状态都是可直接单测的纯函数；
 //! GPUI 部分只负责把同一个状态画成图标与文字。
@@ -21,6 +21,8 @@ pub(crate) const COPY_FAILURE_DURATION: Duration = Duration::from_millis(2500);
 pub(crate) const MESSAGE_COPY_MAX_CHARS: usize = 200_000;
 /// 代码块复制的字符上限。
 pub(crate) const CODE_COPY_MAX_CHARS: usize = 100_000;
+/// 工具卡入参 / 输出 / 内容的字符上限（引擎预览本身已限长，这里再兜底）。
+pub(crate) const TOOL_COPY_MAX_CHARS: usize = 200_000;
 
 /// 一次复制请求要写入的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +56,7 @@ pub(crate) enum CopyPhase {
     Failed,
 }
 
-/// 复制反馈的目标：同一个会话里按消息块 / 代码块区分。
+/// 复制反馈的目标：同一个会话里按消息块 / 代码块 / 工具卡片段区分。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CopyTarget {
     /// 用户消息。
@@ -63,6 +65,12 @@ pub(crate) enum CopyTarget {
     AssistantMessage { block: usize },
     /// 助手 Markdown 里的一个围栏代码块（`key` 取源码 span 起点，稳定唯一）。
     CodeBlock { block: usize, key: u64 },
+    /// 工具卡片的入参（原始输入 / 命令 / 路径）。
+    ToolInput { block: usize },
+    /// 工具卡片的原始输出。
+    ToolOutput { block: usize },
+    /// 工具卡片的文本内容。
+    ToolContent { block: usize },
 }
 
 /// 反馈阶段保持时长；空闲为 0。
@@ -111,6 +119,11 @@ pub(crate) fn extract_copy_payload(raw: &str, max_chars: usize) -> Option<CopyPa
 /// 用户提示 / 助手 Markdown 的复制载荷。
 pub(crate) fn message_copy_payload(text: &str) -> Option<CopyPayload> {
     extract_copy_payload(text, MESSAGE_COPY_MAX_CHARS)
+}
+
+/// 工具卡入参 / 输出 / 内容的复制载荷：统一换行、去首尾空白，空白返回 `None`。
+pub(crate) fn tool_copy_payload(raw: &str) -> Option<CopyPayload> {
+    extract_copy_payload(raw, TOOL_COPY_MAX_CHARS)
 }
 
 /// 代码块复制载荷：裁掉首尾空行与行尾空白，但保留每行缩进（缩进是代码的一部分）。
@@ -362,9 +375,9 @@ mod tests {
 
     use super::{
         code_copy_payload, extract_copy_payload, feedback_duration, feedback_label,
-        has_copyable_text, message_copy_payload, stable_text_key, verify_readback, CopyFeedback,
-        CopyOutcome, CopyPhase, CODE_COPY_MAX_CHARS, COPY_FAILURE_DURATION, COPY_FEEDBACK_DURATION,
-        MESSAGE_COPY_MAX_CHARS,
+        has_copyable_text, message_copy_payload, stable_text_key, tool_copy_payload,
+        verify_readback, CopyFeedback, CopyOutcome, CopyPhase, CODE_COPY_MAX_CHARS,
+        COPY_FAILURE_DURATION, COPY_FEEDBACK_DURATION, MESSAGE_COPY_MAX_CHARS, TOOL_COPY_MAX_CHARS,
     };
 
     #[test]
@@ -397,6 +410,24 @@ mod tests {
         assert!(has_copyable_text("  \n x "));
         assert!(!has_copyable_text(""));
         assert!(!has_copyable_text(" \n\t\r\n "));
+    }
+
+    #[test]
+    fn tool_payload_trims_edges_keeps_internal_layout_and_rejects_blank() {
+        let input = tool_copy_payload("  {\n  \"command\": \"ls -la\"\n}\n").expect("入参");
+        assert_eq!(input.text, "{\n  \"command\": \"ls -la\"\n}");
+        assert!(!input.truncated);
+
+        let output = tool_copy_payload("\r\n第一行\r\n  第二行\r\n").expect("输出");
+        assert_eq!(output.text, "第一行\n  第二行");
+        assert!(!output.truncated);
+
+        assert!(tool_copy_payload("").is_none());
+        assert!(tool_copy_payload(" \n\t\r\n ").is_none());
+
+        let long = tool_copy_payload(&"字".repeat(TOOL_COPY_MAX_CHARS + 3)).expect("长输出");
+        assert_eq!(long.text.chars().count(), TOOL_COPY_MAX_CHARS);
+        assert!(long.truncated);
     }
 
     #[test]
