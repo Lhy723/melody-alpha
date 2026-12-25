@@ -2148,7 +2148,7 @@ impl WorkbenchView {
     }
 
     /// 向引擎发命令；测试构建里同时记一份，供按钮派发断言。
-    fn send_engine(&mut self, command: EngineCmd) {
+    pub(super) fn send_engine(&mut self, command: EngineCmd) {
         #[cfg(test)]
         self.sent_commands.push(command.clone());
         if let Some(handle) = self.engine.borrow().as_ref() {
@@ -2437,8 +2437,12 @@ impl WorkbenchView {
         let Some(runner) = self.workflow_run.as_mut() else {
             return;
         };
-        if runner.session_id() == session_id && runner.is_active() {
+        if runner.owns_session(session_id) && runner.is_active() {
+            let targets = runner.running_sessions_excluding(session_id);
             runner.cancel();
+            for target in targets {
+                self.send_engine(EngineCmd::CancelTurn { session_id: target });
+            }
         }
     }
 
@@ -2863,11 +2867,12 @@ impl WorkbenchView {
                         );
                     }
                     let workflow_active = self.workflow_run.as_ref().is_some_and(|runner| {
-                        runner.session_id() == session_id && runner.is_active()
+                        runner.owns_session(&session_id) && runner.is_active()
                     });
-                    let workflow_running = self.workflow_run.as_ref().is_some_and(|runner| {
-                        runner.session_id() == session_id && runner.is_running()
-                    });
+                    let workflow_running = self
+                        .workflow_run
+                        .as_ref()
+                        .is_some_and(|runner| runner.session_step_running(&session_id));
                     // 工作流刚在 TurnFinished 里发出下一步时，同一批里随后的 Status Idle
                     // 不能把刚置的 Running 覆盖回 Idle；等下一步自己的 Status Running 到达。
                     let effective_status = if status == SessionStatus::Idle && workflow_running {
@@ -4828,9 +4833,12 @@ impl WorkbenchView {
         let Some(session_id) = self.active_session.clone() else {
             return;
         };
-        // 用户 Stop：正在跑的工作流一并取消，后续 TurnFinished 不再推进。
+        // 用户 Stop：正在跑的工作流一并取消，后续 TurnFinished 不再推进；
+        // 并行组里兄弟步骤的会话也一起取消。
+        let mut sibling_cancels: Vec<String> = Vec::new();
         if let Some(runner) = self.workflow_run.as_mut() {
-            if runner.session_id() == session_id {
+            if runner.owns_session(&session_id) {
+                sibling_cancels = runner.running_sessions_excluding(&session_id);
                 runner.cancel();
             }
         }
@@ -4845,8 +4853,9 @@ impl WorkbenchView {
             self.queued_paused.insert(session_id.clone());
             self.persist_queued(&session_id);
         }
-        if let Some(handle) = self.engine.borrow().as_ref() {
-            handle.send(EngineCmd::CancelTurn { session_id });
+        self.send_engine(EngineCmd::CancelTurn { session_id });
+        for target in sibling_cancels {
+            self.send_engine(EngineCmd::CancelTurn { session_id: target });
         }
         cx.notify();
     }
@@ -11985,6 +11994,7 @@ mod layout_tests {
     use crate::shell::workbench::home::{HomeMode, HOME_GREETING};
     use crate::shell::workbench::home_pickup;
     use crate::shell::workbench::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
+    use crate::shell::workbench::workflow::{WorkflowRunPhase, WorkflowStepState};
     use crate::terminal_surface::TerminalPane;
     use agents_db::{
         Delegation, Message, MessageRepo, MessageRole, Session, SessionStatus, Workspace,
@@ -14584,6 +14594,7 @@ mod layout_tests {
                     prompt: "执行 a".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "b".to_string(),
@@ -14591,6 +14602,7 @@ mod layout_tests {
                     prompt: "执行 b".to_string(),
                     agent_preset: None,
                     approval_gate: true,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "c".to_string(),
@@ -14598,6 +14610,7 @@ mod layout_tests {
                     prompt: "执行 c".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -14810,6 +14823,7 @@ mod layout_tests {
                     prompt: "执行 a".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "b".to_string(),
@@ -14817,6 +14831,7 @@ mod layout_tests {
                     prompt: "执行 b".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -14975,6 +14990,7 @@ mod layout_tests {
                     prompt: "执行 plan".to_string(),
                     agent_preset: None,
                     approval_gate: true,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "build".to_string(),
@@ -14982,6 +14998,7 @@ mod layout_tests {
                     prompt: "执行 build".to_string(),
                     agent_preset: Some("workflow-switch-agent".to_string()),
                     approval_gate: true,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "review".to_string(),
@@ -14989,6 +15006,7 @@ mod layout_tests {
                     prompt: "执行 review".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -15275,6 +15293,7 @@ mod layout_tests {
                     prompt: "执行 a".to_string(),
                     agent_preset: Some("first-step-agent".to_string()),
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "b".to_string(),
@@ -15282,6 +15301,7 @@ mod layout_tests {
                     prompt: "执行 b".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -15381,6 +15401,7 @@ mod layout_tests {
                     prompt: "执行 a".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "b".to_string(),
@@ -15388,6 +15409,7 @@ mod layout_tests {
                     prompt: "执行 b".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "c".to_string(),
@@ -15395,6 +15417,7 @@ mod layout_tests {
                     prompt: "执行 c".to_string(),
                     agent_preset: Some("workflow-switch-agent".to_string()),
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -15567,6 +15590,7 @@ mod layout_tests {
                     prompt: "执行 a".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "b".to_string(),
@@ -15574,6 +15598,7 @@ mod layout_tests {
                     prompt: "执行 b".to_string(),
                     agent_preset: Some("ghost-agent".to_string()),
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -15655,6 +15680,7 @@ mod layout_tests {
                 prompt: "执行 a".to_string(),
                 agent_preset: Some("ghost-agent".to_string()),
                 approval_gate: false,
+                parallel_group: None,
             }],
         };
         assert!(view.update(cx, |view, cx| view.start_workflow_run(
@@ -15704,6 +15730,7 @@ mod layout_tests {
                     prompt: "执行 a".to_string(),
                     agent_preset: None,
                     approval_gate: true,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "b".to_string(),
@@ -15711,6 +15738,7 @@ mod layout_tests {
                     prompt: "执行 b".to_string(),
                     agent_preset: Some("codex".to_string()),
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -15801,6 +15829,7 @@ mod layout_tests {
                     prompt: "执行 a".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "b".to_string(),
@@ -15808,6 +15837,7 @@ mod layout_tests {
                     prompt: "执行 b".to_string(),
                     agent_preset: Some("queue-switch-agent".to_string()),
                     approval_gate: false,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "c".to_string(),
@@ -15815,6 +15845,7 @@ mod layout_tests {
                     prompt: "执行 c".to_string(),
                     agent_preset: None,
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -16017,6 +16048,7 @@ mod layout_tests {
                     prompt: "执行 a".to_string(),
                     agent_preset: None,
                     approval_gate: true,
+                    parallel_group: None,
                 },
                 WorkflowStepConfig {
                     id: "b".to_string(),
@@ -16024,6 +16056,7 @@ mod layout_tests {
                     prompt: "执行 b".to_string(),
                     agent_preset: Some("queue-gate-agent".to_string()),
                     approval_gate: false,
+                    parallel_group: None,
                 },
             ],
         };
@@ -16134,6 +16167,763 @@ mod layout_tests {
                 .collect::<Vec<_>>(),
             vec!["闸门排队一", "闸门排队二"]
         );
+    }
+
+    fn sent_prompt(view: &WorkbenchView, needle: &str) -> Option<(String, String, String)> {
+        view.sent_commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                EngineCmd::SendPrompt { session, text } if text.contains(needle) => Some((
+                    session.session_id.clone(),
+                    session.agent_id.clone(),
+                    text.clone(),
+                )),
+                _ => None,
+            })
+    }
+
+    /// 并行组：前一步结束后，组内两步各自新开独立会话并发派发，都带上一步交接摘要；
+    /// 两步都完成才结束整条工作流。
+    #[gpui_kit::test]
+    fn workflow_parallel_group_runs_separate_sessions_concurrently_with_handoff(
+        cx: &mut TestAppContext,
+    ) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+
+        let workflow = WorkflowDefinition {
+            id: "parallel-flow".to_string(),
+            name: "并行流程".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "plan".to_string(),
+                    name: "拆解".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: None,
+                },
+                WorkflowStepConfig {
+                    id: "front".to_string(),
+                    name: "并行一".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "back".to_string(),
+                    name: "并行二".to_string(),
+                    prompt: "执行 c".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view.start_workflow_run(
+            &workflow,
+            &session_id,
+            cx
+        )));
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.session_id(), session_id, "第一步沿用起始会话");
+            assert_eq!(run.step_state(0), WorkflowStepState::Running);
+            assert_eq!(run.step_state(1), WorkflowStepState::Pending);
+            let chat = view.chats.get_mut(&session_id).expect("会话");
+            chat.blocks.push(Block::Assistant(AssistantBlock {
+                text: "拆解结论：两项并行".to_string(),
+                thinking: String::new(),
+                thinking_open: false,
+                streaming: false,
+                usage: None,
+                duration_ms: 0,
+                message_id: None,
+            }));
+        });
+
+        // 第一步结束 → 并行组两步同时派发。
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+
+        let (a_session, b_session) = view.update(cx, |view, _| {
+            let prompt_a = sent_prompt(view, "执行 b").expect("并行一应收到展开后的提示词");
+            let prompt_b = sent_prompt(view, "执行 c").expect("并行二应收到展开后的提示词");
+            assert_ne!(prompt_a.0, session_id, "并行步骤必须使用新会话");
+            assert_ne!(prompt_b.0, session_id, "并行步骤必须使用新会话");
+            assert_ne!(prompt_a.0, prompt_b.0, "同预设的并行步骤也必须各自独立会话");
+            assert_eq!(prompt_a.1, "claude-code");
+            assert_eq!(prompt_b.1, "claude-code");
+            for (text, step_prompt) in [(&prompt_a.2, "执行 b"), (&prompt_b.2, "执行 c")] {
+                assert!(text.contains("【工作流交接】"), "{text}");
+                assert!(text.contains("拆解结论：两项并行"), "{text}");
+                assert!(text.contains("不是完整上下文"), "{text}");
+                assert!(text.contains(step_prompt), "{text}");
+            }
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .clone();
+            assert_eq!(sessions.len(), 3, "起始会话 + 两个并行新会话");
+            for new_id in [&prompt_a.0, &prompt_b.0] {
+                let session = sessions
+                    .iter()
+                    .find(|session| &session.id == new_id)
+                    .expect("新会话已落库");
+                assert_eq!(session.workspace_id, workspace.id);
+                assert_eq!(session.agent_id, "claude-code");
+            }
+            assert_eq!(
+                view.active_session.as_deref(),
+                Some(prompt_b.0.as_str()),
+                "组内最后一步的会话成为活动会话"
+            );
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert!(run.is_running());
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::Running);
+            assert_eq!(run.step_state(2), WorkflowStepState::Running);
+            assert_eq!(run.session_id(), prompt_b.0);
+            assert_eq!(run.session_preset(), Some("claude-code"));
+            assert!(run.progress_label().contains("并行组「g」"));
+            assert_eq!(
+                view.statuses.get(&prompt_a.0).copied(),
+                Some(SessionStatus::Running)
+            );
+            assert_eq!(
+                view.statuses.get(&prompt_b.0).copied(),
+                Some(SessionStatus::Running)
+            );
+            (prompt_a.0, prompt_b.0)
+        });
+
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-workflow-progress").is_some(),
+            "并行会话上应显示工作流进度卡"
+        );
+        assert!(
+            cx.debug_bounds("wb-workflow-parallel-1").is_some(),
+            "蓝图应渲染并行组容器"
+        );
+        assert!(
+            cx.debug_bounds("wb-workflow-switch-1").is_some()
+                && cx.debug_bounds("wb-workflow-switch-2").is_some(),
+            "并行步骤应各自标出独立会话"
+        );
+
+        // 只有一步结束：继续等另一步，不提前完成。
+        let first = a_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: first.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: first.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert!(run.is_running());
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::Done);
+            assert_eq!(run.step_state(2), WorkflowStepState::Running);
+            assert_eq!(
+                view.statuses.get(&a_session).copied(),
+                Some(SessionStatus::Idle),
+                "已完成的并行会话应回到 Idle，不能被误标为运行中"
+            );
+        });
+
+        // 最后一步结束 → 整组完成，工作流完成。
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: second.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: second.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert_eq!(run.phase(), &WorkflowRunPhase::Completed);
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::Done);
+            assert_eq!(run.step_state(2), WorkflowStepState::Done);
+        });
+    }
+
+    /// 并行组带人工确认闸门：整组全部完成后才等待确认，确认后从组内最后一步会话继续。
+    #[gpui_kit::test]
+    fn workflow_parallel_group_gate_waits_for_all_then_continues_on_last_session(
+        cx: &mut TestAppContext,
+    ) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let draft_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+
+        let workflow = WorkflowDefinition {
+            id: "parallel-gate".to_string(),
+            name: "并行闸门".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "并行一".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "并行二".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "c".to_string(),
+                    name: "后续".to_string(),
+                    prompt: "执行 c".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: None,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view
+            .start_workflow_run(&workflow, &draft_id, cx)));
+
+        let (a_session, b_session) = view.update(cx, |view, _| {
+            let prompt_a = sent_prompt(view, "执行 a").expect("并行一应已派发");
+            let prompt_b = sent_prompt(view, "执行 b").expect("并行二应已派发");
+            assert_ne!(prompt_a.0, prompt_b.0, "并行步骤各自独立会话");
+            assert!(
+                !prompt_a.2.contains("【工作流交接】") && !prompt_b.2.contains("【工作流交接】"),
+                "第一组没有上一步可交接"
+            );
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .clone();
+            assert_eq!(
+                sessions.len(),
+                2,
+                "空草稿被两个并行新会话替换，不应落库空会话"
+            );
+            assert!(!view.chats.contains_key(&draft_id), "空草稿对话流应被清理");
+            assert_eq!(
+                view.active_session.as_deref(),
+                Some(prompt_b.0.as_str()),
+                "组内最后一步的会话成为活动会话"
+            );
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.step_state(0), WorkflowStepState::Running);
+            assert_eq!(run.step_state(1), WorkflowStepState::Running);
+            assert_eq!(run.step_state(2), WorkflowStepState::Pending);
+            (prompt_a.0, prompt_b.0)
+        });
+
+        // 第一步完成：还没到闸门。
+        let first = a_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: first.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: first.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert!(run.is_running(), "组内还有步骤在跑，不能提前进闸门");
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::Running);
+            assert!(sent_prompt(view, "执行 c").is_none());
+        });
+
+        // 第二步完成：整个并行组结束，闸门等待确认。
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: second.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: second.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.phase(), &WorkflowRunPhase::AwaitingApproval);
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::AwaitingApproval);
+            assert_eq!(run.step_state(2), WorkflowStepState::Pending);
+            assert_eq!(run.session_id(), b_session);
+            assert!(run.progress_label().contains("等待确认"));
+            assert!(
+                sent_prompt(view, "执行 c").is_none(),
+                "闸门未确认不得派发后续步骤"
+            );
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-workflow-continue").is_some());
+
+        // 确认闸门 → 后续顺序步骤沿用组内最后一步会话，不新开会话。
+        view.update(cx, |view, cx| view.continue_workflow(cx));
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert!(run.is_running());
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::Done);
+            assert_eq!(run.step_state(2), WorkflowStepState::Running);
+            assert_eq!(run.session_id(), b_session);
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .len();
+            assert_eq!(sessions, 2, "后续顺序步骤复用组内最后一步会话");
+            assert_eq!(
+                last_sent_prompt(view, &b_session),
+                Some(("claude-code".to_string(), "执行 c".to_string()))
+            );
+            assert_eq!(
+                last_sent_prompt(view, &a_session),
+                Some(("claude-code".to_string(), "执行 a".to_string())),
+                "后续步骤不应发到非主并行会话"
+            );
+        });
+
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: second.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: second.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert_eq!(run.phase(), &WorkflowRunPhase::Completed);
+            assert_eq!(run.step_state(2), WorkflowStepState::Done);
+        });
+    }
+
+    /// 并行组派发中某一步会话启动失败：记录失败步骤、取消已发送步骤、不再派发剩余组内步骤。
+    #[gpui_kit::test]
+    fn workflow_parallel_failure_stops_remaining_steps_without_dispatch(cx: &mut TestAppContext) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let draft_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.agents = vec![AgentSummary {
+                id: "claude-code".to_string(),
+                name: "Claude Code".to_string(),
+                description: String::new(),
+                installed: true,
+                version: None,
+                managed_version: None,
+                acp: AgentAcpState::Ready,
+                acp_note: None,
+                install_hint: None,
+                distribution: None,
+            }];
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("claude-code".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+
+        let workflow = WorkflowDefinition {
+            id: "parallel-fail".to_string(),
+            name: "并行失败".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "第一步".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "第二步".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: Some("ghost-agent".to_string()),
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "c".to_string(),
+                    name: "第三步".to_string(),
+                    prompt: "执行 c".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view
+            .start_workflow_run(&workflow, &draft_id, cx)));
+
+        let a_session = view.update(cx, |view, _| {
+            let prompt_a = sent_prompt(view, "执行 a").expect("第一步应已派发");
+            assert!(
+                sent_prompt(view, "执行 b").is_none(),
+                "预设缺失的第二步不得派发"
+            );
+            assert!(
+                sent_prompt(view, "执行 c").is_none(),
+                "失败后不得继续派发剩余组内步骤"
+            );
+            assert!(
+                view.sent_commands.iter().any(|command| matches!(
+                    command,
+                    EngineCmd::CancelTurn { session_id } if session_id == &prompt_a.0
+                )),
+                "已发送的并行步骤回合应被取消"
+            );
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .clone();
+            assert_eq!(sessions.len(), 1, "失败步骤与剩余步骤都不应创建会话");
+            assert!(
+                view.chats
+                    .values()
+                    .all(|chat| !chat.blocks.iter().any(|block| matches!(
+                        block,
+                        Block::User { text, .. } if text.contains("执行 b") || text.contains("执行 c")
+                    ))),
+                "未派发的步骤不得出现在任何对话流里"
+            );
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert_eq!(run.failed_step(), Some(1));
+            assert_eq!(run.step_state(0), WorkflowStepState::Cancelled);
+            assert_eq!(run.step_state(1), WorkflowStepState::Failed);
+            assert_eq!(run.step_state(2), WorkflowStepState::Pending);
+            match run.phase() {
+                WorkflowRunPhase::Failed(message) => {
+                    assert!(message.contains("步骤「第二步」失败"), "{message}");
+                    assert!(message.contains("ghost-agent"), "{message}");
+                    assert!(message.contains("找不到"), "{message}");
+                }
+                other => panic!("应标记失败，实际：{other:?}"),
+            }
+            assert_eq!(
+                view.active_session.as_deref(),
+                Some(prompt_a.0.as_str()),
+                "已派发的并行会话应保留为活动会话"
+            );
+            prompt_a.0
+        });
+
+        // 已取消步骤随后的 TurnFinished 不得再推进或改写失败状态。
+        let sid = a_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "cancelled".to_string(),
+                        duration_ms: 5,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            match run.phase() {
+                WorkflowRunPhase::Failed(message) => assert!(message.contains("ghost-agent")),
+                other => panic!("失败状态应保持，实际：{other:?}"),
+            }
+            assert_eq!(run.step_state(2), WorkflowStepState::Pending);
+        });
+    }
+
+    /// 并行组运行时某一步引擎报错：标记具体失败步骤、取消兄弟步骤、后续步骤不再派发。
+    #[gpui_kit::test]
+    fn workflow_parallel_runtime_error_cancels_siblings_and_fails_run(cx: &mut TestAppContext) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let draft_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "parallel-error".to_string(),
+            name: "并行报错".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "第一步".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "第二步".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: Some("g".to_string()),
+                },
+                WorkflowStepConfig {
+                    id: "c".to_string(),
+                    name: "后续".to_string(),
+                    prompt: "执行 c".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                    parallel_group: None,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view
+            .start_workflow_run(&workflow, &draft_id, cx)));
+        let (a_session, b_session) = view.update(cx, |view, _| {
+            let a = sent_prompt(view, "执行 a").expect("第一步已派发");
+            let b = sent_prompt(view, "执行 b").expect("第二步已派发");
+            assert_ne!(a.0, b.0);
+            (a.0, b.0)
+        });
+
+        let first = a_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::Error {
+                        session_id: first.clone(),
+                        message: "boom".to_string(),
+                    },
+                    EngineEvent::Status {
+                        session_id: first.clone(),
+                        status: SessionStatus::Error,
+                        error: Some("boom".to_string()),
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert_eq!(run.failed_step(), Some(0));
+            assert_eq!(run.step_state(0), WorkflowStepState::Failed);
+            assert_eq!(run.step_state(1), WorkflowStepState::Cancelled);
+            assert_eq!(run.step_state(2), WorkflowStepState::Pending);
+            match run.phase() {
+                WorkflowRunPhase::Failed(message) => {
+                    assert!(message.contains("步骤「第一步」失败"), "{message}");
+                    assert!(message.contains("boom"), "{message}");
+                }
+                other => panic!("应失败，实际：{other:?}"),
+            }
+            assert!(
+                view.sent_commands.iter().any(|command| matches!(
+                    command,
+                    EngineCmd::CancelTurn { session_id } if session_id == &b_session
+                )),
+                "仍在运行的兄弟并行步骤应收到 CancelTurn"
+            );
+            assert!(
+                sent_prompt(view, "执行 c").is_none(),
+                "失败后不得派发后续步骤"
+            );
+        });
+
+        let second = b_session.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::TurnFinished {
+                    session_id: second.clone(),
+                    usage: TurnUsage::default(),
+                    stop_reason: "cancelled".to_string(),
+                    duration_ms: 5,
+                }],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert!(matches!(run.phase(), WorkflowRunPhase::Failed(_)));
+            assert_eq!(run.step_state(2), WorkflowStepState::Pending);
+        });
     }
 
     /// 首页草稿会话的夹具：已加载、没有任何消息，`render_home` 接管主区。
@@ -19084,6 +19874,7 @@ mod layout_tests {
                 prompt: "执行 a".to_string(),
                 agent_preset: None,
                 approval_gate: true,
+                parallel_group: None,
             }],
         };
         assert!(
