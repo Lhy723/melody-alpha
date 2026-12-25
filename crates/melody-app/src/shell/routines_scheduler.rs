@@ -169,6 +169,7 @@ mod tests {
                     prompt: "只跑一次".to_string(),
                     schedule: RoutineSchedule::At { at_ms: now - 1_000 },
                     agent_preset: "codex".to_string(),
+                    bot_name: None,
                 },
                 now - 10 * 60_000,
             )
@@ -206,6 +207,7 @@ mod tests {
                     prompt: "只跑一次".to_string(),
                     schedule: RoutineSchedule::At { at_ms: now - 1_000 },
                     agent_preset: "codex".to_string(),
+                    bot_name: None,
                 },
                 now - 10 * 60_000,
             )
@@ -256,6 +258,7 @@ mod tests {
                     prompt: "提示词".to_string(),
                     schedule: RoutineSchedule::Every { minutes: 5 },
                     agent_preset: "codex".to_string(),
+                    bot_name: None,
                 },
                 now - 10 * 60_000,
             )
@@ -283,6 +286,7 @@ mod tests {
                     prompt: "提示词".to_string(),
                     schedule: RoutineSchedule::Every { minutes: 5 },
                     agent_preset: "codex".to_string(),
+                    bot_name: None,
                 },
                 now - 5 * 60_000,
             )
@@ -310,6 +314,7 @@ mod tests {
                     prompt: "每 15 分钟".to_string(),
                     schedule: RoutineSchedule::Every { minutes: 15 },
                     agent_preset: "codex".to_string(),
+                    bot_name: None,
                 },
                 now - 5 * 3_600_000,
             )
@@ -324,6 +329,7 @@ mod tests {
                         timezone_offset_minutes: Some(480),
                     },
                     agent_preset: "codex".to_string(),
+                    bot_name: None,
                 },
                 now - 3 * 86_400_000,
             )
@@ -379,6 +385,7 @@ mod tests {
                     prompt: "提示词".to_string(),
                     schedule: RoutineSchedule::Every { minutes: 10 },
                     agent_preset: "codex".to_string(),
+                    bot_name: None,
                 },
                 now - 3 * 3_600_000,
             )
@@ -405,5 +412,89 @@ mod tests {
             Some(now + 30_000 + 10 * 60_000)
         );
         assert!(plan_tick(&list, now + 60_000, 3).due.is_empty());
+    }
+
+    #[test]
+    fn launch_carries_resolved_bot_preset_and_combined_prompt() {
+        use melody_core::config::SidebarNavSettings;
+
+        let now = 1_767_225_600_000;
+        let mut nav = SidebarNavSettings::default();
+        let bot = nav.add_bot();
+        nav.set_bot_agent_preset(&bot, "codex");
+        nav.set_bot_starter_prompt(&bot, "先读 README");
+
+        let mut list = RoutineList::default();
+        let bound_id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "绑定 Bot".to_string(),
+                    prompt: "总结今天的改动".to_string(),
+                    schedule: RoutineSchedule::Every { minutes: 5 },
+                    agent_preset: "claude-code".to_string(),
+                    bot_name: Some(bot.clone()),
+                },
+                now - 10 * 60_000,
+            )
+            .expect("新增绑定 Bot 的任务");
+        let unbound_id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "未绑定".to_string(),
+                    prompt: "只发任务提示词".to_string(),
+                    schedule: RoutineSchedule::Every { minutes: 5 },
+                    agent_preset: "claude-code".to_string(),
+                    bot_name: None,
+                },
+                now - 10 * 60_000,
+            )
+            .expect("新增未绑定任务");
+        let missing_id = list
+            .add(
+                melody_core::routines::RoutineDraft {
+                    name: "失联 Bot".to_string(),
+                    prompt: "回退提示词".to_string(),
+                    schedule: RoutineSchedule::Every { minutes: 5 },
+                    agent_preset: "gemini".to_string(),
+                    bot_name: Some("Ghost".to_string()),
+                },
+                now - 10 * 60_000,
+            )
+            .expect("新增失联 Bot 任务");
+
+        let due = plan_tick(&list, now, 1).due;
+        assert_eq!(due.len(), 3);
+        let mut launched: Vec<(String, String, String)> = Vec::new();
+        let recorded = record_launched(&mut list, &due, now, |routine| {
+            let launch = routine.resolve_launch(&nav);
+            launched.push((routine.id.clone(), launch.agent_preset, launch.prompt));
+            true
+        });
+        assert!(recorded);
+        assert_eq!(launched.len(), 3);
+
+        let bound = launched
+            .iter()
+            .find(|(id, _, _)| id == &bound_id)
+            .expect("绑定任务已启动");
+        assert_eq!(bound.1, "codex", "绑定任务使用 Bot 的 Agent 预设");
+        assert_eq!(
+            bound.2, "先读 README\n\n总结今天的改动",
+            "绑定任务把 Bot 开场提示词放在任务提示词之前"
+        );
+
+        let unbound = launched
+            .iter()
+            .find(|(id, _, _)| id == &unbound_id)
+            .expect("未绑定任务已启动");
+        assert_eq!(unbound.1, "claude-code", "未绑定任务保持原有预设");
+        assert_eq!(unbound.2, "只发任务提示词");
+
+        let missing = launched
+            .iter()
+            .find(|(id, _, _)| id == &missing_id)
+            .expect("失联 Bot 任务已启动");
+        assert_eq!(missing.1, "gemini", "Bot 不存在时回退任务自身预设");
+        assert_eq!(missing.2, "回退提示词");
     }
 }

@@ -1877,6 +1877,8 @@ pub type RoutineIdHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String
 pub type RoutineToggleHandler = Rc<dyn Fn(&bool, &mut Window, &mut App, String)>;
 /// 定时任务表单的 Agent 预设选择回调。
 pub type RoutinePresetHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, String)>;
+/// 定时任务表单的 Bot 绑定选择回调（`None` 表示不绑定）。
+pub type RoutineBotHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, Option<String>)>;
 /// 定时任务表单的触发方式切换回调。
 pub type RoutineScheduleKindHandler =
     Rc<dyn Fn(&ClickEvent, &mut Window, &mut App, RoutineScheduleKind)>;
@@ -1899,6 +1901,8 @@ pub struct RoutinesPageActions {
     pub on_set_paused: RoutinePausedHandler,
     /// 选择表单的 Agent 预设。
     pub on_select_preset: RoutinePresetHandler,
+    /// 选择表单绑定的 Bot。
+    pub on_select_bot: RoutineBotHandler,
     /// 切换表单的触发方式。
     pub on_select_schedule_kind: RoutineScheduleKindHandler,
     /// 返回工作台。
@@ -1911,6 +1915,8 @@ pub struct RoutinesPage {
     pub routines: Vec<Routine>,
     /// 可选 Agent 预设（来自本地 Agent 目录）。
     pub presets: Vec<AgentPresetChoice>,
+    /// 配置里的真实 Bot 列表（名称、Agent 预设、开场提示词）。
+    pub bots: Vec<BotEntry>,
     /// 当前时间（用于推算下一次运行时间）。
     pub now_ms: i64,
     /// 正在编辑的任务 id（`None` 表示新增）。
@@ -1924,6 +1930,8 @@ pub struct RoutinesPage {
     pub form_timezone: Entity<InputState>,
     pub form_at: Entity<InputState>,
     pub form_preset: String,
+    /// 表单当前绑定的 Bot 名称（`None` 表示不绑定）。
+    pub form_bot: Option<String>,
     pub form_error: Option<String>,
     pub actions: RoutinesPageActions,
     pub palette: ShellPalette,
@@ -1975,6 +1983,70 @@ impl RenderOnce for RoutinesPage {
                     )
                 })
             });
+
+        let form_bot_missing = self
+            .form_bot
+            .as_deref()
+            .is_some_and(|name| !self.bots.iter().any(|bot| bot.name == name));
+        let mut bot_choices: Vec<String> = self.bots.iter().map(|bot| bot.name.clone()).collect();
+        if let Some(form_bot) = self.form_bot.as_deref() {
+            if !bot_choices.iter().any(|name| name == form_bot) {
+                bot_choices.push(form_bot.to_string());
+            }
+        }
+        let bot_label = match self.form_bot.as_deref() {
+            None => "无".to_string(),
+            Some(name) if form_bot_missing => format!("{name}（已不存在）"),
+            Some(name) => name.to_string(),
+        };
+        let current_bot = self.form_bot.clone();
+        let on_select_bot = self.actions.on_select_bot.clone();
+        let bot_button = Button::new("kettu-routine-form-bot")
+            .ghost()
+            .small()
+            .label(format!("Bot：{bot_label}"))
+            .icon(Icon::new(IconName::Bot).size_4())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let on_select = on_select_bot.clone();
+                let menu = menu.item(
+                    PopupMenuItem::new("无（使用任务自身的 Agent 预设）")
+                        .checked(current_bot.is_none())
+                        .on_click(move |event, window, cx| {
+                            on_select(event, window, cx, None);
+                        }),
+                );
+                bot_choices.iter().fold(menu, |menu, name| {
+                    let on_select = on_select_bot.clone();
+                    let selected = current_bot.as_deref() == Some(name.as_str());
+                    let bot_name = name.clone();
+                    menu.item(PopupMenuItem::new(name.clone()).checked(selected).on_click(
+                        move |event, window, cx| {
+                            on_select(event, window, cx, Some(bot_name.clone()));
+                        },
+                    ))
+                })
+            });
+        let bot_hint = match self.form_bot.as_deref() {
+            None => "未绑定 Bot：到期时使用任务自身的 Agent 预设，只发送任务提示词。".to_string(),
+            Some(name) => match self.bots.iter().find(|bot| bot.name == name) {
+                Some(bot) => {
+                    let starter = bot.starter_prompt.trim();
+                    let prompt_source = if starter.is_empty() {
+                        "该 Bot 未设置开场提示词，只发送任务提示词".to_string()
+                    } else {
+                        "该 Bot 的开场提示词会放在任务提示词之前".to_string()
+                    };
+                    format!(
+                        "绑定了 Bot「{name}」：到期时使用该 Bot 的 Agent 预设（{}），{prompt_source}；可在 Bot 页修改 Bot 配置。",
+                        bot.agent_preset
+                    )
+                }
+                None => format!(
+                    "绑定的 Bot「{name}」已不存在：到期时会回退使用任务自身的 Agent 预设与提示词，请重新选择 Bot 或改为「无」。"
+                ),
+            },
+        };
 
         let on_kind = self.actions.on_select_schedule_kind.clone();
         let every_button = Button::new("kettu-routine-schedule-every")
@@ -2110,9 +2182,17 @@ impl RenderOnce for RoutinesPage {
                     .items_center()
                     .gap(px(8.))
                     .child(preset_button)
+                    .child(bot_button)
                     .child(div().flex_1())
                     .child(cancel_button)
                     .child(save_button),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(palette.muted_text)
+                    .child(bot_hint),
             );
         if let Some(error) = self.form_error.as_deref() {
             form = form.child(
@@ -2131,7 +2211,7 @@ impl RenderOnce for RoutinesPage {
                 div()
                     .text_xs()
                     .text_color(palette.muted_text)
-                    .child("定时任务保存在本机配置目录的 routines.json。壳层每 30 秒检查一次到期任务：启用且未暂停的任务会在工作台新开一个会话，按任务绑定的 Agent 发送提示词，并记录上次运行时间与最近运行历史（成功 / 失败 / 定时 / 补跑）。暂停与启用相互独立；一次性任务运行一次后自动停用。每日任务按所选时区偏移的墙钟时间运行；应用关闭期间错过多次计划时，重新打开后只补跑一次并记为「补跑」，下一次运行从当前时间重新计算。"),
+                    .child("定时任务保存在本机配置目录的 routines.json。壳层每 30 秒检查一次到期任务：启用且未暂停的任务会在工作台新开一个会话，按任务绑定的 Agent 发送提示词，并记录上次运行时间与最近运行历史（成功 / 失败 / 定时 / 补跑）。绑定 Bot 后，到期时改用该 Bot 的 Agent 预设，并把 Bot 开场提示词放在任务提示词之前；未绑定（或绑定的 Bot 已不存在）时使用任务自身的 Agent 预设与提示词。暂停与启用相互独立；一次性任务运行一次后自动停用。每日任务按所选时区偏移的墙钟时间运行；应用关闭期间错过多次计划时，重新打开后只补跑一次并记为「补跑」，下一次运行从当前时间重新计算。"),
             );
         if self.routines.is_empty() {
             body = body.child(empty_state(
@@ -2148,6 +2228,7 @@ impl RenderOnce for RoutinesPage {
                 list = list.child(routine_row(
                     routine,
                     &self.presets,
+                    &self.bots,
                     self.now_ms,
                     &self.actions,
                     &palette,
@@ -2284,6 +2365,7 @@ fn routine_runs_section(routine: &Routine, palette: &ShellPalette) -> AnyElement
 fn routine_row(
     routine: &Routine,
     presets: &[AgentPresetChoice],
+    bots: &[BotEntry],
     now_ms: i64,
     actions: &RoutinesPageActions,
     palette: &ShellPalette,
@@ -2305,11 +2387,46 @@ fn routine_row(
         on_toggle(checked, window, cx, toggle_id.clone());
     });
 
-    let preset_label = presets
-        .iter()
-        .find(|choice| choice.id == routine.agent_preset)
-        .map(|choice| choice.label.clone())
-        .unwrap_or_else(|| routine.agent_preset.clone());
+    let preset_label = |id: &str| {
+        presets
+            .iter()
+            .find(|choice| choice.id == id)
+            .map(|choice| choice.label.clone())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let bound_bot = routine
+        .bot_name
+        .as_deref()
+        .and_then(|name| bots.iter().find(|bot| bot.name == name));
+    let bot_badge = routine.bot_name.as_deref().map(|name| {
+        if bound_bot.is_some() {
+            format!("Bot：{name}")
+        } else {
+            format!("Bot：{name}（已不存在）")
+        }
+    });
+    let effective_preset = bound_bot
+        .map(|bot| bot.agent_preset.as_str())
+        .unwrap_or(routine.agent_preset.as_str());
+    let agent_source_line = match (routine.bot_name.as_deref(), bound_bot) {
+        (Some(name), Some(bot)) => {
+            let starter = bot.starter_prompt.trim();
+            let prompt_source = if starter.is_empty() {
+                "任务提示词（Bot 未设置开场提示词）"
+            } else {
+                "Bot 开场提示词 + 任务提示词"
+            };
+            format!(
+                "Agent：{}（来自 Bot「{name}」） · 提示词：{prompt_source}",
+                preset_label(effective_preset)
+            )
+        }
+        (Some(name), None) => format!(
+            "Agent：{}（绑定的 Bot「{name}」已不存在，回退任务自身设置）",
+            preset_label(effective_preset)
+        ),
+        (None, _) => format!("Agent：{}", preset_label(effective_preset)),
+    };
     let prompt_preview: String = routine
         .prompt
         .lines()
@@ -2399,6 +2516,19 @@ fn routine_row(
                         .font_semibold()
                         .child(routine.name.clone()),
                 )
+                .when_some(bot_badge, |this, badge| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(selection.alpha(0.9))
+                            .text_xs()
+                            .text_color(palette.muted_text)
+                            .child(badge),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()
@@ -2432,7 +2562,7 @@ fn routine_row(
                     div()
                         .text_xs()
                         .text_color(palette.muted_text)
-                        .child(format!("Agent：{preset_label}")),
+                        .child(agent_source_line),
                 )
                 .child(
                     div()

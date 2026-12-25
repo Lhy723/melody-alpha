@@ -16,7 +16,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::DEFAULT_BOT_AGENT_PRESET;
+use crate::config::{SidebarNavSettings, DEFAULT_BOT_AGENT_PRESET};
 
 /// 定时任务文件名。
 pub const ROUTINES_FILE_NAME: &str = "routines.json";
@@ -26,6 +26,8 @@ pub const ROUTINES_TMP_FILE_NAME: &str = "routines.json.tmp";
 pub const ROUTINES_VERSION: u32 = 1;
 /// 任务名称最大字符数。
 pub const ROUTINE_NAME_MAX_CHARS: usize = 120;
+/// 绑定的 Bot 名称最大字符数。
+pub const ROUTINE_BOT_NAME_MAX_CHARS: usize = 120;
 /// 名称留空时从提示词首行截取的字符数。
 pub const ROUTINE_NAME_FROM_PROMPT: usize = 60;
 /// 提示词最大字符数。
@@ -437,6 +439,12 @@ pub struct Routine {
     pub schedule: RoutineSchedule,
     /// 运行使用的 Agent 预设 id。
     pub agent_preset: String,
+    /// 绑定的 Bot 名称；`None` 表示未绑定，使用任务自身的 `agent_preset` 与提示词。
+    ///
+    /// 旧版 `routines.json` 没有这个字段：`serde(default)` 读出 `None`，序列化时
+    /// 省略，保持旧文件格式不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_name: Option<String>,
     /// 是否启用（启用开关，与暂停独立）。
     pub enabled: bool,
     /// 是否暂停；暂停时不会到期，也不会展示下一次运行时间。
@@ -459,6 +467,7 @@ impl Default for Routine {
             prompt: String::new(),
             schedule: RoutineSchedule::default(),
             agent_preset: DEFAULT_BOT_AGENT_PRESET.to_string(),
+            bot_name: None,
             enabled: true,
             paused: false,
             last_run_ms: None,
@@ -480,6 +489,11 @@ impl Routine {
         if self.agent_preset.is_empty() {
             self.agent_preset = DEFAULT_BOT_AGENT_PRESET.to_string();
         }
+        self.bot_name = self
+            .bot_name
+            .take()
+            .map(|name| truncate_chars(name.trim(), ROUTINE_BOT_NAME_MAX_CHARS))
+            .filter(|name| !name.is_empty());
         if self.last_run_ms.is_some_and(|ms| ms < 0) {
             self.last_run_ms = None;
         }
@@ -497,6 +511,40 @@ impl Routine {
     /// 是否处于活跃调度状态：已启用且未暂停。
     pub fn is_active(&self) -> bool {
         self.enabled && !self.paused
+    }
+
+    /// 解析到期时要实际使用的 Agent 预设与提示词。
+    ///
+    /// - 未绑定 Bot：原样使用任务自身的 `agent_preset` 与 `prompt`；
+    /// - 绑定了真实存在的 Bot：使用该 Bot 的 Agent 预设，并把 Bot 开场提示词放在
+    ///   任务提示词之前（开场提示词为空时不拼接；任务提示词已以它开头时不重复）；
+    /// - 绑定的 Bot 已不存在：回退到任务自身的 `agent_preset` 与提示词，并在
+    ///   `warning` 里如实说明，方便界面提示用户。
+    pub fn resolve_launch(&self, nav: &SidebarNavSettings) -> RoutineLaunch {
+        let Some(bound) = self.bot_name.as_deref() else {
+            return RoutineLaunch {
+                agent_preset: self.agent_preset.clone(),
+                prompt: self.prompt.clone(),
+                bot_name: None,
+                warning: None,
+            };
+        };
+        if !nav.has_bot(bound) {
+            return RoutineLaunch {
+                agent_preset: self.agent_preset.clone(),
+                prompt: self.prompt.clone(),
+                bot_name: None,
+                warning: Some(format!(
+                    "绑定的 Bot「{bound}」已不存在，已回退使用任务自身的 Agent 预设与提示词"
+                )),
+            };
+        }
+        RoutineLaunch {
+            agent_preset: nav.bot_agent_preset(bound).to_string(),
+            prompt: combine_bot_starter_prompt(nav.bot_starter_prompt(bound), &self.prompt),
+            bot_name: Some(bound.to_string()),
+            warning: None,
+        }
     }
 
     /// 下一次计划运行时间（毫秒时间戳）；停用或暂停时返回 `None`。
@@ -605,6 +653,31 @@ impl Routine {
     }
 }
 
+/// 一次启动实际生效的 Agent 预设与提示词（由 [`Routine::resolve_launch`] 算出）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineLaunch {
+    /// 启动会话使用的 Agent 预设 id。
+    pub agent_preset: String,
+    /// 启动会话发送的提示词（已按需拼上 Bot 开场提示词）。
+    pub prompt: String,
+    /// 实际生效的绑定 Bot 名称；未绑定或绑定的 Bot 已不存在时为 `None`。
+    pub bot_name: Option<String>,
+    /// 绑定 Bot 已不存在时的回退说明；正常为 `None`。
+    pub warning: Option<String>,
+}
+
+/// 合并 Bot 开场提示词与任务提示词：开场提示词在前，空一行接任务提示词。
+fn combine_bot_starter_prompt(starter: &str, prompt: &str) -> String {
+    let starter = starter.trim();
+    if starter.is_empty() || prompt.trim_start().starts_with(starter) {
+        return prompt.to_string();
+    }
+    if prompt.trim().is_empty() {
+        return starter.to_string();
+    }
+    format!("{starter}\n\n{}", prompt.trim())
+}
+
 /// 新建 / 编辑定时任务时的表单草稿。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutineDraft {
@@ -616,6 +689,8 @@ pub struct RoutineDraft {
     pub schedule: RoutineSchedule,
     /// Agent 预设 id。
     pub agent_preset: String,
+    /// 绑定的 Bot 名称；`None` / 空白表示不绑定。
+    pub bot_name: Option<String>,
 }
 
 impl Default for RoutineDraft {
@@ -625,6 +700,7 @@ impl Default for RoutineDraft {
             prompt: String::new(),
             schedule: RoutineSchedule::default(),
             agent_preset: DEFAULT_BOT_AGENT_PRESET.to_string(),
+            bot_name: None,
         }
     }
 }
@@ -637,6 +713,7 @@ impl RoutineDraft {
             prompt: routine.prompt.clone(),
             schedule: routine.schedule.clone(),
             agent_preset: routine.agent_preset.clone(),
+            bot_name: routine.bot_name.clone(),
         }
     }
 }
@@ -708,6 +785,7 @@ impl RoutineList {
             prompt: draft.prompt,
             schedule: draft.schedule,
             agent_preset: draft.agent_preset,
+            bot_name: draft.bot_name,
             enabled: true,
             paused: false,
             last_run_ms: None,
@@ -747,6 +825,7 @@ impl RoutineList {
             prompt: draft.prompt,
             schedule: draft.schedule,
             agent_preset: draft.agent_preset,
+            bot_name: draft.bot_name,
             enabled: existing.enabled,
             paused: existing.paused,
             last_run_ms: existing.last_run_ms,
@@ -1138,6 +1217,19 @@ mod tests {
             prompt: prompt.to_string(),
             schedule,
             agent_preset: "codex".to_string(),
+            bot_name: None,
+        }
+    }
+
+    fn bound_draft(
+        name: &str,
+        prompt: &str,
+        schedule: RoutineSchedule,
+        bot_name: Option<&str>,
+    ) -> RoutineDraft {
+        RoutineDraft {
+            bot_name: bot_name.map(str::to_string),
+            ..draft(name, prompt, schedule)
         }
     }
 
@@ -1217,6 +1309,7 @@ mod tests {
                     prompt: "  第一行提示词  \n第二行".to_string(),
                     schedule: RoutineSchedule::Every { minutes: 1 },
                     agent_preset: "  ".to_string(),
+                    bot_name: Some("   ".to_string()),
                     enabled: true,
                     paused: false,
                     last_run_ms: Some(-5),
@@ -1233,6 +1326,7 @@ mod tests {
                         timezone_offset_minutes: None,
                     },
                     agent_preset: " codex ".to_string(),
+                    bot_name: Some("  Bot 1  ".to_string()),
                     enabled: false,
                     paused: false,
                     last_run_ms: None,
@@ -1249,6 +1343,7 @@ mod tests {
                         timezone_offset_minutes: None,
                     },
                     agent_preset: "claude-code".to_string(),
+                    bot_name: Some("x".repeat(ROUTINE_BOT_NAME_MAX_CHARS + 10)),
                     enabled: true,
                     paused: false,
                     last_run_ms: None,
@@ -1279,6 +1374,7 @@ mod tests {
             "间隔钳制到下限"
         );
         assert_eq!(first.agent_preset, DEFAULT_BOT_AGENT_PRESET);
+        assert_eq!(first.bot_name, None, "空白 bot_name 归一成未绑定");
         assert_eq!(first.last_run_ms, None);
         assert_eq!(first.created_at_ms, 0);
 
@@ -1293,8 +1389,18 @@ mod tests {
             "非法每日时间回退默认"
         );
         assert_eq!(second.agent_preset, "codex");
+        assert_eq!(second.bot_name.as_deref(), Some("Bot 1"), "bot_name 去空白");
 
         let third = &list.routines[2];
+        assert_eq!(
+            third
+                .bot_name
+                .as_deref()
+                .map(str::chars)
+                .map(Iterator::count),
+            Some(ROUTINE_BOT_NAME_MAX_CHARS),
+            "超长 bot_name 按字符截断"
+        );
         assert_ne!(third.id, "r-dup", "重复 id 重新生成");
         assert_eq!(
             third.schedule,
@@ -2147,5 +2253,177 @@ mod tests {
         assert_eq!(loaded_routine.runs[0].trigger, RoutineRunTrigger::CatchUp);
         assert_eq!(loaded_routine.runs[1].trigger, RoutineRunTrigger::Scheduled);
         Ok(())
+    }
+
+    #[test]
+    fn bot_name_roundtrips_and_stays_backwards_compatible() -> TestResult {
+        let mut nav = SidebarNavSettings::default();
+        let bot = nav.add_bot();
+        let routine = Routine {
+            id: "r-bound".to_string(),
+            name: "每日摘要".to_string(),
+            prompt: "总结今天的改动".to_string(),
+            schedule: RoutineSchedule::Every { minutes: 30 },
+            agent_preset: "codex".to_string(),
+            bot_name: Some(format!("  {bot}  ")),
+            created_at_ms: JAN_1_2026,
+            updated_at_ms: JAN_1_2026,
+            ..Routine::default()
+        };
+
+        // 旧 JSON 缺少 bot_name 时读出 None，序列化也不额外写字段。
+        let legacy: Routine = serde_json::from_value(serde_json::json!({
+            "id": "r-legacy",
+            "name": "旧任务",
+            "prompt": "旧提示词",
+            "schedule": { "kind": "every", "minutes": 30 }
+        }))?;
+        assert_eq!(legacy.bot_name, None);
+        let legacy_json = serde_json::to_value(&legacy)?;
+        assert!(
+            legacy_json.get("bot_name").is_none(),
+            "未绑定 Bot 的旧格式序列化保持原样"
+        );
+
+        let mut list = RoutineList::default();
+        let id = list
+            .add(
+                bound_draft(
+                    "绑定任务",
+                    "总结今天的改动",
+                    RoutineSchedule::Every { minutes: 30 },
+                    Some("  Bot 1  "),
+                ),
+                JAN_1_2026,
+            )
+            .ok_or("应能新增绑定 Bot 的任务")?;
+        assert_eq!(
+            list.get(&id).and_then(|r| r.bot_name.as_deref()),
+            Some("Bot 1"),
+            "新增时 bot_name 去空白"
+        );
+        assert_eq!(
+            RoutineDraft::from_routine(list.get(&id).ok_or("新增后能取到")?).bot_name,
+            Some("Bot 1".to_string()),
+            "表单回填保留 bot_name"
+        );
+
+        // 空白 bot_name 清空绑定，并保持旧行为。
+        let prompt = "总结今天的改动".to_string();
+        assert!(list.update(
+            &id,
+            bound_draft(
+                "绑定任务",
+                &prompt,
+                RoutineSchedule::Every { minutes: 30 },
+                Some("   "),
+            ),
+            JAN_1_2026 + 1,
+        ));
+        assert_eq!(list.get(&id).and_then(|r| r.bot_name.clone()), None);
+
+        // 重新绑定后落盘读回。
+        assert!(list.update(
+            &id,
+            bound_draft(
+                "绑定任务",
+                &prompt,
+                RoutineSchedule::Every { minutes: 30 },
+                Some("Bot 1"),
+            ),
+            JAN_1_2026 + 2,
+        ));
+        let dir = TempDir::new()?;
+        let store = RoutineStore::new(dir.path());
+        store.save(&list)?;
+        let loaded = store.read()?;
+        assert_eq!(
+            loaded.get(&id).and_then(|r| r.bot_name.as_deref()),
+            Some("Bot 1"),
+            "bot_name 能 JSON 往返"
+        );
+        assert_eq!(routine.bot_name.as_deref().map(str::trim), Some("Bot 1"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_launch_uses_bound_bot_preset_and_starter_prompt() {
+        let mut nav = SidebarNavSettings::default();
+        let bot = nav.add_bot();
+        assert_eq!(nav.bot_names(), std::slice::from_ref(&bot));
+        nav.set_bot_agent_preset(&bot, "codex");
+        nav.set_bot_starter_prompt(&bot, "先读 README");
+
+        let bound = Routine {
+            id: "r-bound".to_string(),
+            name: "绑定".to_string(),
+            prompt: "总结今天的改动".to_string(),
+            schedule: RoutineSchedule::Every { minutes: 30 },
+            agent_preset: "claude-code".to_string(),
+            bot_name: Some(bot.clone()),
+            ..Routine::default()
+        };
+        let launch = bound.resolve_launch(&nav);
+        assert_eq!(launch.agent_preset, "codex", "使用 Bot 的 Agent 预设");
+        assert_eq!(
+            launch.prompt, "先读 README\n\n总结今天的改动",
+            "Bot 开场提示词在前，任务提示词在后"
+        );
+        assert_eq!(launch.bot_name.as_deref(), Some(bot.as_str()));
+        assert!(launch.warning.is_none());
+
+        // 任务提示词已经以开场提示词开头时不重复拼接。
+        let mut already_combined = bound.clone();
+        already_combined.prompt = "先读 README\n\n总结今天的改动".to_string();
+        assert_eq!(
+            already_combined.resolve_launch(&nav).prompt,
+            "先读 README\n\n总结今天的改动"
+        );
+
+        // Bot 未设置开场提示词：只发送任务提示词，不补空行。
+        nav.set_bot_starter_prompt(&bot, "   ");
+        let launch = bound.resolve_launch(&nav);
+        assert_eq!(launch.agent_preset, "codex");
+        assert_eq!(launch.prompt, "总结今天的改动");
+        assert!(launch.warning.is_none());
+    }
+
+    #[test]
+    fn resolve_launch_falls_back_honestly_when_bound_bot_is_missing() {
+        let nav = SidebarNavSettings::default();
+        let bound = Routine {
+            id: "r-missing".to_string(),
+            name: "失联".to_string(),
+            prompt: "总结今天的改动".to_string(),
+            schedule: RoutineSchedule::Every { minutes: 30 },
+            agent_preset: "codex".to_string(),
+            bot_name: Some("Ghost".to_string()),
+            ..Routine::default()
+        };
+        let launch = bound.resolve_launch(&nav);
+        assert_eq!(
+            launch.agent_preset, "codex",
+            "Bot 不存在时回退任务自身的 Agent 预设"
+        );
+        assert_eq!(launch.prompt, "总结今天的改动");
+        assert_eq!(launch.bot_name, None);
+        let warning = launch.warning.as_deref().unwrap_or("");
+        assert!(
+            warning.contains("Ghost") && warning.contains("已不存在"),
+            "回退时给出诚实提示：{warning}"
+        );
+
+        // 未绑定 Bot 的任务保持原行为，不产生提示。
+        let unbound = Routine {
+            bot_name: None,
+            agent_preset: "claude-code".to_string(),
+            prompt: "只发任务提示词".to_string(),
+            ..bound.clone()
+        };
+        let launch = unbound.resolve_launch(&nav);
+        assert_eq!(launch.agent_preset, "claude-code");
+        assert_eq!(launch.prompt, "只发任务提示词");
+        assert_eq!(launch.bot_name, None);
+        assert!(launch.warning.is_none());
     }
 }

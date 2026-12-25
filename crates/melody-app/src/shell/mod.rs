@@ -76,7 +76,7 @@ use pages::{
     ArtifactOpenHandler, ArtifactsData, ArtifactsPage, BoardResumeHandler, BoardSort,
     BoardSortHandler, BoardStatusFilter, BoardStatusFilterHandler, BoardViewState,
     BoardWorkspaceHandler, BotEntry, BotLaunchHandler, BotPage, BotPageActions, BotPresetHandler,
-    BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutineIdHandler,
+    BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutineBotHandler, RoutineIdHandler,
     RoutinePausedHandler, RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler,
     RoutinesPage, RoutinesPageActions, SessionBoardData, UsageData, UsagePage,
     ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
@@ -509,6 +509,8 @@ pub struct ShellView {
     routine_schedule_kind: RoutineScheduleKind,
     /// 定时任务表单当前选择的 Agent 预设。
     routine_preset: String,
+    /// 定时任务表单当前绑定的 Bot 名称（`None` 表示不绑定）。
+    routine_bot: Option<String>,
     /// 定时任务表单 / 持久化的错误提示。
     routine_error: Option<String>,
     /// 定时任务输入框的订阅（保活，输入时触发重绘）。
@@ -938,6 +940,7 @@ impl ShellView {
             routine_editing: None,
             routine_schedule_kind: RoutineScheduleKind::Every,
             routine_preset: DEFAULT_BOT_AGENT_PRESET.to_string(),
+            routine_bot: None,
             routine_error: None,
             _routine_input_subscriptions: routine_input_subscriptions,
             sidebar_drag_origin: None,
@@ -1750,18 +1753,27 @@ impl ShellView {
         if plan.due.is_empty() {
             return;
         }
+        let nav = self.app_state.read(cx).config_snapshot().sidebar_nav;
         let mut next = self.routines.clone();
-        let recorded =
-            routines_scheduler::record_launched(&mut next, &plan.due, now_ms, |routine| {
+        let recorded = routines_scheduler::record_launched(
+            &mut next,
+            &plan.due,
+            now_ms,
+            |routine| {
+                let launch = routine.resolve_launch(&nav);
+                if let Some(warning) = launch.warning.as_deref() {
+                    tracing::warn!(routine = %routine.id, %warning, "定时任务绑定的 Bot 不可用，已回退");
+                }
                 self.workbench_view.update(cx, |view, cx| {
                     view.launch_session_with_agent_and_prompt(
-                        &routine.agent_preset,
-                        &routine.prompt,
+                        &launch.agent_preset,
+                        &launch.prompt,
                         window,
                         cx,
                     )
                 })
-            });
+            },
+        );
         if recorded {
             let config_root = self.app_state.read(cx).config_root();
             match RoutineStore::new(config_root).save(&next) {
@@ -1954,6 +1966,7 @@ impl ShellView {
         self.routine_editing = None;
         self.routine_schedule_kind = RoutineScheduleKind::Every;
         self.routine_preset = DEFAULT_BOT_AGENT_PRESET.to_string();
+        self.routine_bot = None;
         self.routine_error = None;
         self.routine_name_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -2043,6 +2056,7 @@ impl ShellView {
             prompt,
             schedule,
             agent_preset: self.routine_preset.clone(),
+            bot_name: self.routine_bot.clone(),
         };
         let now_ms = agents_db::now_ms();
         let mut next = self.routines.clone();
@@ -2068,6 +2082,7 @@ impl ShellView {
         self.routine_editing = Some(routine.id.clone());
         self.routine_schedule_kind = routine.schedule.kind();
         self.routine_preset = routine.agent_preset.clone();
+        self.routine_bot = routine.bot_name.clone();
         self.routine_error = None;
         self.routine_name_input.update(cx, |input, cx| {
             input.set_value(routine.name.clone(), window, cx)
@@ -2726,11 +2741,25 @@ impl ShellView {
                 .into_any_element()
             }
             ShellRoute::Routines => {
-                let state = self.app_state.read(cx);
+                let (presets, bots, appearance) = {
+                    let state = self.app_state.read(cx);
+                    let nav = state.config_snapshot().sidebar_nav;
+                    let bots = nav
+                        .bot_names()
+                        .iter()
+                        .map(|name| BotEntry {
+                            name: name.clone(),
+                            agent_preset: nav.bot_agent_preset(name).to_string(),
+                            starter_prompt: nav.bot_starter_prompt(name).to_string(),
+                        })
+                        .collect();
+                    (bot_preset_choices(state), bots, state.appearance().clone())
+                };
                 let weak = cx.weak_entity();
                 RoutinesPage {
                     routines: self.routines.routines.clone(),
-                    presets: bot_preset_choices(state),
+                    presets,
+                    bots,
                     now_ms: agents_db::now_ms(),
                     editing: self.routine_editing.clone(),
                     form_name: self.routine_name_input.clone(),
@@ -2741,6 +2770,7 @@ impl ShellView {
                     form_timezone: self.routine_timezone_input.clone(),
                     form_at: self.routine_at_input.clone(),
                     form_preset: self.routine_preset.clone(),
+                    form_bot: self.routine_bot.clone(),
                     form_error: self.routine_error.clone(),
                     actions: RoutinesPageActions {
                         on_save: routine_save_handler(weak.clone()),
@@ -2750,10 +2780,11 @@ impl ShellView {
                         on_toggle: routine_toggle_handler(weak.clone()),
                         on_set_paused: routine_pause_handler(weak.clone()),
                         on_select_preset: routine_preset_handler(weak.clone()),
+                        on_select_bot: routine_bot_handler(weak.clone()),
                         on_select_schedule_kind: routine_schedule_kind_handler(weak.clone()),
                         on_workbench: sidebar_click(&dispatch, SidebarAction::OpenWorkbench),
                     },
-                    palette: ShellPalette::new(cx, state.appearance()),
+                    palette: ShellPalette::new(cx, &appearance),
                     motion_enabled,
                 }
                 .into_any_element()
@@ -3560,6 +3591,16 @@ fn routine_preset_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutinePres
     Rc::new(move |_event, _window, cx, preset| {
         let _ = shell.update(cx, |view, cx| {
             view.routine_preset = preset;
+            cx.notify();
+        });
+    })
+}
+
+/// 定时任务表单的 Bot 绑定下拉（`None` 表示不绑定）。
+fn routine_bot_handler(shell: gpui_kit::WeakEntity<ShellView>) -> RoutineBotHandler {
+    Rc::new(move |_event, _window, cx, bot| {
+        let _ = shell.update(cx, |view, cx| {
+            view.routine_bot = bot;
             cx.notify();
         });
     })
