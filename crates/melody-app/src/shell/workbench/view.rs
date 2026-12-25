@@ -274,10 +274,10 @@ pub(crate) struct WorkbenchView {
     pub(super) chats: HashMap<String, ChatState>,
     /// 结构化提问卡片的键盘焦点句柄（提问到达后接管焦点）。
     question_focus: FocusHandle,
-    /// 提问输入框（按「请求 id + 题号」懒创建，切步来回保留文本）。
-    question_inputs: HashMap<(RpcId, usize), Entity<InputState>>,
+    /// 提问输入框（按「会话 + 请求 id + 题号」懒创建，切步来回保留文本）。
+    question_inputs: HashMap<QuestionInputKey, Entity<InputState>>,
     /// 提问输入框的事件订阅（请求结束或清理时随输入框一起移除）。
-    question_input_subs: HashMap<(RpcId, usize), Subscription>,
+    question_input_subs: HashMap<QuestionInputKey, Subscription>,
     /// 提问到达后等待下一次渲染拿到窗口再聚焦卡片。
     question_focus_pending: bool,
     /// 当前是否有提问输入框聚焦（全局数字 / 方向键快捷键让位给输入）。
@@ -474,6 +474,12 @@ pub(crate) struct WorkbenchView {
     /// 发送键当前是否悬停：只有真正的悬停离开才取消阈值前的长按计时。
     send_button_hovered: bool,
 }
+
+/// 提问输入框的键：会话 + 请求 id + 题号。
+///
+/// 反向请求 id 由各 Agent 进程各自分配，两个并发会话很容易撞号；只按
+/// `(RpcId, step)` 建键会让两个会话共用同一个输入框实体、互相覆盖文本。
+type QuestionInputKey = (String, RpcId, usize);
 
 /// 一段刚选中的消息文本（带来源会话与角色）。
 struct PendingQuoteSelection {
@@ -2926,9 +2932,11 @@ impl WorkbenchView {
                     let chat = self.chats.entry(session_id.clone()).or_default();
                     chat.status = effective_status;
                     chat.error = error;
+                    let waiting_question = !chat.questions.is_empty();
                     if let Some(delegation_id) = child {
                         let message = match effective_status {
                             SessionStatus::Running => "运行中",
+                            SessionStatus::WaitingApproval if waiting_question => "等待回答",
                             SessionStatus::WaitingApproval => "等待审批",
                             SessionStatus::Idle => "已暂停",
                             SessionStatus::Error => "出错",
@@ -3024,7 +3032,7 @@ impl WorkbenchView {
                     title,
                     message,
                     questions,
-                    queue,
+                    queue: _,
                 } => {
                     let child = self.delegation_by_child.get(&session_id).cloned();
                     self.statuses
@@ -3036,7 +3044,6 @@ impl WorkbenchView {
                         title,
                         message,
                         questions,
-                        queue,
                     });
                     if let Some(delegation_id) = child {
                         self.set_delegation_message(&delegation_id, "等待回答");
@@ -3051,7 +3058,7 @@ impl WorkbenchView {
                     if let Some(chat) = self.chats.get_mut(&session_id) {
                         chat.question_resolved(&request_id);
                     }
-                    self.drop_question_inputs(&request_id);
+                    self.drop_question_inputs(&session_id, &request_id);
                     if self
                         .chats
                         .get(&session_id)
@@ -5006,11 +5013,14 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 清掉某个提问请求对应的输入框与事件订阅（提交 / 拒绝 / 取消 / 被清理）。
-    fn drop_question_inputs(&mut self, request_id: &RpcId) {
-        self.question_inputs.retain(|(req, _), _| req != request_id);
+    /// 清掉某个会话里某个提问请求对应的输入框与事件订阅（提交 / 拒绝 / 取消 / 被清理）。
+    ///
+    /// 只清本会话的键：别的会话即使拿到相同的 Agent 请求 id，也保留自己的输入框。
+    fn drop_question_inputs(&mut self, session_id: &str, request_id: &RpcId) {
+        self.question_inputs
+            .retain(|(sid, req, _), _| sid != session_id || req != request_id);
         self.question_input_subs
-            .retain(|(req, _), _| req != request_id);
+            .retain(|(sid, req, _), _| sid != session_id || req != request_id);
         if self.question_inputs.is_empty() {
             self.question_input_focused = false;
         }
@@ -5027,8 +5037,8 @@ impl WorkbenchView {
             return;
         };
         let mut values: Vec<(usize, String)> = Vec::new();
-        for ((req, step), input) in &self.question_inputs {
-            if req == &request_id {
+        for ((sid, req, step), input) in &self.question_inputs {
+            if sid == session_id && req == &request_id {
                 values.push((*step, input.read(cx).value().to_string()));
             }
         }
@@ -5062,7 +5072,8 @@ impl WorkbenchView {
                 let single_other =
                     question.is_some_and(|q| !q.multi_select && q.other_value.is_some());
                 if single_other {
-                    clear_input = Some((deck.card.request_id.clone(), deck.step));
+                    clear_input =
+                        Some((session_id.clone(), deck.card.request_id.clone(), deck.step));
                 }
             }
         }
@@ -5150,7 +5161,7 @@ impl WorkbenchView {
         let summary = deck.summary(action);
         chat.question_resolved(&request_id);
         chat.record_question_summary(summary);
-        self.drop_question_inputs(&request_id);
+        self.drop_question_inputs(&session_id, &request_id);
         self.send_engine(EngineCmd::RespondQuestion {
             session_id: session_id.clone(),
             request_id,
@@ -5167,10 +5178,10 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 输入框变更 / 回车 / 焦点事件：同步草稿文本，回车前进或提交。
+    /// 输入框变更 / 回车 / 焦点事件：按会话同步草稿文本，回车前进或提交。
     fn on_question_input_event(
         &mut self,
-        key: (RpcId, usize),
+        key: QuestionInputKey,
         event: &InputEvent,
         cx: &mut Context<Self>,
     ) {
@@ -5189,16 +5200,18 @@ impl WorkbenchView {
                     .get(&key)
                     .map(|input| input.read(cx).value());
                 if let Some(value) = value {
-                    for chat in self.chats.values_mut() {
-                        if let Some(deck) = chat.question_deck_for_mut(&key.0) {
-                            deck.set_text_at(key.1, value.to_string());
-                            break;
+                    let (session_id, request_id, step) = &key;
+                    if let Some(chat) = self.chats.get_mut(session_id) {
+                        if let Some(deck) = chat.question_deck_for_mut(request_id) {
+                            deck.set_text_at(*step, value.to_string());
                         }
                     }
                 }
                 cx.notify();
             }
-            InputEvent::PressEnter { shift: false, .. } => {
+            InputEvent::PressEnter { shift: false, .. }
+                if self.active_session.as_deref() == Some(key.0.as_str()) =>
+            {
                 self.advance_or_submit_question(cx);
             }
             _ => {}
@@ -5219,7 +5232,7 @@ impl WorkbenchView {
             return;
         };
         if deck.is_last() {
-            if deck.can_advance() {
+            if deck.can_submit() {
                 self.submit_question(QuestionAction::Accept, cx);
             }
         } else {
@@ -5248,10 +5261,10 @@ impl WorkbenchView {
         let total_steps = deck.total_steps();
         let is_last = deck.is_last();
         let step = deck.step;
-        let can_advance = deck.can_advance();
+        let can_submit = deck.can_submit();
         match key {
             "enter" => {
-                match (is_last, can_advance) {
+                match (is_last, can_submit) {
                     (true, true) => self.submit_question(QuestionAction::Accept, cx),
                     (false, _) => self.next_question(cx),
                     (true, false) => {}
@@ -8049,6 +8062,12 @@ impl WorkbenchView {
         else {
             return div().into_any_element();
         };
+        // 「还有 N 个」按当前会话的实时队列算（不含正在显示的这张卡）。
+        let remaining = self
+            .chats
+            .get(session_id)
+            .map(|chat| chat.questions.len().saturating_sub(1))
+            .unwrap_or(0);
         if self.question_focus_pending {
             self.question_focus_pending = false;
             window.focus(&self.question_focus, cx);
@@ -8068,6 +8087,7 @@ impl WorkbenchView {
         let primary = theme.primary;
         let accent = theme.accent;
         let background = theme.background;
+        let warning = theme.warning;
         let card = deck.card.clone();
         let Some(question) = deck.current_question().cloned() else {
             return div().into_any_element();
@@ -8078,11 +8098,13 @@ impl WorkbenchView {
         let is_first = deck.is_first();
         let is_last = deck.is_last();
         let can_advance = deck.can_advance();
+        let can_submit = deck.can_submit();
+        let blocker = deck.submit_blocker();
         let step_label = deck.step_label();
 
-        // 当前题的文本输入框（懒创建；按请求 + 题号保留，切步来回不丢）。
+        // 当前题的文本输入框（懒创建；按会话 + 请求 + 题号保留，切步来回不丢）。
         let text_input = if question.allows_text {
-            let key = (card.request_id.clone(), step);
+            let key = (session_id.to_string(), card.request_id.clone(), step);
             if !self.question_inputs.contains_key(&key) {
                 let placeholder = if question.options.is_empty() {
                     "输入回答…"
@@ -8142,13 +8164,13 @@ impl WorkbenchView {
                         },
                     ),
             )
-            .when(card.queue > 1, |this| {
+            .when(remaining > 0, |this| {
                 this.child(
                     div()
                         .flex_shrink_0()
                         .text_size(px(10.))
                         .text_color(muted)
-                        .child(format!("还有 {} 个待回答", card.queue)),
+                        .child(format!("还有 {remaining} 个待回答")),
                 )
             })
             .child(
@@ -8384,12 +8406,15 @@ impl WorkbenchView {
         let primary_button = {
             let weak_primary = weak.clone();
             let label = if is_last { "提交" } else { "下一步" };
+            // 最后一题按整张表单是否可提交禁用（必答题补全 + 至少答一题），
+            // 不再出现「按钮可点但提交静默无反应」。
+            let disabled = if is_last { !can_submit } else { !can_advance };
             probe(
                 Button::new("wb-question-next")
                     .primary()
                     .small()
                     .label(label)
-                    .disabled(!can_advance)
+                    .disabled(disabled)
                     .on_click(move |_, _, cx| {
                         let _ = weak_primary.update(cx, |view, cx| {
                             view.advance_or_submit_question(cx);
@@ -8445,12 +8470,23 @@ impl WorkbenchView {
                 .child(decline)
                 .child(cancel)
                 .child(div().flex_1())
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(muted)
-                        .child("1–9 选择 · ←/→ 切换 · Enter 下一步 · Esc 取消"),
-                )
+                .child({
+                    // 必答未补全 / 全空可选题在最后一题给出原因；当前题本身是
+                    // 未答必答题时也直接提示，避免按钮置灰却不说为什么。
+                    let blocker_hint = blocker
+                        .as_deref()
+                        .filter(|_| is_last || deck.first_incomplete_required() == Some(step));
+                    let (hint, hint_color) = match (is_last, blocker_hint) {
+                        (true, Some(reason)) => (format!("{reason} · Esc 取消"), warning),
+                        (false, Some(reason)) => (reason.to_string(), warning),
+                        (true, None) => ("Enter 提交 · Esc 取消".to_string(), muted),
+                        (false, None) => (
+                            "1–9 选择 · ←/→ 切换 · Enter 下一步 · Esc 取消".to_string(),
+                            muted,
+                        ),
+                    };
+                    div().text_size(px(10.)).text_color(hint_color).child(hint)
+                })
                 .child(primary_button),
         );
         probe(
@@ -20553,6 +20589,152 @@ mod layout_tests {
         assert_eq!(action, melody_engine::types::QuestionAction::Accept);
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].choices, vec![1]);
+    }
+
+    /// 两个并发会话拿到同一个 Agent 请求 id：提问输入框与草稿必须按会话隔离，
+    /// 清掉一个请求的输入框不影响另一个会话的同 id 请求。
+    #[gpui_kit::test]
+    fn question_inputs_are_scoped_by_session_for_same_request_id(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session_a = Session::new(&workspace.id, "workbench", "会话 A");
+        let session_b = Session::new(&workspace.id, "workbench", "会话 B");
+        let workspace_id = workspace.id.clone();
+        let id_a = session_a.id.clone();
+        let id_b = session_b.id.clone();
+        let questions = agents_acp::protocol::parse_question_form(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "title": "备注" }
+            }
+        }))
+        .expect("schema 应解析成功");
+        let make_chat = || {
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.question(super::question_card::QuestionCard {
+                request_id: RpcId::Number(7),
+                title: "同一请求 id".to_string(),
+                message: "同一请求 id".to_string(),
+                questions: questions.clone(),
+            });
+            chat
+        };
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session_a, session_b],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(id_a.clone());
+            view.chats.insert(id_a.clone(), make_chat());
+            view.chats.insert(id_b.clone(), make_chat());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        // 切到会话 B 再渲染一次：两个会话各自创建自己的输入框。
+        view.update(cx, |view, _| {
+            view.active_session = Some(id_b.clone());
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let key_a = (id_a.clone(), RpcId::Number(7), 0);
+        let key_b = (id_b.clone(), RpcId::Number(7), 0);
+        let (entity_a, entity_b) = view.read_with(cx, |view, _| {
+            assert_eq!(view.question_inputs.len(), 2, "两个会话各有一个输入框");
+            let a = view
+                .question_inputs
+                .get(&key_a)
+                .expect("会话 A 输入框")
+                .clone();
+            let b = view
+                .question_inputs
+                .get(&key_b)
+                .expect("会话 B 输入框")
+                .clone();
+            assert_ne!(a.entity_id(), b.entity_id(), "同请求 id 不得共用输入框实体");
+            (a, b)
+        });
+
+        // 在会话 A 的输入框里输入文本（set_value 本身不发 Change，这里手动
+        // 触发它绑定的 Change 回调）：只更新会话 A 的草稿，不串到会话 B。
+        cx.update(|window, cx| {
+            entity_a.update(cx, |state, cx| {
+                state.set_value("A 的备注".to_string(), window, cx);
+            });
+        });
+        view.update(cx, |view, cx| {
+            view.on_question_input_event(
+                key_a.clone(),
+                &gpui_kit::component::input::InputEvent::Change,
+                cx,
+            );
+        });
+        let (text_a, text_b) = view.read_with(cx, |view, _| {
+            let read = |id: &str| {
+                view.chats
+                    .get(id)
+                    .and_then(|chat| chat.question_deck())
+                    .and_then(|deck| deck.draft())
+                    .map(|draft| draft.text.clone())
+                    .unwrap_or_default()
+            };
+            (read(&id_a), read(&id_b))
+        });
+        assert_eq!(text_a, "A 的备注");
+        assert_eq!(text_b, "", "会话 B 的草稿不得被串写");
+
+        // 会话 B 输入自己的文本：两边互不影响。
+        cx.update(|window, cx| {
+            entity_b.update(cx, |state, cx| {
+                state.set_value("B 的备注".to_string(), window, cx);
+            });
+        });
+        view.update(cx, |view, cx| {
+            view.on_question_input_event(
+                key_b.clone(),
+                &gpui_kit::component::input::InputEvent::Change,
+                cx,
+            );
+        });
+        let (text_a, text_b) = view.read_with(cx, |view, _| {
+            let read = |id: &str| {
+                view.chats
+                    .get(id)
+                    .and_then(|chat| chat.question_deck())
+                    .and_then(|deck| deck.draft())
+                    .map(|draft| draft.text.clone())
+                    .unwrap_or_default()
+            };
+            (read(&id_a), read(&id_b))
+        });
+        assert_eq!(text_a, "A 的备注");
+        assert_eq!(text_b, "B 的备注");
+
+        // 只清会话 A 的输入框：会话 B 的同 id 输入框仍保留。
+        view.update(cx, |view, _| {
+            view.drop_question_inputs(&id_a, &RpcId::Number(7));
+        });
+        view.read_with(cx, |view, _| {
+            assert!(!view.question_inputs.contains_key(&key_a));
+            assert!(view.question_inputs.contains_key(&key_b));
+        });
     }
 
     /// 建一个带真实内存库（`WorkbenchStore::open_in_memory`）的工作台视图：

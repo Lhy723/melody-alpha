@@ -1534,10 +1534,25 @@ impl Inner {
         Ok(turn.epoch)
     }
 
+    /// 在回合仍运行时登记提问等待者；回合一结束就登记失败（返回 false），
+    /// 避免「提问请求与回合结束并发」时把 waiter 留到一个再也不会被清理的表里。
+    fn register_question(&self, request_id: RpcId, sender: oneshot::Sender<QuestionReply>) -> bool {
+        let turn = lock(&self.turn);
+        if !turn.running {
+            return false;
+        }
+        lock(&self.questions).insert(request_id, sender);
+        true
+    }
+
     fn finish_turn(&self, epoch: u64) {
         let mut turn = lock(&self.turn);
         if turn.epoch == epoch {
             turn.running = false;
+            drop(turn);
+            // 回合已结束：Agent 不会再等这张表单的答复，清掉等待项让反向请求
+            // 处理任务按 Cancel 收尾，不留永久挂起的等待者。
+            lock(&self.questions).clear();
         }
     }
 
@@ -1792,7 +1807,10 @@ impl Inner {
             return Ok(QuestionAction::Decline.response(None));
         };
         let (sender, receiver) = oneshot::channel();
-        lock(&self.questions).insert(request_id.clone(), sender);
+        if !self.register_question(request_id.clone(), sender) {
+            // 回合已经结束（或还没开始）：Agent 不会再等这张表单。
+            return Ok(QuestionAction::Cancel.response(None));
+        }
         self.emit(SessionEvent::QuestionRequest {
             request_id: request_id.clone(),
             request,
@@ -2421,6 +2439,113 @@ mod tests {
             .await;
         assert!(error.is_err(), "不存在的提问请求应报错");
 
+        drop(client);
+        let _ = agent.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回合结束时清掉还在等待的提问 waiter：之后迟到的答复按不存在报错。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finish_turn_clears_pending_question_waiters() {
+        let dir =
+            std::env::temp_dir().join(format!("agents-acp-question-finish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (client_w, agent_r) = tokio::io::duplex(64 * 1024);
+        let (agent_w, client_r) = tokio::io::duplex(64 * 1024);
+        let agent = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_r).lines();
+            let mut writer = agent_w;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let method = frame
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let id = frame.get("id").cloned();
+                match method.as_str() {
+                    "initialize" => {
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1, "agentCapabilities": {} }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session/new" => {
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "mock-finish-session" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session/prompt" => {
+                        // 先发提问请求，随即结束回合（Agent 不再等这张表单）。
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 91,
+                                "method": "elicitation/create",
+                                "params": {
+                                    "mode": "form",
+                                    "message": "来不及回答",
+                                    "requestedSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "q1": { "type": "string", "title": "备注" }
+                                        }
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (client, mut handle) =
+            AcpClient::spawn_with_stdio(test_config(&dir), Box::new(client_r), Box::new(client_w))
+                .await
+                .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.prompt(vec![PromptPart::text("问")]),
+        )
+        .await
+        .expect("回合应正常结束")
+        .unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        let request_id = loop {
+            match handle.events.try_recv() {
+                Ok(SessionEvent::QuestionRequest { request_id, .. }) => break request_id,
+                Ok(_) => continue,
+                Err(_) => break RpcId::Number(91),
+            }
+        };
+        // 回合结束后 waiter 已清：迟到的答复必须报错，不会挂在无人接收的通道上。
+        let error = client
+            .respond_question(request_id, QuestionAction::Cancel, None)
+            .await;
+        assert!(error.is_err(), "回合结束后提问 waiter 应已清理");
         drop(client);
         let _ = agent.await;
         let _ = std::fs::remove_dir_all(&dir);

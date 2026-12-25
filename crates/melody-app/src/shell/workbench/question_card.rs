@@ -27,8 +27,6 @@ pub struct QuestionCard {
     pub message: String,
     /// 题目列表（至少一题）。
     pub questions: Vec<Question>,
-    /// 队列位置（1 起）。
-    pub queue: usize,
 }
 
 /// 一题的作答草稿：选中的选项下标（多选按升序）+ 自定义文本。
@@ -136,10 +134,46 @@ impl QuestionDeck {
         })
     }
 
-    /// 当前题能否前进 / 提交（必答题未答时不能）。
+    /// 当前题能否前进（必答题未答时不能）。
     pub fn can_advance(&self) -> bool {
         self.current_question()
             .is_some_and(|question| !question.required || self.current_answered())
+    }
+
+    /// 第一道尚未作答的必答题（按题号顺序）。
+    pub fn first_incomplete_required(&self) -> Option<usize> {
+        self.card
+            .questions
+            .iter()
+            .enumerate()
+            .find_map(|(index, question)| {
+                if !question.required {
+                    return None;
+                }
+                let draft = self.drafts.get(index).cloned().unwrap_or_default();
+                let answered = question.is_answered(&QuestionAnswer {
+                    question: index,
+                    choices: draft.selected,
+                    text: draft.text,
+                });
+                (!answered).then_some(index)
+            })
+    }
+
+    /// 整张表单能否提交 Accept（必答题全答且至少有一个可发送字段）。
+    pub fn can_submit(&self) -> bool {
+        self.submit_content().is_some()
+    }
+
+    /// 不能提交时的原因（界面提示用）；能提交时返回 `None`。
+    pub fn submit_blocker(&self) -> Option<String> {
+        if let Some(step) = self.first_incomplete_required() {
+            return Some(format!("第 {} 题为必答题", step + 1));
+        }
+        if self.submit_content().is_none() {
+            return Some("至少回答一题后再提交".to_string());
+        }
+        None
     }
 
     /// 选中（或取消选中）某题的某个选项。
@@ -205,12 +239,31 @@ impl QuestionDeck {
     }
 
     /// 直接跳到某一步（点击步骤指示）。
+    ///
+    /// 向前跳会被未作答的必答题拦住：目标是超过它时改为落在第一道未答
+    /// 必答题上，保证界面上始终处在最先需要补答的那一题，不会跳过必答项。
+    /// 向后跳总是允许（保留已答项）。
     pub fn go_to(&mut self, step: usize, now: Instant, reduce_motion: bool) -> bool {
-        if step >= self.total_steps() || step == self.step {
+        let total = self.total_steps();
+        if total == 0 || step >= total || step == self.step {
             return false;
         }
-        let direction = if step > self.step { 1 } else { -1 };
-        self.step = step;
+        let target = if step > self.step {
+            match self
+                .first_incomplete_required()
+                .filter(|&required| required < step)
+            {
+                Some(required) => required,
+                None => step,
+            }
+        } else {
+            step
+        };
+        if target == self.step {
+            return false;
+        }
+        let direction = if target > self.step { 1 } else { -1 };
+        self.step = target;
         self.mark_step_change(direction, now, reduce_motion);
         true
     }
@@ -351,7 +404,6 @@ mod tests {
                 title: "请回答".to_string(),
                 message: "请回答".to_string(),
                 questions,
-                queue: 1,
             },
             now,
         )
@@ -511,6 +563,74 @@ mod tests {
             "已拒绝提问「请回答」"
         );
         assert_eq!(deck.summary(QuestionAction::Cancel), "已取消提问「请回答」");
+    }
+
+    #[test]
+    fn forward_jumps_cannot_skip_incomplete_required_steps() {
+        let now = Instant::now();
+        let mut deck = deck(schema());
+        // q1 必答未答：点第 3 题不前进。
+        assert!(!deck.go_to(2, now, false));
+        assert_eq!(deck.step, 0);
+        deck.select(0);
+        // q2 是必答题时，跳到第 3 题会先落在第 2 题。
+        deck.card.questions[1].required = true;
+        assert!(deck.go_to(2, now, false));
+        assert_eq!(deck.step, 1, "应停在第一道未答必答题");
+        // q2 必答未答：再点第 3 题仍停在原地。
+        assert!(!deck.go_to(2, now, false));
+        deck.select(0);
+        assert!(deck.go_to(2, now, false));
+        assert_eq!(deck.step, 2);
+        // 向后跳总允许，再向前跳时必答已答可直达。
+        assert!(deck.go_to(0, now, false));
+        assert!(deck.go_to(2, now, false));
+        assert_eq!(deck.step, 2);
+    }
+
+    #[test]
+    fn submit_requires_full_required_answers_and_at_least_one_answer() {
+        let mut full = deck(schema());
+        full.select(0);
+        full.next(Instant::now(), true);
+        full.select(0);
+        full.next(Instant::now(), true);
+        assert!(full.can_submit());
+        assert!(full.submit_blocker().is_none());
+        assert!(full.submit_content().is_some());
+        // 必答题未答：不能提交，原因指向第 1 题。
+        let mut rejected = full.clone();
+        rejected.drafts[0].selected.clear();
+        assert!(!rejected.can_submit());
+        assert!(rejected
+            .submit_blocker()
+            .is_some_and(|reason| reason.contains("第 1 题")));
+
+        // 全可选题且一题未答：明确不能空提交，并给出原因；答一题后可提交。
+        let mut optional = deck(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "q1": { "type": "string", "title": "可选题一" },
+                "q2": { "type": "string", "title": "可选题二" }
+            }
+        }));
+        assert!(optional.can_advance(), "可选题可前进");
+        assert!(!optional.can_submit(), "全空可选题不能直接提交");
+        assert_eq!(
+            optional.submit_blocker().as_deref(),
+            Some("至少回答一题后再提交")
+        );
+        optional.set_text_at(0, "有内容".to_string());
+        assert!(optional.can_submit());
+        assert!(optional.submit_blocker().is_none());
+        assert_eq!(
+            optional.submit_content(),
+            Some(
+                [("q1".to_string(), serde_json::json!("有内容"))]
+                    .into_iter()
+                    .collect()
+            )
+        );
     }
 
     #[test]

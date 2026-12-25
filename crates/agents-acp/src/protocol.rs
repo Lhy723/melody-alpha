@@ -1127,10 +1127,22 @@ pub struct Question {
 impl Question {
     /// 该题在给定答项下是否已有有效回答。
     pub fn is_answered(&self, answer: &QuestionAnswer) -> bool {
-        if !self.options.is_empty() && answer.choices.iter().any(|&i| i < self.options.len()) {
+        let text = answer.text.trim();
+        if self.options.is_empty() {
+            return !text.is_empty();
+        }
+        if answer
+            .choices
+            .iter()
+            .any(|&index| index < self.options.len())
+        {
             return true;
         }
-        !answer.text.trim().is_empty() && (self.options.is_empty() || self.other_key.is_some())
+        // 纯文本只有在 `_other` 存在、且不是「必答但没有 other 选项」时才算
+        // 答了本题；否则 Accept 会缺必答主字段（解析期也会拒绝这种配对）。
+        !text.is_empty()
+            && self.other_key.is_some()
+            && (!self.required || self.other_value.is_some())
     }
 
     /// 这题当前选中的取值（按选项顺序，去重）。
@@ -1366,6 +1378,12 @@ pub fn parse_question_form(schema: &Value) -> Option<Vec<Question>> {
         if options.is_empty() {
             return None;
         }
+        // 必答选择题配了 `_other` 却没有 `other` 选项：用户只填自定义文本时主字段
+        // 会被省略，Accept 就违反 Agent 自己的 required 约束（agy 的表单没有
+        // required，不受影响；Droid 配了 `other` 选项）。解析期直接拒绝配对。
+        if is_required && other_key.is_some() && other_value.is_none() {
+            return None;
+        }
         questions.push(Question {
             key: (*key).to_string(),
             title,
@@ -1596,7 +1614,14 @@ pub fn question_answer_content(
         }
     }
     for (index, question) in questions.iter().enumerate() {
-        if question.required && !answered[index] {
+        if !question.required {
+            continue;
+        }
+        if !answered[index] {
+            return None;
+        }
+        // 必答选择题必须真正回写主字段（只填 `_other` 文本不算答了本题）。
+        if !question.options.is_empty() && !content.contains_key(&question.key) {
             return None;
         }
     }
@@ -2510,6 +2535,14 @@ mod tests {
         Ok(())
     }
 
+    fn question_a_other() -> Question {
+        let mut question = choice_question("q_choice", "可选选择", &[("a", "A"), ("b", "B")]);
+        question.required = false;
+        question.allows_text = true;
+        question.other_key = Some("q_choice_other".to_string());
+        question
+    }
+
     fn choice_question(key: &str, title: &str, options: &[(&str, &str)]) -> Question {
         Question {
             key: key.to_string(),
@@ -2667,6 +2700,35 @@ mod tests {
                 "type": "object",
                 "properties": { "q1": { "type": "array", "title": "缺 items" } }
             }),
+            // 必答单选配 `_other` 但没有 `other` 选项：只填文本会漏掉必答主字段。
+            serde_json::json!({
+                "type": "object",
+                "required": ["q1"],
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "单选",
+                        "oneOf": [
+                            { "const": "a", "title": "A" },
+                            { "const": "b", "title": "B" }
+                        ]
+                    },
+                    "q1_other": { "type": "string" }
+                }
+            }),
+            // 必答多选同理。
+            serde_json::json!({
+                "type": "object",
+                "required": ["question_1"],
+                "properties": {
+                    "question_1": {
+                        "type": "array",
+                        "title": "多选",
+                        "items": { "anyOf": [{ "const": "a", "title": "A" }] }
+                    },
+                    "question_1_other": { "type": "string" }
+                }
+            }),
         ];
         for schema in cases {
             assert!(parse_question_form(&schema).is_none(), "应拒绝：{schema}");
@@ -2812,6 +2874,48 @@ mod tests {
             })
             .collect();
         assert!(question_answer_content(&optional, &[]).is_none());
+
+        // 必答选择题（没有 other 选项）只填 `_other` 文本：不能算答了必答题，
+        // 映射返回 None，避免 Accept 漏掉 required 主字段。
+        let mut required_other = choice_question("q5", "必答选择", &[("a", "A"), ("b", "B")]);
+        required_other.allows_text = true;
+        required_other.other_key = Some("q5_other".to_string());
+        assert!(question_answer_content(
+            &[required_other.clone()],
+            &[QuestionAnswer {
+                question: 0,
+                choices: Vec::new(),
+                text: "只有文本".to_string(),
+            }],
+        )
+        .is_none());
+        let content = question_answer_content(
+            &[required_other],
+            &[QuestionAnswer {
+                question: 0,
+                choices: vec![0],
+                text: "附注".to_string(),
+            }],
+        )
+        .ok_or("选了选项即可答")?;
+        assert_eq!(content.get("q5"), Some(&serde_json::json!("a")));
+        assert_eq!(content.get("q5_other"), Some(&serde_json::json!("附注")));
+
+        // agy 风格的可选题只填 `_other` 文本：只回写附属字段，主字段省略。
+        let content = question_answer_content(
+            &[question_a_other()],
+            &[QuestionAnswer {
+                question: 0,
+                choices: Vec::new(),
+                text: "自己的话".to_string(),
+            }],
+        )
+        .ok_or("可选题文本可单独提交")?;
+        assert!(!content.contains_key("q_choice"));
+        assert_eq!(
+            content.get("q_choice_other"),
+            Some(&serde_json::json!("自己的话"))
+        );
 
         // Droid 的 other 选项：文本存在时主字段回写 other 选项值。
         let mut droid = choice_question("question_1", "选", &[("a", "A"), ("other", "其他")]);
