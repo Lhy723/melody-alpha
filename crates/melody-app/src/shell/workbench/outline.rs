@@ -1,0 +1,618 @@
+//! 会话大纲与发送键长按菜单的纯模型。
+//!
+//! 这里不碰 GPUI 布局：大纲从对话块提炼「用户提示 + 助手 Markdown 标题 / 关键块」，
+//! 带总数上限与诚实计数；滚动位置到激活项是纯函数；发送键长按状态机（450ms 阈值、
+//! 松手、菜单选择）也可直接单测，供 `view.rs` 与 `home_composer.rs` 共用。
+
+use std::time::Duration;
+
+use crate::shell::workbench::chat::Block;
+
+/// 大纲最多展示的条目数；超出时保留前 N 项，并用 [`Outline::total`] 如实报告总数。
+pub(super) const MAX_OUTLINE_ENTRIES: usize = 32;
+/// 发送键长按打开「立即发送 / 排队」菜单的阈值（对齐 Kettu `HOLD_MS = 450`）。
+pub(super) const HOLD_MS: Duration = Duration::from_millis(450);
+/// 阅读线：视口顶部往下这么多像素内的最后一段视为当前激活区。
+pub(super) const READING_LINE_OFFSET: f32 = 56.0;
+
+/// 大纲条目的来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutlineKind {
+    /// 用户提示词（首行完整预览）。
+    Prompt,
+    /// 助手回复里的 Markdown 标题。
+    Heading,
+    /// 助手回复没有标题时的首个关键块（首行正文）。
+    KeyBlock,
+}
+
+/// 大纲里的一条可跳转项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OutlineEntry {
+    /// 对应 `ChatState::blocks` 的下标；点击时滚到这个块。
+    pub(super) block: usize,
+    /// 条目来源。
+    pub(super) kind: OutlineKind,
+    /// Markdown 标题级别（1–6）；用户提示与关键块为 0。
+    pub(super) level: u8,
+    /// 展示文案（用户提示为首行完整文本，标题为标题文本）。
+    pub(super) label: String,
+}
+
+/// 会话大纲：真实条目 + 截断前的真实总数。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Outline {
+    /// 实际展示的条目（最多 [`MAX_OUTLINE_ENTRIES`] 条）。
+    pub(super) entries: Vec<OutlineEntry>,
+    /// 截断前的候选条目总数（诚实计数用）。
+    pub(super) total: usize,
+}
+
+impl Outline {
+    /// 是否没有任何可展示条目（空会话 / 只有工具块时必须如实隐藏）。
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 是否因上限截掉了条目。
+    pub(super) fn is_truncated(&self) -> bool {
+        self.total > self.entries.len()
+    }
+
+    /// 头部计数文案：未截断显示「N 项」，截断显示「M/N」。
+    pub(super) fn count_label(&self) -> String {
+        if self.is_truncated() {
+            format!("{}/{}", self.entries.len(), self.total)
+        } else {
+            format!("{}", self.entries.len())
+        }
+    }
+
+    /// 截断说明（未截断为 `None`）。
+    pub(super) fn truncation_note(&self) -> Option<String> {
+        self.is_truncated()
+            .then(|| format!("仅显示前 {} 项 · 共 {} 项", self.entries.len(), self.total))
+    }
+}
+
+/// 文本的第一条非空行（去掉首尾空白，保留整行内容）。
+pub(super) fn first_line(text: &str) -> String {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 解析 Markdown 标题（跳过围栏代码块），返回 `(级别, 标题文本)`。
+pub(super) fn markdown_headings(text: &str) -> Vec<(u8, String)> {
+    let mut headings = Vec::new();
+    let mut fence: Option<Fence> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(open) = fence.as_mut() {
+            if closes_fence(trimmed, *open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = opening_fence(trimmed) {
+            fence = Some(open);
+            continue;
+        }
+        if let Some((level, label)) = parse_heading(line) {
+            headings.push((level, label));
+        }
+    }
+    headings
+}
+
+/// 助手正文没有标题时的关键块：首个围栏代码块之外的非空行，清掉常见 Markdown 前缀。
+fn key_block_label(text: &str) -> Option<String> {
+    let mut fence: Option<Fence> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(open) = fence.as_mut() {
+            if closes_fence(trimmed, *open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = opening_fence(trimmed) {
+            fence = Some(open);
+            continue;
+        }
+        if trimmed.is_empty() || is_horizontal_rule(trimmed) {
+            continue;
+        }
+        let cleaned = clean_inline_prefix(trimmed);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+/// 围栏代码块的开启标记（字符 + 连续长度）。
+#[derive(Clone, Copy)]
+struct Fence {
+    marker: char,
+    len: usize,
+}
+
+fn opening_fence(trimmed: &str) -> Option<Fence> {
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|c| *c == marker).count();
+    (len >= 3).then_some(Fence { marker, len })
+}
+
+fn closes_fence(trimmed: &str, fence: Fence) -> bool {
+    let Some(found) = opening_fence(trimmed) else {
+        return false;
+    };
+    found.marker == fence.marker && found.len >= fence.len
+}
+
+fn parse_heading(line: &str) -> Option<(u8, String)> {
+    let trimmed = line.trim();
+    let level = trimmed.chars().take_while(|c| *c == '#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = trimmed[level..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    // 只有 `#` 后面跟空白或行尾才是 ATX 标题（`#tag` 不是）。
+    let raw = &trimmed[level..];
+    if !raw.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let label = raw.trim().trim_end_matches('#').trim();
+    if label.is_empty() {
+        return None;
+    }
+    Some((level as u8, collapse_space(label)))
+}
+
+fn collapse_space(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.len() >= 3
+        && (compact.chars().all(|c| c == '-')
+            || compact.chars().all(|c| c == '*')
+            || compact.chars().all(|c| c == '_'))
+}
+
+fn clean_inline_prefix(line: &str) -> String {
+    let mut rest = line.trim();
+    loop {
+        let before = rest;
+        if let Some(stripped) = rest.strip_prefix('>') {
+            rest = stripped.trim_start();
+        }
+        if let Some(stripped) = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("* "))
+            .or_else(|| rest.strip_prefix("+ "))
+        {
+            rest = stripped.trim_start();
+        }
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            let after = &rest[digits..];
+            if let Some(stripped) = after
+                .strip_prefix(". ")
+                .or_else(|| after.strip_prefix(") "))
+            {
+                rest = stripped.trim_start();
+            }
+        }
+        if rest == before {
+            break;
+        }
+    }
+    collapse_space(rest.trim_matches(|c| c == '*' || c == '_'))
+}
+
+/// 从当前已加载的对话块构建大纲。
+///
+/// 用户块取完整首行；助手块取围栏外所有 Markdown 标题，没有标题时退回首个关键块；
+/// 工具 / 通知 / 委派块不生成条目。候选超过上限时保留前 N 项并如实记录总数。
+pub(super) fn build_outline(blocks: &[Block]) -> Outline {
+    let mut all: Vec<OutlineEntry> = Vec::new();
+    for (block_index, block) in blocks.iter().enumerate() {
+        match block {
+            Block::User { text, .. } => {
+                let label = first_line(text);
+                if !label.is_empty() {
+                    all.push(OutlineEntry {
+                        block: block_index,
+                        kind: OutlineKind::Prompt,
+                        level: 0,
+                        label,
+                    });
+                }
+            }
+            Block::Assistant(assistant) => {
+                let headings = markdown_headings(&assistant.text);
+                if headings.is_empty() {
+                    if let Some(label) = key_block_label(&assistant.text) {
+                        all.push(OutlineEntry {
+                            block: block_index,
+                            kind: OutlineKind::KeyBlock,
+                            level: 0,
+                            label,
+                        });
+                    }
+                } else {
+                    for (level, label) in headings {
+                        all.push(OutlineEntry {
+                            block: block_index,
+                            kind: OutlineKind::Heading,
+                            level,
+                            label,
+                        });
+                    }
+                }
+            }
+            Block::Tool { .. } | Block::Notice { .. } | Block::Delegation { .. } => {}
+        }
+    }
+    let total = all.len();
+    all.truncate(MAX_OUTLINE_ENTRIES);
+    Outline {
+        entries: all,
+        total,
+    }
+}
+
+/// 根据各条目所在块的可见顶部（视口坐标）与阅读线求当前激活条目。
+///
+/// `tops` 按大纲顺序排列，`(块下标, 可见顶部)`；同一助手块里的多个标题顶部相同，
+/// 这时激活该块的首个条目，避免高亮在同块标题间乱跳。贴底时激活最后一项。
+pub(super) fn active_entry(
+    tops: &[(usize, f32)],
+    reading_line: f32,
+    at_bottom: bool,
+) -> Option<usize> {
+    if tops.is_empty() {
+        return None;
+    }
+    if at_bottom {
+        return Some(tops.len() - 1);
+    }
+    let mut active = None;
+    let mut run_block: Option<usize> = None;
+    for (index, &(block, top)) in tops.iter().enumerate() {
+        if top > reading_line {
+            break;
+        }
+        if run_block != Some(block) {
+            active = Some(index);
+            run_block = Some(block);
+        }
+    }
+    Some(active.unwrap_or(0))
+}
+
+/// 发送菜单的锚点来源（主对话 Composer 或首页输入卡）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendOrigin {
+    /// 沉底的主对话 Composer。
+    Main,
+    /// 新建对话页的居中输入卡。
+    Home,
+}
+
+/// 长按菜单里选中的动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendMenuChoice {
+    /// 立即发送：空闲时派发，运行中按既有规则插话。
+    SendNow,
+    /// 排队：即使会话空闲也进入队列。
+    Queue,
+    /// 关闭菜单，不发送。
+    Cancel,
+}
+
+/// 长按状态机的阶段。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum HoldPhase {
+    /// 没有按下，也没有菜单。
+    #[default]
+    Idle,
+    /// 已按下，等待 450ms 阈值。
+    Pressing,
+    /// 已达到阈值，菜单打开。
+    MenuOpen,
+}
+
+/// 松手后的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HoldRelease {
+    /// 本来就没按住。
+    Idle,
+    /// 阈值前松手：按普通点击处理（立即发送，保持既有行为）。
+    Click,
+    /// 菜单已打开：这次松手不得触发发送。
+    Suppress,
+}
+
+/// 发送键长按状态机：阈值、松手与菜单选择都是纯迁移。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct HoldState {
+    phase: HoldPhase,
+}
+
+impl HoldState {
+    #[cfg(test)]
+    pub(super) fn phase(&self) -> HoldPhase {
+        self.phase
+    }
+
+    pub(super) fn is_pressing(&self) -> bool {
+        self.phase == HoldPhase::Pressing
+    }
+
+    pub(super) fn is_menu_open(&self) -> bool {
+        self.phase == HoldPhase::MenuOpen
+    }
+
+    /// 按下发送键：开始计时。
+    pub(super) fn press(&mut self) {
+        self.phase = HoldPhase::Pressing;
+    }
+
+    /// 计时器到点：只有仍在按住且时长达到阈值才打开菜单。
+    pub(super) fn tick(&mut self, held: Duration) -> bool {
+        if self.phase == HoldPhase::Pressing && held >= HOLD_MS {
+            self.phase = HoldPhase::MenuOpen;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 松手：阈值前是普通点击；菜单打开时吞掉这次点击；菜单保持打开等用户选择。
+    pub(super) fn release(&mut self) -> HoldRelease {
+        match self.phase {
+            HoldPhase::Pressing => {
+                self.phase = HoldPhase::Idle;
+                HoldRelease::Click
+            }
+            HoldPhase::MenuOpen => HoldRelease::Suppress,
+            HoldPhase::Idle => HoldRelease::Idle,
+        }
+    }
+
+    /// 指针在阈值前离开 / 拖出按钮：取消本次长按，不算点击。
+    pub(super) fn cancel_press(&mut self) {
+        if self.phase == HoldPhase::Pressing {
+            self.phase = HoldPhase::Idle;
+        }
+    }
+
+    /// Esc / 切会话：彻底关掉菜单与计时。
+    pub(super) fn cancel(&mut self) {
+        self.phase = HoldPhase::Idle;
+    }
+
+    /// 选择菜单项：只有菜单打开时有效，选完回到空闲。
+    pub(super) fn choose(&mut self, choice: SendMenuChoice) -> Option<SendMenuChoice> {
+        if self.phase == HoldPhase::MenuOpen {
+            self.phase = HoldPhase::Idle;
+            Some(choice)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::workbench::chat::AssistantBlock;
+
+    fn user(text: &str) -> Block {
+        Block::User {
+            text: text.to_string(),
+            message_id: None,
+        }
+    }
+
+    fn assistant(text: &str) -> Block {
+        Block::Assistant(AssistantBlock {
+            text: text.to_string(),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+            message_id: None,
+        })
+    }
+
+    #[test]
+    fn first_line_keeps_the_full_first_non_empty_line() {
+        assert_eq!(first_line("  第一行完整内容  \n第二行"), "第一行完整内容");
+        assert_eq!(first_line("\n\n  \n第二段才非空"), "第二段才非空");
+        assert_eq!(first_line("   "), "");
+    }
+
+    #[test]
+    fn markdown_headings_skip_code_fences_and_keep_levels() {
+        let text = "# 总览\n正文\n```rust\n## 不是标题\n```\n### 细节 #\n#tag 不算\n##  \n~~~\n# 也不是\n~~~\n## 收尾";
+        let headings = markdown_headings(text);
+        assert_eq!(
+            headings,
+            vec![
+                (1, "总览".to_string()),
+                (3, "细节".to_string()),
+                (2, "收尾".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn build_outline_mixes_prompts_and_assistant_headings_without_tools() {
+        let blocks = vec![
+            Block::Tool {
+                view: melody_engine::ToolCallView::default(),
+                expanded: false,
+            },
+            user("第一条提示\n里面还有第二行"),
+            Block::Notice {
+                text: "引擎提示".to_string(),
+            },
+            assistant("## 方案\n说明\n### 步骤\n1. 做\n"),
+            Block::Delegation {
+                id: "d1".to_string(),
+            },
+        ];
+        let outline = build_outline(&blocks);
+        assert_eq!(outline.total, 3);
+        assert_eq!(outline.entries.len(), 3);
+        assert!(!outline.is_truncated());
+        assert_eq!(outline.entries[0].kind, OutlineKind::Prompt);
+        assert_eq!(outline.entries[0].block, 1);
+        assert_eq!(outline.entries[0].label, "第一条提示");
+        assert_eq!(outline.entries[1].kind, OutlineKind::Heading);
+        assert_eq!(outline.entries[1].block, 3);
+        assert_eq!(outline.entries[1].level, 2);
+        assert_eq!(outline.entries[1].label, "方案");
+        assert_eq!(outline.entries[2].level, 3);
+    }
+
+    #[test]
+    fn assistant_without_headings_falls_back_to_first_key_block() {
+        let outline = build_outline(&[
+            user("问"),
+            assistant("```\ncode\n```\n\n> - 关键结论在这里\n后续说明"),
+        ]);
+        assert_eq!(outline.entries.len(), 2);
+        let key = &outline.entries[1];
+        assert_eq!(key.kind, OutlineKind::KeyBlock);
+        assert_eq!(key.level, 0);
+        assert_eq!(key.block, 1);
+        assert_eq!(key.label, "关键结论在这里");
+    }
+
+    #[test]
+    fn empty_conversation_and_non_message_blocks_hide_the_outline() {
+        assert!(build_outline(&[]).is_empty());
+        let outline = build_outline(&[Block::Notice {
+            text: "提示".to_string(),
+        }]);
+        assert!(outline.is_empty());
+        assert_eq!(outline.total, 0);
+        assert_eq!(outline.count_label(), "0");
+        assert_eq!(outline.truncation_note(), None);
+        // 纯代码 / 空正文不造条目。
+        assert!(build_outline(&[assistant("```\nlet x = 1;\n```")]).is_empty());
+    }
+
+    #[test]
+    fn outline_caps_entries_and_reports_the_honest_total() {
+        let blocks: Vec<Block> = (0..MAX_OUTLINE_ENTRIES + 5)
+            .map(|i| user(&format!("提示 {i}")))
+            .collect();
+        let outline = build_outline(&blocks);
+        assert_eq!(outline.entries.len(), MAX_OUTLINE_ENTRIES);
+        assert_eq!(outline.total, MAX_OUTLINE_ENTRIES + 5);
+        assert!(outline.is_truncated());
+        assert_eq!(
+            outline.count_label(),
+            format!("{MAX_OUTLINE_ENTRIES}/{}", MAX_OUTLINE_ENTRIES + 5)
+        );
+        assert_eq!(
+            outline.truncation_note().as_deref(),
+            Some(
+                format!(
+                    "仅显示前 {MAX_OUTLINE_ENTRIES} 项 · 共 {} 项",
+                    MAX_OUTLINE_ENTRIES + 5
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            outline.entries[0].label, "提示 0",
+            "截断保留最早的条目，顺序不变"
+        );
+    }
+
+    #[test]
+    fn active_entry_picks_the_last_block_past_the_reading_line() {
+        let tops = [(0usize, 10.0f32), (1, 120.0), (2, 300.0)];
+        assert_eq!(active_entry(&tops, 72.0, false), Some(0));
+        assert_eq!(active_entry(&tops, 150.0, false), Some(1));
+        assert_eq!(active_entry(&tops, 999.0, false), Some(2));
+        // 贴底时激活最后一项，即使其顶部还在阅读线下方。
+        assert_eq!(active_entry(&tops, 20.0, true), Some(2));
+        assert_eq!(active_entry(&[], 72.0, false), None);
+        // 同一助手块的多个标题共享顶部：激活该块首个条目。
+        let same_block = [(0usize, 10.0f32), (2, 200.0), (2, 200.0), (2, 200.0)];
+        assert_eq!(active_entry(&same_block, 500.0, false), Some(1));
+    }
+
+    #[test]
+    fn hold_state_machine_covers_threshold_release_and_selection() {
+        let mut hold = HoldState::default();
+        assert_eq!(hold.phase(), HoldPhase::Idle);
+
+        // 阈值前松手就是普通点击。
+        hold.press();
+        assert_eq!(hold.phase(), HoldPhase::Pressing);
+        assert!(!hold.tick(HOLD_MS - Duration::from_millis(1)));
+        assert!(!hold.is_menu_open());
+        assert_eq!(hold.release(), HoldRelease::Click);
+        assert_eq!(hold.phase(), HoldPhase::Idle);
+        assert_eq!(hold.release(), HoldRelease::Idle);
+
+        // 达到 450ms 才打开菜单；松手吞掉点击且菜单保持打开。
+        hold.press();
+        assert!(hold.tick(HOLD_MS));
+        assert!(hold.is_menu_open());
+        assert!(!hold.tick(HOLD_MS));
+        assert_eq!(hold.release(), HoldRelease::Suppress);
+        assert!(hold.is_menu_open(), "松手不关菜单，等用户选择");
+        assert_eq!(
+            hold.choose(SendMenuChoice::Queue),
+            Some(SendMenuChoice::Queue)
+        );
+        assert_eq!(hold.phase(), HoldPhase::Idle);
+        assert_eq!(hold.choose(SendMenuChoice::SendNow), None);
+
+        // 再次打开后选立即发送 / 取消同样回到空闲。
+        hold.press();
+        assert!(hold.tick(HOLD_MS));
+        assert_eq!(
+            hold.choose(SendMenuChoice::SendNow),
+            Some(SendMenuChoice::SendNow)
+        );
+        assert_eq!(hold.phase(), HoldPhase::Idle);
+        hold.press();
+        assert!(hold.tick(HOLD_MS));
+        assert_eq!(
+            hold.choose(SendMenuChoice::Cancel),
+            Some(SendMenuChoice::Cancel)
+        );
+        assert_eq!(hold.phase(), HoldPhase::Idle);
+
+        // 阈值前拖出 / 取消不算点击；Esc 彻底关菜单。
+        hold.press();
+        hold.cancel_press();
+        assert_eq!(hold.phase(), HoldPhase::Idle);
+        assert_eq!(hold.release(), HoldRelease::Idle);
+        hold.press();
+        assert!(hold.tick(HOLD_MS));
+        hold.cancel();
+        assert_eq!(hold.phase(), HoldPhase::Idle);
+        assert!(!hold.is_menu_open());
+    }
+}
