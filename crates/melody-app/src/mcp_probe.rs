@@ -2764,6 +2764,11 @@ cat >/dev/null
             while handled < 3 && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // macOS 上 listener 的非阻塞标志会被 accept 出的 stream 继承，
+                        // 必须先切回阻塞模式，否则 read 立刻返回 WouldBlock 被当成 EOF。
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
                         let mut buffer = Vec::new();
@@ -2800,7 +2805,12 @@ cat >/dev/null
                                 }
                             }
                         }
-                        let (end, sep) = header_end.unwrap();
+                        let Some((end, sep)) = header_end else {
+                            continue;
+                        };
+                        if buffer.len() < end + sep + content_length {
+                            continue;
+                        }
                         let head = String::from_utf8_lossy(&buffer[..end]).to_string();
                         if head.to_ascii_lowercase().contains("mcp-session-id: sess-1") {
                             saw_session_header = true;
