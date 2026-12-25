@@ -87,6 +87,7 @@ pub fn build_app_menus() -> Vec<Menu> {
             MenuItem::separator(),
             item("切换侧边栏", A::ToggleSidebar),
             item("命令面板…", A::OpenCommandPalette),
+            item("搜索消息…", A::OpenSearch),
             MenuItem::separator(),
             item("后退", A::NavigateBack),
             item("前进", A::NavigateForward),
@@ -159,6 +160,7 @@ mod tests {
             "关闭窗口",
             "切换侧边栏",
             "命令面板…",
+            "搜索消息…",
             "切换深浅色",
         ] {
             assert!(

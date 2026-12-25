@@ -24,6 +24,7 @@ gpui_kit::actions!(
     melody,
     [
         OpenCommandPalette,
+        OpenSearch,
         OpenSettings,
         NavigateBack,
         NavigateForward,
@@ -105,6 +106,8 @@ impl ShortcutGroup {
 pub enum ShortcutAction {
     /// 打开全局命令面板（N1 声明绑定，N2 挂载弹窗）。
     OpenCommandPalette,
+    /// 打开全局消息搜索弹窗。
+    OpenSearch,
     /// 打开「设置」。
     OpenSettings,
     /// 导航后退。
@@ -142,6 +145,7 @@ impl ShortcutAction {
     pub fn boxed(self) -> Box<dyn Action> {
         match self {
             Self::OpenCommandPalette => Box::new(OpenCommandPalette),
+            Self::OpenSearch => Box::new(OpenSearch),
             Self::OpenSettings => Box::new(OpenSettings),
             Self::NavigateBack => Box::new(NavigateBack),
             Self::NavigateForward => Box::new(NavigateForward),
@@ -164,6 +168,7 @@ impl ShortcutAction {
     fn binding(self, keystroke: &'static str) -> KeyBinding {
         match self {
             Self::OpenCommandPalette => KeyBinding::new(keystroke, OpenCommandPalette, None),
+            Self::OpenSearch => KeyBinding::new(keystroke, OpenSearch, None),
             Self::OpenSettings => KeyBinding::new(keystroke, OpenSettings, None),
             Self::NavigateBack => KeyBinding::new(keystroke, NavigateBack, None),
             Self::NavigateForward => KeyBinding::new(keystroke, NavigateForward, None),
@@ -278,7 +283,7 @@ impl ShortcutSpec {
 /// 全局快捷键静态表——**唯一真源**。
 ///
 /// 顺序 = 设置页顺序：先分组（[`ShortcutGroup::ALL`]），组内保持本表顺序。
-pub static SHORTCUT_SPECS: [ShortcutSpec; 16] = [
+pub static SHORTCUT_SPECS: [ShortcutSpec; 17] = [
     ShortcutSpec {
         id: "open-command-palette",
         group: ShortcutGroup::Efficiency,
@@ -287,6 +292,15 @@ pub static SHORTCUT_SPECS: [ShortcutSpec; 16] = [
         mac_keystroke: Some("cmd-k"),
         other_keystroke: Some("ctrl-k"),
         action: ShortcutAction::OpenCommandPalette,
+    },
+    ShortcutSpec {
+        id: "open-message-search",
+        group: ShortcutGroup::Efficiency,
+        title: "搜索消息",
+        description: "在所有会话的消息正文中全文检索",
+        mac_keystroke: Some("cmd-shift-f"),
+        other_keystroke: Some("ctrl-shift-f"),
+        action: ShortcutAction::OpenSearch,
     },
     ShortcutSpec {
         id: "open-workbench",
@@ -746,9 +760,9 @@ mod tests {
         }
 
         assert_eq!(mac.len(), other.len(), "两个平台的绑定数量必须一致");
-        // 12 条带键位，只有「关于」「检查更新」是纯菜单项。
+        // 15 条带键位，只有「关于」「检查更新」是纯菜单项。
         let with_shortcut = SHORTCUT_SPECS.iter().filter(|s| !s.is_menu_only()).count();
-        assert_eq!(with_shortcut, 14);
+        assert_eq!(with_shortcut, 15);
         assert_eq!(mac.len(), with_shortcut);
     }
 
@@ -840,17 +854,21 @@ mod tests {
             shift_theme,
             BTreeSet::from([
                 "new-workbench-session",
+                "open-message-search",
                 "open-workbench",
                 "toggle-theme-mode"
             ])
         );
         // `cmd` 命中所有带键位的条目。
-        assert_eq!(filter_shortcuts("cmd").len(), 14);
+        assert_eq!(filter_shortcuts("cmd").len(), 15);
         // 键帽符号也能搜。
-        assert_eq!(filter_shortcuts("⌘").len(), 14);
+        assert_eq!(filter_shortcuts("⌘").len(), 15);
         assert!(filter_shortcuts("⇧")
             .iter()
             .any(|spec| spec.id == "toggle-theme-mode"));
+        assert!(filter_shortcuts("⌘⇧F")
+            .iter()
+            .any(|spec| spec.id == "open-message-search"));
 
         // 单个按键字符。
         assert!(filter_shortcuts("[")

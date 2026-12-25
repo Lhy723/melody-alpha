@@ -57,11 +57,12 @@ use crate::plugins::hub::PluginHubView;
 use crate::plugins::pages::{
     page_sidebar_width, PluginCenter, PluginPageView, PluginSidebarView, PluginSummary,
 };
+use crate::search_dialog::{MessageHit, SearchDialog, SearchDismissed, SearchOpenHandler};
 use crate::settings::settings_view::SettingsView;
 use crate::settings::{SettingsEntry, SidebarWidthHandler};
 use crate::shortcuts::{
-    NavigateBack, NavigateForward, NewWorkbenchSession, OpenCommandPalette, OpenWorkbench,
-    SaveWorkbenchFile, ToggleSidebar, ToggleThemeMode, ToggleWorkbenchContextPanel,
+    NavigateBack, NavigateForward, NewWorkbenchSession, OpenCommandPalette, OpenSearch,
+    OpenWorkbench, SaveWorkbenchFile, ToggleSidebar, ToggleThemeMode, ToggleWorkbenchContextPanel,
     ToggleWorkbenchSplit, ToggleWorkbenchTerminal,
 };
 use crate::theme_bridge::ShellPalette;
@@ -530,6 +531,8 @@ pub struct ShellView {
     last_sidebar_plugin: Option<String>,
     /// 全局命令面板（`⌘K`）；只在可见时挂到壳层最上层的覆盖层里。
     command_palette: Entity<CommandPalette>,
+    /// 全局消息搜索弹窗（`⌘⇧F`）；关闭渐出期间保持挂载到动画播完。
+    search_dialog: Entity<SearchDialog>,
     /// Icon Rail 的 `...` 插件管理菜单是否展开。
     rail_menu_open: bool,
     /// `...` 菜单的双向显隐动效状态机（渐出播完才卸载）。
@@ -828,6 +831,28 @@ impl ShellView {
             })
         };
 
+        // 全局消息搜索弹窗：检索与展示在弹窗内完成，打开命中后交回壳层
+        // 解析所属工作区并跳进对应会话（与总览看板「继续」同一条路径）。
+        let search_target = cx.weak_entity();
+        let on_search_open: SearchOpenHandler = {
+            let target = search_target.clone();
+            Rc::new(move |hit: MessageHit, window, cx| {
+                let _ = target.update(cx, |shell, cx| shell.open_search_hit(hit, window, cx));
+            })
+        };
+        let on_search_dismissed: SearchDismissed = Rc::new(move |window, cx| {
+            let _ = search_target.update(cx, |shell, cx| {
+                let focus_handle = shell.focus_handle.clone();
+                window.focus(&focus_handle, cx);
+            });
+        });
+        let search_dialog = {
+            let app_state = app_state.clone();
+            cx.new(|cx| {
+                SearchDialog::new(app_state, on_search_open, on_search_dismissed, window, cx)
+            })
+        };
+
         let plugin_observation = cx.observe(&plugin_center, |this, _, cx| {
             this.sync_plugin_pages(cx);
             cx.notify();
@@ -854,6 +879,7 @@ impl ShellView {
             plugin_sidebars: HashMap::new(),
             last_sidebar_plugin: None,
             command_palette,
+            search_dialog,
             rail_menu_open: false,
             rail_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
             rail_menu_hover: None,
@@ -2239,6 +2265,11 @@ impl ShellView {
 
     /// 呼出 / 收起命令面板，并在收起时把键盘焦点还给壳层。
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = !self.command_palette.read(cx).is_visible();
+        if opening && self.search_dialog.read(cx).is_visible() {
+            // 两个覆盖层不同时叠在一起：打开命令面板前先收起搜索弹窗。
+            self.search_dialog.update(cx, |dialog, cx| dialog.close(cx));
+        }
         self.command_palette
             .update(cx, |palette, cx| palette.toggle(window, cx));
 
@@ -2247,6 +2278,61 @@ impl ShellView {
             // 分发目标（`track_focus` 在壳层根容器上）。
             window.focus(&self.focus_handle, cx);
         }
+    }
+
+    /// `⌘⇧F` / 菜单栏「视图 → 搜索消息…」：呼出或收起全局消息搜索弹窗。
+    fn on_open_search_action(
+        &mut self,
+        _: &OpenSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_search_dialog(window, cx);
+    }
+
+    /// 呼出 / 收起消息搜索弹窗。
+    fn toggle_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opening = !self.search_dialog.read(cx).is_visible();
+        if opening && self.command_palette.read(cx).is_visible() {
+            // 命令面板让位给搜索弹窗，避免两层模态同时接收键盘输入。
+            self.command_palette
+                .update(cx, |palette, cx| palette.close(cx));
+        }
+        self.search_dialog
+            .update(cx, |dialog, cx| dialog.toggle(window, cx));
+        if !self.search_dialog.read(cx).is_visible() {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// 打开搜索弹窗里的命中：解析所属工作区后切到工作台并选中该会话。
+    ///
+    /// 命中只带 `session_id`，工作区归属从工作台数据库真实读取（不猜、不
+    /// 缓存）；会话已被删除时如实记日志并保持当前页面。
+    fn open_search_hit(&mut self, hit: MessageHit, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        let config_root = self.app_state.read(cx).config_root();
+        let path = config_root.join("workbench").join("workbench.db");
+        let session = if path.exists() {
+            agents_db::Db::open(&path).ok().and_then(|db| {
+                agents_db::SessionRepo::new(db)
+                    .get(&hit.session_id)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let Some(session) = session else {
+            tracing::warn!(
+                session_id = %hit.session_id,
+                "搜索结果对应的会话已不存在，无法打开"
+            );
+            return;
+        };
+        self.resume_board_session(session.workspace_id, session.id, cx);
+        cx.notify();
     }
 
     /// 记录命令面板最近执行的命令，并走 `AppState` 的常规防抖落盘。
@@ -2312,6 +2398,13 @@ impl ShellView {
                 self.navigate_to(ShellRoute::Workbench, cx);
                 self.workbench_view
                     .update(cx, |view, cx| view.new_session_in_active_workspace(cx));
+            }
+            CommandId::OpenSearchMessages => {
+                self.command_palette
+                    .update(cx, |palette, cx| palette.close(cx));
+                self.search_dialog
+                    .update(cx, |dialog, cx| dialog.open(window, cx));
+                cx.notify();
             }
             CommandId::OpenOverview => self.navigate_to(ShellRoute::Overview, cx),
             CommandId::OpenArtifacts => self.navigate_to(ShellRoute::Artifacts, cx),
@@ -3040,6 +3133,13 @@ impl Render for ShellView {
             .read(cx)
             .is_visible()
             .then(|| self.command_palette.clone());
+        // 消息搜索弹窗：打开中或关闭渐出尚未播完时保持挂载，渐出完成后
+        // 弹窗自己渲染空节点，不再请求动画帧。
+        let search_dialog = {
+            let dialog = self.search_dialog.read(cx);
+            (dialog.is_visible() || dialog.is_mounted(Instant::now()))
+                .then(|| self.search_dialog.clone())
+        };
 
         div()
             .id("melody-shell-root")
@@ -3049,6 +3149,7 @@ impl Render for ShellView {
             .bg(palette.chrome_bg())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_command_palette_action))
+            .on_action(cx.listener(Self::on_open_search_action))
             .on_action(cx.listener(Self::on_navigate_back_action))
             .on_action(cx.listener(Self::on_navigate_forward_action))
             .on_action(cx.listener(Self::on_toggle_theme_mode_action))
@@ -3108,6 +3209,7 @@ impl Render for ShellView {
             })
             .when_some(rail_menu_layer, |this, layer| this.child(layer))
             .when_some(command_palette, |this, palette| this.child(palette))
+            .when_some(search_dialog, |this, dialog| this.child(dialog))
     }
 }
 
@@ -4273,6 +4375,115 @@ mod tests {
         assert!(!shell.read_with(cx, |shell, _| shell.workbench_split.is_open()));
         assert!(shell.read_with(cx, |shell, _| shell.workbench_secondary.is_none()));
         assert!(!app_state.read_with(cx, |state, _| state.workbench().split_open));
+    }
+
+    #[gpui_kit::test]
+    fn message_search_shortcut_filters_and_opens_session(cx: &mut TestAppContext) {
+        use agents_db::{
+            Db, Message, MessageRepo, MessageRole, Session, SessionRepo, Workspace, WorkspaceRepo,
+        };
+        use melody_core::{AppConfig, ConfigStore};
+
+        use super::ShellView;
+        use crate::app_state::AppState;
+        use crate::command_palette::CommandId;
+        use crate::search_dialog::{hit_count, SearchStatus};
+        use crate::shortcuts::{register_key_bindings, SHORTCUT_SPECS};
+
+        cx.update(gpui_kit::init);
+        cx.update(register_key_bindings);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config_root = dir.path().join("config");
+        let db_path = config_root.join("workbench").join("workbench.db");
+        let db = Db::open(&db_path).expect("打开工作台数据库");
+        db.migrate().expect("迁移工作台数据库");
+        let workspace = Workspace::new("搜索测试", "/tmp/search-test");
+        WorkspaceRepo::new(db.clone())
+            .insert(&workspace)
+            .expect("插入工作区");
+        let session = Session::new(&workspace.id, "claude-code", "苹果派会话");
+        let session_id = session.id.clone();
+        SessionRepo::new(db.clone())
+            .insert(&session)
+            .expect("插入会话");
+        MessageRepo::new(db)
+            .insert(&Message::new(
+                session_id.clone(),
+                MessageRole::User,
+                "请帮我写下 apple pie 的做法",
+            ))
+            .expect("插入消息");
+
+        let mut config = AppConfig::default();
+        config.appearance.reduce_motion = true;
+        let store = ConfigStore::new(&config_root);
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, config)));
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| ShellView::new(app_state.clone(), window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!shell.read_with(cx, |shell, cx| {
+            shell.search_dialog.read(cx).is_visible()
+        }));
+
+        let keystroke = SHORTCUT_SPECS
+            .iter()
+            .find(|spec| spec.id == "open-message-search")
+            .and_then(|spec| spec.keystroke())
+            .expect("快捷键表应包含搜索消息");
+        cx.simulate_keystrokes(keystroke);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            shell.read_with(cx, |shell, cx| shell.search_dialog.read(cx).is_visible()),
+            "Cmd/Ctrl+Shift+F 应打开消息搜索弹窗"
+        );
+        assert!(cx.debug_bounds("search-dialog-panel").is_some());
+
+        cx.simulate_input("apple pie");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(
+                crate::search_dialog::SEARCH_DEBOUNCE_MS + 20,
+            ));
+        cx.run_until_parked();
+        let (status, hits) = shell.read_with(cx, |shell, cx| {
+            let dialog = shell.search_dialog.read(cx);
+            (dialog.status().clone(), hit_count(dialog.groups()))
+        });
+        assert!(matches!(status, SearchStatus::Results));
+        assert_eq!(hits, 1);
+
+        // 回车打开命中：切到工作台并选中命中消息所属会话。
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!shell.read_with(cx, |shell, cx| {
+            shell.search_dialog.read(cx).is_visible()
+        }));
+        assert_eq!(
+            app_state.read_with(cx, |state, _| state.workbench().active_session_id.clone()),
+            Some(session_id)
+        );
+
+        // 命令面板「搜索消息」命令也能打开弹窗，Esc 关闭。
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.run_command(CommandId::OpenSearchMessages, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(shell.read_with(cx, |shell, cx| shell.search_dialog.read(cx).is_visible()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!shell.read_with(cx, |shell, cx| {
+            shell.search_dialog.read(cx).is_visible()
+        }));
     }
 
     #[gpui_kit::test]
