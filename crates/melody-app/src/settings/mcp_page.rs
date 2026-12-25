@@ -774,7 +774,7 @@ impl McpPage {
                 } else {
                     "测试连接"
                 })
-                .tooltip("启动服务器并请求 initialize 与 tools/list")
+                .tooltip("测试连接：stdio 启动服务器，http / SSE 连接远程地址并请求 initialize 与 tools/list")
                 .small()
                 .disabled(running)
                 .on_click(move |_, _, cx| {
@@ -882,7 +882,7 @@ impl McpPage {
         card.into_any_element()
     }
 
-    /// 渲染单个服务器的探测状态：运行中 / 成功（含工具列表）/ 不支持 / 失败。
+    /// 渲染单个服务器的探测状态：运行中 / 成功（含工具列表）/ 失败。
     fn render_probe_state(
         &self,
         id: &str,
@@ -895,7 +895,6 @@ impl McpPage {
         let border = theme.border;
         let success = theme.success;
         let danger = theme.danger;
-        let warning = theme.warning;
 
         match state {
             McpProbeState::Running => {
@@ -908,7 +907,7 @@ impl McpPage {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("测试中…正在启动服务器并请求 tools/list"),
+                            .child("测试中…正在连接服务器并请求 tools/list"),
                     );
                 animated_fade(
                     transition_id("mcp-probe", &format!("{id}:running"), 0),
@@ -930,7 +929,6 @@ impl McpPage {
                         success,
                         format!("{} · 耗时 {} ms", report.status_text(), report.elapsed_ms),
                     ),
-                    ProbeStatus::Unsupported => (warning, report.status_text()),
                     ProbeStatus::Failed => (
                         danger,
                         format!("{} · 耗时 {} ms", report.status_text(), report.elapsed_ms),
@@ -1135,6 +1133,12 @@ impl McpPage {
                         .child(div().text_xs().text_color(muted).child("远程地址"))
                         .child(Input::new(&editor.url).small()),
                 );
+                if editor.transport == McpServerTransport::Sse {
+                    content = content.child(hint_line(
+                        "旧版 HTTP+SSE：测试连接会先打开 SSE 事件流等待 endpoint 事件，再通过 POST 发送 initialize 与 tools/list",
+                        muted,
+                    ));
+                }
             }
         }
 
@@ -1243,12 +1247,9 @@ impl Render for McpPage {
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("支持本地 stdio 与远程 http / SSE；改动保存后对新会话生效"),
-                )
+                .child(div().text_xs().text_color(muted).child(
+                    "支持本地 stdio 与远程 http / SSE，均可测试连接；改动保存后对新会话生效",
+                ))
                 .child(new_button)
                 .into_any_element(),
         ];
@@ -1303,7 +1304,6 @@ fn editor_probe_key(id: &str) -> String {
 fn probe_status_key(report: &ProbeReport) -> &'static str {
     match report.status {
         ProbeStatus::Connected => "connected",
-        ProbeStatus::Unsupported => "unsupported",
         ProbeStatus::Failed => "failed",
     }
 }
