@@ -42,6 +42,12 @@ const RESULTS_MAX_HEIGHT: Pixels = px(340.);
 const ROW_HEIGHT: Pixels = px(44.);
 /// 遮罩不透明度（半透明暗色）。
 const SCRIM_OPACITY: f32 = 0.3;
+/// 「切换分屏」副标题：带上当前平台的分屏快捷键提示。
+const SPLIT_SUBTITLE: &str = if cfg!(target_os = "macos") {
+    "展开 / 收起工作台双栏分屏（⌘\\）"
+} else {
+    "展开 / 收起工作台双栏分屏（Ctrl+\\）"
+};
 
 /// 命令分类；顺序即 [`COMMANDS`] 的分组顺序与设置页展示顺序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -135,6 +141,8 @@ pub enum CommandId {
     ToggleWorkbenchTerminal,
     /// 开关工作台右侧上下文面板。
     ToggleWorkbenchContextPanel,
+    /// 展开 / 收起工作台双栏分屏。
+    ToggleWorkbenchSplit,
     /// 打开独立的一级「插件中心」（已安装插件管理 + 插件市场）。
     OpenPluginHub,
     /// 打开某个插件的 Icon Rail 页面。
@@ -194,6 +202,7 @@ impl CommandId {
             Self::OpenBot => "open-bot".to_string(),
             Self::ToggleWorkbenchTerminal => "toggle-workbench-terminal".to_string(),
             Self::ToggleWorkbenchContextPanel => "toggle-workbench-context-panel".to_string(),
+            Self::ToggleWorkbenchSplit => "toggle-workbench-split".to_string(),
             Self::OpenPluginHub => "open-plugin-hub".to_string(),
             Self::OpenPluginPage(id) => format!("open-plugin-page:{id}"),
             Self::OpenPluginSettings { id, .. } => format!("open-plugin-settings:{id}"),
@@ -252,7 +261,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 31] = [
+pub static COMMANDS: [CommandItem; 32] = [
     CommandItem {
         id: CommandId::OpenWorkbench,
         title: Cow::Borrowed("工作台"),
@@ -517,6 +526,23 @@ pub static COMMANDS: [CommandItem; 31] = [
             "面板",
         ],
         shortcut: Some("toggle-workbench-context-panel"),
+    },
+    CommandItem {
+        id: CommandId::ToggleWorkbenchSplit,
+        title: Cow::Borrowed("切换分屏"),
+        subtitle: Cow::Borrowed(SPLIT_SUBTITLE),
+        category: CommandCategory::AppearanceAndView,
+        keywords: &[
+            "workbench",
+            "split",
+            "pane",
+            "双栏",
+            "分屏",
+            "窗格",
+            "工作台",
+            "切换",
+        ],
+        shortcut: None,
     },
     CommandItem {
         id: CommandId::ToggleSidebar,
@@ -1397,6 +1423,8 @@ mod tests {
             CommandId::OpenUsage,
             CommandId::OpenBot,
             CommandId::ToggleWorkbenchTerminal,
+            CommandId::ToggleWorkbenchContextPanel,
+            CommandId::ToggleWorkbenchSplit,
             CommandId::ToggleSidebar,
             CommandId::ThemeLight,
             CommandId::ThemeDark,
@@ -1409,7 +1437,7 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 31);
+        assert_eq!(COMMANDS.len(), 32);
     }
 
     #[test]
@@ -1945,25 +1973,26 @@ mod tests {
 
     #[test]
     fn empty_query_omits_category_headers_fully_covered_by_recent() {
-        let appearance_ids: Vec<String> = COMMANDS
+        let tools_ids: Vec<String> = COMMANDS
             .iter()
-            .filter(|command| command.category == CommandCategory::AppearanceAndView)
+            .filter(|command| command.category == CommandCategory::ToolsAndSystem)
             .map(|command| command.id.storage_key())
             .collect();
-        assert_eq!(appearance_ids.len(), COMMAND_PALETTE_RECENT_MAX);
+        assert!(!tools_ids.is_empty());
+        assert!(tools_ids.len() <= COMMAND_PALETTE_RECENT_MAX);
 
-        let rows = build_rows("", &appearance_ids, &COMMANDS);
+        let rows = build_rows("", &tools_ids, &COMMANDS);
         assert!(matches!(rows.first(), Some(PaletteRow::RecentHeader)));
         assert!(!rows.iter().any(|row| matches!(
             row,
-            PaletteRow::CategoryHeader(CommandCategory::AppearanceAndView)
+            PaletteRow::CategoryHeader(CommandCategory::ToolsAndSystem)
         )));
         assert!(rows
             .iter()
             .any(|row| matches!(row, PaletteRow::CategoryHeader(CommandCategory::Navigation))));
         assert!(rows.iter().any(|row| matches!(
             row,
-            PaletteRow::CategoryHeader(CommandCategory::ToolsAndSystem)
+            PaletteRow::CategoryHeader(CommandCategory::AppearanceAndView)
         )));
         assert_eq!(row_command_count(&rows), COMMANDS.len());
     }

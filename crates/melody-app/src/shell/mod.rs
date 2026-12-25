@@ -12,7 +12,7 @@ pub mod pages;
 pub mod rail_menu;
 mod routines_scheduler;
 pub mod sidebar;
-mod split_pane;
+pub(crate) mod split_pane;
 pub mod titlebar;
 pub mod window_controls;
 pub mod workbench;
@@ -82,9 +82,13 @@ use pages::{
 use sidebar::{
     PluginSidebar, SidebarAction, SidebarMode, SidebarView, WorkbenchNav, WorkbenchSidebarData,
 };
-use split_pane::{SplitDividerDragHandle, SplitPaneState, SplitToggleHandler};
+use split_pane::{
+    SplitDividerDragHandle, SplitPaneState, SplitToggleHandler, SPLIT_TOGGLE_KEYSTROKE,
+};
 use workbench::{WorkbenchSidebar, WorkbenchView};
 use workspace_shell::WorkspaceShell;
+
+gpui_kit::actions!(melody, [ToggleWorkbenchSplit]);
 
 /// 通用点击回调。
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -833,6 +837,7 @@ impl ShellView {
             cx.notify();
         });
 
+        let (initial_split_open, initial_split_ratio) = app_state.read(cx).workbench().split();
         let mut shell = Self {
             app_state,
             route: start_route.clone(),
@@ -842,7 +847,7 @@ impl ShellView {
             settings_view,
             plugin_hub_view,
             workbench_view,
-            workbench_split: SplitPaneState::new(),
+            workbench_split: SplitPaneState::restore(initial_split_open, initial_split_ratio),
             workbench_secondary: None,
             split_extent: Rc::new(Cell::new(0.0)),
             workbench_sidebar,
@@ -907,6 +912,18 @@ impl ShellView {
         shell.workbench_view.update(cx, |view, _| {
             view.set_split_toggle(split_toggle);
         });
+        cx.bind_keys([KeyBinding::new(
+            SPLIT_TOGGLE_KEYSTROKE,
+            ToggleWorkbenchSplit,
+            None,
+        )]);
+        if initial_split_open {
+            shell.ensure_workbench_secondary(window, cx);
+            shell.workbench_view.update(cx, |view, cx| {
+                view.set_split_open(true);
+                cx.notify();
+            });
+        }
         shell.refresh_overview_if_visible(cx);
         shell
     }
@@ -976,30 +993,48 @@ impl ShellView {
         }
     }
 
+    /// 按需创建紧凑次窗格（启动恢复与首次打开分屏共用）。
+    fn ensure_workbench_secondary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench_secondary.is_some() {
+            return;
+        }
+        let app_state = self.app_state.clone();
+        let bridge = self.mcp_bridge.clone();
+        let weak_shell = cx.weak_entity();
+        let split_close: SplitToggleHandler = Rc::new(move |_window, cx| {
+            let _ = weak_shell.update(cx, |shell, cx| shell.close_workbench_split(cx));
+        });
+        let secondary = cx.new(|cx| {
+            let mut view = WorkbenchView::new_compact(app_state, bridge, window, cx);
+            view.set_split_close(split_close);
+            view
+        });
+        self.workbench_secondary = Some(secondary);
+    }
+
+    /// 把当前分屏开关与比例写回 `AppState`（防抖落盘）。
+    fn persist_workbench_split(&mut self, cx: &mut Context<Self>) {
+        let split = self.workbench_split.clone();
+        self.app_state.update(cx, |state, cx| {
+            let mut settings = state.workbench().clone();
+            if split.write_to(&mut settings) {
+                state.set_workbench(settings, cx);
+            }
+        });
+    }
+
     /// 切换工作台双栏分屏：打开时按需创建紧凑次窗格，关闭时释放它。
     fn toggle_workbench_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.workbench_split.toggle() {
             self.close_workbench_split(cx);
             return;
         }
-        if self.workbench_secondary.is_none() {
-            let app_state = self.app_state.clone();
-            let bridge = self.mcp_bridge.clone();
-            let weak_shell = cx.weak_entity();
-            let split_close: SplitToggleHandler = Rc::new(move |_window, cx| {
-                let _ = weak_shell.update(cx, |shell, cx| shell.close_workbench_split(cx));
-            });
-            let secondary = cx.new(|cx| {
-                let mut view = WorkbenchView::new_compact(app_state, bridge, window, cx);
-                view.set_split_close(split_close);
-                view
-            });
-            self.workbench_secondary = Some(secondary);
-        }
+        self.ensure_workbench_secondary(window, cx);
         self.workbench_view.update(cx, |view, cx| {
             view.set_split_open(true);
             cx.notify();
         });
+        self.persist_workbench_split(cx);
         cx.notify();
     }
 
@@ -1011,6 +1046,7 @@ impl ShellView {
             view.set_split_open(false);
             cx.notify();
         });
+        self.persist_workbench_split(cx);
         cx.notify();
     }
 
@@ -1055,6 +1091,7 @@ impl ShellView {
     ) {
         if self.workbench_split.is_dragging() {
             self.workbench_split.end_drag();
+            self.persist_workbench_split(cx);
             cx.notify();
         }
     }
@@ -2162,6 +2199,17 @@ impl ShellView {
             .update(cx, |view, cx| view.toggle_terminal(window, cx));
     }
 
+    /// `⌘\` / `Ctrl+\`：切换工作台双栏分屏。
+    fn on_toggle_workbench_split_action(
+        &mut self,
+        _: &ToggleWorkbenchSplit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to(ShellRoute::Workbench, cx);
+        self.toggle_workbench_split(window, cx);
+    }
+
     /// `⌘⌥B`：开关工作台右侧上下文面板。
     fn on_toggle_workbench_context_panel_action(
         &mut self,
@@ -2288,6 +2336,10 @@ impl ShellView {
                 self.navigate_to(ShellRoute::Workbench, cx);
                 self.workbench_view
                     .update(cx, |view, cx| view.toggle_context_panel(cx));
+            }
+            CommandId::ToggleWorkbenchSplit => {
+                self.navigate_to(ShellRoute::Workbench, cx);
+                self.toggle_workbench_split(window, cx);
             }
             CommandId::OpenPluginHub => self.navigate_to(ShellRoute::PluginHub, cx),
             // 插件页面的入口由插件中心动态产出：停用后命令随 Rail 一起消失。
@@ -3013,6 +3065,7 @@ impl Render for ShellView {
             .on_action(cx.listener(Self::on_new_workbench_session_action))
             .on_action(cx.listener(Self::on_toggle_workbench_terminal_action))
             .on_action(cx.listener(Self::on_toggle_workbench_context_panel_action))
+            .on_action(cx.listener(Self::on_toggle_workbench_split_action))
             .on_action(cx.listener(Self::on_save_workbench_file_action))
             .on_drag_move(cx.listener(Self::drag_sidebar))
             .on_drag_move(cx.listener(Self::drag_split_divider))
@@ -3574,8 +3627,11 @@ pub fn plugin_commands(summaries: &[PluginSummary]) -> Vec<CommandItem> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
     use std::collections::BTreeSet;
 
+    use gpui_kit::{AppContext as _, TestAppContext};
     use melody_core::{
         clamp_sidebar_opacity, AppearanceSettings, SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX,
         SIDEBAR_OPACITY_MIN, THEME_PRESETS,
@@ -4182,6 +4238,102 @@ mod tests {
         assert!(bottom
             .iter()
             .all(|entry| !matches!(entry.route, ShellRoute::Plugin(_))));
+    }
+
+    #[gpui_kit::test]
+    fn palette_command_toggles_split_and_persists(cx: &mut TestAppContext) {
+        use melody_core::{AppConfig, ConfigStore};
+
+        use super::ShellView;
+        use crate::app_state::AppState;
+        use crate::command_palette::CommandId;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let store = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, AppConfig::default())));
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| ShellView::new(app_state.clone(), window, cx));
+        cx.run_until_parked();
+        assert!(!shell.read_with(cx, |shell, _| shell.workbench_split.is_open()));
+        assert!(shell.read_with(cx, |shell, _| shell.workbench_secondary.is_none()));
+
+        // 命令面板「切换分屏」打开分屏：创建次窗格并写入配置。
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.run_command(CommandId::ToggleWorkbenchSplit, window, cx);
+            });
+        });
+        assert!(shell.read_with(cx, |shell, _| shell.workbench_split.is_open()));
+        assert!(shell.read_with(cx, |shell, _| shell.workbench_secondary.is_some()));
+        assert!(app_state.read_with(cx, |state, _| state.workbench().split_open));
+        assert!(
+            (app_state.read_with(cx, |state, _| state.workbench().split_ratio) - 0.5).abs()
+                < f32::EPSILON
+        );
+
+        // 再执行一次关闭分屏：释放次窗格并把开关写回 false（比例保留）。
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.run_command(CommandId::ToggleWorkbenchSplit, window, cx);
+            });
+        });
+        assert!(!shell.read_with(cx, |shell, _| shell.workbench_split.is_open()));
+        assert!(shell.read_with(cx, |shell, _| shell.workbench_secondary.is_none()));
+        assert!(!app_state.read_with(cx, |state, _| state.workbench().split_open));
+    }
+
+    #[gpui_kit::test]
+    fn shell_restores_persisted_split_layout_on_startup(cx: &mut TestAppContext) {
+        use melody_core::{AppConfig, ConfigStore};
+
+        use super::ShellView;
+        use crate::app_state::AppState;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let store = ConfigStore::new(dir.path().join("config"));
+        let mut config = AppConfig::default();
+        config.workbench.set_split(true, 0.63);
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, config)));
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| ShellView::new(app_state.clone(), window, cx));
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |shell, _| shell.workbench_split.is_open()));
+        assert!(
+            (shell.read_with(cx, |shell, _| shell.workbench_split.ratio()) - 0.63).abs() < 1e-5
+        );
+        assert!(
+            shell.read_with(cx, |shell, _| shell.workbench_secondary.is_some()),
+            "启动恢复分屏时次窗格应同时创建"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn split_shortcut_toggles_split(cx: &mut TestAppContext) {
+        use melody_core::{AppConfig, ConfigStore};
+
+        use super::split_pane::SPLIT_TOGGLE_KEYSTROKE;
+        use super::ShellView;
+        use crate::app_state::AppState;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let store = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(store, AppConfig::default())));
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| ShellView::new(app_state.clone(), window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!shell.read_with(cx, |shell, _| shell.workbench_split.is_open()));
+        cx.simulate_keystrokes(SPLIT_TOGGLE_KEYSTROKE);
+        cx.run_until_parked();
+        assert!(
+            shell.read_with(cx, |shell, _| shell.workbench_split.is_open()),
+            "快捷键应切换分屏"
+        );
     }
 
     #[test]
