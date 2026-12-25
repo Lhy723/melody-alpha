@@ -6759,7 +6759,7 @@ fn render_diff(
     foreground: &Hsla,
     mono: &SharedString,
 ) -> AnyElement {
-    let parsed = approval::diff_from_texts(&diff.old, &diff.new);
+    let parsed = approval::parse_diff_cached(&diff.old, &diff.new);
     let mut header = h_flex().w_full().gap_1().items_center().child(
         div()
             .flex_1()

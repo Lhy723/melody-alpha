@@ -3,6 +3,11 @@
 //! 这里不做任何 IO 与 UI：所有输入都是字符串 / 路径，输出可直接单测，
 //! 供 `view.rs` 的 `render_approvals` 渲染风险徽标、彩色 diff 与文件标签。
 
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+};
+
 /// 风险等级：从低到高排列。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RiskLevel {
@@ -43,17 +48,19 @@ pub struct RiskFlag {
 pub struct CommandRisk {
     /// 所有命中项里的最高等级；未命中为 `Safe`。
     pub level: RiskLevel,
-    /// 全部命中的规则，按严重程度从高到低、规则声明顺序排列。
+    /// 全部命中的规则：高风险在前，同等级按命中顺序排列。
     pub flags: Vec<RiskFlag>,
 }
 
 impl CommandRisk {
-    fn new(flags: Vec<RiskFlag>) -> Self {
+    fn new(mut flags: Vec<RiskFlag>) -> Self {
         let level = flags
             .iter()
             .map(|flag| flag.level)
             .max()
             .unwrap_or(RiskLevel::Safe);
+        // 高危项排在前面；同等级内保留命中顺序。
+        flags.sort_by_key(|flag| std::cmp::Reverse(flag.level));
         Self { level, flags }
     }
 }
@@ -305,6 +312,130 @@ fn contains_any(words: &[String], needles: &[&str]) -> bool {
     })
 }
 
+/// 形如 `FOO=1` 的环境变量赋值前缀。
+fn is_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 判断一个 git checkout 参数是否像文件路径（而不是分支名）。
+fn looks_like_path(word: &str) -> bool {
+    if word.is_empty() || word.starts_with('-') {
+        return false;
+    }
+    if matches!(word, "." | "..")
+        || word.starts_with("./")
+        || word.starts_with("../")
+        || word.starts_with('/')
+    {
+        return true;
+    }
+    let last = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    last.contains('.')
+}
+
+/// 跳过 git 的全局选项（`-C dir`、`-c k=v`、`--git-dir` 等）后取子命令与其余参数。
+fn git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let word = args[i].as_str();
+        if word == "--" {
+            return None;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            if !long.contains('=')
+                && matches!(
+                    long,
+                    "git-dir"
+                        | "work-tree"
+                        | "namespace"
+                        | "config-env"
+                        | "super-prefix"
+                        | "exec-path"
+                        | "attr-source"
+                )
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if word.starts_with('-') && word.len() > 1 {
+            let first = word.chars().nth(1).unwrap_or('-');
+            if matches!(first, 'C' | 'c') && word.len() == 2 {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        return Some((word, &args[i + 1..]));
+    }
+    None
+}
+
+/// `git clean` 是否真的会删除文件：只看短选项簇，并跳过 `-e/--exclude` 的模式参数。
+fn git_clean_writes(args: &[String]) -> bool {
+    let mut dry_run = false;
+    let mut writes = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let word = args[i].as_str();
+        match word {
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+                continue;
+            }
+            "--force" => {
+                writes = true;
+                i += 1;
+                continue;
+            }
+            "-e" | "--exclude" => {
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if word.starts_with("--exclude=") {
+            i += 1;
+            continue;
+        }
+        if let Some(shorts) = word.strip_prefix('-') {
+            if !shorts.starts_with('-') {
+                // `-e<pattern>` 的值里可能含 f/d/x，不能当选项读。
+                if shorts.starts_with('e') {
+                    i += 1;
+                    continue;
+                }
+                for ch in shorts.chars() {
+                    match ch {
+                        'n' => dry_run = true,
+                        'f' | 'd' | 'x' | 'X' => writes = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    !dry_run && writes
+}
+
+fn has_branch_delete_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|word| word == "--delete" || has_short_flag(word, 'd') || has_short_flag(word, 'D'))
+}
+
 /// 对一条待执行命令做风险分级；输出可直接用于审批徽标。
 pub fn classify_command(command: &str) -> CommandRisk {
     let mut flags: Vec<RiskFlag> = Vec::new();
@@ -332,6 +463,9 @@ pub fn classify_command(command: &str) -> CommandRisk {
         // 剥掉 sudo / doas / env 等前缀，后面的真实命令同样要检查。
         let mut head = 0usize;
         let mut unwrapped = 0usize;
+        while head < words.len() && is_assignment(&words[head]) {
+            head += 1;
+        }
         while head < words.len() && unwrapped < 4 {
             let wrapper = path_base(&words[head]).to_ascii_lowercase();
             match wrapper.as_str() {
@@ -384,10 +518,10 @@ pub fn classify_command(command: &str) -> CommandRisk {
                 }
             }
             "git" => {
-                let Some(sub) = rest.first().map(|word| word.to_ascii_lowercase()) else {
+                let Some((sub, args)) = git_subcommand(rest) else {
                     continue;
                 };
-                let args = &rest[1..];
+                let sub = sub.to_ascii_lowercase();
                 match sub.as_str() {
                     "reset" if has_word(args, &["--hard"]) => push(GIT_RESET_HARD),
                     "push" => {
@@ -401,35 +535,32 @@ pub fn classify_command(command: &str) -> CommandRisk {
                         {
                             push(GIT_PUSH_FORCE_LEASE);
                         }
-                        if has_word(args, &["--delete", "-d", "-D"]) {
+                        if has_branch_delete_flag(args) {
                             push(GIT_BRANCH_DELETE);
                         }
                     }
-                    "clean" if args.iter().any(|word| word.starts_with('-')) => {
-                        let dry_run = args
-                            .iter()
-                            .any(|word| word == "--dry-run" || has_short_flag(word, 'n'));
-                        let writes = args.iter().any(|word| {
-                            word == "--force"
-                                || word.contains('f')
-                                || word.contains('x')
-                                || word.contains('X')
-                                || word.contains('d')
-                        });
-                        if !dry_run && writes {
+                    "clean" => {
+                        if git_clean_writes(args) {
                             push(GIT_CLEAN);
                         }
                     }
-                    "branch" if has_word(args, &["-D"]) => push(GIT_BRANCH_DELETE),
-                    "restore" | "checkout" => {
-                        let risky = args.iter().any(|word| word == "--" || word == ".")
-                            && !args.iter().any(|word| {
-                                word.starts_with("--stash")
-                                    || word == "-b"
-                                    || word == "-B"
-                                    || word == "--orphan"
-                            });
-                        if risky {
+                    "branch" => {
+                        if has_branch_delete_flag(args) {
+                            push(GIT_BRANCH_DELETE);
+                        }
+                    }
+                    "restore" => {
+                        if !args.is_empty() && !has_word(args, &["-h", "--help"]) {
+                            push(GIT_DISCARD);
+                        }
+                    }
+                    "checkout" => {
+                        let switching = args.iter().any(|word| {
+                            matches!(word.as_str(), "-b" | "-B" | "--orphan" | "--detach")
+                        });
+                        let discards = has_word(args, &["--"])
+                            || args.iter().any(|word| looks_like_path(word));
+                        if discards && !switching {
                             push(GIT_DISCARD);
                         }
                     }
@@ -549,7 +680,6 @@ pub fn path_chips(paths: &[String]) -> Vec<PathChip> {
 }
 
 /// 统一 diff 的行类型。
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffLineKind {
     /// 文件头（`diff --git`、`---`、`+++`、`index` 等）。
@@ -613,12 +743,6 @@ pub struct DiffStats {
 }
 
 impl DiffStats {
-    /// 紧凑统计标签，例如 `+12 −4`。
-    #[allow(dead_code)]
-    pub fn label(&self) -> String {
-        format!("+{} −{}", self.additions, self.deletions)
-    }
-
     /// 是否有任何更改。
     pub fn has_changes(&self) -> bool {
         self.additions > 0 || self.deletions > 0
@@ -656,7 +780,6 @@ impl ParsedDiff {
 }
 
 /// 解析 hunk 头里的新旧起始行：`@@ -a,b +c,d @@`。
-#[allow(dead_code)]
 fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
     let rest = line.strip_prefix("@@")?.trim_start();
     let mut parts = rest.split_whitespace();
@@ -667,7 +790,6 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
     Some((old_start, new_start))
 }
 
-#[allow(dead_code)]
 fn is_file_header(line: &str) -> bool {
     line.starts_with("diff --git ")
         || line.starts_with("index ")
@@ -683,7 +805,6 @@ fn is_file_header(line: &str) -> bool {
 }
 
 /// 解析标准统一 diff 文本（`diff --git` / `---` / `+++` / `@@` / `+` / `-` / 上下文）。
-#[allow(dead_code)]
 pub fn parse_unified_diff(text: &str) -> ParsedDiff {
     let mut lines: Vec<DiffLine> = Vec::new();
     let mut old_line: Option<u32> = None;
@@ -779,66 +900,104 @@ pub fn parse_unified_diff(text: &str) -> ParsedDiff {
 
 /// 把旧文本与新文本按行做 LCS diff，输出带行号的上下文 / 删除 / 新增行。
 ///
-/// 两侧行数乘积超过 [`LCS_CELL_LIMIT`] 时退化为「整段删除 + 整段新增」，
-/// 保证超大文件也不会卡住渲染线程。
+/// 先裁掉首尾相同的行，再只对中间段做 LCS；中间段行数乘积超过 [`LCS_CELL_LIMIT`]
+/// 时改用线性贪心匹配，避免大文件里的小改动被误标成整文件增删。
 pub fn diff_from_texts(old: &str, new: &str) -> ParsedDiff {
     const LCS_CELL_LIMIT: usize = 400_000;
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
-    let mut lines: Vec<DiffLine> = Vec::new();
     let n = old_lines.len();
     let m = new_lines.len();
     if n == 0 && m == 0 {
         return ParsedDiff::default();
     }
-    if n == 0 {
-        for (offset, text) in new_lines.iter().enumerate() {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Added,
-                old_line: None,
-                new_line: Some((offset + 1) as u32),
-                text: (*text).to_string(),
-            });
-        }
-        return ParsedDiff::from_lines(lines);
+
+    let mut prefix = 0usize;
+    while prefix < n && prefix < m && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
     }
-    if m == 0 {
-        for (offset, text) in old_lines.iter().enumerate() {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Removed,
-                old_line: Some((offset + 1) as u32),
-                new_line: None,
-                text: (*text).to_string(),
-            });
-        }
-        return ParsedDiff::from_lines(lines);
-    }
-    if n.saturating_mul(m) > LCS_CELL_LIMIT {
-        for (offset, text) in old_lines.iter().enumerate() {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Removed,
-                old_line: Some((offset + 1) as u32),
-                new_line: None,
-                text: (*text).to_string(),
-            });
-        }
-        for (offset, text) in new_lines.iter().enumerate() {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Added,
-                old_line: None,
-                new_line: Some((offset + 1) as u32),
-                text: (*text).to_string(),
-            });
-        }
-        return ParsedDiff::from_lines(lines);
+    let mut old_end = n;
+    let mut new_end = m;
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
     }
 
-    // lcs[i][j] = old_lines[i..] 与 new_lines[j..] 的最长公共子序列长度。
+    let mut lines: Vec<DiffLine> = Vec::with_capacity(n.max(m) + 2);
+    for (i, text) in old_lines.iter().take(prefix).enumerate() {
+        push_line(
+            &mut lines,
+            DiffLineKind::Context,
+            Some(i + 1),
+            Some(i + 1),
+            text,
+        );
+    }
+
+    let mid_old = &old_lines[prefix..old_end];
+    let mid_new = &new_lines[prefix..new_end];
+    if mid_old.is_empty() {
+        for (j, text) in mid_new.iter().enumerate() {
+            push_line(
+                &mut lines,
+                DiffLineKind::Added,
+                None,
+                Some(prefix + j + 1),
+                text,
+            );
+        }
+    } else if mid_new.is_empty() {
+        for (i, text) in mid_old.iter().enumerate() {
+            push_line(
+                &mut lines,
+                DiffLineKind::Removed,
+                Some(prefix + i + 1),
+                None,
+                text,
+            );
+        }
+    } else if mid_old.len().saturating_mul(mid_new.len()) <= LCS_CELL_LIMIT {
+        diff_middle_lcs(mid_old, mid_new, prefix, &mut lines);
+    } else {
+        diff_middle_greedy(mid_old, mid_new, prefix, &mut lines);
+    }
+
+    for k in 0..(n - old_end) {
+        push_line(
+            &mut lines,
+            DiffLineKind::Context,
+            Some(old_end + k + 1),
+            Some(new_end + k + 1),
+            old_lines[old_end + k],
+        );
+    }
+    ParsedDiff::from_lines(lines)
+}
+
+fn push_line(
+    lines: &mut Vec<DiffLine>,
+    kind: DiffLineKind,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+    text: &str,
+) {
+    lines.push(DiffLine {
+        kind,
+        old_line: old_line.map(|value| value as u32),
+        new_line: new_line.map(|value| value as u32),
+        text: text.to_string(),
+    });
+}
+
+/// 中间段的精确 LCS diff；行号都从 `base` 开始偏移。
+fn diff_middle_lcs(old: &[&str], new: &[&str], base: usize, lines: &mut Vec<DiffLine>) {
+    let n = old.len();
+    let m = new.len();
     let width = m + 1;
     let mut lcs = vec![0u32; (n + 1) * width];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            let value = if old_lines[i] == new_lines[j] {
+            let value = if old[i] == new[j] {
                 lcs[(i + 1) * width + (j + 1)] + 1
             } else {
                 lcs[(i + 1) * width + j].max(lcs[i * width + (j + 1)])
@@ -847,57 +1006,175 @@ pub fn diff_from_texts(old: &str, new: &str) -> ParsedDiff {
         }
     }
 
-    let mut i = 0;
-    let mut j = 0;
+    let mut i = 0usize;
+    let mut j = 0usize;
     while i < n && j < m {
-        if old_lines[i] == new_lines[j] {
-            let old_number = (i + 1) as u32;
-            let new_number = (j + 1) as u32;
-            lines.push(DiffLine {
-                kind: DiffLineKind::Context,
-                old_line: Some(old_number),
-                new_line: Some(new_number),
-                text: old_lines[i].to_string(),
-            });
+        if old[i] == new[j] {
+            push_line(
+                lines,
+                DiffLineKind::Context,
+                Some(base + i + 1),
+                Some(base + j + 1),
+                old[i],
+            );
             i += 1;
             j += 1;
         } else if lcs[(i + 1) * width + j] >= lcs[i * width + (j + 1)] {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Removed,
-                old_line: Some((i + 1) as u32),
-                new_line: None,
-                text: old_lines[i].to_string(),
-            });
+            push_line(
+                lines,
+                DiffLineKind::Removed,
+                Some(base + i + 1),
+                None,
+                old[i],
+            );
             i += 1;
         } else {
-            lines.push(DiffLine {
-                kind: DiffLineKind::Added,
-                old_line: None,
-                new_line: Some((j + 1) as u32),
-                text: new_lines[j].to_string(),
-            });
+            push_line(lines, DiffLineKind::Added, None, Some(base + j + 1), new[j]);
             j += 1;
         }
     }
     while i < n {
-        lines.push(DiffLine {
-            kind: DiffLineKind::Removed,
-            old_line: Some((i + 1) as u32),
-            new_line: None,
-            text: old_lines[i].to_string(),
-        });
+        push_line(
+            lines,
+            DiffLineKind::Removed,
+            Some(base + i + 1),
+            None,
+            old[i],
+        );
         i += 1;
     }
     while j < m {
-        lines.push(DiffLine {
-            kind: DiffLineKind::Added,
-            old_line: None,
-            new_line: Some((j + 1) as u32),
-            text: new_lines[j].to_string(),
-        });
+        push_line(lines, DiffLineKind::Added, None, Some(base + j + 1), new[j]);
         j += 1;
     }
-    ParsedDiff::from_lines(lines)
+}
+
+/// 中间段过大时的线性贪心匹配：按新文本的出现顺序贪心配对相同行，
+/// 保持未变行仍是上下文，只把真正对不上的行标成删除 / 新增。
+fn diff_middle_greedy(old: &[&str], new: &[&str], base: usize, lines: &mut Vec<DiffLine>) {
+    let mut positions: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (j, line) in new.iter().enumerate() {
+        positions.entry(*line).or_default().push_back(j);
+    }
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for (i, line) in old.iter().enumerate() {
+        if let Some(queue) = positions.get_mut(*line) {
+            while queue.front().is_some_and(|&j| j < cursor) {
+                queue.pop_front();
+            }
+            if let Some(j) = queue.pop_front() {
+                matches.push((i, j));
+                cursor = j + 1;
+            }
+        }
+    }
+
+    let mut old_i = 0usize;
+    let mut new_j = 0usize;
+    for (mi, mj) in matches {
+        while old_i < mi {
+            push_line(
+                lines,
+                DiffLineKind::Removed,
+                Some(base + old_i + 1),
+                None,
+                old[old_i],
+            );
+            old_i += 1;
+        }
+        while new_j < mj {
+            push_line(
+                lines,
+                DiffLineKind::Added,
+                None,
+                Some(base + new_j + 1),
+                new[new_j],
+            );
+            new_j += 1;
+        }
+        push_line(
+            lines,
+            DiffLineKind::Context,
+            Some(base + mi + 1),
+            Some(base + mj + 1),
+            old[mi],
+        );
+        old_i = mi + 1;
+        new_j = mj + 1;
+    }
+    while old_i < old.len() {
+        push_line(
+            lines,
+            DiffLineKind::Removed,
+            Some(base + old_i + 1),
+            None,
+            old[old_i],
+        );
+        old_i += 1;
+    }
+    while new_j < new.len() {
+        push_line(
+            lines,
+            DiffLineKind::Added,
+            None,
+            Some(base + new_j + 1),
+            new[new_j],
+        );
+        new_j += 1;
+    }
+}
+
+/// 文本本身是否是标准统一 diff（文件头 + 至少一个 `@@` hunk）。
+fn looks_like_unified_diff(text: &str) -> bool {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    let header = first.starts_with("diff --git ")
+        || (first.starts_with("--- ") && lines.next().is_some_and(|line| line.starts_with("+++ ")));
+    header && text.lines().any(|line| line.starts_with("@@ "))
+}
+
+/// 解析审批 diff：一侧为空且内容本身是统一 diff 时按统一 diff 解析，否则对比新旧文本。
+pub fn parse_diff(old: &str, new: &str) -> ParsedDiff {
+    if new.is_empty() && looks_like_unified_diff(old) {
+        return parse_unified_diff(old);
+    }
+    if old.is_empty() && looks_like_unified_diff(new) {
+        return parse_unified_diff(new);
+    }
+    diff_from_texts(old, new)
+}
+
+/// 缓存条数上限。
+const DIFF_CACHE_CAPACITY: usize = 32;
+/// 缓存键总字节上限：超过就不缓存，避免把大文件内容长期留在缓存里。
+const DIFF_CACHE_MAX_BYTES: usize = 32 * 1024;
+
+thread_local! {
+    static DIFF_CACHE: RefCell<VecDeque<((String, String), ParsedDiff)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+/// 带小型线程本地缓存的 [`parse_diff`]：审批卡连续重绘时同一份 diff 只解析一次。
+pub fn parse_diff_cached(old: &str, new: &str) -> ParsedDiff {
+    if old.len() + new.len() > DIFF_CACHE_MAX_BYTES {
+        return parse_diff(old, new);
+    }
+    DIFF_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, parsed)) = cache
+            .iter()
+            .find(|((cached_old, cached_new), _)| cached_old == old && cached_new == new)
+        {
+            return parsed.clone();
+        }
+        let parsed = parse_diff(old, new);
+        if cache.len() >= DIFF_CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back(((old.to_string(), new.to_string()), parsed.clone()));
+        parsed
+    })
 }
 
 #[cfg(test)]
@@ -905,7 +1182,8 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::{
-        classify_command, diff_from_texts, parse_unified_diff, path_chips, DiffLineKind, RiskLevel,
+        classify_command, diff_from_texts, parse_diff, parse_diff_cached, parse_unified_diff,
+        path_chips, DiffLineKind, RiskLevel,
     };
 
     #[test]
@@ -974,6 +1252,14 @@ mod tests {
             ("kill -9 1234", "终止进程"),
             ("pkill node", "终止进程"),
             ("git branch -D old-feature", "删除分支"),
+            ("git branch -d old-feature", "删除分支"),
+            ("git branch --delete old-feature", "删除分支"),
+            ("git push origin --delete old-feature", "删除分支"),
+            ("git restore src/main.rs", "丢弃本地更改"),
+            ("git restore --staged src/main.rs", "丢弃本地更改"),
+            ("git checkout src/main.rs", "丢弃本地更改"),
+            ("git checkout -- src/main.rs", "丢弃本地更改"),
+            ("git checkout .", "丢弃本地更改"),
         ];
         for (command, expected) in cases {
             let risk = classify_command(command);
@@ -984,6 +1270,153 @@ mod tests {
                 risk.flags
             );
         }
+    }
+
+    #[test]
+    fn git_global_options_and_assignments_are_unwrapped() {
+        let risk = classify_command("git -C repo reset --hard HEAD~1");
+        assert_eq!(risk.level, RiskLevel::Destructive);
+        assert!(risk.flags.iter().any(|flag| flag.label == "硬重置"));
+
+        let risk = classify_command("git -c user.name=me push --force origin main");
+        assert_eq!(risk.level, RiskLevel::Destructive);
+        assert!(risk.flags.iter().any(|flag| flag.label == "强制推送"));
+
+        let risk = classify_command("git --git-dir .git -C repo reset --hard");
+        assert_eq!(risk.level, RiskLevel::Destructive);
+        assert!(risk.flags.iter().any(|flag| flag.label == "硬重置"));
+
+        let risk = classify_command("FOO=1 rm -rf build");
+        assert_eq!(risk.level, RiskLevel::Destructive);
+        assert!(risk.flags.iter().any(|flag| flag.label == "递归删除"));
+
+        let risk = classify_command("FOO=1 BAR=2 git reset --hard");
+        assert_eq!(risk.level, RiskLevel::Destructive);
+        assert!(risk.flags.iter().any(|flag| flag.label == "硬重置"));
+
+        let risk = classify_command("env FOO=1 git -C repo push --force");
+        assert_eq!(risk.level, RiskLevel::Destructive);
+        assert!(risk.flags.iter().any(|flag| flag.label == "强制推送"));
+    }
+
+    #[test]
+    fn git_clean_exclude_patterns_and_dry_run_are_safe() {
+        for command in [
+            "git clean -e doc",
+            "git clean -e docs -n",
+            "git clean -n -fd",
+            "git clean --dry-run --force",
+            "git clean --exclude docs",
+            "git clean --exclude=docs -n",
+            "git checkout main",
+            "git checkout -b feature/v1.2",
+            "git switch main",
+            "FOO=1 cargo test",
+        ] {
+            let risk = classify_command(command);
+            assert_eq!(risk.level, RiskLevel::Safe, "command: {command}");
+            assert!(risk.flags.is_empty(), "command: {command}");
+        }
+        assert_eq!(
+            classify_command("git clean -fd docs").level,
+            RiskLevel::Destructive
+        );
+        assert_eq!(
+            classify_command("git clean -e docs -fd").level,
+            RiskLevel::Destructive
+        );
+    }
+
+    #[test]
+    fn flags_are_ordered_from_high_to_low_severity() {
+        let risk = classify_command("git push --force-with-lease && rm -rf build && chmod 777 x");
+        assert_eq!(risk.level, RiskLevel::Destructive);
+        let levels: Vec<RiskLevel> = risk.flags.iter().map(|flag| flag.level).collect();
+        assert_eq!(levels.first(), Some(&RiskLevel::Destructive));
+        let last_risky = risk
+            .flags
+            .iter()
+            .rposition(|flag| flag.level == RiskLevel::Risky);
+        let first_risky = risk
+            .flags
+            .iter()
+            .position(|flag| flag.level == RiskLevel::Risky);
+        assert!(first_risky.is_some() && last_risky.is_some());
+        assert!(first_risky.unwrap() > 0);
+    }
+
+    #[test]
+    fn large_file_single_line_edit_reports_one_change() {
+        let old: String = (0..700)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new = old.replace("line 350", "line 350 edited");
+        let parsed = diff_from_texts(&old, &new);
+        assert_eq!(parsed.stats.additions, 1);
+        assert_eq!(parsed.stats.deletions, 1);
+        let context = parsed
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Context)
+            .count();
+        assert_eq!(context, 699);
+        let changed: Vec<_> = parsed
+            .lines
+            .iter()
+            .filter(|line| matches!(line.kind, DiffLineKind::Added | DiffLineKind::Removed))
+            .collect();
+        assert_eq!(changed.len(), 2);
+        let removed = changed
+            .iter()
+            .find(|line| line.kind == DiffLineKind::Removed)
+            .expect("删除行");
+        assert_eq!(removed.text, "line 350");
+        assert_eq!(removed.old_line, Some(351));
+        let added = changed
+            .iter()
+            .find(|line| line.kind == DiffLineKind::Added)
+            .expect("新增行");
+        assert_eq!(added.text, "line 350 edited");
+        assert_eq!(added.new_line, Some(351));
+    }
+
+    #[test]
+    fn oversized_middle_keeps_unchanged_lines_as_context() {
+        // 1400 行中间段超过 400k 上限，但一半行相同，不应全标成增删。
+        let old: String = (0..700)
+            .map(|i| format!("same {i}\nold {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new: String = (0..700)
+            .map(|i| format!("same {i}\nnew {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = diff_from_texts(&old, &new);
+        assert_eq!(parsed.stats.additions, 700);
+        assert_eq!(parsed.stats.deletions, 700);
+        let context = parsed
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Context)
+            .count();
+        assert_eq!(context, 700, "未变行应保留为上下文");
+        assert_eq!(parsed.lines.len(), 2100);
+    }
+
+    #[test]
+    fn parse_diff_cached_matches_direct_parse() {
+        let old = "a\nb\nc\n";
+        let new = "a\nB\nc\n";
+        let direct = parse_diff(old, new);
+        assert_eq!(parse_diff_cached(old, new), direct);
+        assert_eq!(parse_diff_cached(old, new), direct);
+        assert_eq!(diff_from_texts(old, new), direct);
+        // 普通文本不会被误判成统一 diff。
+        assert_eq!(
+            parse_diff("@@ not a diff", "normal text").stats.deletions,
+            1
+        );
     }
 
     #[test]
@@ -1035,7 +1468,9 @@ index 1111111..2222222 100644
         let parsed = parse_unified_diff(diff);
         assert_eq!(parsed.stats.additions, 2);
         assert_eq!(parsed.stats.deletions, 1);
-        assert_eq!(parsed.stats.label(), "+2 −1");
+        // parse_diff 在旧文本为空且内容本身是统一 diff 时走同一解析器。
+        assert_eq!(parse_diff("", diff), parsed);
+        assert_eq!(parse_diff(diff, ""), parsed);
         assert_eq!(parsed.lines[0].kind, DiffLineKind::Header);
         assert!(parsed
             .lines
