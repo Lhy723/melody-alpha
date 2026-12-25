@@ -145,8 +145,8 @@ impl WorkbenchStore {
     }
 
     /// 删掉历史遗留的空「新会话」行：早期每点一次新建会话就落库一条，
-    /// 没发过消息的会话没有任何可恢复内容。只清理标题仍是默认值的，
-    /// 用户自己改过名的会话保留。
+    /// 没发过消息的会话没有任何可恢复内容。只清理标题仍是默认值、
+    /// 既没有消息也没有排队消息的，用户自己改过名的或还留着待发队列的保留。
     pub fn prune_empty_sessions(&self) -> DbResult<usize> {
         let mut removed = 0;
         for workspace in self.workspaces.list(0, PAGE_LIMIT)? {
@@ -154,7 +154,10 @@ impl WorkbenchStore {
                 .sessions
                 .list_by_workspace(&workspace.id, 0, PAGE_LIMIT)?
             {
-                if session.title != "新会话" || self.messages.count(&session.id)? > 0 {
+                if session.title != "新会话"
+                    || self.messages.count(&session.id)? > 0
+                    || self.queued_prompts.count_by_session(&session.id)? > 0
+                {
                     continue;
                 }
                 if self.sessions.delete(&session.id)? {
@@ -379,10 +382,13 @@ mod tests {
         Ok(())
     }
 
-    /// 只清理默认标题且没有消息的会话；改过名的和发过消息的都留着。
+    /// 只清理默认标题且没有消息、也没有排队消息的会话；改过名的、发过消息的、
+    /// 还有待发排队消息的都留着（删了会经外键级联丢队列）。
     #[test]
     fn prune_empty_sessions_keeps_titled_and_used_sessions(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use super::StoredQueuedPrompt;
+
         let store = WorkbenchStore::open_in_memory()?;
         let workspace = store.add_workspace(Path::new("/tmp/melody-prune"))?;
         let empty = store.create_session(&workspace.id)?;
@@ -394,6 +400,16 @@ mod tests {
             agents_db::MessageRole::User,
             "你好",
         ))?;
+        let queued_only = store.create_session(&workspace.id)?;
+        store.save_queued_prompts(
+            &queued_only.id,
+            &[StoredQueuedPrompt {
+                text: "重启后还要发".to_string(),
+                files_json: None,
+                images_json: None,
+            }],
+            true,
+        )?;
 
         assert_eq!(store.prune_empty_sessions()?, 1);
         let ids: Vec<String> = store.list()?[0]
@@ -404,6 +420,13 @@ mod tests {
         assert!(!ids.contains(&empty.id), "空的新会话应被清理");
         assert!(ids.contains(&titled.id), "改过名的会话应保留");
         assert!(ids.contains(&used.id), "发过消息的会话应保留");
+        assert!(
+            ids.contains(&queued_only.id),
+            "只有排队消息、还没落消息行的会话也必须保留"
+        );
+        let snapshot = store.list_queued_prompts(&queued_only.id)?;
+        assert_eq!(snapshot.prompts.len(), 1, "排队消息不得被清理级联删掉");
+        assert!(snapshot.paused);
         Ok(())
     }
 
