@@ -56,7 +56,9 @@ use super::find::{self, FindDirection, FindField, FindOverlay, FindResults};
 use super::handoff::{self, ForkPoint, HandoffLine};
 use super::home::{HomeState, OptionChip};
 use super::import::ImportState;
-use super::store::{workbench_db_path, StoredQueuedPrompt, WorkbenchStore, WorkspaceNode};
+use super::store::{
+    workbench_db_path, ArchivedSession, StoredQueuedPrompt, WorkbenchStore, WorkspaceNode,
+};
 use super::workflow::WorkflowRunner;
 use crate::app_state::AppState;
 use crate::plugins::mention_input::detect_mention;
@@ -116,6 +118,11 @@ const HARNESS_PANEL_WIDTH: f32 = 380.0;
 /// 窗口内会话仍留在 SQLite 里，侧栏只是隐藏它；点「撤销」直接重读即可原样
 /// 恢复，窗口到期或视图销毁时才真正删库。
 const DELETE_UNDO_WINDOW: Duration = Duration::from_secs(6);
+/// 归档会话的撤销窗口（与 Kettu `archiveWithUndo` 的 6 秒一致）。
+///
+/// 归档点击即写库（`archived_at`），窗口内点「撤销」清回 NULL；窗口到期
+/// 只收起提示条，归档状态保留。
+const ARCHIVE_UNDO_WINDOW: Duration = Duration::from_secs(6);
 /// 删除行退出：先 150ms 淡出并左移 12px，再用 180ms 收高（Kettu row-exit QUIET）。
 const ROW_EXIT_FADE: Duration = Duration::from_millis(150);
 /// 行退出第二段：高度收到 0。
@@ -220,6 +227,16 @@ pub(crate) struct WorkbenchView {
     pub(super) rename_input: Entity<InputState>,
     /// 撤销窗口内待删除的会话：行已隐藏，库里暂留，到期或销毁时才真删。
     pending_deletes: HashMap<String, PendingDelete>,
+    /// 撤销窗口内刚归档的会话：库里已写 `archived_at`，行先播退出动画再移除。
+    pending_archives: HashMap<String, PendingArchive>,
+    /// 归档代次自增计数（防止撤销后再次归档被旧定时器提前收起）。
+    archive_seq: u64,
+    /// 活动会话中已置顶的 id（工作区内排序由 SQL 完成）。
+    pinned_sessions: HashSet<String>,
+    /// 已归档会话（侧栏「已归档」区数据源）。
+    archived_sessions: Vec<ArchivedSession>,
+    /// 侧栏「已归档」区是否展开（默认收起）。
+    archived_expanded: bool,
     /// 行返回代次：只在撤销时自增，重读快照不改变已有代次；会话离开树后清理。
     returning_sessions: HashMap<String, u64>,
     /// 行返回代次自增计数。
@@ -512,6 +529,20 @@ struct PendingDelete {
     /// 删除时刻（计算退出动画）。
     deleted_at: Instant,
     /// 本次删除的代次：撤销后同一会话再次删除时，旧定时器不会误删新记录。
+    token: u64,
+}
+
+/// 撤销窗口内刚归档的会话快照（库已写 `archived_at`，行先播退出动画）。
+struct PendingArchive {
+    /// 会话快照（退出动画渲染用）。
+    session: Session,
+    /// 所属工作区（卸载工作区时清掉对应归档提示）。
+    workspace_id: String,
+    /// 会话标题（撤销提示条文案用）。
+    title: String,
+    /// 归档时刻（计算退出动画与提示条新旧顺序）。
+    archived_at: Instant,
+    /// 本次归档的代次：撤销后再次归档时，旧定时器不会收起新提示。
     token: u64,
 }
 
@@ -1306,6 +1337,11 @@ impl WorkbenchView {
             renaming: None,
             rename_input,
             pending_deletes: HashMap::new(),
+            pending_archives: HashMap::new(),
+            archive_seq: 0,
+            pinned_sessions: HashSet::new(),
+            archived_sessions: Vec::new(),
+            archived_expanded: false,
             returning_sessions: HashMap::new(),
             return_seq: 0,
             delete_seq: 0,
@@ -1510,6 +1546,8 @@ impl WorkbenchView {
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.store.as_ref() else {
             self.nodes.clear();
+            self.pinned_sessions.clear();
+            self.archived_sessions.clear();
             self.returning_sessions.clear();
             return;
         };
@@ -1520,6 +1558,20 @@ impl WorkbenchView {
                 self.nodes.clear();
             }
         }
+        self.pinned_sessions = match store.pinned_session_ids() {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(%error, "读取置顶会话失败");
+                HashSet::new()
+            }
+        };
+        self.archived_sessions = match store.list_archived() {
+            Ok(archived) => archived,
+            Err(error) => {
+                tracing::warn!(%error, "读取已归档会话失败");
+                Vec::new()
+            }
+        };
         // 只清理已经不在会话树里的返回代次；仍在树里的保持原代次，
         // 避免重读快照把代次从 N 归零、让刚恢复的行又重播一次入场淡入。
         let nodes = &self.nodes;
@@ -1531,6 +1583,15 @@ impl WorkbenchView {
             })
         });
         self.prune_selection(cx);
+    }
+
+    /// 会话是否处于已归档状态（含刚归档、仍在退出动画 / 撤销窗口里的行）。
+    fn is_archived_session(&self, session_id: &str) -> bool {
+        self.pending_archives.contains_key(session_id)
+            || self
+                .archived_sessions
+                .iter()
+                .any(|entry| entry.session.id == session_id)
     }
 
     /// 恢复上次选中项；没有有效选择时默认选中第一个工作区（会话留给用户新建）。
@@ -1576,6 +1637,10 @@ impl WorkbenchView {
                     .is_some_and(|draft| draft.id == id) => {}
             // 待删会话不算有效选择：即使定时器未到，也不能把它当成当前会话。
             Some(id) if self.pending_deletes.contains_key(&id) => {
+                self.active_session = None;
+            }
+            // 已归档会话不在活动树里，不能把旧配置里的 id 重建成草稿继续聊。
+            Some(id) if self.is_archived_session(&id) => {
                 self.active_session = None;
             }
             Some(id) if in_nodes(&id) => {}
@@ -1712,8 +1777,8 @@ impl WorkbenchView {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
-        // 撤销窗口内的待删会话不可选中：点 Pickup / 行都不应切进一个即将删库的会话。
-        if self.pending_deletes.contains_key(session_id) {
+        // 撤销窗口内的待删会话与已归档会话都不可选中：行不在活动树里就不能切进去。
+        if self.pending_deletes.contains_key(session_id) || self.is_archived_session(session_id) {
             return;
         }
         self.reset_find_state(cx);
@@ -1818,13 +1883,21 @@ impl WorkbenchView {
             return;
         };
         // 级联删除会话前先关掉它们各自的 Agent 子进程。
-        let session_ids: Vec<String> = store
+        let mut session_ids: Vec<String> = store
             .list()
             .unwrap_or_default()
             .into_iter()
             .filter(|node| node.workspace.id == workspace_id)
             .flat_map(|node| node.sessions.into_iter().map(|session| session.id))
             .collect();
+        session_ids.extend(
+            store
+                .list_archived()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry.workspace_id == workspace_id)
+                .map(|entry| entry.session.id),
+        );
         if let Some(handle) = self.engine.borrow().as_ref() {
             for session_id in &session_ids {
                 handle.send(EngineCmd::CloseSession {
@@ -1841,6 +1914,8 @@ impl WorkbenchView {
                     self.cancel_workflow_for_session(session_id);
                 }
                 self.pending_deletes
+                    .retain(|_, pending| pending.workspace_id != workspace_id);
+                self.pending_archives
                     .retain(|_, pending| pending.workspace_id != workspace_id);
                 if self.active_workspace.as_deref() == Some(workspace_id) {
                     self.active_workspace = None;
@@ -2440,6 +2515,161 @@ impl WorkbenchView {
             if let Err(error) = store.delete_session(&session_id) {
                 tracing::warn!(%error, "删除会话失败");
             }
+        }
+    }
+
+    /// 置顶 / 取消置顶会话：落库后重读快照，置顶行在同工作区排最前。
+    fn set_session_pinned(&mut self, session_id: &str, pinned: bool, cx: &mut Context<Self>) {
+        let result = self
+            .store
+            .as_ref()
+            .map(|store| store.set_session_pinned(session_id, pinned));
+        match result {
+            Some(Ok(true)) => {
+                self.reload(cx);
+                cx.notify();
+            }
+            Some(Ok(false)) => {}
+            Some(Err(error)) => tracing::warn!(%error, "更新会话置顶失败"),
+            None => {}
+        }
+    }
+
+    /// 切换当前会话的置顶状态。
+    fn toggle_session_pin(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let pinned = self.pinned_sessions.contains(session_id);
+        self.set_session_pinned(session_id, !pinned, cx);
+    }
+
+    /// 归档会话：点击即写 `archived_at` 并从活动树移出，行先播退出动画，
+    /// 提示条在 [`ARCHIVE_UNDO_WINDOW`] 内可撤销（清回 NULL）；到期保留归档。
+    fn archive_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.store.is_none()
+            || self.pending_archives.contains_key(session_id)
+            || self.pending_deletes.contains_key(session_id)
+            || self.is_archived_session(session_id)
+        {
+            return;
+        }
+        if self
+            .draft_session
+            .as_ref()
+            .is_some_and(|draft| draft.id == session_id)
+        {
+            return;
+        }
+        let Some(session) = self.session_by_id(session_id).cloned() else {
+            return;
+        };
+        let result = self
+            .store
+            .as_ref()
+            .map(|store| store.archive_session(session_id));
+        match result {
+            Some(Ok(true)) => {}
+            Some(Ok(false)) => return,
+            Some(Err(error)) => {
+                tracing::warn!(%error, "归档会话失败");
+                return;
+            }
+            None => return,
+        }
+        self.archive_seq = self.archive_seq.wrapping_add(1);
+        let token = self.archive_seq;
+        self.pending_archives.insert(
+            session_id.to_string(),
+            PendingArchive {
+                workspace_id: session.workspace_id.clone(),
+                title: session.title.clone(),
+                session,
+                archived_at: Instant::now(),
+                token,
+            },
+        );
+        if self.active_session.as_deref() == Some(session_id) {
+            self.active_session = None;
+        }
+        self.reload(cx);
+        self.schedule_archive_expiry(session_id, token, cx);
+        cx.notify();
+    }
+
+    /// 撤销当前撤销窗口内的全部归档（恢复 `archived_at = NULL` 并重读快照）。
+    fn undo_all_archives(&mut self, cx: &mut Context<Self>) {
+        if self.pending_archives.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self
+            .pending_archives
+            .drain()
+            .map(|(session_id, _)| session_id)
+            .collect();
+        let mut restored: Vec<String> = Vec::new();
+        if let Some(store) = self.store.as_ref() {
+            for session_id in &ids {
+                match store.restore_session(session_id) {
+                    Ok(true) => restored.push(session_id.clone()),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "撤销归档失败"),
+                }
+            }
+        }
+        for session_id in restored {
+            self.return_seq = self.return_seq.wrapping_add(1);
+            self.returning_sessions.insert(session_id, self.return_seq);
+        }
+        self.reload(cx);
+        cx.notify();
+    }
+
+    /// 收起归档提示条但保留归档（点 X / 窗口到期走这里）。
+    fn dismiss_all_archives(&mut self, cx: &mut Context<Self>) {
+        if self.pending_archives.is_empty() {
+            return;
+        }
+        self.pending_archives.clear();
+        cx.notify();
+    }
+
+    fn schedule_archive_expiry(&self, session_id: &str, token: u64, cx: &mut Context<Self>) {
+        let session_id = session_id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ARCHIVE_UNDO_WINDOW).await;
+            let _ = this.update(cx, |view, cx| view.expire_archive(&session_id, token, cx));
+        })
+        .detach();
+    }
+
+    /// 归档提示到期：只收起同一代次的提示，归档状态保留在库里。
+    fn expire_archive(&mut self, session_id: &str, token: u64, cx: &mut Context<Self>) {
+        let current = self
+            .pending_archives
+            .get(session_id)
+            .is_some_and(|pending| pending.token == token);
+        if current {
+            self.pending_archives.remove(session_id);
+            cx.notify();
+        }
+    }
+
+    /// 恢复一条已归档会话：清空 `archived_at`、重读快照并播返回入场动画。
+    fn restore_archived_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let result = self
+            .store
+            .as_ref()
+            .map(|store| store.restore_session(session_id));
+        match result {
+            Some(Ok(true)) => {
+                self.pending_archives.remove(session_id);
+                self.return_seq = self.return_seq.wrapping_add(1);
+                self.returning_sessions
+                    .insert(session_id.to_string(), self.return_seq);
+                self.reload(cx);
+                cx.notify();
+            }
+            Some(Ok(false)) => {}
+            Some(Err(error)) => tracing::warn!(%error, "恢复归档会话失败"),
+            None => {}
         }
     }
 
@@ -5044,7 +5274,9 @@ impl WorkbenchView {
         let now = Instant::now();
         let reduce_motion = self.app_state.read(cx).reduce_motion();
         let motion_enabled = !reduce_motion && self.window_active;
-        let leaving = self.pending_deletes.contains_key(session.id.as_str());
+        let leaving = self.pending_deletes.contains_key(session.id.as_str())
+            || self.pending_archives.contains_key(session.id.as_str());
+        let pinned = self.pinned_sessions.contains(session.id.as_str());
         // 撤销恢复的行换一个代次，重播一次 180ms 入场淡入；普通行保持 0。
         let row_generation = self
             .returning_sessions
@@ -5096,7 +5328,7 @@ impl WorkbenchView {
                     )
                     .dropdown_menu(move |menu, _, cx| {
                         let danger = cx.theme().danger;
-                        session_menu_items(&more_weak, &more_menu_id, &more_title, danger)
+                        session_menu_items(&more_weak, &more_menu_id, &more_title, pinned, danger)
                             .into_iter()
                             .fold(menu, |menu, item| menu.item(item))
                     }),
@@ -5167,8 +5399,19 @@ impl WorkbenchView {
                 });
             })
             .on_mouse_down(MouseButton::Left, select_handler)
-            .child(div().flex_shrink_0().size(px(6.)).rounded(px(999.)).bg(dot))
-            .child(body);
+            .child(div().flex_shrink_0().size(px(6.)).rounded(px(999.)).bg(dot));
+        if pinned {
+            let pin_selector_id = session.id.clone();
+            row = row.child(probe_dynamic(
+                div().flex_shrink_0().flex().items_center().child(
+                    Icon::new(IconName::Pin)
+                        .with_size(px(11.))
+                        .text_color(muted),
+                ),
+                move || format!("wb-session-pin-{pin_selector_id}"),
+            ));
+        }
+        row = row.child(body);
         if !leaving {
             row = row.child(
                 div()
@@ -5221,7 +5464,7 @@ impl WorkbenchView {
         let context_title = session.title.clone();
         let row = row.context_menu(move |menu, _, cx| {
             let danger = cx.theme().danger;
-            session_menu_items(&context_weak, &context_id, &context_title, danger)
+            session_menu_items(&context_weak, &context_id, &context_title, pinned, danger)
                 .into_iter()
                 .fold(menu, |menu, item| menu.item(item))
         });
@@ -5289,6 +5532,25 @@ impl WorkbenchView {
                     weak,
                     &node.workspace.id,
                     session,
+                    window,
+                    cx,
+                ));
+            }
+            // 刚归档的行已从库里活动列表移出：退出动画期间继续在原工作区占位。
+            let exiting_archives: Vec<Session> = self
+                .pending_archives
+                .values()
+                .filter(|pending| {
+                    pending.workspace_id == node.workspace.id
+                        && !(reduce_motion || pending.archived_at.elapsed() >= ROW_EXIT_TOTAL)
+                })
+                .map(|pending| pending.session.clone())
+                .collect();
+            for session in exiting_archives {
+                tree = tree.child(self.render_session_row(
+                    weak,
+                    &node.workspace.id,
+                    &session,
                     window,
                     cx,
                 ));
@@ -5366,6 +5628,7 @@ impl WorkbenchView {
             .child(div().text_size(px(11.)).text_color(muted).child("会话"))
             .child(import_button);
 
+        let archived_section = self.render_archived_section(weak, cx);
         v_flex()
             .id("wb-sidebar")
             .size_full()
@@ -5373,7 +5636,174 @@ impl WorkbenchView {
             .text_color(cx.theme().foreground)
             .child(sidebar_head)
             .child(tree)
+            .child(archived_section)
             .into_any_element()
+    }
+
+    /// 侧栏底部「已归档」区：默认收起，头部显示真实数量；展开后列出已归档会话，
+    /// 每行只提供「恢复」动作（归档行不可选中，也不进入活动树 / 首页 Pickup）。
+    fn render_archived_section(
+        &self,
+        weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let hover = cx.theme().muted.alpha(0.55);
+        let count = self.archived_sessions.len();
+        let expanded = self.archived_expanded;
+        let toggle_weak = weak.clone();
+        let toggle = probe(
+            h_flex()
+                .id("wb-archived-toggle")
+                .w_full()
+                .h(px(30.))
+                .px_2()
+                .gap_1()
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = toggle_weak.update(cx, |view, cx| {
+                        view.archived_expanded = !view.archived_expanded;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .with_size(px(12.))
+                    .text_color(muted),
+                )
+                .child(
+                    Icon::new(IconName::Archive)
+                        .with_size(px(13.))
+                        .text_color(muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .child("已归档"),
+                )
+                .child(probe_dynamic(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .child(count.to_string()),
+                    || "wb-archived-count".to_string(),
+                )),
+            "wb-archived-toggle",
+        );
+        let mut section = v_flex()
+            .id("wb-archived-section")
+            .w_full()
+            .flex_shrink_0()
+            .px_2()
+            .pb_2()
+            .gap(px(2.))
+            .child(toggle);
+        if expanded {
+            let mut body = v_flex()
+                .id("wb-archived-body")
+                .w_full()
+                .flex_shrink_0()
+                .gap(px(2.))
+                .max_h(px(220.))
+                .overflow_y_scroll();
+            if self.archived_sessions.is_empty() {
+                body = body.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.))
+                        .text_color(muted)
+                        .child("还没有已归档的会话"),
+                );
+            } else {
+                let rows: Vec<AnyElement> = self
+                    .archived_sessions
+                    .iter()
+                    .map(|entry| {
+                        let session_id = entry.session.id.clone();
+                        let restore_weak = weak.clone();
+                        let restore_id = session_id.clone();
+                        let restore = probe_dynamic(
+                            Button::new(SharedString::from(format!(
+                                "wb-archived-restore-btn-{session_id}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .label("恢复")
+                            .tooltip("恢复会话")
+                            .on_click(move |_, _, cx| {
+                                let id = restore_id.clone();
+                                let _ = restore_weak.update(cx, |view, cx| {
+                                    view.restore_archived_session(&id, cx);
+                                });
+                            }),
+                            {
+                                let id = session_id.clone();
+                                move || format!("wb-archived-restore-{id}")
+                            },
+                        );
+                        probe_dynamic(
+                            h_flex()
+                                .id(SharedString::from(format!(
+                                    "wb-archived-row-{}",
+                                    entry.session.id
+                                )))
+                                .w_full()
+                                .h(px(SESSION_ROW_HEIGHT))
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_2()
+                                .pl(px(10.))
+                                .pr_2()
+                                .rounded(px(6.))
+                                .child(
+                                    Icon::new(IconName::Archive)
+                                        .with_size(px(11.))
+                                        .text_color(muted),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(muted)
+                                        .child(entry.session.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(72.))
+                                        .truncate()
+                                        .text_size(px(10.))
+                                        .text_color(muted.alpha(0.7))
+                                        .child(entry.workspace_name.clone()),
+                                )
+                                .child(restore),
+                            {
+                                let id = session_id.clone();
+                                move || format!("wb-archived-row-{id}")
+                            },
+                        )
+                        .into_any_element()
+                    })
+                    .collect();
+                body = body.children(rows);
+            }
+            section = section.child(probe(body, "wb-archived-body"));
+        }
+        probe(section, "wb-archived-section").into_any_element()
     }
 
     fn render_main_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -5938,9 +6368,29 @@ impl WorkbenchView {
         row.into_any_element()
     }
 
-    /// 删除会话后的撤销提示条：窗口内点「撤销」恢复全部待删会话，
-    /// 到期由定时器落库；单条与连续删除共用这一条提示。
+    /// 删除 / 归档后的撤销提示条栈：删除窗口内点「撤销」恢复全部待删会话，
+    /// 归档窗口内点「撤销」清回 `archived_at = NULL`；两者共用右下角同一条提示样式。
     fn render_undo_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let delete = self.render_delete_undo_banner(cx);
+        let archive = self.render_archive_undo_banner(cx);
+        if delete.is_none() && archive.is_none() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .id("wb-undo-stack")
+                .absolute()
+                .bottom(px(16.))
+                .right(px(16.))
+                .items_end()
+                .gap_2()
+                .children(delete)
+                .children(archive)
+                .into_any_element(),
+        )
+    }
+
+    fn render_delete_undo_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.pending_deletes.is_empty() {
             return None;
         }
@@ -5963,9 +6413,6 @@ impl WorkbenchView {
         let banner = probe(
             h_flex()
                 .id("wb-undo-delete")
-                .absolute()
-                .bottom(px(16.))
-                .right(px(16.))
                 .occlude()
                 .items_center()
                 .gap_2()
@@ -6006,6 +6453,82 @@ impl WorkbenchView {
             banner
                 .with_animation(
                     crate::motion::transition_id("wb-undo-delete-banner", &banner_key, 0),
+                    Animation::new(crate::motion::DURATION_RISE)
+                        .with_easing(crate::motion::ease_out_quint),
+                    |this, delta| this.opacity(delta),
+                )
+                .into_any_element()
+        } else {
+            banner.into_any_element()
+        };
+        Some(banner)
+    }
+
+    /// 归档会话后的撤销提示条：窗口内点「撤销」把 `archived_at` 清回 NULL，
+    /// 到期保留归档；样式与删除提示条一致（Kettu `archiveWithUndo` 的 undo toast）。
+    fn render_archive_undo_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.pending_archives.is_empty() {
+            return None;
+        }
+        let (newest_id, newest) = self
+            .pending_archives
+            .iter()
+            .max_by_key(|(_, pending)| pending.archived_at)?;
+        let banner_key = format!("{}:{newest_id}", self.pending_archives.len());
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let background = cx.theme().background;
+        let motion = !self.app_state.read(cx).reduce_motion() && self.window_active;
+        let message = if self.pending_archives.len() == 1 {
+            format!("已归档会话「{}」", newest.title)
+        } else {
+            format!("已归档 {} 个会话", self.pending_archives.len())
+        };
+        let weak_undo = cx.entity().downgrade();
+        let weak_dismiss = cx.entity().downgrade();
+        let banner = probe(
+            h_flex()
+                .id("wb-undo-archive")
+                .occlude()
+                .items_center()
+                .gap_2()
+                .pl(px(12.))
+                .pr(px(8.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(border)
+                .bg(background)
+                .shadow(vec![box_shadow(0., 8., 24., 0., black().opacity(0.18))])
+                .child(Icon::new(IconName::Archive).size_3().text_color(muted))
+                .child(div().max_w(px(260.)).truncate().text_sm().child(message))
+                .child(probe(
+                    Button::new("wb-undo-archive-action")
+                        .ghost()
+                        .small()
+                        .label("撤销")
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_undo.update(cx, |view, cx| view.undo_all_archives(cx));
+                        }),
+                    "wb-undo-archive-action",
+                ))
+                .child(
+                    Button::new("wb-undo-archive-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X).size_3())
+                        .tooltip("保持归档")
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                weak_dismiss.update(cx, |view, cx| view.dismiss_all_archives(cx));
+                        }),
+                ),
+            "wb-undo-archive",
+        );
+        let banner: AnyElement = if motion {
+            banner
+                .with_animation(
+                    crate::motion::transition_id("wb-undo-archive-banner", &banner_key, 0),
                     Animation::new(crate::motion::DURATION_RISE)
                         .with_easing(crate::motion::ease_out_quint),
                     |this, delta| this.opacity(delta),
@@ -10542,14 +11065,32 @@ pub(super) fn centered_empty(
 
 /// 一个会话的菜单条目：悬停省略号与右键菜单共用（Kettu `sessionMenuGroups` 的本地子集）。
 ///
-/// 当前工作台真实支持的动作：重命名、导出为 Markdown、删除；未实现的 pin / fork / archive
-/// 等不摆假入口。
+/// 当前工作台真实支持的动作：置顶 / 取消置顶、重命名、导出为 Markdown、归档、删除；
+/// 未实现的 fork 等不摆假入口。
 fn session_menu_items(
     weak: &WeakEntity<WorkbenchView>,
     session_id: &str,
     title: &str,
+    pinned: bool,
     danger: Hsla,
 ) -> Vec<PopupMenuItem> {
+    let pin = {
+        let weak = weak.clone();
+        let session_id = session_id.to_string();
+        PopupMenuItem::new(if pinned { "取消置顶" } else { "置顶" })
+            .icon(
+                Icon::new(if pinned {
+                    IconName::PinOff
+                } else {
+                    IconName::Pin
+                })
+                .size_3(),
+            )
+            .on_click(move |_, _, cx| {
+                let session_id = session_id.clone();
+                let _ = weak.update(cx, |view, cx| view.toggle_session_pin(&session_id, cx));
+            })
+    };
     let rename = {
         let weak = weak.clone();
         let session_id = session_id.to_string();
@@ -10576,6 +11117,16 @@ fn session_menu_items(
                 });
             })
     };
+    let archive = {
+        let weak = weak.clone();
+        let session_id = session_id.to_string();
+        PopupMenuItem::new("归档")
+            .icon(Icon::new(IconName::Archive).size_3())
+            .on_click(move |_, _, cx| {
+                let session_id = session_id.clone();
+                let _ = weak.update(cx, |view, cx| view.archive_session(&session_id, cx));
+            })
+    };
     let delete = {
         let weak = weak.clone();
         let session_id = session_id.to_string();
@@ -10592,13 +11143,16 @@ fn session_menu_items(
             let _ = weak.update(cx, |view, cx| view.delete_session(&session_id, cx));
         })
     };
-    let mut items = Vec::with_capacity(4);
+    let mut items = Vec::with_capacity(7);
     if !title.trim().is_empty() {
         items.push(PopupMenuItem::label(title.to_string()));
         items.push(PopupMenuItem::separator());
     }
+    items.push(pin);
     items.push(rename);
     items.push(export);
+    items.push(PopupMenuItem::separator());
+    items.push(archive);
     items.push(delete);
     items
 }
@@ -10838,8 +11392,8 @@ mod layout_tests {
     use super::selection_quote::MessageRole as QuoteRole;
     use super::{
         choice_current, is_full_access_look, next_mode, AttachedFile, QueuedPrompt, SessionOptions,
-        TerminalTab, WorkbenchSidebar, WorkbenchView, DELETE_UNDO_WINDOW, HEADER_HEIGHT,
-        TERMINAL_BAR_HEIGHT,
+        TerminalTab, WorkbenchSidebar, WorkbenchView, ARCHIVE_UNDO_WINDOW, DELETE_UNDO_WINDOW,
+        HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::routines_scheduler;
@@ -15477,6 +16031,10 @@ mod layout_tests {
         (view, view_cx, session_ids, dir)
     }
 
+    fn leak_selector(selector: String) -> &'static str {
+        Box::leak(selector.into_boxed_str())
+    }
+
     fn memory_store_view<'a>(
         cx: &'a mut TestAppContext,
         workspace_root: &str,
@@ -15784,6 +16342,361 @@ mod layout_tests {
         assert!(
             view_cx.debug_bounds("wb-undo-delete").is_none(),
             "撤销后提示条应消失"
+        );
+    }
+
+    /// 置顶落库并在同工作区内排最前；侧栏渲染置顶标记，刷新后仍保持。
+    #[gpui_kit::test]
+    fn pin_persists_sorts_first_and_renders_marker(cx: &mut TestAppContext) {
+        let (view, target, before_first, _dir) = {
+            let (view, view_cx, ids, dir) =
+                memory_store_view_with_titles(cx, "/tmp/melody-m59-pin", &["会话甲", "会话乙"]);
+            let before_first =
+                view.read_with(view_cx, |view, _| view.nodes[0].sessions[0].id.clone());
+            let target = ids
+                .iter()
+                .find(|id| **id != before_first)
+                .cloned()
+                .expect("应有未置顶的目标会话");
+
+            view_cx.update(|_, cx| {
+                view.update(cx, |view, cx| view.toggle_session_pin(&target, cx));
+            });
+            assert!(
+                view.read_with(view_cx, |view, _| view.pinned_sessions.contains(&target)),
+                "置顶后快照应记录置顶 id"
+            );
+            assert_eq!(
+                view.read_with(view_cx, |view, _| view.nodes[0].sessions[0].id.clone()),
+                target,
+                "置顶会话必须排在同工作区最前"
+            );
+            let activity = view.read_with(view_cx, |view, _| {
+                view.store
+                    .as_ref()
+                    .and_then(|store| store.session_activity(&target).ok().flatten())
+            });
+            assert!(
+                activity.and_then(|entry| entry.pinned_at).is_some(),
+                "置顶必须持久化到数据库"
+            );
+
+            // 重读快照后仍保持置顶顺序。
+            view_cx.update(|_, cx| {
+                view.update(cx, |view, cx| view.reload(cx));
+            });
+            assert_eq!(
+                view.read_with(view_cx, |view, _| view.nodes[0].sessions[0].id.clone()),
+                target
+            );
+            (view, target, before_first, dir)
+        };
+
+        let (_sidebar, sidebar_cx) =
+            cx.add_window_view(|_, cx| WorkbenchSidebar::new(view.clone(), cx));
+        sidebar_cx.simulate_resize(size(px(240.0), px(720.0)));
+        sidebar_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            sidebar_cx
+                .debug_bounds(leak_selector(format!("wb-session-pin-{target}")))
+                .is_some(),
+            "置顶行应渲染小标记"
+        );
+
+        // 取消置顶：持久化清除并恢复最近活动排序。
+        sidebar_cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.toggle_session_pin(&target, cx));
+        });
+        let pinned = sidebar_cx.update(|_, cx| view.read(cx).pinned_sessions.contains(&target));
+        assert!(!pinned, "取消置顶后快照应移除置顶 id");
+        let activity = sidebar_cx.update(|_, cx| {
+            view.read(cx)
+                .store
+                .as_ref()
+                .and_then(|store| store.session_activity(&target).ok().flatten())
+        });
+        assert_eq!(activity.and_then(|entry| entry.pinned_at), None);
+        let first = sidebar_cx.update(|_, cx| view.read(cx).nodes[0].sessions[0].id.clone());
+        assert_eq!(first, before_first, "取消置顶后回到原来的最近活动排序");
+    }
+
+    /// 归档立即移出活动树并写库，出现归档撤销条；点「撤销」清回 NULL 并恢复会话。
+    #[gpui_kit::test]
+    fn archive_hides_row_and_undo_restores(cx: &mut TestAppContext) {
+        let (view, view_cx, ids, _dir) = memory_store_view_with_titles(
+            cx,
+            "/tmp/melody-m59-archive-undo",
+            &["要归档的会话", "保留会话"],
+        );
+        let archived = ids[0].clone();
+        let workspace_id = view.read_with(view_cx, |view, _| view.nodes[0].workspace.id.clone());
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.chats.entry(archived.clone()).or_default().loaded = true;
+                view.active_workspace = Some(workspace_id.clone());
+                view.active_session = Some(archived.clone());
+                view.archive_session(&archived, cx);
+            });
+        });
+
+        assert!(view.read_with(view_cx, |view, _| view
+            .pending_archives
+            .contains_key(&archived)));
+        assert_ne!(
+            view.read_with(view_cx, |view, _| view.active_session.clone()),
+            Some(archived.clone()),
+            "归档当前会话后不能继续选中它"
+        );
+        let activity = view.read_with(view_cx, |view, _| {
+            view.store
+                .as_ref()
+                .and_then(|store| store.session_activity(&archived).ok().flatten())
+        });
+        assert!(
+            activity.and_then(|entry| entry.archived_at).is_some(),
+            "归档应立即写入 archived_at"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .nodes
+                .iter()
+                .flat_map(|node| node.sessions.iter())
+                .all(|session| session.id != archived)),
+            "归档会话必须从活动树移除"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .archived_sessions
+                .iter()
+                .any(|entry| entry.session.id == archived)),
+            "已归档列表应包含该会话"
+        );
+
+        // 归档会话不可选中。
+        let active_before = view.read_with(view_cx, |view, _| view.active_session.clone());
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select_session(&workspace_id, &archived, cx)
+            });
+        });
+        assert_eq!(
+            view.read_with(view_cx, |view, _| view.active_session.clone()),
+            active_before,
+            "归档会话不得被选中"
+        );
+
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let undo = view_cx
+            .debug_bounds("wb-undo-archive-action")
+            .expect("归档后应出现撤销按钮");
+        view_cx.simulate_click(undo.center(), Modifiers::default());
+
+        assert!(
+            view.read_with(view_cx, |view, _| view.pending_archives.is_empty()),
+            "撤销后归档窗口应清空"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .returning_sessions
+                .contains_key(&archived)),
+            "撤销恢复的会话应标记返回动画代次"
+        );
+        let activity = view.read_with(view_cx, |view, _| {
+            view.store
+                .as_ref()
+                .and_then(|store| store.session_activity(&archived).ok().flatten())
+        });
+        assert_eq!(
+            activity.and_then(|entry| entry.archived_at),
+            None,
+            "撤销恢复必须清空 archived_at"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .nodes
+                .iter()
+                .flat_map(|node| node.sessions.iter())
+                .any(|session| session.id == archived)),
+            "撤销后会话应回到活动树"
+        );
+        assert!(view.read_with(view_cx, |view, _| view.archived_sessions.is_empty()));
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view_cx.debug_bounds("wb-undo-archive").is_none(),
+            "撤销后归档提示条应消失"
+        );
+    }
+
+    /// 归档撤销窗口到期：只收起提示条，归档状态保留在库里与已归档列表。
+    #[gpui_kit::test]
+    fn archive_expiry_keeps_session_archived(cx: &mut TestAppContext) {
+        let (view, view_cx, session_id, _dir) =
+            memory_store_view(cx, "/tmp/melody-m59-archive-expire", "到期归档");
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.archive_session(&session_id, cx));
+        });
+        assert!(view.read_with(view_cx, |view, _| view
+            .pending_archives
+            .contains_key(&session_id)));
+
+        view_cx
+            .executor()
+            .advance_clock(ARCHIVE_UNDO_WINDOW + std::time::Duration::from_millis(50));
+        view_cx.run_until_parked();
+
+        assert!(
+            view.read_with(view_cx, |view, _| view.pending_archives.is_empty()),
+            "窗口到期后归档提示应清空"
+        );
+        let activity = view.read_with(view_cx, |view, _| {
+            view.store
+                .as_ref()
+                .and_then(|store| store.session_activity(&session_id).ok().flatten())
+        });
+        assert!(
+            activity.and_then(|entry| entry.archived_at).is_some(),
+            "窗口到期必须保留归档状态"
+        );
+        assert!(view.read_with(view_cx, |view, _| view
+            .archived_sessions
+            .iter()
+            .any(|entry| entry.session.id == session_id)));
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .nodes
+                .iter()
+                .flat_map(|node| node.sessions.iter())
+                .all(|session| session.id != session_id)),
+            "到期后会话仍在活动树之外"
+        );
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view_cx.debug_bounds("wb-undo-archive").is_none(),
+            "到期后归档提示条应消失"
+        );
+    }
+
+    /// 侧栏「已归档」区默认收起、显示真实数量；展开后归档行不可选中，「恢复」带
+    /// 会话回到活动树并清空归档时间戳。
+    #[gpui_kit::test]
+    fn archived_section_lists_and_restores_sessions(cx: &mut TestAppContext) {
+        let (view, archived, kept, _dir) = {
+            let (view, view_cx, ids, dir) = memory_store_view_with_titles(
+                cx,
+                "/tmp/melody-m59-archived-list",
+                &["已归档会话", "活动会话"],
+            );
+            let archived = ids[0].clone();
+            let kept = ids[1].clone();
+            view_cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.archive_session(&archived, cx);
+                    view.dismiss_all_archives(cx);
+                });
+            });
+            assert_eq!(
+                view.read_with(view_cx, |view, _| view.archived_sessions.len()),
+                1
+            );
+            (view, archived, kept, dir)
+        };
+
+        let (_sidebar, sidebar_cx) =
+            cx.add_window_view(|_, cx| WorkbenchSidebar::new(view.clone(), cx));
+        sidebar_cx.simulate_resize(size(px(240.0), px(720.0)));
+        sidebar_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            sidebar_cx.debug_bounds("wb-archived-section").is_some(),
+            "侧栏应渲染已归档入口"
+        );
+        assert!(
+            sidebar_cx.debug_bounds("wb-archived-count").is_some(),
+            "已归档入口应显示真实数量"
+        );
+        assert!(
+            sidebar_cx.debug_bounds("wb-archived-body").is_none(),
+            "已归档区默认收起"
+        );
+
+        let toggle = sidebar_cx
+            .debug_bounds("wb-archived-toggle")
+            .expect("已归档折叠按钮");
+        sidebar_cx.simulate_click(toggle.center(), Modifiers::default());
+        sidebar_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            sidebar_cx.debug_bounds("wb-archived-body").is_some(),
+            "展开后应显示已归档列表"
+        );
+        let row = sidebar_cx
+            .debug_bounds(leak_selector(format!("wb-archived-row-{archived}")))
+            .expect("已归档行应渲染");
+        let restore = sidebar_cx
+            .debug_bounds(leak_selector(format!("wb-archived-restore-{archived}")))
+            .expect("已归档行应有恢复按钮");
+
+        // 点已归档行本身不可选中会话。
+        let active_before = sidebar_cx.update(|_, cx| view.read(cx).active_session.clone());
+        sidebar_cx.simulate_click(
+            point(row.left() + px(24.), row.center().y),
+            Modifiers::default(),
+        );
+        let active_after = sidebar_cx.update(|_, cx| view.read(cx).active_session.clone());
+        assert_eq!(active_after, active_before, "已归档行不可选中");
+
+        sidebar_cx.simulate_click(restore.center(), Modifiers::default());
+        let archived_empty = sidebar_cx.update(|_, cx| view.read(cx).archived_sessions.is_empty());
+        assert!(archived_empty, "恢复后已归档列表应清空");
+        let in_active_tree = sidebar_cx.update(|_, cx| {
+            view.read(cx)
+                .nodes
+                .iter()
+                .flat_map(|node| node.sessions.iter())
+                .any(|session| session.id == archived)
+        });
+        assert!(in_active_tree, "恢复后会话应回到活动树");
+        let kept_still_active = sidebar_cx.update(|_, cx| {
+            view.read(cx)
+                .nodes
+                .iter()
+                .flat_map(|node| node.sessions.iter())
+                .any(|session| session.id == kept)
+        });
+        assert!(kept_still_active, "其他活动会话不受影响");
+        let activity = sidebar_cx.update(|_, cx| {
+            view.read(cx)
+                .store
+                .as_ref()
+                .and_then(|store| store.session_activity(&archived).ok().flatten())
+        });
+        assert_eq!(
+            activity.and_then(|entry| entry.archived_at),
+            None,
+            "恢复必须清空 archived_at"
+        );
+        sidebar_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            sidebar_cx.debug_bounds("wb-archived-body").is_some(),
+            "恢复后已归档区保持展开并显示空态"
+        );
+        assert!(
+            sidebar_cx
+                .debug_bounds(leak_selector(format!("wb-archived-row-{archived}")))
+                .is_none(),
+            "恢复后归档行应从已归档列表消失"
         );
     }
 

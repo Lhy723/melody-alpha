@@ -430,6 +430,23 @@ CREATE INDEX IF NOT EXISTS idx_queued_prompts_session_position
     ON queued_prompts (session_id, position);
 "#;
 
+/// 迁移 9：会话置顶与归档（`sessions.pinned_at` / `sessions.archived_at`）。
+///
+/// 两列都是可空 INTEGER 时间戳（毫秒），老库补列后为 NULL：
+/// - `pinned_at`：置顶时刻；同工作区里置顶行排在未置顶之前；
+/// - `archived_at`：归档时刻；非 NULL 的会话从活动树 / 首页 Pickup 移出，
+///   只在「已归档」区可见，恢复时清回 NULL。非正值视为无效时间戳，
+///   读取时按未设置处理，恢复时一并清掉。
+const MIGRATION_V9: &str = r#"
+ALTER TABLE sessions ADD COLUMN pinned_at INTEGER;
+ALTER TABLE sessions ADD COLUMN archived_at INTEGER;
+
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace_pinned
+    ON sessions (workspace_id, pinned_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace_archived
+    ON sessions (workspace_id, archived_at DESC);
+"#;
+
 /// 全部迁移，按版本号升序。
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -464,10 +481,27 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         sql: MIGRATION_V8,
     },
+    Migration {
+        version: 9,
+        sql: MIGRATION_V9,
+    },
 ];
 
 /// 当前代码期望的 Schema 版本。
-pub const LATEST_VERSION: i64 = 8;
+pub const LATEST_VERSION: i64 = 9;
+
+/// 会话的置顶 / 归档时间戳（`None` 表示未置顶 / 未归档）。
+///
+/// `Session` 模型保持原样以兼容既有查询；这两列由 [`crate::SessionRepo`]
+/// 的 `activity` / `set_pinned` / `set_archived` 读写。读取时非正值按
+/// 未设置处理，避免手工改库留下的 0 / 负值被当成有效时间戳。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionPinArchive {
+    /// 置顶时刻（毫秒）。
+    pub pinned_at: Option<i64>,
+    /// 归档时刻（毫秒）。
+    pub archived_at: Option<i64>,
+}
 
 /// 应用所有未执行的迁移（幂等、原子）。
 pub(crate) fn migrate(db: &Db) -> Result<(), DbError> {

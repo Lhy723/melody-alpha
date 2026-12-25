@@ -300,6 +300,9 @@ fn schema_columns_match_the_contract() -> Result<(), Box<dyn std::error::Error>>
                 ("updated_at", "INTEGER"),
                 // 迁移 4 追加（ALTER TABLE 只能把新列加在末尾）。
                 ("acp_session_id", "TEXT"),
+                // 迁移 9 追加：会话置顶 / 归档时间戳（可空）。
+                ("pinned_at", "INTEGER"),
+                ("archived_at", "INTEGER"),
             ],
         ),
         (
