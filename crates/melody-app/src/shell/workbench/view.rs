@@ -807,12 +807,21 @@ impl WorkbenchView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         // 待回答的提问卡优先接键盘：数字选项、←/→ 切题、Enter 前进 / 提交、
-        // Esc 取消。焦点在 Composer 或提问输入框里时让位给输入（Cmd/Ctrl+Enter
-        // 例外：直接提交）；查找条打开时也让位。
+        // Esc 取消。焦点在 Composer 或提问输入框里时让位给输入，只拦截
+        // Cmd/Ctrl+Enter（前进 / 提交）与纯 Esc（取消）；其余组合键（如
+        // Cmd/Ctrl+←/→、Cmd/Ctrl+1）交还输入框处理。查找条打开时也让位。
         if self.question_active() && !self.home_view_active() && !self.find_open {
             let secondary = modifiers.secondary(cx);
+            let plain = modifiers.number_of_modifiers() == 0;
+            let secondary_enter =
+                key == "enter" && secondary && modifiers.number_of_modifiers() == 1;
             let typing = self.composer_focused || self.question_input_focused;
-            if (secondary || !typing) && self.handle_question_key(key, window, cx) {
+            let question_key = if typing {
+                secondary_enter || (key == "escape" && plain)
+            } else {
+                plain || secondary_enter
+            };
+            if question_key && self.handle_question_key(key, window, cx) {
                 cx.stop_propagation();
                 window.refresh();
                 return;
@@ -21031,6 +21040,260 @@ mod layout_tests {
             assert!(!view.question_inputs.contains_key(&key_a));
             assert!(view.question_inputs.contains_key(&key_b));
         });
+    }
+
+    /// 提问输入框聚焦时：普通按键照常输入，只有 Cmd/Ctrl+Enter（前进 / 提交）
+    /// 与纯 Esc（取消）交给提问卡；Cmd/Ctrl+←/→/1 等组合键交还输入框，
+    /// 不得切题、回退或选中选项。
+    #[gpui_kit::test]
+    fn question_input_lets_modified_keys_through_and_submits_with_secondary_enter(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        cx.update(|window, _| window.activate_window());
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "键盘测试");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let questions = agents_acp::protocol::parse_question_form(&serde_json::json!({
+            "type": "object",
+            "required": ["env"],
+            "properties": {
+                "env": {
+                    "type": "string",
+                    "title": "部署环境",
+                    "oneOf": [
+                        { "const": "staging", "title": "预发" },
+                        { "const": "prod", "title": "生产" },
+                        { "const": "other", "title": "其他" }
+                    ]
+                },
+                "env_other": { "type": "string", "title": "其他环境" },
+                "note": { "type": "string", "title": "备注" }
+            }
+        }))
+        .expect("schema 应解析成功");
+        assert_eq!(questions.len(), 2);
+        view.update(cx, |view, cx| {
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            view.chats.insert(session_id.clone(), chat);
+            view.apply_engine_events(
+                vec![EngineEvent::QuestionRequest {
+                    session_id: session_id.clone(),
+                    request_id: RpcId::Number(9),
+                    title: "部署前确认".to_string(),
+                    message: "部署前确认".to_string(),
+                    questions,
+                    queue: 1,
+                }],
+                cx,
+            );
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let focus_question_input = |cx: &mut VisualTestContext| {
+            let input = cx.debug_bounds("wb-question-input").expect("提问输入框");
+            cx.simulate_click(input.center(), Modifiers::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        };
+        let deck_state = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let deck = view
+                    .chats
+                    .get(&session_id)
+                    .and_then(|chat| chat.question_deck())
+                    .expect("提问卡");
+                (
+                    deck.step,
+                    deck.draft()
+                        .map(|draft| draft.selected.clone())
+                        .unwrap_or_default(),
+                    deck.draft()
+                        .map(|draft| draft.text.clone())
+                        .unwrap_or_default(),
+                )
+            })
+        };
+        let input_value = |cx: &mut VisualTestContext, step: usize, request: i64| {
+            view.read_with(cx, |view, cx| {
+                view.question_inputs
+                    .get(&(session_id.clone(), RpcId::Number(request), step))
+                    .expect("提问输入框")
+                    .read(cx)
+                    .value()
+            })
+        };
+
+        // 焦点进入第 0 题的「其他」输入框。
+        focus_question_input(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.question_input_focused, "输入框应获得焦点");
+            assert!(!view.composer_focused);
+        });
+
+        // Cmd/Ctrl+1 不得选中选项。
+        cx.simulate_keystrokes("secondary-1");
+        cx.run_until_parked();
+        assert!(deck_state(cx).1.is_empty(), "Cmd/Ctrl+1 不应选中选项");
+
+        // 普通输入正常进入输入框，并同步到当前题草稿。
+        cx.simulate_input("staging");
+        cx.run_until_parked();
+        assert_eq!(input_value(cx, 0, 9), "staging");
+        let (step, selected, text) = deck_state(cx);
+        assert_eq!(step, 0, "纯文本输入不应切题");
+        assert!(selected.is_empty(), "纯文本回答不得顺带勾选选项");
+        assert_eq!(text, "staging");
+
+        // 已答必答题后 Cmd/Ctrl+→ 仍不得切题。
+        cx.simulate_keystrokes("secondary-right");
+        cx.run_until_parked();
+        assert_eq!(deck_state(cx).0, 0, "Cmd/Ctrl+→ 不应切换问题");
+
+        // 纯 Enter 交给输入框：同步文本后前进到下一题（非最后一题）。
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(deck_state(cx).0, 1, "输入框 Enter 应前进到第 2 题");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 第 1 题（备注自由文本）：Cmd/Ctrl+← 不得回到上一题。
+        focus_question_input(cx);
+        cx.simulate_keystrokes("secondary-left");
+        cx.run_until_parked();
+        assert_eq!(deck_state(cx).0, 1, "Cmd/Ctrl+← 不应回退问题");
+
+        cx.simulate_input("done");
+        cx.run_until_parked();
+        assert_eq!(input_value(cx, 1, 9), "done");
+        assert_eq!(deck_state(cx).2, "done");
+
+        // Cmd/Ctrl+Enter 在最后一题提交整张表单。
+        cx.simulate_keystrokes("secondary-enter");
+        cx.run_until_parked();
+        let (pending, notices, command) = view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话状态");
+            let notices = chat
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Notice { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let command = view
+                .sent_commands
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    EngineCmd::RespondQuestion {
+                        request_id,
+                        action,
+                        answers,
+                        ..
+                    } => Some((request_id.clone(), *action, answers.clone())),
+                    _ => None,
+                });
+            (chat.questions.len(), notices, command)
+        });
+        assert_eq!(pending, 0, "Cmd/Ctrl+Enter 提交后应移出待答队列");
+        assert!(
+            notices.iter().any(|text| text.contains("已提交提问")),
+            "应记录回答摘要：{notices:?}"
+        );
+        let (request_id, action, answers) = command.expect("应下发 RespondQuestion");
+        assert_eq!(request_id, RpcId::Number(9));
+        assert_eq!(action, melody_engine::types::QuestionAction::Accept);
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].text, "staging");
+        assert_eq!(answers[1].text, "done");
+
+        // 纯 Esc 在输入框聚焦时按提问卡语义取消。
+        let cancel_questions = agents_acp::protocol::parse_question_form(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "reason": { "type": "string", "title": "原因" }
+            }
+        }))
+        .expect("schema 应解析成功");
+        view.update(cx, |view, cx| {
+            if let Some(chat) = view.chats.get_mut(&session_id) {
+                chat.question(super::question_card::QuestionCard {
+                    request_id: RpcId::Number(10),
+                    title: "取消确认".to_string(),
+                    message: "取消确认".to_string(),
+                    questions: cancel_questions,
+                });
+            }
+            view.question_focus_pending = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        focus_question_input(cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        let (pending, notices, command) = view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话状态");
+            let notices = chat
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Notice { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let command = view
+                .sent_commands
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    EngineCmd::RespondQuestion {
+                        request_id,
+                        action,
+                        answers,
+                        ..
+                    } if request_id == &RpcId::Number(10) => Some((*action, answers.clone())),
+                    _ => None,
+                });
+            (chat.questions.len(), notices, command)
+        });
+        assert_eq!(pending, 0, "Esc 应取消并移出提问卡");
+        assert!(
+            notices.iter().any(|text| text.contains("已取消提问")),
+            "应记录取消摘要：{notices:?}"
+        );
+        let (action, answers) = command.expect("应下发取消答复");
+        assert_eq!(action, melody_engine::types::QuestionAction::Cancel);
+        assert!(answers.is_empty());
     }
 
     /// 建一个带真实内存库（`WorkbenchStore::open_in_memory`）的工作台视图：
