@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use agents_db::SessionStatus;
+use agents_db::{Delegation, SessionStatus};
 use gpui_kit::ScrollHandle;
 use melody_engine::{
     CommandView, PermissionView, PlanEntryView, RpcId, StoredMessage, ToolCallView, TurnUsage,
@@ -17,6 +17,194 @@ use crate::motion::{PresenceTransition, DURATION_STANDARD};
 
 /// 离底超过这个像素距离才显示「跳到最新」按钮，避免轻微滚动就闪烁。
 pub(super) const JUMP_VISIBLE_THRESHOLD: f32 = 24.0;
+
+/// 子智能体栏提示词预览的最大字符数。
+pub(super) const SUBAGENT_PROMPT_PREVIEW_CHARS: usize = 48;
+/// 子智能体栏标题的最大字符数。
+pub(super) const SUBAGENT_TITLE_PREVIEW_CHARS: usize = 32;
+/// 子智能体栏回执文案的最大字符数。
+pub(super) const SUBAGENT_MESSAGE_PREVIEW_CHARS: usize = 24;
+
+/// 委派状态分类：由 `Delegation::status` 的真实取值映射，不猜状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubagentState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl SubagentState {
+    /// 按真实委派状态字符串分类；未知值沿用运行中（与卡片口径一致）。
+    pub fn from_status(status: &str) -> Self {
+        match status {
+            "queued" | "pending" => Self::Queued,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Running,
+        }
+    }
+
+    /// 界面展示的状态文案。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "排队中",
+            Self::Running => "运行中",
+            Self::Done => "已完成",
+            Self::Failed => "失败",
+            Self::Cancelled => "已停止",
+            Self::Interrupted => "已中断",
+        }
+    }
+
+    /// 是否仍在进行（排队或运行）。
+    pub fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+/// 子智能体栏一行：一条真实委托 + 子会话标题（可选）的纯展示数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SubagentBarRow {
+    /// 委托 id（点击揭示用）。
+    pub delegation_id: String,
+    /// 子会话 id；缺失或不存在时点击给出诚实提示。
+    pub child_session_id: Option<String>,
+    /// 子会话标题；没有标题时退回「委派 · Agent」。
+    pub title: String,
+    /// 单行提示词预览（空白折叠、超长截断）。
+    pub prompt_preview: String,
+    /// 真实状态分类。
+    pub state: SubagentState,
+    /// 最新回执（如「等待审批」），空则无。
+    pub message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl SubagentBarRow {
+    /// 是否仍在运行 / 排队。
+    pub fn active(&self) -> bool {
+        self.state.active()
+    }
+
+    /// 状态文案。
+    pub fn status_label(&self) -> &'static str {
+        self.state.label()
+    }
+}
+
+/// 构建一行所需的输入：一条委托记录与它可选的子会话标题。
+pub(super) struct SubagentBarInput<'a> {
+    pub delegation: &'a Delegation,
+    pub child_title: Option<&'a str>,
+}
+
+/// 子智能体栏模型：当前会话的子委托列表 + 运行 / 排队数量徽标。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SubagentBarModel {
+    pub rows: Vec<SubagentBarRow>,
+    /// 仍在运行 / 排队的委派数。
+    pub active_count: usize,
+}
+
+impl SubagentBarModel {
+    /// 没有子委托时整条栏隐藏。
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// 徽标文案：有进行中的显示进行数量，否则显示总数。
+    pub fn badge_text(&self) -> String {
+        if self.active_count > 0 {
+            format!("{} 运行中", self.active_count)
+        } else {
+            format!("{} 个", self.rows.len())
+        }
+    }
+}
+
+/// 单行预览：空白折叠成一个空格，超长按字符截断并补省略号。
+pub(super) fn preview_text(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        return single_line;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out: String = single_line.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// 构建当前会话的子智能体栏：只收本会话的子委托，按委托 id / 子会话 id 去重；
+/// 进行中的按创建时间倒序排前，已结束的按更新时间倒序排后（与 Kettu 一致）。
+pub(super) fn build_subagent_bar<'a>(
+    parent_session_id: &str,
+    inputs: impl IntoIterator<Item = SubagentBarInput<'a>>,
+) -> SubagentBarModel {
+    let mut rows: Vec<SubagentBarRow> = Vec::new();
+    for input in inputs {
+        let delegation = input.delegation;
+        if delegation.parent_session_id.as_deref() != Some(parent_session_id) {
+            continue;
+        }
+        let duplicate = rows.iter().any(|row| {
+            row.delegation_id == delegation.id
+                || (delegation.child_session_id.is_some()
+                    && row.child_session_id == delegation.child_session_id)
+        });
+        if duplicate {
+            continue;
+        }
+        let agent_name = if delegation.agent_name.trim().is_empty() {
+            delegation.target_agent.clone()
+        } else {
+            delegation.agent_name.clone()
+        };
+        let raw_title = input
+            .child_title
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("委派 · {agent_name}"));
+        let state = SubagentState::from_status(&delegation.status);
+        rows.push(SubagentBarRow {
+            delegation_id: delegation.id.clone(),
+            child_session_id: delegation.child_session_id.clone(),
+            title: preview_text(&raw_title, SUBAGENT_TITLE_PREVIEW_CHARS),
+            prompt_preview: preview_text(&delegation.prompt, SUBAGENT_PROMPT_PREVIEW_CHARS),
+            state,
+            message: delegation
+                .message
+                .as_deref()
+                .map(|message| preview_text(message, SUBAGENT_MESSAGE_PREVIEW_CHARS))
+                .filter(|message| !message.is_empty()),
+            created_at: delegation.created_at,
+            updated_at: delegation.updated_at,
+        });
+    }
+    rows.sort_by(|a, b| {
+        b.active()
+            .cmp(&a.active())
+            .then_with(|| {
+                if a.active() {
+                    b.created_at.cmp(&a.created_at)
+                } else {
+                    b.updated_at.cmp(&a.updated_at)
+                }
+            })
+            .then_with(|| a.delegation_id.cmp(&b.delegation_id))
+    });
+    let active_count = rows.iter().filter(|row| row.active()).count();
+    SubagentBarModel { rows, active_count }
+}
 
 /// 对话流当前是否滚离底部（`offset` 与 `max_offset` 都是 GPUI 的负向偏移）。
 ///
@@ -129,6 +317,12 @@ pub(super) struct ChatState {
     pub scroll: ScrollHandle,
     /// 内联审批队列的滚动句柄：路径 / diff 再多也只在中区滚动，不推走 Composer。
     pub approvals_scroll: ScrollHandle,
+    /// 子智能体栏是否展开（收起后保留头部与计数徽标）。
+    pub subagent_bar_open: bool,
+    /// 子智能体栏列表的显隐过渡（有限淡入 / 上浮，`reduce_motion` 瞬切）。
+    pub subagent_bar_presence: PresenceTransition,
+    /// 点击不可用子会话时的诚实提示（挂在对应会话上）。
+    pub subagent_note: Option<String>,
 }
 
 impl Default for ChatState {
@@ -156,7 +350,25 @@ impl ChatState {
             last_offset: 0.0,
             scroll: ScrollHandle::new(),
             approvals_scroll: ScrollHandle::new(),
+            subagent_bar_open: true,
+            subagent_bar_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            subagent_note: None,
         }
+    }
+
+    /// 折叠 / 展开子智能体栏列表。
+    pub fn toggle_subagent_bar(&mut self) {
+        self.subagent_bar_open = !self.subagent_bar_open;
+    }
+
+    /// 记录子会话不可用提示。
+    pub fn set_subagent_note(&mut self, text: String) {
+        self.subagent_note = Some(text);
+    }
+
+    /// 清掉子会话不可用提示。
+    pub fn clear_subagent_note(&mut self) {
+        self.subagent_note = None;
     }
 
     /// 是否正在跑回合。
@@ -645,5 +857,194 @@ mod tests {
         assert_eq!(chat.plan_progress(), (0, 0));
         chat.toggle_plan();
         assert!(chat.plan_open);
+    }
+
+    fn bar_delegation(
+        id: &str,
+        parent: &str,
+        child: Option<&str>,
+        status: &str,
+        created_at: i64,
+        updated_at: i64,
+        prompt: &str,
+    ) -> Delegation {
+        let mut delegation = Delegation::new(id, "codex", prompt);
+        delegation.parent_session_id = Some(parent.to_string());
+        delegation.child_session_id = child.map(str::to_string);
+        delegation.agent_name = "Codex CLI".to_string();
+        delegation.status = status.to_string();
+        delegation.created_at = created_at;
+        delegation.updated_at = updated_at;
+        delegation
+    }
+
+    fn bar_inputs(delegations: &[Delegation]) -> Vec<SubagentBarInput<'_>> {
+        delegations
+            .iter()
+            .map(|delegation| SubagentBarInput {
+                delegation,
+                child_title: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn subagent_state_labels_follow_real_delegation_status() {
+        for (status, state, label, active) in [
+            ("queued", SubagentState::Queued, "排队中", true),
+            ("pending", SubagentState::Queued, "排队中", true),
+            ("running", SubagentState::Running, "运行中", true),
+            ("done", SubagentState::Done, "已完成", false),
+            ("failed", SubagentState::Failed, "失败", false),
+            ("cancelled", SubagentState::Cancelled, "已停止", false),
+            ("interrupted", SubagentState::Interrupted, "已中断", false),
+            ("unexpected", SubagentState::Running, "运行中", true),
+        ] {
+            let parsed = SubagentState::from_status(status);
+            assert_eq!(parsed, state, "状态 {status} 分类不对");
+            assert_eq!(parsed.label(), label, "状态 {status} 文案不对");
+            assert_eq!(parsed.active(), active, "状态 {status} 活跃判定不对");
+        }
+    }
+
+    #[test]
+    fn subagent_bar_filters_parent_and_dedupes_rows() {
+        let first = bar_delegation("d1", "parent", Some("child-1"), "running", 1, 1, "第一条");
+        let duplicate_id = bar_delegation(
+            "d1",
+            "parent",
+            Some("child-other"),
+            "done",
+            2,
+            2,
+            "重复 id 应忽略",
+        );
+        let duplicate_child = bar_delegation(
+            "d2",
+            "parent",
+            Some("child-1"),
+            "running",
+            3,
+            3,
+            "重复子会话应忽略",
+        );
+        let other_parent =
+            bar_delegation("d3", "other", Some("child-3"), "running", 4, 4, "别的会话");
+        let inputs = vec![
+            SubagentBarInput {
+                delegation: &first,
+                child_title: Some("子会话一"),
+            },
+            SubagentBarInput {
+                delegation: &duplicate_id,
+                child_title: None,
+            },
+            SubagentBarInput {
+                delegation: &duplicate_child,
+                child_title: None,
+            },
+            SubagentBarInput {
+                delegation: &other_parent,
+                child_title: None,
+            },
+        ];
+        let model = build_subagent_bar("parent", inputs);
+        assert_eq!(
+            model.rows.len(),
+            1,
+            "同 id / 同子会话只留一行，且过滤别的父会话"
+        );
+        assert_eq!(model.rows[0].delegation_id, "d1");
+        assert_eq!(model.rows[0].title, "子会话一");
+        assert_eq!(model.rows[0].prompt_preview, "第一条");
+        assert_eq!(model.active_count, 1);
+    }
+
+    #[test]
+    fn subagent_bar_orders_active_first_then_finished_newest_first() {
+        let delegations = vec![
+            bar_delegation("running-old", "p", Some("c1"), "running", 10, 10, "old"),
+            bar_delegation("running-new", "p", Some("c2"), "running", 30, 30, "new"),
+            bar_delegation("done", "p", Some("c3"), "done", 5, 100, "done"),
+            bar_delegation("failed", "p", Some("c4"), "failed", 40, 50, "failed"),
+            bar_delegation("queued", "p", Some("c5"), "queued", 20, 20, "queued"),
+        ];
+        let model = build_subagent_bar("p", bar_inputs(&delegations));
+        let order: Vec<&str> = model
+            .rows
+            .iter()
+            .map(|row| row.delegation_id.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            vec!["running-new", "queued", "running-old", "done", "failed"],
+            "进行中按创建时间倒序排前，已结束按更新时间倒序排后"
+        );
+        assert_eq!(model.active_count, 3);
+        assert_eq!(model.badge_text(), "3 运行中");
+        assert_eq!(model.rows[0].status_label(), "运行中");
+        assert_eq!(model.rows[3].status_label(), "已完成");
+        assert_eq!(model.rows[4].status_label(), "失败");
+    }
+
+    #[test]
+    fn subagent_bar_active_count_and_badge_drop_to_total_when_finished() {
+        let delegations = vec![
+            bar_delegation("a", "p", Some("c1"), "done", 1, 5, "a"),
+            bar_delegation("b", "p", Some("c2"), "interrupted", 2, 6, "b"),
+        ];
+        let model = build_subagent_bar("p", bar_inputs(&delegations));
+        assert_eq!(model.active_count, 0);
+        assert_eq!(model.badge_text(), "2 个");
+        assert_eq!(model.rows[0].delegation_id, "b", "按更新时间倒序");
+        assert_eq!(model.rows[0].status_label(), "已中断");
+        assert!(build_subagent_bar("p", bar_inputs(&[])).is_empty());
+    }
+
+    #[test]
+    fn subagent_bar_previews_collapse_whitespace_and_truncate_by_chars() {
+        let long_prompt = format!("检查\n{}\n并发\t问题", "非常长的任务描述".repeat(12));
+        let long_title = "这是一个很长的子会话标题".repeat(4);
+        let delegation = bar_delegation("d1", "p", Some("child-1"), "running", 1, 1, &long_prompt);
+        let model = build_subagent_bar(
+            "p",
+            vec![SubagentBarInput {
+                delegation: &delegation,
+                child_title: Some(&long_title),
+            }],
+        );
+        let row = &model.rows[0];
+        assert_eq!(
+            row.prompt_preview.chars().count(),
+            SUBAGENT_PROMPT_PREVIEW_CHARS + 1,
+            "中文按字符截断并补省略号"
+        );
+        assert!(row.prompt_preview.ends_with('…'));
+        assert!(!row.prompt_preview.contains('\n') && !row.prompt_preview.contains('\t'));
+        assert_eq!(row.title.chars().count(), SUBAGENT_TITLE_PREVIEW_CHARS + 1);
+        assert!(row.title.ends_with('…'));
+
+        // 没有子会话标题时退回「委派 · Agent」；短提示词原样保留。
+        let short = bar_delegation("d2", "p", None, "done", 2, 2, "  短任务  ");
+        let model = build_subagent_bar("p", bar_inputs(&[short]));
+        assert_eq!(model.rows[0].title, "委派 · Codex CLI");
+        assert_eq!(model.rows[0].prompt_preview, "短任务");
+        assert_eq!(preview_text("a\n b   c", 10), "a b c");
+        assert_eq!(preview_text("abcdef", 3), "abc…");
+        assert_eq!(preview_text("abcdef", 0), "");
+    }
+
+    #[test]
+    fn subagent_bar_toggle_and_note_stay_per_chat_state() {
+        let mut chat = ChatState::new();
+        assert!(chat.subagent_bar_open, "默认展开");
+        chat.toggle_subagent_bar();
+        assert!(!chat.subagent_bar_open);
+        chat.toggle_subagent_bar();
+        assert!(chat.subagent_bar_open);
+        chat.set_subagent_note("子会话不可用".to_string());
+        assert_eq!(chat.subagent_note.as_deref(), Some("子会话不可用"));
+        chat.clear_subagent_note();
+        assert!(chat.subagent_note.is_none());
     }
 }

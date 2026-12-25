@@ -49,7 +49,10 @@ use melody_mcp_bridge::{ExposedTool, McpBridge};
 use melody_pty::PtySession;
 
 use super::attachments::{self, AttachedImage};
-use super::chat::{scrolled_away_from_bottom, Block, ChatDefaults, ChatState};
+use super::chat::{
+    build_subagent_bar, scrolled_away_from_bottom, Block, ChatDefaults, ChatState,
+    SubagentBarInput, SubagentBarModel, SubagentBarRow, SubagentState,
+};
 use super::context_panel::ContextPanel;
 use super::export;
 use super::find::{self, FindDirection, FindField, FindOverlay, FindResults};
@@ -3488,22 +3491,87 @@ impl WorkbenchView {
 
     /// 打开委派子会话（不进侧栏，靠 `child_sessions` 兜底）。
     fn open_delegation(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some((child_id, workspace_id)) = self.delegations.get(id).and_then(|card| {
-            card.delegation
-                .child_session_id
-                .clone()
-                .map(|child| (child, card.delegation.workspace_id.clone()))
-        }) else {
+        self.reveal_delegation(id, cx);
+    }
+
+    /// 点击子智能体栏的一行：切到对应子会话；子会话不在内存里时回库补读，
+    /// 仍找不到则留在当前会话并给出诚实提示。
+    fn reveal_delegation(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(delegation) = self.delegations.get(id).map(|card| card.delegation.clone()) else {
             return;
         };
-        let workspace_id = workspace_id.or_else(|| {
-            self.active_session()
-                .map(|session| session.workspace_id.clone())
-        });
+        let parent_id = self.active_session.clone();
+        let note = |view: &mut Self, text: &str, cx: &mut Context<Self>| {
+            if let Some(parent) = parent_id.as_deref() {
+                view.chats
+                    .entry(parent.to_string())
+                    .or_default()
+                    .set_subagent_note(text.to_string());
+            }
+            cx.notify();
+        };
+        let Some(child_id) = delegation.child_session_id.clone() else {
+            note(self, "子会话不可用：这条委派没有关联的子会话", cx);
+            return;
+        };
+        if self.session_by_id(&child_id).is_none() {
+            let fetched = self
+                .store
+                .as_ref()
+                .map(|store| store.get_session(&child_id));
+            match fetched {
+                Some(Ok(Some(child))) => {
+                    self.child_sessions.insert(child_id.clone(), child);
+                }
+                Some(Ok(None)) | None => {
+                    note(self, "子会话不可用：找不到对应的子会话（可能已被删除）", cx);
+                    return;
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "读取委派子会话失败");
+                    note(self, "子会话不可用：读取子会话失败", cx);
+                    return;
+                }
+            }
+        }
+        let workspace_id = delegation
+            .workspace_id
+            .clone()
+            .or_else(|| {
+                self.session_by_id(&child_id)
+                    .map(|session| session.workspace_id.clone())
+            })
+            .or_else(|| self.active_workspace.clone());
         let Some(workspace_id) = workspace_id else {
+            note(self, "子会话不可用：缺少工作区信息", cx);
             return;
         };
+        if let Some(parent) = parent_id.as_deref() {
+            if let Some(chat) = self.chats.get_mut(parent) {
+                chat.clear_subagent_note();
+            }
+        }
         self.select_session(&workspace_id, &child_id, cx);
+    }
+
+    /// 当前会话的子智能体栏模型：只收本会话的委托，直接读取内存里的
+    /// `delegations`，插入 / 结束事件改写后下一帧即反映。
+    fn subagent_bar_model(&self, session_id: &str) -> SubagentBarModel {
+        let inputs = self.delegations.values().filter_map(|card| {
+            let delegation = &card.delegation;
+            (delegation.parent_session_id.as_deref() == Some(session_id)).then(|| {
+                let child_title = delegation
+                    .child_session_id
+                    .as_deref()
+                    .and_then(|child_id| self.session_by_id(child_id))
+                    .map(|session| session.title.as_str());
+                SubagentBarInput {
+                    delegation,
+                    child_title,
+                }
+            })
+        });
+        build_subagent_bar(session_id, inputs)
     }
 
     /// 暂存一段真实选区文本（空选不覆盖已有暂存）。
@@ -6919,6 +6987,7 @@ impl WorkbenchView {
             let find_bar = self.render_find_bar(weak, window, cx);
             let composer = self.render_composer(weak, &session_id, window, cx);
             let workflow_progress = self.render_workflow_progress(weak, &session_id, cx);
+            let subagent_bar = self.render_subagent_bar(weak, &session_id, window, cx);
             // 对话区必须撑满主区：横排行默认 `items_center`，`flex_1` 只作用于主轴
             // （宽度），交叉轴高度会退化成内容高度。100 行 Markdown 表格因此把
             // `wb-chat` 撑到约 2000px，Composer 被推到视口下方裁掉，transcript 的
@@ -6928,6 +6997,7 @@ impl WorkbenchView {
                 .flex_1()
                 .min_h_0()
                 .when_some(workflow_progress, |this, bar| this.child(bar))
+                .when_some(subagent_bar, |this, bar| this.child(bar))
                 .child(transcript)
                 .child(approvals)
                 .when_some(plan, |this, plan| this.child(plan))
@@ -8045,6 +8115,160 @@ impl WorkbenchView {
                 .pt(px(2.))
                 .pb(px(4.))
                 .child(probe(panel, "wb-plan"))
+                .into_any_element(),
+        )
+    }
+
+    /// 子智能体栏：当前会话有子委托时显示在对话流上方。
+    ///
+    /// 头部始终显示数量徽标与折叠开关；展开后列出每行子会话标题、提示词
+    /// 预览与真实状态，点击切到对应子会话。列表显隐用有限过渡，
+    /// `reduce_motion` 瞬切。
+    fn render_subagent_bar(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let model = self.subagent_bar_model(session_id);
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let now = Instant::now();
+        if model.is_empty() {
+            if let Some(chat) = self.chats.get_mut(session_id) {
+                chat.subagent_bar_presence
+                    .set_open(false, now, reduce_motion);
+                if chat.subagent_bar_presence.is_running(now) {
+                    window.request_animation_frame();
+                }
+            }
+            return None;
+        }
+        let (open, expanded, progress, note) = {
+            let chat = self.chats.get_mut(session_id)?;
+            chat.subagent_bar_presence
+                .set_open(chat.subagent_bar_open, now, reduce_motion);
+            if chat.subagent_bar_presence.is_running(now) {
+                window.request_animation_frame();
+            }
+            (
+                chat.subagent_bar_open,
+                chat.subagent_bar_presence.is_mounted(now),
+                chat.subagent_bar_presence.progress(now),
+                chat.subagent_note.clone(),
+            )
+        };
+        let theme = cx.theme();
+        let border = theme.border;
+        let surface = theme.muted;
+        let foreground = theme.foreground;
+        let muted = theme.muted_foreground;
+        let warning = theme.warning;
+        let primary = theme.primary;
+        let active = model.active_count;
+        let badge_color = if active > 0 { primary } else { muted };
+        let badge_text = model.badge_text();
+
+        let weak_toggle = weak.clone();
+        let toggle_session = session_id.to_string();
+        let toggle = probe(
+            Button::new("wb-subagent-toggle")
+                .ghost()
+                .xsmall()
+                .label(if open { "收起" } else { "展开" })
+                .icon(
+                    Icon::new(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size_2(),
+                )
+                .on_click(move |_, _, cx| {
+                    let session_id = toggle_session.clone();
+                    let _ = weak_toggle.update(cx, |view, cx| {
+                        if let Some(chat) = view.chats.get_mut(&session_id) {
+                            chat.toggle_subagent_bar();
+                        }
+                        cx.notify();
+                    });
+                }),
+            "wb-subagent-toggle",
+        );
+
+        let header = h_flex()
+            .id("wb-subagent-bar-header")
+            .w_full()
+            .items_center()
+            .gap_1p5()
+            .child(Icon::new(IconName::Split).size_3().text_color(badge_color))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .text_color(foreground)
+                    .child("子智能体"),
+            )
+            .child(probe(
+                div()
+                    .id("wb-subagent-count")
+                    .rounded(px(4.))
+                    .bg(badge_color.alpha(0.12))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .text_size(px(10.))
+                    .text_color(badge_color)
+                    .child(badge_text),
+                "wb-subagent-count",
+            ))
+            .child(div().flex_1())
+            .child(toggle);
+
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(border.alpha(0.55))
+            .bg(surface.alpha(0.28))
+            .px(px(10.))
+            .py(px(6.))
+            .gap_1()
+            .child(header);
+        if let Some(note) = note {
+            card = card.child(probe(
+                div()
+                    .id("wb-subagent-note")
+                    .w_full()
+                    .text_size(px(10.5))
+                    .text_color(warning)
+                    .child(note),
+                "wb-subagent-note",
+            ));
+        }
+        if expanded {
+            let opacity = crate::motion::presence_opacity(progress);
+            let rise = crate::motion::presence_offset(progress);
+            let mut list = v_flex()
+                .id("wb-subagent-bar-list")
+                .w_full()
+                .gap_0p5()
+                .max_h(px(168.))
+                .overflow_y_scroll()
+                .pt(px(2.) + rise)
+                .opacity(opacity);
+            for row in &model.rows {
+                list = list.child(render_subagent_bar_row(weak, row, cx));
+            }
+            card = card.child(list);
+        }
+        Some(
+            probe(v_flex().id("wb-subagent-bar-slot"), "wb-subagent-bar-slot")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(18.))
+                .pt(px(2.))
+                .pb(px(4.))
+                .child(probe(card, "wb-subagent-bar"))
                 .into_any_element(),
         )
     }
@@ -9821,6 +10045,109 @@ fn render_delegate_button(
         .into_any_element()
 }
 
+/// 委派状态 → 语义色（卡片与子智能体栏共用）。
+fn subagent_state_color(
+    state: SubagentState,
+    success: Hsla,
+    danger: Hsla,
+    warning: Hsla,
+    primary: Hsla,
+    muted: Hsla,
+) -> Hsla {
+    match state {
+        SubagentState::Done => success,
+        SubagentState::Failed => danger,
+        SubagentState::Interrupted => warning,
+        SubagentState::Running => primary,
+        SubagentState::Queued | SubagentState::Cancelled => muted,
+    }
+}
+
+/// 子智能体栏的一行：状态点 + 标题 / 提示词预览 + 状态标签，点击揭示子会话。
+fn render_subagent_bar_row(
+    weak: &WeakEntity<WorkbenchView>,
+    row: &SubagentBarRow,
+    cx: &mut Context<WorkbenchView>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let accent = subagent_state_color(
+        row.state,
+        theme.success,
+        theme.danger,
+        theme.warning,
+        theme.primary,
+        theme.muted_foreground,
+    );
+    let foreground = theme.foreground;
+    let muted = theme.muted_foreground;
+    let hover = theme.muted.alpha(0.45);
+    let status_text = match row.message.as_deref() {
+        Some(message) if message != row.status_label() => {
+            format!("{} · {message}", row.status_label())
+        }
+        _ => row.status_label().to_string(),
+    };
+    let weak_row = weak.clone();
+    let delegation_id = row.delegation_id.clone();
+    let selector = format!("wb-subagent-row-{}", row.delegation_id);
+    let row_id = selector.clone();
+    let element = h_flex()
+        .id(SharedString::from(selector.clone()))
+        .w_full()
+        .items_center()
+        .gap_2()
+        .rounded(px(6.))
+        .px(px(4.))
+        .py(px(3.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let id = delegation_id.clone();
+            let _ = weak_row.update(cx, |view, cx| view.reveal_delegation(&id, cx));
+        })
+        .child(
+            div()
+                .size(px(7.))
+                .rounded(px(999.))
+                .flex_shrink_0()
+                .bg(accent),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(foreground)
+                        .child(row.title.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(muted)
+                        .child(row.prompt_preview.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .bg(accent.alpha(0.12))
+                .px(px(5.))
+                .py(px(1.))
+                .text_size(px(10.))
+                .text_color(accent)
+                .child(status_text),
+        );
+    probe_dynamic(element, move || row_id.clone()).into_any_element()
+}
+
 /// 一张委派卡片：目标 Agent、状态、输入摘要与结果；运行中可停止。
 ///
 /// 卡片本身不持有对话内容，完整记录在子会话里，点「打开」切过去看。
@@ -9836,20 +10163,22 @@ fn render_delegation_card(
         return div().into_any_element();
     };
     let delegation = &card.delegation;
-    let (label, color) = match delegation.status.as_str() {
-        "done" => ("已完成", theme.success),
-        "failed" => ("失败", theme.danger),
-        "cancelled" => ("已停止", muted),
-        "interrupted" => ("已中断", theme.warning),
-        "queued" => ("排队中", muted),
-        _ => ("运行中", theme.primary),
-    };
+    let state = SubagentState::from_status(&delegation.status);
+    let label = state.label();
+    let color = subagent_state_color(
+        state,
+        theme.success,
+        theme.danger,
+        theme.warning,
+        theme.primary,
+        muted,
+    );
     let agent_name = if delegation.agent_name.is_empty() {
         delegation.target_agent.clone()
     } else {
         delegation.agent_name.clone()
     };
-    let running = !delegation.terminal();
+    let running = state.active();
 
     let open = {
         let weak = weak.clone();
@@ -11470,7 +11799,9 @@ mod layout_tests {
     use crate::shell::workbench::home_pickup;
     use crate::shell::workbench::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
     use crate::terminal_surface::TerminalPane;
-    use agents_db::{Message, MessageRepo, MessageRole, Session, SessionStatus, Workspace};
+    use agents_db::{
+        Delegation, Message, MessageRepo, MessageRole, Session, SessionStatus, Workspace,
+    };
     use gpui_kit::component::Root;
     use gpui_kit::{
         point, px, size, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Pixels,
@@ -19833,5 +20164,221 @@ mod layout_tests {
         view.read_with(cx, |view, cx| {
             assert_eq!(view.composer.read(cx).value(), "");
         });
+    }
+
+    /// 子智能体栏：真实委托表行驱动头部计数 + 行状态；引擎事件推进状态；
+    /// 折叠 / 展开瞬时（reduce_motion）；缺失子会话给诚实提示；点击切到子会话。
+    #[gpui_kit::test]
+    fn subagent_bar_lists_real_delegations_updates_and_reveals_child(cx: &mut TestAppContext) {
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut config = AppConfig::default();
+        config.appearance.reduce_motion = true;
+        let app_state =
+            cx.update(|cx| cx.new(|_| AppState::new(blocked_config_store(dir.path()), config)));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let store = WorkbenchStore::open_in_memory().expect("内存库");
+        let workspace = store
+            .add_workspace(Path::new("/tmp/melody-m63-subagent"))
+            .expect("工作区");
+        let parent = store.create_session(&workspace.id).expect("父会话");
+        store
+            .rename_session(&parent.id, "父会话")
+            .expect("父会话标题");
+        let child = Session::new(&workspace.id, "codex", "委派子会话");
+        store.insert_session(&child).expect("子会话");
+        let mut running = Delegation::new("del-1", "codex", "检查登录流程的并发问题");
+        running.parent_session_id = Some(parent.id.clone());
+        running.workspace_id = Some(workspace.id.clone());
+        running.agent_name = "Codex CLI".to_string();
+        running.child_session_id = Some(child.id.clone());
+        running.status = "running".to_string();
+        running.message = Some("已派出".to_string());
+        running.created_at = 10;
+        running.updated_at = 10;
+        store.insert_delegation(&running).expect("登记委托");
+
+        let mut missing = Delegation::new("del-ghost", "codex", "找不到子会话的任务");
+        missing.parent_session_id = Some(parent.id.clone());
+        missing.workspace_id = Some(workspace.id.clone());
+        missing.agent_name = "Codex CLI".to_string();
+        missing.child_session_id = Some("missing-child".to_string());
+        missing.status = "failed".to_string();
+        missing.message = Some("子会话失败".to_string());
+        missing.created_at = 20;
+        missing.updated_at = 20;
+        store
+            .insert_delegation(&missing)
+            .expect("登记缺失子会话委托");
+
+        let parent_id = parent.id.clone();
+        let workspace_id = workspace.id.clone();
+        view.update(cx, |view, cx| {
+            view.store = Some(store);
+            view.active_workspace = Some(workspace_id.clone());
+            view.active_session = Some(parent_id.clone());
+            view.reload(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let bar = cx
+            .debug_bounds("wb-subagent-bar")
+            .expect("有子委托时应渲染子智能体栏");
+        let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
+        assert!(
+            bar.bottom() <= transcript.top() + px(1.0),
+            "子智能体栏应在对话流上方：bar {bar:?} transcript {transcript:?}"
+        );
+        assert!(
+            cx.debug_bounds("wb-subagent-count").is_some(),
+            "应显示数量徽标"
+        );
+        assert!(cx.debug_bounds("wb-subagent-row-del-1").is_some());
+        assert!(cx.debug_bounds("wb-subagent-row-del-ghost").is_some());
+
+        view.read_with(cx, |view, _| {
+            let model = view.subagent_bar_model(&parent_id);
+            assert_eq!(model.rows.len(), 2, "两行真实委托，不重复");
+            assert_eq!(model.active_count, 1);
+            assert_eq!(model.badge_text(), "1 运行中");
+            let running = model
+                .rows
+                .iter()
+                .find(|row| row.delegation_id == "del-1")
+                .expect("运行中的行");
+            assert_eq!(running.title, "委派子会话");
+            assert_eq!(running.prompt_preview, "检查登录流程的并发问题");
+            assert_eq!(running.status_label(), "运行中");
+            let ghost = model
+                .rows
+                .iter()
+                .find(|row| row.delegation_id == "del-ghost")
+                .expect("失败的行");
+            assert_eq!(ghost.status_label(), "失败");
+            assert_eq!(model.rows[0].delegation_id, "del-1", "进行中的排前面");
+        });
+
+        // 引擎回合结束事件经现有处理器把真实委托写为终态，下一帧状态与计数即时更新。
+        let child_id = child.id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::TurnFinished {
+                    session_id: child_id.clone(),
+                    usage: TurnUsage::default(),
+                    stop_reason: "end_turn".to_string(),
+                    duration_ms: 12,
+                }],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, _| {
+            let model = view.subagent_bar_model(&parent_id);
+            assert_eq!(model.active_count, 0, "回合结束后不再计入运行中");
+            assert_eq!(model.badge_text(), "2 个");
+            let running = model
+                .rows
+                .iter()
+                .find(|row| row.delegation_id == "del-1")
+                .expect("已完成的行仍在");
+            assert_eq!(running.status_label(), "已完成");
+            let persisted = view
+                .store
+                .as_ref()
+                .expect("内存库仍在")
+                .list_delegations(&parent_id)
+                .expect("读回委托")
+                .into_iter()
+                .find(|delegation| delegation.id == "del-1")
+                .expect("持久化的委托行");
+            assert_eq!(persisted.status, "done", "终态写回储存");
+        });
+
+        // 折叠：reduce_motion 下瞬切，列表行卸载但头部计数徽标保留。
+        let toggle = cx.debug_bounds("wb-subagent-toggle").expect("折叠开关");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-subagent-bar").is_some(),
+            "折叠后头部仍在"
+        );
+        assert!(
+            cx.debug_bounds("wb-subagent-row-del-1").is_none(),
+            "折叠后列表行卸载"
+        );
+        let toggle = cx.debug_bounds("wb-subagent-toggle").expect("展开开关");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-subagent-row-del-1").is_some(),
+            "展开后列表恢复"
+        );
+
+        // 点击缺失子会话：留在原会话并给出诚实提示。
+        let ghost_row = cx
+            .debug_bounds("wb-subagent-row-del-ghost")
+            .expect("缺失子会话行");
+        cx.simulate_click(ghost_row.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-subagent-note").is_some(),
+            "缺失子会话应显示不可用提示"
+        );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.active_session.as_deref(), Some(parent_id.as_str()));
+            let note = view.chats[&parent_id]
+                .subagent_note
+                .as_deref()
+                .expect("诚实提示");
+            assert!(note.contains("子会话不可用"), "提示文案：{note}");
+        });
+
+        // 点击真实子会话：切到子会话并清掉提示，子会话没有子委托时栏隐藏。
+        let row = cx
+            .debug_bounds("wb-subagent-row-del-1")
+            .expect("真实子会话行");
+        cx.simulate_click(row.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.active_session.as_deref(), Some(child_id.as_str()));
+            assert_eq!(
+                view.active_workspace.as_deref(),
+                Some(workspace_id.as_str()),
+                "切到子会话仍留在父会话的工作区"
+            );
+            assert!(view.child_sessions.contains_key(&child_id));
+            assert!(
+                view.chats[&parent_id].subagent_note.is_none(),
+                "成功揭示后清掉提示"
+            );
+        });
+        assert!(
+            cx.debug_bounds("wb-subagent-bar").is_none(),
+            "子会话没有子委托时不渲染子智能体栏"
+        );
     }
 }
