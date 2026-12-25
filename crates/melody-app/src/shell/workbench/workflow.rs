@@ -6,6 +6,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -16,7 +17,20 @@ use gpui_kit::*;
 use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
 use melody_engine::EngineCmd;
 
+use super::agent_icon;
 use super::view::{probe, probe_dynamic, Palette, WorkbenchView};
+use crate::motion;
+
+/// 蓝图左侧轨道列宽（编号圆标 + 竖向连线）。
+const BLUEPRINT_RAIL_WIDTH: f32 = 32.0;
+/// 蓝图编号圆标直径。
+const BLUEPRINT_DISC: f32 = 24.0;
+/// 相邻节点之间的竖向连线高度。
+const BLUEPRINT_CONNECTOR_HEIGHT: f32 = 18.0;
+/// 首页发起卡蓝图主体的最大高度：步骤再多也只在蓝图内部滚动，不把首页顶出视口。
+const BLUEPRINT_CARD_MAX_HEIGHT: f32 = 320.0;
+/// 对话区进度卡蓝图主体的最大高度（贴顶进度条保持紧凑）。
+const BLUEPRINT_PROGRESS_MAX_HEIGHT: f32 = 244.0;
 
 /// 工作流运行阶段。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -455,21 +469,23 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 首页 Workflow 档位里的发起卡：工作流选择器 + 步骤蓝图 + 开始按钮。
+    /// 首页 Workflow 档位里的发起卡：工作流选择器 + 蓝图节点图 + 开始按钮。
     pub(super) fn render_workflow_card(
         &mut self,
         weak: &WeakEntity<Self>,
         session_id: &str,
+        motion_enabled: bool,
+        generation: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::from_app(cx);
         let Palette {
             border,
             surface,
-            muted,
             foreground,
             subtitle,
             primary,
+            panel,
             ..
         } = palette;
         let danger = cx.theme().danger;
@@ -477,7 +493,15 @@ impl WorkbenchView {
         let warning = cx.theme().warning;
 
         if let Some(run) = self.workflow_run_for(session_id) {
-            return render_workflow_progress(run, weak, &palette, danger, success, warning);
+            return render_workflow_progress(
+                run,
+                weak,
+                motion_enabled,
+                &palette,
+                danger,
+                success,
+                warning,
+            );
         }
 
         let settings = self.app_state.read(cx).config_snapshot().workflows;
@@ -506,7 +530,7 @@ impl WorkbenchView {
             .map(|definition| definition.name.clone())
             .unwrap_or_else(|| "选择工作流".to_string());
         let picker = probe(
-            div().id("wb-workflow-picker-wrap").child(
+            div().id("wb-workflow-picker-wrap").flex_shrink_0().child(
                 Button::new("wb-workflow-picker")
                     .ghost()
                     .small()
@@ -561,7 +585,52 @@ impl WorkbenchView {
             "wb-workflow-start",
         );
 
-        let mut body = v_flex().w_full().gap(px(8.));
+        let selected_steps: &[WorkflowStepConfig] = selected
+            .as_ref()
+            .map(|definition| definition.steps.as_slice())
+            .unwrap_or(&[]);
+        let step_count = selected_steps.len();
+        let stats = blueprint_stats(selected_steps, &palette);
+
+        let header = h_flex()
+            .id("wb-workflow-header")
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(border.alpha(0.5))
+            .bg(panel.alpha(0.55))
+            .px(px(12.))
+            .py(px(8.))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Icon::new(IconName::Sparkles)
+                            .with_size(px(13.))
+                            .text_color(primary),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(foreground)
+                            .child(if step_count > 0 {
+                                format!("工作流蓝图 · {step_count} 步")
+                            } else {
+                                "工作流蓝图".to_string()
+                            }),
+                    )
+                    .child(stats),
+            )
+            .child(picker);
+
+        let mut body = v_flex().w_full().gap(px(8.)).px(px(12.)).py(px(10.));
         if let Some(definition) = &selected {
             if !definition.description.is_empty() {
                 body = body.child(
@@ -571,20 +640,30 @@ impl WorkbenchView {
                         .child(definition.description.clone()),
                 );
             }
-            let mut steps = v_flex().w_full().gap(px(4.));
-            for (index, step) in definition.steps.iter().enumerate() {
-                steps = steps.child(workflow_step_row(
-                    index, step, None, &palette, danger, success, warning,
+            if definition.steps.is_empty() {
+                body = body.child(empty_blueprint_note(
+                    "这条工作流还没有步骤，请在设置里添加步骤。",
+                    &palette,
                 ));
+            } else {
+                let animation_key = format!("card:{}", definition.id);
+                let style = BlueprintStyle {
+                    palette: &palette,
+                    danger,
+                    success,
+                    warning,
+                    motion_enabled,
+                    animation_key: &animation_key,
+                    animation_generation: generation,
+                    max_height: BLUEPRINT_CARD_MAX_HEIGHT,
+                };
+                body = body.child(blueprint_graph(&definition.steps, None, &style));
             }
-            body = body.child(steps);
         } else {
-            body = body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child("还没有可用的工作流，请在配置里添加步骤。"),
-            );
+            body = body.child(empty_blueprint_note(
+                "还没有可用的工作流，请在配置里添加步骤。",
+                &palette,
+            ));
         }
 
         let summary = selected
@@ -602,44 +681,23 @@ impl WorkbenchView {
             .items_center()
             .justify_between()
             .gap(px(8.))
+            .border_t_1()
+            .border_color(border.alpha(0.45))
+            .bg(panel.alpha(0.35))
+            .px(px(12.))
+            .py(px(8.))
             .child(div().text_size(px(11.)).text_color(subtitle).child(summary))
             .child(start);
-
-        let header = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        Icon::new(IconName::Sparkles)
-                            .with_size(px(13.))
-                            .text_color(primary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(foreground)
-                            .child("工作流"),
-                    ),
-            )
-            .child(picker);
 
         probe(
             v_flex()
                 .id("wb-workflow-card")
                 .w_full()
-                .rounded(px(14.))
+                .rounded(px(16.))
                 .border_1()
                 .border_color(border.alpha(0.6))
-                .bg(surface.alpha(0.42))
-                .px(px(14.))
-                .py(px(12.))
-                .gap(px(10.))
+                .bg(surface.alpha(0.26))
+                .overflow_hidden()
                 .child(header)
                 .child(body)
                 .child(footer),
@@ -648,7 +706,7 @@ impl WorkbenchView {
         .into_any_element()
     }
 
-    /// 对话区顶部的运行进度条：步骤状态 + 继续 / 停止 / 关闭。
+    /// 对话区顶部的运行进度卡：蓝图节点图 + 步骤状态 + 继续 / 停止 / 关闭。
     pub(super) fn render_workflow_progress(
         &self,
         weak: &WeakEntity<Self>,
@@ -660,16 +718,24 @@ impl WorkbenchView {
         let danger = cx.theme().danger;
         let success = cx.theme().success;
         let warning = cx.theme().warning;
+        let motion_enabled = !self.app_state.read(cx).reduce_motion() && self.window_active;
         Some(render_workflow_progress(
-            run, weak, &palette, danger, success, warning,
+            run,
+            weak,
+            motion_enabled,
+            &palette,
+            danger,
+            success,
+            warning,
         ))
     }
 }
 
-/// 运行进度卡：工作流名 + 进度摘要 + 步骤状态 + 控制按钮。
+/// 运行进度卡：工作流名 + 进度摘要 + 蓝图节点图 + 控制按钮。
 fn render_workflow_progress(
     run: &WorkflowRunner,
     weak: &WeakEntity<WorkbenchView>,
+    motion_enabled: bool,
     palette: &Palette,
     danger: Hsla,
     success: Hsla,
@@ -681,6 +747,7 @@ fn render_workflow_progress(
         muted,
         foreground,
         primary,
+        panel,
         ..
     } = *palette;
     let phase_color = match run.phase() {
@@ -691,20 +758,7 @@ fn render_workflow_progress(
         WorkflowRunPhase::Failed(_) => danger,
     };
 
-    let mut steps = v_flex().w_full().gap(px(4.));
-    for (index, step) in run.steps().iter().enumerate() {
-        steps = steps.child(workflow_step_row(
-            index,
-            step,
-            Some(run.step_state(index)),
-            palette,
-            danger,
-            success,
-            warning,
-        ));
-    }
-
-    let mut controls = h_flex().items_center().gap(px(6.));
+    let mut controls = h_flex().flex_shrink_0().items_center().gap(px(6.));
     match run.phase() {
         WorkflowRunPhase::AwaitingApproval => {
             let weak_continue = weak.clone();
@@ -762,13 +816,20 @@ fn render_workflow_progress(
     }
 
     let header = h_flex()
+        .id("wb-workflow-progress-header")
         .w_full()
         .items_center()
         .justify_between()
         .gap(px(8.))
+        .border_b_1()
+        .border_color(border.alpha(0.5))
+        .bg(panel.alpha(0.55))
+        .px(px(12.))
+        .py(px(8.))
         .child(
             h_flex()
                 .min_w_0()
+                .flex_1()
                 .items_center()
                 .gap(px(6.))
                 .child(
@@ -778,6 +839,7 @@ fn render_workflow_progress(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(foreground)
@@ -785,6 +847,7 @@ fn render_workflow_progress(
                 )
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(11.5))
                         .text_color(phase_color)
                         .child(run.progress_label()),
@@ -792,166 +855,843 @@ fn render_workflow_progress(
         )
         .child(controls);
 
+    let animation_key = format!("progress:{}:{}", run.session_id(), run.workflow_name());
+    let style = BlueprintStyle {
+        palette,
+        danger,
+        success,
+        warning,
+        motion_enabled,
+        animation_key: &animation_key,
+        animation_generation: 0,
+        max_height: BLUEPRINT_PROGRESS_MAX_HEIGHT,
+    };
+
     probe(
         v_flex()
             .id("wb-workflow-progress")
             .w_full()
-            .rounded(px(12.))
+            .rounded(px(16.))
             .border_1()
             .border_color(border.alpha(0.6))
-            .bg(surface.alpha(0.42))
-            .px(px(12.))
-            .py(px(10.))
-            .gap(px(8.))
+            .bg(surface.alpha(0.26))
+            .overflow_hidden()
             .child(header)
-            .child(steps),
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(blueprint_graph(run.steps(), Some(run), &style)),
+            ),
         "wb-workflow-progress",
     )
     .into_any_element()
 }
 
-/// 单步蓝图行：序号 / 状态圆标 + 名称 + Agent 预设 + 人工确认徽标 + 提示词摘要。
-fn workflow_step_row(
-    index: usize,
-    step: &WorkflowStepConfig,
-    state: Option<WorkflowStepState>,
-    palette: &Palette,
+/// 蓝图渲染共用的配色、动效与尺寸参数。
+struct BlueprintStyle<'a> {
+    palette: &'a Palette,
     danger: Hsla,
     success: Hsla,
     warning: Hsla,
-) -> AnyElement {
+    motion_enabled: bool,
+    animation_key: &'a str,
+    animation_generation: u64,
+    max_height: f32,
+}
+
+/// 步骤在蓝图里的视觉状态（编号圆标 / 描边 / 状态徽标）。
+#[derive(Clone, Copy)]
+struct StepVisual {
+    accent: Hsla,
+    badge: Option<(&'static str, Hsla)>,
+    disc_bg: Hsla,
+    disc_fg: Hsla,
+    disc_border: Hsla,
+    icon: Option<IconName>,
+    card_border: Hsla,
+    card_bg: Hsla,
+    active: bool,
+}
+
+/// 人工确认闸门节点的视觉状态（H1 墨黑虚线框 + 实心小人圆徽）。
+struct GateVisual {
+    accent: Hsla,
+    border: Hsla,
+    disc_bg: Hsla,
+    disc_fg: Hsla,
+    icon: IconName,
+    badge: Option<(&'static str, Hsla)>,
+    pill: &'static str,
+    description: String,
+    active: bool,
+}
+
+fn step_visual(state: Option<WorkflowStepState>, style: &BlueprintStyle<'_>) -> StepVisual {
     let Palette {
+        border,
         surface,
         muted,
+        primary,
+        panel,
+        ..
+    } = *style.palette;
+    let neutral = StepVisual {
+        accent: muted,
+        badge: None,
+        disc_bg: surface.alpha(0.9),
+        disc_fg: muted,
+        disc_border: border.alpha(0.9),
+        icon: None,
+        card_border: border.alpha(0.85),
+        card_bg: panel.alpha(0.96),
+        active: false,
+    };
+    match state {
+        None => neutral,
+        Some(WorkflowStepState::Pending) => StepVisual {
+            badge: Some(("待执行", muted)),
+            ..neutral
+        },
+        Some(WorkflowStepState::Running) => StepVisual {
+            accent: primary,
+            badge: Some(("运行中", primary)),
+            disc_bg: primary.alpha(0.16),
+            disc_fg: primary,
+            disc_border: primary.alpha(0.5),
+            icon: Some(IconName::Clock),
+            card_border: primary.alpha(0.6),
+            active: true,
+            ..neutral
+        },
+        Some(WorkflowStepState::AwaitingApproval) => StepVisual {
+            accent: style.warning,
+            badge: Some(("等待确认", style.warning)),
+            disc_bg: style.warning.alpha(0.16),
+            disc_fg: style.warning,
+            disc_border: style.warning.alpha(0.5),
+            icon: Some(IconName::Shield),
+            card_border: style.warning.alpha(0.6),
+            active: true,
+            ..neutral
+        },
+        Some(WorkflowStepState::Done) => StepVisual {
+            accent: style.success,
+            badge: Some(("已完成", style.success)),
+            disc_bg: style.success.alpha(0.14),
+            disc_fg: style.success,
+            disc_border: style.success.alpha(0.45),
+            icon: Some(IconName::Check),
+            card_border: style.success.alpha(0.42),
+            ..neutral
+        },
+        Some(WorkflowStepState::Failed) => StepVisual {
+            accent: style.danger,
+            badge: Some(("失败", style.danger)),
+            disc_bg: style.danger.alpha(0.14),
+            disc_fg: style.danger,
+            disc_border: style.danger.alpha(0.45),
+            icon: Some(IconName::TriangleAlert),
+            card_border: style.danger.alpha(0.55),
+            ..neutral
+        },
+        Some(WorkflowStepState::Cancelled) => StepVisual {
+            badge: Some(("已取消", muted)),
+            icon: Some(IconName::Square),
+            ..neutral
+        },
+    }
+}
+
+fn gate_visual(
+    step: &WorkflowStepConfig,
+    state: Option<WorkflowStepState>,
+    style: &BlueprintStyle<'_>,
+) -> GateVisual {
+    let Palette {
+        foreground, panel, ..
+    } = *style.palette;
+    match state {
+        Some(WorkflowStepState::AwaitingApproval) => GateVisual {
+            accent: style.warning,
+            border: style.warning.alpha(0.7),
+            disc_bg: style.warning.alpha(0.16),
+            disc_fg: style.warning,
+            icon: IconName::User,
+            badge: Some(("等待确认", style.warning)),
+            pill: "",
+            description: format!("「{}」已结束，确认后继续下一步", step.name),
+            active: true,
+        },
+        Some(WorkflowStepState::Done) => GateVisual {
+            accent: style.success,
+            border: style.success.alpha(0.45),
+            disc_bg: style.success,
+            disc_fg: panel,
+            icon: IconName::Check,
+            badge: Some(("已确认", style.success)),
+            pill: "",
+            description: "已确认，继续下一步".to_string(),
+            active: false,
+        },
+        _ => GateVisual {
+            accent: foreground,
+            border: foreground.alpha(0.28),
+            disc_bg: foreground,
+            disc_fg: panel,
+            icon: IconName::User,
+            badge: None,
+            pill: "由你确认",
+            description: "回合结束后暂停，等你确认再继续".to_string(),
+            active: false,
+        },
+    }
+}
+
+/// 蓝图顶栏里的 Agent 叠层圆标与人工确认计数。
+fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElement {
+    let Palette {
+        panel,
+        border,
         foreground,
         subtitle,
         primary,
         ..
     } = *palette;
-    let (disc_bg, disc_fg) = match state {
-        Some(WorkflowStepState::Done) => (success.alpha(0.14), success),
-        Some(WorkflowStepState::Running) => (primary.alpha(0.16), primary),
-        Some(WorkflowStepState::AwaitingApproval) => (warning.alpha(0.16), warning),
-        Some(WorkflowStepState::Failed) => (danger.alpha(0.14), danger),
-        Some(WorkflowStepState::Cancelled) => (surface, muted),
-        _ => (surface, muted),
-    };
-    let disc_icon = match state {
-        Some(WorkflowStepState::Done) => Some(IconName::Check),
-        Some(WorkflowStepState::Running) => Some(IconName::Clock),
-        Some(WorkflowStepState::AwaitingApproval) => Some(IconName::Shield),
-        Some(WorkflowStepState::Failed) => Some(IconName::TriangleAlert),
-        Some(WorkflowStepState::Cancelled) => Some(IconName::Square),
-        _ => None,
-    };
-    let mut disc = div()
-        .size(px(20.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(999.))
-        .bg(disc_bg)
-        .text_size(px(11.))
-        .text_color(disc_fg);
-    if let Some(icon) = disc_icon {
-        disc = disc.child(Icon::new(icon).with_size(px(11.)).text_color(disc_fg));
-    } else {
-        disc = disc.child((index + 1).to_string());
-    }
-
-    let gate = step.approval_gate.then(|| {
-        probe_dynamic(
+    let agents = unique_agent_presets(steps);
+    let pauses = steps.iter().filter(|step| step.approval_gate).count();
+    let mut row = h_flex().min_w_0().items_center().gap(px(8.));
+    if agents.is_empty() {
+        row = row.child(
             h_flex()
-                .id(SharedString::from(format!("wb-workflow-gate-{index}")))
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    Icon::new(IconName::Sparkles)
+                        .with_size(px(11.))
+                        .text_color(primary),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(11.))
+                        .text_color(subtitle)
+                        .child("跟随当前 Agent"),
+                ),
+        );
+    } else {
+        let marks = probe_dynamic(
+            h_flex()
+                .id("wb-workflow-agent-marks")
+                .flex_shrink_0()
+                .items_center()
+                .children(agents.iter().take(4).enumerate().map(|(position, preset)| {
+                    div()
+                        .when(position > 0, |this| this.ml(px(-4.)))
+                        .size(px(18.))
+                        .rounded(px(999.))
+                        .bg(panel)
+                        .border_1()
+                        .border_color(border.alpha(0.9))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(agent_icon::agent_icon(preset, px(11.)))
+                        .into_any_element()
+                })),
+            || "wb-workflow-agent-marks".to_string(),
+        );
+        row = row.child(marks).child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(11.))
+                .text_color(subtitle)
+                .child(format!("{} 个 Agent", agents.len())),
+        );
+    }
+    if pauses > 0 {
+        row = row.child(probe_dynamic(
+            h_flex()
+                .id("wb-workflow-pause-pill")
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(3.))
                 .rounded(px(999.))
-                .bg(warning.alpha(0.14))
-                .px(px(6.))
+                .bg(foreground.alpha(0.07))
+                .border_1()
+                .border_color(foreground.alpha(0.14))
+                .px(px(7.))
                 .py(px(1.))
-                .text_size(px(10.))
-                .text_color(warning)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(subtitle)
                 .child(
                     Icon::new(IconName::Shield)
                         .with_size(px(9.))
-                        .text_color(warning),
+                        .text_color(subtitle),
                 )
-                .child("人工确认"),
-            move || format!("wb-workflow-gate-{index}"),
-        )
-    });
+                .child(format!("{pauses} 个人工确认")),
+            || "wb-workflow-pause-pill".to_string(),
+        ));
+    }
+    row.into_any_element()
+}
 
-    let state_badge = state.map(|state| {
-        let (label, color) = match state {
-            WorkflowStepState::Pending => ("待执行", muted),
-            WorkflowStepState::Running => ("运行中", primary),
-            WorkflowStepState::AwaitingApproval => ("等待确认", warning),
-            WorkflowStepState::Done => ("已完成", success),
-            WorkflowStepState::Failed => ("失败", danger),
-            WorkflowStepState::Cancelled => ("已取消", muted),
-        };
-        div()
-            .flex_shrink_0()
-            .text_size(px(10.5))
-            .text_color(color)
-            .child(label)
-    });
-
-    let row = h_flex()
-        .id(SharedString::from(format!("wb-workflow-step-{index}")))
+/// 空蓝图占位：虚线框提示还没有可执行的工作流。
+fn empty_blueprint_note(text: &'static str, palette: &Palette) -> AnyElement {
+    h_flex()
         .w_full()
-        .min_h(px(34.))
         .items_center()
         .gap(px(8.))
-        .px(px(8.))
-        .py(px(4.))
-        .rounded(px(8.))
-        .bg(surface.alpha(0.35))
-        .child(disc)
+        .rounded(px(12.))
+        .border_1()
+        .border_dashed()
+        .border_color(palette.foreground.alpha(0.22))
+        .bg(palette.surface.alpha(0.35))
+        .px(px(12.))
+        .py(px(12.))
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(1.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(foreground)
-                                .child(step.name.clone()),
-                        )
-                        .when_some(step.agent_preset.clone(), |this, preset| {
-                            this.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .rounded(px(999.))
-                                    .bg(surface)
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .text_size(px(10.))
-                                    .text_color(subtitle)
-                                    .child(preset),
-                            )
-                        })
-                        .when_some(gate, |this, gate| this.child(gate)),
-                )
+            Icon::new(IconName::Sparkles)
+                .with_size(px(14.))
+                .text_color(palette.muted),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(palette.muted)
+                .child(text),
+        )
+        .into_any_element()
+}
+
+/// 节点圆形徽标（编号或状态图标）。
+fn blueprint_disc(content: AnyElement, bg: Hsla, fg: Hsla, border: Hsla) -> AnyElement {
+    div()
+        .size(px(BLUEPRINT_DISC))
+        .rounded(px(999.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(content)
+        .into_any_element()
+}
+
+/// 左侧轨道单元：固定宽度的列里居中放圆标，右侧节点卡片紧贴对齐。
+fn blueprint_rail(disc: AnyElement, top_pad: f32) -> AnyElement {
+    div()
+        .w(px(BLUEPRINT_RAIL_WIDTH))
+        .flex_shrink_0()
+        .flex()
+        .justify_center()
+        .pt(px(top_pad))
+        .child(disc)
+        .into_any_element()
+}
+
+/// 节点间连线颜色：跟随上一节点的完成 / 运行状态，未到达的段落保持中性。
+fn connector_tone(state: Option<WorkflowStepState>, style: &BlueprintStyle<'_>) -> Hsla {
+    match state {
+        Some(WorkflowStepState::Done) => style.success.alpha(0.5),
+        Some(WorkflowStepState::Running) => style.palette.primary.alpha(0.5),
+        Some(WorkflowStepState::AwaitingApproval) => style.warning.alpha(0.55),
+        Some(WorkflowStepState::Failed) => style.danger.alpha(0.45),
+        _ => style.palette.foreground.alpha(0.22),
+    }
+}
+
+/// 竖向连线：实线带向下箭头；进入人工确认闸门的段落用三段短虚线。
+fn blueprint_connector(dashed: bool, color: Hsla) -> AnyElement {
+    let rail = if dashed {
+        div()
+            .w(px(BLUEPRINT_RAIL_WIDTH))
+            .h(px(BLUEPRINT_CONNECTOR_HEIGHT))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.5))
+            .children((0..3).map(|_| {
+                div()
+                    .w(px(1.5))
+                    .h(px(3.5))
+                    .rounded(px(999.))
+                    .bg(color)
+                    .into_any_element()
+            }))
+            .into_any_element()
+    } else {
+        div()
+            .w(px(BLUEPRINT_RAIL_WIDTH))
+            .h(px(BLUEPRINT_CONNECTOR_HEIGHT))
+            .flex_shrink_0()
+            .relative()
+            .flex()
+            .justify_center()
+            .child(div().w(px(1.5)).h(px(BLUEPRINT_CONNECTOR_HEIGHT)).bg(color))
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .w(px(BLUEPRINT_RAIL_WIDTH))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .with_size(px(10.))
+                            .text_color(color),
+                    ),
+            )
+            .into_any_element()
+    };
+    h_flex()
+        .w_full()
+        .h(px(BLUEPRINT_CONNECTOR_HEIGHT))
+        .items_center()
+        .child(rail)
+        .into_any_element()
+}
+
+/// 步骤执行槽里的 Agent 标记：有预设显示品牌图标 + 预设名，否则显示跟随当前 Agent。
+fn agent_preset_chip(index: usize, preset: Option<&str>, palette: &Palette) -> AnyElement {
+    let Palette {
+        foreground,
+        subtitle,
+        primary,
+        ..
+    } = *palette;
+    match preset.map(str::trim).filter(|preset| !preset.is_empty()) {
+        Some(preset) => probe_dynamic(
+            h_flex()
+                .id(SharedString::from(format!("wb-workflow-agent-{index}")))
+                .flex_shrink_0()
+                .max_w(px(160.))
+                .items_center()
+                .gap(px(4.))
+                .child(agent_icon::agent_icon(preset, px(13.)))
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(11.))
-                        .text_color(subtitle)
-                        .child(step.prompt.clone()),
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(foreground)
+                        .child(preset.to_string()),
                 ),
+            move || format!("wb-workflow-agent-{index}"),
         )
-        .when_some(state_badge, |this, badge| this.child(badge));
+        .into_any_element(),
+        None => h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                Icon::new(IconName::Sparkles)
+                    .with_size(px(11.))
+                    .text_color(primary),
+            )
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px(11.5))
+                    .text_color(subtitle)
+                    .child("跟随当前 Agent"),
+            )
+            .into_any_element(),
+    }
+}
 
+/// 双段执行节点：上半区步骤语义（名称 + 状态徽标），下半区执行槽（Agent 标记 + 提示词摘要）。
+fn blueprint_step_card(
+    index: usize,
+    step: &WorkflowStepConfig,
+    visual: &StepVisual,
+    style: &BlueprintStyle<'_>,
+) -> AnyElement {
+    let Palette {
+        border,
+        surface,
+        muted,
+        foreground,
+        subtitle,
+        ..
+    } = *style.palette;
+    let head = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(7.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(foreground)
+                .child(step.name.clone()),
+        )
+        .when_some(visual.badge, |this, (label, color)| {
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .rounded(px(999.))
+                    .bg(color.alpha(0.12))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(label),
+            )
+        });
+    let spec = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(6.))
+        .border_t_1()
+        .border_color(border.alpha(0.5))
+        .bg(surface.alpha(0.55))
+        .px(px(10.))
+        .py(px(5.))
+        .child(agent_preset_chip(
+            index,
+            step.agent_preset.as_deref(),
+            style.palette,
+        ))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.))
+                .text_color(muted.alpha(0.7))
+                .child("·"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(subtitle)
+                .child(step.prompt.clone()),
+        );
+    let card = v_flex()
+        .flex_1()
+        .min_w_0()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(visual.card_border)
+        .bg(visual.card_bg)
+        .overflow_hidden()
+        .shadow(vec![box_shadow(0., 2., 6., 0., black().opacity(0.06))])
+        .child(head)
+        .child(spec);
+    if visual.active && style.motion_enabled {
+        let accent = visual.accent;
+        let state_tag = visual.badge.map(|(label, _)| label).unwrap_or("idle");
+        let key = format!("{}:step:{index}:{state_tag}", style.animation_key);
+        card.with_animation(
+            motion::transition_id("wb-wf-active-step", &key, style.animation_generation),
+            Animation::new(motion::DURATION_PULSE_ATTENTION).with_easing(motion::ease_standard),
+            move |this, delta| {
+                this.border_color(accent.alpha(0.6 + 0.4 * motion::pulse_opacity(delta)))
+            },
+        )
+        .into_any_element()
+    } else {
+        card.into_any_element()
+    }
+}
+
+/// 人工确认闸门节点：虚线框 + 实心小人圆徽，等待确认时用警示色脉冲标出。
+fn blueprint_gate_card(
+    index: usize,
+    visual: &GateVisual,
+    style: &BlueprintStyle<'_>,
+) -> AnyElement {
+    let Palette {
+        foreground,
+        subtitle,
+        panel,
+        ..
+    } = *style.palette;
+    let card = v_flex()
+        .flex_1()
+        .min_w_0()
+        .rounded(px(12.))
+        .border_1()
+        .border_dashed()
+        .border_color(visual.border)
+        .bg(panel.alpha(0.86))
+        .px(px(10.))
+        .py(px(7.))
+        .gap(px(2.))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(foreground)
+                        .child("人工确认"),
+                )
+                .when_some(visual.badge, |this, (label, color)| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .rounded(px(999.))
+                            .bg(color.alpha(0.12))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(label),
+                    )
+                })
+                .when(visual.badge.is_none() && !visual.pill.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .rounded(px(999.))
+                            .bg(foreground.alpha(0.07))
+                            .border_1()
+                            .border_color(foreground.alpha(0.14))
+                            .px(px(7.))
+                            .py(px(1.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(subtitle)
+                            .child(visual.pill),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(subtitle)
+                .child(visual.description.clone()),
+        );
+    if visual.active && style.motion_enabled {
+        let accent = visual.accent;
+        let state_tag = visual.badge.map(|(label, _)| label).unwrap_or("idle");
+        let key = format!("{}:gate:{index}:{state_tag}", style.animation_key);
+        card.with_animation(
+            motion::transition_id("wb-wf-active-gate", &key, style.animation_generation),
+            Animation::new(motion::DURATION_PULSE_ATTENTION).with_easing(motion::ease_standard),
+            move |this, delta| {
+                this.border_color(accent.alpha(0.7 + 0.3 * motion::pulse_opacity(delta)))
+            },
+        )
+        .into_any_element()
+    } else {
+        card.into_any_element()
+    }
+}
+
+fn blueprint_step_row(
+    index: usize,
+    step: &WorkflowStepConfig,
+    state: Option<WorkflowStepState>,
+    style: &BlueprintStyle<'_>,
+) -> AnyElement {
+    let visual = step_visual(state, style);
+    let disc_content = match visual.icon {
+        Some(icon) => Icon::new(icon)
+            .with_size(px(12.))
+            .text_color(visual.disc_fg)
+            .into_any_element(),
+        None => div().child(format!("{:02}", index + 1)).into_any_element(),
+    };
+    let disc = blueprint_disc(
+        disc_content,
+        visual.disc_bg,
+        visual.disc_fg,
+        visual.disc_border,
+    );
+    let card = blueprint_step_card(index, step, &visual, style);
+    let row = h_flex()
+        .id(SharedString::from(format!("wb-workflow-step-row-{index}")))
+        .w_full()
+        .items_start()
+        .child(blueprint_rail(disc, 4.0))
+        .child(card);
     probe_dynamic(row, move || format!("wb-workflow-step-{index}")).into_any_element()
+}
+
+fn blueprint_gate_row(
+    index: usize,
+    step: &WorkflowStepConfig,
+    state: Option<WorkflowStepState>,
+    style: &BlueprintStyle<'_>,
+) -> AnyElement {
+    let visual = gate_visual(step, state, style);
+    let disc_content = Icon::new(visual.icon)
+        .with_size(px(12.))
+        .text_color(visual.disc_fg)
+        .into_any_element();
+    let disc = blueprint_disc(disc_content, visual.disc_bg, visual.disc_fg, visual.disc_bg);
+    let card = blueprint_gate_card(index, &visual, style);
+    let row = h_flex()
+        .id(SharedString::from(format!("wb-workflow-gate-row-{index}")))
+        .w_full()
+        .items_start()
+        .child(blueprint_rail(disc, 4.0))
+        .child(card);
+    probe_dynamic(row, move || format!("wb-workflow-gate-{index}")).into_any_element()
+}
+
+/// 终点节点：按整体运行阶段显示完成 / 停止 / 失败 / 待开始。
+fn blueprint_end_row(phase: Option<&WorkflowRunPhase>, style: &BlueprintStyle<'_>) -> AnyElement {
+    let Palette {
+        panel,
+        muted,
+        primary,
+        ..
+    } = *style.palette;
+    let (accent, icon, label): (Hsla, Option<IconName>, &'static str) = match phase {
+        None => (muted, None, "准备就绪"),
+        Some(WorkflowRunPhase::Running) => (primary, Some(IconName::Clock), "执行中"),
+        Some(WorkflowRunPhase::AwaitingApproval) => {
+            (style.warning, Some(IconName::User), "等待你确认")
+        }
+        Some(WorkflowRunPhase::Completed) => (style.success, Some(IconName::Check), "全部完成"),
+        Some(WorkflowRunPhase::Cancelled) => (muted, Some(IconName::Square), "已停止"),
+        Some(WorkflowRunPhase::Failed(_)) => {
+            (style.danger, Some(IconName::TriangleAlert), "运行失败")
+        }
+    };
+    let content = match icon {
+        Some(icon) => Icon::new(icon)
+            .with_size(px(11.))
+            .text_color(accent)
+            .into_any_element(),
+        None => div()
+            .size(px(6.))
+            .rounded(px(999.))
+            .bg(accent)
+            .into_any_element(),
+    };
+    let disc = div()
+        .size(px(22.))
+        .rounded(px(999.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(panel)
+        .border_1()
+        .border_color(accent.alpha(0.45))
+        .child(content)
+        .into_any_element();
+    let row = h_flex()
+        .id("wb-workflow-end-row")
+        .w_full()
+        .items_center()
+        .child(
+            div()
+                .w(px(BLUEPRINT_RAIL_WIDTH))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .child(disc),
+        )
+        .child(div().text_size(px(10.5)).text_color(accent).child(label));
+    probe(row, "wb-workflow-end").into_any_element()
+}
+
+/// 竖版蓝图节点图：步骤节点 → [人工确认闸门节点] → … → 终点节点，左侧轨道用连线串起。
+fn blueprint_graph(
+    steps: &[WorkflowStepConfig],
+    run: Option<&WorkflowRunner>,
+    style: &BlueprintStyle<'_>,
+) -> AnyElement {
+    let state_of = |index: usize| run.map(|runner| runner.step_state(index));
+    let mut raw_rows: Vec<AnyElement> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        if index > 0 {
+            raw_rows.push(blueprint_connector(
+                false,
+                connector_tone(state_of(index - 1), style),
+            ));
+        }
+        raw_rows.push(blueprint_step_row(index, step, state_of(index), style));
+        if step.approval_gate {
+            raw_rows.push(blueprint_connector(
+                true,
+                connector_tone(state_of(index), style),
+            ));
+            raw_rows.push(blueprint_gate_row(index, step, state_of(index), style));
+        }
+    }
+    if let Some(last) = steps.len().checked_sub(1) {
+        raw_rows.push(blueprint_connector(
+            false,
+            connector_tone(state_of(last), style),
+        ));
+    }
+    raw_rows.push(blueprint_end_row(run.map(WorkflowRunner::phase), style));
+    let rows = raw_rows.into_iter().enumerate().map(|(index, row)| {
+        motion::animated_stagger_rise(
+            motion::transition_id(
+                "wb-wf-node",
+                &format!("{}:{index}", style.animation_key),
+                style.animation_generation,
+            ),
+            index,
+            style.motion_enabled,
+            motion::RISE_OFFSET,
+            row,
+        )
+    });
+    v_flex()
+        .id(SharedString::from(format!(
+            "wb-workflow-blueprint-{}",
+            style.animation_key
+        )))
+        .w_full()
+        .max_h(px(style.max_height))
+        .overflow_y_scroll()
+        .children(rows)
+        .into_any_element()
+}
+
+/// 按出现顺序去重的工作流 Agent 预设列表（空预设视为跟随当前 Agent）。
+fn unique_agent_presets(steps: &[WorkflowStepConfig]) -> Vec<&str> {
+    let mut presets: Vec<&str> = Vec::new();
+    for step in steps {
+        let Some(preset) = step
+            .agent_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|preset| !preset.is_empty())
+        else {
+            continue;
+        };
+        if !presets.contains(&preset) {
+            presets.push(preset);
+        }
+    }
+    presets
 }
 
 #[cfg(test)]
@@ -1134,5 +1874,203 @@ mod tests {
                 agent_preset: Some("codex".to_string()),
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod blueprint_render_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{
+        div, px, size, Bounds, Context, IntoElement, ParentElement as _, Pixels, Render, Styled,
+        TestAppContext, VisualTestContext, Window,
+    };
+    use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+
+    use super::{
+        blueprint_graph, unique_agent_presets, BlueprintStyle, WorkflowAction, WorkflowRunner,
+        WorkflowStepState, BLUEPRINT_CARD_MAX_HEIGHT,
+    };
+    use crate::shell::workbench::view::Palette;
+
+    /// 只渲染蓝图节点图的最小宿主，直接验证几何排序与状态切换。
+    struct BlueprintHarness {
+        steps: Vec<WorkflowStepConfig>,
+        run: Option<WorkflowRunner>,
+        key: &'static str,
+        motion_enabled: bool,
+    }
+
+    impl Render for BlueprintHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = Palette::from_app(cx);
+            let theme = cx.theme();
+            let style = BlueprintStyle {
+                palette: &palette,
+                danger: theme.danger,
+                success: theme.success,
+                warning: theme.warning,
+                motion_enabled: self.motion_enabled,
+                animation_key: self.key,
+                animation_generation: 0,
+                max_height: BLUEPRINT_CARD_MAX_HEIGHT,
+            };
+            div()
+                .w_full()
+                .p(px(12.))
+                .child(blueprint_graph(&self.steps, self.run.as_ref(), &style))
+        }
+    }
+
+    fn step(id: &str, gate: bool, preset: Option<&str>) -> WorkflowStepConfig {
+        WorkflowStepConfig {
+            id: id.to_string(),
+            name: format!("步骤 {id}"),
+            prompt: format!("执行 {id}"),
+            agent_preset: preset.map(str::to_string),
+            approval_gate: gate,
+        }
+    }
+
+    fn bounds(cx: &mut VisualTestContext, id: &'static str) -> Bounds<Pixels> {
+        cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} 未渲染"))
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[test]
+    fn unique_agent_presets_keep_first_seen_order() {
+        let steps = vec![
+            step("a", false, None),
+            step("b", false, Some("codex")),
+            step("c", true, Some("claude-code")),
+            step("d", false, Some("codex")),
+            step("e", false, Some("  ")),
+        ];
+        assert_eq!(unique_agent_presets(&steps), vec!["codex", "claude-code"]);
+    }
+
+    #[gpui_kit::test]
+    fn blueprint_renders_vertical_nodes_with_gate_between_steps(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let steps = vec![
+            step("a", false, Some("claude-code")),
+            step("b", true, Some("codex")),
+            step("c", false, None),
+        ];
+        let (_harness, cx) = cx.add_window_view(|_window, _cx| BlueprintHarness {
+            steps,
+            run: None,
+            key: "card:test-flow",
+            motion_enabled: false,
+        });
+        cx.simulate_resize(size(px(560.), px(720.)));
+        draw(cx);
+
+        let first = bounds(cx, "wb-workflow-step-0");
+        let second = bounds(cx, "wb-workflow-step-1");
+        let gate = bounds(cx, "wb-workflow-gate-1");
+        let third = bounds(cx, "wb-workflow-step-2");
+        let end = bounds(cx, "wb-workflow-end");
+
+        assert!(first.size.height >= px(48.), "节点应为双段卡片而非单行");
+        assert!(first.origin.y < second.origin.y, "步骤按顺序自上而下排列");
+        assert!(second.origin.y < gate.origin.y, "闸门节点紧跟带闸门的步骤");
+        assert!(gate.origin.y < third.origin.y, "闸门节点在下一步之前");
+        assert!(third.origin.y < end.origin.y, "终点节点在最后一步之后");
+        assert!(
+            first.right() <= px(560.),
+            "节点宽度不应超出可用宽度: {first:?}"
+        );
+        assert!(
+            cx.debug_bounds("wb-workflow-agent-0").is_some(),
+            "带预设的步骤应渲染 Agent 标记"
+        );
+        assert!(
+            cx.debug_bounds("wb-workflow-gate-0").is_none(),
+            "无闸门的步骤不应渲染闸门节点"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn blueprint_progress_tracks_running_gate_and_done_states(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let definition = WorkflowDefinition {
+            id: "progress-flow".to_string(),
+            name: "进度流程".to_string(),
+            description: String::new(),
+            steps: vec![step("a", false, None), step("b", true, Some("codex"))],
+        };
+        let mut runner = WorkflowRunner::new(&definition, "sess-blueprint");
+        runner.start();
+        assert_eq!(runner.step_state(0), WorkflowStepState::Running);
+        assert_eq!(runner.step_state(1), WorkflowStepState::Pending);
+
+        let (harness, cx) = cx.add_window_view(|_window, _cx| BlueprintHarness {
+            steps: definition.steps.clone(),
+            run: Some(runner),
+            key: "progress:test",
+            motion_enabled: true,
+        });
+        cx.simulate_resize(size(px(520.), px(720.)));
+        draw(cx);
+
+        let first = bounds(cx, "wb-workflow-step-0");
+        let second = bounds(cx, "wb-workflow-step-1");
+        let gate = bounds(cx, "wb-workflow-gate-1");
+        let end = bounds(cx, "wb-workflow-end");
+        assert!(first.origin.y < second.origin.y);
+        assert!(second.origin.y < gate.origin.y);
+        assert!(gate.origin.y < end.origin.y);
+
+        // 第一步结束 → 第二步运行中。
+        harness.update(cx, |harness, cx| {
+            let run = harness.run.as_mut().expect("runner 存在");
+            assert_eq!(
+                run.on_turn_finished(),
+                Some(WorkflowAction::SendStep {
+                    index: 1,
+                    prompt: "执行 b".to_string(),
+                    agent_preset: Some("codex".to_string()),
+                })
+            );
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::Running);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(bounds(cx, "wb-workflow-step-0").origin.y < px(720.));
+        assert!(bounds(cx, "wb-workflow-gate-1").origin.y < px(720.));
+
+        // 第二步回结束 → 停在人工确认闸门，节点与闸门仍挂载。
+        harness.update(cx, |harness, cx| {
+            let run = harness.run.as_mut().expect("runner 存在");
+            assert_eq!(
+                run.on_turn_finished(),
+                Some(WorkflowAction::AwaitApproval { index: 1 })
+            );
+            assert_eq!(run.step_state(1), WorkflowStepState::AwaitingApproval);
+            cx.notify();
+        });
+        draw(cx);
+        let gate_waiting = bounds(cx, "wb-workflow-gate-1");
+        assert!(gate_waiting.size.height >= px(40.));
+        assert!(gate_waiting.origin.y < bounds(cx, "wb-workflow-end").origin.y);
+
+        // 确认闸门 → 全部完成。
+        harness.update(cx, |harness, cx| {
+            let run = harness.run.as_mut().expect("runner 存在");
+            assert_eq!(run.approve(), Some(WorkflowAction::Completed));
+            assert_eq!(run.step_state(0), WorkflowStepState::Done);
+            assert_eq!(run.step_state(1), WorkflowStepState::Done);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(bounds(cx, "wb-workflow-step-0").origin.y < bounds(cx, "wb-workflow-end").origin.y);
     }
 }

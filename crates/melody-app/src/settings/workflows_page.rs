@@ -8,13 +8,15 @@
 //! 页面状态与校验逻辑拆成不依赖 GPUI 的纯数据模型（[`WorkflowDraft`]、
 //! [`validate_draft`]、[`save_draft`] 等），便于单测覆盖编辑与 sanitize 行为。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::config::{
     builtin_workflows, is_builtin_workflow, WorkflowDefinition, WorkflowSettings,
@@ -344,6 +346,8 @@ struct WorkflowStepInputs {
     prompt: Entity<TextareaState>,
     agent_preset: Entity<InputState>,
     approval_gate: bool,
+    /// Agent 预设输入变化时刷新步骤卡上的 Agent 芯片。
+    _agent_preset_observation: Subscription,
 }
 
 /// 编辑器里的输入控件集合。
@@ -420,12 +424,14 @@ impl WorkflowsPage {
                         .placeholder("Agent 预设 id（留空跟随当前 Agent）")
                         .default_value(step.agent_preset)
                 });
+                let agent_preset_observation = cx.observe(&agent_preset, |_, _, cx| cx.notify());
                 WorkflowStepInputs {
                     id: step.id,
                     name,
                     prompt,
                     agent_preset,
                     approval_gate: step.approval_gate,
+                    _agent_preset_observation: agent_preset_observation,
                 }
             })
             .collect();
@@ -613,6 +619,7 @@ impl WorkflowsPage {
         let agent_preset = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Agent 预设 id（留空跟随当前 Agent）")
         });
+        let agent_preset_observation = cx.observe(&agent_preset, |_, _, cx| cx.notify());
         if let Some(editor) = self.editor.as_mut() {
             editor.steps.push(WorkflowStepInputs {
                 id,
@@ -620,6 +627,7 @@ impl WorkflowsPage {
                 prompt,
                 agent_preset,
                 approval_gate: false,
+                _agent_preset_observation: agent_preset_observation,
             });
         }
         self.error = None;
@@ -798,6 +806,11 @@ impl WorkflowsPage {
         let muted = theme.muted_foreground;
         let border = theme.border;
         let danger = theme.danger;
+        let warning = theme.warning;
+        let surface = theme.muted;
+        let foreground = theme.foreground;
+        let background = theme.background;
+        let primary = theme.primary;
 
         let title = if editor.editing.is_some() {
             format!("编辑工作流 · {}", editor.id)
@@ -824,6 +837,7 @@ impl WorkflowsPage {
                     .child(Input::new(&editor.description).small()),
             );
 
+        let mut step_rows: Vec<AnyElement> = Vec::with_capacity(editor.steps.len() * 2);
         for (index, step) in editor.steps.iter().enumerate() {
             let gate = {
                 let page = cx.entity().downgrade();
@@ -846,63 +860,186 @@ impl WorkflowsPage {
                         let _ = page.update(cx, |page, cx| page.remove_step(index, cx));
                     })
             };
-            content = content.child(
-                v_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .rounded(px(8.))
+            let preset = step.agent_preset.read(cx).value().trim().to_string();
+            let agent_chip: AnyElement = if preset.is_empty() {
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(999.))
+                    .bg(surface.alpha(0.75))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .text_xs()
+                    .text_color(muted)
+                    .child(
+                        Icon::new(IconName::Sparkles)
+                            .with_size(px(11.))
+                            .text_color(primary),
+                    )
+                    .child("跟随当前 Agent")
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .flex_shrink_0()
+                    .max_w(px(160.))
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(999.))
+                    .bg(surface.alpha(0.75))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .child(
+                        Icon::new(IconName::Bot)
+                            .with_size(px(11.))
+                            .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(foreground)
+                            .child(preset),
+                    )
+                    .into_any_element()
+            };
+            let gate_pill = step.approval_gate.then(|| {
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(3.))
+                    .rounded(px(999.))
+                    .bg(warning.alpha(0.14))
                     .border_1()
-                    .border_color(border)
-                    .p(px(10.))
+                    .border_color(warning.alpha(0.4))
+                    .px(px(7.))
+                    .py(px(1.))
+                    .text_size(px(10.))
+                    .text_color(warning)
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(format!("步骤 {}", index + 1)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .child(div().text_xs().text_color(muted).child("人工确认闸门"))
-                                    .child(gate)
-                                    .child(remove),
-                            ),
+                        Icon::new(IconName::Shield)
+                            .with_size(px(9.))
+                            .text_color(warning),
                     )
+                    .child("人工确认")
+                    .into_any_element()
+            });
+            let disc = div()
+                .size(px(24.))
+                .rounded(px(999.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(surface)
+                .border_1()
+                .border_color(if step.approval_gate {
+                    warning.alpha(0.5)
+                } else {
+                    border.alpha(0.9)
+                })
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if step.approval_gate { warning } else { muted })
+                .child(format!("{:02}", index + 1));
+            let card = v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(if step.approval_gate {
+                    warning.alpha(0.45)
+                } else {
+                    border.alpha(0.9)
+                })
+                .when(step.approval_gate, |this| this.border_dashed())
+                .bg(background.alpha(0.75))
+                .p(px(10.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(format!("步骤 {}", index + 1)),
+                                )
+                                .when_some(gate_pill, |this, pill| this.child(pill))
+                                .child(agent_chip),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(div().text_xs().text_color(muted).child("人工确认闸门"))
+                                .child(gate)
+                                .child(remove),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.))
+                        .child(div().text_xs().text_color(muted).child("步骤名称"))
+                        .child(Input::new(&step.name).small()),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.))
+                        .child(div().text_xs().text_color(muted).child("提示词"))
+                        .child(Textarea::new(&step.prompt).h(px(96.)).w_full().text_sm()),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Agent 预设（留空跟随当前 Agent）"),
+                        )
+                        .child(Input::new(&step.agent_preset).small()),
+                );
+            step_rows.push(
+                h_flex()
+                    .w_full()
+                    .items_start()
                     .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(4.))
-                            .child(div().text_xs().text_color(muted).child("步骤名称"))
-                            .child(Input::new(&step.name).small()),
+                        div()
+                            .w(px(32.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .pt(px(8.))
+                            .child(disc),
                     )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(4.))
-                            .child(div().text_xs().text_color(muted).child("提示词"))
-                            .child(Textarea::new(&step.prompt).h(px(96.)).w_full().text_sm()),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Agent 预设（留空跟随当前 Agent）"),
-                            )
-                            .child(Input::new(&step.agent_preset).small()),
-                    ),
+                    .child(card)
+                    .into_any_element(),
             );
+            if index + 1 < editor.steps.len() {
+                let next_gated = editor.steps[index + 1].approval_gate;
+                let tone = if next_gated {
+                    warning.alpha(0.5)
+                } else {
+                    foreground.alpha(0.2)
+                };
+                step_rows.push(editor_step_connector(next_gated, tone));
+            }
         }
+        content = content.child(v_flex().w_full().gap(px(0.)).children(step_rows));
 
         let add_step = {
             let page = cx.entity().downgrade();
@@ -952,6 +1089,60 @@ impl WorkflowsPage {
 
         Some(content.into_any_element())
     }
+}
+
+/// 编辑器步骤卡之间的轨道连线：目标步骤带人工确认闸门时用虚线提示。
+fn editor_step_connector(dashed: bool, color: Hsla) -> AnyElement {
+    let rail = if dashed {
+        div()
+            .w(px(32.))
+            .h(px(16.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.5))
+            .children((0..3).map(|_| {
+                div()
+                    .w(px(1.5))
+                    .h(px(3.))
+                    .rounded(px(999.))
+                    .bg(color)
+                    .into_any_element()
+            }))
+            .into_any_element()
+    } else {
+        div()
+            .w(px(32.))
+            .h(px(16.))
+            .flex_shrink_0()
+            .relative()
+            .flex()
+            .justify_center()
+            .child(div().w(px(1.5)).h(px(16.)).bg(color))
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .w(px(32.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .with_size(px(10.))
+                            .text_color(color),
+                    ),
+            )
+            .into_any_element()
+    };
+    h_flex()
+        .w_full()
+        .h(px(16.))
+        .items_center()
+        .child(rail)
+        .into_any_element()
 }
 
 impl Render for WorkflowsPage {
