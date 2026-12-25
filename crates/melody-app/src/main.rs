@@ -31,6 +31,7 @@ mod command_palette;
 mod mcp_probe;
 mod menus;
 mod motion;
+mod onboarding;
 mod plugins;
 mod search_dialog;
 mod services;

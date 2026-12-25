@@ -1104,6 +1104,77 @@ impl CommandPaletteSettings {
     }
 }
 
+/// 首次运行引导（onboarding）状态。
+///
+/// 三种取值语义：
+///
+/// - `Some(false)`：全新安装（[`OnboardingSettings::default`]），首次启动展示引导；
+/// - `Some(true)`：用户已经完成或跳过引导；
+/// - `None`：旧版 `config.json` 里没有这个字段（或手写成 `null`）。此时按
+///   **已完成** 处理（[`Self::is_completed`]），避免老用户升级后被首次引导
+///   拦住；加载后的 [`Self::sanitize`] 会把它归一成 `Some(true)`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingSettings {
+    /// 开始使用引导是否已经结束（完成或跳过）。
+    #[serde(default = "legacy_onboarding_completed")]
+    pub completed: Option<bool>,
+}
+
+/// 旧配置缺少 `onboarding.completed` 时返回 `None`，由 [`OnboardingSettings`]
+/// 按「已完成」对待；全新配置走 `Default`（`Some(false)`）。
+fn legacy_onboarding_completed() -> Option<bool> {
+    None
+}
+
+impl Default for OnboardingSettings {
+    fn default() -> Self {
+        Self {
+            completed: Some(false),
+        }
+    }
+}
+
+impl OnboardingSettings {
+    /// 是否已完成（或跳过）引导；`None`（旧配置）视为已完成。
+    pub fn is_completed(&self) -> bool {
+        self.completed.unwrap_or(true)
+    }
+
+    /// 是否应该展示引导（只有明确写着 `false` 时才展示）。
+    pub fn should_show(&self) -> bool {
+        !self.is_completed()
+    }
+
+    /// 标记引导已完成（「完成」动作）。
+    pub fn mark_completed(&mut self) {
+        self.completed = Some(true);
+    }
+
+    /// 标记引导已跳过；跳过同样写完成标记，之后不再自动弹出。
+    pub fn mark_skipped(&mut self) {
+        self.completed = Some(true);
+    }
+
+    /// 重新打开引导（调试 / 将来「重新查看引导」入口用）。
+    pub fn reset(&mut self) {
+        self.completed = Some(false);
+    }
+
+    /// 把旧配置遗留的 `None` 归一为显式 `Some(true)`（已完成），
+    /// 全新安装的 `Some(false)` 与已完成的 `Some(true)` 保持不变。
+    pub fn sanitize(&mut self) {
+        if self.completed.is_none() {
+            self.completed = Some(true);
+        }
+    }
+}
+
+/// 旧版 `config.json` 缺少整个 `onboarding` 字段时按「已完成」处理，
+/// 而不是取 `AppConfig::default()` 里的全新安装状态。
+fn legacy_onboarding_settings() -> OnboardingSettings {
+    OnboardingSettings { completed: None }
+}
+
 /// 应用全部配置的聚合根。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1152,6 +1223,9 @@ pub struct AppConfig {
     /// 命令面板设置（最近使用过的命令 id）。
     #[serde(default)]
     pub command_palette: CommandPaletteSettings,
+    /// 首次运行引导状态（全新安装未完成，旧配置视为已完成）。
+    #[serde(default = "legacy_onboarding_settings")]
+    pub onboarding: OnboardingSettings,
 }
 
 impl Default for AppConfig {
@@ -1173,6 +1247,7 @@ impl Default for AppConfig {
             workflows: WorkflowSettings::default(),
             usage: UsageSettings::default(),
             command_palette: CommandPaletteSettings::default(),
+            onboarding: OnboardingSettings::default(),
         }
     }
 }
@@ -1192,6 +1267,7 @@ impl AppConfig {
         self.workflows.sanitize();
         self.usage.sanitize();
         self.command_palette.sanitize();
+        self.onboarding.sanitize();
         self.mcp_disabled_plugins
             .retain(|plugin_id| !plugin_id.trim().is_empty());
         self.mcp_disabled_plugins.sort();
@@ -2457,6 +2533,90 @@ mod tests {
         store.save(&config)?;
         let loaded = store.read()?;
         assert_eq!(loaded.workbench.split(), (false, 0.62));
+        Ok(())
+    }
+
+    #[test]
+    fn onboarding_defaults_fresh_and_back_compat_legacy_configs() -> TestResult {
+        // 全新安装：默认配置明确要求展示首次引导。
+        let fresh = AppConfig::default();
+        assert_eq!(fresh.onboarding.completed, Some(false));
+        assert!(!fresh.onboarding.is_completed());
+        assert!(fresh.onboarding.should_show());
+
+        // 旧版 config.json 没有 onboarding 字段：读出来视为已完成，不被引导拦住。
+        let loaded: AppConfig = serde_json::from_str("{}")?;
+        assert_eq!(loaded.onboarding.completed, None);
+        assert!(loaded.onboarding.is_completed());
+        assert!(!loaded.onboarding.should_show());
+
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        fs::write(store.config_path(), br#"{"layout":{"sidebar_width":240}}"#)?;
+        let legacy = store.read()?;
+        assert!(legacy.onboarding.is_completed());
+        assert!(!legacy.onboarding.should_show());
+        assert_eq!(
+            legacy.onboarding.completed,
+            Some(true),
+            "旧配置加载后应归一为显式已完成"
+        );
+
+        // 显式写 false 才展示；显式写 true / null 都按已完成处理。
+        fs::write(
+            store.config_path(),
+            br#"{"onboarding":{"completed":false}}"#,
+        )?;
+        let showing = store.read()?;
+        assert!(showing.onboarding.should_show());
+        assert_eq!(showing.onboarding.completed, Some(false));
+
+        fs::write(store.config_path(), br#"{"onboarding":{"completed":true}}"#)?;
+        assert!(!store.read()?.onboarding.should_show());
+
+        fs::write(store.config_path(), br#"{"onboarding":{"completed":null}}"#)?;
+        let nulled = store.read()?;
+        assert!(!nulled.onboarding.should_show());
+        assert_eq!(nulled.onboarding.completed, Some(true));
+
+        // 部分对象（空 onboarding）同样落到旧配置语义，不把用户困在引导里。
+        fs::write(store.config_path(), br#"{"onboarding":{}}"#)?;
+        assert!(!store.read()?.onboarding.should_show());
+        Ok(())
+    }
+
+    #[test]
+    fn onboarding_completed_and_skipped_helpers_persist() -> TestResult {
+        let mut settings = OnboardingSettings::default();
+        assert!(settings.should_show());
+        settings.mark_completed();
+        assert_eq!(settings.completed, Some(true));
+        assert!(settings.is_completed());
+
+        let mut skipped = OnboardingSettings::default();
+        skipped.mark_skipped();
+        assert_eq!(skipped.completed, Some(true), "跳过与完成同样结束引导");
+        assert!(!skipped.should_show());
+
+        skipped.reset();
+        assert!(skipped.should_show());
+
+        // 落盘 → 读回：未完成保持未完成，完成后不再弹出。
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let mut config = AppConfig::default();
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert!(
+            loaded.onboarding.should_show(),
+            "全新安装落盘后仍应展示首次引导"
+        );
+
+        config.onboarding.mark_skipped();
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert_eq!(loaded.onboarding.completed, Some(true));
+        assert!(!loaded.onboarding.should_show());
         Ok(())
     }
 }
