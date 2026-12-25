@@ -5,7 +5,6 @@
 //! 报告真实路径或错误原因。
 
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -222,24 +221,57 @@ pub(super) fn conversation_markdown(
     blocks: &[Block],
 ) -> String {
     let mut body = MarkdownBuilder::default();
+    let mut stored_items: Vec<StoredItem<'_>> = Vec::with_capacity(stored.len());
     for message in stored {
         match message.role {
-            MessageRole::User => body.user(&message.content_md),
+            MessageRole::User => {
+                let text = message.content_md.as_str();
+                body.user(text);
+                stored_items.push(StoredItem::User { text });
+            }
             MessageRole::Assistant => {
-                body.assistant_text(&message.content_md);
-                for tool in parse_tools(message.tool_calls_json.as_deref()) {
-                    body.tool(&tool);
+                let text = message.content_md.as_str();
+                let tools = parse_tools(message.tool_calls_json.as_deref());
+                body.assistant_text(text);
+                for tool in &tools {
+                    body.tool(tool);
                 }
+                stored_items.push(StoredItem::Assistant { text, tools });
             }
             _ => {}
         }
     }
-    let start = live_start(stored, blocks);
-    for block in &blocks[start..] {
+    // 实时块不保证带 message_id（引擎落库后不回写 id），因此按顺序把块与存储消息
+    // 对账：命中已落库消息的块跳过，其余才是真正尚未落库的实时内容。
+    let mut cursor = 0usize;
+    let mut pending_tools: Vec<ToolCallView> = Vec::new();
+    for block in blocks {
         match block {
-            Block::User { text, .. } => body.user(text),
-            Block::Assistant(assistant) => body.assistant_text(&assistant.text),
-            Block::Tool { view, .. } => body.tool(view),
+            Block::User { text, .. } => {
+                pending_tools.clear();
+                if consume_user(&stored_items, &mut cursor, text) {
+                    continue;
+                }
+                body.user(text);
+            }
+            Block::Assistant(assistant) => {
+                pending_tools.clear();
+                if let Some(tools) = consume_assistant(&stored_items, &mut cursor, &assistant.text)
+                {
+                    pending_tools = tools;
+                    continue;
+                }
+                body.assistant_text(&assistant.text);
+            }
+            Block::Tool { view, .. } => {
+                if consume_tool(&mut pending_tools, view) {
+                    continue;
+                }
+                if consume_stored_tool(&stored_items, cursor, view, &mut pending_tools) {
+                    continue;
+                }
+                body.tool(view);
+            }
             Block::Notice { .. } | Block::Delegation { .. } => {}
         }
     }
@@ -277,25 +309,93 @@ pub(super) fn conversation_markdown(
     format!("{}\n", head.join("\n\n"))
 }
 
-/// 在对话流里找到第一块尚未落库的实时块（`stored` 为空时全部视为实时）。
-fn live_start(stored: &[Message], blocks: &[Block]) -> usize {
-    if stored.is_empty() {
-        return 0;
-    }
-    let ids: HashSet<&str> = stored.iter().map(|message| message.id.as_str()).collect();
-    blocks
-        .iter()
-        .position(|block| match block {
-            Block::User { message_id, .. } => {
-                message_id.as_deref().is_none_or(|id| !ids.contains(id))
+/// 已落库会话消息的导出排序单元（用于与对话流块对账）。
+enum StoredItem<'a> {
+    User {
+        text: &'a str,
+    },
+    Assistant {
+        text: &'a str,
+        tools: Vec<ToolCallView>,
+    },
+}
+
+fn same_content(left: &str, right: &str) -> bool {
+    left.trim() == right.trim()
+}
+
+/// 消费一条与实时用户块匹配的存储用户消息；顺序向后找，兼容历史未加载时
+/// 实时块只对应存储消息尾部的情况。
+fn consume_user(stored: &[StoredItem<'_>], cursor: &mut usize, text: &str) -> bool {
+    for (index, item) in stored.iter().enumerate().skip(*cursor) {
+        if let StoredItem::User { text: stored_text } = item {
+            if same_content(stored_text, text) {
+                *cursor = index + 1;
+                return true;
             }
-            Block::Assistant(assistant) => assistant
-                .message_id
-                .as_deref()
-                .is_none_or(|id| !ids.contains(id)),
-            _ => false,
-        })
-        .unwrap_or(blocks.len())
+        }
+    }
+    false
+}
+
+/// 消费一条与实时助手块匹配的存储助手消息，并返回它待对账的工具卡。
+fn consume_assistant(
+    stored: &[StoredItem<'_>],
+    cursor: &mut usize,
+    text: &str,
+) -> Option<Vec<ToolCallView>> {
+    for (index, item) in stored.iter().enumerate().skip(*cursor) {
+        if let StoredItem::Assistant {
+            text: stored_text,
+            tools,
+        } = item
+        {
+            if same_content(stored_text, text) {
+                *cursor = index + 1;
+                return Some(tools.clone());
+            }
+        }
+    }
+    None
+}
+
+fn tool_matches(stored: &ToolCallView, live: &ToolCallView) -> bool {
+    if !stored.id.is_empty() && !live.id.is_empty() {
+        return stored.id == live.id;
+    }
+    stored.title.trim() == live.title.trim()
+        && stored.status.trim() == live.status.trim()
+        && stored.kind.trim() == live.kind.trim()
+}
+
+fn consume_tool(pending: &mut Vec<ToolCallView>, view: &ToolCallView) -> bool {
+    let Some(index) = pending.iter().position(|stored| tool_matches(stored, view)) else {
+        return false;
+    };
+    pending.remove(index);
+    true
+}
+
+/// 匹配尚未消费的存储助手消息里的工具卡（纯工具回合，或工具块先于正文块到达）。
+fn consume_stored_tool(
+    stored: &[StoredItem<'_>],
+    cursor: usize,
+    view: &ToolCallView,
+    pending: &mut Vec<ToolCallView>,
+) -> bool {
+    for item in stored.iter().skip(cursor) {
+        let StoredItem::Assistant { tools, .. } = item else {
+            continue;
+        };
+        let Some(index) = tools.iter().position(|stored| tool_matches(stored, view)) else {
+            continue;
+        };
+        let mut remaining = tools.clone();
+        remaining.remove(index);
+        *pending = remaining;
+        return true;
+    }
+    false
 }
 
 fn parse_tools(json: Option<&str>) -> Vec<ToolCallView> {
@@ -696,17 +796,21 @@ mod tests {
 
     #[test]
     fn conversation_markdown_skips_already_persisted_chat_blocks() {
-        let stored = vec![
-            Message::new("s1", MessageRole::User, "历史问题"),
-            Message::new("s1", MessageRole::Assistant, "历史回答"),
-        ];
+        let history_tool = ToolCallView {
+            id: "history-tool".to_string(),
+            title: "历史工具".to_string(),
+            status: "completed".to_string(),
+            kind: "edit".to_string(),
+            ..ToolCallView::default()
+        };
+        let mut assistant = Message::new("s1", MessageRole::Assistant, "历史回答");
+        assistant.tool_calls_json =
+            Some(serde_json::to_string(&vec![history_tool.clone()]).unwrap());
+        let stored = vec![Message::new("s1", MessageRole::User, "历史问题"), assistant];
         let blocks = vec![
             user_block("历史问题", Some(stored[0].id.as_str())),
             assistant_block("历史回答", Some(stored[1].id.as_str())),
-            tool_block(ToolCallView {
-                title: "历史工具".to_string(),
-                ..ToolCallView::default()
-            }),
+            tool_block(history_tool),
             user_block("新问题", None),
             assistant_block("新回答", None),
         ];
@@ -714,12 +818,90 @@ mod tests {
         let markdown = conversation_markdown(&meta(), &stored, &blocks);
         assert_eq!(markdown.matches("历史问题").count(), 1);
         assert_eq!(markdown.matches("历史回答").count(), 1);
-        assert!(
-            !markdown.contains("历史工具"),
-            "已落库的工具卡由存储消息导出"
+        assert_eq!(
+            markdown.matches("### 工具：历史工具").count(),
+            1,
+            "已落库的工具卡由存储消息导出，对话流里的同名块不重复"
         );
         assert!(markdown.contains("## 用户\n\n新问题"));
         assert!(markdown.contains("## 助手\n\n新回答"));
+    }
+
+    #[test]
+    fn conversation_markdown_does_not_duplicate_persisted_live_blocks_without_ids() {
+        let live_tool = ToolCallView {
+            id: "t-live".to_string(),
+            title: "编辑 main.rs".to_string(),
+            kind: "edit".to_string(),
+            status: "completed".to_string(),
+            ..ToolCallView::default()
+        };
+        let tool_before_text = ToolCallView {
+            id: "t-live-2".to_string(),
+            title: "读取 lib.rs".to_string(),
+            kind: "read".to_string(),
+            status: "completed".to_string(),
+            ..ToolCallView::default()
+        };
+        let mut reply = Message::new("s1", MessageRole::Assistant, "刚收到的回答");
+        reply.tool_calls_json = Some(serde_json::to_string(&vec![live_tool.clone()]).unwrap());
+        let mut reply_second = Message::new("s1", MessageRole::Assistant, "第二个回答");
+        reply_second.tool_calls_json =
+            Some(serde_json::to_string(&vec![tool_before_text.clone()]).unwrap());
+        let stored = vec![
+            Message::new("s1", MessageRole::User, "历史问题"),
+            Message::new("s1", MessageRole::Assistant, "历史回答"),
+            Message::new("s1", MessageRole::User, "刚发出的问题"),
+            reply,
+            Message::new("s1", MessageRole::User, "第二个问题"),
+            reply_second,
+        ];
+
+        // 引擎落库后不回写 message_id：实时会话里这些块仍是 None。
+        let blocks = vec![
+            user_block("历史问题", None),
+            assistant_block("历史回答", None),
+            user_block("刚发出的问题", None),
+            assistant_block("刚收到的回答", None),
+            tool_block(live_tool),
+            user_block("第二个问题", None),
+            // 工具块可能先于助手正文块出现。
+            tool_block(tool_before_text),
+            assistant_block("第二个回答", None),
+            // 还在运行、尚未落库的一轮必须保留。
+            user_block("还没落库的问题", None),
+            assistant_block("还在流式的回答", None),
+        ];
+
+        let markdown = conversation_markdown(&meta(), &stored, &blocks);
+        assert_eq!(markdown.matches("历史问题").count(), 1);
+        assert_eq!(markdown.matches("历史回答").count(), 1);
+        assert_eq!(markdown.matches("刚发出的问题").count(), 1);
+        assert_eq!(markdown.matches("刚收到的回答").count(), 1);
+        assert_eq!(markdown.matches("编辑 main.rs").count(), 1);
+        assert_eq!(markdown.matches("第二个问题").count(), 1);
+        assert_eq!(markdown.matches("第二个回答").count(), 1);
+        assert_eq!(markdown.matches("读取 lib.rs").count(), 1);
+        assert_eq!(markdown.matches("还没落库的问题").count(), 1);
+        assert_eq!(markdown.matches("还在流式的回答").count(), 1);
+    }
+
+    #[test]
+    fn conversation_markdown_reconciles_live_only_blocks_against_stored_tail() {
+        let stored = vec![
+            Message::new("s1", MessageRole::User, "旧问题"),
+            Message::new("s1", MessageRole::Assistant, "旧回答"),
+            Message::new("s1", MessageRole::User, "新问题"),
+            Message::new("s1", MessageRole::Assistant, "新回答"),
+        ];
+        // 历史还没加载进对话流时，块只包含刚发出的尾部消息。
+        let blocks = vec![user_block("新问题", None), assistant_block("新回答", None)];
+
+        let markdown = conversation_markdown(&meta(), &stored, &blocks);
+        assert_eq!(markdown.matches("旧问题").count(), 1);
+        assert_eq!(markdown.matches("旧回答").count(), 1);
+        assert_eq!(markdown.matches("新问题").count(), 1);
+        assert_eq!(markdown.matches("新回答").count(), 1);
     }
 
     #[test]

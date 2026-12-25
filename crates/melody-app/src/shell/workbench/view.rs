@@ -7097,21 +7097,35 @@ fn render_block(
             let assistant_highlight =
                 find.and_then(|overlay| overlay.highlight(index, FindField::AssistantText));
             if let Some(highlight) = assistant_highlight {
-                column = column.child(
-                    div()
-                        .w_full()
-                        .text_size(px(14.))
-                        .line_height(relative(1.65))
-                        .child(highlighted_styled_text(
-                            &assistant.text,
-                            &highlight,
-                            theme.font_family.clone(),
-                            theme.foreground,
-                            theme.warning.alpha(0.30),
-                            theme.warning.alpha(0.75),
-                        )),
-                );
-            } else if !assistant.text.is_empty() {
+                let active = highlight.active.is_some();
+                column = column.child(probe_dynamic(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .text_size(px(11.))
+                        .text_color(theme.warning)
+                        .child(Icon::new(IconName::Search).with_size(px(11.)))
+                        .child(if active {
+                            format!("当前匹配 · {} 处", highlight.ranges.len())
+                        } else {
+                            format!("{} 处匹配", highlight.ranges.len())
+                        }),
+                    move || format!("wb-find-marker-{index}"),
+                ));
+                let tint = if active { 0.08 } else { 0.04 };
+                let border = if active {
+                    theme.warning
+                } else {
+                    theme.warning.alpha(0.35)
+                };
+                column = column
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(border)
+                    .rounded(px(6.))
+                    .bg(theme.warning.alpha(tint));
+            }
+            if !assistant.text.is_empty() {
                 column = column.child(
                     div()
                         .w_full()
@@ -14059,6 +14073,17 @@ mod layout_tests {
             })
         };
         assert_eq!(state(cx), (2, Some(0), "apple".to_string()));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-find-marker-1").is_some(),
+            "命中的助手块应保留 Markdown 并显示查找标记"
+        );
+        assert!(
+            cx.debug_bounds("wb-find-marker-0").is_none(),
+            "用户块用行内高亮，不显示助手块标记"
+        );
         // Enter 前进到第二个命中，再 Enter 回绕到第一个。
         cx.simulate_keystrokes("enter");
         assert_eq!(state(cx).1, Some(1));
@@ -14083,6 +14108,10 @@ mod layout_tests {
         assert!(
             cx.debug_bounds("wb-find-bar").is_none(),
             "关闭后查找条应卸载"
+        );
+        assert!(
+            cx.debug_bounds("wb-find-marker-1").is_none(),
+            "关闭后助手块查找标记一并移除"
         );
     }
 }
