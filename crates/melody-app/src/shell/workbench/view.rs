@@ -72,9 +72,13 @@ use crate::terminal_surface::{
 
 #[path = "approval.rs"]
 mod approval;
+#[path = "outline.rs"]
+mod outline;
 #[path = "selection_quote.rs"]
 mod selection_quote;
 
+pub(super) use outline::SendOrigin;
+use outline::{HoldState, Outline, SendMenuChoice};
 use selection_quote::{
     quote_for_session, remove_quote_for_session, take_quote_for_session, LinkConfirmState,
     MessageRole, QuoteChip,
@@ -411,6 +415,28 @@ pub(crate) struct WorkbenchView {
     /// TextView 链接点击队列：`on_link_click` 回调要求 `Send + Sync`，不能直接
     /// 持有实体弱引用，先入队再由下一次渲染消费成确认框。
     link_clicks: Arc<Mutex<Vec<(String, String)>>>,
+    /// 会话大纲面板是否展开（收起后保留「大纲」胶囊，可再次展开）。
+    outline_open: bool,
+    /// 大纲正文的显隐过渡（有限淡入 / 上滑，reduce_motion 瞬切）。
+    outline_presence: crate::motion::PresenceTransition,
+    /// 大纲当前激活条目下标（按方位滚动位置计算，点击跳转后即时更新）。
+    pub(super) outline_active: usize,
+    /// 首帧布局尚未就绪时已请求过一帧，避免反复调度动画帧。
+    outline_pending_layout: bool,
+    /// 发送键长按状态机（450ms 打开「立即发送 / 排队」菜单）。
+    send_hold: HoldState,
+    /// 长按计时器代次：松手、取消或再次按下都会让旧计时器失效。
+    send_hold_seq: u64,
+    /// 发送菜单的锚点来源（最后一次按下的发送键）。
+    send_menu_origin: Option<SendOrigin>,
+    /// 发送菜单归属的会话 id：切会话后残余菜单不得误发消息。
+    send_menu_session: Option<String>,
+    /// 发送菜单的显隐过渡（有限淡入 / 上滑，reduce_motion 瞬切）。
+    send_menu_presence: crate::motion::PresenceTransition,
+    /// 菜单打开时再次按发送键：这一次点击只用来收起菜单，不得发送。
+    send_click_suppressed: bool,
+    /// 发送键当前是否悬停：只有真正的悬停离开才取消阈值前的长按计时。
+    send_button_hovered: bool,
 }
 
 /// 一段刚选中的消息文本（带来源会话与角色）。
@@ -716,6 +742,11 @@ impl WorkbenchView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         if key == "escape" && modifiers.number_of_modifiers() == 0 {
+            if self.send_hold.is_menu_open() || self.send_hold.is_pressing() {
+                self.cancel_send_menu(cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.link_confirm.is_some() {
                 self.link_confirm = None;
                 cx.notify();
@@ -1374,6 +1405,23 @@ impl WorkbenchView {
             composer_quote: None,
             link_confirm: None,
             link_clicks: Arc::new(Mutex::new(Vec::new())),
+            outline_open: false,
+            outline_presence: crate::motion::PresenceTransition::new(
+                false,
+                crate::motion::DURATION_STANDARD,
+            ),
+            outline_active: 0,
+            outline_pending_layout: false,
+            send_hold: HoldState::default(),
+            send_hold_seq: 0,
+            send_menu_origin: None,
+            send_menu_session: None,
+            send_menu_presence: crate::motion::PresenceTransition::new(
+                false,
+                crate::motion::DURATION_XS,
+            ),
+            send_click_suppressed: false,
+            send_button_hovered: false,
         };
         view.adopt_startup_workspaces();
         if let Some(store) = view.store.as_ref() {
@@ -1669,6 +1717,7 @@ impl WorkbenchView {
             return;
         }
         self.reset_find_state(cx);
+        self.reset_send_hold(cx);
         self.pending_quote_selection = None;
         self.selection_press = None;
         self.selection_drag = None;
@@ -1809,6 +1858,7 @@ impl WorkbenchView {
         // 先不落库：用户在这个会话里发出第一条消息时才写 SQLite。
         // 否则每点一次「新会话」左栏就多一行永远为空的会话。
         self.reset_find_state(cx);
+        self.reset_send_hold(cx);
         let session = Session::new(workspace_id, "workbench", "新会话");
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session.id.clone());
@@ -3402,6 +3452,587 @@ impl WorkbenchView {
             return;
         }
         composer.update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    /// 是否有可发送的内容（正文或附件芯片）：空输入时长按发送键不弹菜单。
+    fn has_composer_content(&self, cx: &App) -> bool {
+        !self.composer_state(cx).read(cx).value().trim().is_empty()
+            || !self.attached_files.is_empty()
+            || !self.attached_images.is_empty()
+    }
+
+    /// 「立即发送」：空闲时按既有规则派发；运行中按既有规则插话（`SteerPrompt`），
+    /// 无法插话（带附件 / 工作流 / 上一次引导仍在途）时退回既有排队规则，不丢消息。
+    pub(super) fn send_prompt_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_send = false;
+        let composer = self.composer_state(cx);
+        let raw_text = composer.read(cx).value().trim().to_string();
+        if raw_text.is_empty() || self.engine.borrow().is_none() {
+            return;
+        }
+        self.flush_draft_session(cx);
+        let (Some(session), Some(workspace)) =
+            (self.active_session().cloned(), self.workspace_cwd())
+        else {
+            return;
+        };
+        let pending_quote = take_quote_for_session(&mut self.composer_quote, &session.id);
+        let text = match &pending_quote {
+            Some(chip) => chip.prompt_text(&raw_text),
+            None => raw_text,
+        };
+        let workflow_active = self
+            .workflow_run
+            .as_ref()
+            .is_some_and(|runner| runner.session_id() == session.id && runner.is_active());
+        let running = workflow_active
+            || matches!(
+                self.statuses.get(&session.id),
+                Some(SessionStatus::Running | SessionStatus::WaitingApproval)
+            );
+        let files = std::mem::take(&mut self.attached_files);
+        let images = std::mem::take(&mut self.attached_images);
+        if running {
+            let can_steer = !workflow_active
+                && files.is_empty()
+                && images.is_empty()
+                && !self.pending_steer.contains_key(&session.id);
+            if can_steer {
+                // 复用既有排队引导路径：先入队拿到真实 id，再交给 `steer_queued`。
+                // `Delivered/Queued` 会摘掉队列项，`NotRunning` / 错误则保留它，
+                // 走既有空闲派发或等回合结束，不会像无 id 直接插话那样丢文本。
+                let id = self.next_queue_id();
+                self.queued
+                    .entry(session.id.clone())
+                    .or_default()
+                    .push_back(QueuedPrompt {
+                        id,
+                        text,
+                        files: Vec::new(),
+                        images: Vec::new(),
+                    });
+                self.persist_queued(&session.id);
+                self.steer_queued(&session.id, id, cx);
+                composer.update(cx, |state, cx| state.set_value("", window, cx));
+                cx.notify();
+                return;
+            }
+            let id = self.next_queue_id();
+            self.queued
+                .entry(session.id.clone())
+                .or_default()
+                .push_back(QueuedPrompt {
+                    id,
+                    text,
+                    files,
+                    images,
+                });
+            self.persist_queued(&session.id);
+            composer.update(cx, |state, cx| state.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
+        if !self.dispatch_prompt(&session, workspace, text, &files, &images, cx) {
+            self.attached_files = files;
+            self.attached_images = images;
+            if let Some(chip) = pending_quote {
+                self.composer_quote = Some((session.id.clone(), chip));
+            }
+            return;
+        }
+        composer.update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    /// 「排队」：即使会话空闲也把当前输入放进既有队列；空闲入队按暂停态处理，
+    /// 排队卡片如实说明不会自动发送，点「继续发送」才发出。
+    pub(super) fn enqueue_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_send = false;
+        let composer = self.composer_state(cx);
+        let raw_text = composer.read(cx).value().trim().to_string();
+        if raw_text.is_empty() || self.engine.borrow().is_none() {
+            return;
+        }
+        self.flush_draft_session(cx);
+        let Some(session) = self.active_session().cloned() else {
+            return;
+        };
+        let pending_quote = take_quote_for_session(&mut self.composer_quote, &session.id);
+        let text = match &pending_quote {
+            Some(chip) => chip.prompt_text(&raw_text),
+            None => raw_text,
+        };
+        let files = std::mem::take(&mut self.attached_files);
+        let images = std::mem::take(&mut self.attached_images);
+        let workflow_active = self
+            .workflow_run
+            .as_ref()
+            .is_some_and(|runner| runner.session_id() == session.id && runner.is_active());
+        let running = workflow_active
+            || matches!(
+                self.statuses.get(&session.id),
+                Some(SessionStatus::Running | SessionStatus::WaitingApproval)
+            );
+        let id = self.next_queue_id();
+        self.queued
+            .entry(session.id.clone())
+            .or_default()
+            .push_back(QueuedPrompt {
+                id,
+                text,
+                files,
+                images,
+            });
+        if !running {
+            self.queued_paused.insert(session.id.clone());
+        }
+        self.persist_queued(&session.id);
+        composer.update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// 按下发送键：启动 450ms 计时；空输入不弹菜单。
+    pub(super) fn begin_send_hold(&mut self, origin: SendOrigin, cx: &mut Context<Self>) {
+        if self.send_click_suppressed {
+            // 菜单打开时再次按在发送键上：外部按下处理已收起菜单并标记本次点击，
+            // 这里不再重新计时，等松手后的点击被 `on_send_click` 吞掉。
+            return;
+        }
+        if !self.has_composer_content(cx) {
+            return;
+        }
+        if self.send_hold.is_menu_open() {
+            // 菜单开着时再按一次发送键：只收起菜单，随后的点击不得发送。
+            self.cancel_send_menu(cx);
+            self.send_click_suppressed = true;
+            return;
+        }
+        self.send_click_suppressed = false;
+        self.send_hold.press();
+        self.send_hold_seq = self.send_hold_seq.wrapping_add(1);
+        let seq = self.send_hold_seq;
+        self.send_menu_origin = Some(origin);
+        self.send_menu_session = self.active_session.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(outline::HOLD_MS).await;
+            let _ = this.update(cx, |view, cx| view.send_hold_elapsed(seq, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn send_hold_elapsed(&mut self, seq: u64, cx: &mut Context<Self>) {
+        if seq != self.send_hold_seq {
+            return;
+        }
+        if self.send_hold.tick(outline::HOLD_MS) {
+            cx.notify();
+        }
+    }
+
+    /// 松手：阈值前是普通点击（随后的 `on_click` 照旧发送），菜单打开时吞掉点击。
+    pub(super) fn release_send_hold(&mut self, cx: &mut Context<Self>) {
+        match self.send_hold.release() {
+            outline::HoldRelease::Click => {
+                self.send_hold_seq = self.send_hold_seq.wrapping_add(1);
+            }
+            outline::HoldRelease::Suppress | outline::HoldRelease::Idle => {}
+        }
+        cx.notify();
+    }
+
+    /// 跟踪发送键的悬停进出：只有从悬停中真正离开才取消阈值前的长按计时，
+    /// 忽略首次布局 / 鼠标按下时附带的无悬停通知。
+    pub(super) fn set_send_button_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        let left = self.send_button_hovered && !hovered;
+        self.send_button_hovered = hovered;
+        if left {
+            self.cancel_send_hold_out(cx);
+        }
+    }
+
+    /// 指针在阈值前离开发送键 / 松开在按钮外：取消计时，不算点击。
+    pub(super) fn cancel_send_hold_out(&mut self, cx: &mut Context<Self>) {
+        // 按下被拦下的那一次若没有形成点击，松手在按钮外或指针离开时清掉抑制标记。
+        self.send_click_suppressed = false;
+        if self.send_hold.is_pressing() {
+            self.send_hold.cancel_press();
+            self.send_hold_seq = self.send_hold_seq.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    /// 发送菜单外部按下：关闭菜单（不触发发送）。若这次按下正落在发送键上，
+    /// 记下抑制标记，让随后的 `begin_send_hold` 不再计时、`on_send_click` 吞掉点击。
+    pub(super) fn cancel_send_hold_on_outside_press(&mut self, cx: &mut Context<Self>) {
+        if self.send_hold.is_menu_open() && self.send_button_hovered {
+            self.send_click_suppressed = true;
+        }
+        self.cancel_send_menu(cx);
+    }
+
+    /// 发送键点击：菜单打开时只吞掉这次点击；否则保持既有 `send_prompt` 行为。
+    pub(super) fn on_send_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.send_click_suppressed {
+            self.send_click_suppressed = false;
+            return;
+        }
+        if self.send_hold.is_menu_open() {
+            return;
+        }
+        self.send_hold.cancel();
+        self.send_hold_seq = self.send_hold_seq.wrapping_add(1);
+        self.send_prompt(window, cx);
+    }
+
+    /// 菜单项点击：应用选择并播放有限的退出过渡。
+    fn choose_send_menu(
+        &mut self,
+        choice: SendMenuChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(choice) = self.send_hold.choose(choice) else {
+            return;
+        };
+        self.send_hold_seq = self.send_hold_seq.wrapping_add(1);
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        self.send_menu_presence
+            .set_open(false, Instant::now(), reduce_motion);
+        let same_session = self.send_menu_session == self.active_session;
+        match choice {
+            SendMenuChoice::Cancel => {}
+            SendMenuChoice::SendNow if same_session => self.send_prompt_now(window, cx),
+            SendMenuChoice::Queue if same_session => self.enqueue_prompt(window, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Esc / 切会话：关闭菜单、取消计时，并收起菜单的有限退场过渡。
+    fn cancel_send_menu(&mut self, cx: &mut Context<Self>) {
+        if !(self.send_hold.is_menu_open() || self.send_hold.is_pressing()) {
+            return;
+        }
+        self.send_hold.cancel();
+        self.send_hold_seq = self.send_hold_seq.wrapping_add(1);
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        self.send_menu_presence
+            .set_open(false, Instant::now(), reduce_motion);
+        cx.notify();
+    }
+
+    /// 会话切换时清掉残余长按 / 菜单状态。
+    fn reset_send_hold(&mut self, cx: &mut Context<Self>) {
+        self.send_click_suppressed = false;
+        self.cancel_send_menu(cx);
+    }
+
+    /// 展开 / 收起大纲面板：驱动有限显隐过渡，reduce_motion 下瞬切。
+    fn toggle_outline(&mut self, cx: &mut Context<Self>) {
+        self.outline_open = !self.outline_open;
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        self.outline_presence
+            .set_open(self.outline_open, Instant::now(), reduce_motion);
+        cx.notify();
+    }
+
+    /// 点击大纲条目：暂停自动贴底并把目标块滚到顶部，同时即时高亮该条目。
+    fn jump_to_outline(&mut self, index: usize, block: usize, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        let Some(chat) = self.chats.get_mut(&session_id) else {
+            return;
+        };
+        if block >= chat.blocks.len() {
+            return;
+        }
+        chat.stick = false;
+        chat.unseen = false;
+        chat.scroll.scroll_to_top_of_item(block);
+        self.outline_active = index;
+        // 跳转后收起到窄轨，避免展开的浮层卡继续盖住跳到的正文。
+        if self.outline_open {
+            self.outline_open = false;
+            let reduce_motion = self.app_state.read(cx).reduce_motion();
+            self.outline_presence
+                .set_open(false, Instant::now(), reduce_motion);
+        }
+        cx.notify();
+    }
+
+    /// 大纲面板：默认收起为左侧窄轨（不遮挡对话正文），点击展开为紧凑浮层卡；
+    /// 条目高亮当前阅读段，点击 / 键盘激活可跳转到对应块。
+    fn render_outline_panel(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        outline: &Outline,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::from_app(cx);
+        let Palette {
+            border,
+            panel,
+            muted,
+            foreground,
+            hover,
+            primary,
+            ..
+        } = palette;
+        let expanded = self.outline_presence.is_mounted(now);
+        if !expanded {
+            let weak_toggle = weak.clone();
+            let mut rail = v_flex()
+                .id("wb-outline-rail")
+                .absolute()
+                .top(px(12.))
+                .left(px(4.))
+                .occlude()
+                .w(px(26.))
+                .items_center()
+                .gap(px(1.))
+                .child(probe(
+                    Button::new("wb-outline-toggle")
+                        .ghost()
+                        .compact()
+                        .small()
+                        .accessibility_label("展开大纲")
+                        .tooltip("展开大纲")
+                        .icon(Icon::new(IconName::ChevronRight).with_size(px(11.)))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_toggle.update(cx, |view, cx| view.toggle_outline(cx));
+                        }),
+                    "wb-outline-toggle",
+                ));
+            for (index, entry) in outline.entries.iter().enumerate() {
+                let active = index == self.outline_active;
+                let weak_entry = weak.clone();
+                let block = entry.block;
+                let dash_width = if active { 14. } else { 8. };
+                rail = rail.child(probe_dynamic(
+                    div()
+                        .id(SharedString::from(format!("wb-outline-dash-{index}")))
+                        .w(px(22.))
+                        .h(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = weak_entry
+                                .update(cx, |view, cx| view.jump_to_outline(index, block, cx));
+                        })
+                        .child(
+                            div()
+                                .w(px(dash_width))
+                                .h(px(2.))
+                                .rounded(px(1.))
+                                .bg(if active { primary } else { border }),
+                        ),
+                    move || format!("wb-outline-dash-{index}"),
+                ));
+            }
+            return probe(rail, "wb-outline").into_any_element();
+        }
+        let progress = self.outline_presence.progress(now);
+        let opacity = crate::motion::presence_opacity(progress);
+        let rise = crate::motion::presence_offset(progress);
+        let weak_toggle = weak.clone();
+        let chevron = if self.outline_open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        let toggle = probe(
+            Button::new("wb-outline-toggle")
+                .ghost()
+                .compact()
+                .small()
+                .accessibility_label("收起大纲")
+                .icon(Icon::new(chevron).with_size(px(11.)))
+                .label(format!("大纲 · {}", outline.count_label()))
+                .on_click(move |_, _, cx| {
+                    let _ = weak_toggle.update(cx, |view, cx| view.toggle_outline(cx));
+                }),
+            "wb-outline-toggle",
+        );
+        let card = v_flex()
+            .id("wb-outline")
+            .absolute()
+            .top(px(8.))
+            .left(px(8.))
+            .occlude()
+            .w(px(220.))
+            .p(px(3.))
+            .gap(px(1.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(border.alpha(0.6))
+            .bg(panel.alpha(0.94))
+            .child(toggle);
+        let mut list = v_flex()
+            .id("wb-outline-list")
+            .w_full()
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .gap(px(1.))
+            .pt(px(2.) + rise)
+            .opacity(opacity);
+        for (index, entry) in outline.entries.iter().enumerate() {
+            let active = index == self.outline_active;
+            let weak_entry = weak.clone();
+            let block = entry.block;
+            let label = match entry.kind {
+                outline::OutlineKind::Prompt | outline::OutlineKind::KeyBlock => {
+                    entry.label.clone()
+                }
+                outline::OutlineKind::Heading => {
+                    format!(
+                        "{} {}",
+                        "#".repeat(entry.level.min(3) as usize),
+                        entry.label
+                    )
+                }
+            };
+            let variant = ButtonCustomVariant::new(cx)
+                .foreground(if active { primary } else { foreground })
+                .hover(hover)
+                .active(primary.alpha(0.20));
+            let variant = if active {
+                variant.color(primary.alpha(0.75))
+            } else {
+                variant
+            };
+            let row = probe_dynamic(
+                Button::new(SharedString::from(format!("wb-outline-entry-{index}")))
+                    .custom(variant)
+                    .small()
+                    .w_full()
+                    .label(label)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_entry
+                            .update(cx, |view, cx| view.jump_to_outline(index, block, cx));
+                    }),
+                move || format!("wb-outline-entry-{index}"),
+            );
+            list = list.child(row);
+        }
+        if let Some(note) = outline.truncation_note() {
+            list = list.child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(10.))
+                    .text_color(muted)
+                    .child(note),
+            );
+        }
+        probe(card.child(list.into_any_element()), "wb-outline").into_any_element()
+    }
+
+    /// 发送键长按菜单：绝对定位在发送键上方，含「立即发送 / 排队 / 取消」，
+    /// 有限淡入上滑，reduce_motion 下瞬切。
+    pub(super) fn render_send_menu(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        origin: SendOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let now = Instant::now();
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let open = self.send_hold.is_menu_open()
+            && self.send_menu_origin == Some(origin)
+            && self.send_menu_session.is_some()
+            && self.send_menu_session == self.active_session;
+        self.send_menu_presence.set_open(open, now, reduce_motion);
+        if self.send_menu_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        if !self.send_menu_presence.is_mounted(now) {
+            return None;
+        }
+        let progress = self.send_menu_presence.progress(now);
+        let opacity = crate::motion::presence_opacity(progress);
+        let rise = crate::motion::presence_offset(progress);
+        let palette = Palette::from_app(cx);
+        let Palette {
+            border,
+            panel,
+            foreground,
+            hover,
+            primary,
+            ..
+        } = palette;
+        let item = |weak: &WeakEntity<Self>,
+                    choice: SendMenuChoice,
+                    selector: &'static str,
+                    label: &'static str,
+                    icon: IconName|
+         -> AnyElement {
+            let weak = weak.clone();
+            let variant = ButtonCustomVariant::new(cx)
+                .foreground(foreground)
+                .hover(hover)
+                .active(primary.alpha(0.18));
+            probe(
+                Button::new(selector)
+                    .custom(variant)
+                    .small()
+                    .w_full()
+                    .label(label)
+                    .icon(Icon::new(icon).with_size(px(12.)))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.choose_send_menu(choice, window, cx);
+                        });
+                    }),
+                selector,
+            )
+            .into_any_element()
+        };
+        let weak_out = weak.clone();
+        let menu = v_flex()
+            .id("wb-send-menu")
+            .occlude()
+            .on_mouse_down_out(move |_, _, cx| {
+                let _ = weak_out.update(cx, |view, cx| view.cancel_send_hold_on_outside_press(cx));
+            })
+            .absolute()
+            .bottom(px(38.) - rise)
+            .right_0()
+            .w(px(176.))
+            .p(px(4.))
+            .gap(px(2.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(border.alpha(0.65))
+            .bg(panel)
+            .opacity(opacity)
+            .child(item(
+                weak,
+                SendMenuChoice::SendNow,
+                "wb-send-menu-now",
+                "立即发送",
+                IconName::ArrowUp,
+            ))
+            .child(item(
+                weak,
+                SendMenuChoice::Queue,
+                "wb-send-menu-queue",
+                "排队",
+                IconName::Clock,
+            ))
+            .child(div().h(px(1.)).mx(px(6.)).my(px(2.)).bg(border.alpha(0.4)))
+            .child(item(
+                weak,
+                SendMenuChoice::Cancel,
+                "wb-send-menu-cancel",
+                "取消",
+                IconName::X,
+            ));
+        Some(probe(menu, "wb-send-menu").into_any_element())
     }
 
     /// 下一条排队消息的 id。
@@ -5653,6 +6284,11 @@ impl WorkbenchView {
         };
 
         self.load_active_history(cx);
+        if self.send_menu_session.as_deref() != Some(session_id.as_str())
+            && (self.send_hold.is_menu_open() || self.send_hold.is_pressing())
+        {
+            self.cancel_send_menu(cx);
+        }
         // 顶栏分支徽标与面板共用同一份 Git 快照：切到工作区就先拉一次。
         if self.context_panel.root.as_deref() != Some(Path::new(&workspace_path)) {
             self.reset_context_panel(Path::new(&workspace_path), cx);
@@ -5969,6 +6605,53 @@ impl WorkbenchView {
             ));
         }
         let scroll = chat.scroll.clone();
+        // 会话大纲：从已加载的对话块提炼用户提示与助手标题 / 关键块；没有条目时如实隐藏。
+        let outline = outline::build_outline(&chat.blocks);
+        let outline_visible = !outline.is_empty();
+        let mut outline_layout_ready = !outline_visible;
+        if outline_visible {
+            if self.outline_active >= outline.entries.len() {
+                self.outline_active = outline.entries.len() - 1;
+            }
+            let viewport = chat.scroll.bounds();
+            if f32::from(viewport.size.height) > 0.0 {
+                let mut tops = Vec::with_capacity(outline.entries.len());
+                let mut complete = true;
+                for entry in &outline.entries {
+                    match chat.scroll.bounds_for_item(entry.block) {
+                        Some(bounds) => {
+                            tops.push((entry.block, f32::from(bounds.top()) + offset));
+                        }
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if complete {
+                    outline_layout_ready = true;
+                    let reading_line = f32::from(viewport.top()) + outline::READING_LINE_OFFSET;
+                    if let Some(active) = outline::active_entry(&tops, reading_line, at_bottom) {
+                        self.outline_active = active;
+                    }
+                }
+            }
+        } else {
+            self.outline_active = 0;
+        }
+        if outline_layout_ready {
+            self.outline_pending_layout = false;
+        } else if !self.outline_pending_layout {
+            self.outline_pending_layout = true;
+            window.request_animation_frame();
+        }
+        self.outline_presence
+            .set_open(outline_visible && self.outline_open, now, reduce_motion);
+        if self.outline_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let outline_panel =
+            outline_visible.then(|| self.render_outline_panel(weak, &outline, now, cx));
         let theme = cx.theme();
         let theme_border = theme.border;
         let theme_background = theme.background;
@@ -6140,6 +6823,8 @@ impl WorkbenchView {
             .inset_0()
             .min_h_0()
             .px(px(18.))
+            // 大纲窄轨占左侧 30px，正文左内边距让出同宽，避免遮挡消息与选区拖动。
+            .when(outline_visible, |this| this.pl(px(46.)))
             .py(px(14.))
             .gap(px(10.))
             .overflow_y_scroll()
@@ -6178,6 +6863,7 @@ impl WorkbenchView {
             .children(rows),
         )
         .when_some(jump_button, |this, button| this.child(button))
+        .when_some(outline_panel, |this, panel| this.child(panel))
         .when_some(selection_pill, |this, pill| this.child(pill))
         .into_any_element()
     }
@@ -6799,7 +7485,7 @@ impl WorkbenchView {
 
     /// 排队消息卡片（Kettu `kettu-queue__card`，A16）：贴在 Composer 上方，
     /// 逐条扇出、可单条删除或清空，本轮结束后自动发送。
-    fn render_queued_prompts(
+    pub(super) fn render_queued_prompts(
         &self,
         weak: &WeakEntity<Self>,
         session_id: &str,
@@ -6844,9 +7530,9 @@ impl WorkbenchView {
                 let session = session.clone();
                 let _ = weak_clear.update(cx, |view, cx| view.clear_queued(&session, cx));
             });
-        // 暂停态（Stop / 回合出错后，Kettu `queuePaused`）：给一个真实的「继续发送」
-        // 入口，卡片不再宣称会自动发送，也不会一直卡在等待里。
-        let resume = paused.then(|| {
+        // 暂停态（Stop / 回合出错 / 空闲时选「排队」）：给一个真实的「继续发送」入口，
+        // 卡片不再宣称会自动发送，也不会一直卡在等待里。
+        let resume = (paused || !running).then(|| {
             let weak_resume = weak.clone();
             let session = session_id.to_string();
             probe(
@@ -6862,9 +7548,15 @@ impl WorkbenchView {
             )
         });
         let hint = if paused {
-            "已暂停 · 点「继续发送」接着跑"
-        } else {
+            if running {
+                "已暂停 · 点「继续发送」接着跑"
+            } else {
+                "已排队 · 点「继续发送」立即发送"
+            }
+        } else if running {
             "本轮结束后自动发送"
+        } else {
+            "已排队 · 点「继续发送」立即发送"
         };
         let header = h_flex()
             .w_full()
@@ -7114,29 +7806,68 @@ impl WorkbenchView {
 
         self.ensure_agent_probe(cx);
 
-        let action = if running {
-            let weak = weak.clone();
-            Button::new("wb-composer-stop")
-                .danger()
-                .small()
-                .label("停止")
-                .icon(Icon::new(gpui_kit::assets::IconName::Square).size_3())
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| view.cancel_turn(cx));
-                })
-                .into_any_element()
-        } else {
-            let weak = weak.clone();
-            Button::new("wb-composer-send")
+        let has_content = !self.composer_state(cx).read(cx).value().trim().is_empty()
+            || !self.attached_files.is_empty()
+            || !self.attached_images.is_empty();
+        let send_action = {
+            let weak_down = weak.clone();
+            let weak_up = weak.clone();
+            let weak_out = weak.clone();
+            let weak_leave = weak.clone();
+            let weak_click = weak.clone();
+            let button = Button::new("wb-composer-send")
                 .primary()
                 .small()
                 .label("发送")
                 .icon(Icon::new(gpui_kit::assets::IconName::ArrowUp).size_3())
-                .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |view, cx| view.send_prompt(window, cx));
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_down.update(cx, |view, cx| {
+                        view.begin_send_hold(SendOrigin::Main, cx);
+                    });
                 })
-                .into_any_element()
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_up.update(cx, |view, cx| view.release_send_hold(cx));
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_out.update(cx, |view, cx| view.cancel_send_hold_out(cx));
+                })
+                .on_click(move |_, window, cx| {
+                    let _ = weak_click.update(cx, |view, cx| view.on_send_click(window, cx));
+                });
+            probe(
+                div()
+                    .id("wb-composer-send-slot")
+                    .flex_shrink_0()
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = weak_leave
+                            .update(cx, |view, cx| view.set_send_button_hover(*hovered, cx));
+                    })
+                    .child(button),
+                "wb-composer-send",
+            )
         };
+        let action = if running {
+            let weak_stop = weak.clone();
+            let stop = probe(
+                Button::new("wb-composer-stop")
+                    .danger()
+                    .small()
+                    .label("停止")
+                    .icon(Icon::new(gpui_kit::assets::IconName::Square).size_3())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_stop.update(cx, |view, cx| view.cancel_turn(cx));
+                    }),
+                "wb-composer-stop",
+            );
+            let mut row = h_flex().items_center().gap_1();
+            if has_content {
+                row = row.child(send_action);
+            }
+            row.child(stop).into_any_element()
+        } else {
+            send_action.into_any_element()
+        };
+        let send_menu = self.render_send_menu(weak, SendOrigin::Main, window, cx);
 
         // 新建对话页底栏：附件、模型 / 模式、圆形发送。
 
@@ -7349,7 +8080,14 @@ impl WorkbenchView {
                                 cx,
                             ))
                             .child(div().flex_1())
-                            .child(probe(div().flex_shrink_0(), "wb-composer-action").child(action))
+                            .child(probe(
+                                div()
+                                    .flex_shrink_0()
+                                    .relative()
+                                    .child(action)
+                                    .when_some(send_menu, |this, menu| this.child(menu)),
+                                "wb-composer-action",
+                            ))
                     }),
             )
             .into_any_element()
@@ -16085,5 +16823,806 @@ mod layout_tests {
             cx.debug_bounds("wb-link-confirm-open").is_none(),
             "不支持的协议不提供打开按钮"
         );
+    }
+
+    /// 会话大纲：真实条目（用户首行 + 助手标题）、折叠与点击跳转；无消息时如实隐藏。
+    #[gpui_kit::test]
+    fn session_outline_lists_prompts_and_headings_collapses_and_jumps(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut chat = ChatState::new();
+        for index in 0..15 {
+            chat.blocks.push(Block::User {
+                text: format!("用户提示 {index}\n第二行不进标题"),
+                message_id: None,
+            });
+            chat.blocks.push(Block::Assistant(AssistantBlock {
+                text: format!(
+                    "## 小节 {index}\n{}",
+                    "这是一段用来撑高对话流的说明文字。".repeat(3)
+                ),
+                thinking: String::new(),
+                thinking_open: false,
+                streaming: false,
+                usage: None,
+                duration_ms: 0,
+                message_id: None,
+            }));
+        }
+        chat.loaded = true;
+        let (view, cx, session_id) = static_session_view(cx, &dir, "大纲测试", chat);
+
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let panel = cx
+            .debug_bounds("wb-outline")
+            .expect("有消息时应渲染大纲窄轨");
+        let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
+        assert!(
+            panel.left() >= transcript.left() && panel.top() >= transcript.top(),
+            "大纲面板应在对话区内"
+        );
+        assert!(
+            panel.right() <= transcript.left() + px(40.),
+            "收起的窄轨应停在左侧留白里，不压住正文"
+        );
+        assert!(
+            cx.debug_bounds("wb-outline-entry-0").is_none(),
+            "默认收起时不展开条目列表"
+        );
+        assert!(
+            cx.debug_bounds("wb-outline-dash-29").is_some(),
+            "收起的窄轨应逐条画出可点击的短条"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.outline_active),
+            29,
+            "贴底时激活最后一段"
+        );
+
+        // 展开：列表列出用户提示与助手 Markdown 标题。
+        let toggle = cx.debug_bounds("wb-outline-toggle").expect("展开按钮");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(cx, |view, _| view.outline_open));
+        assert!(
+            cx.debug_bounds("wb-outline-entry-0").is_some(),
+            "应列出用户提示条目"
+        );
+        assert!(
+            cx.debug_bounds("wb-outline-entry-1").is_some(),
+            "应列出助手 Markdown 标题条目"
+        );
+
+        // 折叠后列表收起，标题按钮与窄轨仍在。
+        let toggle = cx.debug_bounds("wb-outline-toggle").expect("折叠按钮");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(!view.read_with(cx, |view, _| view.outline_open));
+        assert!(
+            cx.debug_bounds("wb-outline-entry-0").is_none(),
+            "折叠后条目应收起"
+        );
+        assert!(
+            cx.debug_bounds("wb-outline-toggle").is_some(),
+            "折叠后仍保留展开按钮"
+        );
+        assert!(
+            cx.debug_bounds("wb-outline-dash-0").is_some(),
+            "折叠后回到窄轨"
+        );
+
+        // 再次展开并点击首条：滚到顶部并高亮首条。
+        let toggle = cx.debug_bounds("wb-outline-toggle").expect("展开按钮");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let entry0 = cx.debug_bounds("wb-outline-entry-0").expect("首条条目");
+        cx.simulate_click(entry0.center(), Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        let (offset, max) = scroll_state(cx, &view, &session_id);
+        assert!(max > px(0.0), "长对话应有滚动行程");
+        assert!(
+            f32::from(offset) > f32::from(-max) + 100.0,
+            "点击大纲首条应把对话流滚离底部：offset {offset} / max {max}"
+        );
+        view.read_with(cx, |view, _| {
+            assert!(!view.chats[&session_id].stick, "跳转后暂停自动贴底");
+            assert_eq!(view.outline_active, 0, "点击后激活首条");
+            assert!(!view.outline_open, "跳转后收起到窄轨");
+        });
+        assert!(
+            cx.debug_bounds("wb-outline-entry-0").is_none(),
+            "跳转后大纲卡应收起"
+        );
+        assert!(
+            cx.debug_bounds("wb-outline-dash-0").is_some(),
+            "跳转后窄轨仍显示当前段"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn session_outline_hides_when_there_are_no_messages(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        chat.blocks.push(Block::Notice {
+            text: "系统提示".to_string(),
+        });
+        let (_view, cx, _session_id) = static_session_view(cx, &dir, "空大纲", chat);
+        assert!(
+            cx.debug_bounds("wb-outline").is_none(),
+            "没有可列消息时不渲染大纲"
+        );
+    }
+
+    /// 发送键长按：阈值前松手照旧直发；450ms 到点打开「立即发送 / 排队 / 取消」菜单，
+    /// 松手不发送；空闲选「排队」进入既有队列并以暂停态的诚实卡片展示。
+    #[gpui_kit::test]
+    fn send_long_press_menu_plain_click_queue_and_steer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let mut app_config = AppConfig::default();
+        app_config.appearance.reduce_motion = true;
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, app_config)));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let session_id = view.update(cx, |view, cx| {
+            let workspace = view
+                .store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区");
+            let session = view
+                .store
+                .as_ref()
+                .expect("store")
+                .create_session(&workspace.id)
+                .expect("创建会话");
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("outline-send-test-agent".to_string())
+            });
+            view.active_workspace = Some(workspace.id.clone());
+            view.active_session = Some(session.id.clone());
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.push_user("已有消息".to_string());
+            chat.status = SessionStatus::Idle;
+            view.chats.insert(session.id.clone(), chat);
+            view.statuses
+                .insert(session.id.clone(), SessionStatus::Idle);
+            view.queued_loaded.insert(session.id.clone());
+            cx.notify();
+            session.id
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.engine.borrow().is_some()),
+            "真实配置目录应带引擎"
+        );
+
+        let user_count = |cx: &mut VisualTestContext, session_id: &str| -> usize {
+            view.read_with(cx, |view, _| {
+                view.chats[session_id]
+                    .blocks
+                    .iter()
+                    .filter(|block| matches!(block, Block::User { .. }))
+                    .count()
+            })
+        };
+        let queued_len = |cx: &mut VisualTestContext, session_id: &str| -> usize {
+            view.read_with(cx, |view, _| {
+                view.queued
+                    .get(session_id)
+                    .map(std::collections::VecDeque::len)
+                    .unwrap_or(0)
+            })
+        };
+        let composer_text = |cx: &mut VisualTestContext| -> String {
+            view.read_with(cx, |view, cx| view.composer.read(cx).value().to_string())
+        };
+        let set_composer = |cx: &mut VisualTestContext, text: &str| {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.composer.update(cx, |state, cx| {
+                        state.set_value(text.to_string(), window, cx)
+                    });
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let hold_ms = super::outline::HOLD_MS;
+
+        // 1. 普通点击：阈值前松手照旧立即发送。
+        set_composer(cx, "直接发送");
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_click(send.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(user_count(cx, &session_id), 2, "普通点击应立即派发");
+        assert_eq!(composer_text(cx), "");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Running)
+        );
+
+        // 让引擎对首条消息的状态事件先落地，避免人工切回空闲后被迟到的状态重绘打断长按。
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 2. 空闲时按住发送键：450ms 到点才弹菜单，松手不发送。
+        view.update(cx, |view, cx| {
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Idle);
+            view.chats.get_mut(&session_id).expect("会话").status = SessionStatus::Idle;
+            cx.notify();
+        });
+        set_composer(cx, "排队消息");
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "未到 450ms 不得打开菜单"
+        );
+        cx.executor()
+            .advance_clock(hold_ms - std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "阈值前不得打开菜单"
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(160));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_some(),
+            "按住 450ms 应打开发送菜单"
+        );
+        assert!(
+            cx.debug_bounds("wb-send-menu-now").is_some()
+                && cx.debug_bounds("wb-send-menu-queue").is_some()
+                && cx.debug_bounds("wb-send-menu-cancel").is_some(),
+            "菜单应含立即发送 / 排队 / 取消"
+        );
+        assert_eq!(user_count(cx, &session_id), 2, "打开菜单不得直接发送");
+        assert_eq!(composer_text(cx), "排队消息");
+        let menu_queue = cx.debug_bounds("wb-send-menu-queue").expect("排队项");
+
+        // 在菜单打开时松手：点击被吞掉，菜单与输入保持原样。
+        cx.simulate_mouse_up(send.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(user_count(cx, &session_id), 2, "长按后的松手不得发送");
+        assert_eq!(composer_text(cx), "排队消息");
+        assert!(cx.debug_bounds("wb-send-menu").is_some());
+
+        // 3. 选「排队」：空闲也入队、清空输入、展示诚实的暂停态排队卡片。
+        view.update(cx, |view, cx| {
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Idle);
+            view.chats.get_mut(&session_id).expect("会话").status = SessionStatus::Idle;
+            cx.notify();
+        });
+        cx.simulate_click(menu_queue.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(queued_len(cx, &session_id), 1, "空闲选排队应进入队列");
+        assert_eq!(composer_text(cx), "");
+        view.read_with(cx, |view, _| {
+            let queue = view.queued.get(&session_id).expect("队列");
+            assert_eq!(queue[0].text, "排队消息");
+            assert!(
+                view.queued_paused.contains(&session_id),
+                "空闲排队不应声称本轮结束后自动发送"
+            );
+        });
+        assert_eq!(user_count(cx, &session_id), 2, "排队不得立即派发");
+        assert!(
+            cx.debug_bounds("wb-queue-card-1").is_some(),
+            "应展示排队卡片"
+        );
+        assert!(
+            cx.debug_bounds("wb-queue-resume").is_some(),
+            "空闲排队卡片应提供「继续发送」"
+        );
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "选完菜单项应关闭菜单"
+        );
+
+        // 点「继续发送」：队首发出并进入 Running。
+        let resume = cx.debug_bounds("wb-queue-resume").expect("继续发送");
+        cx.simulate_click(resume.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(queued_len(cx, &session_id), 0);
+        assert_eq!(user_count(cx, &session_id), 3);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Running)
+        );
+
+        // 4. 运行中长按选「立即发送」：按既有规则下发 SteerPrompt，不产生幻影用户消息。
+        set_composer(cx, "立即插话");
+        let send = cx
+            .debug_bounds("wb-composer-send")
+            .expect("运行中有内容时仍应提供发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let menu_now = cx.debug_bounds("wb-send-menu-now").expect("立即发送项");
+        cx.simulate_click(menu_now.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.sent_commands.iter().any(|command| {
+                matches!(
+                    command,
+                    EngineCmd::SteerPrompt { session_id: sid, text }
+                        if sid == &session_id && text == "立即插话"
+                )
+            })),
+            "运行中立即发送应下发 SteerPrompt"
+        );
+        assert_eq!(composer_text(cx), "");
+        assert_eq!(user_count(cx, &session_id), 3, "插话不新增幻影用户消息");
+        let steer_id = view
+            .read_with(cx, |view, _| view.pending_steer.get(&session_id).copied())
+            .expect("应记录在途插话");
+        assert!(steer_id > 0, "直接插话应复用真实排队 id，便于失败回退");
+        view.read_with(cx, |view, _| {
+            let queued = view.queued.get(&session_id).expect("插话期间保留队列项");
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].id, steer_id);
+            assert_eq!(queued[0].text, "立即插话");
+        });
+
+        // 4b. NotRunning：队列项保留并按既有规则在空闲时回退派发，文本不丢。
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.statuses
+                .insert(session_id.clone(), SessionStatus::Idle);
+            view.chats.get_mut(&session_id).expect("会话").status = SessionStatus::Idle;
+            cx.notify();
+        });
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::SteerOutcome {
+                    session_id: sid.clone(),
+                    outcome: Some(SteerResult::NotRunning),
+                    error: None,
+                }],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            queued_len(cx, &session_id),
+            0,
+            "NotRunning 后队列项应被回退派发"
+        );
+        assert_eq!(user_count(cx, &session_id), 4, "回退派发应把用户消息发出去");
+        assert!(
+            view.read_with(cx, |view, _| {
+                view.chats[&session_id]
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::User { text, .. } if text == "立即插话"))
+            }),
+            "NotRunning 回退应把插话文本以普通用户消息派发"
+        );
+
+        // 4c. 错误结果：不静默丢弃，队列项保留并如实提示失败原因。
+        set_composer(cx, "错误插话");
+        let send = cx
+            .debug_bounds("wb-composer-send")
+            .expect("运行中有内容时仍应提供发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let menu_now = cx.debug_bounds("wb-send-menu-now").expect("立即发送项");
+        cx.simulate_click(menu_now.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let error_steer_id = view
+            .read_with(cx, |view, _| view.pending_steer.get(&session_id).copied())
+            .expect("错误路径前应有在途插话");
+        assert!(error_steer_id > steer_id);
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![EngineEvent::SteerOutcome {
+                    session_id: sid,
+                    outcome: None,
+                    error: Some("boom".to_string()),
+                }],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, _| {
+            assert!(!view.pending_steer.contains_key(&session_id));
+            let texts: Vec<&str> = view
+                .queued
+                .get(&session_id)
+                .map(|queue| queue.iter().map(|prompt| prompt.text.as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(texts, vec!["错误插话"], "错误结果应保留排队项，不丢文本");
+            assert!(
+                view.chats[&session_id].blocks.iter().any(|block| matches!(
+                    block,
+                    Block::Notice { text } if text.contains("插话失败：boom")
+                )),
+                "错误结果应留下如实提示"
+            );
+        });
+    }
+
+    /// 首页输入卡同样支持长按菜单：空闲选「排队」进入既有队列并在首页展示诚实卡片。
+    #[gpui_kit::test]
+    fn home_send_long_press_queues_idle_prompt_with_honest_card(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let mut app_config = AppConfig::default();
+        app_config.appearance.reduce_motion = true;
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, app_config)));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let session_id = view.update(cx, |view, cx| {
+            let workspace = view
+                .store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("工作区");
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("outline-home-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.home_composer.update(cx, |state, cx| {
+                    state.set_value("首页排队消息".to_string(), window, cx);
+                });
+            });
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let send = cx
+            .debug_bounds("wb-composer-send-round")
+            .expect("首页圆形发送键");
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.executor()
+            .advance_clock(super::outline::HOLD_MS + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let queue_item = cx
+            .debug_bounds("wb-send-menu-queue")
+            .expect("首页长按应打开发送菜单");
+        cx.simulate_click(queue_item.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            let queue = view.queued.get(&session_id).expect("首页排队应进入队列");
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].text, "首页排队消息");
+            assert!(view.queued_paused.contains(&session_id));
+            assert!(
+                view.home_composer.read(cx).value().is_empty(),
+                "排队后首页输入应清空"
+            );
+            assert!(
+                view.chats
+                    .get(&session_id)
+                    .is_none_or(|chat| chat.blocks.is_empty()),
+                "排队不得立即生成用户消息"
+            );
+        });
+        assert!(
+            cx.debug_bounds("wb-queue").is_some(),
+            "首页也应如实展示排队卡片"
+        );
+        assert!(cx.debug_bounds("wb-queue-resume").is_some());
+    }
+
+    /// 发送菜单：外部按下关闭菜单；按住期间指针离开发送键会取消计时，不弹菜单。
+    #[gpui_kit::test]
+    fn send_menu_dismisses_on_outside_press_and_cancels_hold_on_leave(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let mut app_config = AppConfig::default();
+        app_config.appearance.reduce_motion = true;
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, app_config)));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let session_id = view.update(cx, |view, cx| {
+            let workspace = view
+                .store
+                .as_ref()
+                .expect("store")
+                .add_workspace(&workspace_root)
+                .expect("工作区");
+            let session = view
+                .store
+                .as_ref()
+                .expect("store")
+                .create_session(&workspace.id)
+                .expect("会话");
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("outline-dismiss-test-agent".to_string())
+            });
+            view.active_workspace = Some(workspace.id.clone());
+            view.active_session = Some(session.id.clone());
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.push_user("已有消息".to_string());
+            chat.status = SessionStatus::Idle;
+            view.chats.insert(session.id.clone(), chat);
+            view.statuses
+                .insert(session.id.clone(), SessionStatus::Idle);
+            view.queued_loaded.insert(session.id.clone());
+            cx.notify();
+            session.id
+        });
+        cx.run_until_parked();
+        let hold_ms = super::outline::HOLD_MS;
+        let user_count = |cx: &mut VisualTestContext, session_id: &str| -> usize {
+            view.read_with(cx, |view, _| {
+                view.chats[session_id]
+                    .blocks
+                    .iter()
+                    .filter(|block| matches!(block, Block::User { .. }))
+                    .count()
+            })
+        };
+
+        // 1. 外部按下关闭菜单：输入、队列与消息都保持原样。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("保持输入".to_string(), window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-send-menu").is_some(), "长按应打开菜单");
+        cx.simulate_mouse_up(send.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-send-menu").is_some(), "松手不关菜单");
+
+        // 1a. 菜单打开时再次按发送键：只收起菜单，吞掉这次点击且不重新计时。
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_click(send.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "再按发送键应只收起菜单"
+        );
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "拦下的这次按下不得重新开始长按计时"
+        );
+        view.read_with(cx, |view, cx| {
+            assert!(!view.send_hold.is_menu_open());
+            assert!(!view.send_hold.is_pressing());
+            assert!(!view.send_click_suppressed, "抑制标记应被这次点击消费");
+            assert_eq!(view.composer.read(cx).value(), "保持输入");
+            assert!(view
+                .queued
+                .get(&session_id)
+                .is_none_or(|queue| queue.is_empty()));
+        });
+        assert_eq!(user_count(cx, &session_id), 1, "再按发送键不得发送消息");
+
+        // 1b. 重开菜单后点击菜单外区域：关闭菜单，输入、队列与消息都保持原样。
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-send-menu").is_some(), "重开菜单");
+        cx.simulate_mouse_up(send.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
+        let outside = point(transcript.center().x, transcript.top() + px(120.));
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_click(outside, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "外部按下应关闭发送菜单"
+        );
+        view.read_with(cx, |view, cx| {
+            assert!(!view.send_hold.is_menu_open());
+            assert_eq!(view.composer.read(cx).value(), "保持输入");
+            assert!(view
+                .queued
+                .get(&session_id)
+                .is_none_or(|queue| queue.is_empty()));
+        });
+        assert_eq!(user_count(cx, &session_id), 1, "外部点击不得发送消息");
+
+        // 2. 按住期间指针离开发送键：计时取消，超过 450ms 也不弹菜单、不发送。
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |view, _| view.send_hold.is_pressing()),
+            "按下后应进入计时态"
+        );
+        let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
+        let away = point(transcript.center().x, transcript.top() + px(120.));
+        cx.simulate_mouse_move(away, Some(MouseButton::Left), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            !view.read_with(cx, |view, _| view.send_hold.is_pressing()),
+            "指针离开发送键应取消长按计时"
+        );
+        cx.executor()
+            .advance_clock(hold_ms + std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-send-menu").is_none(),
+            "离开发送键后不得弹出菜单"
+        );
+        cx.simulate_mouse_up(away, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).value(), "保持输入");
+        });
+        assert_eq!(user_count(cx, &session_id), 1, "离开后松手不得发送");
+
+        // 3. 抑制只作用于那一次再按：之后的普通点击仍照旧立即发送。
+        let send = cx.debug_bounds("wb-composer-send").expect("发送键");
+        cx.simulate_mouse_move(send.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_click(send.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(user_count(cx, &session_id), 2, "后续普通点击应立即发送");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).value(), "");
+        });
     }
 }

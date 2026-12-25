@@ -27,7 +27,7 @@ use super::home::{last_started_at, local_hour_weekday, HomeMode, OptionChip, LEA
 use super::home_starline;
 use super::view::{
     choice_current, choice_label, choice_menu, is_full_access_look, probe, probe_dynamic,
-    ChoiceMenuSpec, OptionKind, Palette, WorkbenchView,
+    ChoiceMenuSpec, OptionKind, Palette, SendOrigin, WorkbenchView,
 };
 
 /// 段控每一段的宽度（两个字的档位名刚好居中）。
@@ -475,8 +475,11 @@ impl WorkbenchView {
         } else {
             (surface.alpha(0.9), muted)
         };
-        let weak_send = weak.clone();
-        let send = div()
+        let weak_down = weak.clone();
+        let weak_up = weak.clone();
+        let weak_out = weak.clone();
+        let weak_click = weak.clone();
+        let send_button = div()
             .id("wb-composer-send-round")
             .size(px(30.))
             .flex_shrink_0()
@@ -487,10 +490,36 @@ impl WorkbenchView {
             .bg(send_bg)
             .cursor_pointer()
             .hover(|style| style.opacity(0.9))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                let _ = weak_send.update(cx, |view, cx| view.send_prompt(window, cx));
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = weak_down.update(cx, |view, cx| {
+                    view.begin_send_hold(SendOrigin::Home, cx);
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                let _ = weak_up.update(cx, |view, cx| view.release_send_hold(cx));
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                let _ = weak_out.update(cx, |view, cx| view.cancel_send_hold_out(cx));
+            })
+            .on_click(move |_, window, cx| {
+                let _ = weak_click.update(cx, |view, cx| view.on_send_click(window, cx));
             })
             .child(Icon::new(IconName::ArrowUp).size_3().text_color(send_fg));
+        let send_menu = self.render_send_menu(weak, SendOrigin::Home, window, cx);
+        let weak_leave = weak.clone();
+        let send = probe(
+            div()
+                .id("wb-composer-send-home-slot")
+                .flex_shrink_0()
+                .relative()
+                .on_hover(move |hovered, _, cx| {
+                    let _ =
+                        weak_leave.update(cx, |view, cx| view.set_send_button_hover(*hovered, cx));
+                })
+                .child(send_button)
+                .when_some(send_menu, |this, menu| this.child(menu)),
+            "wb-composer-send-round",
+        );
         let toolbar = h_flex()
             .w_full()
             .items_center()
@@ -706,6 +735,8 @@ impl WorkbenchView {
         // 标题 / 胶囊 / 输入卡 / 底栏错峰入场：只动 opacity 与绘制位移，播完即停。
         // 工作流蓝图画在输入卡与底栏之后（Kettu `new-session` 的 A+B 布局），
         // 换档时标题、输入卡与档位段控保持不动，只有蓝图在下方出现 / 收起。
+        // 排队卡片（空闲长按选「排队」或运行中入队）：首页也如实展示，点「继续发送」即发出。
+        let queued = self.render_queued_prompts(weak, session_id, motion_enabled, cx);
         let mut column = v_flex()
             .flex_shrink_0()
             .w_full()
@@ -724,6 +755,7 @@ impl WorkbenchView {
                 motion_enabled,
                 agent_row,
             ))
+            .when_some(queued, |this, queue| this.child(queue))
             .child(motion::animated_stagger_scale_rise(
                 motion::transition_id("wb-home-card-in", "", generation),
                 2,
