@@ -4271,6 +4271,47 @@ impl WorkbenchView {
         self.queue_seq
     }
 
+    /// 为工作流步骤在指定工作区新建一个绑定该 Agent 预设的会话并激活。
+    pub(super) fn start_workflow_session(
+        &mut self,
+        workspace_id: &str,
+        preset: &str,
+        workflow_name: &str,
+        step_name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Session, String> {
+        if self.engine.borrow().is_none() {
+            return Err("引擎不可用，无法切换工作流会话".to_string());
+        }
+        let preset = preset.trim();
+        let catalog: Vec<String> = self.agents.iter().map(|agent| agent.id.clone()).collect();
+        if let Some(message) =
+            super::workflow::preset_launch_error(preset, &catalog, &self.agents_settings.disabled)
+        {
+            return Err(message);
+        }
+        if self.store.is_none() {
+            return Err("工作台存储不可用，无法切换工作流会话".to_string());
+        }
+        let title = format!("{workflow_name} · {step_name}");
+        let session = Session::new(workspace_id, preset, title);
+        if let Some(store) = self.store.as_ref() {
+            store
+                .insert_session(&session)
+                .map_err(|error| format!("创建新会话失败：{error}"))?;
+        }
+        self.reload(cx);
+        self.active_workspace = Some(workspace_id.to_string());
+        self.active_session = Some(session.id.clone());
+        self.draft_session = None;
+        self.persist(cx);
+        let chat = self.chats.entry(session.id.clone()).or_default();
+        chat.loaded = true;
+        chat.blocks.clear();
+        cx.notify();
+        Ok(session)
+    }
+
     /// 把一条消息交给引擎并落到本地对话流；`send_prompt` 与排队派发共用这一份。
     ///
     /// 返回 `false` 表示引擎不在（调用方据此保留输入与附件）。
@@ -4283,7 +4324,7 @@ impl WorkbenchView {
         images: &[AttachedImage],
         cx: &mut Context<Self>,
     ) -> bool {
-        self.dispatch_prompt_with_agent(session, workspace, text, files, images, None, cx)
+        self.dispatch_prompt_with_agent(session, workspace, text, files, images, None, false, cx)
     }
 
     /// 同 [`Self::dispatch_prompt`]，可临时指定 Agent 预设（工作流步骤用，不改 Composer 偏好）。
@@ -4296,14 +4337,16 @@ impl WorkbenchView {
         files: &[AttachedFile],
         images: &[AttachedImage],
         agent_override: Option<String>,
+        skip_home_transition: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.engine.borrow().is_none() {
             return false;
         }
         // 首页草稿的首条消息：先进入 180ms 离开过渡（标题上移淡出、胶囊下移淡出），
-        // 过渡结束后再切到对话流；减弱动态效果时直接切走。
-        if self.is_new_conversation(&session.id) {
+        // 过渡结束后再切到对话流；减弱动态效果时直接切走。工作流切换会话后
+        // 直接落在对话流，不播首页离开过渡。
+        if !skip_home_transition && self.is_new_conversation(&session.id) {
             let reduce_motion = self.app_state.read(cx).reduce_motion();
             self.home
                 .begin_leaving(&session.id, Instant::now(), reduce_motion);
@@ -4327,26 +4370,25 @@ impl WorkbenchView {
             })
             .collect();
         let attachment_parts = attachments::prompt_parts(files, images);
-        if let Some(handle) = self.engine.borrow().as_ref() {
-            if !attachment_parts.is_empty() {
-                handle.send(EngineCmd::SendPromptWithParts {
-                    session: key,
-                    text: text.clone(),
-                    parts: attachment_parts,
-                });
-            } else if resources.is_empty() {
-                handle.send(EngineCmd::SendPrompt {
-                    session: key,
-                    text: text.clone(),
-                });
-            } else {
-                handle.send(EngineCmd::SendPromptWithResources {
-                    session: key,
-                    text: text.clone(),
-                    resources,
-                });
+        let command = if !attachment_parts.is_empty() {
+            EngineCmd::SendPromptWithParts {
+                session: key,
+                text: text.clone(),
+                parts: attachment_parts,
             }
-        }
+        } else if resources.is_empty() {
+            EngineCmd::SendPrompt {
+                session: key,
+                text: text.clone(),
+            }
+        } else {
+            EngineCmd::SendPromptWithResources {
+                session: key,
+                text: text.clone(),
+                resources,
+            }
+        };
+        self.send_engine(command);
         let chat = self.chats.entry(session.id.clone()).or_default();
         chat.push_user(text);
         chat.error = None;
@@ -4521,6 +4563,30 @@ impl WorkbenchView {
         if had_queue || had_paused {
             cx.notify();
         }
+    }
+
+    /// 工作流切换会话时，把旧会话的排队消息整队转到新会话，避免旧会话空闲后
+    /// 并发派发、也避免闸门切换后未暂停的队列卡死在旧会话。返回迁移条数；
+    /// 旧的暂停态随队列一起保留。
+    pub(super) fn transfer_queued_prompts(&mut self, from: &str, to: &str) -> usize {
+        if from == to {
+            return 0;
+        }
+        self.restore_queued(from);
+        let moved = self.queued.remove(from).unwrap_or_default();
+        let was_paused = self.queued_paused.remove(from);
+        self.queued_dispatch_pending.remove(from);
+        if moved.is_empty() {
+            return 0;
+        }
+        let count = moved.len();
+        self.persist_queued(from);
+        self.queued.entry(to.to_string()).or_default().extend(moved);
+        if was_paused {
+            self.queued_paused.insert(to.to_string());
+        }
+        self.persist_queued(to);
+        count
     }
 
     /// 把某会话的队列（顺序 + 暂停态）整队写回 SQLite；内存是队列顺序的权威。
@@ -14069,6 +14135,1236 @@ mod layout_tests {
                 crate::shell::workbench::workflow::WorkflowStepState::Failed
             );
         });
+    }
+
+    fn last_sent_prompt(view: &WorkbenchView, session_id: &str) -> Option<(String, String)> {
+        view.sent_commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                EngineCmd::SendPrompt { session, text } if session.session_id == session_id => {
+                    Some((session.agent_id.clone(), text.clone()))
+                }
+                _ => None,
+            })
+    }
+
+    fn user_text_present(view: &WorkbenchView, session_id: &str, text: &str) -> bool {
+        view.chats.get(session_id).is_some_and(|chat| {
+            chat.blocks.iter().any(|block| {
+                matches!(
+                    block,
+                    Block::User { text: block_text, .. } if block_text == text
+                )
+            })
+        })
+    }
+
+    /// 步骤预设与当前会话不同：推进到该步时在同一工作区新开会话，并把上一步
+    /// 最终回复摘要作为交接上下文带过去；同预设 / 未设预设的后续步骤沿用新会话。
+    #[gpui_kit::test]
+    fn workflow_switches_session_on_step_preset_with_handoff_and_keeps_gate(
+        cx: &mut TestAppContext,
+    ) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+
+        let workflow = WorkflowDefinition {
+            id: "switch-flow".to_string(),
+            name: "切换流程".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "plan".to_string(),
+                    name: "拆解".to_string(),
+                    prompt: "执行 plan".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                },
+                WorkflowStepConfig {
+                    id: "build".to_string(),
+                    name: "实现".to_string(),
+                    prompt: "执行 build".to_string(),
+                    agent_preset: Some("workflow-switch-agent".to_string()),
+                    approval_gate: true,
+                },
+                WorkflowStepConfig {
+                    id: "review".to_string(),
+                    name: "审查".to_string(),
+                    prompt: "执行 review".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view.start_workflow_run(
+            &workflow,
+            &session_id,
+            cx
+        )));
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.session_id(), session_id, "第一步沿用起始会话");
+            assert_eq!(run.session_preset(), Some("claude-code"));
+            assert_eq!(
+                last_sent_prompt(view, &session_id),
+                Some(("claude-code".to_string(), "执行 plan".to_string())),
+                "未设预设的第一步应下发当前会话的有效预设"
+            );
+            let chat = view.chats.get(&session_id).expect("会话");
+            assert!(chat
+                .blocks
+                .iter()
+                .any(|block| matches!(block, Block::User { text, .. } if text == "执行 plan")));
+            // 第一步的最终回复将作为交接摘要。
+            let chat = view.chats.get_mut(&session_id).expect("会话");
+            chat.blocks.push(Block::Assistant(AssistantBlock {
+                text: "第一步结论：拆成 3 项".to_string(),
+                thinking: String::new(),
+                thinking_open: false,
+                streaming: false,
+                usage: None,
+                duration_ms: 0,
+                message_id: None,
+            }));
+        });
+
+        // 闸门步骤结束：暂停，不切换会话、不发下一步。
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(
+                run.phase(),
+                &crate::shell::workbench::workflow::WorkflowRunPhase::AwaitingApproval
+            );
+            assert_eq!(run.session_id(), session_id);
+            assert_eq!(run.session_preset(), Some("claude-code"));
+        });
+
+        // 确认闸门 → 第二步换了预设：新建会话并切过去，带交接摘要。
+        view.update(cx, |view, cx| view.continue_workflow(cx));
+        let (new_session_id, sessions) = view.update(cx, |view, _| {
+            let new_id = view.active_session.clone().expect("活动会话");
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .clone();
+            (new_id, sessions)
+        });
+        assert_ne!(new_session_id, session_id, "切换后活动会话应变为新会话");
+        assert_eq!(sessions.len(), 2, "同一工作区下应新增一个会话");
+        let switched = sessions
+            .iter()
+            .find(|session| session.id == new_session_id)
+            .expect("新会话已落库");
+        assert_eq!(switched.workspace_id, workspace.id);
+        assert_eq!(switched.agent_id, "workflow-switch-agent");
+        assert!(
+            switched.title.contains("切换流程") && switched.title.contains("实现"),
+            "新会话标题应标明工作流与步骤：{}",
+            switched.title
+        );
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.session_id(), new_session_id);
+            assert_eq!(run.session_preset(), Some("workflow-switch-agent"));
+            assert_eq!(
+                run.step_state(0),
+                crate::shell::workbench::workflow::WorkflowStepState::Done
+            );
+            assert_eq!(
+                run.step_state(1),
+                crate::shell::workbench::workflow::WorkflowStepState::Running
+            );
+            let sent = last_sent_prompt(view, &new_session_id).expect("新会话应收到 SendPrompt");
+            assert_eq!(sent.0, "workflow-switch-agent");
+            assert!(sent.1.contains("执行 build"), "{}", sent.1);
+            let chat = view.chats.get(&new_session_id).expect("新会话对话流");
+            let user_text = chat
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    Block::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .expect("新会话应收到交接后的步骤提示词");
+            assert!(user_text.contains("【工作流交接】"), "{user_text}");
+            assert!(user_text.contains("第一步结论：拆成 3 项"), "{user_text}");
+            assert!(user_text.contains("不是完整上下文"), "{user_text}");
+            assert!(user_text.contains("执行 build"), "{user_text}");
+            assert_eq!(chat.status, SessionStatus::Running);
+            let old_chat = view.chats.get(&session_id).expect("旧会话对话流");
+            assert!(
+                old_chat.blocks.iter().any(|block| matches!(
+                    block,
+                    Block::Notice { text } if text.contains("已切换到新会话")
+                )),
+                "旧会话应如实提示工作流已切到新会话"
+            );
+        });
+
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-workflow-progress").is_some(),
+            "新会话上应继续显示工作流进度卡"
+        );
+        assert!(
+            cx.debug_bounds("wb-workflow-switch-1").is_some(),
+            "进度蓝图应标出新会话步骤"
+        );
+        assert!(
+            cx.debug_bounds("wb-workflow-switch-0").is_none(),
+            "沿用会话的步骤不应标新会话"
+        );
+
+        // 换会话后的第二步自带闸门：回合结束应停在新会话的等待确认态。
+        let sid = new_session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(
+                run.phase(),
+                &crate::shell::workbench::workflow::WorkflowRunPhase::AwaitingApproval
+            );
+            assert_eq!(run.session_id(), new_session_id);
+            assert_eq!(
+                run.step_state(1),
+                crate::shell::workbench::workflow::WorkflowStepState::AwaitingApproval
+            );
+            let chat = view.chats.get(&new_session_id).expect("新会话");
+            assert!(
+                !chat.blocks.iter().any(
+                    |block| matches!(block, Block::User { text, .. } if text == "执行 review")
+                ),
+                "新会话里的闸门确认前不得发下一步"
+            );
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-workflow-continue").is_some(),
+            "换会话后的闸门仍应提供继续按钮"
+        );
+        view.update(cx, |view, cx| view.continue_workflow(cx));
+
+        // 第三步未指定预设：沿用第二步的新会话，不再新建会话，提示词不加交接头。
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.session_id(), new_session_id);
+            assert_eq!(run.current_index(), 2);
+            assert!(run.is_running());
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .len();
+            assert_eq!(sessions, 2, "未指定预设的步骤复用当前会话");
+            let chat = view.chats.get(&new_session_id).expect("新会话");
+            let last_user = chat.blocks.iter().rev().find_map(|block| match block {
+                Block::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            assert_eq!(last_user, Some("执行 review"));
+            assert_eq!(chat.status, SessionStatus::Running);
+            assert_eq!(
+                last_sent_prompt(view, &new_session_id),
+                Some((
+                    "workflow-switch-agent".to_string(),
+                    "执行 review".to_string()
+                )),
+                "未设预设的后续步骤必须用当前会话预设，而不是 Composer 的 Agent"
+            );
+        });
+
+        let sid = new_session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            assert_eq!(
+                run.phase(),
+                &crate::shell::workbench::workflow::WorkflowRunPhase::Completed
+            );
+        });
+    }
+
+    /// 第一步就指定了与起始会话不同的预设：启动时直接在新会话里跑，空草稿不落库。
+    #[gpui_kit::test]
+    fn workflow_first_step_preset_switches_from_draft_without_leaving_empty_session(
+        cx: &mut TestAppContext,
+    ) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let draft_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "first-switch".to_string(),
+            name: "首步切换".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "第一步".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: Some("first-step-agent".to_string()),
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "第二步".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view
+            .start_workflow_run(&workflow, &draft_id, cx)));
+        view.update(cx, |view, _| {
+            let active = view.active_session.clone().expect("活动会话");
+            assert_ne!(active, draft_id);
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.session_id(), active);
+            assert_eq!(run.session_preset(), Some("first-step-agent"));
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .clone();
+            assert_eq!(sessions.len(), 1, "被替换的空草稿不应落库");
+            assert_eq!(sessions[0].id, active);
+            assert_eq!(sessions[0].agent_id, "first-step-agent");
+            let chat = view.chats.get(&active).expect("新会话");
+            let user_text = chat
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    Block::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .expect("新会话应收到第一步提示词");
+            assert_eq!(user_text, "执行 a", "第一步没有上一步可交接");
+        });
+
+        let active = view.read_with(cx, |view, _| view.active_session.clone().expect("活动会话"));
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: active.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: active.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.session_id(), active, "未指定预设的第二步沿用新会话");
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .len();
+            assert_eq!(sessions, 1);
+        });
+    }
+
+    /// 交接摘要只取刚结束的步骤：上一步只有工具调用时，不得把更早步骤的助手回复当摘要。
+    #[gpui_kit::test]
+    fn workflow_handoff_ignores_earlier_assistant_text_when_previous_step_is_tool_only(
+        cx: &mut TestAppContext,
+    ) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::{ToolCallView, TurnUsage};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "tool-only-handoff".to_string(),
+            name: "工具步骤交接".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "第一步".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "工具步骤".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "c".to_string(),
+                    name: "切换步骤".to_string(),
+                    prompt: "执行 c".to_string(),
+                    agent_preset: Some("workflow-switch-agent".to_string()),
+                    approval_gate: false,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view.start_workflow_run(
+            &workflow,
+            &session_id,
+            cx
+        )));
+        view.update(cx, |view, _| {
+            let chat = view.chats.get_mut(&session_id).expect("会话");
+            chat.blocks.push(Block::Assistant(AssistantBlock {
+                text: "更早步骤的结论".to_string(),
+                thinking: String::new(),
+                thinking_open: false,
+                streaming: false,
+                usage: None,
+                duration_ms: 0,
+                message_id: None,
+            }));
+        });
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        // 第二步只有工具调用，没有助手正文。
+        view.update(cx, |view, _| {
+            let chat = view.chats.get_mut(&session_id).expect("会话");
+            chat.blocks.push(Block::Tool {
+                view: ToolCallView {
+                    id: "tool-1".to_string(),
+                    tool_name: Some("bash".to_string()),
+                    plugin_name: None,
+                    title: "运行测试".to_string(),
+                    kind: "execute".to_string(),
+                    status: "completed".to_string(),
+                    content: "ok".to_string(),
+                    input: None,
+                    output: None,
+                    diffs: Vec::new(),
+                    locations: Vec::new(),
+                    duration_ms: Some(1),
+                },
+                expanded: false,
+            });
+        });
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let new_id = view.active_session.clone().expect("活动会话");
+            assert_ne!(new_id, session_id, "第三步应切换到新会话");
+            let chat = view.chats.get(&new_id).expect("新会话对话流");
+            let user_text = chat
+                .blocks
+                .iter()
+                .find_map(|block| match block {
+                    Block::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .expect("新会话应收到第三步提示词");
+            assert!(
+                user_text.contains("没有可用的文字回复摘要"),
+                "工具步骤没有助手正文时必须如实说明没有摘要：{user_text}"
+            );
+            assert!(
+                !user_text.contains("更早步骤的结论"),
+                "不得把更早步骤的助手回复冒充为上一步摘要：{user_text}"
+            );
+            assert!(user_text.contains("执行 c"), "{user_text}");
+        });
+    }
+
+    /// 步骤预设缺失 / 启动失败：标记运行失败并给出清晰中文错误，不切走会话。
+    #[gpui_kit::test]
+    fn workflow_switch_failures_mark_run_failed_with_clear_error(cx: &mut TestAppContext) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.agents = vec![
+                AgentSummary {
+                    id: "claude-code".to_string(),
+                    name: "Claude Code".to_string(),
+                    description: String::new(),
+                    installed: true,
+                    version: None,
+                    managed_version: None,
+                    acp: AgentAcpState::Ready,
+                    acp_note: None,
+                    install_hint: None,
+                    distribution: None,
+                },
+                AgentSummary {
+                    id: "codex".to_string(),
+                    name: "Codex".to_string(),
+                    description: String::new(),
+                    installed: true,
+                    version: None,
+                    managed_version: None,
+                    acp: AgentAcpState::Ready,
+                    acp_note: None,
+                    install_hint: None,
+                    distribution: None,
+                },
+            ];
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("claude-code".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+
+        let missing_preset = WorkflowDefinition {
+            id: "missing-preset".to_string(),
+            name: "缺失预设".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "第一步".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "第二步".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: Some("ghost-agent".to_string()),
+                    approval_gate: false,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view.start_workflow_run(
+            &missing_preset,
+            &session_id,
+            cx
+        )));
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            match run.phase() {
+                crate::shell::workbench::workflow::WorkflowRunPhase::Failed(message) => {
+                    assert!(message.contains("ghost-agent"), "{message}");
+                    assert!(message.contains("找不到"), "{message}");
+                }
+                other => panic!("缺失预设应把工作流标记为失败，实际：{other:?}"),
+            }
+            assert_eq!(run.session_id(), session_id, "失败时不切换会话");
+            assert_eq!(
+                run.session_preset(),
+                Some("claude-code"),
+                "切换失败后进度卡当前 Agent 仍应是原会话预设，而不是未启动的 ghost-agent"
+            );
+            assert_eq!(
+                run.step_state(1),
+                crate::shell::workbench::workflow::WorkflowStepState::Failed
+            );
+            assert_eq!(
+                view.active_session.as_deref(),
+                Some(session_id.as_str()),
+                "缺失预设不应把用户切去别的会话"
+            );
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .len();
+            assert_eq!(sessions, 1, "失败时不应留下半成品新会话");
+            let chat = view.chats.get(&session_id).expect("会话");
+            assert!(
+                !chat
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, Block::User { text, .. } if text == "执行 b")),
+                "缺失预设的步骤提示词不得发出"
+            );
+        });
+
+        // 草稿上第一步就切换失败：保留原草稿会话，不把用户留在不存在的会话里。
+        let draft_id = view.update(cx, |view, cx| {
+            view.dismiss_workflow(cx);
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("新草稿会话")
+        });
+        let first_step_missing = WorkflowDefinition {
+            id: "first-step-missing".to_string(),
+            name: "首步缺失".to_string(),
+            description: String::new(),
+            steps: vec![WorkflowStepConfig {
+                id: "a".to_string(),
+                name: "第一步".to_string(),
+                prompt: "执行 a".to_string(),
+                agent_preset: Some("ghost-agent".to_string()),
+                approval_gate: false,
+            }],
+        };
+        assert!(view.update(cx, |view, cx| view.start_workflow_run(
+            &first_step_missing,
+            &draft_id,
+            cx
+        )));
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            match run.phase() {
+                crate::shell::workbench::workflow::WorkflowRunPhase::Failed(message) => {
+                    assert!(message.contains("ghost-agent"), "{message}");
+                }
+                other => panic!("首步缺失预设应标记失败，实际：{other:?}"),
+            }
+            assert_eq!(view.active_session.as_deref(), Some(draft_id.as_str()));
+            assert_eq!(
+                run.session_preset(),
+                Some("claude-code"),
+                "首步切换失败时当前预设保持原值"
+            );
+            assert!(
+                view.draft_session
+                    .as_ref()
+                    .is_some_and(|draft| draft.id == draft_id),
+                "切换失败时草稿会话必须保留"
+            );
+            let sessions = view.store.as_ref().expect("store").list().expect("列表")[0]
+                .sessions
+                .len();
+            assert_eq!(sessions, 1, "失败时不应落库新会话");
+        });
+
+        // 启动新会话失败（引擎不可用）：同样标记失败且不切走会话。
+        view.update(cx, |view, cx| {
+            view.dismiss_workflow(cx);
+            view.select_session(&workspace.id, &session_id, cx);
+        });
+        let gated = WorkflowDefinition {
+            id: "store-failure".to_string(),
+            name: "启动失败".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "第一步".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "第二步".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: Some("codex".to_string()),
+                    approval_gate: false,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view.start_workflow_run(
+            &gated,
+            &session_id,
+            cx
+        )));
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        // 确认前引擎掉线：切换新会话失败，工作流标记失败并保留原会话。
+        let engine_handle = view.update(cx, |view, _| view.engine.borrow_mut().take());
+        assert!(engine_handle.is_some(), "测试用引擎句柄存在");
+        view.update(cx, |view, cx| view.continue_workflow(cx));
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行记录保留");
+            match run.phase() {
+                crate::shell::workbench::workflow::WorkflowRunPhase::Failed(message) => {
+                    assert!(message.contains("引擎不可用"), "{message}");
+                }
+                other => panic!("启动新会话失败应标记失败，实际：{other:?}"),
+            }
+            assert_eq!(view.active_session.as_deref(), Some(session_id.as_str()));
+            assert_eq!(
+                run.session_preset(),
+                Some("claude-code"),
+                "启动新会话失败后当前预设保持原会话预设"
+            );
+        });
+        drop(engine_handle);
+    }
+
+    /// 非闸门切换：旧会话的排队消息整队转到新会话，旧会话不会在 Status Idle 时并发发出。
+    #[gpui_kit::test]
+    fn workflow_non_gated_switch_transfers_old_session_queue_to_new_session(
+        cx: &mut TestAppContext,
+    ) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "queue-switch".to_string(),
+            name: "队列切换".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "第一步".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "切换步骤".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: Some("queue-switch-agent".to_string()),
+                    approval_gate: false,
+                },
+                WorkflowStepConfig {
+                    id: "c".to_string(),
+                    name: "最后一步".to_string(),
+                    prompt: "执行 c".to_string(),
+                    agent_preset: None,
+                    approval_gate: false,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view.start_workflow_run(
+            &workflow,
+            &session_id,
+            cx
+        )));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("排队消息".to_string(), window, cx)
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.queued
+                    .get(&session_id)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["排队消息"]),
+                "运行中的用户消息先入旧会话队列"
+            );
+        });
+
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        let new_session_id =
+            view.read_with(cx, |view, _| view.active_session.clone().expect("活动会话"));
+        assert_ne!(new_session_id, session_id, "非闸门切换应进入新会话");
+        view.update(cx, |view, _| {
+            assert!(
+                view.queued
+                    .get(&session_id)
+                    .is_none_or(|queue| queue.is_empty()),
+                "旧会话队列应已清空"
+            );
+            let moved = view.queued.get(&new_session_id).expect("新会话应接手队列");
+            assert_eq!(moved.len(), 1);
+            assert_eq!(moved[0].text, "排队消息");
+            assert!(
+                !user_text_present(view, &session_id, "排队消息"),
+                "旧会话不得并发收到排队消息"
+            );
+            assert!(
+                !user_text_present(view, &new_session_id, "排队消息"),
+                "新会话正在跑工作流步骤，排队消息不得插进步骤之间"
+            );
+            assert!(
+                !view.sent_commands.iter().any(|command| matches!(
+                    command,
+                    EngineCmd::SendPrompt { text, .. } if text == "排队消息"
+                )),
+                "切换瞬间不得把队列消息发出去"
+            );
+        });
+        let stored_old = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .list_queued_prompts(&session_id)
+                .expect("读旧队列")
+        });
+        assert!(stored_old.prompts.is_empty(), "旧会话落库队列应清空");
+        let stored_new = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .list_queued_prompts(&new_session_id)
+                .expect("读新队列")
+        });
+        assert_eq!(stored_new.prompts.len(), 1);
+        assert_eq!(stored_new.prompts[0].text, "排队消息");
+
+        // 第二步结束 → 第三步沿用新会话且仍在运行：队列继续等待，不插进步骤之间。
+        let sid = new_session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            let run = view.workflow_run.as_ref().expect("运行中");
+            assert_eq!(run.current_index(), 2);
+            assert_eq!(
+                view.queued
+                    .get(&new_session_id)
+                    .map(|queue| queue.len())
+                    .unwrap_or(0),
+                1,
+                "工作流运行期间队列继续留到结束后"
+            );
+            assert!(
+                !view.sent_commands.iter().any(|command| matches!(
+                    command,
+                    EngineCmd::SendPrompt { text, .. } if text == "排队消息"
+                )),
+                "步骤之间不得插队派发"
+            );
+        });
+
+        // 最后一步结束 → 工作流完成，队列消息在新会话里正常派发。
+        let sid = new_session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                last_sent_prompt(view, &new_session_id).map(|(_, text)| text),
+                Some("排队消息".to_string()),
+                "工作流完成后排队消息应在接手它的新会话发出"
+            );
+            assert!(user_text_present(view, &new_session_id, "排队消息"));
+            assert!(!user_text_present(view, &session_id, "排队消息"));
+        });
+    }
+
+    /// 闸门切换：等待确认期间排队的消息随切换转到新会话，不留在旧会话无人接手。
+    #[gpui_kit::test]
+    fn workflow_gated_switch_transfers_queued_prompts_in_order(cx: &mut TestAppContext) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+        use melody_engine::TurnUsage;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "gated-queue-switch".to_string(),
+            name: "闸门队列切换".to_string(),
+            description: String::new(),
+            steps: vec![
+                WorkflowStepConfig {
+                    id: "a".to_string(),
+                    name: "第一步".to_string(),
+                    prompt: "执行 a".to_string(),
+                    agent_preset: None,
+                    approval_gate: true,
+                },
+                WorkflowStepConfig {
+                    id: "b".to_string(),
+                    name: "切换步骤".to_string(),
+                    prompt: "执行 b".to_string(),
+                    agent_preset: Some("queue-gate-agent".to_string()),
+                    approval_gate: false,
+                },
+            ],
+        };
+        assert!(view.update(cx, |view, cx| view.start_workflow_run(
+            &workflow,
+            &session_id,
+            cx
+        )));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("闸门排队一".to_string(), window, cx)
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        let sid = session_id.clone();
+        view.update(cx, |view, cx| {
+            view.apply_engine_events(
+                vec![
+                    EngineEvent::TurnFinished {
+                        session_id: sid.clone(),
+                        usage: TurnUsage::default(),
+                        stop_reason: "end_turn".to_string(),
+                        duration_ms: 10,
+                    },
+                    EngineEvent::Status {
+                        session_id: sid.clone(),
+                        status: SessionStatus::Idle,
+                        error: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.workflow_run.as_ref().expect("运行中").phase(),
+                &crate::shell::workbench::workflow::WorkflowRunPhase::AwaitingApproval
+            );
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("闸门排队二".to_string(), window, cx)
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.queued
+                    .get(&session_id)
+                    .map(|queue| queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>()),
+                Some(vec!["闸门排队一", "闸门排队二"]),
+                "闸门等待期间的排队消息留在旧会话"
+            );
+        });
+
+        view.update(cx, |view, cx| view.continue_workflow(cx));
+        let new_session_id =
+            view.read_with(cx, |view, _| view.active_session.clone().expect("活动会话"));
+        assert_ne!(new_session_id, session_id);
+        view.update(cx, |view, _| {
+            assert!(
+                view.queued
+                    .get(&session_id)
+                    .is_none_or(|queue| queue.is_empty()),
+                "旧会话队列应随切换清空"
+            );
+            let moved = view.queued.get(&new_session_id).expect("新会话接手队列");
+            assert_eq!(
+                moved.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+                vec!["闸门排队一", "闸门排队二"],
+                "排队顺序必须保留"
+            );
+            assert!(
+                !view.sent_commands.iter().any(|command| matches!(
+                    command,
+                    EngineCmd::SendPrompt { text, .. }
+                        if text == "闸门排队一" || text == "闸门排队二"
+                )),
+                "闸门切换后不得立即派发排队消息"
+            );
+            assert!(!user_text_present(view, &session_id, "闸门排队一"));
+            assert!(!user_text_present(view, &new_session_id, "闸门排队一"));
+        });
+        let stored_old = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .list_queued_prompts(&session_id)
+                .expect("读旧队列")
+        });
+        assert!(stored_old.prompts.is_empty());
+        let stored_new = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("store")
+                .list_queued_prompts(&new_session_id)
+                .expect("读新队列")
+        });
+        assert_eq!(
+            stored_new
+                .prompts
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["闸门排队一", "闸门排队二"]
+        );
     }
 
     /// 首页草稿会话的夹具：已加载、没有任何消息，`render_home` 接管主区。
