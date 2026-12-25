@@ -2,7 +2,7 @@
 
 > 基准：用户提供的截图（我方 Workbench 对话页 / Kettu 新建会话主页）与只读参考检出 `/tmp/kettu-ref`。
 > 目标：给出 Kettu 主页与侧栏的组件清单、全量动效参数、以及与我方 `melody-app` GPUI 实现的逐项映射。
-> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `b2a308c`，M2–M32），只记录已合入 `main` 的行为，并列出仍未落地的差距。
+> 第 0–6 节为 M1 只读调研（只记录调查结论，行号是调研时基线）；第 7 节是最终实现状态（`main` @ `7d6fb68`，M2–M39），只记录已合入 `main` 的行为，并列出仍未落地的差距。
 
 ## 0. 结论摘要
 
@@ -99,7 +99,7 @@
 
 ## 4. 与我方 GPUI 组件的映射
 
-> 本节行号为 M1 调研时的基线；M2–M32 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，审批卡片展示在 `shell/workbench/approval.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，外部会话导入在 `shell/workbench/import.rs`，工作台两栏分屏在 `shell/split_pane.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，MCP 服务器设置在 `settings/mcp_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`）。
+> 本节行号为 M1 调研时的基线；M2–M39 合入后部分代码已迁移（首页在 `shell/workbench/home.rs`、`home_composer.rs`、`home_pickup.rs`、`home_starline.rs`、`home_drop.rs`，工作流在 `shell/workbench/workflow.rs`，审批卡片展示在 `shell/workbench/approval.rs`，分叉 / 交接 / Worktree 在 `shell/workbench/handoff.rs`，外部会话导入在 `shell/workbench/import.rs`，右栏上下文面板在 `shell/workbench/context_panel.rs`，工作台两栏分屏在 `shell/split_pane.rs`，侧栏在 `shell/sidebar.rs`，导航页在 `shell/pages.rs`，产物预览在 `shell/artifacts_preview.rs`，工作流设置在 `settings/workflows_page.rs`，MCP 服务器设置在 `settings/mcp_page.rs`，定时调度在 `shell/routines_scheduler.rs`，定时任务模型在 `melody-core/src/routines.rs`，Agent 预设目录在 `agents-acp/src/registry/mod.rs`）。
 
 ### 4.1 已存在、可直接复用（无需新建基础组件）
 
@@ -186,9 +186,9 @@
 4. GPUI 无原生 CSS `blur` / `clip-path` 插值，A8/A9 以 `opacity + translate + scale` 近似是否满足预期？
    - **决策**：接受近似；`motion.rs` 以 `animated_popover`（±4px + 淡入）等原语表达。
 
-## 7. 最终实现状态（`main` @ `b2a308c`）
+## 7. 最终实现状态（`main` @ `7d6fb68`）
 
-本节只记录已合入 `main` 的行为与代码事实；M2–M32（含 M28 两栏分屏、M30 审批卡风险分级与 diff 着色、M31 定时任务暂停 / 一次性 / 运行历史、M32 工作流蓝图节点图）、侧栏导航行修复、只读数据库迁移竞态修复与引擎启动重试均已合入，§7.3 列出仍未落地的差距。
+本节只记录已合入 `main` 的行为与代码事实；M2–M39（含 M28 两栏分屏、M30 审批卡风险分级与 diff 着色、M31 定时任务暂停 / 一次性 / 运行历史、M32 工作流蓝图节点图、M34 用量 7 日柱状图与月度预算环、M35 右栏产物 / 看板 / 终端分页、M36 Agent 预设目录对齐 Kettu、M37 会话行菜单与延迟删除撤销、M38 定时任务时区偏移与补跑、M39 产物表格 / Markdown 大纲 / 图片缩放 / HTML 源码）、侧栏导航行修复、只读数据库迁移竞态修复与引擎启动重试均已合入，§7.3 列出仍未落地的差距。
 
 ### 7.1 已合入提交
 
@@ -222,6 +222,12 @@
 | `b2a308c`（合并 `e076a2a`、`b62bf08`） | M30 审批卡风险分级与 diff 着色 | `crates/melody-app/src/shell/workbench/approval.rs`、`workbench/view.rs` |
 | `f8b1de3`（含 `90b4b5e`） | M31 定时任务暂停 / 继续、一次性计划、运行历史 | `crates/melody-core/src/routines.rs`、`shell/routines_scheduler.rs`、`shell/pages.rs`、`shell/mod.rs` |
 | `029dbe9`（含 `492a89a`） | M32 工作流蓝图节点图 | `crates/melody-app/src/shell/workbench/workflow.rs`、`workbench/home_composer.rs`、`settings/workflows_page.rs` |
+| `9bc451c`（含 `b8790e0`） | M34 用量 7 日柱状图与月度预算环 | `crates/melody-app/src/shell/pages.rs`、`shell/mod.rs`、`crates/melody-core/src/config.rs` |
+| `929e551`（含 `9b92a95`） | M35 右栏上下文面板产物 / 看板 / 终端分页 | `crates/melody-app/src/shell/workbench/context_panel.rs`、`workbench/view.rs` |
+| `f95ff30`（含 `85d67a9`） | M36 Agent 预设目录对齐 Kettu | `crates/agents-acp/src/registry/mod.rs` |
+| `ec87804`（含 `eee0099`、`98b0b69`、`729d653`） | M37 会话行菜单与延迟删除撤销 | `crates/melody-app/src/shell/workbench/view.rs`、`workbench/home_pickup.rs`、`shell/mod.rs` |
+| `1986fd5`（含 `b7acbe3`、`1973e86`） | M38 定时任务时区偏移与补跑 | `crates/melody-core/src/routines.rs`、`shell/routines_scheduler.rs`、`shell/pages.rs`、`shell/mod.rs` |
+| `7d6fb68`（含 `129685d`、`b3d1ada`） | M39 产物表格 / Markdown 大纲 / 图片缩放 / HTML 源码 | `crates/melody-app/src/shell/artifacts_preview.rs`、`shell/pages.rs` |
 
 M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
@@ -288,11 +294,11 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | Pickup「继续会话」列表 | 已合入 | 真实最近会话（跨工作区按 `updated_at` 倒序、排除当前、最多 5 条）+ Agent 图标 / 标题 / 真实状态 / 项目名 + 点击恢复；折叠 320ms 高度 + 180ms 内容透明度；入场 120ms 延迟 + 320ms `ease_standard` 自上方 6px 落位；无真实会话时不显示（M5，§7.2.6） |
 | Composer 菜单 morph / 菜单滑行填充 / 勾选 pop / 模型权限切换浮现 | 部分合入 | 模型菜单自定义开合（160ms `PresenceTransition` 淡入 + 6px 落位 + 宽度 94%→100%，关闭保留到渐出播完再卸载）与菜单项 18ms 错峰已合入；选项胶囊切换 200ms `ease_out_quint` 淡入 + 3px 上浮已合入（按模型 / 模式 / 思考强度独立代次）；模式 / 思考强度菜单仍用 gpui-component `PopupMenu`（开合 morph 由组件负责）；菜单内滑行填充与勾选 pop 未做 |
 | 分段控件 200ms 滑块；`attention` 650ms 脉冲 | 部分合入 | 「对话 / 工作流」滑块 160ms `ease_out`（非 Kettu 的 200ms `--ui-segc-ease`）；首页输入框重新获得焦点时 650ms 焦点环脉冲已合入（`pulse_opacity`，描边 0.55→1.0→0.55，M5） |
-| 会话行 Undo 恢复 / QUIET 退出 / 定位脉冲 950ms / 拖拽排序 250ms | 部分合入 | 导航项切换 950ms 定位脉冲已合入（首帧不播、仅激活项变化时起跑，M6）；会话行 Undo / 退出 / 拖拽排序未做（项目 / 会话列表复用原工作台树） |
+| 会话行 Undo 恢复 / QUIET 退出 / 定位脉冲 950ms / 拖拽排序 250ms | 部分合入 | 导航项切换 950ms 定位脉冲已合入（首帧不播、仅激活项变化时起跑，M6）；M37 补齐会话行省略号 / 右键菜单（重命名、删除）、延迟删除 6 秒撤销条（多选合并、撤销重播 180ms 入场）、退出动画 150ms 淡出左移 12px + 180ms 收高（`reduce_motion` 瞬切）、待删会话对选择 / Pickup / 总览看板隐藏与活动工作流取消；拖拽排序与「定位到会话」未做（§7.2.31） |
 | 侧栏顶栏工具与 `⌘K` | 已合入 | 折叠 / 展开、后退、前进、图钉、搜索（命令面板）、新建会话按钮与 Tooltip 键位均已合入；M20 / M23 起命令面板 31 条内置命令覆盖 5 个 Kettu 原生页面与全部 12 个设置子页（含工作流与 MCP 服务器），见 §7.2.18 |
 | 连接中状态点闪烁 / 状态文字微光 | 未做（按约束） | 不做常驻循环以保空闲 CPU 0.0%；`pulse_opacity` / `animated_attention_pulse` 提供有限一轮替代；状态点本身未接 |
 | StarLine / onboarding 入场 / 排队消息扇出 | 部分合入 | StarLine 有限爆开已合入（星标 560ms / 粒子 680ms 按 18ms 错峰 / 光环 620ms，`reduce_motion` 静态，纯装饰）；排队消息卡片扇出已合入（340ms `ease_out_quint` + 90ms 错峰，前 4 张动画，M5）；onboarding 入场（A5/A6）未做 |
-| 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；用量页读本地 `token_usage` 表真实聚合（今日 / 最近 7 天 / 累计 + Top Agent / 模型，空表空态、错误态、刷新，M7），侧栏用量行显示本地累计 token 徽标（M14）；产物页真实扫描活动工作区最近修改的文件（M11），M18 起可点击预览文本 / Markdown / 代码（256 KiB 上限）与常见图片（8 MiB 上限）；定时任务持久化到 `routines.json` 并由 30 秒低频调度器到期启动会话（M11 / M14），M31 起支持间隔 / 每日 / 一次性三种计划、暂停 / 继续（与启用独立）与每任务最近 20 条运行历史（页面显示最近 5 条）；Bot 可绑定 Agent 预设与开场提示词并启动会话（M7 / M14）；总览页新增跨工作区会话看板（实时状态 / 工作区 / 相对更新时间 / 快速继续，最多 20 条，M18）；跨主机未做 |
+| 跨主机 / 定时任务 / 产物 / 市场 / 用量真实数据源 | 部分合入 | 市场路由到现有插件中心（真实）；用量页读本地 `token_usage` 表真实聚合（今日 / 最近 7 天 / 累计 + Top Agent / 模型，空表空态、错误态、刷新，M7；M34 起增加最近 7 天逐日堆叠柱状图与本机月度预算进度环），侧栏用量行显示本地累计 token 徽标（M14）；产物页真实扫描活动工作区最近修改的文件（M11），M18 起可点击预览文本 / Markdown / 代码（256 KiB 上限）与常见图片（8 MiB 上限），M39 起支持 CSV / TSV 表格（200 行 / 40 列上限）、Markdown ATX 标题大纲跳转、图片 Fit / 100% / 25%–400% 有限档位缩放与 HTML 惰性源码；定时任务持久化到 `routines.json` 并由 30 秒低频调度器到期启动会话（M11 / M14），M31 起支持间隔 / 每日 / 一次性三种计划、暂停 / 继续（与启用独立）与每任务最近 20 条运行历史（页面显示最近 5 条），M38 起每日计划支持固定时区偏移、错过 ≥ 2 次记为「补跑」只补跑一次；Bot 可绑定 Agent 预设与开场提示词并启动会话（M7 / M14）；总览页新增跨工作区会话看板（实时状态 / 工作区 / 相对更新时间 / 快速继续，最多 20 条，M18）；M36 内置 Agent 预设对齐 Kettu 目录扩到 55 个；跨主机未做 |
 | 工作流编排（主页「工作流」档位） | 已合入 | 首页工作流发起卡（选择器 + M32 竖版蓝图节点图 + 开始运行，位于 Composer 与底栏之后）+ 顺序执行状态机 + 人工确认闸门 + 对话区同一份蓝图的进度条（继续 / 停止 / 关闭）；定义保存在 `config.json`，M16 起可在「设置 → 工作流」创建 / 编辑 / 删除 / 恢复内置模板 / 设为当前（M32 起步骤编辑器用轨道式步骤卡；首页无内联步骤编辑器；M20 起命令面板提供「设置：工作流」入口）；步骤 `agent_preset` 仅首条提示词生效（M10 / M16 / M20 / M32，§7.2.9 / §7.2.14 / §7.2.18 / §7.2.27） |
 | MCP 服务器（设置页 + 引擎注入） | 已合入 | 「设置 → MCP 服务器」可增删改与启停 stdio / http / sse 服务器（最多 64 个，`melody` 保留给插件桥）；启用的条目经 `EngineCmd::SetMcpServers` 推给引擎，随 ACP `session/new` 与插件桥一起注入；无 OAuth 一键授权 / 连接测试 / 批量导入，改动只对新会话生效（M21 / M23，§7.2.19） |
 | 外部 Agent 会话导入 | 已合入 | 工作台顶栏 / 侧栏「导入会话」打开右侧 420px 面板，后台扫描本机 26 个解析器的历史（单次最多 200 文件、每条最多 2,000 条消息），按 Agent 筛选、单选导入到当前活动工作区并按 `external_path` 去重；无消息预览 / 编辑、多选或增量同步（M22，§7.2.20） |
@@ -301,6 +307,12 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 审批卡片风险徽标 / 文件标签 / diff 着色（M30） | 已合入 | 待审批卡片按命令风险分级显示中文徽标（3 级 / 18 条规则），文件路径折叠成「文件名 + 缩短目录」标签，diff 按新增 / 删除 / 上下文 / hunk / 文件头着色并显示 `+n` / `−n`；解析走 32 条 / 32 KiB 线程本地缓存；纯展示层，不改变审批选项与队列（M30 `b2a308c`，§7.2.25） |
 | 定时任务暂停 / 继续、一次性计划、运行历史（M31） | 已合入 | `RoutineSchedule` 新增 `At { at_ms }`（成功启动一次后自动停用、标记「已完成」）；`paused` 与 `enabled` 独立，暂停时不显示下一次运行时间也不到期；每个任务保留最近 20 条 `RoutineRun`（页面显示最近 5 条，仅记录调度启动结果），启动失败不推进 `last_run_ms`、下一 tick 重试（M31 `f8b1de3`，§7.2.26） |
 | 工作流蓝图节点图（M32） | 已合入 | 首页发起卡与对话区进度条改为竖版蓝图节点图（32px 轨道、24px 编号圆标、双段步骤卡、虚线人工确认闸门、终点节点、状态色连线与箭头）；发起卡移到 Composer 与底栏之后，工作流档位整页可滚动；设置页步骤编辑器同样改为轨道式步骤卡（M32 `029dbe9`，§7.2.27） |
+| 右侧上下文面板产物 / 看板 / 终端分页（M35） | 已合入 | 右栏六个分页 `文件 / 代码 / Git / 产物 / 看板 / 终端`；产物分页按当前工作区后台扫描最近文件（50 条上限，点击切到代码页打开）；看板分页列出内存会话树 + 实时状态（排除委托子会话、最多 20 条、点击快速切换）；终端分页列出已有终端并切换激活 / 新建 / 开关底部抽屉（M35 `9b92a95`，§7.2.29） |
+| 用量 7 日柱状图 / 月度预算环（M34） | 已合入 | `UsageData` 增加 7 天逐日都补零的 UTC 日桶与本月合计；堆叠柱状图（输入 / 输出 / 缓存）按 UTC 日期排列；`config.json` 的 `usage.monthly_token_budget` 保存本机月度预算，进度环按 75% / 100% 变色并给出已用 / 剩余 / 超出文案；预算只作本机可视化、不拦截请求（M34 `b8790e0`，§7.2.28） |
+| Agent 预设目录对齐 Kettu（M36） | 已合入 | `AgentRegistry::builtin()` 从 27 扩到 55 个 ACP 预设（新增 28 个），启动命令 / 包 / 参数 / 环境变量来自 Kettu agent 定义与公开 ACP 入口；仍不捆绑安装、可被自定义 Agent 覆写（M36 `85d67a9`，§7.2.30） |
+| 会话行菜单与延迟删除撤销（M37） | 已合入 | 悬停省略号与右键菜单共用「重命名 / 删除」；重命名行内输入回车提交并写库（空白标题不覆盖）；删除先进 6 秒内存撤销窗口（行 150ms 淡出左移 + 180ms 收高），撤销条合并多条删除并可「立即删除」，撤销恢复重播 180ms 入场并归零运行态，待删会话对选择 / Pickup / 总览看板隐藏；删除会关闭会话 Agent 并取消其活动工作流；窗口到期 / 丢弃 / 应用退出后真正删库（M37 `ec87804`，§7.2.31） |
+| 定时任务时区偏移与补跑（M38） | 已合入 | 每日计划新增固定 `timezone_offset_minutes`（-840..=840，缺省 UTC，旧 JSON 兼容）；界面时区留空取本机当前偏移、也可填 `UTC` / `UTC+08:00`（不随夏令时变化）；错过 2 次及以上记为 `CatchUp`（补跑），每次 tick 只补跑一次、成功从当前时间重算下次运行、失败保留补跑触发重试，历史与页面显示「定时 / 补跑」（M38 `1986fd5`，§7.2.32） |
+| 产物预览表格 / 大纲 / 缩放 / HTML 源码（M39） | 已合入 | CSV / TSV 解析成真实表格（200 数据行 / 40 列上限，引号 / 引号内换行 / CRLF / BOM，补空单元格与截断脚注）；Markdown 只识别 ATX 标题生成可点击大纲（跳过围栏代码块，Setext 不入大纲）；图片读真实尺寸并在 Fit / 100% / 0.25–4.0 九个有限档位间切换（Fit 为基准，缩放淡入受 `reduce_motion` 控制）；HTML 以移除控制字符后的惰性源码显示（不执行脚本、不加载资源）（M39 `7d6fb68`，§7.2.33） |
 
 #### 7.2.5 提示词队列与文件拖放（最终状态）
 
@@ -371,7 +383,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 - **定时任务模型（`crates/melody-core/src/routines.rs`）**：
   - 持久化到 `<config_root>/routines.json`（原子写盘：`.tmp` + `fsync` + `rename`，与 `config.json` 分开）；`RoutineList { version: 1, routines }`，最多 200 条。
   - `Routine { id: "r-" + 12 位十六进制, name, prompt, schedule, agent_preset, enabled, last_run_ms, created_at_ms, updated_at_ms }`；名称留空时从提示词首行派生（最多 60 字符），名称上限 120、提示词上限 100,000；`schedule` 为 `Every { minutes: 5–720（默认 60） }` 或 `Daily { time: "HH:MM"（UTC，默认 09:00） }`；`agent_preset` 默认 `claude-code`。
-  - `next_run_ms` / `is_due`：间隔任务从上次运行（从未运行则从创建时间）起算，满一个间隔即到期；每日任务按 UTC 墙钟，当天计划时间已过且上次运行早于该时间时到期，创建时间晚于该次计划时间时不补跑；停用任务永不到期。`format_utc_minute` 输出 `YYYY-MM-DD HH:MM UTC`。
+  - `next_run_ms` / `is_due`：间隔任务从上次运行（从未运行则从创建时间）起算，满一个间隔即到期；每日任务在 M31 时按 UTC 墙钟（M38 起按 `timezone_offset_minutes` 的固定偏移墙钟解释，见 §7.2.32），当天计划时间已过且上次运行早于该时间时到期，创建时间晚于该次计划时间时不补跑；停用任务永不到期。`format_utc_minute` 输出 `YYYY-MM-DD HH:MM UTC`。
   - `RoutineList` 提供 `add / update / set_enabled / remove / record_run / due_routines` 与 `sanitize`；`RoutineStore` 提供 `load`（失败降级空列表）/ `read`（区分文件不存在、解析失败、读取失败）/ `save`。
 - **定时任务页（`pages.rs` `RoutinesPage`）**：表单（名称、提示词、按间隔 / 每日时间切换、间隔分钟数或 `HH:MM` 输入、Agent 预设下拉、清空 / 取消编辑、添加任务 / 保存修改、错误行）；列表行（启用开关、名称、计划标签「每 N 分钟」/「每日 HH:MM UTC」、编辑 / 删除、提示词摘要、Agent、下次运行 / 上次运行 / 已停用 / 尚未运行）；徽标「N 个」；空态「还没有定时任务」。M11 时执行调度明确标注为未接入，M14 已接入（§7.2.13）。
 - **Bot 页预设选择**：预设下拉始终列出当前绑定的预设（即使它不在本地 Agent 目录里），避免旧配置 / 已卸载 Agent 的 Bot 显示空白。
@@ -440,7 +452,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
 - **产物预览（`artifacts_preview.rs` + `ArtifactsPage`）**：
   - 入口：产物列表行可点击（`kettu-artifact-row-<path>`，悬停高亮 + 右箭头），点击经 `open_artifact_preview` 读取并打开预览；预览页头部显示「返回列表」、相对路径、文件大小、「刷新」与「关闭」，徽标「预览」；渲染路径不读磁盘，只在点击 / 刷新时调用 `load_preview`。
-  - 分类（`classify_preview`）：`md` / `markdown` / `mdx` → Markdown；`rs` / `ts` / `tsx` / `js` / `json` / `toml` / `yaml` / `html` / `css` / `sh` / `py` / `go` / `sql` / `xml` / `svg` / `lock` 等 → 代码；`txt` / `log` / `csv` / `rst` / `tex` 与 `README` / `LICENSE` / `Makefile` / `Dockerfile` / `.gitignore` 等无扩展名文件 → 纯文本；`png` / `jpg` / `jpeg` / `webp` / `gif` → 图片；其余 → 未知（嗅探前缀）。
+  - 分类（`classify_preview`，M18 时）：`md` / `markdown` / `mdx` → Markdown；`rs` / `ts` / `tsx` / `js` / `json` / `toml` / `yaml` / `html` / `css` / `sh` / `py` / `go` / `sql` / `xml` / `svg` / `lock` 等 → 代码；`txt` / `log` / `csv` / `rst` / `tex` 与 `README` / `LICENSE` / `Makefile` / `Dockerfile` / `.gitignore` 等无扩展名文件 → 纯文本；`png` / `jpg` / `jpeg` / `webp` / `gif` → 图片；其余 → 未知（嗅探前缀）。M39 起 `csv` / `tsv` 拆为 `Csv` / `Tsv` 表格类别、`html` / `htm` 拆为 `Html` 只读源码类别，见 §7.2.33。
   - 上限与截断：文本 / Markdown / 代码最多读取 `PREVIEW_TEXT_MAX_BYTES = 256 KiB`，超出只保留合法 UTF-8 前缀并显示「文件较大，仅显示前 256 KB（共 …）」；图片超过 `PREVIEW_IMAGE_MAX_BYTES = 8 MiB` 不读取内容，显示「文件过大」说明；未知扩展名先读前缀，含 NUL 或前缀非法 UTF-8 按二进制处理，否则按纯文本预览。
   - 图片：校验文件头（PNG / JPEG / GIF87a / GIF89a / RIFF…WEBP），不符显示「文件内容不是有效的 <格式> 图片」；通过后交给 GPUI 解码，最大显示高度 420px、`ObjectFit::Contain`。
   - 诚实说明：二进制显示「二进制文件」与大小；超大图片显示「文件过大」与上限；路径不安全（绝对路径 / `..` / `.`）、非普通文件、读取失败显示「无法预览」与原因；空文件显示「（空文件）」。
@@ -583,7 +595,7 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
   - `RoutinesPageActions.on_set_paused`（`RoutinePausedHandler`）；任务行新增状态标签（`routine_state_label`：已停用 / 已完成 / 已暂停 / 已启用）、计划标签（`routine_schedule_label`：「每 N 分钟」/「每日 HH:MM UTC」/「一次性 YYYY-MM-DD HH:MM UTC」）、启用时显示暂停 / 继续按钮（`kettu-routine-pause-<id>`，Tooltip「暂停这个定时任务（保持启用）」/「继续这个定时任务」）。
   - `routine_runs_section` 列出最近 5 条运行记录（`VISIBLE_RUNS = 5`）：标题「运行记录（共 N 条，仅记录调度启动结果）」，超出时「运行记录（最近 5 / 共 N 条，仅记录调度启动结果）」；每行显示状态标签（`routine_run_status_label`：成功 / 失败）、UTC 时间、可选会话 id 与截断到 120 字符的错误；没有记录时显示「运行记录：暂无」。`next_run_ms` 为 `None` 时用状态标签代替下次运行。
   - 页面说明与副标题同步改写（三种计划、暂停 / 继续、运行历史）。
-- **边界**：每日与一次性时间都按 UTC 墙钟解释（界面标注 UTC，不假装本地时间）；调度器只在应用运行时每 30 秒检查一次，错过的间隔只在下一个 tick 补跑一次，没有后台常驻；运行历史只记录调度层的启动结果（是否成功把提示词交给引擎），不跟踪回合完成情况、输出或 token；每个任务最多 20 条，页面只显示最近 5 条。
+- **边界（M31 时）**：每日与一次性时间都按 UTC 墙钟解释（界面标注 UTC，不假装本地时间）；M38 起每日计划支持固定时区偏移并在错过 ≥ 2 次时记「补跑」（一次性任务仍按 UTC），见 §7.2.32；调度器只在应用运行时每 30 秒检查一次，错过的间隔只在下一个 tick 补跑一次，没有后台常驻；运行历史只记录调度层的启动结果（是否成功把提示词交给引擎），不跟踪回合完成情况、输出或 token；每个任务最多 20 条，页面只显示最近 5 条。
 - **测试**：`routines.rs` 新增 `parse_utc_datetime_accepts_known_instants_and_rejects_bad_input`、`pause_and_resume_are_independent_from_enabled`、`one_time_schedule_is_due_at_timestamp_and_fires_once`、`next_run_preview_stays_consistent_with_is_due_for_all_schedules`、`run_history_is_capped_and_persisted_with_pause_and_once`，并把 `next_run_for_every_uses_last_run_when_recent` 重命名为 `next_run_for_every_matches_due_and_uses_created_at_when_never_run`，另保留 `next_run_for_daily_rolls_to_next_day`、`due_selection_respects_enabled_interval_and_daily` 等；`routines_scheduler.rs` 新增 `one_time_routine_records_success_and_fires_only_once`、`launch_failure_records_error_and_keeps_routine_due_for_retry`、`paused_routine_is_not_launched_and_resume_restores_due`；`pages.rs` 新增 `routine_state_and_run_labels_are_honest`。
 
 #### 7.2.27 M32 工作流蓝图节点图（`029dbe9`，含 `492a89a`；`workbench/workflow.rs`、`workbench/home_composer.rs`、`settings/workflows_page.rs`）
@@ -601,6 +613,85 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 - **边界**：蓝图是只读呈现（不能编辑 / 拖动 / 点击步骤，确认闸门没有独立按钮）；节点入场与活动脉冲都是有限时长、播完即停，`reduce_motion` 直切；步骤数上限仍为 30，全部节点都会画出，靠蓝图内部 / 整页滚动查看；Agent 叠层最多显示 4 个图标（文字显示总数）。
 - **测试**：`workflow.rs` 新增 `blueprint_render_tests` 模块——`unique_agent_presets_keep_first_seen_order`、`blueprint_renders_vertical_nodes_with_gate_between_steps`（步骤自上而下、闸门紧跟带闸门的步骤、终点在最后一步之后、节点不超出可用宽度、带预设渲染 Agent 标记、无闸门步骤不渲染闸门）、`blueprint_progress_tracks_running_gate_and_done_states`（运行中 → 第一步完成、第二步运行 → 停在人工确认闸门 → 确认后全部完成）。
 
+#### 7.2.28 M34 用量 7 日柱状图与月度预算环（`b8790e0`，合并 `9bc451c`；`shell/pages.rs`、`shell/mod.rs`、`melody-core/src/config.rs`）
+
+- **数据模型（`pages.rs`）**：
+  - `USAGE_DAILY_DAYS = 7`；`UsageDay { date: String（UTC 日桶 YYYY-MM-DD）, totals: TokenTotals }`；`UsageData` 新增 `daily: Vec<UsageDay>`（老 → 新、含今天）、`month_to_date: TokenTotals` 与 `month_key: String`（`YYYY-MM`）。
+  - `month_start_ms(now_ms)` 把时刻归到所在 UTC 自然月 1 日 00:00；`map_daily_buckets(buckets, today_start_ms, days)` 把 `TokenUsageRepo::summary_by_day` 的有记录日桶映射成连续 `days` 天，缺失日期补零但仍保留真实日期（`days.max(1)`，未知 key 忽略）。
+  - `load_usage_snapshot` 仍是只读查询（不调用 `migrate()`）：`summary()`、今日 / 最近 7 天 / 本月（`month_start_ms(now)..now`）的 `summary_filtered`、最近 7 天的 Agent / 模型榜单，以及 `summary_by_day(week_start, today_start)` 填入 `daily`。按 UTC 日桶与 UTC 自然月聚合。
+- **7 日柱状图（`usage_daily_chart`）**：卡片标题「最近 7 天每日用量（UTC 日桶）」，右侧图例「输入 / 输出 / 缓存」；每天一根堆叠柱（输入主色、输出 `info`、缓存读 + 写为 55% 弱化色），柱高按当日合计占 7 天最大值比例（最大 116px，非零最小 4px，零日不画柱；整段 7 天为零时标注「最近 7 天没有用量记录；每一列仍是真实的 UTC 日期。」）；每列上方 `format_tokens` 合计，下方 `MM-DD` 日期（今天高亮并标「今天」）。空表时页面仍走空状态 + 月度预算卡，不渲染柱状图。
+- **月度预算配置（`config.rs`）**：`UsageSettings { monthly_token_budget: Option<i64> }` 挂在 `AppConfig.usage`（`#[serde(default)]` 兼容旧配置）；`MONTHLY_TOKEN_BUDGET_MIN = 1`、`MONTHLY_TOKEN_BUDGET_MAX = 1_000_000_000_000`（1 万亿 token）；`sanitize()` 把非正数视为 `None`、超上限钳到上限；`monthly_budget()` / `set_monthly_budget()`；`AppConfig::normalize` 调 `usage.sanitize()`。预算只用于用量页展示，不拦截任何请求，也不代表任何厂商配额。
+- **进度环与差额文案（`budget_percent` / `budget_ring_value` / `budget_level` / `budget_percent_label` / `budget_summary_text` / `parse_monthly_budget_input`）**：
+  - 百分比不封顶（`used.max(0) / budget * 100`）；进度环填充值夹在 `0..=100`；等级 `< 75%` 为 `Normal`（主色）、`>= 75%` 为 `Warning`（警示色）、`>= 100%` 为 `Over`（危险色）；环中央显示四舍五入整数百分比或「—」。
+  - 文案：`已用 X / Y（Z%）· 剩余 R`，超出时 `已超出 O（Z%）· X / Y`；卡片标题带月份 `（YYYY-MM）` 与「本机统计」徽标，并写明「预算只与本机 token_usage 表的本月合计比较，不拦截任何请求，也不代表任何厂商的配额」。
+  - 输入框接受正整数并忽略 `,` / `_` / 空格分隔；留空或「清除预算」清除预算；非正数、超上限与非数字给出中文错误（保留草稿）；保存后经 `AppState::replace_config` 写回 `config.json` 的 `usage.monthly_token_budget`；空表时预算卡同样显示。
+- **边界**：仍是本地 `token_usage` 表的真实统计（UTC 日桶 / UTC 自然月），不展示厂商套餐额度、余额或跨设备汇总；预算只是本机可视化上限，不做告警弹窗或请求拦截；柱状图不显示悬浮明细或按模型拆分的每日堆叠。
+- **测试**：`shell/pages.rs` 新增 `daily_buckets_map_to_seven_real_dates_with_zero_gaps`、`map_daily_buckets_ignores_unknown_keys_and_clamps_days`、`month_start_and_month_to_date_follow_utc_month`、`budget_percent_ring_and_levels_are_honest`、`budget_summary_text_reports_used_remaining_and_overrun`、`monthly_budget_input_parses_and_rejects_garbage`、`short_day_label_strips_year_prefix_only_for_date_keys`；`melody-core/src/config.rs` 新增 `usage_settings_budget_sanitizes_and_roundtrips`。
+
+#### 7.2.29 M35 右栏上下文面板产物 / 看板 / 终端分页（`9b92a95`，合并 `929e551`；`shell/workbench/context_panel.rs`、`workbench/view.rs`）
+
+- **分页与切换**：`ContextTab::{Files, Code, Git, Artifacts, Board, Terminal}`，文案依次为「文件 / 代码 / Git / 产物 / 看板 / 终端」，探针 `wb-context-tab-{files|code|git|artifacts|board|terminal}`；激活项下方 1.5px 指示条走 `animated_fade_overlay`（100ms `DURATION_MICRO` `ease_out_cubic`），正文切换按 `tab_seq` 做 160ms `DURATION_STANDARD` `ease_out` 淡入上浮（`reduce_motion` / 窗口失焦直切）。`open_context_tab` 打开面板并持久化 `workbench.context_panel_open`；`switch_context_tab` 只在换页时推进代次。
+- **「产物」分页（`render_artifacts_tab`）**：进入分页时按当前工作区根后台扫描一次（`ensure_artifacts_loaded`；同根不重复扫描，点刷新按钮 `wb-context-artifacts-refresh` 强制重扫），后台执行器调用 `scan_workspace_artifacts(root, ARTIFACTS_MAX_ENTRIES = 50)`，用 `artifacts_seq` 丢弃换工作区后的过期结果。行 `wb-context-artifact-{i}` 显示文件名、所在目录与大小，头部分显示「最近修改 · N 个文件」/「正在扫描工作区…」；加载中 / 扫描错误 / 空工作区各有居中提示，截断时底部注明「仅展示最近修改的 50 个文件」。点击行调用 `open_file_in_panel`：切到「代码」分页并经 `WorkspaceCmd::ReadFile` 打开文件。这是工作区最近文件列表：不提供产物页那套文本 / 图片预览，也不编辑。
+- **「看板」分页（`render_board_tab` / `collect_board_rows`）**：直接拍平工作台内存工作区树与实时状态（`nodes` / `statuses`），不重新打开 SQLite；排除委托子会话（`parent_session_id` 非空），按 `updated_at` 倒序（同值按会话 id 倒序）截断到 `SESSION_BOARD_MAX_ENTRIES = 20`；空标题显示「未命名会话」，实时状态优先于落库状态；头部汇总「N 个会话」或「N 个会话 · R 运行中 · W 等待审批」；行 `wb-context-board-row-{session_id}` 显示状态色圆点、标题、工作区名与中文状态标签，当前会话高亮，点击 `select_session` 快速切换（待删会话会被 `select_session` 忽略）。没有筛选 / 搜索 / 手动刷新按钮，随工作台状态刷新。
+- **「终端」分页（`render_terminal_tab` / `panel_terminals` / `panel_activate_terminal` / `panel_new_terminal`）**：列出工作台已有终端（`wb-context-terminal-row-{i}`：终端图标、标题、6px 运行状态点（运行中成功色 / 已退出弱化色）与「运行中 / 已退出」文案），当前激活终端高亮；头部提供切换底部抽屉（`wb-context-terminal-toggle`，图标随抽屉开合切换）与新建终端（`wb-context-terminal-new`）；无终端时显示「还没有终端」与「新建终端」按钮（`wb-context-terminal-new-empty`）。点击行把该终端设为激活、展开并持久化底部抽屉（`workbench.terminal_open`）并聚焦终端；新建终端在工作区目录（无工作区回退 `HOME`）启动 PTY、标题「终端 N」、设为激活并展开抽屉。
+- **边界**：三个分页都只作用于当前活动工作区 / 当前工作台状态；产物扫描与产物页共用 50 条上限且只读；看板是内存会话树快照（最多 20 条、排除委托子会话，不是 SQLite 推送）；终端分页只做列表 / 切换 / 新建 / 抽屉开关，重命名、关闭单个终端等操作仍沿用底部终端抽屉既有能力；紧凑分屏次窗格仍各自持有独立上下文面板状态。
+- **测试**：`context_panel.rs` 新增 `context_tabs_cover_the_unified_panel_kinds`、`artifact_rows_use_real_scan_and_split_folders`、`board_rows_sort_by_activity_merge_live_status_and_mark_active`；`workbench/view.rs` 新增 `context_panel_artifacts_board_and_terminal_tabs_work`（产物分页真实扫描并点击在代码页打开、看板行快速切换会话、终端行切换激活并展开底部抽屉）。
+
+#### 7.2.30 M36 Agent 预设目录对齐 Kettu（`85d67a9`，合并 `f95ff30`；`agents-acp/src/registry/mod.rs`）
+
+- **预设目录**：`builtin_presets()` 从 27 个扩到 55 个（27 旧 + 28 新），对齐 Kettu 目录里 50 个内置 harness 中有明确 ACP 启动命令 / 包的条目；新增 28 个 id：`auggie`、`codebuddy`、`deepagents`、`dimcode`、`dirac`、`glm`、`nova`、`qoder-cn`、`sigit`、`autohand`、`bob`、`kilo`、`omp`、`muse`、`codewhale`、`kimchi`、`devin`、`cortex-code`、`corust-agent`、`crow-cli`、`junie`、`mistral-vibe`、`poolside`、`stakpak`、`vtcode`、`fast-agent`、`minion`、`deveco`。每个预设的启动命令 / npm·uvx 包、参数与环境变量取自各项目公开 ACP 入口或 Kettu agent 定义，`docs_url` 指向官方仓库 / 文档，命令对不上时可查证并在自定义 Agent 里就地改。
+- **注册表行为不变**：`AgentRegistry::builtin()` 仍按 id 去重、保持顺序；`launch_command()` 显式 `command` 优先，否则按 `distribution` 推导并带上 `env`；`validate_agent_id`、`program_name`、受管安装（仅 npx + 已知入口 + 无显式 command）沿用原逻辑；预设经引擎目录进入设置页 / Composer / Bot / 定时任务的 Agent 选择。
+- **边界**：只收有明确 ACP 启动命令 / 包的条目，其余无明确入口的 harness 不编造命令；预设只提供默认启动方式，不捆绑安装 CLI，也不保证本机已安装或能握手（就绪探测仍走引擎探测）；可被同 id 自定义 Agent 覆写。
+- **测试**：`builtin_registry_covers_kettu_catalog`（内置数为 55、id 唯一且合法、名称 / 描述 / 启动命令 / 官网 / 文档均非空）与 `kettu_harnesses_resolve_grounded_launch_commands`（逐个断言 28 个新预设解析出的程序、参数与环境变量）。
+
+#### 7.2.31 M37 会话行菜单与延迟删除撤销（`eee0099` + `98b0b69` + `729d653`，合并 `ec87804`；`workbench/view.rs`、`workbench/home_pickup.rs`、`shell/mod.rs`）
+
+- **菜单入口**：会话行悬停显示省略号按钮 `wb-session-more-{id}`（外层 `wb-session-more-wrap-{id}` 截断左键冒泡，按省略号不会顺带选中会话），右键菜单与悬停省略号共用 `session_menu_items`：有标题时先显示标题标签，随后是「重命名」与危险色「删除」；未实现的 pin / fork / archive 等不摆假入口。
+- **重命名（`start_rename` / `commit_rename`）**：菜单触发后行内替换为 `rename_input`（占位「会话名称」）并聚焦；回车提交，经 `WorkbenchStore::rename_session` 持久化，空白标题不覆盖原标题；空标题或写库失败都重读一次把输入框拉回真实标题。
+- **延迟删除（`DELETE_UNDO_WINDOW = 6s`）**：
+  - 草稿会话（尚未落库）直接丢弃，不占撤销窗口。
+  - 已落库会话：记入 `pending_deletes`（标题、工作区、`deleted_at` 与自增 `token`），同一会话在窗口内重复删除忽略；删除时先发 `EngineCmd::CloseSession`，并调用 `cancel_workflow_for_session` 取消拥有该会话的活动工作流（`CloseSession` 不补发 `TurnFinished` / `Status`，不取消会让 runner 停在 Running / AwaitingApproval）；若删的是当前会话则清空 `active_session`，随后 `reload` 并按 token 调度 6 秒到期。
+  - **侧栏退出动画**：行先按 Kettu row-exit QUIET 播 150ms 淡出并左移 12px（`ease_out_quint`），再用 180ms 收高（`ease_standard`），总长 `ROW_EXIT_TOTAL = 330ms`；`reduce_motion` 时立即跳过该行，窗口不在前台时不播动画、待 330ms 后随下一次重绘卸载；退出动画播完（或 `reduce_motion`）后行从侧栏树卸载。
+  - **隐藏语义**：撤销窗口内会话仍留在 SQLite / `nodes` 供退出动画渲染，但 `session_by_id` / `select_session` / 选中项校验都把它当不存在（不可选中、不可派发），Pickup 的 `collect` 通过 `hidden` 闭包排除待删会话，总览页会话看板经 `pending_delete_ids()` 过滤；右栏上下文面板看板直接读内存树，仍可能列出待删行，但点击会被 `select_session` 拒绝。
+- **撤销提示条（`wb-undo-delete`）**：右下角浮层，只显示一条并合并所有待删记录——单条「已删除会话「标题」」、多条「已删除 N 个会话」；提供「撤销」（`wb-undo-delete-action`）与 X「立即删除」（`wb-undo-delete-dismiss`，立即落库删除全部待删）；入场 220ms `DURATION_RISE` `ease_out_quint` 淡入（`reduce_motion` 直切）。
+- **撤销与到期落库**：
+  - `undo_all_deletes` 取出全部待删会话，逐个 `reset_session_runtime`（取消活动工作流；状态归 `Idle`；清掉 chats / history_requested / options / queued / queued_paused / pending_steer / pending_fork / child_sessions / delegations_loaded，清掉重命名态），并记入 `returning_sessions` 代次让恢复行重播 180ms `ease_out` 自下方 4px 淡入；随后 `reload`。撤销恢复的是会话记录与历史（Agent 进程已在删除时关闭，需要重新发送才会续接）。
+  - `expire_delete` 只在 token 仍匹配时 `finalize_delete`（撤销或重新删除后的陈旧定时器不误删）；`finalize_delete` 再次 `CloseSession`、取消工作流、`WorkbenchStore::delete_session`、`forget_session` 并 `reload`；视图销毁 / 切换时 `flush_pending_deletes` 把未到期的待删会话落库，保证删除最终生效。
+- **边界**：撤销窗口 6 秒、待删集只在内存；不恢复 Agent 侧进程或会话连接（只恢复 SQLite 会话与历史）；草稿删除不可撤销；窗口到期 / 手动立即删除 / 应用退出都会真正删库；会话菜单只做重命名与删除，没有拖拽排序或「定位到会话」等项。
+- **测试**：`workbench/view.rs` 新增 `session_rename_persists_in_store_and_ignores_blank`、`delete_session_can_be_undone_before_window_expires`、`delete_session_persists_after_undo_window_expires`、`delete_active_session_is_hidden_from_pickup_and_not_selectable`、`multi_delete_uses_one_undo_banner_and_restores_all`、`ellipsis_press_does_not_select_session`、`undo_delete_of_running_session_resets_runtime_state`、`deleting_session_cancels_owned_workflow_runner`；`workbench/home_pickup.rs` 新增 `collect_skips_pending_deleted_sessions`。
+
+#### 7.2.32 M38 定时任务时区偏移与补跑（`b7acbe3` + `1973e86`，合并 `1986fd5`；`melody-core/src/routines.rs`、`shell/routines_scheduler.rs`、`shell/pages.rs`、`shell/mod.rs`）
+
+- **每日时区偏移模型（`routines.rs`）**：`RoutineSchedule::Daily` 新增 `timezone_offset_minutes: Option<i32>`（`#[serde(default)]`，`None` 序列化时省略 = UTC，旧 JSON 默认为 UTC；表单留空「本地」只是把当时本机偏移写进这个字段）；`ROUTINE_TIMEZONE_OFFSET_MIN_MINUTES = -840`、`MAX = 840`（UTC-14:00 ~ UTC+14:00），`sanitize` 钳到范围，偏移为 `0` 在输入解析时归一为 `None`（UTC）。偏移是**固定偏移，不随夏令时变化**。
+- **解析与展示**：`format_timezone_offset` 输出 `UTC` / `UTC+08:00` / `UTC-05:30`；`parse_timezone_offset` 接受 `UTC` / `GMT` / `Z`、`UTC+08:00`、`+8`、`+08:00`、`-0530`、`+05:45` 等（`HH:MM` / `HHMM`，也接受仅小时），拒绝缺方向（如 `8`）、分钟 > 59 与越界偏移；`parse_timezone_offset_input` 对留空 /「本地」/`local`/`auto` 取本机当前偏移，否则解析显式偏移，非法给出中文提示。`local_timezone_offset_minutes` 进程内缓存一次：Unix 调 `date +%z`、Windows 调 PowerShell `[TimeZoneInfo]::Local.GetUtcOffset`，失败回退 UTC；`format_minute_in_offset` 按给定偏移格式化 `YYYY-MM-DD HH:MM UTC+08:00`，`format_utc_minute` 仍用于 UTC。
+- **调度计算**：`next_run_ms` 对每日任务把 `last_run_ms`（从未运行则 `created_at_ms`）加上偏移换算到本地墙钟，取严格晚于基准的下一个 `HH:MM` 再减回偏移；暂停 / 停用返回 `None`。间隔与一次性任务时间语义不变（一次性仍按 UTC 时间戳）。`format_timezone_offset` / `!=` 展示按任务自身偏移（`routine_display_offset`），每日任务的下次运行 / 上次运行 / 运行历史时间都按该固定偏移显示。
+- **错过与补跑（`RoutineRunTrigger::{Scheduled, CatchUp}`）**：
+  - `RoutineRun` 新增 `trigger: RoutineRunTrigger`（`#[serde(default)]` 默认 `Scheduled`，序列化为 `scheduled` / `catch_up`）；`missed_occurrences(now_ms)`：停用 / 暂停恒为 0；间隔任务按 `(now - base) / interval` 取整，每日任务按下一次计划到 `now` 跨过的 `DAY_MS` 个数计算（偏移时区按本地墙钟节奏），一次性任务恒为 0。
+  - `due_trigger`：错过 **2 次及以上**才记为 `CatchUp`（补跑），错过 1 次仍为 `Scheduled`；`record_success_with_trigger` / `record_failure_with_trigger` 把触发方式写入运行历史，兼容入口 `record_success` / `record_failure` / `record_run` 保持 `Scheduled`。
+  - 调度器仍是 30 秒 tick、每任务每 tick 最多一次：`record_launched` 先算 `due_trigger`，成功记录成功历史并把 `last_run_ms` 推进到本次 `now_ms`（下一次运行从当前时间重新计算；一次性任务随后停用）；失败记录同触发方式的失败历史且不推进 `last_run_ms`，下一 tick 仍按补跑重试；错过多次也只补跑一次，不逐次追发。
+- **界面（`pages.rs` / `shell/mod.rs`）**：每日触发方式新增时区输入框（`form_timezone`，宽 190px，占位「留空=本地 或 UTC+08:00」），提示「每日时间 HH:MM；时区留空 = 本地（UTC+XX:XX），也可填 UTC 或 UTC+08:00（固定偏移，不随夏令时变化）」；编辑任务时回填该偏移的展示文本；计划标签变为「每日 HH:MM UTC」/「每日 HH:MM UTC+08:00」等；运行记录每行显示状态 · 触发方式（定时 / 补跑）· 按任务偏移格式化的时间 · 可选会话 id · 截断错误；页面说明更新为到期新开会话、补跑一次并从当前时间重算下次运行。一次性任务仍 UTC，间隔任务不受时区影响。
+- **边界**：时区只支持固定 UTC 偏移（UTC-14:00 ~ UTC+14:00），不读取 IANA 时区、不跟随夏令时；界面「留空=本地」写入的是保存表单当时本机当前偏移（之后跨夏令时不会自动变）；只在 `Daily` 计划上生效；补跑要求错过 ≥ 2 次且应用处于运行状态（没有后台常驻，应用关闭期间不会执行）；一次性任务不补跑；错过 1 次仍按定时触发，不计补跑。
+- **测试**：`melody-core/src/routines.rs` 新增 `daily_schedule_respects_timezone_offset`、`timezone_offset_sanitizes_clamps_and_parses`、`daily_json_is_backwards_compatible_without_timezone`、`missed_occurrences_mark_catch_up_only_after_multiple_misses`、`catch_up_trigger_is_recorded_in_history_and_next_run_follows_now`；`shell/routines_scheduler.rs` 新增 `scheduled_on_time_run_is_marked_scheduled`、`catch_up_runs_once_per_tick_and_advances_next_run_from_now`、`catch_up_failure_keeps_catch_up_trigger_and_retries_next_tick`；`shell/pages.rs` 的 `routine_state_and_run_labels_are_honest` 补充时区偏移与「定时 / 补跑」标签断言。
+
+#### 7.2.33 M39 产物预览表格 / Markdown 大纲 / 图片缩放 / HTML 源码（`129685d` + `b3d1ada`，合并 `7d6fb68`；`shell/artifacts_preview.rs`、`shell/pages.rs`）
+
+- **分类（`TextPreviewKind` / `classify_preview`）**：文本类别细分为 `Plain`（文本）/ `Markdown` / `Code`（代码）/ `Csv`（CSV 表格）/ `Tsv`（TSV 表格）/ `Html`（HTML 源码）；`csv` → Csv、`tsv` → Tsv、`html` / `htm` → Html（M18 时 html 归在代码），其余扩展名与 256 KiB / 8 MiB 上限、图片签名校验、未知扩展名嗅探规则不变。
+- **CSV / TSV 表格（`parse_delimited_rows` / `parse_csv_table` / `render_csv_preview`）**：
+  - 解析支持 RFC 4180 风格引号、双写引号、引号内换行与 CRLF、BOM 去除，末尾换行不会凭空多出一行；第一行作表头，其余为数据行；空文本得到空表并显示「（空表格）」。
+  - 上限 `PREVIEW_TABLE_MAX_ROWS = 200`（数据行，不含表头）与 `PREVIEW_TABLE_MAX_COLUMNS = 40`；列数在补齐前先按 40 列截断（`b3d1ada`，避免超宽表按源列数补齐造成分配 / 元素爆炸），不整齐的行按展示列数补齐空单元格并置 `ragged`。
+  - 渲染：脚注显示「N 列 · M 行数据」；列被截断时注明「表格共 X 列，仅显示前 40 列（已省略 Y 列）。」；数据行超出时注明「仅显示前 200 行数据（共 M 行）。」；有补齐时注明不一致行已补齐；只有表头时注明没有数据行。网格行号列 44px、列宽 168px、行高 28px，单元格截断，整表外层横向滚动；空表与仅表头都有说明。
+- **Markdown 大纲（`extract_markdown_headings` / `split_markdown_sections` / `render_markdown_preview`）**：
+  - 只识别 ATX 标题 `#`–`######`（跳过三反引号围栏代码块）；按 CommonMark 处理结尾 `#` 闭合序列（`# C#` 的 `#` 属于标题文字）；标题文本去掉行内标记（反引号 / 星号 / 链接语法等）。Setext 标题不识别（与只读渲染器一致）。
+  - `split_markdown_sections` 按标题切段，首个标题前的非空正文单独成段（`MarkdownHeading.section_index` 计入引言段）；预览左侧 232px 大纲列显示「大纲 · N 个标题」、`H<level>` 与按级别缩进的标题，文档在右侧滚动（`max_h = 540px`）；点击大纲项调用 `scroll.to_top_of_item(section_index)` 跳到对应分段。没有 ATX 标题时仍直接渲染 Markdown，不显示大纲。
+- **HTML 源码（`sanitize_html_source` / `render_html_source_preview`）**：`.html` / `.htm` 以纯源码等宽展示，说明「HTML 以净化后的源码显示：已移除控制字符，不执行脚本，也不加载外部资源。」；`sanitize_html_source` 只移除控制字符并把 CR / CRLF 统一为 LF，不改写标签、不执行脚本、不加载外部资源，也不做浏览器渲染。
+- **图片缩放（`image_dimensions` / `clamp_zoom` / `step_zoom` / `fit_scale_for` / `next_zoom` / `render_image_preview`）**：
+  - `image_dimensions` 从 PNG（IHDR）、JPEG（SOF 段）、GIF（逻辑屏）与 WebP（`VP8 ` / `VP8L` / `VP8X`）头部读真实宽高；损坏 / 截断头部返回 `None`，此时只允许「适应」并注明「无法读取图片尺寸，仅支持适应窗口」，各缩放按钮禁用。
+  - 有限档位 `ZOOM_LEVELS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]`，`MIN_ZOOM = 0.25`、`MAX_ZOOM = 4.0`；模式 `Fit`（默认）与 `Scale(f32)`；非有限值回退 100%；工具栏提供「− / 百分比 / ＋ / 适应 / 100%」与尺寸文案，两端或尺寸未知时对应按钮禁用。
+  - `Fit` 的显示比例用真实舞台几何计算（高 420px、内边距 12px、边框 1px；首帧未布局时宽度兜底 720px），小图可被放大到超过 100%；从 Fit 点「＋/−」时以当前显示的 fit 比例为准，跳到有限档位中严格大于 / 小于它的相邻一档（`b3d1ada` 修正：此前误以 100% 为基准会跳档），若 fit 比例超出所有档位则保持 Fit；`Scale` 模式在档位间步进并钳制；「100%」进入 `Scale(1.0)`，「适应」回到 Fit。缩放后的图片按 `width × scale`、`height × scale` 在可横向 / 纵向滚动的 420px 舞台里以 `ObjectFit::Fill` 显示，Fit 模式用 `ObjectFit::Contain`。缩放切换在 `motion_enabled` 时播 150ms `DURATION_FAST` `ease_out` 透明度过渡（`reduce_motion` 直切）。
+  - 交互状态放在 GPUI 全局 `ArtifactsPreviewState`（按 `relative_path` 区分）：换文件时重置为 Fit、清空滚动偏移，并推进 `zoom_generation` 重播淡入；`pages.rs` 把 `motion_enabled` 传入 `render_preview`，产物列表说明补充表格 / 大纲 / HTML 源码 / 图片缩放。
+- **边界**：CSV / TSV 与 Markdown / HTML 同样先受 256 KiB 文本读取上限约束（超出只预览前缀）；表格最多展示 200 数据行 / 40 列，超出如实标注不提供展开；Markdown 大纲只含 ATX 标题，不含 Setext 标题或文档内标题跳转以外的大纲操作；HTML 只作源码展示，没有网页渲染、脚本执行或资源加载；图片缩放只在 25%–400% 的 9 个有限档位之间切换（Fit 与 100% 除外），不持久化缩放、不提供拖拽平移 / 旋转 / 编辑；仍不支持 PDF / Office / 视频预览。
+- **测试**：`shell/artifacts_preview.rs`（M39 新增）`csv_parsing_handles_quotes_ragged_rows_and_empty_input`、`csv_table_caps_rows_and_reports_truncation`、`csv_table_caps_columns_before_padding`、`markdown_headings_skip_fences_and_clean_inline_markup`、`markdown_sections_include_intro_only_when_non_empty`、`zoom_levels_are_finite_and_clamped`、`fit_baseline_steps_from_displayed_fit_scale`、`html_source_is_sanitized_for_inert_display`、`image_dimensions_are_read_from_real_headers`、`webp_dimensions_and_malformed_headers_are_handled`。
+
 ### 7.3 仍未落地的差距（最终状态）
 
 | 项 | 现状 |
@@ -613,10 +704,10 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 菜单内滑行填充 / 勾选 pop | 未做 |
 | 长按发送菜单 / 独立「选择项目」菜单 | 未做（发送键长按 450ms「立即发送 / 排队」与独立项目菜单未接） |
 | Bot 独立运行时 / 定时触发 | 未接；Bot 页可绑定 Agent 预设与开场提示词并启动会话，侧栏 Bot 分组仍只增删名称；定时触发由定时任务页承担 |
-| 定时任务时区 / 补跑 / 后台常驻 | 每日与一次性时间都按 UTC 解释；调度器只在应用运行时每 30 秒检查一次，没有后台常驻；错过的间隔只在下一个 tick 补跑一次；到期任务会新开并激活一个会话 |
+| 定时任务时区 / 补跑 / 后台常驻 | M38（`1986fd5`）起每日计划支持固定 `timezone_offset_minutes`（-840..=840，缺省 UTC；界面留空写入本机当前偏移，也接受 `UTC` / `UTC+08:00`），**固定偏移不跟随夏令时**；一次性时间仍按 UTC 解释，间隔任务不受时区影响；错过 **≥ 2 次**才记为 `CatchUp`（补跑），每次 tick 只补跑一次，成功以当前时间作为 `last_run_ms` 重算下次运行，失败保留补跑触发下一 tick 重试，错过 1 次仍记为定时触发；调度器只在应用运行时每 30 秒检查一次，没有后台常驻，应用关闭期间不会执行 |
 | 定时任务暂停 / 一次性 / 运行历史 | M31（`f8b1de3`）已接入：`paused` 与 `enabled` 独立（暂停不到期、不显示下次运行）；`At { at_ms }` 成功一次后自动停用并显示「已完成」，启动失败保持启用等下一 tick 重试；`RoutineRun` 历史只记录调度层的启动结果（成功 / 失败、时间、可选会话 id、截断到 500 字符的错误），不跟踪回合内容 / 输出 / token；每任务最多 20 条，任务行只显示最近 5 条 |
 | 审批卡片风险分级 / diff 着色 | M30（`b2a308c`）已接入：3 级风险（安全 / 需注意 / 高风险）与 18 条命令文本规则，「高风险 / 需注意」中文徽标 + 逐条规则标签；路径折叠为「文件名 + 缩短目录」标签；diff 整行着色（新增绿 / 删除红 / hunk 主色 / 文件头与元信息弱化）并显示 `+n` / `−n`；仍未做：风险分级只是命令文本启发式，不是沙箱 / 权限判定，也不拦截执行，未识别命令按安全处理；diff 没有行内字符级高亮，单份 diff 最多渲染 28 行内容（另加文件头）后折叠；文件标签点击不打开文件；审批选项 / 作用域 / 队列行为不变 |
-| 产物打开 / 预览 | M18 起可点击预览文本 / Markdown / 代码（256 KiB 上限，超出截断）与 `png` / `jpg` / `webp` / `gif` 图片（8 MiB 上限，校验文件头）；二进制 / 超大图片 / 读取失败给出说明；不支持编辑、PDF / Office / 视频预览，仍是活动工作区最近文件列表（最多 50 条）而非 Kettu 产物存储 |
+| 产物打开 / 预览 | M18 起可点击预览文本 / Markdown / 代码（256 KiB 上限，超出截断）与 `png` / `jpg` / `webp` / `gif` 图片（8 MiB 上限，校验文件头）；M39（`7d6fb68`）扩展：CSV / TSV 解析成表格（**最多 200 数据行、40 列**，超出如实标注，列在补齐前先截断；引号、双写引号、引号内换行、CRLF 与 BOM 支持，空单元格补齐）；Markdown 从真实 ATX 标题生成可点击大纲（跳过围栏代码块，**Setext 标题不入大纲**，文档区最高 540px）；图片支持 Fit / 100% / 0.25–4.0 共 9 个有限档位（Fit 基准取真实舞台几何，读 PNG / JPEG / GIF / WebP 头取尺寸，无尺寸时仅 Fit，切换淡入受 `reduce_motion` 控制）；`.html` / `.htm` 以移除控制字符后的**惰性源码**显示（不改写标签、不执行脚本、不加载资源）；仍受 256 KiB 文本前缀限制，不支持编辑、PDF / Office / 视频预览，仍是活动工作区最近文件列表（最多 50 条）而非 Kettu 产物存储 |
 | 会话分叉 | 复制本地数据库历史（历史最多取最近 500 条，实时块另加锚点后的实时消息；保留正文 / 思考 / 工具卡 / 内联 diff / 用量），不继承 Agent 侧会话 id，不是 Agent 原生会话分叉；未落库的实时块提示「尚未保存」；草稿会话需先发消息 |
 | 交接给另一个 Agent | 只带最近 24 条用户 / 助手正文（单条 ≤ 4,000 字符，不含工具卡与思考），在新会话里作为首条提示词发送；当前 Agent 在菜单中禁用；没有活动工作区或对话为空时不可用 |
 | 新 Worktree 会话 | 要求当前工作区是 Git 仓库且引擎可用；分支 `melody/wt-<n>`、目录 `<仓库名>-worktree-<n>`；创建后注册为新工作区并开草稿会话；没有 Worktree 删除 / 清理界面 |
@@ -626,9 +717,12 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 | 外部 Agent 会话导入 | 右侧面板扫描本机 26 个解析器的历史（单次最多 200 个文件、每条最多 2,000 条消息），单选导入到当前活动工作区并按源文件路径去重；没有消息预览 / 编辑、多选或批量导入，不能重复导入或增量同步，也不写回源 Agent |
 | 运行中插话 / 原生分叉 | 引擎与 ACP 层 + 工作台入口（M25）均已接入：主顶栏「原生分叉」按钮、排队卡片「立即引导」；仍未做：原生分叉成功后不自动打开新分叉会话、分叉入口固定不带 `external_path` / `seed` / `auto_seed`、Composer 无独立运行中插话按钮、带附件的排队消息不能「立即引导」、同会话一次只允许一条在途插话；分叉只在会话空闲时允许，运行中插话是否真正投递给模型取决于 Agent 是否支持并发 prompt（不支持时由引擎排队） |
 | 两栏分屏 | M28（`40c12e6`）已接入主顶栏 `wb-header-split` 开关、紧凑次窗格 `wb-header-split-close` 关闭与 6px 分隔条拖拽；只支持主窗格 + 紧凑次窗格两栏，不支持 3 栏以上或嵌套分屏；分屏开关与比例（默认 `0.5`，范围 `0.25..=0.75`，容器够宽时两栏各 ≥ 240px）只保存在内存中，不写配置、重启不保留，拖拽无动画；紧凑次窗格从空会话开始、隐藏侧栏、不写回持久化的选中工作区 / 会话、不接管全局引擎命令与窗口焦点，关闭分屏即释放次窗格及其引擎 / 终端；切到非工作台路由时保留分屏状态；没有快捷键或命令面板入口 |
-| 用量套餐额度 / 跨设备汇总 | 不展示；仅本地 `token_usage` 表（UTC 日桶）；侧栏徽标只显示累计 token 总量 |
+| 用量套餐额度 / 跨设备汇总 / 月度预算 | 不展示厂商套餐额度、余额或跨设备汇总；仅本地 `token_usage` 表（UTC 日桶 / UTC 自然月）；侧栏徽标只显示累计 token 总量。M34（`b8790e0`）起用量页展示最近 7 天逐日堆叠柱状图（输入 / 输出 / 缓存，缺失日期补零仍占真实 UTC 日期）与可配置的本机月度预算进度环（`config.json` 的 `usage.monthly_token_budget`，1 ~ 1 万亿 token，非正数视为未设置）；预算只是本机可视化上限，**不拦截请求、不做告警弹窗**，也不代表任何厂商配额 |
 | 队列持久化 / 长按「立即发送 / 排队」 | 队列按会话保存在内存中，重启不保留；无长按菜单 |
-| 侧栏会话行 Undo / 退出淡出 / 拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲已做 |
+| 侧栏会话行菜单 / 删除撤销 / 退出动画 | M37（`ec87804`）已做：悬停省略号 `wb-session-more-<id>` 与右键菜单共用「重命名 / 删除」（无 pin / fork / archive 假入口）；重命名行内回车提交并写库（空白标题不覆盖）；删除先进 **6 秒内存撤销窗口**，行 150ms 淡出左移 12px + 180ms 收高（`reduce_motion` 立即移除），窗口内对选择 / Pickup / 总览看板隐藏，撤销条合并多条删除并提供「撤销 / 立即删除」，撤销恢复重播 180ms 入场并归零运行态；删除与撤销都会取消拥有该会话的活动工作流；撤销只恢复 SQLite 会话与历史（Agent 进程已关闭），草稿删除不可撤销，到期 / 立即删除 / 应用退出才真正删库 |
+| 侧栏会话行拖拽排序 / 定位到会话 | 未做（项目 / 会话列表复用原工作台树）；导航项定位脉冲与 M37 的会话行退出 / 入场动画已做 |
+| 右栏上下文面板（产物 / 看板 / 终端） | M35（`9b92a95`）已接入：`文件 / 代码 / Git / 产物 / 看板 / 终端` 六分页；产物分页按当前工作区后台扫描最近 50 条文件（点击切到代码页打开，不做产物页预览）；看板分页直接用内存工作区树 + 实时状态（排除委托子会话、最多 20 条、点击快速切换，无筛选 / 搜索 / 手动刷新）；终端分页列出已有终端、切换激活并展开底部抽屉、新建终端，重命名 / 关闭单个终端仍沿用底部抽屉；三个分页只作用于当前活动工作区 |
+| Agent 预设目录 | M36（`85d67a9`）已对齐 Kettu 目录里 50 个内置 harness 中有明确 ACP 启动命令 / 包的条目，内置共 **55 个**（27 旧 + 28 新）；其余没有明确 ACP 入口的 harness 不编造；预设只给默认启动方式，不捆绑安装也不保证本机已安装 / 可握手；可被同 id 自定义 Agent 覆写 |
 | onboarding 入场（A5/A6）/ 连接状态点 / 状态文字微光 | 未做；循环类按空闲 CPU 0.0% 约束不做，仅保留有限脉冲原语 |
 | 多机 / 多插件更新聚合、详情弹层、撤销 | 未做（更新卡只反映应用自身更新器状态） |
 | 侧栏导航顺序 / 显隐自定义 | 未做；用量行已显示累计 token 徽标（万 / 亿，零用量隐藏） |
@@ -636,24 +730,32 @@ M1 审计本身是只读调研（产出即本文件），未改产品代码。
 
 ### 7.4 验收说明
 
-- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `b2a308c` 的实际代码（`command_palette.rs`、`settings/mcp_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`settings/workflows_page.rs`、`workbench/approval.rs`、`workbench/import.rs`、`workbench/store.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/split_pane.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`agents-acp/src/history.rs`、`agents-acp/src/parsers/mod.rs`、`melody-engine/src/bin/fake_agent.rs`、`melody-engine/src/engine.rs`、`melody-engine/src/runtime.rs`、`melody-engine/src/types.rs`、`motion.rs`）核对。
+- 本次仅文档改动，未运行构建或测试；所有行为描述均对照 `main` @ `7d6fb68` 的实际代码（`command_palette.rs`、`settings/mcp_page.rs`、`settings/mod.rs`、`settings/settings_view.rs`、`settings/workflows_page.rs`、`workbench/approval.rs`、`workbench/import.rs`、`workbench/store.rs`、`workbench/handoff.rs`、`workbench/chat.rs`、`workbench/context_panel.rs`、`workbench/home_pickup.rs`、`workbench/view.rs`、`workbench/workflow.rs`、`workbench/home.rs`、`workbench/home_composer.rs`、`shell/artifacts_preview.rs`、`shell/split_pane.rs`、`shell/sidebar.rs`、`shell/pages.rs`、`shell/mod.rs`、`shell/routines_scheduler.rs`、`melody-core/src/config.rs`、`melody-core/src/routines.rs`、`agents-acp/src/client.rs`、`agents-acp/src/history.rs`、`agents-acp/src/parsers/mod.rs`、`agents-acp/src/registry/mod.rs`、`melody-engine/src/bin/fake_agent.rs`、`melody-engine/src/engine.rs`、`melody-engine/src/runtime.rs`、`melody-engine/src/types.rs`、`motion.rs`）核对。
 - 已合入代码自带的测试覆盖：
   - `workbench/workflow.rs`：`start_sends_first_step_and_advances_on_turn_finished`、`approval_gate_pauses_and_continue_resumes`、`approval_gate_on_last_step_completes_after_continue`、`cancel_marks_current_step_cancelled_and_reports_running_turn`、`fail_marks_current_step_failed_and_is_sticky`、`empty_workflow_does_not_start`、`agent_preset_is_carried_into_send_action`（M32 新增 `blueprint_render_tests`：`unique_agent_presets_keep_first_seen_order`、`blueprint_renders_vertical_nodes_with_gate_between_steps`、`blueprint_progress_tracks_running_gate_and_done_states`，见 §7.2.27）；
   - `workbench/approval.rs`（M30 新增）：`safe_commands_are_not_flagged`、`destructive_commands_are_classified_with_chinese_labels`、`risky_commands_are_flagged_without_escalating`、`git_global_options_and_assignments_are_unwrapped`、`git_clean_exclude_patterns_and_dry_run_are_safe`、`flags_are_ordered_from_high_to_low_severity`、`large_file_single_line_edit_reports_one_change`、`oversized_middle_keeps_unchanged_lines_as_context`、`parse_diff_cached_matches_direct_parse`、`compound_commands_collect_every_flag`、`path_chips_shorten_directories_and_deduplicate`、`parse_unified_diff_recognises_headers_hunks_and_counts`、`diff_from_texts_marks_context_removed_and_added_lines`、`diff_from_texts_handles_new_and_deleted_files`；
   - `workbench/view.rs`：`workflow_launch_card_starts_and_advances_through_approval_gate`、`workflow_stop_cancels_and_engine_error_marks_failed`、`full_access_modes_are_alert_and_skipped_by_shift_tab`、`home_leaving_transition_holds_home_then_switches_to_chat`、`header_exposes_harness_toggle_and_refresh`、`harness_button_opens_right_panel_and_composer_drops_agent_picker`、`harness_panel_opens_without_workspace`、`launch_session_with_agent_and_prompt_sets_preset_and_sends`、`launch_with_draft_in_bottom_composer_reports_sent_and_records_run`、`home_greeting_and_mode_toggle`、`home_first_prompt_is_cleared_and_sent_through_send_prompt`、`send_prompt_while_running_enqueues_instead_of_dropping`、`home_renders_with_motion_enabled_and_active_window`、`queued_prompt_dispatches_on_status_idle_and_pauses_on_error`、`home_hides_session_header_and_terminal_drawer_until_messages_exist`、`home_pickup_lists_real_sessions_and_folds_to_zero`、`home_drop_overlay_appears_on_drag_and_attaches_dropped_files`、`queued_prompt_card_renders_above_composer_and_removes`（M30 新增：`approval_card_shows_risk_badge_chips_and_diff`，见 §7.2.25）；
   - `workbench/home.rs`：`greeting_period_matches_kettu_hours`、`greeting_moment_prefers_first_back_and_special_days`、`greeting_lines_keep_the_melody_name`、`pick_line_never_repeats_the_last_line`、`greeting_line_is_stable_within_a_moment_and_rotates_across_them`、`leaving_transition_is_finite_and_reduce_motion_gated`、`workflow_selection_reports_only_real_changes`、`utc_offset_parses_date_output`、入场代次、档位切换、Pickup 折叠与 `reduce_motion`、焦点脉冲与选项形态代次；
+  - `shell/pages.rs`（M34 新增）：`daily_buckets_map_to_seven_real_dates_with_zero_gaps`、`map_daily_buckets_ignores_unknown_keys_and_clamps_days`、`month_start_and_month_to_date_follow_utc_month`、`budget_percent_ring_and_levels_are_honest`、`budget_summary_text_reports_used_remaining_and_overrun`、`monthly_budget_input_parses_and_rejects_garbage`、`short_day_label_strips_year_prefix_only_for_date_keys`（见 §7.2.28）；
   - `shell/pages.rs`：`usage_badge_formats_compact_chinese_units_and_hides_zero`、`artifact_entries_map_sorted_capped_and_filtered`、`scan_workspace_artifacts_lists_real_files_and_skips_build_dirs`、`scan_workspace_artifacts_caps_and_reports_truncation`、`scan_workspace_artifacts_rejects_missing_root`、`scan_workspace_artifacts_rejects_unreadable_root`、`artifact_sizes_and_relative_times_are_readable`、`overview_snapshot_is_plain_data`、`token_totals_sum_all_categories`、`usage_snapshot_reads_real_rows_and_windows`、`unknown_group_keys_get_honest_labels`、`empty_table_maps_to_empty_snapshot`、`top_entries_are_capped_and_sorted_by_tokens`、`tokens_are_formatted_compactly`（M31 新增：`routine_state_and_run_labels_are_honest`，见 §7.2.26）；
-  - `shell/routines_scheduler.rs`：`plan_tick_forwards_due_routines_and_refreshes_usage_on_cadence`、`one_time_routine_records_success_and_fires_only_once`、`launch_failure_records_error_and_keeps_routine_due_for_retry`、`paused_routine_is_not_launched_and_resume_restores_due`（后三项 M31 新增，见 §7.2.26）；
+  - `shell/routines_scheduler.rs`：`plan_tick_forwards_due_routines_and_refreshes_usage_on_cadence`、`one_time_routine_records_success_and_fires_only_once`、`launch_failure_records_error_and_keeps_routine_due_for_retry`、`paused_routine_is_not_launched_and_resume_restores_due`（后三项 M31 新增，见 §7.2.26；M38 再新增 `scheduled_on_time_run_is_marked_scheduled`、`catch_up_runs_once_per_tick_and_advances_next_run_from_now`、`catch_up_failure_keeps_catch_up_trigger_and_retries_next_tick`，见 §7.2.32）；
+  - `agents-acp/src/registry/mod.rs`（M36 新增）：`builtin_registry_covers_kettu_catalog`、`kettu_harnesses_resolve_grounded_launch_commands`（见 §7.2.30）；
+  - `melody-core/src/routines.rs`（M38 新增）：`daily_schedule_respects_timezone_offset`、`timezone_offset_sanitizes_clamps_and_parses`、`daily_json_is_backwards_compatible_without_timezone`、`missed_occurrences_mark_catch_up_only_after_multiple_misses`、`catch_up_trigger_is_recorded_in_history_and_next_run_follows_now`（见 §7.2.32）；
   - `melody-core/src/routines.rs`：`routines_roundtrip_through_store`、`missing_file_loads_empty_list`、`corrupted_file_loads_empty_list`、`sanitize_trims_clamps_and_drops_invalid`、`sanitize_caps_interval_and_count`、`add_update_toggle_remove`、`next_run_for_every_matches_due_and_uses_created_at_when_never_run`、`next_run_for_daily_rolls_to_next_day`、`due_selection_respects_enabled_interval_and_daily`、`utc_minute_formatting_matches_known_instants`、`parse_daily_time_accepts_and_rejects`、`parse_utc_datetime_accepts_known_instants_and_rejects_bad_input`、`pause_and_resume_are_independent_from_enabled`、`one_time_schedule_is_due_at_timestamp_and_fires_once`、`next_run_preview_stays_consistent_with_is_due_for_all_schedules`、`run_history_is_capped_and_persisted_with_pause_and_once`（`parse_utc_datetime_accepts_known_instants_and_rejects_bad_input` 起后五项 M31 新增；`next_run_for_every_matches_due_and_uses_created_at_when_never_run` 由 `next_run_for_every_uses_last_run_when_recent` 重命名，见 §7.2.26）；
   - `melody-core/src/config.rs`：`sidebar_nav_bots_migrate_agent_presets_backward_compatibly`、`sidebar_nav_bot_starter_prompts_migrate_and_sanitize`、`workflow_settings_default_to_builtin_templates`、`workflow_settings_sanitize_trims_dedupes_and_restores_builtins`、`workflow_settings_upsert_select_remove_and_persist`、`workflow_settings_truncate_overlong_text`；
+  - `melody-core/src/config.rs`（M34 新增）：`usage_settings_budget_sanitizes_and_roundtrips`（见 §7.2.28）；
   - `melody-engine/tests/engine_flow.rs`：`startup_banner_never_reaches_the_chat_or_history`；
   - `settings/workflows_page.rs`：`new_custom_draft_gets_unique_id_and_blank_step`、`validation_reports_honest_errors`、`save_draft_trims_and_sanitizes_through_workflow_settings`、`editing_existing_workflow_keeps_id_and_updates_steps`、`builtins_are_protected_from_delete_and_restorable`、`selection_and_delete_fallback`、`step_editing_respects_limits`、`summaries_mark_selected_and_builtin`；
   - `settings/mod.rs`：`every_entry_has_unique_title_and_key`、`workflows_entry_is_listed_and_searchable`、`no_entry_is_left_as_a_placeholder`；
   - `workbench/handoff.rs`：`fork_session_copies_messages_through_anchor`、`fork_session_live_after_copies_anchor_and_first_live_messages`、`fork_session_live_after_reports_unpersisted_live_block`、`fork_session_live_after_long_session_uses_recent_tail`、`fork_session_reports_missing_anchor_and_empty_source`、`handoff_prompt_keeps_recent_lines_and_truncates_long_text`、`handoff_title_handles_blank`、`next_worktree_target_skips_taken_branches_and_existing_paths`、`is_git_workspace_checks_dot_git`；
   - `workbench/chat.rs`：`history_records_message_ids_and_ordinals`；
+  - `workbench/context_panel.rs`（M35 新增）：`context_tabs_cover_the_unified_panel_kinds`、`artifact_rows_use_real_scan_and_split_folders`、`board_rows_sort_by_activity_merge_live_status_and_mark_active`（见 §7.2.29）；
+  - `workbench/home_pickup.rs`（M37 新增）：`collect_skips_pending_deleted_sessions`（见 §7.2.31）；
+  - `workbench/view.rs`（M35 / M37 新增）：`context_panel_artifacts_board_and_terminal_tabs_work`、`session_rename_persists_in_store_and_ignores_blank`、`delete_session_can_be_undone_before_window_expires`、`delete_session_persists_after_undo_window_expires`、`delete_active_session_is_hidden_from_pickup_and_not_selectable`、`multi_delete_uses_one_undo_banner_and_restores_all`、`ellipsis_press_does_not_select_session`、`undo_delete_of_running_session_resets_runtime_state`、`deleting_session_cancels_owned_workflow_runner`（见 §7.2.29 / §7.2.31）；
   - `workbench/view.rs`：`fork_session_at_message_copies_history_and_opens_new_session`、`fork_session_reports_unpersisted_live_block`、`fork_session_long_session_uses_recent_tail`、`fork_session_reports_error_when_store_unavailable`、`handoff_to_agent_creates_session_with_context_prompt`、`handoff_without_conversation_reports_error`、`new_session_in_new_worktree_rejects_non_git_workspace`、`worktree_result_waits_for_directory_and_clears_on_error`、`new_session_in_new_worktree_creates_worktree_and_session`、`queued_prompt_steer_button_dispatches_and_handles_outcomes`、`native_fork_button_dispatches_and_surfaces_outcome`（M28 新增：`primary_header_exposes_split_toggle_and_invokes_handler`、`primary_split_toggle_handler_can_update_the_same_view`、`compact_workbench_hides_sidebar_and_closes_split`，见 §7.2.24；M30 新增：`approval_card_shows_risk_badge_chips_and_diff`，见 §7.2.25）；
   - `shell/split_pane.rs`（M28 新增）：`toggle_open_close_round_trips`、`ratio_is_clamped_and_non_finite_falls_back`、`drag_maps_pointer_delta_to_ratio_and_clamps`、`extent_clamp_keeps_both_panes_usable`、`drag_requires_begin_and_uses_its_own_start_point`、`drag_origin_survives_until_drag_move_or_end`、`close_clears_drag_origin`、`split_pane_renders_two_panes_with_divider_at_ratio`、`divider_drag_survives_mouse_down_repaint_and_resizes`、`split_pane_clicking_divider_does_not_panic`；
   - `shell/artifacts_preview.rs`：`classification_covers_text_markdown_code_and_images`、`classification_reports_size_caps_per_kind`、`relative_paths_must_stay_inside_the_workspace`、`text_preview_reads_real_content`、`text_preview_truncates_at_cap_on_char_boundary`、`binary_and_unknown_files_are_reported_honestly`、`images_require_matching_signature`、`oversized_images_are_not_read`、`missing_and_unsafe_paths_return_errors`；
+  - `shell/artifacts_preview.rs`（M39 新增）：`csv_parsing_handles_quotes_ragged_rows_and_empty_input`、`csv_table_caps_rows_and_reports_truncation`、`csv_table_caps_columns_before_padding`、`markdown_headings_skip_fences_and_clean_inline_markup`、`markdown_sections_include_intro_only_when_non_empty`、`zoom_levels_are_finite_and_clamped`、`fit_baseline_steps_from_displayed_fit_scale`、`html_source_is_sanitized_for_inert_display`、`image_dimensions_are_read_from_real_headers`、`webp_dimensions_and_malformed_headers_are_handled`（见 §7.2.33）；
   - `shell/pages.rs`（M18 新增）：`session_board_maps_workspaces_statuses_and_order`、`session_board_is_capped_and_status_labels_are_chinese`、`board_session_is_plain_data`；
   - `shell/mod.rs`：`session_board_snapshot_reads_real_db_and_live_statuses`；
   - `melody-core/src/config.rs`（M16 新增）：`workflow_settings_restore_builtin_restores_template`；
