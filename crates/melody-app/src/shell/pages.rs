@@ -1223,7 +1223,11 @@ impl RenderOnce for ArtifactsPage {
                 .gap(px(12.))
                 .child(header)
                 .child(artifacts_preview::render_preview(
-                    preview, &palette, selection, cx,
+                    preview,
+                    &palette,
+                    selection,
+                    self.motion_enabled,
+                    cx,
                 ))
                 .into_any_element();
             return page_frame(
@@ -1289,12 +1293,12 @@ impl RenderOnce for ArtifactsPage {
             };
             let note = if self.data.truncated {
                 format!(
-                    "按修改时间倒序，最多展示 {} 条；工作区文件较多，列表已截断。点击文件可预览文本 / Markdown / 代码与常见图片。",
+                    "按修改时间倒序，最多展示 {} 条；工作区文件较多，列表已截断。点击文件可预览文本 / Markdown（带大纲）/ 代码 / CSV·TSV 表格 / HTML 源码与常见图片（支持缩放）。",
                     ARTIFACTS_MAX_ENTRIES
                 )
             } else {
                 format!(
-                    "按修改时间倒序，最多展示 {} 条。点击文件可预览文本 / Markdown / 代码与常见图片。",
+                    "按修改时间倒序，最多展示 {} 条。点击文件可预览文本 / Markdown（带大纲）/ 代码 / CSV·TSV 表格 / HTML 源码与常见图片（支持缩放）。",
                     ARTIFACTS_MAX_ENTRIES
                 )
             };
