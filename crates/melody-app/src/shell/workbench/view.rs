@@ -400,6 +400,10 @@ pub(crate) struct WorkbenchView {
     split_close: Option<SplitToggleHandler>,
     /// 对话流里刚选中的消息文本，等待用户点「引用到输入框」。
     pending_quote_selection: Option<PendingQuoteSelection>,
+    /// 消息块左键按下时记录的位置与角色，供对话流容器确认起点。
+    selection_press: Option<SelectionPress>,
+    /// 对话流里进行中的左键拖动：用于推断选区来源角色与是否跨角色。
+    selection_drag: Option<SelectionDrag>,
     /// 待发送的引用芯片（会话 id, 芯片）；发送成功后清空。
     composer_quote: Option<(String, QuoteChip)>,
     /// 「打开外部链接？」确认框状态：确认前链接不会打开。
@@ -414,6 +418,63 @@ struct PendingQuoteSelection {
     session_id: String,
     role: MessageRole,
     text: String,
+}
+
+/// 消息块上按下左键时记录的位置与角色；对话流容器在同一个按下事件里
+/// 确认位置一致后收成 [`SelectionDrag`]。
+#[derive(Clone)]
+struct SelectionPress {
+    session_id: String,
+    role: MessageRole,
+    position: Point<Pixels>,
+}
+
+/// 一次在对话流里的左键拖动：按起始与经过的消息块推出来源角色。
+struct SelectionDrag {
+    session_id: String,
+    /// 起始块（或从空白处起拖后进入的第一个消息块）的角色。
+    first_role: Option<MessageRole>,
+    seen_user: bool,
+    seen_assistant: bool,
+}
+
+impl SelectionDrag {
+    fn new(session_id: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            first_role: None,
+            seen_user: false,
+            seen_assistant: false,
+        }
+    }
+
+    fn note_role(&mut self, role: MessageRole) {
+        match role {
+            MessageRole::User => {
+                self.seen_user = true;
+                if self.first_role.is_none() {
+                    self.first_role = Some(MessageRole::User);
+                }
+            }
+            MessageRole::Assistant => {
+                self.seen_assistant = true;
+                if self.first_role.is_none() {
+                    self.first_role = Some(MessageRole::Assistant);
+                }
+            }
+            MessageRole::Conversation => {}
+        }
+    }
+
+    /// 选区同时跨用户与助手时标为中性「对话」，否则取唯一角色。
+    fn resolved_role(&self) -> MessageRole {
+        match (self.seen_user, self.seen_assistant) {
+            (true, true) => MessageRole::Conversation,
+            (true, false) => MessageRole::User,
+            (false, true) => MessageRole::Assistant,
+            (false, false) => self.first_role.unwrap_or(MessageRole::Conversation),
+        }
+    }
 }
 
 /// 撤销窗口内待删除的会话快照（行已隐藏，库里暂留）。
@@ -666,6 +727,19 @@ impl WorkbenchView {
                 cx.notify();
                 cx.stop_propagation();
                 return;
+            }
+            // 焦点在消息 TextView 或其他控件上时也保证 Esc 能清掉引用芯片；
+            // 输入框里的命令浮层开着时让 `handle_composer_key` 先关浮层。
+            if !(self.slash_open || self.mention_open) {
+                let session = self.active_session.clone();
+                if session
+                    .as_deref()
+                    .is_some_and(|session| self.clear_composer_quote(session))
+                {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
             }
             if self.find_open {
                 self.close_find(window, cx);
@@ -1293,6 +1367,8 @@ impl WorkbenchView {
             split_toggle: None,
             split_close: None,
             pending_quote_selection: None,
+            selection_press: None,
+            selection_drag: None,
             composer_quote: None,
             link_confirm: None,
             link_clicks: Arc::new(Mutex::new(Vec::new())),
@@ -1592,6 +1668,8 @@ impl WorkbenchView {
         }
         self.reset_find_state(cx);
         self.pending_quote_selection = None;
+        self.selection_press = None;
+        self.selection_drag = None;
         self.link_confirm = None;
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session_id.to_string());
@@ -3169,7 +3247,48 @@ impl WorkbenchView {
         }
     }
 
-    /// 把暂存的选区收成 Composer 引用芯片，并清掉窗口选区。
+    /// 把焦点还给当前会话的 Composer 输入框（引用 / 移除引用后可直接打字）。
+    fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.composer_state(cx);
+        let focus = composer.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.composer_focused = true;
+    }
+
+    /// 对话流容器收到左键按下：如果同一位置刚有消息块记录起点，就把它收进
+    /// 本次拖动；否则视为从空白处开始，起点角色等进入第一个消息块再补。
+    fn begin_selection_drag(&mut self, session_id: &str, position: Point<Pixels>) {
+        let matched = self
+            .selection_press
+            .take()
+            .filter(|press| press.session_id == session_id && press.position == position);
+        let mut drag = SelectionDrag::new(session_id);
+        if let Some(press) = matched {
+            drag.note_role(press.role);
+        }
+        self.selection_drag = Some(drag);
+    }
+
+    /// 拖动经过消息块时记录其角色（跨角色选区最终标为中性「对话」）。
+    fn note_selection_role(&mut self, session_id: &str, role: MessageRole) {
+        if let Some(drag) = self.selection_drag.as_mut() {
+            if drag.session_id == session_id {
+                drag.note_role(role);
+            }
+        }
+    }
+
+    /// 松开左键后结束本次拖动并返回选区来源角色；没有起点信息时中性标注。
+    fn finish_selection_drag(&mut self, session_id: &str) -> MessageRole {
+        self.selection_press = None;
+        self.selection_drag
+            .take()
+            .filter(|drag| drag.session_id == session_id)
+            .map(|drag| drag.resolved_role())
+            .unwrap_or(MessageRole::Conversation)
+    }
+
+    /// 把暂存的选区收成 Composer 引用芯片，清掉窗口选区并把焦点还给 Composer。
     fn quote_pending_selection(
         &mut self,
         session_id: &str,
@@ -3187,6 +3306,7 @@ impl WorkbenchView {
         };
         self.composer_quote = Some((session_id.to_string(), chip));
         TextSelection::clear(window, cx);
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -5296,17 +5416,6 @@ impl WorkbenchView {
             .py(px(7.))
             .text_size(px(12.))
             .text_color(if openable { foreground } else { danger })
-            .on_hover(move |hovered, _, cx| {
-                let hovered = *hovered;
-                let _ = weak_url.update(cx, |view, cx| {
-                    if let Some(state) = view.link_confirm.as_mut() {
-                        if state.hover_full() != hovered {
-                            state.set_hover_full(hovered);
-                            cx.notify();
-                        }
-                    }
-                });
-            })
             .child(display);
         let hover_block = hover_full.then(|| {
             let mut broken = String::with_capacity(raw.len() + 16);
@@ -5332,6 +5441,26 @@ impl WorkbenchView {
                 "wb-link-confirm-full",
             )
         });
+        // 悬停绑定在包含完整地址块的容器上：指针从截断行移到完整块时仍算
+        // 悬停，完整块不会因行 hover 结束而闪退。
+        let url_area = v_flex()
+            .id("wb-link-confirm-url-area")
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .on_hover(move |hovered, _, cx| {
+                let hovered = *hovered;
+                let _ = weak_url.update(cx, |view, cx| {
+                    if let Some(state) = view.link_confirm.as_mut() {
+                        if state.hover_full() != hovered {
+                            state.set_hover_full(hovered);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .child(url_row)
+            .when_some(hover_block, |this, block| this.child(block));
         let weak_copy = weak.clone();
         let copy_raw = raw.clone();
         let copy = probe(
@@ -5401,10 +5530,7 @@ impl WorkbenchView {
                     .text_color(foreground)
                     .child("打开外部链接？"),
             )
-            .child(url_row);
-        if let Some(hover_block) = hover_block {
-            card = card.child(hover_block);
-        }
+            .child(url_area);
         if !openable {
             card = card.child(
                 div()
@@ -5979,8 +6105,10 @@ impl WorkbenchView {
             )
             .into_any_element()
         });
-        let weak_clear = weak.clone();
-        let session_clear = session_id.to_string();
+        let weak_down = weak.clone();
+        let session_down = session_id.to_string();
+        let weak_up = weak.clone();
+        let session_up = session_id.to_string();
 
         // 双层结构：外层是硬边界（固定剩余高度、裁切一切溢出、挂滚动条），
         // 内层才是滚动流。`relative` + 外层 `overflow_hidden`/`min_h_0` 是硬
@@ -6014,23 +6142,34 @@ impl WorkbenchView {
             .gap(px(10.))
             .overflow_y_scroll()
             .track_scroll(&scroll)
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                let session = session_down.clone();
+                let position = event.position;
+                let _ = weak_down.update(cx, |view, _| {
+                    view.begin_selection_drag(&session, position);
+                });
+            })
             .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                let weak = weak_clear.clone();
-                let session = session_clear.clone();
+                let weak = weak_up.clone();
+                let session = session_up.clone();
                 window.defer(cx, move |window, cx| {
                     let selected = TextSelection::selected_text(window, cx);
-                    if !selected.trim().is_empty() {
-                        return;
-                    }
+                    let selected = selected.trim().to_string();
                     let _ = weak.update(cx, |view, cx| {
-                        if view
-                            .pending_quote_selection
-                            .as_ref()
-                            .is_some_and(|pending| pending.session_id == session)
-                        {
-                            view.clear_pending_quote_selection(&session);
-                            cx.notify();
+                        let role = view.finish_selection_drag(&session);
+                        if selected.is_empty() {
+                            if view
+                                .pending_quote_selection
+                                .as_ref()
+                                .is_some_and(|pending| pending.session_id == session)
+                            {
+                                view.clear_pending_quote_selection(&session);
+                                cx.notify();
+                            }
+                            return;
                         }
+                        view.set_pending_quote_selection(&session, role, &selected);
+                        cx.notify();
                     });
                 });
             })
@@ -7044,10 +7183,11 @@ impl WorkbenchView {
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 let session = session.clone();
                                 let _ = weak_remove.update(cx, |view, cx| {
                                     if view.clear_composer_quote(&session) {
+                                        view.focus_composer(window, cx);
                                         cx.notify();
                                     }
                                 });
@@ -7989,11 +8129,22 @@ fn render_block(
                             .w_full()
                             .style(markdown_style)
                             .selectable(true)
-                            .on_link_click(move |url, _, _, cx| {
-                                let url = url.to_string();
-                                if let Ok(mut queue) = clicks.lock() {
-                                    queue.push((session.clone(), url));
+                            .on_link_click(move |url, event, _, cx| {
+                                let primary = match event {
+                                    ClickEvent::Mouse(click) => {
+                                        click.up.button == MouseButton::Left
+                                    }
+                                    ClickEvent::Keyboard(_) => true,
+                                    ClickEvent::Touch(click) => !click.long_press,
+                                };
+                                if !primary {
+                                    return;
                                 }
+                                let url = url.to_string();
+                                let mut queue = clicks
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                queue.push((session.clone(), url));
                                 cx.refresh_windows();
                             }),
                         ),
@@ -8037,7 +8188,7 @@ fn render_block(
                     move || format!("wb-fork-{index}"),
                 )),
             );
-            column.into_any_element()
+            probe_dynamic(column, move || format!("wb-assistant-block-{index}")).into_any_element()
         }
         Block::Tool { view, expanded } => {
             let status_color = match view.status.as_str() {
@@ -8220,43 +8371,51 @@ fn render_block(
         _ => None,
     };
     match role {
-        Some(role) => with_selection_capture(element, weak, session_id, index, role),
+        Some(role) => with_selection_role(element, weak, session_id, index, role),
         None => element,
     }
 }
 
-/// 给消息块挂上鼠标松开捕获：下一帧读取窗口级选区，暂存为待引用文本。
+/// 给消息块挂上左键按下 / 拖动追踪：记录起点与经过的角色，供对话流容器在
+/// 松开时确定选区来源（起点优先；同时跨用户与助手时标为中性「对话」）。
 ///
-/// `window.defer` 让回调在本次鼠标派发结束后运行，确保 TextView / SelectableText
-/// 已经写完选区快照；空选区（普通点击、打开链接）不覆盖已有暂存。
-fn with_selection_capture(
+/// 真正的选区文本在对话流容器的 `on_mouse_up` 里统一读取，因此松开在消息
+/// 之间的空隙或容器任意位置也能生成待引用条。
+fn with_selection_role(
     element: AnyElement,
     weak: &WeakEntity<WorkbenchView>,
     session_id: &str,
     index: usize,
     role: MessageRole,
 ) -> AnyElement {
-    let weak = weak.clone();
-    let session = session_id.to_string();
+    let weak_down = weak.clone();
+    let weak_move = weak.clone();
+    let session_down = session_id.to_string();
+    let session_move = session_id.to_string();
     div()
         .id(SharedString::from(format!(
             "wb-select-{}-{session_id}-{index}",
             weak.entity_id().as_u64()
         )))
         .w_full()
-        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-            let weak = weak.clone();
-            let session = session.clone();
-            window.defer(cx, move |window, cx| {
-                let text = TextSelection::selected_text(window, cx);
-                let text = text.trim().to_string();
-                if text.is_empty() {
-                    return;
-                }
-                let _ = weak.update(cx, |view, cx| {
-                    view.set_pending_quote_selection(&session, role, &text);
-                    cx.notify();
+        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+            let session = session_down.clone();
+            let position = event.position;
+            let _ = weak_down.update(cx, |view, _| {
+                view.selection_press = Some(SelectionPress {
+                    session_id: session,
+                    role,
+                    position,
                 });
+            });
+        })
+        .on_mouse_move(move |event, _, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let session = session_move.clone();
+            let _ = weak_move.update(cx, |view, _| {
+                view.note_selection_role(&session, role);
             });
         })
         .child(element)
@@ -9857,6 +10016,37 @@ mod tests {
     }
 
     #[test]
+    fn selection_drag_role_follows_anchor_and_marks_mixed_as_conversation() {
+        use super::selection_quote::MessageRole;
+        use super::SelectionDrag;
+
+        let mut drag = SelectionDrag::new("s1");
+        drag.note_role(MessageRole::Assistant);
+        assert_eq!(drag.resolved_role(), MessageRole::Assistant, "起点即助手");
+        drag.note_role(MessageRole::Assistant);
+        assert_eq!(drag.resolved_role(), MessageRole::Assistant);
+        drag.note_role(MessageRole::User);
+        assert_eq!(
+            drag.resolved_role(),
+            MessageRole::Conversation,
+            "跨用户与助手的选区标为中性「对话」"
+        );
+
+        let mut from_gap = SelectionDrag::new("s1");
+        assert_eq!(
+            from_gap.resolved_role(),
+            MessageRole::Conversation,
+            "没有起点消息信息时中性标注"
+        );
+        from_gap.note_role(MessageRole::User);
+        assert_eq!(
+            from_gap.resolved_role(),
+            MessageRole::User,
+            "从空白处起拖取进入的第一个消息块角色"
+        );
+    }
+
+    #[test]
     fn slash_trigger_only_fires_for_command_position() {
         assert_eq!(slash_trigger("/rev"), Some(("rev".to_string(), 0)));
         assert_eq!(slash_trigger("请跑 /rev"), Some(("rev".to_string(), 7)));
@@ -9921,9 +10111,10 @@ mod layout_tests {
     use crate::shell::workbench::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
     use crate::terminal_surface::TerminalPane;
     use agents_db::{Message, MessageRepo, MessageRole, Session, SessionStatus, Workspace};
+    use gpui_kit::component::Root;
     use gpui_kit::{
-        point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, ScrollDelta,
-        ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
+        point, px, size, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Pixels,
+        ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
     };
     use melody_core::routines::{Routine, RoutineList, RoutineSchedule};
     use melody_core::{AppConfig, ConfigStore, CustomAgentConfig};
@@ -15495,14 +15686,200 @@ mod layout_tests {
             cx.debug_bounds("wb-composer-quote").is_some(),
             "Composer 输入框上方应显示可移除的引用芯片"
         );
+        let composer_focus = view.read_with(cx, |view, cx| {
+            view.composer_state(cx).read(cx).focus_handle(cx)
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(composer_focus),
+            "引用后焦点应回到 Composer 输入框"
+        );
 
-        let cleared = view.update(cx, |view, cx| view.handle_composer_key("escape", cx));
-        assert!(cleared, "Esc 应清除引用芯片");
+        // 真实按键派发（不是直接调 handle_composer_key）：焦点在输入框时 Esc 清芯片。
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.composer_quote.is_none()),
+            "真实 Esc 应清除引用芯片"
+        );
+        assert!(cx.debug_bounds("wb-composer-quote").is_none());
+
+        // 芯片上的 × 同样能移除芯片并把焦点还给输入框。
+        view.update(cx, |view, cx| {
+            view.composer_quote = Some((
+                session_id.clone(),
+                super::selection_quote::QuoteChip::new("助手原话", QuoteRole::Assistant)
+                    .expect("芯片"),
+            ));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let remove = cx
+            .debug_bounds("wb-composer-quote-remove")
+            .expect("引用芯片应带移除按钮");
+        cx.simulate_click(remove.center(), Modifiers::default());
+        cx.run_until_parked();
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
         assert!(view.read_with(cx, |view, _| view.composer_quote.is_none()));
         assert!(cx.debug_bounds("wb-composer-quote").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn rendered_selection_quotes_from_anchor_and_focuses_composer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut config = AppConfig::default();
+        config.appearance.reduce_motion = true;
+        let app_state =
+            cx.update(|cx| cx.new(|_| AppState::new(blocked_config_store(dir.path()), config)));
+        let slot: Rc<RefCell<Option<Entity<WorkbenchView>>>> = Rc::new(RefCell::new(None));
+        let build_slot = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| WorkbenchView::new(app_state, None, window, cx));
+            *build_slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow().clone().expect("工作台实体已创建");
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("selection-workspace");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("selection", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "选区测试");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: "这是一段可以被鼠标拖选的助手回复正文，用来验证真实选区引用。".to_string(),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+            message_id: None,
+        }));
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let block = cx.debug_bounds("wb-assistant-block-0").expect("助手消息块");
+        let start = point(block.left() + px(8.), block.top() + px(10.));
+        let inside_end = point(block.left() + px(260.), block.top() + px(10.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(inside_end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(inside_end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let pending = view
+            .read_with(cx, |view, _| {
+                view.pending_quote_selection
+                    .as_ref()
+                    .map(|pending| (pending.role, pending.text.clone()))
+            })
+            .expect("真实拖选后应出现待引用选区");
+        assert_eq!(pending.0, QuoteRole::Assistant, "起点在助手消息块");
+        assert!(
+            pending.1.chars().count() > 2,
+            "应读取真实渲染选区文本：{:?}",
+            pending.1
+        );
+
+        let composer_focus = view.read_with(cx, |view, cx| {
+            view.composer_state(cx).read(cx).focus_handle(cx)
+        });
+        let text_focus = cx.update(|window, cx| window.focused(cx));
+        assert_ne!(
+            text_focus,
+            Some(composer_focus.clone()),
+            "选中消息文本后焦点应在消息 TextView 上"
+        );
+        let apply = cx
+            .debug_bounds("wb-quote-selection-apply")
+            .expect("待引用条应有引用按钮");
+        cx.simulate_click(apply.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(composer_focus.clone()),
+            "点引用后焦点应回到 Composer 输入框"
+        );
+        assert!(view.read_with(cx, |view, _| view.composer_quote.is_some()));
+
+        // 焦点在消息 TextView 上时，真实 Esc 也要清掉引用芯片（根捕获兜底）。
+        view.update(cx, |view, cx| {
+            view.composer_quote = Some((
+                session_id.clone(),
+                super::selection_quote::QuoteChip::new("助手原话", QuoteRole::Assistant)
+                    .expect("芯片"),
+            ));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.simulate_click(start, Modifiers::default());
+        cx.run_until_parked();
+        assert_ne!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(composer_focus),
+            "单击消息文本后焦点应在消息 TextView 上"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.composer_quote.is_none()),
+            "焦点在消息 TextView 上时 Esc 也应清除引用芯片"
+        );
+
+        // 从消息文本拖到消息块外的对话流空白处松手：仍应生成待引用条且角色取自起点。
+        let gap_end = point(start.x + px(140.), block.bottom() + px(30.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(gap_end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(gap_end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let pending = view
+            .read_with(cx, |view, _| {
+                view.pending_quote_selection
+                    .as_ref()
+                    .map(|pending| (pending.role, pending.text.clone()))
+            })
+            .expect("在消息块外松手也应保留待引用条");
+        assert_eq!(pending.0, QuoteRole::Assistant, "角色取锚点所在的助手块");
+        assert!(!pending.1.is_empty());
     }
 
     #[gpui_kit::test]

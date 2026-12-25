@@ -15,14 +15,26 @@ pub(super) enum MessageRole {
     User,
     /// 助手回复。
     Assistant,
+    /// 跨用户与助手（或来源不唯一）的选区：中性标注为「对话」。
+    Conversation,
 }
 
 impl MessageRole {
-    /// 界面与提示词里的中文角色名。
+    /// 界面芯片里的中文角色名。
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::User => "用户",
             Self::Assistant => "助手",
+            Self::Conversation => "对话",
+        }
+    }
+
+    /// 引用块开头的来源说明。
+    fn quote_origin(self) -> &'static str {
+        match self {
+            Self::User => "用户消息",
+            Self::Assistant => "助手消息",
+            Self::Conversation => "对话内容",
         }
     }
 }
@@ -68,7 +80,7 @@ pub(super) fn format_quote_block(text: &str, source: MessageRole) -> String {
         return String::new();
     }
     let mut lines = Vec::with_capacity(capped.lines().count() + 1);
-    lines.push(format!("> 引用自{}消息：", source.label()));
+    lines.push(format!("> 引用自{}：", source.quote_origin()));
     for line in capped.split('\n') {
         if line.trim().is_empty() {
             lines.push(">".to_string());
@@ -348,6 +360,11 @@ mod tests {
         assert!(prompt.starts_with(&block));
         assert!(prompt.ends_with("\n\n请解释这段"));
         assert_eq!(format_quote_block("   ", MessageRole::User), "");
+        let mixed = QuoteChip::new("跨消息的一段", MessageRole::Conversation).expect("芯片");
+        assert_eq!(mixed.source().label(), "对话");
+        assert!(mixed
+            .prompt_text("继续")
+            .starts_with("> 引用自对话内容：\n> 跨消息的一段"));
     }
 
     #[test]
