@@ -15,6 +15,7 @@ use melody_engine::{
 };
 
 use super::view::copy_action::{CopyFeedback, CopyOutcome, CopyPhase, CopyTarget};
+use super::view::question_card::{QuestionCard, QuestionDeck};
 use crate::motion::{PresenceTransition, DURATION_STANDARD};
 
 /// 离底超过这个像素距离才显示「跳到最新」按钮，避免轻微滚动就闪烁。
@@ -293,6 +294,8 @@ pub(super) struct ChatState {
     pub blocks: Vec<Block>,
     /// 待审批队列（队首是正在等待的那张卡）。
     pub permissions: VecDeque<PermissionView>,
+    /// 待回答的结构化提问队列（队首是正在等待的那张卡；未回答时跨重绘保留）。
+    pub questions: VecDeque<QuestionDeck>,
     /// 运行状态（侧栏圆点与顶栏共用）。
     pub status: SessionStatus,
     /// 失败原因。
@@ -343,6 +346,7 @@ impl ChatState {
         Self {
             blocks: Vec::new(),
             permissions: VecDeque::new(),
+            questions: VecDeque::new(),
             status: SessionStatus::Idle,
             error: None,
             mode: None,
@@ -495,6 +499,47 @@ impl ChatState {
     pub fn permission_resolved(&mut self, request_id: &RpcId) {
         self.permissions
             .retain(|pending| &pending.request_id != request_id);
+    }
+
+    /// 新到的结构化提问入队（同一请求只保留一张卡；未回答时跨重绘保留）。
+    pub fn question(&mut self, card: QuestionCard) {
+        if self
+            .questions
+            .iter()
+            .any(|deck| deck.card.request_id == card.request_id)
+        {
+            return;
+        }
+        self.questions.push_back(QuestionDeck::new(card));
+    }
+
+    /// 提问已回写或已被清理：移出队列。
+    pub fn question_resolved(&mut self, request_id: &RpcId) {
+        self.questions
+            .retain(|deck| &deck.card.request_id != request_id);
+    }
+
+    /// 队首待回答的提问卡。
+    pub fn question_deck(&self) -> Option<&QuestionDeck> {
+        self.questions.front()
+    }
+
+    /// 队首待回答的提问卡（可变）。
+    pub fn question_deck_mut(&mut self) -> Option<&mut QuestionDeck> {
+        self.questions.front_mut()
+    }
+
+    /// 按请求 id 找到提问卡（可变）。
+    pub fn question_deck_for_mut(&mut self, request_id: &RpcId) -> Option<&mut QuestionDeck> {
+        self.questions
+            .iter_mut()
+            .find(|deck| &deck.card.request_id == request_id)
+    }
+
+    /// 把已提交 / 已拒绝 / 已取消的提问摘要记进聊天流。
+    pub fn record_question_summary(&mut self, summary: String) {
+        self.mark_new_content();
+        self.blocks.push(Block::Notice { text: summary });
     }
 
     /// Agent 上报了新的计划：整体替换（ACP 每次发的都是全量列表）。
