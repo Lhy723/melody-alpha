@@ -1,0 +1,821 @@
+//! 会话导出为 Markdown：真实持久化历史 + 尚未落库的实时块。
+//!
+//! 文件写到用户的 Downloads 目录（不存在时回退到配置根目录下的 `exports/`），
+//! 文件名由标题清洗后拼 UTC 时间戳得到；导出成功 / 失败都通过应用内 Toast
+//! 报告真实路径或错误原因。
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use agents_db::{Message, MessageRole};
+use gpui_kit::component::{
+    notification::{Notification, NotificationType},
+    WindowExt as _,
+};
+use gpui_kit::{App, Window};
+use melody_engine::ToolCallView;
+
+use super::chat::Block;
+use super::handoff;
+use super::store::workbench_db_path;
+
+/// 历史消息分页大小。
+const HISTORY_PAGE: i64 = 500;
+/// 文件名里标题的最大字符数。
+const MAX_FILENAME_CHARS: usize = 48;
+/// 单行摘要（标题 / 工具名）的最大字符数。
+const MAX_LINE_CHARS: usize = 200;
+
+/// 导出文件头部需要的真实会话事实。
+pub(super) struct ExportMeta<'a> {
+    pub title: &'a str,
+    pub agent: &'a str,
+    pub model: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub exported_at_ms: i64,
+}
+
+/// 从 `config_root` 下的工作台数据库读取会话已持久化的消息（按时间正序）。
+///
+/// 数据库文件还不存在时返回空列表；读取失败如实返回错误。
+pub(super) fn load_stored_messages(
+    config_root: &Path,
+    session_id: &str,
+) -> Result<Vec<Message>, String> {
+    let path = workbench_db_path(config_root);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let db =
+        handoff::open_workbench_db(&path).map_err(|error| format!("打开数据库失败：{error}"))?;
+    let repo = agents_db::MessageRepo::new(db);
+    let mut messages = Vec::new();
+    let mut offset = 0i64;
+    loop {
+        let page = repo
+            .list_page(session_id, offset, HISTORY_PAGE)
+            .map_err(|error| format!("读取会话历史失败：{error}"))?;
+        let count = page.len() as i64;
+        messages.extend(page);
+        if count < HISTORY_PAGE {
+            break;
+        }
+        offset += HISTORY_PAGE;
+    }
+    Ok(messages)
+}
+
+/// 当前 Unix 毫秒时间戳。
+pub(super) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 把会话导出为 Markdown 文件，并在成功 / 失败时弹应用内 Toast。
+pub(super) fn export_to_file(
+    config_root: &Path,
+    title: &str,
+    markdown: &str,
+    now_ms: i64,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let filename = export_filename(title, now_ms);
+    let dir = export_dir(config_root);
+    match write_export(&dir, &filename, markdown) {
+        Ok(path) => notify_success(window, cx, &path),
+        Err(error) => notify_error(window, cx, &error),
+    }
+}
+
+/// 导出文件写入的目标目录：优先 `~/Downloads`，不存在时回退到 `<config_root>/exports`。
+pub(super) fn export_dir(config_root: &Path) -> PathBuf {
+    export_dir_for(config_root, agents_acp::transcript::home_dir().as_deref())
+}
+
+/// 与 [`export_dir`] 同逻辑，便于单测注入 `home`。
+pub(super) fn export_dir_for(config_root: &Path, home: Option<&Path>) -> PathBuf {
+    if let Some(downloads) = home
+        .map(|home| home.join("Downloads"))
+        .filter(|path| path.is_dir())
+    {
+        return downloads;
+    }
+    config_root.join("exports")
+}
+
+/// 写入文件；同名文件已存在时顺延 `-2`、`-3` 后缀，不覆盖已有导出。
+pub(super) fn write_export(dir: &Path, filename: &str, content: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("无法创建导出目录 {}：{error}", dir.display()))?;
+    let path = unique_path(dir, filename);
+    std::fs::write(&path, content)
+        .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
+    Ok(path)
+}
+
+fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let first = dir.join(filename);
+    if !first.exists() {
+        return first;
+    }
+    let path = Path::new(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("conversation");
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("md");
+    let mut index = 2u32;
+    loop {
+        let candidate = dir.join(format!("{stem}-{index}.{extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        index = index.saturating_add(1);
+    }
+}
+
+/// 带时间戳的导出文件名：`<清洗后的标题>-<YYYYMMDD-HHMMSS>.md`（UTC）。
+pub(super) fn export_filename(title: &str, now_ms: i64) -> String {
+    format!("{}-{}.md", sanitize_filename(title), timestamp(now_ms))
+}
+
+/// 清洗标题为安全文件名：保留字母数字（含中文）与 `_` / 内部 `.`，
+/// 其余字符折叠为 `-`；去掉首尾分隔符并限制长度；空标题回退 `conversation`。
+pub(super) fn sanitize_filename(title: &str) -> String {
+    let mut cleaned = String::new();
+    let mut pending_separator = false;
+    for ch in title.trim().chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            if pending_separator && !cleaned.is_empty() {
+                cleaned.push('-');
+            }
+            pending_separator = false;
+            cleaned.push(ch);
+        } else if ch == '.' && !cleaned.is_empty() && !pending_separator {
+            cleaned.push('.');
+        } else {
+            pending_separator = true;
+        }
+    }
+    let trimmed = cleaned.trim_matches(['-', '.', '_']);
+    let shortened: String = trimmed.chars().take(MAX_FILENAME_CHARS).collect();
+    let shortened = shortened.trim_end_matches(['-', '.', '_']);
+    if shortened.is_empty() {
+        return "conversation".to_string();
+    }
+    if is_reserved_name(shortened) {
+        return format!("_{shortened}");
+    }
+    shortened.to_string()
+}
+
+/// Windows 保留设备名，避免生成无法创建的文件。
+fn is_reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// 生成整份会话 Markdown：标题、真实事实列表、然后按顺序是用户 / 助手文本、
+/// 工具卡片与 diff；`stored` 是数据库里的持久化消息，`blocks` 是对话流（其中
+/// 尚未落库的实时块接在历史之后，已落库的块不重复导出）。
+pub(super) fn conversation_markdown(
+    meta: &ExportMeta<'_>,
+    stored: &[Message],
+    blocks: &[Block],
+) -> String {
+    let mut body = MarkdownBuilder::default();
+    for message in stored {
+        match message.role {
+            MessageRole::User => body.user(&message.content_md),
+            MessageRole::Assistant => {
+                body.assistant_text(&message.content_md);
+                for tool in parse_tools(message.tool_calls_json.as_deref()) {
+                    body.tool(&tool);
+                }
+            }
+            _ => {}
+        }
+    }
+    let start = live_start(stored, blocks);
+    for block in &blocks[start..] {
+        match block {
+            Block::User { text, .. } => body.user(text),
+            Block::Assistant(assistant) => body.assistant_text(&assistant.text),
+            Block::Tool { view, .. } => body.tool(view),
+            Block::Notice { .. } | Block::Delegation { .. } => {}
+        }
+    }
+
+    let title = {
+        let line = one_line(meta.title);
+        if line.is_empty() {
+            "未命名会话".to_string()
+        } else {
+            line
+        }
+    };
+    let mut facts = vec![format!(
+        "- Agent：{}",
+        if meta.agent.trim().is_empty() {
+            "未知"
+        } else {
+            meta.agent.trim()
+        }
+    )];
+    if let Some(model) = meta.model.map(str::trim).filter(|model| !model.is_empty()) {
+        facts.push(format!("- 模型：{model}"));
+    }
+    if let Some(project) = meta
+        .project
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+    {
+        facts.push(format!("- 项目：`{}`", inline_code(project)));
+    }
+    facts.push(format!("- 导出时间：{}", format_utc(meta.exported_at_ms)));
+
+    let mut head = vec![format!("# {title}"), facts.join("\n"), "---".to_string()];
+    head.extend(body.blocks);
+    format!("{}\n", head.join("\n\n"))
+}
+
+/// 在对话流里找到第一块尚未落库的实时块（`stored` 为空时全部视为实时）。
+fn live_start(stored: &[Message], blocks: &[Block]) -> usize {
+    if stored.is_empty() {
+        return 0;
+    }
+    let ids: HashSet<&str> = stored.iter().map(|message| message.id.as_str()).collect();
+    blocks
+        .iter()
+        .position(|block| match block {
+            Block::User { message_id, .. } => {
+                message_id.as_deref().is_none_or(|id| !ids.contains(id))
+            }
+            Block::Assistant(assistant) => assistant
+                .message_id
+                .as_deref()
+                .is_none_or(|id| !ids.contains(id)),
+            _ => false,
+        })
+        .unwrap_or(blocks.len())
+}
+
+fn parse_tools(json: Option<&str>) -> Vec<ToolCallView> {
+    json.and_then(|raw| serde_json::from_str::<Vec<ToolCallView>>(raw).ok())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    User,
+    Assistant,
+}
+
+#[derive(Default)]
+struct MarkdownBuilder {
+    blocks: Vec<String>,
+    section: Option<Section>,
+}
+
+impl MarkdownBuilder {
+    fn user(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.blocks.push(format!("## 用户\n\n{text}"));
+        self.section = Some(Section::User);
+    }
+
+    fn assistant_text(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.ensure_assistant();
+        self.blocks.push(text.to_string());
+    }
+
+    fn tool(&mut self, view: &ToolCallView) {
+        self.ensure_assistant();
+        push_tool_blocks(&mut self.blocks, view);
+    }
+
+    fn ensure_assistant(&mut self) {
+        if self.section != Some(Section::Assistant) {
+            self.blocks.push("## 助手".to_string());
+            self.section = Some(Section::Assistant);
+        }
+    }
+}
+
+fn push_tool_blocks(blocks: &mut Vec<String>, view: &ToolCallView) {
+    let title = {
+        let title = one_line(&view.title);
+        if !title.is_empty() {
+            title
+        } else if let Some(name) = view
+            .tool_name
+            .as_deref()
+            .map(one_line)
+            .filter(|name| !name.is_empty())
+        {
+            name
+        } else if !view.kind.trim().is_empty() {
+            one_line(&view.kind)
+        } else {
+            "工具调用".to_string()
+        }
+    };
+    blocks.push(format!("### 工具：{title}"));
+
+    let mut facts = Vec::new();
+    if !view.status.trim().is_empty() {
+        facts.push(format!("- 状态：{}", view.status.trim()));
+    }
+    if !view.kind.trim().is_empty() {
+        facts.push(format!("- 类型：{}", view.kind.trim()));
+    }
+    if !view.locations.is_empty() {
+        let locations = view
+            .locations
+            .iter()
+            .map(|location| format!("`{}`", inline_code(location)))
+            .collect::<Vec<_>>()
+            .join("、");
+        facts.push(format!("- 位置：{locations}"));
+    }
+    if !facts.is_empty() {
+        blocks.push(facts.join("\n"));
+    }
+    if let Some(input) = view.input.as_deref().filter(|text| !text.trim().is_empty()) {
+        blocks.push(format!("**入参**\n\n{}", fenced(input, "text")));
+    }
+    if let Some(output) = view
+        .output
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        blocks.push(format!("**输出**\n\n{}", fenced(output, "text")));
+    }
+    if !view.content.trim().is_empty() {
+        blocks.push(format!("**内容**\n\n{}", fenced(&view.content, "text")));
+    }
+    for diff in &view.diffs {
+        if diff.old.is_empty() && diff.new.is_empty() && diff.path.trim().is_empty() {
+            continue;
+        }
+        let path = if diff.path.trim().is_empty() {
+            "（未知路径）"
+        } else {
+            diff.path.trim()
+        };
+        blocks.push(format!(
+            "**Diff：{path}**\n\n{}",
+            fenced(&render_diff(&diff.path, &diff.old, &diff.new), "diff")
+        ));
+    }
+}
+
+/// 把旧 / 新两侧内容按行标成删除 / 新增行（真实原文，不计算假 hunk）。
+fn render_diff(path: &str, old: &str, new: &str) -> String {
+    let name = if path.trim().is_empty() {
+        "unknown"
+    } else {
+        path.trim()
+    };
+    let mut lines = Vec::new();
+    lines.push(if old.is_empty() {
+        "--- /dev/null".to_string()
+    } else {
+        format!("--- a/{name}")
+    });
+    lines.push(if new.is_empty() {
+        "+++ /dev/null".to_string()
+    } else {
+        format!("+++ b/{name}")
+    });
+    for line in old.lines() {
+        lines.push(format!("-{line}"));
+    }
+    for line in new.lines() {
+        lines.push(format!("+{line}"));
+    }
+    lines.join("\n")
+}
+
+/// 用比正文里最长反引号串多一个的围栏包住内容，避免提前闭合。
+fn fenced(content: &str, language: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    if content.ends_with('\n') {
+        format!("{fence}{language}\n{content}{fence}")
+    } else {
+        format!("{fence}{language}\n{content}\n{fence}")
+    }
+}
+
+/// 把文本压成一行（空白折叠），超长截断。
+fn one_line(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(MAX_LINE_CHARS).collect();
+    if chars.next().is_some() {
+        let mut shortened: String = head.chars().take(MAX_LINE_CHARS - 1).collect();
+        shortened.push('…');
+        shortened
+    } else {
+        head
+    }
+}
+
+/// 行内代码里不允许出现反引号或换行。
+fn inline_code(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '`' => '\'',
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC`。
+pub(super) fn format_utc(ms: i64) -> String {
+    let (year, month, day, hour, minute, second) = utc_parts(ms);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// `YYYYMMDD-HHMMSS`。
+fn timestamp(ms: i64) -> String {
+    let (year, month, day, hour, minute, second) = utc_parts(ms);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+fn utc_parts(ms: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let seconds = ms.div_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let rem = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (
+        year,
+        month,
+        day,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
+/// 公历日期（Howard Hinnant 的 civil_from_days 算法）。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// 成功 Toast：标题「已导出对话」，正文是完整保存路径。
+pub(super) fn notify_success(window: &mut Window, cx: &mut App, path: &Path) {
+    window.push_notification(
+        Notification::new()
+            .with_type(NotificationType::Success)
+            .title("已导出对话")
+            .message(format!("已保存到 {}", path.display()))
+            .autohide(true),
+        cx,
+    );
+}
+
+/// 失败 Toast：如实报告错误原因。
+pub(super) fn notify_error(window: &mut Window, cx: &mut App, message: &str) {
+    window.push_notification(
+        Notification::new()
+            .with_type(NotificationType::Error)
+            .title("导出失败")
+            .message(message.to_string())
+            .autohide(true),
+        cx,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::shell::workbench::chat::AssistantBlock;
+    use melody_engine::ToolDiff;
+
+    fn meta() -> ExportMeta<'static> {
+        ExportMeta {
+            title: "修复登录",
+            agent: "Claude Code",
+            model: Some("Claude Sonnet 4"),
+            project: Some("/tmp/melody-profile"),
+            exported_at_ms: 0,
+        }
+    }
+
+    fn tool_view() -> ToolCallView {
+        ToolCallView {
+            id: "t1".to_string(),
+            tool_name: Some("edit_file".to_string()),
+            title: "编辑 auth.rs".to_string(),
+            kind: "edit".to_string(),
+            status: "completed".to_string(),
+            input: Some("{\"path\":\"src/auth.rs\"}".to_string()),
+            output: Some("ok".to_string()),
+            locations: vec!["src/auth.rs".to_string()],
+            diffs: vec![ToolDiff {
+                path: "src/auth.rs".to_string(),
+                old: "let token = 1;".to_string(),
+                new: "let token = 2;".to_string(),
+            }],
+            ..ToolCallView::default()
+        }
+    }
+
+    fn user_block(text: &str, message_id: Option<&str>) -> Block {
+        Block::User {
+            text: text.to_string(),
+            message_id: message_id.map(str::to_string),
+        }
+    }
+
+    fn assistant_block(text: &str, message_id: Option<&str>) -> Block {
+        Block::Assistant(AssistantBlock {
+            text: text.to_string(),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+            message_id: message_id.map(str::to_string),
+        })
+    }
+
+    fn tool_block(view: ToolCallView) -> Block {
+        Block::Tool {
+            view,
+            expanded: false,
+        }
+    }
+
+    #[test]
+    fn export_filename_sanitizes_and_stamps_utc() {
+        assert_eq!(
+            export_filename("  ../Fix: Login / Crash?  ", 1_700_000_000_000),
+            "Fix-Login-Crash-20231114-221320.md"
+        );
+        assert_eq!(
+            export_filename("修复登录崩溃", 0),
+            "修复登录崩溃-19700101-000000.md"
+        );
+        assert_eq!(sanitize_filename("/// ???"), "conversation");
+        assert_eq!(sanitize_filename("   "), "conversation");
+        assert_eq!(
+            sanitize_filename("a\\b/c:d*e?f\"g<h>i|j"),
+            "a-b-c-d-e-f-g-h-i-j"
+        );
+        assert_eq!(
+            sanitize_filename("release-v1.2 notes"),
+            "release-v1.2-notes"
+        );
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        let long = "a".repeat(100);
+        assert_eq!(sanitize_filename(&long).chars().count(), MAX_FILENAME_CHARS);
+    }
+
+    #[test]
+    fn format_utc_handles_known_timestamps() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_utc(1_700_000_000_000), "2023-11-14 22:13:20 UTC");
+        assert_eq!(format_utc(951_782_400_000), "2000-02-29 00:00:00 UTC");
+    }
+
+    #[test]
+    fn conversation_markdown_uses_real_stored_and_live_content() {
+        let mut stored = vec![Message::new("s1", MessageRole::User, "帮我修登录")];
+        let mut reply = Message::new("s1", MessageRole::Assistant, "登录走 OAuth");
+        reply.tool_calls_json = Some(serde_json::to_string(&vec![tool_view()]).unwrap());
+        stored.push(reply);
+
+        let blocks = vec![
+            user_block("帮我修登录", Some(stored[0].id.as_str())),
+            assistant_block("登录走 OAuth", Some(stored[1].id.as_str())),
+            user_block("实时追问", None),
+            assistant_block("实时回答", None),
+            tool_block(ToolCallView {
+                title: "实时工具".to_string(),
+                status: "in_progress".to_string(),
+                ..ToolCallView::default()
+            }),
+        ];
+
+        let markdown = conversation_markdown(&meta(), &stored, &blocks);
+        assert!(
+            markdown.starts_with("# 修复登录\n\n- Agent：Claude Code\n"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("- 模型：Claude Sonnet 4"));
+        assert!(markdown.contains("- 项目：`/tmp/melody-profile`"));
+        assert!(markdown.contains("- 导出时间：1970-01-01 00:00:00 UTC"));
+        assert!(markdown.contains("## 用户\n\n帮我修登录"));
+        assert!(markdown.contains("## 助手\n\n登录走 OAuth"));
+        assert!(markdown.contains("### 工具：编辑 auth.rs"));
+        assert!(markdown.contains("- 状态：completed"));
+        assert!(markdown.contains("- 类型：edit"));
+        assert!(markdown.contains("- 位置：`src/auth.rs`"));
+        assert!(markdown.contains("**入参**\n\n```text\n{\"path\":\"src/auth.rs\"}\n```"));
+        assert!(markdown.contains("**输出**\n\n```text\nok\n```"));
+        assert!(markdown.contains("**Diff：src/auth.rs**"));
+        assert!(markdown
+            .contains("--- a/src/auth.rs\n+++ b/src/auth.rs\n-let token = 1;\n+let token = 2;"));
+        // 实时块接在历史之后，且历史消息不重复。
+        assert!(markdown.contains("## 用户\n\n实时追问"));
+        assert!(markdown.contains("## 助手\n\n实时回答"));
+        assert!(markdown.contains("### 工具：实时工具"));
+        assert_eq!(markdown.matches("帮我修登录").count(), 1);
+        assert_eq!(markdown.matches("登录走 OAuth").count(), 1);
+        assert!(markdown.ends_with('\n'));
+    }
+
+    #[test]
+    fn conversation_markdown_skips_already_persisted_chat_blocks() {
+        let stored = vec![
+            Message::new("s1", MessageRole::User, "历史问题"),
+            Message::new("s1", MessageRole::Assistant, "历史回答"),
+        ];
+        let blocks = vec![
+            user_block("历史问题", Some(stored[0].id.as_str())),
+            assistant_block("历史回答", Some(stored[1].id.as_str())),
+            tool_block(ToolCallView {
+                title: "历史工具".to_string(),
+                ..ToolCallView::default()
+            }),
+            user_block("新问题", None),
+            assistant_block("新回答", None),
+        ];
+
+        let markdown = conversation_markdown(&meta(), &stored, &blocks);
+        assert_eq!(markdown.matches("历史问题").count(), 1);
+        assert_eq!(markdown.matches("历史回答").count(), 1);
+        assert!(
+            !markdown.contains("历史工具"),
+            "已落库的工具卡由存储消息导出"
+        );
+        assert!(markdown.contains("## 用户\n\n新问题"));
+        assert!(markdown.contains("## 助手\n\n新回答"));
+    }
+
+    #[test]
+    fn conversation_markdown_falls_back_to_blocks_without_stored_history() {
+        let blocks = vec![
+            user_block("只有实时", None),
+            assistant_block("实时回答", None),
+        ];
+        let markdown = conversation_markdown(
+            &ExportMeta {
+                title: "未命名",
+                agent: "melody",
+                model: None,
+                project: None,
+                exported_at_ms: 0,
+            },
+            &[],
+            &blocks,
+        );
+        assert!(markdown.contains("# 未命名"));
+        assert!(markdown.contains("- Agent：melody"));
+        assert!(!markdown.contains("- 模型："));
+        assert!(!markdown.contains("- 项目："));
+        assert!(markdown.contains("## 用户\n\n只有实时"));
+        assert!(markdown.contains("## 助手\n\n实时回答"));
+    }
+
+    #[test]
+    fn write_export_creates_directory_and_avoids_overwriting() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let dir = temp.path().join("exports");
+        let first = write_export(&dir, "note.md", "第一份").expect("第一次写入");
+        assert_eq!(first, dir.join("note.md"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "第一份");
+        let second = write_export(&dir, "note.md", "第二份").expect("第二次写入");
+        assert_eq!(second, dir.join("note-2.md"));
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "第二份");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "第一份");
+    }
+
+    #[test]
+    fn export_dir_prefers_downloads_and_falls_back_to_config() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let config_root = temp.path().join("config");
+        let home = temp.path().join("home");
+        assert_eq!(
+            export_dir_for(&config_root, Some(&home)),
+            config_root.join("exports")
+        );
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        assert_eq!(
+            export_dir_for(&config_root, Some(&home)),
+            home.join("Downloads")
+        );
+        assert_eq!(
+            export_dir_for(&config_root, None),
+            config_root.join("exports")
+        );
+    }
+
+    #[test]
+    fn loads_stored_messages_from_workbench_db() {
+        use agents_db::{Session, SessionRepo, Workspace, WorkspaceRepo};
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        let config_root = temp.path();
+        let db = handoff::open_workbench_db(&workbench_db_path(config_root)).expect("打开库");
+        let workspace = Workspace::new("find-test", "/tmp/find-test");
+        WorkspaceRepo::new(db.clone())
+            .insert(&workspace)
+            .expect("写入工作区");
+        let session = Session::new(&workspace.id, "workbench", "导出测试");
+        let other = Session::new(&workspace.id, "workbench", "别的会话");
+        let sessions = SessionRepo::new(db.clone());
+        sessions.insert(&session).expect("写入会话");
+        sessions.insert(&other).expect("写入其他会话");
+        let repo = agents_db::MessageRepo::new(db);
+        repo.insert(&Message::new(&session.id, MessageRole::User, "问题"))
+            .expect("写入用户消息");
+        repo.insert(&Message::new(&session.id, MessageRole::Assistant, "回答"))
+            .expect("写入助手消息");
+        repo.insert(&Message::new(&other.id, MessageRole::User, "别的会话"))
+            .expect("写入其他会话消息");
+
+        let messages = load_stored_messages(config_root, &session.id).expect("读取历史");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, MessageRole::User);
+        assert_eq!(messages[0].content_md, "问题");
+        assert_eq!(messages[1].role, MessageRole::Assistant);
+        assert_eq!(messages[1].content_md, "回答");
+    }
+
+    #[test]
+    fn fenced_uses_longer_fence_when_content_has_backticks() {
+        let fenced = fenced("```\ncode\n```", "md");
+        assert!(fenced.starts_with("````md\n"), "{fenced}");
+        assert!(fenced.ends_with("\n````"), "{fenced}");
+    }
+}
