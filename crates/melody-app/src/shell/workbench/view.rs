@@ -728,6 +728,12 @@ impl WorkbenchView {
                 cx.stop_propagation();
                 return;
             }
+            if self.find_open {
+                // 查找条优先：打开查找后按一次 Esc 只关查找，保留 Composer 引用芯片。
+                self.close_find(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             // 焦点在消息 TextView 或其他控件上时也保证 Esc 能清掉引用芯片；
             // 输入框里的命令浮层开着时让 `handle_composer_key` 先关浮层。
             if !(self.slash_open || self.mention_open) {
@@ -740,10 +746,6 @@ impl WorkbenchView {
                     cx.stop_propagation();
                     return;
                 }
-            }
-            if self.find_open {
-                self.close_find(window, cx);
-                cx.stop_propagation();
             }
             return;
         }
@@ -15729,6 +15731,72 @@ mod layout_tests {
         });
         assert!(view.read_with(cx, |view, _| view.composer_quote.is_none()));
         assert!(cx.debug_bounds("wb-composer-quote").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn find_escape_keeps_quote_chip_open(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let mut chat = ChatState::new();
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: "Apple pie 与被引用的原文".to_string(),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+            message_id: None,
+        }));
+        chat.loaded = true;
+        let (view, cx, session_id) = static_session_view(cx, &dir, "查找与引用", chat);
+        view.update(cx, |view, cx| {
+            view.composer_quote = Some((
+                session_id.clone(),
+                super::selection_quote::QuoteChip::new("被引用的原文", QuoteRole::Assistant)
+                    .expect("芯片"),
+            ));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-composer-quote").is_some());
+
+        // 打开查找条后按一次 Esc：只关闭查找条，引用芯片保留。
+        cx.simulate_keystrokes("secondary-f");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.find_open),
+            "Cmd/Ctrl+F 应打开查找条"
+        );
+        assert!(cx.debug_bounds("wb-find-bar").is_some());
+        assert!(view.read_with(cx, |view, _| view.composer_quote.is_some()));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !view.read_with(cx, |view, _| view.find_open),
+            "一次 Esc 应关闭查找条"
+        );
+        assert!(cx.debug_bounds("wb-find-bar").is_none());
+        assert!(
+            view.read_with(cx, |view, _| view.composer_quote.is_some()),
+            "关闭查找条不应顺带清掉引用芯片"
+        );
+        assert!(cx.debug_bounds("wb-composer-quote").is_some());
+
+        // 再按一次 Esc 才清掉引用芯片。
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(view.read_with(cx, |view, _| view.composer_quote.is_none()));
     }
 
     #[gpui_kit::test]
