@@ -34,6 +34,8 @@ pub const PREVIEW_IMAGE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SNIFF_BYTES: usize = 8 * 1024;
 /// CSV / TSV 表格最多展示的数据行数（不含表头）；超过时如实标注截断。
 pub const PREVIEW_TABLE_MAX_ROWS: usize = 200;
+/// CSV / TSV 表格最多展示的列数；更宽的表在补齐前先按列截断并如实标注。
+pub const PREVIEW_TABLE_MAX_COLUMNS: usize = 40;
 /// 图片缩放下限（25%）。
 pub const MIN_ZOOM: f32 = 0.25;
 /// 图片缩放上限（400%）。
@@ -44,6 +46,15 @@ const ZOOM_LEVELS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 const MARKDOWN_VIEW_MAX_HEIGHT: f32 = 540.0;
 /// 图片舞台高度（px）。
 const IMAGE_STAGE_HEIGHT: f32 = 420.0;
+/// 图片舞台内边距（px）；显示尺寸按 420px 高舞台减去内边距与边框计算。
+const IMAGE_STAGE_PADDING: f32 = 12.0;
+/// 图片舞台边框宽度（px）。
+const IMAGE_STAGE_BORDER: f32 = 1.0;
+/// 图片舞台内容区高度（px）：与 Fit 模式 ObjectFit::Contain 使用的区域一致。
+const IMAGE_STAGE_INNER_HEIGHT: f32 =
+    IMAGE_STAGE_HEIGHT - 2.0 * (IMAGE_STAGE_PADDING + IMAGE_STAGE_BORDER);
+/// 舞台尚未完成首帧布局时估算「适应」比例的兜底宽度（px）。
+const IMAGE_STAGE_FALLBACK_WIDTH: f32 = 720.0;
 /// CSV / TSV 表格每列宽度（px）。
 const TABLE_COLUMN_WIDTH: f32 = 168.0;
 /// CSV / TSV 表格行号列宽度（px）。
@@ -228,8 +239,12 @@ pub struct CsvTable {
     pub rows: Vec<Vec<String>>,
     /// 解析出的数据行总数（不含表头）。
     pub total_rows: usize,
-    /// 表格总列数（取所有行中最多的列数）。
+    /// 表格总列数（取所有行中最多的列数，最多 [`PREVIEW_TABLE_MAX_COLUMNS`]）。
     pub total_columns: usize,
+    /// 截断前源表里最宽一行的列数（用于如实说明省略了多少列）。
+    pub source_columns: usize,
+    /// 是否因为列数上限而只保留了前若干列。
+    pub columns_truncated: bool,
     /// 是否因为行数上限而只保留了前若干行数据。
     pub truncated: bool,
     /// 是否存在列数与表头不一致、已被补齐空单元格的行。
@@ -506,17 +521,20 @@ pub fn parse_delimited_rows(source: &str, delimiter: char) -> Vec<Vec<String>> {
 }
 
 /// 把 CSV / TSV 文本解析成可展示的表格：第一行作表头，其余为数据行；
-/// 不整齐的行按最大列数补空单元格并记录 `ragged`，数据行超过 `max_rows` 时
-/// 只保留前 `max_rows` 行并标注截断。
+/// 不整齐的行按展示列数补空单元格并记录 `ragged`，数据行超过 `max_rows` 时
+/// 只保留前 `max_rows` 行，列数超过 [`PREVIEW_TABLE_MAX_COLUMNS`] 时在补齐前
+/// 先按列截断（避免超宽表按最大列数填充造成内存与元素数量爆炸），两者都如实标注。
 pub fn parse_csv_table(source: &str, delimiter: char, max_rows: usize) -> CsvTable {
     let raw = parse_delimited_rows(source, delimiter);
     if raw.is_empty() {
         return CsvTable::default();
     }
     let header_len = raw[0].len();
-    let total_columns = raw.iter().map(Vec::len).max().unwrap_or(0);
-    let ragged = raw.iter().any(|row| row.len() != header_len) || header_len < total_columns;
-    let mut headers = raw[0].clone();
+    let source_columns = raw.iter().map(Vec::len).max().unwrap_or(0);
+    let total_columns = source_columns.min(PREVIEW_TABLE_MAX_COLUMNS);
+    let columns_truncated = source_columns > total_columns;
+    let ragged = raw.iter().any(|row| row.len() != header_len);
+    let mut headers: Vec<String> = raw[0].iter().take(total_columns).cloned().collect();
     headers.resize(total_columns, String::new());
     let data = &raw[1..];
     let total_rows = data.len();
@@ -525,7 +543,7 @@ pub fn parse_csv_table(source: &str, delimiter: char, max_rows: usize) -> CsvTab
     let rows = data[..shown]
         .iter()
         .map(|row| {
-            let mut padded = row.clone();
+            let mut padded: Vec<String> = row.iter().take(total_columns).cloned().collect();
             padded.resize(total_columns, String::new());
             padded
         })
@@ -535,6 +553,8 @@ pub fn parse_csv_table(source: &str, delimiter: char, max_rows: usize) -> CsvTab
         rows,
         total_rows,
         total_columns,
+        source_columns,
+        columns_truncated,
         truncated,
         ragged,
     }
@@ -570,7 +590,16 @@ fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
     if rest.is_empty() {
         return None;
     }
-    let rest = rest.trim_end_matches('#').trim_end();
+    // CommonMark：只有前面跟着空白（或整段都是 #）的结尾 # 序列才算闭合标记，
+    // `# C#` 的 `#` 是标题文字本身。
+    let without_closing = rest.trim_end_matches('#');
+    let rest = if without_closing.len() == rest.len() {
+        rest
+    } else if without_closing.is_empty() || without_closing.ends_with(char::is_whitespace) {
+        without_closing.trim_end()
+    } else {
+        rest
+    };
     if rest.is_empty() {
         return None;
     }
@@ -655,8 +684,12 @@ fn skip_link_target(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// 从 Markdown 源文本提取真实的 ATX 标题（H1-H6），跳过围栏代码块里的 `#` 行，
+/// 从 Markdown 源文本提取真实的 ATX 标题（H1-H6，`#` 开头，与
+/// `render_markdown_readonly` 的块解析一致），跳过围栏代码块里的 `#` 行，
 /// 行内标记（代码反引号、加粗、链接等）只保留可读文字。
+///
+/// 只识别 ATX 风格标题；Setext 标题（`Title` 后跟 `===` / `---` 下划线）不会
+/// 进入大纲，因为预览渲染器本身也不把下划线行当作标题。
 pub fn extract_markdown_headings(text: &str) -> Vec<MarkdownHeading> {
     let lines: Vec<&str> = text.lines().collect();
     let mut raw: Vec<(u8, String, usize)> = Vec::new();
@@ -756,21 +789,45 @@ pub fn clamp_zoom(zoom: f32) -> f32 {
 pub fn step_zoom(current: f32, direction: i32) -> f32 {
     let current = clamp_zoom(current);
     if direction > 0 {
-        ZOOM_LEVELS
-            .iter()
-            .copied()
-            .find(|level| *level > current + 0.0001)
-            .unwrap_or(MAX_ZOOM)
+        next_level_above(current).unwrap_or(MAX_ZOOM)
     } else if direction < 0 {
-        ZOOM_LEVELS
-            .iter()
-            .rev()
-            .copied()
-            .find(|level| *level < current - 0.0001)
-            .unwrap_or(MIN_ZOOM)
+        next_level_below(current).unwrap_or(MIN_ZOOM)
     } else {
         current
     }
+}
+
+fn next_level_above(scale: f32) -> Option<f32> {
+    ZOOM_LEVELS
+        .iter()
+        .copied()
+        .find(|level| *level > scale + 0.0001)
+}
+
+fn next_level_below(scale: f32) -> Option<f32> {
+    ZOOM_LEVELS
+        .iter()
+        .rev()
+        .copied()
+        .find(|level| *level < scale - 0.0001)
+}
+
+/// 计算图片在舞台几何里的「适应」显示比例：与 Fit 模式的 contain 使用同一块
+/// 内部区域（舞台尺寸减去内边距与边框），所以小图可以被放大到超过 100%。
+pub fn fit_scale_for(
+    image_width: u32,
+    image_height: u32,
+    stage_width: f32,
+    stage_height: f32,
+) -> f32 {
+    let chrome = 2.0 * (IMAGE_STAGE_PADDING + IMAGE_STAGE_BORDER);
+    let available_width = (stage_width - chrome).max(1.0);
+    let available_height = (stage_height - chrome).max(1.0);
+    let image_width = image_width.max(1) as f32;
+    let image_height = image_height.max(1) as f32;
+    (available_width / image_width)
+        .min(available_height / image_height)
+        .max(0.001)
 }
 
 /// 缩放值对应的百分比文本数值。
@@ -796,19 +853,42 @@ enum ZoomAction {
     StepOut,
 }
 
-fn next_zoom(current: ImageZoom, action: ZoomAction) -> ImageZoom {
+/// 从 Fit 步进时，以当前真实显示的适应比例为基准，取有限档位里严格大于 / 小于
+/// 它的最近一档；已超出所有档位（例如超大图 fit < 25%）时保持 Fit 不动。
+fn next_zoom(current: ImageZoom, action: ZoomAction, fit_scale: f32) -> ImageZoom {
     match action {
         ZoomAction::Fit => ImageZoom::Fit,
         ZoomAction::Actual => ImageZoom::Scale(1.0),
         ZoomAction::StepIn => match current {
-            ImageZoom::Fit => ImageZoom::Scale(step_zoom(1.0, 1)),
+            ImageZoom::Fit => next_level_above(fit_scale)
+                .map(ImageZoom::Scale)
+                .unwrap_or(ImageZoom::Fit),
             ImageZoom::Scale(zoom) => ImageZoom::Scale(step_zoom(zoom, 1)),
         },
         ZoomAction::StepOut => match current {
-            ImageZoom::Fit => ImageZoom::Scale(step_zoom(1.0, -1)),
+            ImageZoom::Fit => next_level_below(fit_scale)
+                .map(ImageZoom::Scale)
+                .unwrap_or(ImageZoom::Fit),
             ImageZoom::Scale(zoom) => ImageZoom::Scale(step_zoom(zoom, -1)),
         },
     }
+}
+
+fn fit_scale_from_handle(handle: &ScrollHandle, dimensions: (u32, u32)) -> f32 {
+    let bounds = handle.bounds();
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let stage_width = if width > 0.0 && width.is_finite() {
+        width
+    } else {
+        IMAGE_STAGE_FALLBACK_WIDTH
+    };
+    let stage_height = if height > 0.0 && height.is_finite() {
+        height
+    } else {
+        IMAGE_STAGE_HEIGHT
+    };
+    fit_scale_for(dimensions.0, dimensions.1, stage_width, stage_height)
 }
 
 /// 从图片文件头读取真实像素尺寸（用于 100% 与缩放档位）；读不出时返回 `None`。
@@ -934,6 +1014,7 @@ struct ArtifactsPreviewState {
     zoom: ImageZoom,
     zoom_generation: u64,
     markdown_scroll: ScrollHandle,
+    image_stage: ScrollHandle,
 }
 
 impl Global for ArtifactsPreviewState {}
@@ -942,6 +1023,7 @@ struct PreviewStateSnapshot {
     zoom: ImageZoom,
     zoom_generation: u64,
     markdown_scroll: ScrollHandle,
+    image_stage: ScrollHandle,
 }
 
 fn preview_state(cx: &mut App, relative_path: &str) -> PreviewStateSnapshot {
@@ -954,21 +1036,26 @@ fn preview_state(cx: &mut App, relative_path: &str) -> PreviewStateSnapshot {
         state.zoom = ImageZoom::Fit;
         state.zoom_generation = state.zoom_generation.wrapping_add(1);
         state.markdown_scroll.set_offset(point(px(0.), px(0.)));
+        state.image_stage.set_offset(point(px(0.), px(0.)));
     }
     PreviewStateSnapshot {
         zoom: state.zoom,
         zoom_generation: state.zoom_generation,
         markdown_scroll: state.markdown_scroll.clone(),
+        image_stage: state.image_stage.clone(),
     }
 }
 
-fn apply_zoom_action(cx: &mut App, action: ZoomAction) {
+fn apply_zoom_action(cx: &mut App, action: ZoomAction, dimensions: Option<(u32, u32)>) {
     if !cx.has_global::<ArtifactsPreviewState>() {
         cx.set_global(ArtifactsPreviewState::default());
     }
     {
         let state = cx.global_mut::<ArtifactsPreviewState>();
-        let next = next_zoom(state.zoom, action);
+        let fit_scale = dimensions
+            .map(|dims| fit_scale_from_handle(&state.image_stage, dims))
+            .unwrap_or(1.0);
+        let next = next_zoom(state.zoom, action, fit_scale);
         if next != state.zoom {
             state.zoom = next;
             state.zoom_generation = state.zoom_generation.wrapping_add(1);
@@ -1266,6 +1353,19 @@ fn render_csv_preview(
                         table.total_columns, table.total_rows
                     )),
             );
+    if table.columns_truncated {
+        notes = notes.child(
+            div()
+                .text_xs()
+                .text_color(palette.muted_text)
+                .child(format!(
+                    "表格共 {} 列，仅显示前 {} 列（已省略 {} 列）。",
+                    table.source_columns,
+                    table.total_columns,
+                    table.source_columns - table.total_columns
+                )),
+        );
+    }
     if table.truncated {
         notes = notes.child(
             div()
@@ -1439,12 +1539,19 @@ fn render_image_preview(
 ) -> AnyElement {
     let dimensions = image_dimensions(kind, bytes);
     let zoom = snapshot.zoom;
+    let fit_scale = dimensions
+        .map(|dims| fit_scale_from_handle(&snapshot.image_stage, dims))
+        .unwrap_or(1.0);
+    let displayed_scale = match zoom {
+        ImageZoom::Fit => fit_scale,
+        ImageZoom::Scale(scale) => scale,
+    };
     let zoom_label = match zoom {
         ImageZoom::Fit => "适应".to_string(),
         ImageZoom::Scale(scale) => format!("{}%", zoom_percent(scale)),
     };
-    let at_min = matches!(zoom, ImageZoom::Scale(scale) if scale <= MIN_ZOOM + f32::EPSILON);
-    let at_max = matches!(zoom, ImageZoom::Scale(scale) if scale >= MAX_ZOOM - f32::EPSILON);
+    let at_min = displayed_scale <= MIN_ZOOM + 0.0001;
+    let at_max = displayed_scale >= MAX_ZOOM - 0.0001;
     let has_dimensions = dimensions.is_some();
 
     let zoom_out = Button::new(SharedString::from(format!(
@@ -1456,7 +1563,7 @@ fn render_image_preview(
     .tooltip("缩小一档（有限档位）")
     .disabled(at_min || !has_dimensions)
     .on_click(move |_, window, cx| {
-        apply_zoom_action(cx, ZoomAction::StepOut);
+        apply_zoom_action(cx, ZoomAction::StepOut, dimensions);
         window.refresh();
     });
     let zoom_in = Button::new(SharedString::from(format!(
@@ -1468,7 +1575,7 @@ fn render_image_preview(
     .tooltip("放大一档（有限档位）")
     .disabled(at_max || !has_dimensions)
     .on_click(move |_, window, cx| {
-        apply_zoom_action(cx, ZoomAction::StepIn);
+        apply_zoom_action(cx, ZoomAction::StepIn, dimensions);
         window.refresh();
     });
     let fit_button = Button::new(SharedString::from(format!(
@@ -1479,7 +1586,7 @@ fn render_image_preview(
     .tooltip("适应窗口大小")
     .when_ghost(zoom != ImageZoom::Fit)
     .on_click(move |_, window, cx| {
-        apply_zoom_action(cx, ZoomAction::Fit);
+        apply_zoom_action(cx, ZoomAction::Fit, dimensions);
         window.refresh();
     });
     let actual_button = Button::new(SharedString::from(format!(
@@ -1491,7 +1598,7 @@ fn render_image_preview(
     .disabled(!has_dimensions)
     .when_ghost(zoom != ImageZoom::Scale(1.0))
     .on_click(move |_, window, cx| {
-        apply_zoom_action(cx, ZoomAction::Actual);
+        apply_zoom_action(cx, ZoomAction::Actual, dimensions);
         window.refresh();
     });
 
@@ -1554,7 +1661,8 @@ fn render_image_preview(
                 .h(px(IMAGE_STAGE_HEIGHT))
                 .overflow_x_scroll()
                 .overflow_y_scroll()
-                .p(px(12.))
+                .track_scroll(&snapshot.image_stage)
+                .p(px(IMAGE_STAGE_PADDING))
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
@@ -1566,7 +1674,7 @@ fn render_image_preview(
             let image = Image::from_bytes(kind.gpui_format(), bytes.to_vec());
             let image_element = img(Arc::new(image))
                 .w_full()
-                .h(px(IMAGE_STAGE_HEIGHT))
+                .h(px(IMAGE_STAGE_INNER_HEIGHT))
                 .object_fit(ObjectFit::Contain);
             let framed = if motion_enabled {
                 div()
@@ -1585,10 +1693,15 @@ fn render_image_preview(
                 div().w_full().child(image_element).into_any_element()
             };
             v_flex()
+                .id(SharedString::from(format!(
+                    "artifact-image-stage-{relative_path}"
+                )))
                 .w_full()
+                .h(px(IMAGE_STAGE_HEIGHT))
                 .items_center()
                 .justify_center()
-                .p(px(12.))
+                .track_scroll(&snapshot.image_stage)
+                .p(px(IMAGE_STAGE_PADDING))
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
@@ -1659,11 +1772,11 @@ fn preview_note(icon: IconName, title: &str, body: &str, palette: &ShellPalette)
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_zoom, classify_preview, extract_markdown_headings, image_dimensions,
+        clamp_zoom, classify_preview, extract_markdown_headings, fit_scale_for, image_dimensions,
         is_safe_relative_path, load_preview, next_zoom, parse_csv_table, parse_delimited_rows,
         sanitize_html_source, split_markdown_sections, step_zoom, zoom_percent, ImagePreviewKind,
         ImageZoom, PreviewClassification, PreviewContent, TextPreviewKind, ZoomAction, MAX_ZOOM,
-        MIN_ZOOM, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TEXT_MAX_BYTES,
+        MIN_ZOOM, PREVIEW_IMAGE_MAX_BYTES, PREVIEW_TABLE_MAX_COLUMNS, PREVIEW_TEXT_MAX_BYTES,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1976,6 +2089,47 @@ mod tests {
     }
 
     #[test]
+    fn csv_table_caps_columns_before_padding() {
+        // 超宽表头（10 万列）+ 50 行短数据：必须在补齐前先按列截断，
+        // 否则旧实现会把 50 行都撑到 10 万列（约 500 万个 String 槽位）。
+        let source_columns = 100_000usize;
+        let header = (0..source_columns)
+            .map(|index| format!("c{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut source = header;
+        for row in 0..50 {
+            source.push_str(&format!("\nv{row}"));
+        }
+        let table = parse_csv_table(&source, ',', 1000);
+        assert_eq!(table.total_columns, PREVIEW_TABLE_MAX_COLUMNS);
+        assert_eq!(table.source_columns, source_columns);
+        assert!(table.columns_truncated);
+        assert_eq!(table.total_rows, 50);
+        assert_eq!(table.headers.len(), PREVIEW_TABLE_MAX_COLUMNS);
+        assert_eq!(table.headers[0], "c0");
+        assert_eq!(
+            table.headers[PREVIEW_TABLE_MAX_COLUMNS - 1],
+            format!("c{}", PREVIEW_TABLE_MAX_COLUMNS - 1)
+        );
+        assert_eq!(table.rows.len(), 50);
+        assert!(table
+            .rows
+            .iter()
+            .all(|row| row.len() == PREVIEW_TABLE_MAX_COLUMNS));
+        assert_eq!(table.rows[0][0], "v0");
+        assert_eq!(table.rows[0][PREVIEW_TABLE_MAX_COLUMNS - 1], "");
+        // 被省略的列不进入表头或数据行，且不再按源列数补齐。
+        assert!(table.headers.iter().all(|cell| cell != "c40"));
+
+        // 列数未超过上限时不标记列截断。
+        let narrow = parse_csv_table("a,b\n1,2\n", ',', 10);
+        assert_eq!(narrow.total_columns, 2);
+        assert_eq!(narrow.source_columns, 2);
+        assert!(!narrow.columns_truncated);
+    }
+
+    #[test]
     fn markdown_headings_skip_fences_and_clean_inline_markup() {
         let source = "\
 # 标题
@@ -2008,6 +2162,23 @@ mod tests {
 
         assert!(extract_markdown_headings("没有标题\n只有正文").is_empty());
         assert!(extract_markdown_headings("###\n# \n").is_empty());
+
+        // CommonMark 结尾 # 规则：只有空白前的 # 序列才算闭合标记，
+        // 所以 `# C#` 的 # 是文字本身，和文档渲染结果一致。
+        let closing = extract_markdown_headings("# C#\n## C ##\n### 标题#\n# C# #");
+        assert_eq!(closing.len(), 4);
+        assert_eq!(closing[0].text, "C#");
+        assert_eq!(closing[1].text, "C");
+        assert_eq!(closing[2].text, "标题#");
+        assert_eq!(closing[3].text, "C#");
+
+        // 只识别 ATX 标题：Setext 下划线标题不进入大纲（渲染器也不把它当标题）。
+        assert!(extract_markdown_headings("Setext 标题\n====\n正文").is_empty());
+        assert_eq!(extract_markdown_headings("# 只有一个问题#\n").len(), 1);
+        assert_eq!(
+            extract_markdown_headings("# 只有一个问题#\n")[0].text,
+            "只有一个问题#"
+        );
     }
 
     #[test]
@@ -2058,24 +2229,91 @@ mod tests {
         assert_eq!(zoom_percent(0.01), 25);
 
         assert_eq!(
-            next_zoom(ImageZoom::Fit, ZoomAction::StepIn),
+            next_zoom(ImageZoom::Fit, ZoomAction::StepIn, 1.0),
             ImageZoom::Scale(1.25)
         );
         assert_eq!(
-            next_zoom(ImageZoom::Fit, ZoomAction::StepOut),
+            next_zoom(ImageZoom::Fit, ZoomAction::StepOut, 1.0),
             ImageZoom::Scale(0.75)
         );
         assert_eq!(
-            next_zoom(ImageZoom::Scale(1.25), ZoomAction::Actual),
+            next_zoom(ImageZoom::Scale(1.25), ZoomAction::Actual, 1.0),
             ImageZoom::Scale(1.0)
         );
         assert_eq!(
-            next_zoom(ImageZoom::Scale(4.0), ZoomAction::StepIn),
+            next_zoom(ImageZoom::Scale(4.0), ZoomAction::StepIn, 1.0),
             ImageZoom::Scale(MAX_ZOOM)
         );
         assert_eq!(
-            next_zoom(ImageZoom::Scale(0.75), ZoomAction::Fit),
+            next_zoom(ImageZoom::Scale(0.75), ZoomAction::Fit, 1.0),
             ImageZoom::Fit
+        );
+    }
+
+    #[test]
+    fn fit_baseline_steps_from_displayed_fit_scale() {
+        // 常见 1920×1080 照片放进 900×420 舞台：Fit 实际显示约 36.5%（< 0.75）。
+        let large_fit = fit_scale_for(1920, 1080, 900.0, 420.0);
+        assert!(large_fit > 0.35 && large_fit < 0.38, "fit={large_fit}");
+        assert!(large_fit < 0.75);
+        // 从 Fit 点「−」必须缩小到下一档 25%，而不是跳到 75%；
+        // 点「+」到下一档 50%，而不是跳到 125%。
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepOut, large_fit),
+            ImageZoom::Scale(0.25)
+        );
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepIn, large_fit),
+            ImageZoom::Scale(0.5)
+        );
+
+        // 小图 100×100 在大舞台里 Fit 会放大到约 3.94（> 1.25）。
+        let small_fit = fit_scale_for(100, 100, 900.0, 420.0);
+        assert!(small_fit > 1.25, "fit={small_fit}");
+        assert!(small_fit < 4.0);
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepIn, small_fit),
+            ImageZoom::Scale(4.0)
+        );
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepOut, small_fit),
+            ImageZoom::Scale(3.0)
+        );
+
+        // 固定 420px 高舞台几何：恰好适配的图片 Fit = 1.0。
+        let exact_fit = fit_scale_for(874, 394, 900.0, 420.0);
+        assert!((exact_fit - 1.0).abs() < 0.001, "fit={exact_fit}");
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepIn, exact_fit),
+            ImageZoom::Scale(1.25)
+        );
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepOut, exact_fit),
+            ImageZoom::Scale(0.75)
+        );
+
+        // Fit 已超过最大档位（极小图）：放大保持 Fit，缩小落到 400%。
+        let tiny_fit = fit_scale_for(40, 40, 900.0, 420.0);
+        assert!(tiny_fit > MAX_ZOOM);
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepIn, tiny_fit),
+            ImageZoom::Fit
+        );
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepOut, tiny_fit),
+            ImageZoom::Scale(MAX_ZOOM)
+        );
+
+        // Fit 已小于最小档位（细长超大图）：缩小保持 Fit，放大落到 25%。
+        let huge_fit = fit_scale_for(1000, 4000, 900.0, 420.0);
+        assert!(huge_fit < MIN_ZOOM);
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepOut, huge_fit),
+            ImageZoom::Fit
+        );
+        assert_eq!(
+            next_zoom(ImageZoom::Fit, ZoomAction::StepIn, huge_fit),
+            ImageZoom::Scale(MIN_ZOOM)
         );
     }
 
@@ -2128,5 +2366,113 @@ mod tests {
         );
 
         assert_eq!(image_dimensions(ImagePreviewKind::Png, b"not png"), None);
+    }
+
+    fn webp_chunk(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut body = body.to_vec();
+        if body.len() < 10 {
+            body.resize(10, 0);
+        }
+        let mut bytes = Vec::with_capacity(20 + body.len());
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(fourcc);
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    #[test]
+    fn webp_dimensions_and_malformed_headers_are_handled() {
+        // VP8 有损：帧标记 3 字节 + 起始码 9D 01 2A + 14 位宽高。
+        let vp8_body = [
+            0, 0, 0, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Webp, &webp_chunk(b"VP8 ", &vp8_body)),
+            Some((640, 360))
+        );
+
+        // VP8L 无损：签名 0x2F + 14 位 (宽-1) + 14 位 (高-1)。
+        let bits = 319u32 | (239u32 << 14);
+        let mut vp8l_body = vec![0x2F];
+        vp8l_body.extend_from_slice(&bits.to_le_bytes());
+        vp8l_body.extend_from_slice(&[0, 0, 0, 0, 0]);
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Webp, &webp_chunk(b"VP8L", &vp8l_body)),
+            Some((320, 240))
+        );
+
+        // VP8X 扩展：24 位 (宽-1) + 24 位 (高-1)。
+        let vp8x_body = [0u8, 0, 0, 0, 0x7F, 0x07, 0x00, 0x37, 0x04, 0x00];
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Webp, &webp_chunk(b"VP8X", &vp8x_body)),
+            Some((1920, 1080))
+        );
+
+        // 破损 / 截断的 WebP 头。
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Webp, b"RIFF\x00\x00\x00\x00WEBP"),
+            None
+        );
+        let mut bad_vp8 = vp8_body;
+        bad_vp8[3] = 0;
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Webp, &webp_chunk(b"VP8 ", &bad_vp8)),
+            None
+        );
+        let mut bad_vp8l = vp8l_body;
+        bad_vp8l[0] = 0x2E;
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Webp, &webp_chunk(b"VP8L", &bad_vp8l)),
+            None
+        );
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Webp, &webp_chunk(b"ABCD", &vp8x_body)),
+            None
+        );
+        let mut short_webp = webp_chunk(b"VP8X", &vp8x_body);
+        short_webp.truncate(25);
+        assert_eq!(image_dimensions(ImagePreviewKind::Webp, &short_webp), None);
+
+        // PNG / GIF / JPEG 的截断、零尺寸与非法段长度都不能 panic。
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Png, &[0x89, b'P', b'N', b'G']),
+            None
+        );
+        let mut zero_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        zero_png.extend_from_slice(&[0u8; 16]);
+        assert_eq!(image_dimensions(ImagePreviewKind::Png, &zero_png), None);
+        assert_eq!(image_dimensions(ImagePreviewKind::Gif, b"GIF89a"), None);
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Gif, b"GIF89a\0\0\0\0"),
+            None
+        );
+        assert_eq!(
+            image_dimensions(ImagePreviewKind::Jpeg, &[0xFF, 0xD8, 0xFF]),
+            None
+        );
+        assert_eq!(
+            image_dimensions(
+                ImagePreviewKind::Jpeg,
+                &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01]
+            ),
+            None
+        );
+        assert_eq!(
+            image_dimensions(
+                ImagePreviewKind::Jpeg,
+                &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x00]
+            ),
+            None
+        );
+        assert_eq!(
+            image_dimensions(
+                ImagePreviewKind::Jpeg,
+                &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9]
+            ),
+            None
+        );
     }
 }
