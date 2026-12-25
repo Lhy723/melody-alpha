@@ -19,10 +19,11 @@ use std::{
 use agents_db::{Delegation, Session, SessionStatus};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    box_shadow,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Position, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
@@ -95,6 +96,19 @@ const MODEL_FILTER_THRESHOLD: usize = 8;
 const MODEL_FILTER_HEIGHT: f32 = 34.0;
 /// 右侧 Harness 管理面板宽度。
 const HARNESS_PANEL_WIDTH: f32 = 380.0;
+/// 删除会话的撤销窗口（对齐 Kettu `archiveWithUndo` 的 6 秒）。
+///
+/// 窗口内会话仍留在 SQLite 里，侧栏只是隐藏它；点「撤销」直接重读即可原样
+/// 恢复，窗口到期或视图销毁时才真正删库。
+const DELETE_UNDO_WINDOW: Duration = Duration::from_secs(6);
+/// 删除行退出：先 150ms 淡出并左移 12px，再用 180ms 收高（Kettu row-exit QUIET）。
+const ROW_EXIT_FADE: Duration = Duration::from_millis(150);
+/// 行退出第二段：高度收到 0。
+const ROW_EXIT_COLLAPSE: Duration = Duration::from_millis(180);
+/// 行退出动画总时长：超过后行不再占位（撤销窗口仍继续）。
+const ROW_EXIT_TOTAL: Duration = Duration::from_millis(330);
+/// 会话行高（px），退出收高与入场落位都按它计算。
+const SESSION_ROW_HEIGHT: f32 = 28.0;
 
 /// 给布局探针挂上 `debug_selector`（仅测试构建记录边界）。
 ///
@@ -189,6 +203,14 @@ pub(crate) struct WorkbenchView {
     pub(super) pump: Option<Task<()>>,
     pub(super) renaming: Option<String>,
     pub(super) rename_input: Entity<InputState>,
+    /// 撤销窗口内待删除的会话：行已隐藏，库里暂留，到期或销毁时才真删。
+    pending_deletes: HashMap<String, PendingDelete>,
+    /// 行返回代次：只在撤销时自增，重读快照不改变已有代次；会话离开树后清理。
+    returning_sessions: HashMap<String, u64>,
+    /// 行返回代次自增计数。
+    return_seq: u64,
+    /// 删除代次自增计数（防止撤销后重新删除被旧定时器提前落库）。
+    delete_seq: u64,
     pub(super) focus_handle: FocusHandle,
     _rename_subscription: Subscription,
     /// 引擎句柄：`Option` 是为了退出时先 `take` 再同步关闭。
@@ -344,6 +366,18 @@ pub(crate) struct WorkbenchView {
     split_toggle: Option<SplitToggleHandler>,
     /// 紧凑窗格顶栏的关闭分屏回调。
     split_close: Option<SplitToggleHandler>,
+}
+
+/// 撤销窗口内待删除的会话快照（行已隐藏，库里暂留）。
+struct PendingDelete {
+    /// 会话标题（撤销提示条文案用）。
+    title: String,
+    /// 所属工作区（移除工作区时清掉对应待删记录）。
+    workspace_id: String,
+    /// 删除时刻（计算退出动画）。
+    deleted_at: Instant,
+    /// 本次删除的代次：撤销后同一会话再次删除时，旧定时器不会误删新记录。
+    token: u64,
 }
 
 /// 一条排队消息：文本 + 发送时一起带走的附件芯片。
@@ -591,6 +625,10 @@ impl WorkbenchView {
             pump: None,
             renaming: None,
             rename_input,
+            pending_deletes: HashMap::new(),
+            returning_sessions: HashMap::new(),
+            return_seq: 0,
+            delete_seq: 0,
             focus_handle,
             _rename_subscription: rename_subscription,
             engine,
@@ -743,10 +781,21 @@ impl WorkbenchView {
         }
     }
 
+    /// 是否处于删除撤销窗口内：会话行已隐藏、库行暂留，对 Pickup / 选择 / 派发不可见。
+    pub(super) fn is_pending_delete(&self, session_id: &str) -> bool {
+        self.pending_deletes.contains_key(session_id)
+    }
+
+    /// 撤销窗口内待删会话的 id（总览会话看板读 SQLite 时同步过滤）。
+    pub(crate) fn pending_delete_ids(&self) -> Vec<String> {
+        self.pending_deletes.keys().cloned().collect()
+    }
+
     /// 重读 SQLite 快照；选中项失效时回落到第一个工作区。
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.store.as_ref() else {
             self.nodes.clear();
+            self.returning_sessions.clear();
             return;
         };
         match store.list() {
@@ -756,6 +805,16 @@ impl WorkbenchView {
                 self.nodes.clear();
             }
         }
+        // 只清理已经不在会话树里的返回代次；仍在树里的保持原代次，
+        // 避免重读快照把代次从 N 归零、让刚恢复的行又重播一次入场淡入。
+        let nodes = &self.nodes;
+        self.returning_sessions.retain(|session_id, _| {
+            nodes.iter().any(|node| {
+                node.sessions
+                    .iter()
+                    .any(|session| &session.id == session_id)
+            })
+        });
         self.prune_selection(cx);
     }
 
@@ -800,6 +859,10 @@ impl WorkbenchView {
                     .draft_session
                     .as_ref()
                     .is_some_and(|draft| draft.id == id) => {}
+            // 待删会话不算有效选择：即使定时器未到，也不能把它当成当前会话。
+            Some(id) if self.pending_deletes.contains_key(&id) => {
+                self.active_session = None;
+            }
             Some(id) if in_nodes(&id) => {}
             // 委托子会话不进侧栏快照，但仍在 `child_sessions` 里。
             Some(id) if self.child_sessions.contains_key(&id) => {}
@@ -889,6 +952,11 @@ impl WorkbenchView {
 
     /// 按 id 找会话：草稿 / 子会话 / 工作区会话树。
     pub(super) fn session_by_id(&self, session_id: &str) -> Option<&Session> {
+        // 待删会话在撤销窗口内仍留在 nodes 里供退出动画渲染，但对选择 / 派发 /
+        // 提示等一切「活会话」查询都不可见。
+        if self.pending_deletes.contains_key(session_id) {
+            return None;
+        }
         if let Some(draft) = self.draft_session.as_ref() {
             if draft.id == session_id {
                 return Some(draft);
@@ -929,6 +997,10 @@ impl WorkbenchView {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
+        // 撤销窗口内的待删会话不可选中：点 Pickup / 行都不应切进一个即将删库的会话。
+        if self.pending_deletes.contains_key(session_id) {
+            return;
+        }
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session_id.to_string());
         self.draft_session = None;
@@ -1033,12 +1105,22 @@ impl WorkbenchView {
             .flat_map(|node| node.sessions.into_iter().map(|session| session.id))
             .collect();
         if let Some(handle) = self.engine.borrow().as_ref() {
-            for session_id in session_ids {
-                handle.send(EngineCmd::CloseSession { session_id });
+            for session_id in &session_ids {
+                handle.send(EngineCmd::CloseSession {
+                    session_id: session_id.clone(),
+                });
             }
         }
         match store.remove_workspace(workspace_id) {
             Ok(true) => {
+                // 工作区确实删掉了：拥有这些会话的工作流一并取消，待删记录也不该
+                // 再占撤销条或让撤销空跑；移除失败（Ok(false)/Err）时保留，行还在、
+                // 撤销仍可用。
+                for session_id in &session_ids {
+                    self.cancel_workflow_for_session(session_id);
+                }
+                self.pending_deletes
+                    .retain(|_, pending| pending.workspace_id != workspace_id);
                 if self.active_workspace.as_deref() == Some(workspace_id) {
                     self.active_workspace = None;
                     self.active_session = None;
@@ -1420,35 +1502,211 @@ impl WorkbenchView {
         let Some(session_id) = self.renaming.take() else {
             return;
         };
-        let title = self.rename_input.read(cx).value().to_string();
-        if let Some(store) = self.store.as_ref() {
-            if let Err(error) = store.rename_session(&session_id, &title) {
-                tracing::warn!(%error, "重命名会话失败");
+        let title = self.rename_input.read(cx).value().trim().to_string();
+        if !title.is_empty() {
+            if let Some(store) = self.store.as_ref() {
+                if let Err(error) = store.rename_session(&session_id, &title) {
+                    tracing::warn!(%error, "重命名会话失败");
+                }
             }
+        }
+        // 空标题或写库失败都重读一次，把输入框里的值拉回真实标题。
+        self.reload(cx);
+        cx.notify();
+    }
+
+    /// 删除会话：侧栏行立即退出，库里暂留 [`DELETE_UNDO_WINDOW`] 供撤销，
+    /// 窗口到期（或视图销毁）才真正删库。
+    fn delete_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.store.is_none() {
+            return;
+        }
+        // 尚未落库的草稿直接丢弃，不占撤销窗口。
+        if self
+            .draft_session
+            .as_ref()
+            .is_some_and(|draft| draft.id == session_id)
+        {
+            self.draft_session = None;
+            self.forget_session(session_id);
+            if self.active_session.as_deref() == Some(session_id) {
+                self.active_session = None;
+            }
+            self.reload(cx);
+            cx.notify();
+            return;
+        }
+        // 同一会话已在撤销窗口里：忽略重复点击。
+        if self.pending_deletes.contains_key(session_id) {
+            return;
+        }
+        let Some(session) = self.session_by_id(session_id).cloned() else {
+            return;
+        };
+        let title = session.title.clone();
+        let workspace_id = session.workspace_id.clone();
+        self.delete_seq = self.delete_seq.wrapping_add(1);
+        let token = self.delete_seq;
+        self.pending_deletes.insert(
+            session_id.to_string(),
+            PendingDelete {
+                title,
+                workspace_id,
+                deleted_at: Instant::now(),
+                token,
+            },
+        );
+        // 删除先停掉该会话的 Agent：撤销恢复的是会话记录与历史。
+        if let Some(handle) = self.engine.borrow().as_ref() {
+            handle.send(EngineCmd::CloseSession {
+                session_id: session_id.to_string(),
+            });
+        }
+        // CloseSession 不会补发 TurnFinished/Status，拥有该会话的活动工作流必须一并取消。
+        self.cancel_workflow_for_session(session_id);
+        if self.active_session.as_deref() == Some(session_id) {
+            self.active_session = None;
+        }
+        self.reload(cx);
+        self.schedule_delete_expiry(session_id, token, cx);
+        cx.notify();
+    }
+
+    /// 撤销当前撤销窗口内的全部删除（单条与连续删除共用一个提示条，
+    /// 对齐 Kettu `archive-with-undo.ts` 的 `quickBatch`）。
+    fn undo_all_deletes(&mut self, cx: &mut Context<Self>) {
+        if self.pending_deletes.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self
+            .pending_deletes
+            .drain()
+            .map(|(session_id, _)| session_id)
+            .collect();
+        for session_id in &ids {
+            // 引擎槽位已在删除时关闭且不会再补发 Status：恢复后运行态必须归零，
+            // 否则界面会永远停在 Running、后续发送只能入队永远发不出去。
+            self.reset_session_runtime(session_id);
+            self.return_seq = self.return_seq.wrapping_add(1);
+            self.returning_sessions
+                .insert(session_id.clone(), self.return_seq);
         }
         self.reload(cx);
         cx.notify();
     }
 
-    fn delete_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let Some(store) = self.store.as_ref() else {
+    /// 撤销恢复后的运行态归零：状态回到 Idle，丢弃旧的流式 / 审批 / 排队状态，
+    /// 并清掉历史已加载标记，下次选中时从 SQLite 重新加载。
+    fn reset_session_runtime(&mut self, session_id: &str) {
+        self.cancel_workflow_for_session(session_id);
+        self.statuses
+            .insert(session_id.to_string(), SessionStatus::Idle);
+        self.chats.remove(session_id);
+        self.history_requested.remove(session_id);
+        self.options.remove(session_id);
+        self.queued.remove(session_id);
+        self.queued_paused.remove(session_id);
+        self.pending_steer.remove(session_id);
+        self.pending_fork.remove(session_id);
+        self.child_sessions.remove(session_id);
+        self.delegations_loaded.remove(session_id);
+        if self.renaming.as_deref() == Some(session_id) {
+            self.renaming = None;
+        }
+    }
+
+    /// 立即落库删除当前撤销窗口内的全部会话（提示条上的「立即删除」）。
+    fn finalize_all_deletes(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.pending_deletes.keys().cloned().collect();
+        for session_id in ids {
+            self.finalize_delete(&session_id, cx);
+        }
+    }
+
+    /// 取消拥有该会话的活动工作流：关闭引擎槽位不会补发 TurnFinished/Status，
+    /// 不取消的话 runner 会停在 Running/AwaitingApproval，阻塞后续工作流启动，
+    /// 也让撤销后的发送永远卡在队列里。
+    fn cancel_workflow_for_session(&mut self, session_id: &str) {
+        let Some(runner) = self.workflow_run.as_mut() else {
             return;
         };
+        if runner.session_id() == session_id && runner.is_active() {
+            runner.cancel();
+        }
+    }
+
+    fn schedule_delete_expiry(&self, session_id: &str, token: u64, cx: &mut Context<Self>) {
+        let session_id = session_id.to_string();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DELETE_UNDO_WINDOW).await;
+            let _ = this.update(cx, |view, cx| view.expire_delete(&session_id, token, cx));
+        })
+        .detach();
+    }
+
+    /// 撤销窗口到期：只落到同一代次的待删记录，已撤销或已重新删除的不动。
+    fn expire_delete(&mut self, session_id: &str, token: u64, cx: &mut Context<Self>) {
+        let current = self
+            .pending_deletes
+            .get(session_id)
+            .is_some_and(|pending| pending.token == token);
+        if current {
+            self.finalize_delete(session_id, cx);
+        }
+    }
+
+    /// 真正删除一个已过撤销窗口的会话；会话不在待删集合里时为空操作。
+    fn finalize_delete(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.pending_deletes.remove(session_id).is_none() {
+            return;
+        }
         // 先让引擎杀掉该会话的 Agent：删库后它再跑就会撞 FK 报错。
         if let Some(handle) = self.engine.borrow().as_ref() {
             handle.send(EngineCmd::CloseSession {
                 session_id: session_id.to_string(),
             });
         }
-        match store.delete_session(session_id) {
-            Ok(_) => {
-                if self.active_session.as_deref() == Some(session_id) {
-                    self.active_session = None;
-                }
-                self.reload(cx);
-                cx.notify();
+        self.cancel_workflow_for_session(session_id);
+        if let Some(store) = self.store.as_ref() {
+            match store.delete_session(session_id) {
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "删除会话失败"),
             }
-            Err(error) => tracing::warn!(%error, "删除会话失败"),
+        }
+        self.forget_session(session_id);
+        self.reload(cx);
+        cx.notify();
+    }
+
+    /// 清掉已删除会话的内存状态（对话流、运行态、排队等）。
+    fn forget_session(&mut self, session_id: &str) {
+        self.chats.remove(session_id);
+        self.statuses.remove(session_id);
+        self.history_requested.remove(session_id);
+        self.options.remove(session_id);
+        self.queued.remove(session_id);
+        self.queued_paused.remove(session_id);
+        self.pending_steer.remove(session_id);
+        self.pending_fork.remove(session_id);
+        self.returning_sessions.remove(session_id);
+        self.child_sessions.remove(session_id);
+        self.delegations_loaded.remove(session_id);
+        self.session_tools_hover.remove(session_id);
+        if self.renaming.as_deref() == Some(session_id) {
+            self.renaming = None;
+        }
+    }
+
+    /// 视图销毁时把还没到期的待删会话落库，保证删除最终生效。
+    fn flush_pending_deletes(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            self.pending_deletes.clear();
+            return;
+        };
+        for (session_id, _) in self.pending_deletes.drain() {
+            if let Err(error) = store.delete_session(&session_id) {
+                tracing::warn!(%error, "删除会话失败");
+            }
         }
     }
 
@@ -2445,6 +2703,9 @@ impl WorkbenchView {
         prompt: QueuedPrompt,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.pending_deletes.contains_key(session_id) {
+            return false;
+        }
         let session = self
             .nodes
             .iter()
@@ -3230,7 +3491,15 @@ impl WorkbenchView {
         let session_id = session.id.clone();
         let workspace = workspace_id.to_string();
         let now = Instant::now();
-        let motion_enabled = !self.app_state.read(cx).reduce_motion() && self.window_active;
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let motion_enabled = !reduce_motion && self.window_active;
+        let leaving = self.pending_deletes.contains_key(session.id.as_str());
+        // 撤销恢复的行换一个代次，重播一次 180ms 入场淡入；普通行保持 0。
+        let row_generation = self
+            .returning_sessions
+            .get(session.id.as_str())
+            .copied()
+            .unwrap_or(0);
         let tools_opacity = {
             let tools = self
                 .session_tools_hover
@@ -3247,40 +3516,43 @@ impl WorkbenchView {
         let hover_weak = weak.clone();
         let hover_id = session.id.clone();
 
-        let rename = {
-            let weak = weak.clone();
-            let session_id = session_id.clone();
-            let title = session.title.clone();
-            icon_action(
-                SharedString::from(format!("wb-session-rename-{}", session.id)),
-                gpui_kit::assets::IconName::Pencil,
-                muted,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                let session_id = session_id.clone();
-                let title = title.clone();
-                let _ = weak.update(cx, |view, cx| {
-                    view.start_rename(&session_id, &title, window, cx)
-                });
-            })
-            .into_any_element()
-        };
-        let delete = {
-            let weak = weak.clone();
-            let session_id = session_id.clone();
-            icon_action(
-                SharedString::from(format!("wb-session-delete-{}", session.id)),
-                gpui_kit::assets::IconName::Trash,
-                muted,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
-                let session_id = session_id.clone();
-                let _ = weak.update(cx, |view, cx| view.delete_session(&session_id, cx));
-            })
-            .into_any_element()
-        };
+        let more_id = session.id.clone();
+        let more_menu_id = session.id.clone();
+        let more_title = session.title.clone();
+        let more_weak = weak.clone();
+        // 外层包一层拦下左键冒泡：省略号自身的 mouse-down 已由 Button 处理，
+        // 再冒到行上会顺带 select_session（Kettu `themed-row-menu` 同义）。
+        let more = probe(
+            div()
+                .id(SharedString::from(format!(
+                    "wb-session-more-wrap-{}",
+                    session.id
+                )))
+                .flex()
+                .items_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    probe_dynamic(
+                        Button::new(SharedString::from(format!("wb-session-more-{}", more_id)))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Ellipsis).size_3())
+                            .tooltip("会话操作"),
+                        {
+                            let selector_id = session.id.clone();
+                            move || format!("wb-session-more-{selector_id}")
+                        },
+                    )
+                    .dropdown_menu(move |menu, _, cx| {
+                        let danger = cx.theme().danger;
+                        session_menu_items(&more_weak, &more_menu_id, &more_title, danger)
+                            .into_iter()
+                            .fold(menu, |menu, item| menu.item(item))
+                    }),
+                ),
+            "wb-session-more",
+        )
+        .into_any_element();
 
         let body = if renaming {
             Input::new(&self.rename_input).small().into_any_element()
@@ -3294,9 +3566,24 @@ impl WorkbenchView {
                 .into_any_element()
         };
 
-        let row = h_flex()
+        let select_handler = {
+            let workspace = workspace.clone();
+            let session_id = session_id.clone();
+            move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                if leaving {
+                    return;
+                }
+                let workspace = workspace.clone();
+                let session_id = session_id.clone();
+                let _ = select_weak.update(cx, |view, cx| {
+                    view.select_session(&workspace, &session_id, cx)
+                });
+            }
+        };
+
+        let mut row = h_flex()
             .id(SharedString::from(format!("wb-session-{}", session.id)))
-            .h(px(28.))
+            .h(px(SESSION_ROW_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .pl(px(22.))
@@ -3305,9 +3592,14 @@ impl WorkbenchView {
             .items_center()
             .rounded(px(6.))
             .cursor_pointer()
-            .when(selected, |element| element.bg(accent.alpha(0.10)))
+            .when(selected && !leaving, |element| {
+                element.bg(accent.alpha(0.10))
+            })
             .hover(move |style| style.bg(hover))
             .on_hover(move |hovered, _, cx| {
+                if leaving {
+                    return;
+                }
                 let hover_id = hover_id.clone();
                 let _ = hover_weak.update(cx, |view, cx| {
                     let now = Instant::now();
@@ -3323,29 +3615,70 @@ impl WorkbenchView {
                     cx.notify();
                 });
             })
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let workspace = workspace.clone();
-                let session_id = session_id.clone();
-                let _ = select_weak.update(cx, |view, cx| {
-                    view.select_session(&workspace, &session_id, cx)
-                });
-            })
+            .on_mouse_down(MouseButton::Left, select_handler)
             .child(div().flex_shrink_0().size(px(6.)).rounded(px(999.)).bg(dot))
-            .child(body)
-            .child(
+            .child(body);
+        if !leaving {
+            row = row.child(
                 div()
                     .flex_shrink_0()
                     .opacity(tools_opacity)
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(rename)
-                    .child(delete),
+                    .child(more),
             );
+        }
+
+        if leaving {
+            // 删除行安静退出（Kettu row-exit QUIET）：150ms 淡出左移 12px，
+            // 再用 180ms 收高；reduce_motion 或窗口不在前台时不播动画——前者由
+            // 侧栏过滤直接跳过，后者等时间到后随下一次重绘移除。
+            if !motion_enabled {
+                return row.into_any_element();
+            }
+            return row
+                .with_animation(
+                    crate::motion::transition_id(
+                        "wb-session-row-exit",
+                        &session.id,
+                        row_generation,
+                    ),
+                    Animation::new(ROW_EXIT_TOTAL),
+                    |this, delta| {
+                        let elapsed = delta * ROW_EXIT_TOTAL.as_secs_f32();
+                        let fade = (elapsed / ROW_EXIT_FADE.as_secs_f32()).clamp(0.0, 1.0);
+                        let fade = crate::motion::ease_out_quint(fade);
+                        let collapse = ((elapsed - ROW_EXIT_FADE.as_secs_f32())
+                            / ROW_EXIT_COLLAPSE.as_secs_f32())
+                        .clamp(0.0, 1.0);
+                        let collapse = crate::motion::ease_standard(collapse);
+                        this.opacity(1.0 - fade)
+                            .relative()
+                            .left(px(-12.0 * fade))
+                            .h(px(SESSION_ROW_HEIGHT * (1.0 - collapse)))
+                            .min_h_0()
+                            .overflow_hidden()
+                    },
+                )
+                .into_any_element();
+        }
+
+        // 右键菜单与悬停省略号共用同一组条目。
+        let context_weak = weak.clone();
+        let context_id = session.id.clone();
+        let context_title = session.title.clone();
+        let row = row.context_menu(move |menu, _, cx| {
+            let danger = cx.theme().danger;
+            session_menu_items(&context_weak, &context_id, &context_title, danger)
+                .into_iter()
+                .fold(menu, |menu, item| menu.item(item))
+        });
+
         if motion_enabled {
-            // 新会话行有限淡入：180ms 从下方 4px 落位，播完即停。
+            // 新会话行 / 撤销返回行有限淡入：180ms 从下方 4px 落位，播完即停。
             row.with_animation(
-                crate::motion::transition_id("wb-session-row-in", &session.id, 0),
+                crate::motion::transition_id("wb-session-row-in", &session.id, row_generation),
                 Animation::new(crate::motion::DURATION_BASE).with_easing(crate::motion::ease_out),
                 |this, delta| this.opacity(delta).relative().top(px(4.0 * (1.0 - delta))),
             )
@@ -3370,6 +3703,7 @@ impl WorkbenchView {
             return div().into_any_element();
         }
         let muted = cx.theme().muted_foreground;
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
         let nodes = self.nodes.clone();
         let live_ids: HashSet<&str> = nodes
             .iter()
@@ -3394,6 +3728,12 @@ impl WorkbenchView {
                 continue;
             }
             for session in &node.sessions {
+                // 待删会话：退出动画播完（或 reduce_motion 立即）后不再占行。
+                if let Some(pending) = self.pending_deletes.get(session.id.as_str()) {
+                    if reduce_motion || pending.deleted_at.elapsed() >= ROW_EXIT_TOTAL {
+                        continue;
+                    }
+                }
                 tree = tree.child(self.render_session_row(
                     weak,
                     &node.workspace.id,
@@ -4009,6 +4349,85 @@ impl WorkbenchView {
         row.into_any_element()
     }
 
+    /// 删除会话后的撤销提示条：窗口内点「撤销」恢复全部待删会话，
+    /// 到期由定时器落库；单条与连续删除共用这一条提示。
+    fn render_undo_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.pending_deletes.is_empty() {
+            return None;
+        }
+        let (newest_id, newest) = self
+            .pending_deletes
+            .iter()
+            .max_by_key(|(_, pending)| pending.deleted_at)?;
+        let banner_key = format!("{}:{newest_id}", self.pending_deletes.len());
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let background = cx.theme().background;
+        let motion = !self.app_state.read(cx).reduce_motion() && self.window_active;
+        let message = if self.pending_deletes.len() == 1 {
+            format!("已删除会话「{}」", newest.title)
+        } else {
+            format!("已删除 {} 个会话", self.pending_deletes.len())
+        };
+        let weak_undo = cx.entity().downgrade();
+        let weak_dismiss = cx.entity().downgrade();
+        let banner = probe(
+            h_flex()
+                .id("wb-undo-delete")
+                .absolute()
+                .bottom(px(16.))
+                .right(px(16.))
+                .occlude()
+                .items_center()
+                .gap_2()
+                .pl(px(12.))
+                .pr(px(8.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(border)
+                .bg(background)
+                .shadow(vec![box_shadow(0., 8., 24., 0., black().opacity(0.18))])
+                .child(Icon::new(IconName::Trash).size_3().text_color(muted))
+                .child(div().max_w(px(260.)).truncate().text_sm().child(message))
+                .child(probe(
+                    Button::new("wb-undo-delete-action")
+                        .ghost()
+                        .small()
+                        .label("撤销")
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_undo.update(cx, |view, cx| view.undo_all_deletes(cx));
+                        }),
+                    "wb-undo-delete-action",
+                ))
+                .child(
+                    Button::new("wb-undo-delete-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X).size_3())
+                        .tooltip("立即删除")
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                weak_dismiss.update(cx, |view, cx| view.finalize_all_deletes(cx));
+                        }),
+                ),
+            "wb-undo-delete",
+        );
+        let banner: AnyElement = if motion {
+            banner
+                .with_animation(
+                    crate::motion::transition_id("wb-undo-delete-banner", &banner_key, 0),
+                    Animation::new(crate::motion::DURATION_RISE)
+                        .with_easing(crate::motion::ease_out_quint),
+                    |this, delta| this.opacity(delta),
+                )
+                .into_any_element()
+        } else {
+            banner.into_any_element()
+        };
+        Some(banner)
+    }
+
     fn render_main_body(
         &mut self,
         weak: &WeakEntity<Self>,
@@ -4189,7 +4608,9 @@ impl WorkbenchView {
         let Some((workspace, title)) = self.nodes.iter().find_map(|node| {
             node.sessions
                 .iter()
-                .find(|session| session.id == session_id)
+                .find(|session| {
+                    session.id == session_id && !self.pending_deletes.contains_key(&session.id)
+                })
                 .map(|session| (node.workspace.name.clone(), session.title.clone()))
         }) else {
             return;
@@ -7655,6 +8076,8 @@ impl Drop for WorkbenchView {
     fn drop(&mut self) {
         // 视图先走一步时也要把 Agent 子进程收干净，不留孤儿。
         self.shutdown_engine();
+        // 撤销窗口还没到期的删除也要落库，不因关窗而留下「假删除」。
+        self.flush_pending_deletes();
         self.shutdown_terminals();
     }
 }
@@ -7676,8 +8099,10 @@ impl Render for WorkbenchView {
             (!home_active || self.compact || self.split_open).then(|| self.render_main_header(cx));
         let body = self.render_main_body(&weak, window, cx);
         let drawer = (!home_active).then(|| self.render_terminal_drawer(&weak, cx));
+        let undo_banner = self.render_undo_banner(cx);
 
         probe(v_flex().id("wb-root"), "wb-root")
+            .relative()
             .size_full()
             .min_h_0()
             .overflow_hidden()
@@ -7693,6 +8118,7 @@ impl Render for WorkbenchView {
                     .child(body),
             )
             .when_some(drawer, |this, drawer| this.child(drawer))
+            .when_some(undo_banner, |this, banner| this.child(banner))
     }
 }
 
@@ -7736,6 +8162,55 @@ pub(super) fn centered_empty(
         );
     }
     body.into_any_element()
+}
+
+/// 一个会话的菜单条目：悬停省略号与右键菜单共用（Kettu `sessionMenuGroups` 的本地子集）。
+///
+/// 当前工作台真实支持的动作只有重命名与删除；未实现的 pin / fork / archive 等不摆假入口。
+fn session_menu_items(
+    weak: &WeakEntity<WorkbenchView>,
+    session_id: &str,
+    title: &str,
+    danger: Hsla,
+) -> Vec<PopupMenuItem> {
+    let rename = {
+        let weak = weak.clone();
+        let session_id = session_id.to_string();
+        let title = title.to_string();
+        PopupMenuItem::new("重命名")
+            .icon(Icon::new(IconName::Pencil).size_3())
+            .on_click(move |_, window, cx| {
+                let session_id = session_id.clone();
+                let title = title.clone();
+                let _ = weak.update(cx, |view, cx| {
+                    view.start_rename(&session_id, &title, window, cx)
+                });
+            })
+    };
+    let delete = {
+        let weak = weak.clone();
+        let session_id = session_id.to_string();
+        PopupMenuItem::element(move |_, _| {
+            h_flex()
+                .items_center()
+                .gap_1()
+                .text_color(danger)
+                .child(Icon::new(IconName::Trash).size_3().text_color(danger))
+                .child("删除")
+        })
+        .on_click(move |_, _, cx| {
+            let session_id = session_id.clone();
+            let _ = weak.update(cx, |view, cx| view.delete_session(&session_id, cx));
+        })
+    };
+    let mut items = Vec::with_capacity(4);
+    if !title.trim().is_empty() {
+        items.push(PopupMenuItem::label(title.to_string()));
+        items.push(PopupMenuItem::separator());
+    }
+    items.push(rename);
+    items.push(delete);
+    items
 }
 
 /// 一个紧凑的纯图标动作（20×20，常态半透明，悬停转全亮）。
@@ -7941,7 +8416,8 @@ mod layout_tests {
 
     use super::{
         choice_current, is_full_access_look, next_mode, AttachedFile, QueuedPrompt, SessionOptions,
-        TerminalTab, WorkbenchSidebar, WorkbenchView, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
+        TerminalTab, WorkbenchSidebar, WorkbenchView, DELETE_UNDO_WINDOW, HEADER_HEIGHT,
+        TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::routines_scheduler;
@@ -7949,12 +8425,13 @@ mod layout_tests {
     use crate::shell::workbench::context_panel::ContextTab;
     use crate::shell::workbench::handoff;
     use crate::shell::workbench::home::{HomeMode, HOME_GREETING};
-    use crate::shell::workbench::store::{workbench_db_path, WorkspaceNode};
+    use crate::shell::workbench::home_pickup;
+    use crate::shell::workbench::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
     use crate::terminal_surface::TerminalPane;
     use agents_db::{Message, MessageRepo, MessageRole, Session, SessionStatus, Workspace};
     use gpui_kit::{
-        point, px, size, AppContext as _, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent,
-        ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
+        point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, ScrollDelta,
+        ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
     };
     use melody_core::routines::{Routine, RoutineList, RoutineSchedule};
     use melody_core::{AppConfig, ConfigStore, CustomAgentConfig};
@@ -12247,6 +12724,481 @@ mod layout_tests {
         );
     }
 
+    /// 建一个带真实内存库（`WorkbenchStore::open_in_memory`）的工作台视图：
+    /// 不拉引擎子进程，但重命名 / 删除都真正落到仓储层。
+    fn memory_store_view_with_titles<'a>(
+        cx: &'a mut TestAppContext,
+        workspace_root: &str,
+        titles: &[&str],
+    ) -> (
+        Entity<WorkbenchView>,
+        &'a mut VisualTestContext,
+        Vec<String>,
+        tempfile::TempDir,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, view_cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        view_cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let store = WorkbenchStore::open_in_memory().expect("内存库");
+        let workspace = store
+            .add_workspace(Path::new(workspace_root))
+            .expect("工作区");
+        let mut session_ids = Vec::with_capacity(titles.len());
+        for title in titles {
+            let session = store.create_session(&workspace.id).expect("会话");
+            if *title != "新会话" {
+                store.rename_session(&session.id, title).expect("写入标题");
+            }
+            session_ids.push(session.id);
+        }
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.store = Some(store);
+                view.reload(cx);
+            });
+        });
+        (view, view_cx, session_ids, dir)
+    }
+
+    fn memory_store_view<'a>(
+        cx: &'a mut TestAppContext,
+        workspace_root: &str,
+        title: &str,
+    ) -> (
+        Entity<WorkbenchView>,
+        &'a mut VisualTestContext,
+        String,
+        tempfile::TempDir,
+    ) {
+        let (view, view_cx, mut ids, dir) =
+            memory_store_view_with_titles(cx, workspace_root, &[title]);
+        (view, view_cx, ids.remove(0), dir)
+    }
+
+    /// 行内重命名必须经 `WorkbenchStore::rename_session` 持久化，空白标题不覆盖。
+    #[gpui_kit::test]
+    fn session_rename_persists_in_store_and_ignores_blank(cx: &mut TestAppContext) {
+        let (view, view_cx, session_id, _dir) =
+            memory_store_view(cx, "/tmp/melody-m37-rename", "旧标题");
+        view_cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.start_rename(&session_id, "旧标题", window, cx);
+                view.rename_input.update(cx, |input, cx| {
+                    input.set_value("修复登录崩溃", window, cx);
+                });
+                view.commit_rename(cx);
+            });
+        });
+        assert_eq!(
+            view.read_with(view_cx, |view, _| {
+                view.session_by_id(&session_id)
+                    .map(|session| session.title.clone())
+            }),
+            Some("修复登录崩溃".to_string()),
+            "重命名后侧栏快照应更新"
+        );
+        assert_eq!(
+            view.read_with(view_cx, |view, _| {
+                view.store
+                    .as_ref()
+                    .and_then(|store| store.get_session(&session_id).ok().flatten())
+                    .map(|session| session.title)
+            }),
+            Some("修复登录崩溃".to_string()),
+            "重命名必须持久化到 WorkbenchStore"
+        );
+
+        // 空白标题等于取消：不能把已有标题清空。
+        view_cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.start_rename(&session_id, "修复登录崩溃", window, cx);
+                view.rename_input
+                    .update(cx, |input, cx| input.set_value("   ", window, cx));
+                view.commit_rename(cx);
+            });
+        });
+        assert_eq!(
+            view.read_with(view_cx, |view, _| {
+                view.store
+                    .as_ref()
+                    .and_then(|store| store.get_session(&session_id).ok().flatten())
+                    .map(|session| session.title)
+            }),
+            Some("修复登录崩溃".to_string()),
+            "空白标题不得覆盖已有标题"
+        );
+    }
+
+    /// 删除先隐藏行并出现撤销条；点「撤销」恢复会话且不删库。
+    #[gpui_kit::test]
+    fn delete_session_can_be_undone_before_window_expires(cx: &mut TestAppContext) {
+        let (view, view_cx, session_id, _dir) =
+            memory_store_view(cx, "/tmp/melody-m37-undo", "待删除会话");
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.delete_session(&session_id, cx));
+        });
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .pending_deletes
+                .contains_key(&session_id)),
+            "删除应先进入撤销窗口"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .store
+                .as_ref()
+                .and_then(|store| store.get_session(&session_id).ok().flatten())
+                .is_some()),
+            "撤销窗口内会话应仍在库里"
+        );
+
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let undo = view_cx
+            .debug_bounds("wb-undo-delete-action")
+            .expect("删除后应出现撤销按钮");
+        view_cx.simulate_click(undo.center(), Modifiers::default());
+
+        assert!(
+            view.read_with(view_cx, |view, _| view.pending_deletes.is_empty()),
+            "撤销后待删集合应清空"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .returning_sessions
+                .contains_key(&session_id)),
+            "撤销恢复的会话应标记返回动画代次"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .nodes
+                .iter()
+                .flat_map(|node| node.sessions.iter())
+                .any(|session| session.id == session_id)),
+            "撤销后侧栏应恢复该会话"
+        );
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view_cx.debug_bounds("wb-undo-delete").is_none(),
+            "撤销后提示条应消失"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .store
+                .as_ref()
+                .and_then(|store| store.get_session(&session_id).ok().flatten())
+                .is_some()),
+            "撤销后会话必须仍在库里"
+        );
+    }
+
+    /// 撤销窗口到期后，定时器把会话真正删库并清掉提示条。
+    #[gpui_kit::test]
+    fn delete_session_persists_after_undo_window_expires(cx: &mut TestAppContext) {
+        let (view, view_cx, session_id, _dir) =
+            memory_store_view(cx, "/tmp/melody-m37-expire", "到期删除");
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.delete_session(&session_id, cx));
+        });
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .pending_deletes
+                .contains_key(&session_id)),
+            "删除应先进入撤销窗口"
+        );
+
+        view_cx
+            .executor()
+            .advance_clock(DELETE_UNDO_WINDOW + std::time::Duration::from_millis(50));
+        view_cx.run_until_parked();
+
+        assert!(
+            view.read_with(view_cx, |view, _| view.pending_deletes.is_empty()),
+            "窗口到期后待删集合应清空"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view
+                .store
+                .as_ref()
+                .and_then(|store| store.get_session(&session_id).ok().flatten())
+                .is_none()),
+            "窗口到期后会话应真正删库"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| !view
+                .nodes
+                .iter()
+                .flat_map(|node| node.sessions.iter())
+                .any(|session| session.id == session_id)),
+            "到期后侧栏快照不再包含该会话"
+        );
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view_cx.debug_bounds("wb-undo-delete").is_none(),
+            "到期后提示条应消失"
+        );
+    }
+
+    /// 删除当前会话后：待删会话不得进入首页「继续会话」Pickup，也不可被选中。
+    #[gpui_kit::test]
+    fn delete_active_session_is_hidden_from_pickup_and_not_selectable(cx: &mut TestAppContext) {
+        let (view, view_cx, ids, _dir) =
+            memory_store_view_with_titles(cx, "/tmp/melody-m37-pickup", &["待删会话", "保留会话"]);
+        let (doomed, kept) = (ids[0].clone(), ids[1].clone());
+        let workspace_id = view.read_with(view_cx, |view, _| view.nodes[0].workspace.id.clone());
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.chats.entry(doomed.clone()).or_default().loaded = true;
+                view.active_workspace = Some(workspace_id.clone());
+                view.active_session = Some(doomed.clone());
+                cx.notify();
+            });
+        });
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.delete_session(&doomed, cx));
+        });
+        assert!(view.read_with(view_cx, |view, _| view
+            .pending_deletes
+            .contains_key(&doomed)));
+
+        // collect 过滤掉待删会话，其它会话仍在。
+        let pickup = view.read_with(view_cx, |view, _| {
+            home_pickup::collect(
+                &view.nodes,
+                view.active_session.as_deref(),
+                &view.statuses,
+                |id| view.pending_deletes.contains_key(id),
+            )
+        });
+        assert!(
+            pickup.iter().all(|entry| entry.session_id != doomed),
+            "待删会话不得进入 Pickup"
+        );
+        assert!(
+            pickup.iter().any(|entry| entry.session_id == kept),
+            "未删除的会话仍应在 Pickup 里"
+        );
+
+        // 首页实际渲染：只剩保留会话一行。
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view_cx.debug_bounds("wb-pickup").is_some(),
+            "保留会话应渲染 Pickup"
+        );
+        assert!(
+            view_cx.debug_bounds("wb-pickup-row-1").is_none(),
+            "待删会话不得占 Pickup 行"
+        );
+
+        // 待删会话不可选中，活会话查询也不可见。
+        let active_before = view.read_with(view_cx, |view, _| view.active_session.clone());
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select_session(&workspace_id, &doomed, cx)
+            });
+        });
+        assert_eq!(
+            view.read_with(view_cx, |view, _| view.active_session.clone()),
+            active_before,
+            "select_session 不得切进待删会话"
+        );
+        assert!(
+            view.read_with(view_cx, |view, _| view.session_by_id(&doomed).is_none()),
+            "待删会话对活会话查询不可见"
+        );
+    }
+
+    /// 连续删除共用一条撤销提示，点「撤销」一次恢复全部待删会话。
+    #[gpui_kit::test]
+    fn multi_delete_uses_one_undo_banner_and_restores_all(cx: &mut TestAppContext) {
+        let (view, view_cx, ids, _dir) =
+            memory_store_view_with_titles(cx, "/tmp/melody-m37-multi", &["会话甲", "会话乙"]);
+        let (first, second) = (ids[0].clone(), ids[1].clone());
+        view_cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.delete_session(&first, cx);
+                view.delete_session(&second, cx);
+            });
+        });
+        assert_eq!(
+            view.read_with(view_cx, |view, _| view.pending_deletes.len()),
+            2,
+            "两条删除都应在撤销窗口内"
+        );
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let undo = view_cx
+            .debug_bounds("wb-undo-delete-action")
+            .expect("多条删除共用一条撤销提示条");
+        view_cx.simulate_click(undo.center(), Modifiers::default());
+        assert!(
+            view.read_with(view_cx, |view, _| view.pending_deletes.is_empty()),
+            "点一次撤销应恢复全部待删会话"
+        );
+        for id in [first, second] {
+            assert!(
+                view.read_with(view_cx, |view, _| view
+                    .nodes
+                    .iter()
+                    .flat_map(|node| node.sessions.iter())
+                    .any(|session| session.id == id)),
+                "撤销后侧栏应恢复 {id}"
+            );
+            assert!(
+                view.read_with(view_cx, |view, _| view
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.get_session(&id).ok().flatten())
+                    .is_some()),
+                "撤销后库里应保留 {id}"
+            );
+        }
+        view_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view_cx.debug_bounds("wb-undo-delete").is_none(),
+            "撤销后提示条应消失"
+        );
+    }
+
+    /// 按会话行省略号只应打开菜单，不得通过冒泡触发选中会话。
+    #[gpui_kit::test]
+    fn ellipsis_press_does_not_select_session(cx: &mut TestAppContext) {
+        let (view, session_id, active_before, _dir) = {
+            let (view, view_cx, session_id, dir) =
+                memory_store_view(cx, "/tmp/melody-m37-ellipsis", "菜单会话");
+            let active_before = view.read_with(view_cx, |view, _| view.active_session.clone());
+            (view, session_id, active_before, dir)
+        };
+        let (_sidebar, sidebar_cx) =
+            cx.add_window_view(|_, cx| WorkbenchSidebar::new(view.clone(), cx));
+        sidebar_cx.simulate_resize(size(px(240.0), px(720.0)));
+        sidebar_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let more = sidebar_cx
+            .debug_bounds("wb-session-more")
+            .expect("会话行省略号应渲染");
+        sidebar_cx.simulate_mouse_down(more.center(), MouseButton::Left, Modifiers::default());
+        let active_after = sidebar_cx.update(|_, cx| view.read(cx).active_session.clone());
+        assert_eq!(active_after, active_before, "按省略号不得冒泡触发选中会话");
+        assert_ne!(active_after.as_deref(), Some(session_id.as_str()));
+    }
+
+    /// 删除运行中的会话再撤销：运行态归零、旧流式/审批态丢弃，后续发送直接派发。
+    #[gpui_kit::test]
+    fn undo_delete_of_running_session_resets_runtime_state(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            // 不存在的 Agent：引擎侧不会真的拉起子进程。
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("queue-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+
+        // 第一条消息：草稿落库并进入 Running。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.home_composer.update(cx, |state, cx| {
+                    state.set_value("第一条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Running)
+        );
+        assert!(
+            view.read_with(cx, |view, _| view
+                .nodes
+                .iter()
+                .flat_map(|node| node.sessions.iter())
+                .any(|session| session.id == session_id)),
+            "发送后会话应已落库进侧栏树"
+        );
+
+        // 删除运行中的会话 → 撤销。
+        view.update(cx, |view, cx| view.delete_session(&session_id, cx));
+        assert!(view.read_with(cx, |view, _| view.pending_deletes.contains_key(&session_id)));
+        view.update(cx, |view, cx| view.undo_all_deletes(cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Idle),
+            "撤销后运行态必须归零，不能永远停在 Running"
+        );
+        assert!(
+            view.read_with(cx, |view, _| !view.chats.contains_key(&session_id)),
+            "旧的流式 / 审批态应丢弃，待选中时重载历史"
+        );
+        assert!(
+            view.read_with(cx, |view, _| !view.history_requested.contains(&session_id)),
+            "历史加载标记应清掉，下次选中重新请求"
+        );
+
+        // 选中恢复的会话再发送：应直接派发，而不是因陈旧 Running 入队。
+        view.update(cx, |view, cx| {
+            view.select_session(&workspace.id, &session_id, cx)
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.composer.update(cx, |state, cx| {
+                    state.set_value("第二条".to_string(), window, cx);
+                });
+                view.send_prompt(window, cx);
+            });
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| {
+                view.queued
+                    .get(&session_id)
+                    .map(|queue| queue.len())
+                    .unwrap_or(0)
+            }),
+            0,
+            "撤销后发送不得被陈旧 Running 状态卡进队列"
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
+            Some(SessionStatus::Running),
+            "发送应直接进入新一轮 Running"
+        );
+    }
+
     /// 右栏新增的产物 / 看板 / 终端分页：真实扫描、快速切换会话、终端列表与展开抽屉。
     #[gpui_kit::test]
     fn context_panel_artifacts_board_and_terminal_tabs_work(cx: &mut TestAppContext) {
@@ -12400,6 +13352,84 @@ mod layout_tests {
                 view.app_state.read(cx).workbench().terminal_open
             }),
             "点击终端行应展开底部终端抽屉"
+        );
+    }
+
+    /// 删除拥有活动工作流的会话：runner 必须取消，不再卡住后续工作流启动。
+    #[gpui_kit::test]
+    fn deleting_session_cancels_owned_workflow_runner(cx: &mut TestAppContext) {
+        use melody_core::config::{WorkflowDefinition, WorkflowStepConfig};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let config = ConfigStore::new(dir.path().join("config"));
+        let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = view.update(cx, |view, _| {
+            view.store
+                .as_ref()
+                .expect("测试用 store 应已打开")
+                .add_workspace(&workspace_root)
+                .expect("添加工作区")
+        });
+        let session_id = view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("workflow-test-agent".to_string())
+            });
+            view.create_session(&workspace.id, cx);
+            view.active_session.clone().expect("草稿会话已是当前会话")
+        });
+        let workflow = WorkflowDefinition {
+            id: "delete-flow".to_string(),
+            name: "删除取消".to_string(),
+            description: "验证删除会话取消工作流".to_string(),
+            steps: vec![WorkflowStepConfig {
+                id: "a".to_string(),
+                name: "第一步".to_string(),
+                prompt: "执行 a".to_string(),
+                agent_preset: None,
+                approval_gate: true,
+            }],
+        };
+        assert!(
+            view.update(cx, |view, cx| view.start_workflow_run(
+                &workflow,
+                &session_id,
+                cx
+            )),
+            "工作流应能启动"
+        );
+        assert!(view
+            .read_with(cx, |view, _| view.workflow_run.as_ref().is_some_and(
+                |run| run.is_active() && run.session_id() == session_id
+            )));
+
+        // 删除拥有该工作流的会话：CloseSession 不补发 TurnFinished/Status，
+        // runner 不能停在 Running/AwaitingApproval。
+        view.update(cx, |view, cx| view.delete_session(&session_id, cx));
+        assert!(
+            view.read_with(cx, |view, _| view
+                .workflow_run
+                .as_ref()
+                .is_none_or(|run| !run.is_active())),
+            "删除会话必须取消其活动工作流"
+        );
+
+        // 撤销恢复后，新工作流应能重新启动（不会被陈旧 is_active 挡住）。
+        view.update(cx, |view, cx| view.undo_all_deletes(cx));
+        assert!(
+            view.update(cx, |view, cx| view.start_workflow_run(
+                &workflow,
+                &session_id,
+                cx
+            )),
+            "撤销后应能再次启动工作流"
         );
     }
 }

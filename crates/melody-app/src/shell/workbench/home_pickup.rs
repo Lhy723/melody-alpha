@@ -50,19 +50,21 @@ pub(super) struct PickupEntry {
     pub(super) status: SessionStatus,
 }
 
-/// 从真实会话树收集可继续的会话：排除当前会话，按最近活动倒序截断。
+/// 从真实会话树收集可继续的会话：排除当前会话与待删会话，按最近活动倒序截断。
 ///
 /// `live_statuses` 是本进程里的实时状态（比落库快照新），缺省回落到会话自身的
-/// `status`。没有任何会话时返回空，调用方据此不渲染 Pickup。
+/// `status`；`hidden` 用来滤掉撤销窗口内尚未真正删库的会话。没有任何会话时
+/// 返回空，调用方据此不渲染 Pickup。
 pub(super) fn collect(
     nodes: &[WorkspaceNode],
     active_session: Option<&str>,
     live_statuses: &HashMap<String, SessionStatus>,
+    hidden: impl Fn(&str) -> bool,
 ) -> Vec<PickupEntry> {
     let mut entries: Vec<PickupEntry> = Vec::new();
     for node in nodes {
         for session in &node.sessions {
-            if active_session == Some(session.id.as_str()) {
+            if active_session == Some(session.id.as_str()) || hidden(&session.id) {
                 continue;
             }
             let status = live_statuses
@@ -130,7 +132,12 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let entries = collect(&self.nodes, self.active_session.as_deref(), &self.statuses);
+        let entries = collect(
+            &self.nodes,
+            self.active_session.as_deref(),
+            &self.statuses,
+            |session_id| self.is_pending_delete(session_id),
+        );
         self.home
             .sync_pickup_rows(entries.len(), expanded_height(entries.len()));
         if entries.is_empty() {
@@ -393,12 +400,25 @@ mod tests {
             node("beta", vec![newer]),
         ];
 
-        let entries = collect(&nodes, Some("s-active"), &HashMap::new());
+        let entries = collect(&nodes, Some("s-active"), &HashMap::new(), |_| false);
         assert_eq!(entries.len(), 2, "当前会话不列进 Pickup");
         assert_eq!(entries[0].session_id, "s-new", "最近活动的排前面");
         assert_eq!(entries[0].workspace_name, "beta");
         assert_eq!(entries[1].session_id, "s-old");
         assert_eq!(entries[1].workspace_name, "alpha");
+    }
+
+    #[test]
+    fn collect_skips_pending_deleted_sessions() {
+        let mut doomed = session("待删", 30);
+        doomed.id = "s-doomed".to_string();
+        let mut kept = session("保留", 10);
+        kept.id = "s-kept".to_string();
+        let nodes = vec![node("alpha", vec![doomed, kept])];
+
+        let entries = collect(&nodes, None, &HashMap::new(), |id| id == "s-doomed");
+        assert_eq!(entries.len(), 1, "撤销窗口内的会话不得进入 Pickup");
+        assert_eq!(entries[0].session_id, "s-kept");
     }
 
     #[test]
@@ -414,7 +434,7 @@ mod tests {
         let mut live = HashMap::new();
         live.insert("s-7".to_string(), SessionStatus::Running);
 
-        let entries = collect(&nodes, None, &live);
+        let entries = collect(&nodes, None, &live, |_| false);
         assert_eq!(entries.len(), PICKUP_LIMIT, "超出上限应截断");
         assert_eq!(entries[0].session_id, "s-7");
         assert_eq!(entries[0].status, SessionStatus::Running, "实时状态优先");
@@ -425,8 +445,8 @@ mod tests {
     #[test]
     fn collect_returns_empty_without_real_sessions() {
         let nodes = vec![node("alpha", Vec::new())];
-        assert!(collect(&nodes, None, &HashMap::new()).is_empty());
-        assert!(collect(&[], None, &HashMap::new()).is_empty());
+        assert!(collect(&nodes, None, &HashMap::new(), |_| false).is_empty());
+        assert!(collect(&[], None, &HashMap::new(), |_| false).is_empty());
     }
 
     #[test]
