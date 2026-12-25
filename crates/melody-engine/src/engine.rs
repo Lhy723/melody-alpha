@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use agents_acp::protocol::{question_answer_content, Question, QuestionAction, QuestionAnswer};
 use agents_acp::{
     AcpClient, AgentPreset, AgentRegistry, McpServerConfig, PlanStatus, PromptOutcome, PromptPart,
     RpcId, SessionConfig, SessionEvent, SessionHandle, ToolCallUpdate,
@@ -273,6 +274,12 @@ impl Engine {
                 request_id,
                 option_id,
             } => self.respond_permission(&session_id, request_id, option_id),
+            EngineCmd::RespondQuestion {
+                session_id,
+                request_id,
+                action,
+                answers,
+            } => self.respond_question(&session_id, request_id, action, answers),
             EngineCmd::LoadHistory { session_id } => self.load_history(session_id),
             EngineCmd::Shutdown => {}
         }
@@ -909,6 +916,13 @@ impl Engine {
         let Some(mut slot) = self.slots.remove(session_id) else {
             return;
         };
+        // 会话关闭时把未回答的提问逐个通知界面收起（客户端 `shutdown` 也会
+        // 清掉等待中的反向请求）。
+        let pending_questions: Vec<RpcId> = slot
+            .questions
+            .drain(..)
+            .map(|question| question.request_id)
+            .collect();
         slot.fork_pending = false;
         if let Some(stream) = slot.stream_task {
             stream.abort();
@@ -917,6 +931,12 @@ impl Engine {
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(SHUTDOWN_GRACE, client.cancel()).await;
                 let _ = tokio::time::timeout(SHUTDOWN_GRACE, client.shutdown()).await;
+            });
+        }
+        for request_id in pending_questions {
+            let _ = self.events.send(EngineEvent::QuestionResolved {
+                session_id: session_id.to_string(),
+                request_id,
             });
         }
     }
@@ -959,6 +979,70 @@ impl Engine {
                     let _ = tx.send(SlotEvent::StoreFailed {
                         session_id: sid,
                         message: format!("审批回写失败：{error}"),
+                    });
+                }
+            });
+        }
+    }
+
+    fn respond_question(
+        &mut self,
+        session_id: &str,
+        request_id: RpcId,
+        action: QuestionAction,
+        answers: Vec<QuestionAnswer>,
+    ) {
+        let mut out = Vec::new();
+        let mut client = None;
+        let mut reply = None;
+        if let Some(slot) = self.slots.get_mut(session_id) {
+            let Some(position) = slot
+                .questions
+                .iter()
+                .position(|question| question.request_id == request_id)
+            else {
+                return;
+            };
+            let Some(pending) = slot.questions.remove(position) else {
+                return;
+            };
+            let (action, content) = match action {
+                QuestionAction::Accept => {
+                    match question_answer_content(&pending.questions, &answers) {
+                        Some(content) => (QuestionAction::Accept, Some(content)),
+                        // 必答题未答（界面已拦截，这里兜底）：按拒绝回，避免发出非法 content。
+                        None => (QuestionAction::Decline, None),
+                    }
+                }
+                other => (other, None),
+            };
+            let running = slot.turn.is_some();
+            slot.status = if running {
+                SessionStatus::Running
+            } else {
+                SessionStatus::Idle
+            };
+            client = slot.client.clone();
+            out.push(EngineEvent::QuestionResolved {
+                session_id: session_id.to_string(),
+                request_id: request_id.clone(),
+            });
+            out.push(EngineEvent::Status {
+                session_id: session_id.to_string(),
+                status: slot.status,
+                error: None,
+            });
+            reply = Some((action, content));
+        }
+        self.emit_all(out);
+        if let (Some(client), Some((action, content))) = (client, reply) {
+            let tx = self.slot_tx.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                if let Err(error) = client.respond_question(request_id, action, content).await {
+                    let _ = tx.send(SlotEvent::StoreFailed {
+                        session_id: sid,
+                        message: format!("提问回写失败：{error}"),
                     });
                 }
             });
@@ -1405,6 +1489,33 @@ impl Engine {
                         error: None,
                     });
                 }
+                SessionEvent::QuestionRequest {
+                    request_id,
+                    request,
+                } => {
+                    let queue = slot.questions.len() + 1;
+                    let title = request.title();
+                    let message = request.message.clone();
+                    let questions = request.questions.clone();
+                    slot.questions.push_back(QuestionPending {
+                        request_id: request_id.clone(),
+                        questions: questions.clone(),
+                    });
+                    slot.status = SessionStatus::WaitingApproval;
+                    out.push(EngineEvent::QuestionRequest {
+                        session_id: session_id.to_string(),
+                        request_id,
+                        title,
+                        message,
+                        questions,
+                        queue,
+                    });
+                    out.push(EngineEvent::Status {
+                        session_id: session_id.to_string(),
+                        status: SessionStatus::WaitingApproval,
+                        error: None,
+                    });
+                }
                 SessionEvent::ModeChanged { mode_id } => {
                     if let Some(turn) = slot.turn.as_mut() {
                         turn.mode = Some(mode_id.clone());
@@ -1474,6 +1585,7 @@ impl Engine {
             let duration_ms = turn.duration_ms;
             stored = Some(turn.into_message(session_id));
             drain_permissions(slot, session_id, &mut out);
+            drain_questions(slot, session_id, &mut out);
             slot.status = SessionStatus::Idle;
             out.push(EngineEvent::TurnFinished {
                 session_id: session_id.to_string(),
@@ -1502,6 +1614,7 @@ impl Engine {
             slot.starting = false;
             slot.flush = None;
             drain_permissions(slot, session_id, &mut out);
+            drain_questions(slot, session_id, &mut out);
             if slot.status != SessionStatus::Error {
                 slot.status = SessionStatus::Idle;
             }
@@ -1530,6 +1643,7 @@ impl Engine {
         let mut stored = None;
         if let Some(slot) = self.slots.get_mut(session_id) {
             drain_permissions(slot, session_id, &mut out);
+            drain_questions(slot, session_id, &mut out);
             slot.status = SessionStatus::Error;
             // 回合失败多半意味着子进程已经没了：摘掉死掉的 client，下一条
             // 消息重新握手（并走 `session/load` 续接），而不是继续往一个
@@ -1970,10 +2084,25 @@ fn drain_permissions(slot: &mut Slot, session_id: &str, out: &mut Vec<EngineEven
     }
 }
 
+/// 清空待回答提问队列，并逐个通知界面收起残留提问卡。
+fn drain_questions(slot: &mut Slot, session_id: &str, out: &mut Vec<EngineEvent>) {
+    for question in slot.questions.drain(..) {
+        out.push(EngineEvent::QuestionResolved {
+            session_id: session_id.to_string(),
+            request_id: question.request_id,
+        });
+    }
+}
+
 struct PendingPrompt {
     text: String,
     resources: Vec<PromptResource>,
     parts: Vec<PromptPart>,
+}
+
+struct QuestionPending {
+    request_id: RpcId,
+    questions: Vec<Question>,
 }
 
 struct Slot {
@@ -1984,6 +2113,7 @@ struct Slot {
     acp_session_id: Option<String>,
     turn: Option<Turn>,
     permissions: VecDeque<crate::types::PermissionView>,
+    questions: VecDeque<QuestionPending>,
     /// 握手完成前积压的用户输入（通常只有一条）。
     pending_prompts: VecDeque<PendingPrompt>,
     /// 分叉请求已发出但还没收到结果：期间不允许并发分叉、新 prompt 或 steer。
@@ -2008,6 +2138,7 @@ impl Slot {
             acp_session_id: None,
             turn: None,
             permissions: VecDeque::new(),
+            questions: VecDeque::new(),
             pending_prompts: VecDeque::new(),
             fork_pending: false,
             stream_task: None,
@@ -2207,5 +2338,355 @@ mod tests {
             .map(|server| server.name.as_str())
             .collect();
         assert_eq!(names, vec!["files"]);
+    }
+
+    #[test]
+    fn drain_questions_resolves_pending_requests() {
+        let mut slot = Slot::new(SessionKey {
+            session_id: "s1".to_string(),
+            workspace: PathBuf::new(),
+            agent_id: "fake".to_string(),
+            acp_session_id: None,
+            model: None,
+            mode: None,
+            effort: None,
+        });
+        slot.questions.push_back(QuestionPending {
+            request_id: RpcId::Number(3),
+            questions: Vec::new(),
+        });
+        let mut out = Vec::new();
+        drain_questions(&mut slot, "s1", &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            &out[0],
+            EngineEvent::QuestionResolved { session_id, request_id }
+                if session_id == "s1" && request_id == &RpcId::Number(3)
+        ));
+        assert!(slot.questions.is_empty());
+    }
+
+    /// 假 ACP Agent：收到 prompt 后发 `elicitation/create`（form 表单），
+    /// 把客户端回来的 result 追加写到 `FAKE_QUESTION_ECHO`，再回 `end_turn`。
+    const FAKE_QUESTION_AGENT: &str = r##"
+import json, os, sys
+
+echo_path = os.environ["FAKE_QUESTION_ECHO"]
+session_id = "question-session"
+seq = 0
+pending = {}
+
+def send(frame):
+    sys.stdout.write(json.dumps(frame, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def reply(rid, result):
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        frame = json.loads(raw)
+    except Exception:
+        continue
+    method = frame.get("method")
+    if not method:
+        rid = frame.get("id")
+        if rid in pending:
+            prompt_id = pending.pop(rid)
+            with open(echo_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"requestId": rid, "result": frame.get("result")}, ensure_ascii=False) + "\n")
+            reply(prompt_id, {"stopReason": "end_turn", "usage": {"inputTokens": 11, "outputTokens": 22}})
+        continue
+    if method == "initialize":
+        reply(frame.get("id"), {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False}},
+            "agentInfo": {"name": "question-agent", "version": "0.0.1"}
+        })
+    elif method == "session/new":
+        reply(frame.get("id"), {
+            "sessionId": session_id,
+            "models": {"currentModelId": "fake-model", "availableModels": [{"modelId": "fake-model", "name": "Fake"}]},
+            "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]}
+        })
+    elif method == "session/load":
+        session_id = frame.get("params", {}).get("sessionId", session_id)
+        reply(frame.get("id"), {"sessionId": session_id})
+    elif method == "session/prompt":
+        seq += 1
+        rid = 9000 + seq
+        pending[rid] = frame.get("id")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "先确认一下。"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "method": "elicitation/create", "params": {
+            "mode": "form",
+            "sessionId": session_id,
+            "toolCallId": "tool-ask",
+            "message": "部署前确认",
+            "requestedSchema": {
+                "type": "object",
+                "required": ["q1"],
+                "properties": {
+                    "q1": {"type": "string", "title": "环境", "oneOf": [{"const": "staging", "title": "预发", "description": "预发环境"}, {"const": "prod", "title": "生产"}]},
+                    "q2": {"type": "array", "title": "检查项", "items": {"anyOf": [{"const": "tests", "title": "测试"}, {"const": "lint", "title": "Lint"}]}},
+                    "q3": {"type": "string", "title": "备注"}
+                }
+            }
+        }})
+"##;
+
+    fn drive_events(
+        engine: &mut crate::runtime::EngineHandle,
+        deadline: Instant,
+        mut done: impl FnMut(&[EngineEvent]) -> bool,
+    ) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            while let Some(event) = engine.poll() {
+                events.push(event);
+            }
+            if done(&events) {
+                return events;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("等待引擎事件超时，已收到 {} 条", events.len());
+    }
+
+    fn echo_results(path: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    #[test]
+    fn engine_question_roundtrip_echoes_answers_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("agents.db");
+        let config_dir = dir.path().join("config");
+        let workspace_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let echo_path = dir.path().join("echo.jsonl");
+        let script_path = dir.path().join("fake_question_agent.py");
+        std::fs::write(&script_path, FAKE_QUESTION_AGENT).unwrap();
+
+        let db = Db::open(&db_path).unwrap();
+        db.migrate().unwrap();
+        let workspace = agents_db::Workspace::new("melody", workspace_dir.to_string_lossy());
+        agents_db::WorkspaceRepo::new(db.clone())
+            .insert(&workspace)
+            .unwrap();
+        let session = agents_db::Session::new(&workspace.id, "question", "提问测试");
+        agents_db::SessionRepo::new(db.clone())
+            .insert(&session)
+            .unwrap();
+
+        let python = if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            "python3"
+        } else {
+            "python"
+        };
+        let preset = agents_acp::AgentPreset {
+            id: "question".to_string(),
+            name: "Question Agent".to_string(),
+            description: "测试用提问 Agent".to_string(),
+            command: python.to_string(),
+            args: vec![script_path.to_string_lossy().to_string()],
+            env: [(
+                "FAKE_QUESTION_ECHO".to_string(),
+                echo_path.to_string_lossy().to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            distribution: agents_acp::Distribution::binary(python),
+            website: String::new(),
+            docs_url: String::new(),
+        };
+        let mut engine = crate::runtime::EngineRuntime::start(
+            crate::runtime::EngineConfig::new(db_path, config_dir).with_agents(vec![preset]),
+        )
+        .into_handle();
+        let key = SessionKey {
+            session_id: session.id.clone(),
+            workspace: workspace_dir,
+            agent_id: "question".to_string(),
+            acp_session_id: None,
+            model: None,
+            mode: None,
+            effort: None,
+        };
+
+        // 第 1 轮：三题（单选 / 多选 / 自由文本），全部回答后 Accept。
+        let deadline = Instant::now() + Duration::from_secs(20);
+        engine.send(EngineCmd::SendPrompt {
+            session: key.clone(),
+            text: "部署".to_string(),
+        });
+        let events = drive_events(&mut engine, deadline, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::QuestionRequest { .. }))
+        });
+        let (request_id, title, message, questions, queue) = events
+            .iter()
+            .find_map(|event| match event {
+                EngineEvent::QuestionRequest {
+                    request_id,
+                    title,
+                    message,
+                    questions,
+                    queue,
+                    ..
+                } => Some((
+                    request_id.clone(),
+                    title.clone(),
+                    message.clone(),
+                    questions.clone(),
+                    *queue,
+                )),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(title, "部署前确认");
+        assert_eq!(message, "部署前确认");
+        assert_eq!(queue, 1);
+        assert_eq!(questions.len(), 3);
+        assert_eq!(questions[0].title, "环境");
+        assert_eq!(questions[0].options[0].value, "staging");
+        assert_eq!(
+            questions[0].options[0].description.as_deref(),
+            Some("预发环境")
+        );
+        assert!(questions[1].multi_select);
+        assert_eq!(questions[1].options.len(), 2);
+        assert!(questions[2].options.is_empty() && questions[2].allows_text);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::Status {
+                status: SessionStatus::WaitingApproval,
+                ..
+            }
+        )));
+
+        engine.send(EngineCmd::RespondQuestion {
+            session_id: session.id.clone(),
+            request_id: request_id.clone(),
+            action: QuestionAction::Accept,
+            answers: vec![
+                QuestionAnswer {
+                    question: 0,
+                    choices: vec![1],
+                    text: String::new(),
+                },
+                QuestionAnswer {
+                    question: 1,
+                    choices: vec![0, 1],
+                    text: String::new(),
+                },
+                QuestionAnswer {
+                    question: 2,
+                    choices: Vec::new(),
+                    text: "尽快".to_string(),
+                },
+            ],
+        });
+        let events = drive_events(&mut engine, deadline, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::TurnFinished { .. }))
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::QuestionResolved { request_id: id, .. } if id == &request_id
+        )));
+        let echoed = echo_results(&echo_path);
+        assert_eq!(echoed.len(), 1, "Accept 应回写一次响应");
+        assert_eq!(echoed[0]["requestId"], 9001);
+        assert_eq!(echoed[0]["result"]["action"], "accept");
+        assert_eq!(echoed[0]["result"]["content"]["q1"], "prod");
+        assert_eq!(
+            echoed[0]["result"]["content"]["q2"],
+            serde_json::json!(["tests", "lint"])
+        );
+        assert_eq!(echoed[0]["result"]["content"]["q3"], "尽快");
+
+        // 第 2 / 3 轮：Decline 与 Cancel 只回动作，不带 content。
+        for (action, expected) in [
+            (QuestionAction::Decline, "decline"),
+            (QuestionAction::Cancel, "cancel"),
+        ] {
+            engine.send(EngineCmd::SendPrompt {
+                session: key.clone(),
+                text: format!("{expected} 轮"),
+            });
+            let events = drive_events(&mut engine, deadline, |events| {
+                events
+                    .iter()
+                    .any(|event| matches!(event, EngineEvent::QuestionRequest { .. }))
+            });
+            let request_id = events
+                .iter()
+                .find_map(|event| match event {
+                    EngineEvent::QuestionRequest { request_id, .. } => Some(request_id.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            engine.send(EngineCmd::RespondQuestion {
+                session_id: session.id.clone(),
+                request_id,
+                action,
+                answers: Vec::new(),
+            });
+            drive_events(&mut engine, deadline, |events| {
+                events
+                    .iter()
+                    .any(|event| matches!(event, EngineEvent::TurnFinished { .. }))
+            });
+            let echoed = echo_results(&echo_path);
+            let last = echoed.last().unwrap();
+            assert_eq!(last["result"]["action"], expected);
+            assert!(last["result"].get("content").is_none());
+        }
+        assert_eq!(echo_results(&echo_path).len(), 3);
+
+        // 第 4 轮：必答题未答却发 Accept：引擎兜底按 decline 回，不发非法 content。
+        engine.send(EngineCmd::SendPrompt {
+            session: key.clone(),
+            text: "空答轮".to_string(),
+        });
+        let events = drive_events(&mut engine, deadline, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::QuestionRequest { .. }))
+        });
+        let request_id = events
+            .iter()
+            .find_map(|event| match event {
+                EngineEvent::QuestionRequest { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        engine.send(EngineCmd::RespondQuestion {
+            session_id: session.id.clone(),
+            request_id,
+            action: QuestionAction::Accept,
+            answers: Vec::new(),
+        });
+        drive_events(&mut engine, deadline, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::TurnFinished { .. }))
+        });
+        let echoed = echo_results(&echo_path);
+        let last = echoed.last().unwrap();
+        assert_eq!(last["result"]["action"], "decline");
     }
 }

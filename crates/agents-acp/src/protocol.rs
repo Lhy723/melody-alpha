@@ -105,6 +105,8 @@ pub struct ClientCapabilities {
     pub fs: FsCapabilities,
     /// 是否实现 `terminal/*` 反向请求。
     pub terminal: bool,
+    /// 结构化提问能力（`elicitation/create`）。
+    pub elicitation: ElicitationCapabilities,
     /// 未知字段保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -115,6 +117,7 @@ impl Default for ClientCapabilities {
         Self {
             fs: FsCapabilities::default(),
             terminal: false,
+            elicitation: ElicitationCapabilities::default(),
             extra: Map::new(),
         }
     }
@@ -122,7 +125,8 @@ impl Default for ClientCapabilities {
 
 impl ClientCapabilities {
     /// 本 crate 真实实现的能力集：`fs/read_text_file`、`fs/write_text_file`、
-    /// `terminal/*`。声明必须与实现一致，否则 Agent 会发来我们答不了的反向请求。
+    /// `terminal/*`、`elicitation/create` 的 form 模式。声明必须与实现一致，
+    /// 否则 Agent 会发来我们答不了的反向请求。
     pub fn full() -> Self {
         Self {
             fs: FsCapabilities {
@@ -130,9 +134,40 @@ impl ClientCapabilities {
                 write_text_file: true,
             },
             terminal: true,
+            elicitation: ElicitationCapabilities::form_only(),
             extra: Map::new(),
         }
     }
+}
+
+/// 结构化提问能力：只声明 `form` 模式（`url` 模式不打开外部页面）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ElicitationCapabilities {
+    /// 接受 `mode: "form"` 的 `elicitation/create`。
+    pub form: ElicitationFormCapabilities,
+    /// 未知字段保留。
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ElicitationCapabilities {
+    /// 只支持表单提问。
+    pub fn form_only() -> Self {
+        Self {
+            form: ElicitationFormCapabilities::default(),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// `form` 模式的能力对象（线上形状为 `{}`）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ElicitationFormCapabilities {
+    /// 未知字段保留。
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// 文件系统能力。
@@ -1033,6 +1068,570 @@ impl PermissionOutcome {
     }
 }
 
+// ── 结构化提问 ─────────────────────────────────────────────────────────────
+
+/// 一张表单最多接受的题目数；超出按不认识的表单一律拒绝。
+pub const MAX_QUESTIONS: usize = 32;
+/// 一道题最多接受的选项数。
+pub const MAX_QUESTION_OPTIONS: usize = 64;
+/// 题目标题最大字符数。
+pub const MAX_QUESTION_TITLE_CHARS: usize = 200;
+/// 题目说明最大字符数。
+pub const MAX_QUESTION_DESCRIPTION_CHARS: usize = 500;
+/// 表单顶部说明最大字符数。
+pub const MAX_QUESTION_MESSAGE_CHARS: usize = 2000;
+
+fn cap_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut capped: String = text.chars().take(max.saturating_sub(1)).collect();
+    capped.push('…');
+    capped
+}
+
+/// 一道选择题的选项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionOption {
+    /// 回传给 Agent 的值。
+    pub value: String,
+    /// 展示标题（会按 [`MAX_QUESTION_TITLE_CHARS`] 截断）。
+    pub label: String,
+    /// 选项说明（可空，按 [`MAX_QUESTION_DESCRIPTION_CHARS`] 截断）。
+    pub description: Option<String>,
+}
+
+/// 表单里的一道问题。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    /// 主字段 key（单选/多选/自由文本字段）。
+    pub key: String,
+    /// 题目标题。
+    pub title: String,
+    /// 题目说明。
+    pub description: Option<String>,
+    /// 预设选项（自由文本题为空）。
+    pub options: Vec<QuestionOption>,
+    /// 是否多选。
+    pub multi_select: bool,
+    /// 是否接受用户自己输入的文本。
+    pub allows_text: bool,
+    /// 选择题的 `_other` 附属字段（自由文本题与无 `_other` 的题为 `None`）。
+    pub other_key: Option<String>,
+    /// 选项列表里表示「其他」的取值；配 `_other` 字段时由自定义文本替代。
+    pub other_value: Option<String>,
+    /// 是否必填（必答题没答时不能提交 Accept）。
+    pub required: bool,
+}
+
+impl Question {
+    /// 该题在给定答项下是否已有有效回答。
+    pub fn is_answered(&self, answer: &QuestionAnswer) -> bool {
+        let text = answer.text.trim();
+        if self.options.is_empty() {
+            return !text.is_empty();
+        }
+        if answer
+            .choices
+            .iter()
+            .any(|&index| index < self.options.len())
+        {
+            return true;
+        }
+        // 纯文本只有在 `_other` 存在、且不是「必答但没有 other 选项」时才算
+        // 答了本题；否则 Accept 会缺必答主字段（解析期也会拒绝这种配对）。
+        !text.is_empty()
+            && self.other_key.is_some()
+            && (!self.required || self.other_value.is_some())
+    }
+
+    /// 这题当前选中的取值（按选项顺序，去重）。
+    fn picked_values(&self, choices: &[usize]) -> Vec<String> {
+        let mut indices: Vec<usize> = choices
+            .iter()
+            .copied()
+            .filter(|&index| index < self.options.len())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let mut picked: Vec<String> = Vec::with_capacity(indices.len());
+        for index in indices {
+            let value = self.options[index].value.clone();
+            if !picked.contains(&value) {
+                picked.push(value);
+            }
+        }
+        picked
+    }
+}
+
+/// 题目在 JSON Schema 属性里的自然顺序：`q2` 排在 `q10` 前、`question_2` 排在 `question_10` 前。
+fn natural_key_order(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(key: &str) -> (&str, Option<u64>) {
+        let digits = key.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return (key, None);
+        }
+        let split_at = key.len() - digits;
+        match key[split_at..].parse::<u64>() {
+            Ok(number) => (&key[..split_at], Some(number)),
+            Err(_) => (key, None),
+        }
+    }
+    match (split(a), split(b)) {
+        ((prefix_a, Some(number_a)), (prefix_b, Some(number_b))) if prefix_a == prefix_b => {
+            number_a.cmp(&number_b)
+        }
+        _ => a.cmp(b),
+    }
+}
+
+fn parse_question_options(list: &Value) -> Option<Vec<QuestionOption>> {
+    let items = list.as_array()?;
+    if items.is_empty() || items.len() > MAX_QUESTION_OPTIONS {
+        return None;
+    }
+    let mut options: Vec<QuestionOption> = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::String(value) => {
+                let label = value.trim();
+                if label.is_empty() {
+                    return None;
+                }
+                options.push(QuestionOption {
+                    value: value.clone(),
+                    label: cap_chars(label, MAX_QUESTION_TITLE_CHARS),
+                    description: None,
+                });
+            }
+            Value::Object(option) => {
+                let value = option.get("const").and_then(Value::as_str)?;
+                if value.trim().is_empty() {
+                    return None;
+                }
+                let title = option.get("title").and_then(Value::as_str)?;
+                let title = title.trim();
+                if title.is_empty() {
+                    return None;
+                }
+                let description = option
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| cap_chars(text, MAX_QUESTION_DESCRIPTION_CHARS));
+                options.push(QuestionOption {
+                    value: value.to_string(),
+                    label: cap_chars(title, MAX_QUESTION_TITLE_CHARS),
+                    description,
+                });
+            }
+            _ => return None,
+        }
+    }
+    if options.iter().enumerate().any(|(index, option)| {
+        options[..index]
+            .iter()
+            .any(|known| known.value == option.value)
+    }) {
+        return None;
+    }
+    Some(options)
+}
+
+/// 字段是不是「选择题」（string + oneOf/enum，或 array + items 选项）。
+fn is_choice_field(field: &Map<String, Value>) -> bool {
+    match field.get("type").and_then(Value::as_str) {
+        Some("string") => field.get("oneOf").is_some() || field.get("enum").is_some(),
+        Some("array") => true,
+        _ => false,
+    }
+}
+
+/// 字段是不是「纯文本题」（string，且没有 oneOf/enum）。
+fn is_open_text_field(field: &Map<String, Value>) -> bool {
+    field.get("type").and_then(Value::as_str) == Some("string")
+        && field.get("oneOf").is_none()
+        && field.get("enum").is_none()
+}
+
+fn choice_options(field: &Map<String, Value>) -> Option<Vec<QuestionOption>> {
+    match field.get("type").and_then(Value::as_str)? {
+        "string" => {
+            let list = field.get("oneOf").or_else(|| field.get("enum"))?;
+            parse_question_options(list)
+        }
+        "array" => {
+            let items = field.get("items")?.as_object()?;
+            let list = items
+                .get("anyOf")
+                .or_else(|| items.get("oneOf"))
+                .or_else(|| items.get("enum"))?;
+            parse_question_options(list)
+        }
+        _ => None,
+    }
+}
+
+/// 把 `requestedSchema` 解析成题目列表；不是可展示的表单（未知类型、空选项、
+/// 重复选项、必填的 `_other` 等）返回 `None`。
+pub fn parse_question_form(schema: &Value) -> Option<Vec<Question>> {
+    let root = schema.as_object()?;
+    if let Some(kind) = root.get("type").and_then(Value::as_str) {
+        if kind != "object" {
+            return None;
+        }
+    }
+    let properties = root.get("properties")?.as_object()?;
+    if properties.is_empty() {
+        return None;
+    }
+    let required: Vec<&str> = match root.get("required") {
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => return None,
+    };
+    let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+    keys.sort_by(|a, b| natural_key_order(a, b));
+
+    // 先配对 `x` 与 `x_other`：`x` 是选择题、`x_other` 是纯文本。
+    let mut paired_other: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut consumed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for key in &keys {
+        let Some(base) = key.strip_suffix("_other") else {
+            continue;
+        };
+        if base.is_empty() || !properties.contains_key(base) {
+            continue;
+        }
+        let base_field = properties.get(base)?.as_object()?;
+        let other_field = properties.get(*key)?.as_object()?;
+        if !is_choice_field(base_field) || !is_open_text_field(other_field) {
+            return None;
+        }
+        if required.contains(key) {
+            return None;
+        }
+        paired_other.insert(base, *key);
+        consumed.insert(*key);
+    }
+
+    let mut questions: Vec<Question> = Vec::new();
+    for key in &keys {
+        if consumed.contains(key) {
+            continue;
+        }
+        if key.is_empty() || key.chars().count() > MAX_QUESTION_TITLE_CHARS {
+            return None;
+        }
+        let field = properties.get(*key)?.as_object()?;
+        let other_key = paired_other.get(key).map(|value| (*value).to_string());
+        let is_choice = is_choice_field(field);
+        if !is_choice && !is_open_text_field(field) {
+            return None;
+        }
+        // 孤儿 `_other`（没有主字段）按 agy 的开放式问题处理；有主字段但主字段不是
+        // 选择题时已在上面的配对循环里拒绝。
+        if key.ends_with("_other") && !is_open_text_field(field) {
+            return None;
+        }
+        let raw_title = field
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        let title = cap_chars(raw_title.unwrap_or(key), MAX_QUESTION_TITLE_CHARS);
+        let description = field
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| cap_chars(text, MAX_QUESTION_DESCRIPTION_CHARS));
+        let is_required = required.contains(key);
+        if !is_choice {
+            questions.push(Question {
+                key: (*key).to_string(),
+                title,
+                description,
+                options: Vec::new(),
+                multi_select: false,
+                allows_text: true,
+                other_key: None,
+                other_value: None,
+                required: is_required,
+            });
+            continue;
+        }
+        let multi_select = field.get("type").and_then(Value::as_str) == Some("array");
+        let mut options = choice_options(field)?;
+        let mut other_value = None;
+        if other_key.is_some() {
+            if let Some(position) = options
+                .iter()
+                .position(|option| option.value.eq_ignore_ascii_case("other"))
+            {
+                let option = options.remove(position);
+                other_value = Some(option.value);
+            }
+        }
+        if options.is_empty() {
+            return None;
+        }
+        // 必答选择题配了 `_other` 却没有 `other` 选项：用户只填自定义文本时主字段
+        // 会被省略，Accept 就违反 Agent 自己的 required 约束（agy 的表单没有
+        // required，不受影响；Droid 配了 `other` 选项）。解析期直接拒绝配对。
+        if is_required && other_key.is_some() && other_value.is_none() {
+            return None;
+        }
+        questions.push(Question {
+            key: (*key).to_string(),
+            title,
+            description,
+            options,
+            multi_select,
+            allows_text: other_key.is_some(),
+            other_key,
+            other_value,
+            required: is_required,
+        });
+        if questions.len() > MAX_QUESTIONS {
+            return None;
+        }
+    }
+    if questions.is_empty() || questions.len() > MAX_QUESTIONS {
+        return None;
+    }
+    Some(questions)
+}
+
+/// 用户对一道题的回答（选项下标 + 自定义文本）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionAnswer {
+    /// 题目下标（对应 [`QuestionRequest::questions`]）。
+    pub question: usize,
+    /// 选中的选项下标（按选项顺序；重复下标在映射时去掉）。
+    pub choices: Vec<usize>,
+    /// 自定义文本或自由文本。
+    pub text: String,
+}
+
+/// 用户对一张提问表单的最终动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionAction {
+    /// 提交回答。
+    Accept,
+    /// 拒绝回答（Agent 可按跳过处理）。
+    Decline,
+    /// 取消（用户中止 / 请求撤回）。
+    Cancel,
+}
+
+/// 已确定的提问答复：动作 + （仅 Accept 时）表单 content。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionReply {
+    /// 用户动作。
+    pub action: QuestionAction,
+    /// 表单 content（仅 Accept 使用）。
+    pub content: Option<Map<String, Value>>,
+}
+
+impl QuestionReply {
+    /// 构造一次接受答复。
+    pub fn accept(content: Map<String, Value>) -> Self {
+        Self {
+            action: QuestionAction::Accept,
+            content: Some(content),
+        }
+    }
+
+    /// 构造一次拒绝 / 取消答复。
+    pub fn from_action(action: QuestionAction) -> Self {
+        Self {
+            action,
+            content: None,
+        }
+    }
+
+    /// `elicitation/create` 的响应体。
+    pub fn to_value(&self) -> Value {
+        self.action.response(self.content.clone())
+    }
+}
+
+impl QuestionAction {
+    /// 线上的 `action` 字面量。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Cancel => "cancel",
+        }
+    }
+
+    /// `elicitation/create` 的响应体：只有 Accept 带 `content`。
+    pub fn response(self, content: Option<Map<String, Value>>) -> Value {
+        match self {
+            Self::Accept => serde_json::json!({
+                "action": "accept",
+                "content": content.unwrap_or_default(),
+            }),
+            Self::Decline => serde_json::json!({ "action": "decline" }),
+            Self::Cancel => serde_json::json!({ "action": "cancel" }),
+        }
+    }
+}
+
+/// `elicitation/create`（`mode: "form"`）的归一化提问请求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionRequest {
+    /// 会话 id（params 可能不带）。
+    pub session_id: String,
+    /// 触发提问的工具调用 id（可选）。
+    pub tool_call_id: Option<String>,
+    /// 表单顶部的说明文字。
+    pub message: String,
+    /// 题目列表。
+    pub questions: Vec<Question>,
+}
+
+impl QuestionRequest {
+    /// 解析 `elicitation/create` 的 params；不是 form 表单或 schema 不支持时返回 `None`。
+    pub fn from_params(params: &Value) -> Option<Self> {
+        let root = params.as_object()?;
+        if root.get("mode").and_then(Value::as_str) != Some("form") {
+            return None;
+        }
+        let schema = root
+            .get("requestedSchema")
+            .or_else(|| root.get("requested_schema"))?;
+        let questions = parse_question_form(schema)?;
+        let message = root
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| cap_chars(text, MAX_QUESTION_MESSAGE_CHARS))
+            .unwrap_or_default();
+        let session_id = root
+            .get("sessionId")
+            .or_else(|| root.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let tool_call_id = root
+            .get("toolCallId")
+            .or_else(|| root.get("tool_call_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        Some(Self {
+            session_id,
+            tool_call_id,
+            message,
+            questions,
+        })
+    }
+
+    /// 卡片标题：优先表单 message，没有就用第一题标题。
+    pub fn title(&self) -> String {
+        if !self.message.is_empty() {
+            self.message.clone()
+        } else {
+            self.questions
+                .first()
+                .map(|question| question.title.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    /// 把答项映射成表单 `content`；必答题未答或没有任何可发送字段时返回 `None`。
+    pub fn answer_content(&self, answers: &[QuestionAnswer]) -> Option<Map<String, Value>> {
+        question_answer_content(&self.questions, answers)
+    }
+}
+
+/// 将题目与答项映射成 `elicitation/create` 的 `content` 字段。
+///
+/// 选择题按选项值回写；带 `_other` 的选择题把自定义文本写进 `_other` 字段
+/// （Droid 风格：选项里有 `other` 时同时回写 `other` 选项值）；自由文本题写回
+/// 自己的字段；必答题没答或最终没有字段可发时返回 `None`。
+pub fn question_answer_content(
+    questions: &[Question],
+    answers: &[QuestionAnswer],
+) -> Option<Map<String, Value>> {
+    let mut content = Map::new();
+    let mut answered = vec![false; questions.len()];
+    for answer in answers {
+        let Some(question) = questions.get(answer.question) else {
+            continue;
+        };
+        let text = answer.text.trim();
+        if question.options.is_empty() {
+            if text.is_empty() {
+                continue;
+            }
+            content.insert(question.key.clone(), Value::String(text.to_string()));
+            answered[answer.question] = true;
+            continue;
+        }
+        let mut picked = question.picked_values(&answer.choices);
+        let mut has_answer = false;
+        if !text.is_empty() && question.other_key.is_some() {
+            if let Some(other_key) = &question.other_key {
+                content.insert(other_key.clone(), Value::String(text.to_string()));
+                has_answer = true;
+            }
+            if question.multi_select {
+                if let Some(other_value) = &question.other_value {
+                    if !picked.iter().any(|known| known == other_value) {
+                        picked.push(other_value.clone());
+                    }
+                }
+            }
+        }
+        if question.multi_select {
+            if !picked.is_empty() {
+                content.insert(
+                    question.key.clone(),
+                    Value::Array(picked.into_iter().map(Value::String).collect()),
+                );
+                has_answer = true;
+            }
+        } else if !text.is_empty() && question.other_value.is_some() {
+            // Droid 风格：选项里的 `other` 由自定义文本替代，文本优先于已选项。
+            if let Some(other_value) = &question.other_value {
+                content.insert(question.key.clone(), Value::String(other_value.clone()));
+                has_answer = true;
+            }
+        } else if let Some(value) = picked.first() {
+            content.insert(question.key.clone(), Value::String(value.clone()));
+            has_answer = true;
+        }
+        if has_answer {
+            answered[answer.question] = true;
+        }
+    }
+    for (index, question) in questions.iter().enumerate() {
+        if !question.required {
+            continue;
+        }
+        if !answered[index] {
+            return None;
+        }
+        // 必答选择题必须真正回写主字段（只填 `_other` 文本不算答了本题）。
+        if !question.options.is_empty() && !content.contains_key(&question.key) {
+            return None;
+        }
+    }
+    if content.is_empty() {
+        None
+    } else {
+        Some(content)
+    }
+}
+
 // ── 会话 ───────────────────────────────────────────────────────────────────
 
 /// MCP server 的环境变量。
@@ -1925,6 +2524,445 @@ mod tests {
             McpServerConfig::remote("e", McpTransport::Stdio, "https://x").is_none(),
             "stdio 不能建成远程条目"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn client_capabilities_advertise_form_elicitation() -> Result<(), Box<dyn std::error::Error>> {
+        let value = serde_json::to_value(ClientCapabilities::full())?;
+        assert_eq!(value["elicitation"]["form"], serde_json::json!({}));
+        assert!(value["elicitation"].get("url").is_none());
+        Ok(())
+    }
+
+    fn question_a_other() -> Question {
+        let mut question = choice_question("q_choice", "可选选择", &[("a", "A"), ("b", "B")]);
+        question.required = false;
+        question.allows_text = true;
+        question.other_key = Some("q_choice_other".to_string());
+        question
+    }
+
+    fn choice_question(key: &str, title: &str, options: &[(&str, &str)]) -> Question {
+        Question {
+            key: key.to_string(),
+            title: title.to_string(),
+            description: None,
+            options: options
+                .iter()
+                .map(|(value, label)| QuestionOption {
+                    value: (*value).to_string(),
+                    label: (*label).to_string(),
+                    description: None,
+                })
+                .collect(),
+            multi_select: false,
+            allows_text: false,
+            other_key: None,
+            other_value: None,
+            required: true,
+        }
+    }
+
+    #[test]
+    fn parses_single_multi_and_open_questions() -> Result<(), Box<dyn std::error::Error>> {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["q1", "q3"],
+            "properties": {
+                "q2": {
+                    "type": "array",
+                    "title": "选几个",
+                    "description": "可多选",
+                    "items": {
+                        "anyOf": [
+                            { "const": "a", "title": "甲", "description": "第一个" },
+                            { "const": "b", "title": "乙" }
+                        ]
+                    }
+                },
+                "q1": {
+                    "type": "string",
+                    "title": "选一个",
+                    "oneOf": [
+                        { "const": "x", "title": "X 选项", "description": " 描述 " },
+                        { "const": "y", "title": "Y 选项" }
+                    ]
+                },
+                "q3": { "type": "string", "title": "你的想法" },
+                "q10": { "type": "string", "title": "第十题", "enum": ["e1", "e2"] }
+            }
+        });
+        let questions = parse_question_form(&schema).ok_or("应解析成功")?;
+        let keys: Vec<&str> = questions.iter().map(|q| q.key.as_str()).collect();
+        assert_eq!(keys, vec!["q1", "q2", "q3", "q10"], "按数字自然顺序");
+        assert!(!questions[0].multi_select && !questions[0].allows_text);
+        assert_eq!(questions[0].options[0].description.as_deref(), Some("描述"));
+        assert!(questions[0].required);
+        assert!(questions[1].multi_select);
+        assert_eq!(questions[1].description.as_deref(), Some("可多选"));
+        assert_eq!(questions[1].options.len(), 2);
+        assert!(questions[2].options.is_empty() && questions[2].allows_text);
+        assert!(questions[2].required);
+        assert_eq!(questions[3].options[1].value, "e2");
+        Ok(())
+    }
+
+    #[test]
+    fn pairs_other_fields_for_agy_and_droid_forms() -> Result<(), Box<dyn std::error::Error>> {
+        let agy = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "q1": {
+                    "type": "string",
+                    "title": "选方案",
+                    "oneOf": [{ "const": "fast", "title": "快" }, { "const": "safe", "title": "稳" }]
+                },
+                "q1_other": { "type": "string", "title": "其他" },
+                "q2_other": { "type": "string", "title": "补充说明" }
+            }
+        });
+        let questions = parse_question_form(&agy).ok_or("agy 表单应解析成功")?;
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].other_key.as_deref(), Some("q1_other"));
+        assert!(questions[0].allows_text);
+        assert_eq!(questions[1].key, "q2_other");
+        assert!(questions[1].options.is_empty());
+
+        let droid = serde_json::json!({
+            "type": "object",
+            "required": ["question_1"],
+            "properties": {
+                "question_1": {
+                    "type": "string",
+                    "title": "用哪个？",
+                    "oneOf": [
+                        { "const": "a", "title": "A" },
+                        { "const": "other", "title": "其他" }
+                    ]
+                },
+                "question_1_other": { "type": "string" }
+            }
+        });
+        let questions = parse_question_form(&droid).ok_or("droid 表单应解析成功")?;
+        assert_eq!(questions[0].options.len(), 1);
+        assert_eq!(questions[0].other_value.as_deref(), Some("other"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_question_schemas() {
+        let cases = [
+            serde_json::json!({ "type": "array", "properties": {} }),
+            serde_json::json!({ "type": "object", "properties": {} }),
+            serde_json::json!({
+                "type": "object",
+                "properties": { "q1": { "type": "string", "title": "空选项", "oneOf": [] } }
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": { "q1": { "type": "number", "title": "数字" } }
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": { "q1": { "type": "boolean", "title": "布尔" } }
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "重复",
+                        "oneOf": [
+                            { "const": "a", "title": "A" },
+                            { "const": "a", "title": "A2" }
+                        ]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": { "q1": { "type": "string", "oneOf": [{ "const": "a" }] } }
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "题",
+                        "oneOf": [{ "const": "a", "title": "A" }]
+                    },
+                    "q1_other": { "type": "string" }
+                },
+                "required": ["q1_other"]
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": { "q1": { "type": "array", "title": "缺 items" } }
+            }),
+            // 必答单选配 `_other` 但没有 `other` 选项：只填文本会漏掉必答主字段。
+            serde_json::json!({
+                "type": "object",
+                "required": ["q1"],
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "单选",
+                        "oneOf": [
+                            { "const": "a", "title": "A" },
+                            { "const": "b", "title": "B" }
+                        ]
+                    },
+                    "q1_other": { "type": "string" }
+                }
+            }),
+            // 必答多选同理。
+            serde_json::json!({
+                "type": "object",
+                "required": ["question_1"],
+                "properties": {
+                    "question_1": {
+                        "type": "array",
+                        "title": "多选",
+                        "items": { "anyOf": [{ "const": "a", "title": "A" }] }
+                    },
+                    "question_1_other": { "type": "string" }
+                }
+            }),
+        ];
+        for schema in cases {
+            assert!(parse_question_form(&schema).is_none(), "应拒绝：{schema}");
+        }
+        assert!(QuestionRequest::from_params(&serde_json::json!({
+            "mode": "url",
+            "message": "打开链接",
+            "url": "https://example.com",
+            "requestedSchema": { "type": "object", "properties": { "q1": { "type": "string" } } }
+        }))
+        .is_none());
+        assert!(QuestionRequest::from_params(&serde_json::json!({ "mode": "form" })).is_none());
+    }
+
+    #[test]
+    fn caps_titles_descriptions_and_question_count() -> Result<(), Box<dyn std::error::Error>> {
+        let long_title = "题".repeat(MAX_QUESTION_TITLE_CHARS + 20);
+        let long_description = "说".repeat(MAX_QUESTION_DESCRIPTION_CHARS + 20);
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "q1": { "type": "string", "title": long_title, "description": long_description }
+            }
+        });
+        let questions = parse_question_form(&schema).ok_or("应解析成功")?;
+        assert_eq!(
+            questions[0].title.chars().count(),
+            MAX_QUESTION_TITLE_CHARS,
+            "标题按字符截断（含省略号）"
+        );
+        assert!(questions[0].title.ends_with('…'));
+        assert_eq!(
+            questions[0]
+                .description
+                .as_deref()
+                .map(|d| d.chars().count()),
+            Some(MAX_QUESTION_DESCRIPTION_CHARS)
+        );
+
+        let mut properties = Map::new();
+        for index in 0..=MAX_QUESTIONS {
+            properties.insert(
+                format!("q{index}"),
+                serde_json::json!({ "type": "string", "title": format!("题 {index}") }),
+            );
+        }
+        assert!(
+            parse_question_form(&serde_json::json!({ "type": "object", "properties": properties }))
+                .is_none(),
+            "超过题目上限应整体拒绝"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_form_params_and_title() -> Result<(), Box<dyn std::error::Error>> {
+        let params = serde_json::json!({
+            "mode": "form",
+            "sessionId": "sess-1",
+            "toolCallId": "call-9",
+            "message": " 请先回答几个问题 ",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "选一个",
+                        "oneOf": [{ "const": "a", "title": "A" }, { "const": "b", "title": "B" }]
+                    }
+                }
+            }
+        });
+        let request = QuestionRequest::from_params(&params).ok_or("应解析成功")?;
+        assert_eq!(request.session_id, "sess-1");
+        assert_eq!(request.tool_call_id.as_deref(), Some("call-9"));
+        assert_eq!(request.message, "请先回答几个问题");
+        assert_eq!(request.title(), "请先回答几个问题");
+
+        let mut no_message = params.clone();
+        no_message["message"] = serde_json::json!("");
+        let request = QuestionRequest::from_params(&no_message).ok_or("应解析成功")?;
+        assert_eq!(request.title(), "选一个");
+        Ok(())
+    }
+
+    #[test]
+    fn maps_question_answers_to_content_and_actions() -> Result<(), Box<dyn std::error::Error>> {
+        let single = choice_question("q1", "选一个", &[("a", "A"), ("b", "B")]);
+        let mut multi = choice_question("q2", "多选", &[("x", "X"), ("y", "Y"), ("z", "Z")]);
+        multi.multi_select = true;
+        multi.required = false;
+        let mut open = choice_question("q3", "自由", &[]);
+        open.required = false;
+        let mut other = choice_question("q4", "其他", &[("p", "P"), ("q", "Q")]);
+        other.required = false;
+        other.allows_text = true;
+        other.other_key = Some("q4_other".to_string());
+        let questions = vec![single, multi, open, other];
+
+        let content = question_answer_content(
+            &questions,
+            &[
+                QuestionAnswer {
+                    question: 0,
+                    choices: vec![1],
+                    text: String::new(),
+                },
+                QuestionAnswer {
+                    question: 1,
+                    choices: vec![2, 0, 2],
+                    text: String::new(),
+                },
+                QuestionAnswer {
+                    question: 2,
+                    choices: Vec::new(),
+                    text: "  补充  ".to_string(),
+                },
+                QuestionAnswer {
+                    question: 3,
+                    choices: vec![0],
+                    text: "自己的话".to_string(),
+                },
+            ],
+        )
+        .ok_or("全部必答已答")?;
+        assert_eq!(content.get("q1"), Some(&serde_json::json!("b")));
+        assert_eq!(content.get("q2"), Some(&serde_json::json!(["x", "z"])));
+        assert_eq!(content.get("q3"), Some(&serde_json::json!("补充")));
+        assert_eq!(content.get("q4"), Some(&serde_json::json!("p")));
+        assert_eq!(
+            content.get("q4_other"),
+            Some(&serde_json::json!("自己的话"))
+        );
+
+        // 必答题未答 → None；全部可选题都未答 → None。
+        assert!(question_answer_content(&questions, &[]).is_none());
+        let optional: Vec<Question> = questions
+            .iter()
+            .map(|question| {
+                let mut question = question.clone();
+                question.required = false;
+                question
+            })
+            .collect();
+        assert!(question_answer_content(&optional, &[]).is_none());
+
+        // 必答选择题（没有 other 选项）只填 `_other` 文本：不能算答了必答题，
+        // 映射返回 None，避免 Accept 漏掉 required 主字段。
+        let mut required_other = choice_question("q5", "必答选择", &[("a", "A"), ("b", "B")]);
+        required_other.allows_text = true;
+        required_other.other_key = Some("q5_other".to_string());
+        assert!(question_answer_content(
+            &[required_other.clone()],
+            &[QuestionAnswer {
+                question: 0,
+                choices: Vec::new(),
+                text: "只有文本".to_string(),
+            }],
+        )
+        .is_none());
+        let content = question_answer_content(
+            &[required_other],
+            &[QuestionAnswer {
+                question: 0,
+                choices: vec![0],
+                text: "附注".to_string(),
+            }],
+        )
+        .ok_or("选了选项即可答")?;
+        assert_eq!(content.get("q5"), Some(&serde_json::json!("a")));
+        assert_eq!(content.get("q5_other"), Some(&serde_json::json!("附注")));
+
+        // agy 风格的可选题只填 `_other` 文本：只回写附属字段，主字段省略。
+        let content = question_answer_content(
+            &[question_a_other()],
+            &[QuestionAnswer {
+                question: 0,
+                choices: Vec::new(),
+                text: "自己的话".to_string(),
+            }],
+        )
+        .ok_or("可选题文本可单独提交")?;
+        assert!(!content.contains_key("q_choice"));
+        assert_eq!(
+            content.get("q_choice_other"),
+            Some(&serde_json::json!("自己的话"))
+        );
+
+        // Droid 的 other 选项：文本存在时主字段回写 other 选项值。
+        let mut droid = choice_question("question_1", "选", &[("a", "A"), ("other", "其他")]);
+        droid.options.remove(1);
+        droid.allows_text = true;
+        droid.other_key = Some("question_1_other".to_string());
+        droid.other_value = Some("other".to_string());
+        let content = question_answer_content(
+            &[droid.clone()],
+            &[QuestionAnswer {
+                question: 0,
+                choices: Vec::new(),
+                text: "自定义".to_string(),
+            }],
+        )
+        .ok_or("文本回答可接受")?;
+        assert_eq!(content.get("question_1"), Some(&serde_json::json!("other")));
+        assert_eq!(
+            content.get("question_1_other"),
+            Some(&serde_json::json!("自定义"))
+        );
+        // 选项与文本同时存在时文本优先，主字段仍是 `other`。
+        let content = question_answer_content(
+            &[droid],
+            &[QuestionAnswer {
+                question: 0,
+                choices: vec![0],
+                text: "自定义".to_string(),
+            }],
+        )
+        .ok_or("文本回答可接受")?;
+        assert_eq!(content.get("question_1"), Some(&serde_json::json!("other")));
+
+        // 动作响应体：只有 accept 带 content。
+        assert_eq!(
+            QuestionAction::Accept.response(Some(content.clone())),
+            serde_json::json!({ "action": "accept", "content": content })
+        );
+        assert_eq!(
+            QuestionAction::Decline.response(None),
+            serde_json::json!({ "action": "decline" })
+        );
+        assert_eq!(
+            QuestionAction::Cancel.response(None),
+            serde_json::json!({ "action": "cancel" })
+        );
+        assert_eq!(QuestionAction::Accept.as_str(), "accept");
         Ok(())
     }
 }

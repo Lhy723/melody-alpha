@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -44,8 +44,9 @@ use crate::process::AgentProcess;
 use crate::protocol::{
     AgentCapabilities, AvailableCommand, ContentBlock, InitializeParams, InitializeResult,
     LoadSessionParams, McpServerConfig, NewSessionParams, PermissionOutcome, PermissionRequest,
-    PlanEntry, PromptPart, PromptResponse, SessionEfforts, SessionInfo, SessionModels,
-    SessionModes, StopReason, ToolCall, ToolCallUpdate, Usage, ACP_PROTOCOL_VERSION,
+    PlanEntry, PromptPart, PromptResponse, QuestionAction, QuestionReply, QuestionRequest,
+    SessionEfforts, SessionInfo, SessionModels, SessionModes, StopReason, ToolCall, ToolCallUpdate,
+    Usage, ACP_PROTOCOL_VERSION,
 };
 use crate::registry::AgentPreset;
 use crate::rpc::{RpcErrorObject, RpcId, RpcMessage, INTERNAL_ERROR, METHOD_NOT_FOUND};
@@ -301,6 +302,13 @@ pub enum SessionEvent {
         /// 归一化请求。
         request: PermissionRequest,
     },
+    /// 需要用户回答结构化提问（用 `respond_question` 回传）。
+    QuestionRequest {
+        /// 反向请求 id。
+        request_id: RpcId,
+        /// 归一化表单提问。
+        request: QuestionRequest,
+    },
     /// 模式变化。
     ModeChanged {
         /// 新模式 id。
@@ -442,6 +450,7 @@ struct Inner {
     writer: Mutex<Option<LineWriter>>,
     pending: StdMutex<HashMap<RpcId, oneshot::Sender<Result<Value, RpcErrorObject>>>>,
     permissions: StdMutex<HashMap<RpcId, oneshot::Sender<PermissionOutcome>>>,
+    questions: StdMutex<HashMap<RpcId, oneshot::Sender<QuestionReply>>>,
     next_id: AtomicI64,
     session_id: StdRwLock<String>,
     /// 本次握手是否真的走成了 `session/load`（false = 新建会话）。
@@ -630,6 +639,7 @@ impl AcpClient {
             writer: Mutex::new(Some(LineWriter::new(writer))),
             pending: StdMutex::new(HashMap::new()),
             permissions: StdMutex::new(HashMap::new()),
+            questions: StdMutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
             session_id: StdRwLock::new(String::new()),
             resumed: AtomicBool::new(false),
@@ -1100,6 +1110,7 @@ impl AcpClient {
                 inner.terminate_process();
                 // 进程都没了，不会再有响应：把所有等待者放掉，避免 prompt 永久悬挂。
                 inner.fail_pending("Agent 已被强制结束，当前回合没有响应");
+                lock(&inner.questions).clear();
                 inner.finish_turn(epoch);
                 inner
                     .emit(SessionEvent::TurnFinished {
@@ -1133,6 +1144,28 @@ impl AcpClient {
         };
         sender.send(outcome).map_err(|_| {
             AcpError::protocol(format!("审批请求 {} 的等待方已结束", request_id.display()))
+        })
+    }
+
+    /// 回传结构化提问的答复。
+    ///
+    /// 只有 `Accept` 会带 `content`；`Decline` / `Cancel` 只回动作。
+    pub async fn respond_question(
+        &self,
+        request_id: RpcId,
+        action: QuestionAction,
+        content: Option<Map<String, Value>>,
+    ) -> AcpResult<()> {
+        let sender = lock(&self.inner.questions).remove(&request_id);
+        let Some(sender) = sender else {
+            return Err(AcpError::protocol(format!(
+                "提问请求 {} 不存在（可能已超时或已回传）",
+                request_id.display()
+            )));
+        };
+        let reply = QuestionReply { action, content };
+        sender.send(reply).map_err(|_| {
+            AcpError::protocol(format!("提问请求 {} 的等待方已结束", request_id.display()))
         })
     }
 
@@ -1501,10 +1534,25 @@ impl Inner {
         Ok(turn.epoch)
     }
 
+    /// 在回合仍运行时登记提问等待者；回合一结束就登记失败（返回 false），
+    /// 避免「提问请求与回合结束并发」时把 waiter 留到一个再也不会被清理的表里。
+    fn register_question(&self, request_id: RpcId, sender: oneshot::Sender<QuestionReply>) -> bool {
+        let turn = lock(&self.turn);
+        if !turn.running {
+            return false;
+        }
+        lock(&self.questions).insert(request_id, sender);
+        true
+    }
+
     fn finish_turn(&self, epoch: u64) {
         let mut turn = lock(&self.turn);
         if turn.epoch == epoch {
             turn.running = false;
+            drop(turn);
+            // 回合已结束：Agent 不会再等这张表单的答复，清掉等待项让反向请求
+            // 处理任务按 Cancel 收尾，不留永久挂起的等待者。
+            lock(&self.questions).clear();
         }
     }
 
@@ -1689,6 +1737,9 @@ impl Inner {
             "session/request_permission" => {
                 self.handle_permission_request(id.clone(), params).await
             }
+            "elicitation/create" | "elicitation/request" => {
+                self.handle_question_request(id.clone(), params).await
+            }
             "fs/read_text_file" => self.handle_read_text_file(params).await,
             "fs/write_text_file" => self.handle_write_text_file(params).await,
             "terminal/create" => self.handle_terminal_create(params).await,
@@ -1746,6 +1797,40 @@ impl Inner {
             }
         };
         Ok(json!({ "outcome": outcome.to_value() }))
+    }
+
+    /// 处理 `elicitation/create`（`mode: "form"`）结构化提问：解析表单 → 发
+    /// [`SessionEvent::QuestionRequest`] → 等 `respond_question`。不认识的表单
+    /// （url 模式、非法 schema）按 `decline` 回，避免 Agent 的回合永久挂起。
+    async fn handle_question_request(&self, request_id: RpcId, params: Value) -> AcpResult<Value> {
+        let Some(request) = QuestionRequest::from_params(&params) else {
+            return Ok(QuestionAction::Decline.response(None));
+        };
+        let (sender, receiver) = oneshot::channel();
+        if !self.register_question(request_id.clone(), sender) {
+            // 回合已经结束（或还没开始）：Agent 不会再等这张表单。
+            return Ok(QuestionAction::Cancel.response(None));
+        }
+        self.emit(SessionEvent::QuestionRequest {
+            request_id: request_id.clone(),
+            request,
+        })
+        .await;
+        let reply = match self.config.turn_timeout {
+            Some(duration) => match tokio::time::timeout(duration, receiver).await {
+                Ok(Ok(reply)) => reply,
+                // 超时或等待方消失：按取消处理，并清掉残留的等待项。
+                _ => {
+                    let _ = lock(&self.questions).remove(&request_id);
+                    QuestionReply::from_action(QuestionAction::Cancel)
+                }
+            },
+            None => match receiver.await {
+                Ok(reply) => reply,
+                Err(_) => QuestionReply::from_action(QuestionAction::Cancel),
+            },
+        };
+        Ok(reply.to_value())
     }
 
     async fn handle_read_text_file(&self, params: Value) -> AcpResult<Value> {
@@ -1837,8 +1922,9 @@ impl Inner {
 
         // 1. 所有等待中的请求一起失败，避免 prompt 永远挂着。
         self.fail_pending(&message);
-        // 2. 审批等待者也一起放掉（按取消处理）。
+        // 2. 审批等待者也一起放掉（按取消处理）；提问等待者同样放掉。
         lock(&self.permissions).clear();
+        lock(&self.questions).clear();
         // 3. 结束回合。
         let was_running = {
             let mut turn = lock(&self.turn);
@@ -1889,6 +1975,7 @@ impl Inner {
         }
         self.fail_pending(reason);
         lock(&self.permissions).clear();
+        lock(&self.questions).clear();
         lock(&self.queued).clear();
         {
             let mut turn = lock(&self.turn);
@@ -2081,4 +2168,500 @@ fn slice_lines(content: &str, line: Option<u64>, limit: Option<u64>) -> String {
         .take(take)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::protocol::QuestionAnswer;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn test_config(dir: &Path) -> SessionConfig {
+        let preset = crate::registry::AgentPreset {
+            id: "mock".to_string(),
+            name: "Mock".to_string(),
+            description: "测试".to_string(),
+            command: "mock".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            distribution: crate::registry::Distribution::binary("mock"),
+            website: String::new(),
+            docs_url: String::new(),
+        };
+        SessionConfig::new(preset, dir)
+            .with_config_dir(dir.join("config"))
+            .with_authorized_dirs(crate::paths::AuthorizedDirs::new([dir]))
+    }
+
+    async fn write_frame(out: &mut tokio::io::DuplexStream, frame: Value) {
+        let line = serde_json::to_string(&frame).unwrap();
+        out.write_all(line.as_bytes()).await.unwrap();
+        out.write_all(b"\n").await.unwrap();
+        out.flush().await.unwrap();
+    }
+
+    /// 内存假 Agent：收到 prompt 就发 `elicitation/create`（三题：单选 / 多选 /
+    /// 自由文本），把客户端回来的 `result` 收进 `observed`，再回 `end_turn`。
+    async fn mock_question_agent(
+        reader: tokio::io::DuplexStream,
+        mut writer: tokio::io::DuplexStream,
+        observed: Arc<StdMutex<Vec<Value>>>,
+    ) {
+        let mut lines = BufReader::new(reader).lines();
+        let mut prompt_id: Option<Value> = None;
+        let mut question_seq = 0i64;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let method = frame
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let id = frame.get("id").cloned();
+            if method.is_empty() {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push(frame.get("result").cloned().unwrap_or(Value::Null));
+                if let Some(prompt) = prompt_id.take() {
+                    write_frame(
+                        &mut writer,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": prompt,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    )
+                    .await;
+                }
+                continue;
+            }
+            match method.as_str() {
+                "initialize" => {
+                    write_frame(
+                        &mut writer,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": { "loadSession": false }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                "session/new" => {
+                    write_frame(
+                        &mut writer,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "mock-question-session" }
+                        }),
+                    )
+                    .await;
+                }
+                "session/prompt" => {
+                    prompt_id = id;
+                    question_seq += 1;
+                    write_frame(
+                        &mut writer,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 70 + question_seq,
+                            "method": "elicitation/create",
+                            "params": {
+                                "mode": "form",
+                                "sessionId": "mock-question-session",
+                                "message": "请确认",
+                                "requestedSchema": {
+                                    "type": "object",
+                                    "required": ["q1"],
+                                    "properties": {
+                                        "q1": {
+                                            "type": "string",
+                                            "title": "环境",
+                                            "oneOf": [
+                                                { "const": "staging", "title": "预发" },
+                                                { "const": "prod", "title": "生产", "description": "线上" }
+                                            ]
+                                        },
+                                        "q2": {
+                                            "type": "array",
+                                            "title": "检查项",
+                                            "items": {
+                                                "anyOf": [
+                                                    { "const": "tests", "title": "测试" },
+                                                    { "const": "lint", "title": "Lint" }
+                                                ]
+                                            }
+                                        },
+                                        "q3": { "type": "string", "title": "备注" }
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                _ => {
+                    if let Some(id) = id {
+                        write_frame(
+                            &mut writer,
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn wait_question(handle: &mut SessionHandle) -> (RpcId, QuestionRequest) {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), handle.events.recv())
+                .await
+                .expect("等待提问事件超时")
+                .expect("事件通道关闭");
+            if let SessionEvent::QuestionRequest {
+                request_id,
+                request,
+            } = event
+            {
+                return (request_id, request);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn question_requests_roundtrip_accept_decline_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("agents-acp-question-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (client_w, agent_r) = tokio::io::duplex(64 * 1024);
+        let (agent_w, client_r) = tokio::io::duplex(64 * 1024);
+        let observed: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let agent = {
+            let observed = Arc::clone(&observed);
+            tokio::spawn(mock_question_agent(agent_r, agent_w, observed))
+        };
+        let (client, mut handle) =
+            AcpClient::spawn_with_stdio(test_config(&dir), Box::new(client_r), Box::new(client_w))
+                .await
+                .unwrap();
+
+        // 1. Accept：三题映射成 content。
+        let worker = client.clone();
+        let turn = tokio::spawn(async move { worker.prompt(vec![PromptPart::text("问")]).await });
+        let (request_id, request) = wait_question(&mut handle).await;
+        assert_eq!(request.message, "请确认");
+        assert_eq!(request.title(), "请确认");
+        assert_eq!(request.questions.len(), 3);
+        assert_eq!(request.questions[0].options[0].value, "staging");
+        assert_eq!(
+            request.questions[0].options[1].description.as_deref(),
+            Some("线上")
+        );
+        assert!(request.questions[1].multi_select);
+        assert!(request.questions[2].options.is_empty() && request.questions[2].allows_text);
+        let content = request
+            .answer_content(&[
+                QuestionAnswer {
+                    question: 0,
+                    choices: vec![1],
+                    text: String::new(),
+                },
+                QuestionAnswer {
+                    question: 1,
+                    choices: vec![0, 1],
+                    text: String::new(),
+                },
+                QuestionAnswer {
+                    question: 2,
+                    choices: Vec::new(),
+                    text: "尽快".to_string(),
+                },
+            ])
+            .expect("全部必答已答");
+        client
+            .respond_question(request_id, QuestionAction::Accept, Some(content))
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), turn)
+            .await
+            .expect("等待回合结束超时")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+
+        // 2. Decline / 3. Cancel：只回动作。
+        for (action, expected) in [
+            (QuestionAction::Decline, "decline"),
+            (QuestionAction::Cancel, "cancel"),
+        ] {
+            let worker = client.clone();
+            let turn =
+                tokio::spawn(async move { worker.prompt(vec![PromptPart::text("再问")]).await });
+            let (request_id, _request) = wait_question(&mut handle).await;
+            client
+                .respond_question(request_id, action, None)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), turn)
+                .await
+                .expect("等待回合结束超时")
+                .unwrap()
+                .unwrap();
+            let observed = observed.lock().unwrap();
+            let last = observed.last().unwrap();
+            assert_eq!(last["action"], expected);
+            assert!(last.get("content").is_none());
+        }
+
+        {
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.len(), 3);
+            assert_eq!(observed[0]["action"], "accept");
+            assert_eq!(observed[0]["content"]["q1"], "prod");
+            assert_eq!(observed[0]["content"]["q2"], json!(["tests", "lint"]));
+            assert_eq!(observed[0]["content"]["q3"], "尽快");
+        }
+
+        // 不存在的请求 id 明确报错。
+        let error = client
+            .respond_question(RpcId::Number(999), QuestionAction::Cancel, None)
+            .await;
+        assert!(error.is_err(), "不存在的提问请求应报错");
+
+        drop(client);
+        let _ = agent.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回合结束时清掉还在等待的提问 waiter：之后迟到的答复按不存在报错。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finish_turn_clears_pending_question_waiters() {
+        let dir =
+            std::env::temp_dir().join(format!("agents-acp-question-finish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (client_w, agent_r) = tokio::io::duplex(64 * 1024);
+        let (agent_w, client_r) = tokio::io::duplex(64 * 1024);
+        let agent = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_r).lines();
+            let mut writer = agent_w;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let method = frame
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let id = frame.get("id").cloned();
+                match method.as_str() {
+                    "initialize" => {
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1, "agentCapabilities": {} }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session/new" => {
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "mock-finish-session" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session/prompt" => {
+                        // 先发提问请求，随即结束回合（Agent 不再等这张表单）。
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 91,
+                                "method": "elicitation/create",
+                                "params": {
+                                    "mode": "form",
+                                    "message": "来不及回答",
+                                    "requestedSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "q1": { "type": "string", "title": "备注" }
+                                        }
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (client, mut handle) =
+            AcpClient::spawn_with_stdio(test_config(&dir), Box::new(client_r), Box::new(client_w))
+                .await
+                .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.prompt(vec![PromptPart::text("问")]),
+        )
+        .await
+        .expect("回合应正常结束")
+        .unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        let request_id = loop {
+            match handle.events.try_recv() {
+                Ok(SessionEvent::QuestionRequest { request_id, .. }) => break request_id,
+                Ok(_) => continue,
+                Err(_) => break RpcId::Number(91),
+            }
+        };
+        // 回合结束后 waiter 已清：迟到的答复必须报错，不会挂在无人接收的通道上。
+        let error = client
+            .respond_question(request_id, QuestionAction::Cancel, None)
+            .await;
+        assert!(error.is_err(), "回合结束后提问 waiter 应已清理");
+        drop(client);
+        let _ = agent.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_form_elicitation_is_declined_without_hanging() {
+        let dir = std::env::temp_dir().join(format!(
+            "agents-acp-question-unknown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (client_w, agent_r) = tokio::io::duplex(64 * 1024);
+        let (agent_w, client_r) = tokio::io::duplex(64 * 1024);
+        let observed: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let observed_agent = Arc::clone(&observed);
+        let agent = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_r).lines();
+            let mut writer = agent_w;
+            let mut prompt_id: Option<Value> = None;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let method = frame
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let id = frame.get("id").cloned();
+                if method.is_empty() {
+                    observed_agent
+                        .lock()
+                        .unwrap()
+                        .push(frame.get("result").cloned().unwrap_or(Value::Null));
+                    if let Some(prompt) = prompt_id.take() {
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": prompt,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+                match method.as_str() {
+                    "initialize" => {
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1, "agentCapabilities": {} }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session/new" => {
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "mock-session" }
+                            }),
+                        )
+                        .await;
+                    }
+                    "session/prompt" => {
+                        prompt_id = id;
+                        write_frame(
+                            &mut writer,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 88,
+                                "method": "elicitation/create",
+                                "params": {
+                                    "mode": "form",
+                                    "message": "打开页面",
+                                    "requestedSchema": { "type": "object", "properties": {} }
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (client, mut handle) =
+            AcpClient::spawn_with_stdio(test_config(&dir), Box::new(client_r), Box::new(client_w))
+                .await
+                .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.prompt(vec![PromptPart::text("问")]),
+        )
+        .await
+        .expect("未知表单不应挂起回合")
+        .unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        assert!(
+            !matches!(
+                handle.events.try_recv(),
+                Ok(SessionEvent::QuestionRequest { .. })
+            ),
+            "不认识的表单不应发提问事件"
+        );
+        {
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed[0], json!({ "action": "decline" }));
+        }
+        drop(client);
+        let _ = agent.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -39,7 +39,7 @@ use melody_core::{
     WORKBENCH_CONTEXT_WIDTH_MAX, WORKBENCH_CONTEXT_WIDTH_MIN, WORKBENCH_TERMINAL_HEIGHT_MAX,
     WORKBENCH_TERMINAL_HEIGHT_MIN,
 };
-use melody_engine::types::{McpServerConfig, McpTransport};
+use melody_engine::types::{McpServerConfig, McpTransport, QuestionAction};
 use melody_engine::{
     AgentAcpState, AgentSummary, CommandView, CustomAgentSpec, EngineCmd, EngineConfig,
     EngineEvent, EngineHandle, EngineRuntime, GitCmd, GitOutcome, OptionChange, PermissionView,
@@ -81,12 +81,15 @@ mod approval;
 pub(super) mod copy_action;
 #[path = "outline.rs"]
 mod outline;
+#[path = "question_card.rs"]
+pub(super) mod question_card;
 #[path = "selection_quote.rs"]
 mod selection_quote;
 
 use copy_action::{CopyButtonSpec, CopyOutcome, CopyPhase, CopyTarget};
 pub(super) use outline::SendOrigin;
 use outline::{HoldState, Outline, SendMenuChoice};
+use question_card::QuestionCard;
 use selection_quote::{
     quote_for_session, remove_quote_for_session, take_quote_for_session, LinkConfirmState,
     MessageRole, QuoteChip,
@@ -269,6 +272,16 @@ pub(crate) struct WorkbenchView {
     pub(crate) statuses: HashMap<String, SessionStatus>,
     /// 各会话的对话流。
     pub(super) chats: HashMap<String, ChatState>,
+    /// 结构化提问卡片的键盘焦点句柄（提问到达后接管焦点）。
+    question_focus: FocusHandle,
+    /// 提问输入框（按「会话 + 请求 id + 题号」懒创建，切步来回保留文本）。
+    question_inputs: HashMap<QuestionInputKey, Entity<InputState>>,
+    /// 提问输入框的事件订阅（请求结束或清理时随输入框一起移除）。
+    question_input_subs: HashMap<QuestionInputKey, Subscription>,
+    /// 提问到达后等待下一次渲染拿到窗口再聚焦卡片。
+    question_focus_pending: bool,
+    /// 当前是否有提问输入框聚焦（全局数字 / 方向键快捷键让位给输入）。
+    question_input_focused: bool,
     /// 窗口是否在前台：动效只在可见时走，失焦就停帧。
     pub(super) window_active: bool,
     /// Kettu 风格首页：问候语、Chat/Workflow 切换与显隐状态机。
@@ -461,6 +474,12 @@ pub(crate) struct WorkbenchView {
     /// 发送键当前是否悬停：只有真正的悬停离开才取消阈值前的长按计时。
     send_button_hovered: bool,
 }
+
+/// 提问输入框的键：会话 + 请求 id + 题号。
+///
+/// 反向请求 id 由各 Agent 进程各自分配，两个并发会话很容易撞号；只按
+/// `(RpcId, step)` 建键会让两个会话共用同一个输入框实体、互相覆盖文本。
+type QuestionInputKey = (String, RpcId, usize);
 
 /// 一段刚选中的消息文本（带来源会话与角色）。
 struct PendingQuoteSelection {
@@ -768,6 +787,15 @@ impl WorkbenchView {
         }
     }
 
+    /// 当前会话是否有待回答的结构化提问。
+    fn question_active(&self) -> bool {
+        self.active_session.as_deref().is_some_and(|session| {
+            self.chats
+                .get(session)
+                .is_some_and(|chat| chat.question_deck().is_some())
+        })
+    }
+
     /// 工作台根级按键捕获（捕获阶段先于输入框，焦点在 Composer 或查找框都生效）：
     /// `Cmd/Ctrl+F` 打开查找、`Cmd/Ctrl+G` / `Shift+Cmd/Ctrl+G` 步进、`Esc` 关闭。
     fn on_workbench_key_down(
@@ -778,6 +806,18 @@ impl WorkbenchView {
     ) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        // 待回答的提问卡优先接键盘：数字选项、←/→ 切题、Enter 前进 / 提交、
+        // Esc 取消。焦点在 Composer 或提问输入框里时让位给输入（Cmd/Ctrl+Enter
+        // 例外：直接提交）；查找条打开时也让位。
+        if self.question_active() && !self.home_view_active() && !self.find_open {
+            let secondary = modifiers.secondary(cx);
+            let typing = self.composer_focused || self.question_input_focused;
+            if (secondary || !typing) && self.handle_question_key(key, window, cx) {
+                cx.stop_propagation();
+                window.refresh();
+                return;
+            }
+        }
         if key == "escape" && modifiers.number_of_modifiers() == 0 {
             if self.send_hold.is_menu_open() || self.send_hold.is_pressing() {
                 self.cancel_send_menu(cx);
@@ -1290,6 +1330,7 @@ impl WorkbenchView {
             *engine.borrow_mut() = Some(handle);
         }
         let focus_handle = cx.focus_handle();
+        let question_focus = cx.focus_handle();
         if !compact {
             window.focus(&focus_handle, cx);
         }
@@ -1361,6 +1402,11 @@ impl WorkbenchView {
             previous_agent_id: None,
             statuses: HashMap::new(),
             chats: HashMap::new(),
+            question_focus,
+            question_inputs: HashMap::new(),
+            question_input_subs: HashMap::new(),
+            question_focus_pending: false,
+            question_input_focused: false,
             window_active,
             home: HomeState::new(),
             home_composer,
@@ -2886,9 +2932,11 @@ impl WorkbenchView {
                     let chat = self.chats.entry(session_id.clone()).or_default();
                     chat.status = effective_status;
                     chat.error = error;
+                    let waiting_question = !chat.questions.is_empty();
                     if let Some(delegation_id) = child {
                         let message = match effective_status {
                             SessionStatus::Running => "运行中",
+                            SessionStatus::WaitingApproval if waiting_question => "等待回答",
                             SessionStatus::WaitingApproval => "等待审批",
                             SessionStatus::Idle => "已暂停",
                             SessionStatus::Error => "出错",
@@ -2976,6 +3024,47 @@ impl WorkbenchView {
                 } => {
                     if let Some(chat) = self.chats.get_mut(&session_id) {
                         chat.permission_resolved(&request_id);
+                    }
+                }
+                EngineEvent::QuestionRequest {
+                    session_id,
+                    request_id,
+                    title,
+                    message,
+                    questions,
+                    queue: _,
+                } => {
+                    let child = self.delegation_by_child.get(&session_id).cloned();
+                    self.statuses
+                        .insert(session_id.clone(), SessionStatus::WaitingApproval);
+                    let chat = self.chats.entry(session_id).or_default();
+                    chat.status = SessionStatus::WaitingApproval;
+                    chat.question(QuestionCard {
+                        request_id,
+                        title,
+                        message,
+                        questions,
+                    });
+                    if let Some(delegation_id) = child {
+                        self.set_delegation_message(&delegation_id, "等待回答");
+                    }
+                    self.question_focus_pending = true;
+                    reload = true;
+                }
+                EngineEvent::QuestionResolved {
+                    session_id,
+                    request_id,
+                } => {
+                    if let Some(chat) = self.chats.get_mut(&session_id) {
+                        chat.question_resolved(&request_id);
+                    }
+                    self.drop_question_inputs(&session_id, &request_id);
+                    if self
+                        .chats
+                        .get(&session_id)
+                        .is_none_or(|chat| chat.questions.is_empty())
+                    {
+                        self.question_focus_pending = false;
                     }
                 }
                 EngineEvent::TurnFinished {
@@ -4922,6 +5011,291 @@ impl WorkbenchView {
             chat.permission_resolved(&request_id);
         }
         cx.notify();
+    }
+
+    /// 清掉某个会话里某个提问请求对应的输入框与事件订阅（提交 / 拒绝 / 取消 / 被清理）。
+    ///
+    /// 只清本会话的键：别的会话即使拿到相同的 Agent 请求 id，也保留自己的输入框。
+    fn drop_question_inputs(&mut self, session_id: &str, request_id: &RpcId) {
+        self.question_inputs
+            .retain(|(sid, req, _), _| sid != session_id || req != request_id);
+        self.question_input_subs
+            .retain(|(sid, req, _), _| sid != session_id || req != request_id);
+        if self.question_inputs.is_empty() {
+            self.question_input_focused = false;
+        }
+    }
+
+    /// 把已创建的提问输入框当前文本同步回草稿（切题 / 提交前调用）。
+    fn sync_question_inputs(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let Some(request_id) = self
+            .chats
+            .get(session_id)
+            .and_then(|chat| chat.questions.front())
+            .map(|deck| deck.card.request_id.clone())
+        else {
+            return;
+        };
+        let mut values: Vec<(usize, String)> = Vec::new();
+        for ((sid, req, step), input) in &self.question_inputs {
+            if sid == session_id && req == &request_id {
+                values.push((*step, input.read(cx).value().to_string()));
+            }
+        }
+        if values.is_empty() {
+            return;
+        }
+        if let Some(chat) = self.chats.get_mut(session_id) {
+            if let Some(deck) = chat.question_deck_for_mut(&request_id) {
+                for (step, text) in values {
+                    deck.set_text_at(step, text);
+                }
+            }
+        }
+    }
+
+    /// 选中当前题的一个选项；单选「其他」风格会清掉已输入的文本。
+    fn select_question_option(
+        &mut self,
+        option: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        let mut clear_input = None;
+        if let Some(chat) = self.chats.get_mut(&session_id) {
+            if let Some(deck) = chat.question_deck_mut() {
+                deck.select(option);
+                let question = deck.current_question();
+                let single_other =
+                    question.is_some_and(|q| !q.multi_select && q.other_value.is_some());
+                if single_other {
+                    clear_input =
+                        Some((session_id.clone(), deck.card.request_id.clone(), deck.step));
+                }
+            }
+        }
+        if let Some(key) = clear_input {
+            if let Some(input) = self.question_inputs.get(&key) {
+                input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 前进到下一题；已是最后一题或必答题未答时不动作。
+    fn next_question(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        self.sync_question_inputs(&session_id, cx);
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let moved = self
+            .chats
+            .get_mut(&session_id)
+            .and_then(|chat| chat.question_deck_mut())
+            .is_some_and(|deck| deck.next(Instant::now(), reduce_motion));
+        if moved {
+            cx.notify();
+        }
+    }
+
+    /// 跳到某一步（点击步骤进度条）。
+    fn go_to_question_step(&mut self, step: usize, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        self.sync_question_inputs(&session_id, cx);
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let moved = self
+            .chats
+            .get_mut(&session_id)
+            .and_then(|chat| chat.question_deck_mut())
+            .is_some_and(|deck| deck.go_to(step, Instant::now(), reduce_motion));
+        if moved {
+            cx.notify();
+        }
+    }
+
+    /// 退回上一题（保留已作答项与文本）。
+    fn back_question(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        self.sync_question_inputs(&session_id, cx);
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let moved = self
+            .chats
+            .get_mut(&session_id)
+            .and_then(|chat| chat.question_deck_mut())
+            .is_some_and(|deck| deck.back(Instant::now(), reduce_motion));
+        if moved {
+            cx.notify();
+        }
+    }
+
+    /// 提交当前提问卡的最终动作：记录聊天摘要、移出待答队列并回写引擎。
+    fn submit_question(&mut self, action: QuestionAction, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        self.sync_question_inputs(&session_id, cx);
+        let Some(chat) = self.chats.get_mut(&session_id) else {
+            return;
+        };
+        let Some(deck) = chat.question_deck() else {
+            return;
+        };
+        let request_id = deck.card.request_id.clone();
+        let accept_ready = deck.submit_content().is_some();
+        let answers = if action == QuestionAction::Accept {
+            if !accept_ready {
+                return;
+            }
+            deck.answers()
+        } else {
+            Vec::new()
+        };
+        let summary = deck.summary(action);
+        chat.question_resolved(&request_id);
+        chat.record_question_summary(summary);
+        self.drop_question_inputs(&session_id, &request_id);
+        self.send_engine(EngineCmd::RespondQuestion {
+            session_id: session_id.clone(),
+            request_id,
+            action,
+            answers,
+        });
+        if self
+            .chats
+            .get(&session_id)
+            .is_none_or(|chat| chat.questions.is_empty())
+        {
+            self.question_focus_pending = false;
+        }
+        cx.notify();
+    }
+
+    /// 输入框变更 / 回车 / 焦点事件：按会话同步草稿文本，回车前进或提交。
+    fn on_question_input_event(
+        &mut self,
+        key: QuestionInputKey,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Focus => {
+                self.question_input_focused = true;
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                self.question_input_focused = false;
+                cx.notify();
+            }
+            InputEvent::Change => {
+                let value = self
+                    .question_inputs
+                    .get(&key)
+                    .map(|input| input.read(cx).value());
+                if let Some(value) = value {
+                    let (session_id, request_id, step) = &key;
+                    if let Some(chat) = self.chats.get_mut(session_id) {
+                        if let Some(deck) = chat.question_deck_for_mut(request_id) {
+                            deck.set_text_at(*step, value.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { shift: false, .. }
+                if self.active_session.as_deref() == Some(key.0.as_str()) =>
+            {
+                self.advance_or_submit_question(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// 当前卡片在最后一题且可提交时提交 Accept，否则前进到下一题。
+    fn advance_or_submit_question(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session.clone() else {
+            return;
+        };
+        self.sync_question_inputs(&session_id, cx);
+        let Some(deck) = self
+            .chats
+            .get(&session_id)
+            .and_then(|chat| chat.question_deck())
+        else {
+            return;
+        };
+        if deck.is_last() {
+            if deck.can_submit() {
+                self.submit_question(QuestionAction::Accept, cx);
+            }
+        } else {
+            self.next_question(cx);
+        }
+    }
+
+    /// 提问卡片的全局键盘快捷键（卡片获得焦点时）：数字选项、←/→ 切题、
+    /// Enter 前进 / 提交、Esc 取消。焦点在输入框时不抢键，交给输入框自己处理。
+    fn handle_question_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session_id) = self.active_session.clone() else {
+            return false;
+        };
+        let Some(deck) = self
+            .chats
+            .get(&session_id)
+            .and_then(|chat| chat.question_deck())
+        else {
+            return false;
+        };
+        let total_steps = deck.total_steps();
+        let is_last = deck.is_last();
+        let step = deck.step;
+        let can_submit = deck.can_submit();
+        match key {
+            "enter" => {
+                match (is_last, can_submit) {
+                    (true, true) => self.submit_question(QuestionAction::Accept, cx),
+                    (false, _) => self.next_question(cx),
+                    (true, false) => {}
+                }
+                true
+            }
+            "left" => {
+                if step > 0 {
+                    self.back_question(cx);
+                }
+                true
+            }
+            "right" => {
+                if step + 1 < total_steps {
+                    self.next_question(cx);
+                }
+                true
+            }
+            "escape" => {
+                self.submit_question(QuestionAction::Cancel, cx);
+                true
+            }
+            digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() => {
+                let byte = digit.as_bytes()[0];
+                if (b'1'..=b'9').contains(&byte) {
+                    self.select_question_option((byte - b'1') as usize, window, cx);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 展开/收起某张工具卡（折叠状态按块下标存在会话里）。
@@ -7117,6 +7491,7 @@ impl WorkbenchView {
         } else {
             self.sync_find_results(cx);
             let transcript = self.render_transcript(weak, &session_id, &workspace_path, window, cx);
+            let questions = self.render_questions(weak, &session_id, window, cx);
             let approvals = self.render_approvals(weak, &session_id, cx);
             let plan = self.render_plan(&session_id, cx);
             let find_bar = self.render_find_bar(weak, window, cx);
@@ -7134,6 +7509,7 @@ impl WorkbenchView {
                 .when_some(workflow_progress, |this, bar| this.child(bar))
                 .when_some(subagent_bar, |this, bar| this.child(bar))
                 .child(transcript)
+                .child(questions)
                 .child(approvals)
                 .when_some(plan, |this, plan| this.child(plan))
                 .when_some(find_bar, |this, bar| this.child(bar))
@@ -7271,6 +7647,8 @@ impl WorkbenchView {
             chat.loaded
                 && chat.blocks.is_empty()
                 && chat.permissions.is_empty()
+                && chat.questions.is_empty()
+                && chat.status != SessionStatus::WaitingApproval
                 && chat.error.is_none()
                 && !chat.is_running()
         })
@@ -7663,6 +8041,465 @@ impl WorkbenchView {
         .when_some(jump_button, |this, button| this.child(button))
         .when_some(outline_panel, |this, panel| this.child(panel))
         .when_some(selection_pill, |this, pill| this.child(pill))
+        .into_any_element()
+    }
+
+    /// 结构化提问卡片：一次显示一题，带步进指示、选项 / 其他输入与
+    /// 上一步 / 下一步 / 提交 / 拒绝 / 取消。紧贴 Composer 上方，和审批卡
+    /// 一样排在对话流与输入框之间；未回答时留在会话状态里跨重绘保留。
+    fn render_questions(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(deck) = self
+            .chats
+            .get(session_id)
+            .and_then(|chat| chat.question_deck())
+            .cloned()
+        else {
+            return div().into_any_element();
+        };
+        // 「还有 N 个」按当前会话的实时队列算（不含正在显示的这张卡）。
+        let remaining = self
+            .chats
+            .get(session_id)
+            .map(|chat| chat.questions.len().saturating_sub(1))
+            .unwrap_or(0);
+        if self.question_focus_pending {
+            self.question_focus_pending = false;
+            window.focus(&self.question_focus, cx);
+        }
+        let now = Instant::now();
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let step_visual = deck.step_visual(now, reduce_motion);
+        let entrance = deck.entrance_visual(now, reduce_motion);
+        if step_visual.running || entrance.running {
+            window.request_animation_frame();
+        }
+        let theme = cx.theme();
+        let border = theme.border;
+        let surface = theme.muted;
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let primary = theme.primary;
+        let accent = theme.accent;
+        let background = theme.background;
+        let warning = theme.warning;
+        let card = deck.card.clone();
+        let Some(question) = deck.current_question().cloned() else {
+            return div().into_any_element();
+        };
+        let draft = deck.draft().cloned().unwrap_or_default();
+        let total = deck.total_steps();
+        let step = deck.step;
+        let is_first = deck.is_first();
+        let is_last = deck.is_last();
+        let can_advance = deck.can_advance();
+        let can_submit = deck.can_submit();
+        let blocker = deck.submit_blocker();
+        let step_label = deck.step_label();
+
+        // 当前题的文本输入框（懒创建；按会话 + 请求 + 题号保留，切步来回不丢）。
+        let text_input = if question.allows_text {
+            let key = (session_id.to_string(), card.request_id.clone(), step);
+            if !self.question_inputs.contains_key(&key) {
+                let placeholder = if question.options.is_empty() {
+                    "输入回答…"
+                } else {
+                    "其他（可选）"
+                };
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                let event_key = key.clone();
+                let subscription = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+                    this.on_question_input_event(event_key.clone(), event, cx);
+                });
+                self.question_inputs.insert(key.clone(), input.clone());
+                self.question_input_subs.insert(key.clone(), subscription);
+            }
+            self.question_inputs.get(&key).cloned()
+        } else {
+            None
+        };
+
+        let focus_handle = self.question_focus.clone();
+        let header = h_flex()
+            .id("wb-question-head")
+            .w_full()
+            .gap_2()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&focus_handle, cx);
+            })
+            .child(
+                Icon::new(IconName::MessageCircleReply)
+                    .with_size(px(14.))
+                    .text_color(primary),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(foreground)
+                            .child(card.title.clone()),
+                    )
+                    .when(
+                        !card.message.is_empty() && card.message != question.title,
+                        |this| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(11.))
+                                    .text_color(muted)
+                                    .child(card.message.clone()),
+                            )
+                        },
+                    ),
+            )
+            .when(remaining > 0, |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(muted)
+                        .child(format!("还有 {remaining} 个待回答")),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(muted)
+                            .child(format!("问题 {step_label}")),
+                    )
+                    .child({
+                        let mut bars = h_flex().items_center().gap(px(3.));
+                        for index in 0..total {
+                            let weak_bar = weak.clone();
+                            bars = bars.child(probe(
+                                div()
+                                    .id(SharedString::from(format!("wb-question-step-{index}")))
+                                    .w(px(12.))
+                                    .h(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        let weak = weak_bar.clone();
+                                        let _ = weak.update(cx, |view, cx| {
+                                            view.go_to_question_step(index, cx);
+                                        });
+                                    })
+                                    .child(div().w_full().h(px(3.)).rounded_full().bg(
+                                        if index <= step {
+                                            primary
+                                        } else {
+                                            border.alpha(0.7)
+                                        },
+                                    )),
+                                "wb-question-step",
+                            ));
+                        }
+                        bars
+                    }),
+            );
+
+        let mut heading = h_flex().w_full().gap_2().items_center();
+        if question.required {
+            heading = heading.child(
+                div()
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .bg(primary.alpha(0.14))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .text_size(px(10.))
+                    .text_color(primary)
+                    .child("必答"),
+            );
+        }
+        heading = heading.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .text_color(foreground)
+                .child(question.title.clone()),
+        );
+        let mut body = v_flex().w_full().gap_1().child(heading);
+        if let Some(description) = question.description.clone() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(description),
+            );
+        }
+
+        if !question.options.is_empty() {
+            let multi = question.multi_select;
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(question.options.len());
+            for (index, option) in question.options.iter().enumerate() {
+                let selected = draft.selected.contains(&index);
+                let indicator = if multi {
+                    let box_el = div()
+                        .flex_shrink_0()
+                        .size(px(14.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(if selected { primary } else { border });
+                    if selected {
+                        box_el
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(primary)
+                            .child(
+                                Icon::new(IconName::Check)
+                                    .with_size(px(9.))
+                                    .text_color(background),
+                            )
+                    } else {
+                        box_el
+                    }
+                } else {
+                    let ring = div()
+                        .flex_shrink_0()
+                        .size(px(14.))
+                        .rounded_full()
+                        .border_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_color(if selected { primary } else { border });
+                    if selected {
+                        ring.child(div().size(px(6.)).rounded_full().bg(primary))
+                    } else {
+                        ring
+                    }
+                };
+                let mut label_col = v_flex().flex_1().min_w_0().gap(px(1.)).child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(foreground)
+                        .child(option.label.clone()),
+                );
+                if let Some(description) = option.description.clone() {
+                    label_col = label_col.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(muted)
+                            .child(description),
+                    );
+                }
+                let mut row = h_flex()
+                    .id(SharedString::from(format!("wb-question-option-{index}")))
+                    .w_full()
+                    .gap_2()
+                    .items_start()
+                    .px_2()
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if selected {
+                        primary.alpha(0.55)
+                    } else {
+                        border.alpha(0.55)
+                    })
+                    .bg(if selected {
+                        primary.alpha(0.10)
+                    } else {
+                        surface.alpha(0.12)
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(surface.alpha(0.35)))
+                    .child(indicator)
+                    .child(label_col);
+                if index < 9 {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(9.))
+                            .text_color(muted)
+                            .child(format!("{}", index + 1)),
+                    );
+                }
+                let weak_option = weak.clone();
+                rows.push(
+                    probe(
+                        row.on_click(move |_, window, cx| {
+                            let weak = weak_option.clone();
+                            let _ = weak.update(cx, |view, cx| {
+                                view.select_question_option(index, window, cx);
+                            });
+                        }),
+                        "wb-question-option",
+                    )
+                    .into_any_element(),
+                );
+            }
+            body = body.child(
+                v_flex()
+                    .id("wb-question-options")
+                    .w_full()
+                    .gap_1()
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            );
+        }
+
+        let back = {
+            let weak_back = weak.clone();
+            probe(
+                Button::new("wb-question-back")
+                    .small()
+                    .label("上一步")
+                    .disabled(is_first)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_back.update(cx, |view, cx| view.back_question(cx));
+                    }),
+                "wb-question-back",
+            )
+        };
+        let decline = {
+            let weak_decline = weak.clone();
+            probe(
+                Button::new("wb-question-decline")
+                    .small()
+                    .label("拒绝")
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_decline.update(cx, |view, cx| {
+                            view.submit_question(QuestionAction::Decline, cx);
+                        });
+                    }),
+                "wb-question-decline",
+            )
+        };
+        let cancel = {
+            let weak_cancel = weak.clone();
+            probe(
+                Button::new("wb-question-cancel")
+                    .small()
+                    .label("取消")
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_cancel.update(cx, |view, cx| {
+                            view.submit_question(QuestionAction::Cancel, cx);
+                        });
+                    }),
+                "wb-question-cancel",
+            )
+        };
+        let primary_button = {
+            let weak_primary = weak.clone();
+            let label = if is_last { "提交" } else { "下一步" };
+            // 最后一题按整张表单是否可提交禁用（必答题补全 + 至少答一题），
+            // 不再出现「按钮可点但提交静默无反应」。
+            let disabled = if is_last { !can_submit } else { !can_advance };
+            probe(
+                Button::new("wb-question-next")
+                    .primary()
+                    .small()
+                    .label(label)
+                    .disabled(disabled)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_primary.update(cx, |view, cx| {
+                            view.advance_or_submit_question(cx);
+                        });
+                    }),
+                "wb-question-next",
+            )
+        };
+
+        let mut card_el = v_flex()
+            .id(SharedString::from(format!(
+                "wb-question-card-{}",
+                card.request_id
+            )))
+            .track_focus(&self.question_focus)
+            .w_full()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(accent.alpha(0.35))
+            .bg(surface.alpha(0.28))
+            .px_3()
+            .py_2()
+            .gap_2()
+            .opacity((entrance.progress * step_visual.progress).clamp(0.0, 1.0))
+            .relative()
+            .left(px(step_visual.offset))
+            .top(px(entrance.offset))
+            .child(header)
+            .child(body);
+        if let Some(input) = text_input {
+            let label = if question.options.is_empty() {
+                "你的回答"
+            } else {
+                "其他"
+            };
+            card_el = card_el.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(div().text_size(px(11.)).text_color(muted).child(label))
+                    .child(probe(
+                        div().w_full().child(Input::new(&input).small().w_full()),
+                        "wb-question-input",
+                    )),
+            );
+        }
+        card_el = card_el.child(
+            h_flex()
+                .w_full()
+                .gap_1()
+                .items_center()
+                .child(back)
+                .child(decline)
+                .child(cancel)
+                .child(div().flex_1())
+                .child({
+                    // 必答未补全 / 全空可选题在最后一题给出原因；当前题本身是
+                    // 未答必答题时也直接提示，避免按钮置灰却不说为什么。
+                    let blocker_hint = blocker
+                        .as_deref()
+                        .filter(|_| is_last || deck.first_incomplete_required() == Some(step));
+                    let (hint, hint_color) = match (is_last, blocker_hint) {
+                        (true, Some(reason)) => (format!("{reason} · Esc 取消"), warning),
+                        (false, Some(reason)) => (reason.to_string(), warning),
+                        (true, None) => ("Enter 提交 · Esc 取消".to_string(), muted),
+                        (false, None) => (
+                            "1–9 选择 · ←/→ 切换 · Enter 下一步 · Esc 取消".to_string(),
+                            muted,
+                        ),
+                    };
+                    div().text_size(px(10.)).text_color(hint_color).child(hint)
+                })
+                .child(primary_button),
+        );
+        probe(
+            v_flex()
+                .id("wb-questions")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(18.))
+                .pb(px(6.))
+                .gap_2()
+                .child(probe(card_el, "wb-question-card")),
+            "wb-question-shell",
+        )
         .into_any_element()
     }
 
@@ -19624,6 +20461,280 @@ mod layout_tests {
             diff.bottom() <= card.bottom(),
             "diff 不应溢出审批卡：{diff:?} / {card:?}"
         );
+    }
+
+    /// 结构化提问卡：一次显示一题、未回答时跨重绘保留，提交后记录回答摘要并
+    /// 发 RespondQuestion。
+    #[gpui_kit::test]
+    fn question_card_renders_steps_and_records_answers(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "提问测试");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let questions = agents_acp::protocol::parse_question_form(&serde_json::json!({
+            "type": "object",
+            "required": ["q1"],
+            "properties": {
+                "q1": {
+                    "type": "string",
+                    "title": "部署环境",
+                    "oneOf": [
+                        { "const": "staging", "title": "预发" },
+                        { "const": "prod", "title": "生产", "description": "线上环境" }
+                    ]
+                }
+            }
+        }))
+        .expect("schema 应解析成功");
+        view.update(cx, |view, cx| {
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            view.chats.insert(session_id.clone(), chat);
+            view.apply_engine_events(
+                vec![EngineEvent::QuestionRequest {
+                    session_id: session_id.clone(),
+                    request_id: RpcId::Number(7),
+                    title: "部署前确认".to_string(),
+                    message: "部署前确认".to_string(),
+                    questions,
+                    queue: 1,
+                }],
+                cx,
+            );
+            // 测试没有真实 store：reload 会清空节点，重新灌回快照。
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let card = cx.debug_bounds("wb-question-card").expect("提问卡");
+        let option = cx.debug_bounds("wb-question-option").expect("选项");
+        let next = cx.debug_bounds("wb-question-next").expect("下一步按钮");
+        let back = cx.debug_bounds("wb-question-back").expect("上一步按钮");
+        assert!(card.size.width > px(0.0) && card.size.height > px(0.0));
+        assert!(option.top() >= card.top() && option.bottom() <= card.bottom());
+        assert!(next.bottom() <= card.bottom() && back.bottom() <= card.bottom());
+
+        // 未回答的提问卡跨重绘保留在会话状态里。
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let pending = view.read_with(cx, |view, _| {
+            view.chats
+                .get(&session_id)
+                .map(|chat| chat.questions.len())
+                .unwrap_or(0)
+        });
+        assert_eq!(pending, 1, "未回答的提问卡应跨重绘保留");
+
+        // 选中第二项后提交：记录摘要并发 RespondQuestion。
+        view.update(cx, |view, cx| {
+            if let Some(chat) = view.chats.get_mut(&session_id) {
+                if let Some(deck) = chat.question_deck_mut() {
+                    deck.select(1);
+                }
+            }
+            view.submit_question(melody_engine::types::QuestionAction::Accept, cx);
+        });
+        let (pending, notices, command) = view.read_with(cx, |view, _| {
+            let chat = view.chats.get(&session_id).expect("会话状态");
+            let notices = chat
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Notice { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let command = view
+                .sent_commands
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    EngineCmd::RespondQuestion {
+                        request_id,
+                        action,
+                        answers,
+                        ..
+                    } => Some((request_id.clone(), *action, answers.clone())),
+                    _ => None,
+                });
+            (chat.questions.len(), notices, command)
+        });
+        assert_eq!(pending, 0, "提交后移出待答队列");
+        assert!(
+            notices.iter().any(|text| text.contains("已提交提问")),
+            "聊天流里应记录回答摘要：{notices:?}"
+        );
+        let (request_id, action, answers) = command.expect("应下发 RespondQuestion");
+        assert_eq!(request_id, RpcId::Number(7));
+        assert_eq!(action, melody_engine::types::QuestionAction::Accept);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].choices, vec![1]);
+    }
+
+    /// 两个并发会话拿到同一个 Agent 请求 id：提问输入框与草稿必须按会话隔离，
+    /// 清掉一个请求的输入框不影响另一个会话的同 id 请求。
+    #[gpui_kit::test]
+    fn question_inputs_are_scoped_by_session_for_same_request_id(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session_a = Session::new(&workspace.id, "workbench", "会话 A");
+        let session_b = Session::new(&workspace.id, "workbench", "会话 B");
+        let workspace_id = workspace.id.clone();
+        let id_a = session_a.id.clone();
+        let id_b = session_b.id.clone();
+        let questions = agents_acp::protocol::parse_question_form(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "note": { "type": "string", "title": "备注" }
+            }
+        }))
+        .expect("schema 应解析成功");
+        let make_chat = || {
+            let mut chat = ChatState::new();
+            chat.loaded = true;
+            chat.question(super::question_card::QuestionCard {
+                request_id: RpcId::Number(7),
+                title: "同一请求 id".to_string(),
+                message: "同一请求 id".to_string(),
+                questions: questions.clone(),
+            });
+            chat
+        };
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session_a, session_b],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(id_a.clone());
+            view.chats.insert(id_a.clone(), make_chat());
+            view.chats.insert(id_b.clone(), make_chat());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        // 切到会话 B 再渲染一次：两个会话各自创建自己的输入框。
+        view.update(cx, |view, _| {
+            view.active_session = Some(id_b.clone());
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let key_a = (id_a.clone(), RpcId::Number(7), 0);
+        let key_b = (id_b.clone(), RpcId::Number(7), 0);
+        let (entity_a, entity_b) = view.read_with(cx, |view, _| {
+            assert_eq!(view.question_inputs.len(), 2, "两个会话各有一个输入框");
+            let a = view
+                .question_inputs
+                .get(&key_a)
+                .expect("会话 A 输入框")
+                .clone();
+            let b = view
+                .question_inputs
+                .get(&key_b)
+                .expect("会话 B 输入框")
+                .clone();
+            assert_ne!(a.entity_id(), b.entity_id(), "同请求 id 不得共用输入框实体");
+            (a, b)
+        });
+
+        // 在会话 A 的输入框里输入文本（set_value 本身不发 Change，这里手动
+        // 触发它绑定的 Change 回调）：只更新会话 A 的草稿，不串到会话 B。
+        cx.update(|window, cx| {
+            entity_a.update(cx, |state, cx| {
+                state.set_value("A 的备注".to_string(), window, cx);
+            });
+        });
+        view.update(cx, |view, cx| {
+            view.on_question_input_event(
+                key_a.clone(),
+                &gpui_kit::component::input::InputEvent::Change,
+                cx,
+            );
+        });
+        let (text_a, text_b) = view.read_with(cx, |view, _| {
+            let read = |id: &str| {
+                view.chats
+                    .get(id)
+                    .and_then(|chat| chat.question_deck())
+                    .and_then(|deck| deck.draft())
+                    .map(|draft| draft.text.clone())
+                    .unwrap_or_default()
+            };
+            (read(&id_a), read(&id_b))
+        });
+        assert_eq!(text_a, "A 的备注");
+        assert_eq!(text_b, "", "会话 B 的草稿不得被串写");
+
+        // 会话 B 输入自己的文本：两边互不影响。
+        cx.update(|window, cx| {
+            entity_b.update(cx, |state, cx| {
+                state.set_value("B 的备注".to_string(), window, cx);
+            });
+        });
+        view.update(cx, |view, cx| {
+            view.on_question_input_event(
+                key_b.clone(),
+                &gpui_kit::component::input::InputEvent::Change,
+                cx,
+            );
+        });
+        let (text_a, text_b) = view.read_with(cx, |view, _| {
+            let read = |id: &str| {
+                view.chats
+                    .get(id)
+                    .and_then(|chat| chat.question_deck())
+                    .and_then(|deck| deck.draft())
+                    .map(|draft| draft.text.clone())
+                    .unwrap_or_default()
+            };
+            (read(&id_a), read(&id_b))
+        });
+        assert_eq!(text_a, "A 的备注");
+        assert_eq!(text_b, "B 的备注");
+
+        // 只清会话 A 的输入框：会话 B 的同 id 输入框仍保留。
+        view.update(cx, |view, _| {
+            view.drop_question_inputs(&id_a, &RpcId::Number(7));
+        });
+        view.read_with(cx, |view, _| {
+            assert!(!view.question_inputs.contains_key(&key_a));
+            assert!(view.question_inputs.contains_key(&key_b));
+        });
     }
 
     /// 建一个带真实内存库（`WorkbenchStore::open_in_memory`）的工作台视图：

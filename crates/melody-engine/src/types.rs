@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+pub use agents_acp::protocol::{Question, QuestionAction, QuestionAnswer, QuestionOption};
 use agents_acp::{
     AgentPreset, ForkMethod as AcpForkMethod, ForkOutcome as AcpForkOutcome, PermissionOption,
     PermissionOptionKind, PermissionRequest, PromptPart, RpcId, SteerOutcome as AcpSteerOutcome,
@@ -1019,6 +1020,17 @@ pub enum EngineCmd {
         /// 选中的 option id。
         option_id: String,
     },
+    /// 回写结构化提问的答复。
+    RespondQuestion {
+        /// 会话 id。
+        session_id: String,
+        /// 提问请求 id。
+        request_id: RpcId,
+        /// 用户动作（提交 / 拒绝 / 取消）。
+        action: QuestionAction,
+        /// 答项（提交时由引擎映射成表单 content）。
+        answers: Vec<QuestionAnswer>,
+    },
     /// 发送一条自定义 `PromptPart` 的用户消息（拖拽的图片/文件）。
     SendPromptWithParts {
         /// 会话上下文。
@@ -1165,6 +1177,28 @@ pub enum EngineEvent {
     },
     /// 审批已回写。
     PermissionResolved {
+        /// 会话 id。
+        session_id: String,
+        /// 已处理的请求 id。
+        request_id: RpcId,
+    },
+    /// 需要用户回答结构化提问（`elicitation/create` 的 form 表单）。
+    QuestionRequest {
+        /// 会话 id。
+        session_id: String,
+        /// 提问请求 id（回写时原样带回）。
+        request_id: RpcId,
+        /// 卡片标题（表单 message，缺省为第一题标题）。
+        title: String,
+        /// 表单顶部说明文字（可能为空）。
+        message: String,
+        /// 题目列表。
+        questions: Vec<Question>,
+        /// 队列位置（1 起）。
+        queue: usize,
+    },
+    /// 提问已回写或已随回合结束 / 会话关闭清理。
+    QuestionResolved {
         /// 会话 id。
         session_id: String,
         /// 已处理的请求 id。
