@@ -711,6 +711,7 @@ impl WorkbenchView {
             .ghost()
             .small()
             .icon(Icon::new(IconName::Folder).size_3())
+            .accessibility_label(workspace_label.clone())
             .child(
                 div()
                     .min_w_0()
@@ -760,6 +761,7 @@ impl WorkbenchView {
                 .ghost()
                 .small()
                 .icon(Icon::new(IconName::GitBranch).size_3())
+                .accessibility_label(branch.clone())
                 .child(
                     div()
                         .min_w_0()
