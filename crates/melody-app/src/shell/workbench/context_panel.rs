@@ -22,7 +22,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::{Notification, NotificationType},
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+    v_flex, ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -248,6 +248,27 @@ pub(super) enum ConfirmAction {
     CloseTab(PathBuf),
 }
 
+/// 面板错误态：区分工作区路径缺失（友好空态）与其他如实展示的失败。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PanelError {
+    /// 普通操作失败：保留原始原因。
+    Other(String),
+    /// 工作区根目录不存在：展示友好空态与提示。
+    WorkspaceMissing { path: String },
+}
+
+impl PanelError {
+    /// 单行错误文案（Git 页 / 提示条使用）。
+    fn message(&self) -> String {
+        match self {
+            Self::Other(text) => text.clone(),
+            Self::WorkspaceMissing { path } => {
+                format!("工作区路径不存在或无法访问：{path}")
+            }
+        }
+    }
+}
+
 /// 右栏面板状态。
 pub(super) struct ContextPanel {
     /// 当前分页。
@@ -315,7 +336,7 @@ pub(super) struct ContextPanel {
     /// diff 预览。
     pub diff: Option<DiffPreview>,
     /// 面板内错误提示（操作失败、路径越界等）。
-    pub error: Option<String>,
+    pub error: Option<PanelError>,
     /// 新建 Worktree 成功后要在该目录开会话。
     pub pending_worktree_session: Option<PathBuf>,
     /// 待发给引擎的命令。
@@ -341,7 +362,7 @@ pub(super) struct ContextPanel {
     /// 产物扫描是否被上限截断。
     pub artifacts_truncated: bool,
     /// 产物扫描失败原因。
-    pub artifacts_error: Option<String>,
+    pub artifacts_error: Option<PanelError>,
     /// 分页切换代次：换页时给分页指示条与内容区换动画 id（有限入场，不重播）。
     pub tab_seq: u64,
     /// 输入实体订阅（保活，输入时触发重绘）。
@@ -572,6 +593,163 @@ fn language_for(path: &Path) -> Option<&'static str> {
         "sh" | "zsh" | "bash" => "shell",
         _ => return None,
     })
+}
+
+/// 文件类型分组：决定文件行的紧凑图标与主题语义配色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileKind {
+    /// Rust 与常见编程语言源码。
+    Code,
+    /// JSON / YAML / TOML 等配置与锁文件。
+    Config,
+    /// Markdown / 纯文本文档。
+    Doc,
+    /// 位图与矢量图片。
+    Image,
+    /// Shell / PowerShell / 批处理脚本。
+    Shell,
+    /// 未识别扩展名或无扩展名的文件。
+    Other,
+}
+
+/// 按文件名（大小写不敏感）确定性归类文件类型。
+fn file_kind(name: &str) -> FileKind {
+    let file_name = Path::new(name)
+        .file_name()
+        .map(|part| part.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| name.to_ascii_lowercase());
+    if file_name == ".env" || file_name.starts_with(".env.") {
+        return FileKind::Config;
+    }
+    match file_name.as_str() {
+        "dockerfile" | "containerfile" | "makefile" | "gnumakefile" | "justfile"
+        | "cmakelists.txt" | ".gitignore" | ".gitattributes" | ".gitmodules" | ".editorconfig"
+        | ".npmrc" | ".prettierrc" | ".eslintrc" | ".babelrc" | ".dockerignore" => {
+            return FileKind::Config;
+        }
+        ".bashrc" | ".bash_profile" | ".zshrc" | ".zprofile" | ".profile" => {
+            return FileKind::Shell;
+        }
+        "readme" | "license" | "licence" | "changelog" | "authors" | "notice" => {
+            return FileKind::Doc;
+        }
+        _ => {}
+    }
+    let ext = Path::new(&file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    match ext {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "py" | "pyi"
+        | "go" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "java" | "kt" | "kts"
+        | "swift" | "m" | "mm" | "rb" | "php" | "cs" | "fs" | "vue" | "svelte" | "html" | "htm"
+        | "css" | "scss" | "sass" | "less" | "sql" | "lua" | "dart" | "ex" | "exs" | "erl"
+        | "hrl" | "hs" | "ml" | "mli" | "clj" | "cljs" | "zig" | "nim" | "r" | "scala"
+        | "groovy" | "proto" | "graphql" | "gql" => FileKind::Code,
+        "json" | "jsonc" | "json5" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf"
+        | "properties" | "env" | "xml" | "plist" | "lock" => FileKind::Config,
+        "md" | "markdown" | "mdx" | "txt" | "rst" | "adoc" | "asciidoc" | "org" | "tex" => {
+            FileKind::Doc
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "tif" | "tiff"
+        | "avif" | "heic" | "icns" | "psd" => FileKind::Image,
+        "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh" | "ps1" | "psm1" | "psd1"
+        | "bat" | "cmd" | "nu" | "awk" | "sed" => FileKind::Shell,
+        _ => FileKind::Other,
+    }
+}
+
+/// 文件类型对应的图标与主题色（只取 `TokenPalette` 的语义颜色）。
+fn file_kind_style(kind: FileKind, palette: &TokenPalette) -> (IconName, Hsla) {
+    match kind {
+        FileKind::Code => (IconName::FileCode, palette.accent),
+        FileKind::Config => (IconName::Braces, palette.warning),
+        FileKind::Doc => (IconName::FileText, palette.success),
+        FileKind::Image => (IconName::Image, palette.accent.mix(palette.danger, 0.5)),
+        FileKind::Shell => (IconName::Terminal, palette.danger.mix(palette.warning, 0.5)),
+        FileKind::Other => (IconName::File, palette.muted),
+    }
+}
+
+/// 文件类型紧凑徽标：统一 16px 占位 + 12px 图标 + 淡色底。
+fn file_type_badge(name: &str, palette: &TokenPalette) -> AnyElement {
+    let (icon, color) = file_kind_style(file_kind(name), palette);
+    div()
+        .flex_shrink_0()
+        .size(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .bg(color.alpha(0.12))
+        .child(Icon::new(icon).with_size(px(12.)).text_color(color))
+        .into_any_element()
+}
+
+/// 文件夹图标：与文件徽标保持同样的 16px 占位，名称列对齐。
+fn folder_icon(open: bool, palette: &TokenPalette) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .size(px(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            Icon::new(if open {
+                IconName::FolderOpen
+            } else {
+                IconName::Folder
+            })
+            .with_size(px(12.))
+            .text_color(palette.muted),
+        )
+        .into_any_element()
+}
+
+/// 原始 IO / 引擎错误文案是否表示「路径不存在」。
+fn is_not_found_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("no such file or directory")
+        || lower.contains("cannot find the path specified")
+        || lower.contains("cannot find the file specified")
+        || lower.contains("(os error 2)")
+        || lower.contains("(os error 3)")
+        || message.contains("系统找不到指定的路径")
+        || message.contains("系统找不到指定的文件")
+}
+
+/// 工作区根目录当前是否确实不存在（`ErrorKind::NotFound`）。
+fn workspace_root_missing(root: &Path) -> bool {
+    matches!(
+        std::fs::metadata(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// 归类面板错误：只有「列出目录」且根目录确实不存在时降级为友好空态；
+/// 权限、非目录等其他 IO 错误原样保留。
+fn classify_workspace_error(action: &str, message: &str, root: Option<&Path>) -> PanelError {
+    if action == "列出目录" && is_not_found_error(message) {
+        if let Some(root) = root {
+            if workspace_root_missing(root) {
+                return PanelError::WorkspaceMissing {
+                    path: root.display().to_string(),
+                };
+            }
+        }
+    }
+    PanelError::Other(format!("{action}：{message}"))
+}
+
+/// 归类产物扫描错误：根目录不存在时同样降级为友好空态，其余保留原文。
+fn classify_artifacts_error(message: String, root: &Path) -> PanelError {
+    if is_not_found_error(&message) && workspace_root_missing(root) {
+        PanelError::WorkspaceMissing {
+            path: root.display().to_string(),
+        }
+    } else {
+        PanelError::Other(message)
+    }
 }
 
 /// 「产物」与文件搜索共用的一行展示数据：路径拆成文件名 + 所在目录。
@@ -1143,7 +1321,8 @@ impl WorkbenchView {
                     Err(error) => {
                         view.context_panel.artifacts.clear();
                         view.context_panel.artifacts_truncated = false;
-                        view.context_panel.artifacts_error = Some(error);
+                        view.context_panel.artifacts_error =
+                            Some(classify_artifacts_error(error, &root));
                     }
                 }
                 view.context_panel.artifacts_list_seq =
@@ -1201,13 +1380,23 @@ impl WorkbenchView {
 
     /// 文件 / Git 操作失败：停在这一页，显示原因，不清空已有数据。
     pub(super) fn apply_workspace_error(&mut self, action: &str, message: &str) {
-        self.context_panel.error = Some(format!("{action}：{message}"));
+        self.context_panel.error = Some(classify_workspace_error(
+            action,
+            message,
+            self.context_panel.root.as_deref(),
+        ));
     }
 
     /// 文件操作结果归并。
     pub(super) fn apply_fs_outcome(&mut self, outcome: FsOutcome, cx: &mut Context<Self>) {
         match outcome {
             FsOutcome::DirListed { path, entries } => {
+                if matches!(
+                    self.context_panel.error.as_ref(),
+                    Some(PanelError::WorkspaceMissing { .. })
+                ) {
+                    self.context_panel.error = None;
+                }
                 self.context_panel
                     .nodes
                     .insert(path, entries.into_iter().filter(visible_entry).collect());
@@ -1355,7 +1544,8 @@ impl WorkbenchView {
                 cx.notify();
             }
             Err(error) => {
-                self.context_panel.error = Some(format!("注册工作区失败：{error}"));
+                self.context_panel.error =
+                    Some(PanelError::Other(format!("注册工作区失败：{error}")));
             }
         }
     }
@@ -1396,7 +1586,8 @@ impl WorkbenchView {
             return;
         };
         if !doc.editable {
-            self.context_panel.error = Some("文件超过 256 KiB，只能预览".to_string());
+            self.context_panel.error =
+                Some(PanelError::Other("文件超过 256 KiB，只能预览".to_string()));
             cx.notify();
             return;
         }
@@ -1841,7 +2032,15 @@ impl WorkbenchView {
 
         let inline = self.render_name_input(weak, root, palette);
         let confirm = self.render_confirm_bar(weak, root, palette);
-        let error = self.context_panel.error.clone().map(|text| {
+        let missing_root = match self.context_panel.error.as_ref() {
+            Some(PanelError::WorkspaceMissing { path }) => Some(path.clone()),
+            _ => None,
+        };
+        let error = match self.context_panel.error.as_ref() {
+            Some(PanelError::Other(text)) => Some(text.clone()),
+            _ => None,
+        }
+        .map(|text| {
             div()
                 .w_full()
                 .px(px(8.))
@@ -1851,7 +2050,13 @@ impl WorkbenchView {
                 .child(text)
                 .into_any_element()
         });
-        let body = if let Some(hint) = empty_hint {
+        let body = if let Some(path) = missing_root {
+            div()
+                .id("wb-context-files-tree")
+                .size_full()
+                .overflow_y_scroll()
+                .child(missing_workspace_state(&path, palette))
+        } else if let Some(hint) = empty_hint {
             div()
                 .id("wb-context-files-tree")
                 .size_full()
@@ -2592,13 +2797,13 @@ impl WorkbenchView {
             .child(head)
             .children(branch_form)
             .child(commit_row)
-            .children(self.context_panel.error.clone().map(|text| {
+            .children(self.context_panel.error.as_ref().map(|error| {
                 div()
                     .px(px(8.))
                     .py(px(2.))
                     .text_xs()
                     .text_color(palette.warning)
-                    .child(text)
+                    .child(error.message())
             }))
             .child(
                 div()
@@ -2709,8 +2914,10 @@ impl WorkbenchView {
 
         let empty_hint: Option<AnyElement> = if loading {
             Some(centered_hint("正在扫描工作区…", palette))
-        } else if let Some(error) = error {
-            Some(centered_hint(&error, palette))
+        } else if let Some(PanelError::WorkspaceMissing { path }) = error.as_ref() {
+            Some(missing_workspace_state(path, palette))
+        } else if let Some(error) = error.as_ref() {
+            Some(centered_hint(&error.message(), palette))
         } else if all_rows.is_empty() {
             Some(centered_hint("工作区里还没有可展示的产物", palette))
         } else if rows.is_empty() {
@@ -2747,7 +2954,7 @@ impl WorkbenchView {
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(|style| style.bg(palette.muted.alpha(0.18)))
-                            .child(Icon::new(IconName::File).size_3().text_color(palette.muted))
+                            .child(file_type_badge(name, palette))
                             .child(
                                 h_flex()
                                     .flex_1()
@@ -3305,13 +3512,9 @@ fn push_tree_row(
 ) {
     let is_open = tree.expanded.contains(&entry.path);
     let icon = if entry.is_dir {
-        if is_open {
-            IconName::FolderOpen
-        } else {
-            IconName::Folder
-        }
+        folder_icon(is_open, palette)
     } else {
-        IconName::File
+        file_type_badge(&entry.name, palette)
     };
     let path = PathBuf::from(&entry.path);
     let is_dir = entry.is_dir;
@@ -3331,7 +3534,7 @@ fn push_tree_row(
         .text_xs()
         .text_color(palette.foreground)
         .hover(|style| style.bg(palette.muted.alpha(0.18)))
-        .child(Icon::new(icon).size_3().text_color(palette.muted))
+        .child(icon)
         .child(
             div()
                 .flex_1()
@@ -3413,7 +3616,7 @@ fn push_filter_row(
             .text_xs()
             .text_color(palette.foreground)
             .hover(|style| style.bg(palette.muted.alpha(0.18)))
-            .child(Icon::new(IconName::File).size_3().text_color(palette.muted))
+            .child(file_type_badge(&row.name, palette))
             .child(
                 div()
                     .flex_1()
@@ -3931,6 +4134,42 @@ fn relative_label_or_name(doc: &OpenDoc) -> String {
         .unwrap_or_else(|| doc.path.display().to_string())
 }
 
+/// 工作区路径缺失时的友好提示。
+const WORKSPACE_MISSING_HINT: &str = "请确认项目仍在原位置，或在左侧重新选择工作区";
+
+/// 工作区根目录不存在时的友好空态：标题 + 说明，刷新按钮保留在页头。
+fn missing_workspace_state(path: &str, palette: &TokenPalette) -> AnyElement {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px(px(16.))
+        .py(px(24.))
+        .child(
+            Icon::new(IconName::FolderX)
+                .with_size(px(22.))
+                .text_color(palette.warning),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .text_xs()
+                .text_color(palette.foreground)
+                .child(format!("工作区路径不存在或无法访问：{path}")),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .text_size(px(10.))
+                .text_color(palette.muted)
+                .child(WORKSPACE_MISSING_HINT),
+        )
+        .into_any_element()
+}
+
 /// Git 页空态。
 fn centered_hint(text: &str, palette: &TokenPalette) -> AnyElement {
     div()
@@ -3949,10 +4188,11 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::{
-        artifact_rows, clipboard_relative_path, collect_board_rows, filter_and_sort_file_rows,
-        reconcile_opened_file, reveal_command, sort_file_rows, sort_tree_entries, stash_for_reset,
-        BoardRow, ContextTab, DirtyBuffer, DirtyBufferStore, EntryMeta, FileListRow, ListSort,
-        ListSortKey, OpenDoc, SortDirection,
+        artifact_rows, classify_workspace_error, clipboard_relative_path, collect_board_rows,
+        file_kind, filter_and_sort_file_rows, is_not_found_error, reconcile_opened_file,
+        reveal_command, sort_file_rows, sort_tree_entries, stash_for_reset, BoardRow, ContextTab,
+        DirtyBuffer, DirtyBufferStore, EntryMeta, FileKind, FileListRow, ListSort, ListSortKey,
+        OpenDoc, PanelError, SortDirection, WORKSPACE_MISSING_HINT,
     };
     use crate::shell::pages::{scan_workspace_artifacts, ArtifactEntry};
     use agents_db::{Session, SessionStatus, Workspace};
@@ -4409,5 +4649,123 @@ mod tests {
         assert!(restored);
         assert_eq!(restored_doc.content, "fn edited() {}");
         assert!(restored_doc.editable);
+    }
+
+    #[test]
+    fn file_kind_maps_extensions_and_special_names_deterministically() {
+        assert_eq!(file_kind("src/main.rs"), FileKind::Code);
+        assert_eq!(file_kind("App.TSX"), FileKind::Code);
+        assert_eq!(file_kind("scripts/setup.py"), FileKind::Code);
+        assert_eq!(file_kind("Cargo.toml"), FileKind::Config);
+        assert_eq!(file_kind("config/app.YAML"), FileKind::Config);
+        assert_eq!(file_kind("package.json"), FileKind::Config);
+        assert_eq!(file_kind(".gitignore"), FileKind::Config);
+        assert_eq!(file_kind(".env.local"), FileKind::Config);
+        assert_eq!(file_kind("Dockerfile"), FileKind::Config);
+        assert_eq!(file_kind("Makefile"), FileKind::Config);
+        assert_eq!(file_kind("README.md"), FileKind::Doc);
+        assert_eq!(file_kind("docs/notes.txt"), FileKind::Doc);
+        assert_eq!(file_kind("LICENSE"), FileKind::Doc);
+        assert_eq!(file_kind("assets/logo.PNG"), FileKind::Image);
+        assert_eq!(file_kind("icon.svg"), FileKind::Image);
+        assert_eq!(file_kind("scripts/build.sh"), FileKind::Shell);
+        assert_eq!(file_kind("scripts/run.PS1"), FileKind::Shell);
+        assert_eq!(file_kind(".zshrc"), FileKind::Shell);
+        assert_eq!(file_kind("data.bin"), FileKind::Other);
+        assert_eq!(file_kind("unknown"), FileKind::Other);
+    }
+
+    #[test]
+    fn not_found_error_markers_cover_platform_messages() {
+        for message in [
+            "无法访问：No such file or directory (os error 2)",
+            "无法访问：The system cannot find the path specified. (os error 3)",
+            "无法访问：The system cannot find the file specified. (os error 2)",
+            "无法访问：系统找不到指定的路径。",
+            "无法访问：系统找不到指定的文件。",
+        ] {
+            assert!(is_not_found_error(message), "{message}");
+        }
+        for message in [
+            "无法访问：Permission denied (os error 13)",
+            "读取失败：Not a directory (os error 20)",
+            "目标不是目录",
+        ] {
+            assert!(!is_not_found_error(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn missing_workspace_error_becomes_friendly_state_only_for_not_found_root() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let missing = dir.path().join("gone");
+        let io_error = std::fs::metadata(&missing).expect_err("路径不存在");
+        let missing_error =
+            classify_workspace_error("列出目录", &format!("无法访问：{io_error}"), Some(&missing));
+        assert_eq!(
+            missing_error,
+            PanelError::WorkspaceMissing {
+                path: missing.display().to_string()
+            }
+        );
+        assert_eq!(
+            missing_error.message(),
+            format!("工作区路径不存在或无法访问：{}", missing.display())
+        );
+        let artifacts_missing =
+            super::classify_artifacts_error(format!("无法读取工作区目录：{io_error}"), &missing);
+        assert_eq!(artifacts_missing, missing_error);
+        let artifacts_denied = super::classify_artifacts_error(
+            "无法读取工作区目录：Permission denied (os error 13)".to_string(),
+            &missing,
+        );
+        assert_eq!(
+            artifacts_denied,
+            PanelError::Other("无法读取工作区目录：Permission denied (os error 13)".to_string())
+        );
+        assert_eq!(
+            WORKSPACE_MISSING_HINT,
+            "请确认项目仍在原位置，或在左侧重新选择工作区"
+        );
+
+        let denied = classify_workspace_error(
+            "列出目录",
+            "无法访问：Permission denied (os error 13)",
+            Some(&missing),
+        );
+        assert_eq!(
+            denied,
+            PanelError::Other("列出目录：无法访问：Permission denied (os error 13)".to_string())
+        );
+        assert_eq!(
+            denied.message(),
+            "列出目录：无法访问：Permission denied (os error 13)"
+        );
+
+        let existing = classify_workspace_error(
+            "列出目录",
+            "无法访问：No such file or directory (os error 2)",
+            Some(dir.path()),
+        );
+        assert_eq!(
+            existing,
+            PanelError::Other(
+                "列出目录：无法访问：No such file or directory (os error 2)".to_string()
+            )
+        );
+
+        let other_action = classify_workspace_error(
+            "删除",
+            "无法访问：No such file or directory (os error 2)",
+            Some(&missing),
+        );
+        assert!(matches!(other_action, PanelError::Other(text) if text.starts_with("删除：")));
+
+        let no_root = classify_workspace_error(
+            "列出目录",
+            "无法访问：No such file or directory (os error 2)",
+            None,
+        );
+        assert!(matches!(no_root, PanelError::Other(_)));
     }
 }
