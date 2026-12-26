@@ -29,7 +29,10 @@ use gpui_kit::*;
 use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
 use crate::shell::titlebar::drag_area;
 use crate::shell::{RouteHandler, ShellRoute};
-use crate::theme_bridge::ShellPalette;
+use crate::theme_bridge::{ShellPalette, CAPTION_FONT_SIZE, WEIGHT_MEDIUM};
+
+/// Kettu 说明行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 /// Icon Rail 上图标按钮的可视尺寸（与内置图标的 icon-only 按钮一致）。
 const RAIL_ICON_SIZE: Pixels = px(16.);
@@ -164,7 +167,9 @@ impl Render for RailDragPreview {
             ))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(theme.foreground)
                     .child(self.payload.label.clone()),
             )
