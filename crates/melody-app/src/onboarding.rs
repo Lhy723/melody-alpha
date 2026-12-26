@@ -38,6 +38,31 @@ use crate::motion::{
     animated_fade_slide, presence_offset, presence_opacity, transition_id, PresenceTransition,
     DURATION_OPEN, RISE_OFFSET,
 };
+use crate::theme_bridge::{
+    CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE, UI_LINE_HEIGHT,
+    WEIGHT_MEDIUM, WEIGHT_SEMIBOLD,
+};
+
+/// Kettu 首次引导标题字号（`--text-title`）。
+const ONBOARDING_TITLE_FONT_SIZE: f32 = TITLE_FONT_SIZE;
+/// Kettu 首次引导标题行高（`--line-height-title`）。
+const ONBOARDING_TITLE_LINE_HEIGHT: f32 = TITLE_FONT_SIZE * 1.2;
+/// Kettu 首次引导区块标题字号（`--text-heading`）。
+const ONBOARDING_HEADING_FONT_SIZE: f32 = HEADING_FONT_SIZE;
+/// Kettu 首次引导区块标题行高（`--line-height-heading`）。
+const ONBOARDING_HEADING_LINE_HEIGHT: f32 = HEADING_FONT_SIZE * UI_LINE_HEIGHT;
+/// Kettu 首次引导正文字号（`--ui-size`）。
+const ONBOARDING_BODY_FONT_SIZE: f32 = 13.0;
+/// Kettu 首次引导正文行高（`--text-row--line-height`）。
+const ONBOARDING_BODY_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 首次引导提示字号（`--text-small`）。
+const ONBOARDING_HINT_FONT_SIZE: f32 = SMALL_FONT_SIZE;
+/// Kettu 首次引导提示行高（`--text-hint--line-height`）。
+const ONBOARDING_HINT_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 首次引导说明 / 徽章字号（`--text-caption`）。
+const ONBOARDING_CAPTION_FONT_SIZE: f32 = CAPTION_FONT_SIZE;
+/// Kettu 首次引导说明 / 徽章行高（`--text-caption--line-height`）。
+const ONBOARDING_CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 /// 引导里检测的常用 Agent 预设 id（按展示顺序）。
 ///
@@ -579,7 +604,8 @@ impl OnboardingView {
         bars.child(
             div()
                 .ml(px(8.))
-                .text_size(px(12.))
+                .text_size(px(ONBOARDING_HINT_FONT_SIZE))
+                .line_height(px(ONBOARDING_HINT_LINE_HEIGHT))
                 .text_color(theme.muted_foreground)
                 .child(format!("第 {at} 步，共 {count} 步")),
         )
@@ -605,7 +631,13 @@ impl OnboardingView {
                 .bg(theme.success.alpha(0.14))
                 .text_color(theme.success)
                 .child(Icon::new(IconName::Check).size_3())
-                .child(div().text_size(px(11.5)).child("可用"))
+                .child(
+                    div()
+                        .text_size(px(ONBOARDING_CAPTION_FONT_SIZE))
+                        .line_height(px(ONBOARDING_CAPTION_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .child("可用"),
+                )
                 .into_any_element()
         } else {
             div()
@@ -614,7 +646,9 @@ impl OnboardingView {
                 .py(px(3.))
                 .rounded(px(999.))
                 .bg(theme.muted)
-                .text_size(px(11.5))
+                .text_size(px(ONBOARDING_CAPTION_FONT_SIZE))
+                .line_height(px(ONBOARDING_CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(theme.muted_foreground)
                 .child("未找到")
                 .into_any_element()
@@ -644,8 +678,9 @@ impl OnboardingView {
                     } else {
                         theme.muted
                     })
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(ONBOARDING_BODY_FONT_SIZE))
+                    .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                     .text_color(if installed {
                         theme.accent
                     } else {
@@ -664,20 +699,24 @@ impl OnboardingView {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(ONBOARDING_BODY_FONT_SIZE))
+                                    .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                                     .text_color(theme.foreground)
                                     .child(entry.name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(ONBOARDING_CAPTION_FONT_SIZE))
+                                    .line_height(px(ONBOARDING_CAPTION_LINE_HEIGHT))
                                     .text_color(theme.muted_foreground)
                                     .child(entry.id.clone()),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(ONBOARDING_HINT_FONT_SIZE))
+                            .line_height(px(ONBOARDING_HINT_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .overflow_hidden()
                             .child(entry.detail.clone()),
@@ -708,15 +747,17 @@ impl OnboardingView {
                 .child(
                     div()
                         .id("onboarding-title")
-                        .text_size(px(30.))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(ONBOARDING_TITLE_FONT_SIZE))
+                        .line_height(px(ONBOARDING_TITLE_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                         .text_color(theme.foreground)
                         .child("欢迎使用 Melody Alpha"),
                 )
                 .child(
                     div()
                         .max_w(px(400.))
-                        .text_size(px(14.))
+                        .text_size(px(ONBOARDING_BODY_FONT_SIZE))
+                        .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
                         .text_color(theme.muted_foreground)
                         .child(
                             "把你在用的编码智能体放进同一个窗口：Claude Code、Codex、OpenCode 等都可以在这里直接驱动，沿用终端里已有的安装与登录。",
@@ -727,7 +768,8 @@ impl OnboardingView {
                         .mt(px(14.))
                         .items_center()
                         .gap(px(7.))
-                        .text_size(px(12.))
+                        .text_size(px(ONBOARDING_HINT_FONT_SIZE))
+                        .line_height(px(ONBOARDING_HINT_LINE_HEIGHT))
                         .text_color(theme.muted_foreground)
                         .child(Icon::new(IconName::ShieldCheck).size_3())
                         .child("你的会话、工作区与文件都留在这台电脑上"),
@@ -753,15 +795,17 @@ impl OnboardingView {
                     .child(
                         div()
                             .id("onboarding-title")
-                            .text_size(px(28.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(ONBOARDING_TITLE_FONT_SIZE))
+                            .line_height(px(ONBOARDING_TITLE_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .text_color(theme.foreground)
                             .child("检查本机的智能体"),
                     )
                     .child(
                         div()
                             .max_w(px(420.))
-                            .text_size(px(13.5))
+                            .text_size(px(ONBOARDING_BODY_FONT_SIZE))
+                            .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child(
                                 "下面是在本机 PATH 上对常用启动命令的真实检测；npx / uvx 分发只说明启动器在，首次运行仍会下载对应包。",
@@ -771,7 +815,8 @@ impl OnboardingView {
                         div()
                             .id("onboarding-agents-summary")
                             .mt(px(6.))
-                            .text_size(px(12.))
+                            .text_size(px(ONBOARDING_HINT_FONT_SIZE))
+                            .line_height(px(ONBOARDING_HINT_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child(self.detection.summary()),
                     )
@@ -809,15 +854,17 @@ impl OnboardingView {
                     .child(
                         div()
                             .id("onboarding-title")
-                            .text_size(px(30.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(ONBOARDING_TITLE_FONT_SIZE))
+                            .line_height(px(ONBOARDING_TITLE_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .text_color(theme.foreground)
                             .child("一切就绪"),
                     )
                     .child(
                         div()
                             .max_w(px(400.))
-                            .text_size(px(14.))
+                            .text_size(px(ONBOARDING_BODY_FONT_SIZE))
+                            .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child(lead),
                     )
@@ -825,7 +872,8 @@ impl OnboardingView {
                         this.child(
                             div()
                                 .mt(px(6.))
-                                .text_size(px(12.))
+                                .text_size(px(ONBOARDING_HINT_FONT_SIZE))
+                                .line_height(px(ONBOARDING_HINT_LINE_HEIGHT))
                                 .text_color(theme.accent)
                                 .child(format!("可用：{}", names.join("、"))),
                         )
@@ -886,14 +934,16 @@ impl OnboardingView {
                     .gap(px(1.))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(ONBOARDING_BODY_FONT_SIZE))
+                            .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .text_color(theme.foreground)
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(ONBOARDING_HINT_FONT_SIZE))
+                            .line_height(px(ONBOARDING_HINT_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child(detail),
                     ),
@@ -957,7 +1007,8 @@ impl OnboardingView {
         footer = footer.child(
             div()
                 .flex_1()
-                .text_size(px(11.5))
+                .text_size(px(ONBOARDING_HINT_FONT_SIZE))
+                .line_height(px(ONBOARDING_HINT_LINE_HEIGHT))
                 .text_color(theme.muted_foreground)
                 .child(hint),
         );
@@ -1056,21 +1107,24 @@ impl OnboardingView {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(ONBOARDING_CAPTION_FONT_SIZE))
+                            .line_height(px(ONBOARDING_CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .text_color(theme.accent)
                             .child(label),
                     )
                     .child(
                         div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(ONBOARDING_HEADING_FONT_SIZE))
+                            .line_height(px(ONBOARDING_HEADING_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .text_color(theme.foreground)
                             .child(headline),
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(ONBOARDING_BODY_FONT_SIZE))
+                            .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child(lead),
                     ),

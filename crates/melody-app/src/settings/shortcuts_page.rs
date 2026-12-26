@@ -20,8 +20,12 @@ use gpui_kit::*;
 
 use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
-use crate::settings::settings_group;
+use crate::settings::{
+    settings_group, SETTINGS_CODE_FONT_SIZE, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
+};
 use crate::shortcuts::{filter_shortcuts, ShortcutGroup, ShortcutSpec};
+use crate::theme_bridge::WEIGHT_MEDIUM;
 
 /// 搜索框最大宽度（设置页留白较大，整行铺满会显得空）。
 const SEARCH_MAX_WIDTH: Pixels = px(420.);
@@ -102,7 +106,8 @@ impl ShortcutsPage {
             .border_1()
             .border_color(border)
             .font_family(mono)
-            .text_size(px(11.))
+            .text_size(px(SETTINGS_CODE_FONT_SIZE))
+            .line_height(px(16.))
             .text_color(foreground)
             .child(label)
             .into_any_element()
@@ -112,7 +117,8 @@ impl ShortcutsPage {
     fn render_keys(spec: &ShortcutSpec, mono: SharedString, cx: &App) -> AnyElement {
         if spec.is_menu_only() {
             return div()
-                .text_xs()
+                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                 .text_color(cx.theme().muted_foreground)
                 .child("仅菜单栏")
                 .into_any_element();
@@ -144,8 +150,19 @@ impl ShortcutsPage {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(div().text_sm().child(spec.title))
-                    .child(div().text_xs().text_color(muted).child(spec.description)),
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(spec.title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                            .text_color(muted)
+                            .child(spec.description),
+                    ),
             )
             .child(div().flex_shrink_0().child(keys))
             .into_any_element()
@@ -164,13 +181,16 @@ impl ShortcutsPage {
             .child(Icon::new(IconName::Info).size_8().text_color(muted))
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(muted)
                     .child(format!("没有匹配「{trimmed}」的快捷键")),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child("试试功能名（侧边栏）、分组名（导航）或键位字符（cmd / ⌘ / B）。"),
             );
@@ -236,7 +256,8 @@ impl Render for ShortcutsPage {
             .child(search)
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
                         "共 {} 条全局快捷键 · 自定义绑定将在后续版本开放",

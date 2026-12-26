@@ -29,6 +29,8 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     apply_appearance, hint_line, setting_row, settings_group, SidebarWidthHandler,
+    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
+    SETTINGS_ROW_LINE_HEIGHT,
 };
 
 /// 残留备份的完整路径。
@@ -307,7 +309,8 @@ impl Render for ResetPage {
                         .gap(px(10.))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                 .text_color(backup_color)
                                 .child(backup_status),
                         )
@@ -332,10 +335,16 @@ impl Render for ResetPage {
                                     .flex_1()
                                     .min_w_0()
                                     .gap(px(2.))
-                                    .child(div().text_sm().child("配置目录"))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                            .child("配置目录"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                             .text_color(muted)
                                             .child("重置与清理都只作用于这个目录"),
                                     ),
@@ -343,7 +352,8 @@ impl Render for ResetPage {
                             .child(
                                 div()
                                     .max_w(px(320.))
-                                    .text_xs()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                     .text_color(muted)
                                     .child(root.display().to_string()),
                             ),

@@ -32,6 +32,8 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     apply_appearance, hint_line, setting_row, setting_row_stacked, settings_group,
+    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
+    SETTINGS_ROW_LINE_HEIGHT,
 };
 
 /// 后台「在文件管理器中显示」结果的轮询间隔。
@@ -264,7 +266,8 @@ impl ConfigIoPage {
                                 .bg(theme.background)
                                 .border_1()
                                 .border_color(theme.border)
-                                .text_xs()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                 .text_color(theme.foreground)
                                 .child(path_text),
                         )
@@ -282,7 +285,8 @@ impl ConfigIoPage {
                     "配置版本",
                     "对应 config.json 的 version 字段",
                     div()
-                        .text_sm()
+                        .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                        .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
                         .child(format!("v{version}"))
                         .into_any_element(),
                     cx,
@@ -292,7 +296,8 @@ impl ConfigIoPage {
                     "同目录下还会出现临时文件与损坏备份",
                     div()
                         .max_w(px(320.))
-                        .text_xs()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                         .text_color(muted)
                         .child(root_text)
                         .into_any_element(),
@@ -325,10 +330,16 @@ impl ConfigIoPage {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(div().text_sm().child("导出配置"))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child("导出配置"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child("复制得到的 JSON 可以直接粘贴到另一台机器的「导入配置」"),
                     ),
@@ -356,11 +367,20 @@ impl ConfigIoPage {
         v_flex()
             .w_full()
             .gap(px(8.))
-            .child(div().text_sm().child("导入配置"))
             .child(
-                div().text_xs().text_color(muted).child(
-                    "粘贴「复制完整配置 JSON」得到的内容；越界字段会自动钳制，非法 JSON 不会改动现有配置",
-                ),
+                div()
+                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                    .child("导入配置"),
+            )
+            .child(
+                div()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child(
+                        "粘贴「复制完整配置 JSON」得到的内容；越界字段会自动钳制，非法 JSON 不会改动现有配置",
+                    ),
             )
             .child(
                 Textarea::new(&self.import_json)

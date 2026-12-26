@@ -21,7 +21,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
     tab::{Tab, TabBar},
-    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -30,7 +30,13 @@ use melody_engine::{AgentAcpState, AgentSummary, EngineCmd};
 
 use crate::app_state::{AgentInstallState, AppState};
 use crate::motion::{animated_enter_flow, animated_fade, transition_id};
-use crate::settings::{hint_line, setting_row, settings_group};
+use crate::settings::{
+    hint_line, setting_row, settings_group, SETTINGS_CAPTION_FONT_SIZE,
+    SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_CODE_FONT_SIZE, SETTINGS_CODE_LINE_HEIGHT,
+    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
+    SETTINGS_ROW_LINE_HEIGHT,
+};
+use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
 
 /// 内置预设目录的筛选条件（对应安装状态筛选胶囊）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -565,7 +571,13 @@ impl AgentsPage {
                 h_flex()
                     .gap(px(8.))
                     .items_center()
-                    .child(div().text_sm().child(agent.name.clone()))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                            .child(agent.name.clone()),
+                    )
                     .when_some(
                         agent
                             .managed_version
@@ -586,17 +598,38 @@ impl AgentsPage {
                             } else {
                                 format!("v{version}")
                             };
-                            element.child(div().text_xs().text_color(muted).child(label))
+                            element.child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child(label),
+                            )
                         },
                     )
-                    .child(div().text_xs().text_color(acp_color).child(acp_label))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                            .text_color(acp_color)
+                            .child(acp_label),
+                    )
                     .when(!agent.installed, |element| {
-                        element.child(div().text_xs().text_color(warning).child("未安装"))
+                        element.child(
+                            div()
+                                .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .text_color(warning)
+                                .child("未安装"),
+                        )
                     }),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(format!("{} · {}", agent.id, agent.description)),
             );
@@ -606,7 +639,8 @@ impl AgentsPage {
         {
             lines = lines.child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(danger)
                     .child(format!("安装失败：{}", truncate_text(&message, 160))),
             );
@@ -614,7 +648,8 @@ impl AgentsPage {
         if let Some(note) = &agent.acp_note {
             lines = lines.child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(danger)
                     .child(truncate_text(note, 160)),
             );
@@ -623,7 +658,8 @@ impl AgentsPage {
             if let Some(hint) = &agent.install_hint {
                 lines = lines.child(
                     div()
-                        .text_xs()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                         .text_color(warning)
                         .child(format!("安装：{}", truncate_text(hint, 160))),
                 );
@@ -647,7 +683,13 @@ impl AgentsPage {
                 ),
                 _ => format!("分发：{} · {}", distribution.kind, distribution.package),
             };
-            lines = lines.child(div().text_xs().text_color(muted).child(text));
+            lines = lines.child(
+                div()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child(text),
+            );
         }
 
         h_flex()
@@ -878,11 +920,18 @@ impl AgentsPage {
                             .gap(px(8.))
                             .items_center()
                             .flex_wrap()
-                            .child(div().text_sm().font_semibold().child(entry.name.clone()))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
                                     .font_family(mono.clone())
+                                    .text_size(px(SETTINGS_CODE_FONT_SIZE))
+                                    .line_height(px(SETTINGS_CODE_LINE_HEIGHT))
                                     .text_color(muted)
                                     .child(entry.id.clone()),
                             )
@@ -894,26 +943,31 @@ impl AgentsPage {
                                     .rounded(px(5.))
                                     .border_1()
                                     .border_color(status_color.alpha(0.45))
-                                    .text_xs()
+                                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                                     .text_color(status_color)
                                     .child(status_label),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child(entry.description.clone()),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child(format!("分发：{}", entry.distribution_summary)),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(if entry.is_ready() { muted } else { warning })
                             .child(preset_program_line(entry)),
                     ),
@@ -962,7 +1016,8 @@ impl AgentsPage {
             {
                 body = body.child(
                     div()
-                        .text_xs()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                         .text_color(danger)
                         .child(format!("安装失败：{}", truncate_text(&message, 160))),
                 );
@@ -970,7 +1025,8 @@ impl AgentsPage {
             if let Some(note) = &agent.acp_note {
                 body = body.child(
                     div()
-                        .text_xs()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                         .text_color(danger)
                         .child(truncate_text(note, 160)),
                 );
@@ -979,7 +1035,8 @@ impl AgentsPage {
                 if let Some(hint) = &agent.install_hint {
                     body = body.child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(warning)
                             .child(format!("安装：{}", truncate_text(hint, 160))),
                     );
@@ -992,11 +1049,31 @@ impl AgentsPage {
             };
             let mut status = h_flex().w_full().gap(px(8.)).items_center().flex_wrap();
             if let Some(label) = version_label(agent) {
-                status = status.child(div().text_xs().text_color(muted).child(label));
+                status = status.child(
+                    div()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                        .text_color(muted)
+                        .child(label),
+                );
             }
-            status = status.child(div().text_xs().text_color(acp_color).child(acp_label));
+            status = status.child(
+                div()
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                    .text_color(acp_color)
+                    .child(acp_label),
+            );
             if !agent.installed {
-                status = status.child(div().text_xs().text_color(warning).child("未安装"));
+                status = status.child(
+                    div()
+                        .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                        .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .text_color(warning)
+                        .child("未安装"),
+                );
             }
             body = body.child(status);
         }
@@ -1042,7 +1119,8 @@ impl AgentsPage {
                     div()
                         .w(px(64.))
                         .flex_shrink_0()
-                        .text_xs()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                         .text_color(muted)
                         .child(label),
                 )
@@ -1050,8 +1128,9 @@ impl AgentsPage {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
                         .font_family(mono)
+                        .text_size(px(SETTINGS_CODE_FONT_SIZE))
+                        .line_height(px(SETTINGS_CODE_LINE_HEIGHT))
                         .child(value),
                 )
                 .into_any_element()
@@ -1079,7 +1158,8 @@ impl AgentsPage {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             return div()
-                .text_xs()
+                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                 .text_color(muted)
                 .child(format!("{label}：未提供"))
                 .into_any_element();
@@ -1090,7 +1170,8 @@ impl AgentsPage {
             .gap(px(6.))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(format!("{label}：{trimmed}")),
             )
@@ -1127,12 +1208,20 @@ impl AgentsPage {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
-                    .child(div().text_sm().child(agent.name.clone()))
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{} · {}",
-                        agent.id,
-                        command_line(agent)
-                    ))),
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                            .child(agent.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                            .text_color(muted)
+                            .child(format!("{} · {}", agent.id, command_line(agent))),
+                    ),
             )
             .child(
                 Button::new(SharedString::from(format!("agents-remove-{}", agent.id)))
@@ -1213,13 +1302,19 @@ impl Render for AgentsPage {
                     .child(refresh_button),
             )
             .child(filter_tabs)
-            .child(div().text_xs().text_color(muted).child(format!(
-                "共 {} 个内置预设 · 已就绪 {} · 未找到 {}；当前显示 {} 个",
-                counts.total,
-                counts.ready,
-                counts.missing,
-                filtered.len()
-            )))
+            .child(
+                div()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child(format!(
+                        "共 {} 个内置预设 · 已就绪 {} · 未找到 {}；当前显示 {} 个",
+                        counts.total,
+                        counts.ready,
+                        counts.missing,
+                        filtered.len()
+                    )),
+            )
             .into_any_element();
 
         let catalog_rows: Vec<AnyElement> = filtered
@@ -1244,7 +1339,8 @@ impl Render for AgentsPage {
                 motion_enabled,
                 div()
                     .w_full()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child("没有匹配的内置 Agent 预设。调整搜索词或筛选条件。"),
             )
@@ -1278,7 +1374,8 @@ impl Render for AgentsPage {
         if custom_cards.is_empty() {
             custom_cards.push(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child("没有自定义 Agent。")
                     .into_any_element(),
@@ -1314,7 +1411,8 @@ impl Render for AgentsPage {
                         "本机 Agent",
                         "关闭开关后不能在会话里选用；探测与状态始终展示",
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child(format!("{} 项", agents.len()))
                             .into_any_element(),
