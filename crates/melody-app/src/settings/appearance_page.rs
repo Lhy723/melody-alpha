@@ -7,7 +7,7 @@
 //! 2. 主题预设：导入 / 复制主题 JSON + 内置预设下拉；
 //! 3. 强调色：带色标的胶囊下拉；
 //! 4. 背景色 / 前景色：带色块的 Hex 输入，非法输入保留上一合法值并给出中文提示；
-//! 5. 字体：下拉写进 `Theme::font_family`；
+//! 5. 文字：界面 / 回复 / 代码 / 终端四行，每行字体下拉 + 字号步进器，附实时预览；
 //! 6. 高级区：左侧栏毛玻璃开关 + 侧栏透明度滑块，右侧「重置为默认设置」。
 //!
 //! 视图层不出现任何字面色值：预览卡的配色来自 `melody_core` 的预设色板，
@@ -27,10 +27,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use melody_core::appearance::{
+    TypographySettings, CODE_SIZE_MAX, CODE_SIZE_MIN, PROSE_SIZE_MAX, PROSE_SIZE_MIN,
+    TERMINAL_SIZE_MAX, TERMINAL_SIZE_MIN, UI_SIZE_MAX, UI_SIZE_MIN,
+};
 use melody_core::{
     accent_name, font_label, normalize_hex, AppearanceSettings, ThemeDocument, ThemeMode,
     ThemePreset, ACCENT_PRESETS, FONT_CHOICES, SIDEBAR_OPACITY_MAX, SIDEBAR_OPACITY_MIN,
-    THEME_PRESETS,
+    SYSTEM_FONT_ID, THEME_PRESETS,
 };
 
 use crate::app_state::AppState;
@@ -62,6 +66,142 @@ impl HexSlot {
         match self {
             Self::Background => "背景色",
             Self::Foreground => "前景色",
+        }
+    }
+}
+
+/// 排版设置的四类文字角色（对应 Kettu Settings › Appearance › Text 的四行）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypographyRole {
+    /// 界面。
+    Ui,
+    /// 回复正文。
+    Prose,
+    /// 代码。
+    Code,
+    /// 终端。
+    Terminal,
+}
+
+impl TypographyRole {
+    /// 四行固定顺序：界面 / 回复 / 代码 / 终端。
+    const ALL: [Self; 4] = [Self::Ui, Self::Prose, Self::Code, Self::Terminal];
+
+    /// 稳定 id 片段。
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ui => "ui",
+            Self::Prose => "prose",
+            Self::Code => "code",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    /// 行标题。
+    fn title(self) -> &'static str {
+        match self {
+            Self::Ui => "界面",
+            Self::Prose => "回复",
+            Self::Code => "代码",
+            Self::Terminal => "终端",
+        }
+    }
+
+    /// 行说明。
+    fn description(self) -> &'static str {
+        match self {
+            Self::Ui => "侧栏、菜单、设置与按钮等界面文字",
+            Self::Prose => "对话回复正文与输入框文字",
+            Self::Code => "代码块、差异与工具输出",
+            Self::Terminal => "工作台与插件终端",
+        }
+    }
+
+    /// 字体下拉的提示文案。
+    fn font_tooltip(self) -> &'static str {
+        match self {
+            Self::Ui => "界面字体",
+            Self::Prose => "回复字体",
+            Self::Code => "代码字体",
+            Self::Terminal => "终端字体",
+        }
+    }
+
+    /// 读取该角色自己的字体字段（空串表示继承）。
+    fn font(self, typography: &TypographySettings) -> &str {
+        match self {
+            Self::Ui => &typography.ui_font_family,
+            Self::Prose => &typography.prose_font_family,
+            Self::Code => &typography.code_font_family,
+            Self::Terminal => &typography.terminal_font_family,
+        }
+    }
+
+    /// 写入该角色的字体字段。
+    fn set_font(self, typography: &mut TypographySettings, id: &str) {
+        let target = match self {
+            Self::Ui => &mut typography.ui_font_family,
+            Self::Prose => &mut typography.prose_font_family,
+            Self::Code => &mut typography.code_font_family,
+            Self::Terminal => &mut typography.terminal_font_family,
+        };
+        *target = id.to_string();
+    }
+
+    /// 读取该角色的字号。
+    fn size(self, typography: &TypographySettings) -> f32 {
+        match self {
+            Self::Ui => typography.ui_size,
+            Self::Prose => typography.prose_size,
+            Self::Code => typography.code_size,
+            Self::Terminal => typography.terminal_size,
+        }
+    }
+
+    /// 写入该角色的字号。
+    fn set_size(self, typography: &mut TypographySettings, size: f32) {
+        match self {
+            Self::Ui => typography.ui_size = size,
+            Self::Prose => typography.prose_size = size,
+            Self::Code => typography.code_size = size,
+            Self::Terminal => typography.terminal_size = size,
+        }
+    }
+
+    /// 字号合法区间。
+    fn size_range(self) -> (f32, f32) {
+        match self {
+            Self::Ui => (UI_SIZE_MIN, UI_SIZE_MAX),
+            Self::Prose => (PROSE_SIZE_MIN, PROSE_SIZE_MAX),
+            Self::Code => (CODE_SIZE_MIN, CODE_SIZE_MAX),
+            Self::Terminal => (TERMINAL_SIZE_MIN, TERMINAL_SIZE_MAX),
+        }
+    }
+
+    /// 当前实际生效的字体标识（用于下拉选中态与显示名称）。
+    fn effective_font_id(self, appearance: &AppearanceSettings) -> String {
+        let typography = &appearance.typography;
+        let own = self.font(typography);
+        if !own.is_empty() {
+            return own.to_string();
+        }
+        match self {
+            Self::Ui => appearance.font_family.clone(),
+            Self::Prose => {
+                if typography.ui_font_family.is_empty() {
+                    appearance.font_family.clone()
+                } else {
+                    typography.ui_font_family.clone()
+                }
+            }
+            Self::Code => SYSTEM_FONT_ID.to_string(),
+            Self::Terminal => {
+                if typography.code_font_family.is_empty() {
+                    SYSTEM_FONT_ID.to_string()
+                } else {
+                    typography.code_font_family.clone()
+                }
+            }
         }
     }
 }
@@ -201,14 +341,41 @@ impl AppearancePage {
         apply_appearance(&self.app_state, appearance, Some(&mut *window), cx);
     }
 
-    /// 切换字体。
-    fn set_font(&mut self, font_id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    /// 切换某个文字角色的字体。
+    fn set_typography_font(
+        &mut self,
+        role: TypographyRole,
+        font_id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut appearance = self.app_state.read(cx).appearance().clone();
-        if appearance.font_family == font_id {
+        if role.font(&appearance.typography) == font_id {
             return;
         }
-        appearance.font_family = font_id.to_string();
+        role.set_font(&mut appearance.typography, font_id);
         apply_appearance(&self.app_state, appearance, Some(&mut *window), cx);
+        cx.notify();
+    }
+
+    /// 步进某个文字角色的字号（每次 ±1px，钳制在合法区间内）。
+    fn step_typography_size(
+        &mut self,
+        role: TypographyRole,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut appearance = self.app_state.read(cx).appearance().clone();
+        let (min, max) = role.size_range();
+        let current = role.size(&appearance.typography);
+        let next = (current + delta).clamp(min, max);
+        if (next - current).abs() < f32::EPSILON {
+            return;
+        }
+        role.set_size(&mut appearance.typography, next);
+        apply_appearance(&self.app_state, appearance, Some(&mut *window), cx);
+        cx.notify();
     }
 
     /// 开关左侧栏半透明毛玻璃。
@@ -320,7 +487,7 @@ impl AppearancePage {
                 .confirm()
                 .title("恢复默认外观？")
                 .description(
-                    "颜色模式、主题预设、强调色、背景色、前景色、字体与侧栏透明度都会恢复为默认值。",
+                    "颜色模式、主题预设、强调色、背景色、前景色、字体与字号、侧栏透明度都会恢复为默认值。",
                 )
                 .ok_text("恢复默认")
                 .cancel_text("取消")
@@ -638,41 +805,225 @@ impl AppearancePage {
             .into_any_element()
     }
 
-    /// 字体下拉。
-    fn render_font_control(
+    /// 某个文字角色的字体下拉。
+    fn render_typography_font_control(
+        &self,
+        role: TypographyRole,
+        appearance: &AppearanceSettings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current_id = role.effective_font_id(appearance);
+        // 未知字体名（用户手工改过配置文件）直接原样显示，不 panic。
+        let current_label: SharedString = match font_label(&current_id) {
+            Some(label) => label.into(),
+            None => current_id.clone().into(),
+        };
+        let page = cx.entity().downgrade();
+        let selected = current_id;
+        let trigger_label = current_label;
+
+        Button::new(ElementId::Name(SharedString::from(format!(
+            "appearance-typography-font-{}",
+            role.key()
+        ))))
+        .outline()
+        .small()
+        .label(trigger_label)
+        .icon(Icon::new(AssetIcon::Type).size_4())
+        .dropdown_caret(true)
+        .tooltip(role.font_tooltip())
+        .dropdown_menu(move |menu, _, _| {
+            FONT_CHOICES.iter().fold(menu, |menu, choice| {
+                let page = page.clone();
+                let id = choice.id;
+                let checked = choice.id == selected.as_str();
+                menu.item(PopupMenuItem::new(choice.label).checked(checked).on_click(
+                    move |_, window, cx| {
+                        let _ = page.update(cx, |page, cx| {
+                            page.set_typography_font(role, id, window, cx)
+                        });
+                    },
+                ))
+            })
+        })
+        .into_any_element()
+    }
+
+    /// 某个文字角色的字号步进器：`- 13 +`。
+    fn render_typography_size_control(
+        &self,
+        role: TypographyRole,
+        appearance: &AppearanceSettings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (min, max) = role.size_range();
+        let size = role.size(&appearance.typography);
+
+        let decrease = {
+            let page = cx.entity().downgrade();
+            Button::new(ElementId::Name(SharedString::from(format!(
+                "appearance-typography-{}-dec",
+                role.key()
+            ))))
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Minus).size_3())
+            .tooltip("减小字号")
+            .disabled(size <= min)
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.step_typography_size(role, -1.0, window, cx)
+                });
+            })
+        };
+        let increase = {
+            let page = cx.entity().downgrade();
+            Button::new(ElementId::Name(SharedString::from(format!(
+                "appearance-typography-{}-inc",
+                role.key()
+            ))))
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Plus).size_3())
+            .tooltip("增大字号")
+            .disabled(size >= max)
+            .on_click(move |_, window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.step_typography_size(role, 1.0, window, cx)
+                });
+            })
+        };
+
+        h_flex()
+            .items_center()
+            .gap(px(2.))
+            .h(px(28.))
+            .px(px(2.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(decrease)
+            .child(
+                div()
+                    .w(px(30.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .child(format_font_size(size)),
+            )
+            .child(increase)
+            .into_any_element()
+    }
+
+    /// 一行文字设置：角色标题 + 说明 + 字体下拉 + 字号步进器。
+    fn render_typography_row(
+        &self,
+        role: TypographyRole,
+        appearance: &AppearanceSettings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let control = h_flex()
+            .items_center()
+            .gap(px(8.))
+            .child(self.render_typography_font_control(role, appearance, cx))
+            .child(self.render_typography_size_control(role, appearance, cx))
+            .into_any_element();
+        setting_row(role.title(), role.description(), control, cx)
+    }
+
+    /// 四行文字设置的实时预览。
+    fn render_typography_preview(
         &self,
         appearance: &AppearanceSettings,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // 未知字体名（用户手工改过配置文件）直接原样显示，不 panic。
-        let current_label: SharedString = match font_label(&appearance.font_family) {
-            Some(label) => label.into(),
-            None => appearance.font_family.clone().into(),
-        };
-        let page = cx.entity().downgrade();
-        let selected = current_label.clone();
-        let trigger_label = current_label.clone();
+        let theme = cx.theme();
+        let typography = theme_bridge::typography(appearance);
+        let preview_line =
+            |role: TypographyRole, sample: &'static str, font: SharedString, size: f32| {
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(32.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(role.title()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(font)
+                            .text_size(px(size))
+                            .text_color(theme.foreground)
+                            .child(sample),
+                    )
+            };
 
-        Button::new("appearance-font")
-            .outline()
-            .small()
-            .label(trigger_label)
-            .icon(Icon::new(AssetIcon::Type).size_4())
-            .dropdown_caret(true)
-            .tooltip("界面字体")
-            .dropdown_menu(move |menu, _, _| {
-                FONT_CHOICES.iter().fold(menu, |menu, choice| {
-                    let page = page.clone();
-                    let id = choice.id;
-                    let checked = choice.label == selected.as_ref();
-                    menu.item(PopupMenuItem::new(choice.label).checked(checked).on_click(
-                        move |_, window, cx| {
-                            let _ = page.update(cx, |page, cx| page.set_font(id, window, cx));
-                        },
-                    ))
-                })
-            })
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("预览"),
+            )
+            .child(preview_line(
+                TypographyRole::Ui,
+                "界面文字 · 设置与侧栏",
+                typography.ui_font_family.clone(),
+                typography.ui_size,
+            ))
+            .child(preview_line(
+                TypographyRole::Prose,
+                "回复正文 · 这是一段示例文本",
+                typography.prose_font_family.clone(),
+                typography.prose_size,
+            ))
+            .child(preview_line(
+                TypographyRole::Code,
+                "fn main() { println!(\"hello\"); }",
+                typography.code_font_family.clone(),
+                typography.code_size,
+            ))
+            .child(preview_line(
+                TypographyRole::Terminal,
+                "~/code/melody main $ cargo test",
+                typography.terminal_font_family.clone(),
+                typography.terminal_size,
+            ))
             .into_any_element()
+    }
+
+    /// 「文字」分组：界面 / 回复 / 代码 / 终端四行 + 实时预览。
+    fn render_text_group(
+        &self,
+        appearance: &AppearanceSettings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows: Vec<AnyElement> = TypographyRole::ALL
+            .iter()
+            .map(|role| self.render_typography_row(*role, appearance, cx))
+            .collect();
+        rows.push(self.render_typography_preview(appearance, cx));
+        settings_group(
+            "文字",
+            Some("界面、回复、代码与终端的字体与字号，修改后立即生效"),
+            rows,
+            cx,
+        )
     }
 
     /// 「减弱动态效果」开关。
@@ -882,7 +1233,7 @@ impl Render for AppearancePage {
             .gap(px(16.))
             .child(settings_group(
                 "视觉风格",
-                Some("颜色、主题、色值与字体，修改后立即生效"),
+                Some("颜色、主题与色值，修改后立即生效"),
                 vec![
                     setting_row_stacked(
                         "颜色模式",
@@ -915,12 +1266,6 @@ impl Render for AppearancePage {
                         cx,
                     ),
                     setting_row(
-                        "字体",
-                        "界面使用的系统字体，切换后立即生效",
-                        self.render_font_control(&appearance, cx),
-                        cx,
-                    ),
-                    setting_row(
                         "减弱动态效果",
                         "关闭页面切换与侧边栏伸缩的过渡动画，全部改为即时切换（无障碍 / 低功耗）",
                         self.render_reduce_motion_switch(&appearance, cx),
@@ -929,6 +1274,7 @@ impl Render for AppearancePage {
                 ],
                 cx,
             ))
+            .child(self.render_text_group(&appearance, cx))
             .when(self.import_open, |this| {
                 this.child(self.render_import_panel(cx))
             })
@@ -981,6 +1327,15 @@ fn set_error(page: &mut AppearancePage, slot: HexSlot, message: Option<SharedStr
     match slot {
         HexSlot::Background => page.background_error = message,
         HexSlot::Foreground => page.foreground_error = message,
+    }
+}
+
+/// 字号展示：整数直接显示，带小数的旧配置保留一位小数。
+fn format_font_size(size: f32) -> String {
+    if (size - size.round()).abs() < 0.05 {
+        format!("{}", size.round() as i32)
+    } else {
+        format!("{size:.1}")
     }
 }
 

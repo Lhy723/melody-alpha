@@ -19,6 +19,33 @@ pub const SIDEBAR_OPACITY_MAX: f32 = 0.95;
 pub const DEFAULT_PRESET_ID: &str = "default";
 /// 「系统默认字体」的稳定标识。
 pub const SYSTEM_FONT_ID: &str = "system";
+/// 字体名最大长度（与 Kettu 的 `MAX_FONT_FAMILY_CHARS` 一致）。
+pub const FONT_FAMILY_MAX_CHARS: usize = 100;
+
+/// 界面字号默认值。
+pub const UI_SIZE_DEFAULT: f32 = 13.0;
+/// 界面字号下限。
+pub const UI_SIZE_MIN: f32 = 11.0;
+/// 界面字号上限。
+pub const UI_SIZE_MAX: f32 = 18.0;
+/// 回复正文字号默认值。
+pub const PROSE_SIZE_DEFAULT: f32 = 15.0;
+/// 回复正文字号下限。
+pub const PROSE_SIZE_MIN: f32 = 12.0;
+/// 回复正文字号上限。
+pub const PROSE_SIZE_MAX: f32 = 22.0;
+/// 代码字号默认值。
+pub const CODE_SIZE_DEFAULT: f32 = 12.0;
+/// 代码字号下限。
+pub const CODE_SIZE_MIN: f32 = 10.0;
+/// 代码字号上限。
+pub const CODE_SIZE_MAX: f32 = 18.0;
+/// 终端字号默认值。
+pub const TERMINAL_SIZE_DEFAULT: f32 = 12.0;
+/// 终端字号下限。
+pub const TERMINAL_SIZE_MIN: f32 = 10.0;
+/// 终端字号上限。
+pub const TERMINAL_SIZE_MAX: f32 = 20.0;
 
 /// 颜色模式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,9 +264,11 @@ pub struct FontChoice {
 /// 字体下拉的内置选项。
 ///
 /// 前 5 项是 macOS 上最常见的选择（顺序与 id 保持不变，旧配置回照能命中）；
-/// 后两项补齐 Windows 的系统字体：`Microsoft YaHei UI` 就是 Windows 下
-/// 「系统默认」所映射的字族，方便用户从默认值切到具体字族而不必手输。
-pub const FONT_CHOICES: [FontChoice; 7] = [
+/// 后四项补齐 Windows 的系统字体与 Kettu 字族：`Microsoft YaHei UI` 就是
+/// Windows 下「系统默认」所映射的字族，`Segoe UI` / `Inter` / `Consolas`
+/// 分别覆盖 Windows 界面字体、Kettu 界面默认字族与 Windows 等宽字体；
+/// `JetBrains Mono` 保留在前 5 项中作为 Kettu 代码默认字族。
+pub const FONT_CHOICES: [FontChoice; 9] = [
     FontChoice {
         id: SYSTEM_FONT_ID,
         label: "系统默认",
@@ -268,6 +297,14 @@ pub const FONT_CHOICES: [FontChoice; 7] = [
         id: "Segoe UI",
         label: "Segoe UI",
     },
+    FontChoice {
+        id: "Inter",
+        label: "Inter",
+    },
+    FontChoice {
+        id: "Consolas",
+        label: "Consolas",
+    },
 ];
 
 /// 取字体的显示名称；未知字体名回退为 `None`，由调用方展示原始字符串。
@@ -276,6 +313,111 @@ pub fn font_label(id: &str) -> Option<&'static str> {
         .iter()
         .find(|choice| choice.id == id)
         .map(|choice| choice.label)
+}
+
+/// 全局排版设置：界面 / 回复 / 代码 / 终端四套字体与字号。
+///
+/// 字体族留空表示继承：界面继承旧版 [`AppearanceSettings::font_family`]，
+/// 回复继承界面，代码继承系统等宽字体，终端继承代码字体。这样旧配置只写
+/// `font_family` 时行为完全不变，新配置可以逐项覆盖。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TypographySettings {
+    /// 界面字体；空串表示继承 `font_family`。
+    pub ui_font_family: String,
+    /// 回复正文字体；空串表示继承界面字体。
+    pub prose_font_family: String,
+    /// 代码字体；空串表示继承系统等宽字体。
+    pub code_font_family: String,
+    /// 终端字体；空串表示继承代码字体。
+    pub terminal_font_family: String,
+    /// 界面字号，范围 [`UI_SIZE_MIN`]..=[`UI_SIZE_MAX`]。
+    pub ui_size: f32,
+    /// 回复正文字号，范围 [`PROSE_SIZE_MIN`]..=[`PROSE_SIZE_MAX`]。
+    pub prose_size: f32,
+    /// 代码字号，范围 [`CODE_SIZE_MIN`]..=[`CODE_SIZE_MAX`]。
+    pub code_size: f32,
+    /// 终端字号，范围 [`TERMINAL_SIZE_MIN`]..=[`TERMINAL_SIZE_MAX`]。
+    pub terminal_size: f32,
+}
+
+impl Default for TypographySettings {
+    fn default() -> Self {
+        Self {
+            ui_font_family: String::new(),
+            prose_font_family: String::new(),
+            code_font_family: String::new(),
+            terminal_font_family: String::new(),
+            ui_size: UI_SIZE_DEFAULT,
+            prose_size: PROSE_SIZE_DEFAULT,
+            code_size: CODE_SIZE_DEFAULT,
+            terminal_size: TERMINAL_SIZE_DEFAULT,
+        }
+    }
+}
+
+impl TypographySettings {
+    /// 修正越界或非法的字段：字体名去空白 / 截断 / 丢弃非法字符，字号钳制到合法区间。
+    pub fn sanitize(&mut self) {
+        self.ui_font_family = sanitize_font_family(&self.ui_font_family);
+        self.prose_font_family = sanitize_font_family(&self.prose_font_family);
+        self.code_font_family = sanitize_font_family(&self.code_font_family);
+        self.terminal_font_family = sanitize_font_family(&self.terminal_font_family);
+        self.ui_size = clamp_font_size(self.ui_size, UI_SIZE_MIN, UI_SIZE_MAX, UI_SIZE_DEFAULT);
+        self.prose_size = clamp_font_size(
+            self.prose_size,
+            PROSE_SIZE_MIN,
+            PROSE_SIZE_MAX,
+            PROSE_SIZE_DEFAULT,
+        );
+        self.code_size = clamp_font_size(
+            self.code_size,
+            CODE_SIZE_MIN,
+            CODE_SIZE_MAX,
+            CODE_SIZE_DEFAULT,
+        );
+        self.terminal_size = clamp_font_size(
+            self.terminal_size,
+            TERMINAL_SIZE_MIN,
+            TERMINAL_SIZE_MAX,
+            TERMINAL_SIZE_DEFAULT,
+        );
+    }
+
+    /// 返回修正后的副本，供解析阶段不修改原始设置时使用。
+    pub fn sanitized(&self) -> Self {
+        let mut next = self.clone();
+        next.sanitize();
+        next
+    }
+}
+
+/// 清理单个字体名：去首尾空白、丢弃控制字符与 CSS 分隔符、截断到
+/// [`FONT_FAMILY_MAX_CHARS`]；空串表示「继承」。
+pub fn sanitize_font_family(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | '\\' | ';' | ',' | '{' | '}' | '(' | ')' | '<' | '>'
+            )
+    }) {
+        return String::new();
+    }
+    trimmed.chars().take(FONT_FAMILY_MAX_CHARS).collect()
+}
+
+/// 把字号限制在合法区间内；非有限值回退默认值。
+pub fn clamp_font_size(size: f32, min: f32, max: f32, default: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(min, max)
+    } else {
+        default
+    }
 }
 
 /// 外观设置。
@@ -296,8 +438,10 @@ pub struct AppearanceSettings {
     pub background_hex: Option<String>,
     /// 主文字颜色的**自定义覆盖**，`#RRGGBB`；语义同 [`Self::background_hex`]。
     pub foreground_hex: Option<String>,
-    /// `system` 或具体字体名。
+    /// `system` 或具体字体名（旧版单字体字段，继续作为界面字体回退）。
     pub font_family: String,
+    /// 全局排版设置（界面 / 回复 / 代码 / 终端的字体与字号）。
+    pub typography: TypographySettings,
     /// 是否开启左侧半透明毛玻璃（关闭后窗口退回不透明材质）。
     pub sidebar_vibrancy: bool,
     /// 毛玻璃透底程度，范围 [`SIDEBAR_OPACITY_MIN`]..=[`SIDEBAR_OPACITY_MAX`]。
@@ -321,6 +465,7 @@ impl Default for AppearanceSettings {
             background_hex: None,
             foreground_hex: None,
             font_family: SYSTEM_FONT_ID.to_string(),
+            typography: TypographySettings::default(),
             sidebar_vibrancy: true,
             sidebar_opacity: SIDEBAR_OPACITY_DEFAULT,
             reduce_motion: false,
@@ -336,9 +481,11 @@ impl AppearanceSettings {
         if preset_by_id(&self.preset).id != self.preset {
             self.preset = DEFAULT_PRESET_ID.to_string();
         }
-        if self.font_family.trim().is_empty() {
+        self.font_family = sanitize_font_family(&self.font_family);
+        if self.font_family.is_empty() {
             self.font_family = SYSTEM_FONT_ID.to_string();
         }
+        self.typography.sanitize();
         let preset = self.resolved_preset();
         self.accent_hex =
             normalize_hex(&self.accent_hex).unwrap_or_else(|| preset.accent_hex.to_string());
@@ -960,6 +1107,16 @@ mod tests {
             background_hex: Some("#000000".to_string()),
             foreground_hex: Some("#EEEEEE".to_string()),
             font_family: "Menlo".to_string(),
+            typography: TypographySettings {
+                ui_font_family: "Inter".to_string(),
+                prose_font_family: "SF Pro".to_string(),
+                code_font_family: "JetBrains Mono".to_string(),
+                terminal_font_family: "Menlo".to_string(),
+                ui_size: 16.0,
+                prose_size: 18.0,
+                code_size: 14.0,
+                terminal_size: 15.0,
+            },
             sidebar_vibrancy: false,
             sidebar_opacity: 0.6,
             reduce_motion: true,
@@ -979,6 +1136,112 @@ mod tests {
         assert!(settings.sidebar_opacity >= SIDEBAR_OPACITY_MIN);
         assert!(settings.sidebar_opacity <= SIDEBAR_OPACITY_MAX);
         assert!(!settings.reduce_motion, "重置必须恢复为「不减弱动态效果」");
+        assert_eq!(settings.typography, TypographySettings::default());
+    }
+
+    #[test]
+    fn typography_defaults_match_kettu_tokens() {
+        let typography = TypographySettings::default();
+        assert_eq!(typography.ui_font_family, "");
+        assert_eq!(typography.prose_font_family, "");
+        assert_eq!(typography.code_font_family, "");
+        assert_eq!(typography.terminal_font_family, "");
+        assert!((typography.ui_size - 13.0).abs() < f32::EPSILON);
+        assert!((typography.prose_size - 15.0).abs() < f32::EPSILON);
+        assert!((typography.code_size - 12.0).abs() < f32::EPSILON);
+        assert!((typography.terminal_size - 12.0).abs() < f32::EPSILON);
+        assert_eq!(AppearanceSettings::default().typography, typography);
+    }
+
+    #[test]
+    fn typography_roundtrips_and_legacy_config_falls_back_to_defaults() {
+        // 旧配置没有 typography 字段：必须补成默认排版，且旧 font_family 保留。
+        let legacy = r##"{"mode":"Dark","preset":"ocean","font_family":"Menlo"}"##;
+        let Ok(settings) = serde_json::from_str::<AppearanceSettings>(legacy) else {
+            panic!("缺少 typography 的旧配置必须能解析");
+        };
+        assert_eq!(settings.font_family, "Menlo");
+        assert_eq!(settings.typography, TypographySettings::default());
+
+        // 新配置完整往返：字体与字号都不丢。
+        let settings = AppearanceSettings {
+            typography: TypographySettings {
+                ui_font_family: "Inter".to_string(),
+                prose_font_family: "SF Pro".to_string(),
+                code_font_family: "JetBrains Mono".to_string(),
+                terminal_font_family: "Menlo".to_string(),
+                ui_size: 14.0,
+                prose_size: 17.0,
+                code_size: 13.0,
+                terminal_size: 15.0,
+            },
+            ..AppearanceSettings::default()
+        };
+        let Ok(json) = serde_json::to_string(&settings) else {
+            panic!("外观设置必须能序列化");
+        };
+        assert!(json.contains("typography"));
+        let Ok(roundtripped) = serde_json::from_str::<AppearanceSettings>(&json) else {
+            panic!("序列化结果必须能重新解析");
+        };
+        assert_eq!(roundtripped, settings);
+    }
+
+    #[test]
+    fn typography_sanitize_trims_caps_and_clamps() {
+        let mut typography = TypographySettings {
+            ui_font_family: "  Inter  ".to_string(),
+            prose_font_family: "Bad\"Font".to_string(),
+            code_font_family: "x".repeat(FONT_FAMILY_MAX_CHARS + 20),
+            terminal_font_family: "  JetBrains Mono\n".to_string(),
+            ui_size: 99.0,
+            prose_size: 1.0,
+            code_size: f32::NAN,
+            terminal_size: f32::INFINITY,
+        };
+        typography.sanitize();
+
+        assert_eq!(typography.ui_font_family, "Inter");
+        assert_eq!(
+            typography.prose_font_family, "",
+            "非法字符的字体名回退为继承"
+        );
+        assert_eq!(
+            typography.code_font_family.chars().count(),
+            FONT_FAMILY_MAX_CHARS
+        );
+        assert_eq!(typography.terminal_font_family, "JetBrains Mono");
+        assert!((typography.ui_size - UI_SIZE_MAX).abs() < f32::EPSILON);
+        assert!((typography.prose_size - PROSE_SIZE_MIN).abs() < f32::EPSILON);
+        assert!((typography.code_size - CODE_SIZE_DEFAULT).abs() < f32::EPSILON);
+        assert!((typography.terminal_size - TERMINAL_SIZE_DEFAULT).abs() < f32::EPSILON);
+
+        // 每个角色的上下限都按任务约定钳制。
+        let mut typography = TypographySettings {
+            ui_size: 0.0,
+            prose_size: 99.0,
+            code_size: 99.0,
+            terminal_size: 0.0,
+            ..TypographySettings::default()
+        };
+        typography.sanitize();
+        assert!((typography.ui_size - UI_SIZE_MIN).abs() < f32::EPSILON);
+        assert!((typography.prose_size - PROSE_SIZE_MAX).abs() < f32::EPSILON);
+        assert!((typography.code_size - CODE_SIZE_MAX).abs() < f32::EPSILON);
+        assert!((typography.terminal_size - TERMINAL_SIZE_MIN).abs() < f32::EPSILON);
+
+        // 通过 AppearanceSettings::sanitize 也会清理嵌套排版设置。
+        let mut settings = AppearanceSettings {
+            typography: TypographySettings {
+                ui_size: 100.0,
+                code_font_family: "  Menlo  ".to_string(),
+                ..TypographySettings::default()
+            },
+            ..AppearanceSettings::default()
+        };
+        settings.sanitize();
+        assert!((settings.typography.ui_size - UI_SIZE_MAX).abs() < f32::EPSILON);
+        assert_eq!(settings.typography.code_font_family, "Menlo");
     }
 
     #[test]
@@ -1121,12 +1384,20 @@ mod tests {
         );
         // Windows 常见字体：微软雅黑 UI 就是 Windows 下「系统默认」映射到的
         // 字族（见 `melody-app::theme_bridge::WINDOWS_SYSTEM_UI_FONT`）。
-        for windows_font in ["Microsoft YaHei UI", "Segoe UI"] {
+        for windows_font in ["Microsoft YaHei UI", "Segoe UI", "Consolas"] {
             assert!(
                 ids.contains(&windows_font),
                 "字体列表缺少 Windows 字体：{windows_font}"
             );
             assert_eq!(font_label(windows_font), Some(windows_font));
+        }
+        // Kettu 的界面 / 代码默认字族也必须在下拉里可选。
+        for ketu_font in ["Inter", "JetBrains Mono"] {
+            assert!(
+                ids.contains(&ketu_font),
+                "字体列表缺少 Kettu 字族：{ketu_font}"
+            );
+            assert_eq!(font_label(ketu_font), Some(ketu_font));
         }
     }
 
