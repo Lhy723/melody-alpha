@@ -2145,65 +2145,75 @@ impl SidebarView {
             let card = animated_fade(
                 transition_id("kettu-update-card", "shown", 0),
                 self.motion_enabled,
-                v_flex()
-                    .id("kettu-update-card")
+                probe(
+                    v_flex()
+                        .id("kettu-update-card")
+                        .w_full()
+                        .flex_shrink_0()
+                        .p(px(10.))
+                        .gap(px(8.))
+                        .rounded(px(10.))
+                        .bg(selection.alpha(0.7))
+                        .border_1()
+                        .border_color(hairline)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Icon::new(IconName::Sparkles)
+                                        .size_4()
+                                        .text_color(palette.muted_text),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                                        .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                        .child(format!("{} 个更新", wb.update_count)),
+                                )
+                                .child(
+                                    Button::new("kettu-update-dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::X).size_3())
+                                        .tooltip("关闭更新提示")
+                                        .on_click(move |event, window, cx| {
+                                            dismiss(event, window, cx)
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(SMALL_FONT_SIZE))
+                                .line_height(px(18.))
+                                .text_color(palette.muted_text)
+                                .child(wb.update_detail),
+                        )
+                        .child(probe(
+                            Button::new("kettu-update-all")
+                                .w_full()
+                                .small()
+                                .label("全部更新")
+                                .on_click(move |event, window, cx| open_updates(event, window, cx)),
+                            "kettu-update-all",
+                        )),
+                    "kettu-update-card",
+                ),
+            );
+            column = column.child(
+                div()
                     .w_full()
                     .flex_shrink_0()
-                    .mx(px(8.))
-                    .mb(px(6.))
-                    .p(px(10.))
-                    .gap(px(8.))
-                    .rounded(px(10.))
-                    .bg(selection.alpha(0.7))
-                    .border_1()
-                    .border_color(hairline)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Icon::new(IconName::Sparkles)
-                                    .size_4()
-                                    .text_color(palette.muted_text),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(SIDEBAR_ROW_FONT_SIZE))
-                                    .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
-                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                                    .child(format!("{} 个更新", wb.update_count)),
-                            )
-                            .child(
-                                Button::new("kettu-update-dismiss")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::X).size_3())
-                                    .tooltip("关闭更新提示")
-                                    .on_click(move |event, window, cx| dismiss(event, window, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(SMALL_FONT_SIZE))
-                            .line_height(px(18.))
-                            .text_color(palette.muted_text)
-                            .child(wb.update_detail),
-                    )
-                    .child(
-                        Button::new("kettu-update-all")
-                            .w_full()
-                            .small()
-                            .label("全部更新")
-                            .on_click(move |event, window, cx| open_updates(event, window, cx)),
-                    )
-                    .into_any_element(),
+                    .px(px(8.))
+                    .pb(px(6.))
+                    .child(card),
             );
-            column = column.child(div().w_full().child(card));
         }
 
         let initial = wb
@@ -2282,7 +2292,7 @@ impl SidebarView {
                 .child(footer_row),
         );
 
-        column.into_any_element()
+        probe(column, "melody-kettu-sidebar").into_any_element()
     }
 
     /// 侧栏里的一个 Bot 子行：图标 + 名称 + 悬停渐显的「移入分组」与移除按钮。
@@ -3721,6 +3731,9 @@ mod render_tests {
         nav_order: Vec<String>,
         nav_hidden: Vec<String>,
         bot_sections: Vec<BotGroupSection>,
+        update_count: usize,
+        update_detail: String,
+        update_card_dismissed: bool,
     }
 
     impl SidebarHarness {
@@ -3735,6 +3748,9 @@ mod render_tests {
                     collapsed: false,
                     bots: vec!["研究 Bot".to_string()],
                 }],
+                update_count: 0,
+                update_detail: String::new(),
+                update_card_dismissed: true,
             }
         }
     }
@@ -3761,9 +3777,9 @@ mod render_tests {
                     projects_mounted: true,
                     projects_progress: 1.0,
                     projects_expanded: true,
-                    update_count: 0,
-                    update_detail: String::new(),
-                    update_card_dismissed: true,
+                    update_count: self.update_count,
+                    update_detail: self.update_detail.clone(),
+                    update_card_dismissed: self.update_card_dismissed,
                     usage_badge: None,
                     nav_order: self.nav_order.clone(),
                     nav_hidden: self.nav_hidden.clone(),
@@ -3830,7 +3846,7 @@ mod render_tests {
                 "bot".to_string(),
             ],
             nav_hidden: vec!["usage".to_string()],
-            bot_sections: SidebarHarness::new(WorkbenchNav::Overview).bot_sections,
+            ..SidebarHarness::new(WorkbenchNav::Overview)
         });
         cx.simulate_resize(size(px(240.), px(720.)));
         cx.update(|window, cx| {
@@ -3991,6 +4007,44 @@ mod render_tests {
         assert!(
             cx.debug_bounds("kettu-bot-actions").is_some(),
             "非空保持底部新增 / 新建分组行"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn update_card_stays_within_sidebar_bounds(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_harness, cx) = cx.add_window_view(|_window, _cx| SidebarHarness {
+            update_count: 1,
+            update_detail: "v0.2.0 已可安装".to_string(),
+            update_card_dismissed: false,
+            ..SidebarHarness::new(WorkbenchNav::Overview)
+        });
+        cx.simulate_resize(size(px(240.), px(720.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let sidebar = row_bounds(cx, "melody-kettu-sidebar");
+        let card = row_bounds(cx, "kettu-update-card");
+        let update_all = row_bounds(cx, "kettu-update-all");
+
+        assert!(
+            card.origin.x >= sidebar.origin.x,
+            "更新卡左边缘越出侧栏：card={card:?} sidebar={sidebar:?}"
+        );
+        assert!(
+            card.origin.x + card.size.width <= sidebar.origin.x + sidebar.size.width,
+            "更新卡右边缘越出侧栏：card={card:?} sidebar={sidebar:?}"
+        );
+        assert!(
+            update_all.origin.x >= card.origin.x
+                && update_all.origin.x + update_all.size.width <= card.origin.x + card.size.width,
+            "「全部更新」按钮越出更新卡：button={update_all:?} card={card:?}"
+        );
+        assert!(
+            update_all.origin.y >= card.origin.y
+                && update_all.origin.y + update_all.size.height <= card.origin.y + card.size.height,
+            "「全部更新」按钮越出更新卡：button={update_all:?} card={card:?}"
         );
     }
 }
