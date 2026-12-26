@@ -27,6 +27,9 @@ use melody_core::config::COMMAND_PALETTE_RECENT_MAX;
 use crate::app_state::AppState;
 use crate::motion::{animated_enter_flow, animated_fade_overlay, transition_id};
 use crate::shortcuts::SHORTCUT_SPECS;
+use crate::theme_bridge::{
+    CAPTION_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL,
+};
 
 /// 面板宽度（规范固定 540px）。
 pub const PALETTE_WIDTH: Pixels = px(540.);
@@ -42,6 +45,26 @@ const RESULTS_MAX_HEIGHT: Pixels = px(340.);
 const ROW_HEIGHT: Pixels = px(44.);
 /// 遮罩不透明度（半透明暗色）。
 const SCRIM_OPACITY: f32 = 0.3;
+/// Kettu 命令面板输入框字号（与搜索弹窗一致）。
+const PALETTE_INPUT_FONT_SIZE: f32 = 14.0;
+/// Kettu 命令面板输入框行高（`--line-height-ui`）。
+const PALETTE_INPUT_LINE_HEIGHT: f32 = PALETTE_INPUT_FONT_SIZE * UI_LINE_HEIGHT;
+/// Kettu 命令面板行标题字号（`--text-menu` / `--ui-size`）。
+const PALETTE_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 命令面板行标题行高（`--text-menu--line-height`）。
+const PALETTE_ROW_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 命令面板副标题字号（`--text-small`）。
+const PALETTE_SUBTITLE_FONT_SIZE: f32 = SMALL_FONT_SIZE;
+/// Kettu 命令面板副标题行高（`--text-hint--line-height`）。
+const PALETTE_SUBTITLE_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 命令面板分组标题 / 页脚字号（`--text-caption`）。
+const PALETTE_CAPTION_FONT_SIZE: f32 = CAPTION_FONT_SIZE;
+/// Kettu 命令面板分组标题 / 页脚行高（`--text-caption--line-height`）。
+const PALETTE_CAPTION_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 命令面板快捷键提示字号（`--text-key`）。
+const PALETTE_KEY_FONT_SIZE: f32 = 12.0;
+/// Kettu 命令面板快捷键提示行高（`--text-key--line-height`）。
+const PALETTE_KEY_LINE_HEIGHT: f32 = 16.0;
 
 /// 命令分类；顺序即 [`COMMANDS`] 的分组顺序与设置页展示顺序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1089,13 +1112,17 @@ impl CommandPalette {
                     .gap(px(1.))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(PALETTE_ROW_FONT_SIZE))
+                            .line_height(px(PALETTE_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
                             .text_color(title_color)
                             .child(command.title.clone()),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(PALETTE_SUBTITLE_FONT_SIZE))
+                            .line_height(px(PALETTE_SUBTITLE_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_NORMAL))
                             .text_color(muted)
                             .child(command.subtitle.clone()),
                     ),
@@ -1103,7 +1130,9 @@ impl CommandPalette {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_xs()
+                    .text_size(px(PALETTE_CAPTION_FONT_SIZE))
+                    .line_height(px(PALETTE_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(muted.opacity(0.8))
                     .child(category),
             )
@@ -1117,7 +1146,8 @@ impl CommandPalette {
                         .border_1()
                         .border_color(theme.border)
                         .font_family(mono.clone())
-                        .text_size(px(11.))
+                        .text_size(px(PALETTE_KEY_FONT_SIZE))
+                        .line_height(px(PALETTE_KEY_LINE_HEIGHT))
                         .text_color(muted)
                         .child(hint),
                 )
@@ -1135,7 +1165,9 @@ impl CommandPalette {
             .px(px(14.))
             .pt(px(8.))
             .pb(px(2.))
-            .text_xs()
+            .text_size(px(PALETTE_CAPTION_FONT_SIZE))
+            .line_height(px(PALETTE_CAPTION_LINE_HEIGHT))
+            .font_weight(FontWeight(WEIGHT_MEDIUM))
             .text_color(muted)
             .child(title)
             .into_any_element()
@@ -1182,13 +1214,21 @@ impl CommandPalette {
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(PALETTE_ROW_FONT_SIZE))
+                        .line_height(px(PALETTE_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                         .text_color(theme.muted_foreground)
                         .child(format!("没有匹配「{}」的命令", query.trim())),
                 )
-                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                    "试试「插件中心」「深色」「快捷键」或英文别名（plugin / theme / quit）。",
-                ))
+                .child(
+                    div()
+                        .text_size(px(PALETTE_SUBTITLE_FONT_SIZE))
+                        .line_height(px(PALETTE_SUBTITLE_LINE_HEIGHT))
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            "试试「插件中心」「深色」「快捷键」或英文别名（plugin / theme / quit）。",
+                        ),
+                )
                 .into_any_element();
         }
 
@@ -1240,13 +1280,15 @@ impl CommandPalette {
             .border_color(theme.border)
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(PALETTE_CAPTION_FONT_SIZE))
+                    .line_height(px(PALETTE_CAPTION_LINE_HEIGHT))
                     .text_color(muted)
                     .child("↑↓ 选择 · ↩ 执行 · esc 关闭"),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(PALETTE_CAPTION_FONT_SIZE))
+                    .line_height(px(PALETTE_CAPTION_LINE_HEIGHT))
                     .text_color(muted)
                     .child(format!("{count} 条命令")),
             )
@@ -1308,10 +1350,13 @@ impl Render for CommandPalette {
                             .text_color(theme.muted_foreground),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.query).appearance(false).bordered(false)),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.query)
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(px(PALETTE_INPUT_FONT_SIZE))
+                                .line_height(px(PALETTE_INPUT_LINE_HEIGHT)),
+                        ),
                     ),
             )
             .child(self.render_results(&rows, count, cx))

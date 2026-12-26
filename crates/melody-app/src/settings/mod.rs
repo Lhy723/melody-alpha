@@ -35,13 +35,17 @@ pub mod workflows_page;
 
 use std::rc::Rc;
 
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::AppearanceSettings;
 
 use crate::app_state::AppState;
 use crate::plugins::pages::PluginSummary;
+use crate::theme_bridge::{
+    CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, HEADING_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE,
+    UI_LINE_HEIGHT, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+};
 
 /// 设置页拖动「侧栏宽度」滑块时的跨视图回调。
 ///
@@ -51,6 +55,31 @@ pub type SidebarWidthHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
 /// 设置分组卡片的圆角。
 const SETTINGS_GROUP_RADIUS: Pixels = px(10.);
+
+/// Kettu 设置页页面标题字号（`--text-title`）。
+pub(crate) const SETTINGS_TITLE_FONT_SIZE: f32 = TITLE_FONT_SIZE;
+/// Kettu 设置页页面标题行高（`--line-height-title`）。
+pub(crate) const SETTINGS_TITLE_LINE_HEIGHT: f32 = TITLE_FONT_SIZE * 1.2;
+/// Kettu 设置页区块标题字号（`--text-heading`）。
+pub(crate) const SETTINGS_HEADING_FONT_SIZE: f32 = HEADING_FONT_SIZE;
+/// Kettu 设置页区块标题行高（`--line-height-heading`）。
+pub(crate) const SETTINGS_HEADING_LINE_HEIGHT: f32 = HEADING_FONT_SIZE * UI_LINE_HEIGHT;
+/// Kettu 设置页行标签字号（`--text-row` / `--ui-size`）。
+pub(crate) const SETTINGS_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 设置页行标签行高（`--text-row--line-height`）。
+pub(crate) const SETTINGS_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 设置页提示 / 说明字号（`--text-small`）。
+pub(crate) const SETTINGS_HINT_FONT_SIZE: f32 = SMALL_FONT_SIZE;
+/// Kettu 设置页提示行高（`--text-hint--line-height`）。
+pub(crate) const SETTINGS_HINT_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 设置页说明 / 徽章字号（`--text-caption`）。
+pub(crate) const SETTINGS_CAPTION_FONT_SIZE: f32 = CAPTION_FONT_SIZE;
+/// Kettu 设置页说明行高（`--text-caption--line-height`）。
+pub(crate) const SETTINGS_CAPTION_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 设置页代码 / 命令字号（`--code-size`）。
+pub(crate) const SETTINGS_CODE_FONT_SIZE: f32 = 12.0;
+/// Kettu 设置页代码 / 命令行高（`--line-height-code`）。
+pub(crate) const SETTINGS_CODE_LINE_HEIGHT: f32 = SETTINGS_CODE_FONT_SIZE * CODE_LINE_HEIGHT;
 
 /// 把外观设置写回 [`AppState`]（内部防抖落盘），并立即刷新整套界面。
 ///
@@ -95,11 +124,18 @@ pub(crate) fn settings_group(
         .child(
             v_flex()
                 .gap(px(2.))
-                .child(div().text_sm().font_semibold().child(title))
+                .child(
+                    div()
+                        .text_size(px(SETTINGS_HEADING_FONT_SIZE))
+                        .line_height(px(SETTINGS_HEADING_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                        .child(title),
+                )
                 .when_some(description, |this, description| {
                     this.child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted_foreground)
                             .child(description.to_string()),
                     )
@@ -147,10 +183,17 @@ pub(crate) fn setting_row(
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().text_sm().child(title.to_string()))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                        .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_NORMAL))
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                         .text_color(muted_foreground)
                         .child(description.to_string()),
                 ),
@@ -174,10 +217,17 @@ pub(crate) fn setting_row_stacked(
         .child(
             v_flex()
                 .gap(px(2.))
-                .child(div().text_sm().child(title.to_string()))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                        .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_NORMAL))
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                         .text_color(muted_foreground)
                         .child(description.to_string()),
                 ),
@@ -189,7 +239,8 @@ pub(crate) fn setting_row_stacked(
 /// 一行中文提示（用于校验错误 / 操作回执）。
 pub(crate) fn hint_line(message: impl Into<SharedString>, color: Hsla) -> AnyElement {
     div()
-        .text_xs()
+        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
         .text_color(color)
         .child(message.into())
         .into_any_element()

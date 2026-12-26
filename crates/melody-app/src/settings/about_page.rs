@@ -13,8 +13,7 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     h_flex,
     progress::Progress,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,7 +22,12 @@ use melody_core::{UpdateChannel, UpdateState};
 use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
-use crate::settings::{hint_line, setting_row, settings_group};
+use crate::settings::{
+    hint_line, setting_row, settings_group, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT, SETTINGS_TITLE_FONT_SIZE,
+    SETTINGS_TITLE_LINE_HEIGHT,
+};
+use crate::theme_bridge::WEIGHT_SEMIBOLD;
 
 /// 项目仓库地址（与远端 `origin` 保持一致）。
 pub const REPOSITORY_URL: &str = "https://github.com/Lhy723/melody-alpha";
@@ -241,13 +245,17 @@ impl AboutPage {
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                 .text_color(muted)
                                 .child(format!("发布：{published} · 安装包体积：{size}")),
                         )
-                        .child(v_flex().gap(px(6.)).children(
-                            lines.iter().map(|line| div().text_sm().child(line.clone())),
-                        )),
+                        .child(v_flex().gap(px(6.)).children(lines.iter().map(|line| {
+                            div()
+                                .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                .child(line.clone())
+                        }))),
                 )
         });
     }
@@ -400,7 +408,8 @@ impl AboutPage {
             .gap(px(6.))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(color)
                     .child(snapshot.state.message()),
             )
@@ -469,10 +478,17 @@ impl Render for AboutPage {
                     .gap(px(8.))
                     .pt(px(8.))
                     .child(icon)
-                    .child(div().text_size(px(22.)).font_semibold().child(APP_NAME))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_TITLE_FONT_SIZE))
+                            .line_height(px(SETTINGS_TITLE_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                            .child(APP_NAME),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child(format!("{APP_TAGLINE} · v{}", env!("CARGO_PKG_VERSION"))),
                     )
@@ -486,19 +502,31 @@ impl Render for AboutPage {
                     setting_row(
                         "更新后端",
                         "由 Cargo feature 决定：mock-updater 仅用于离线演示",
-                        div().text_sm().child(backend).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(backend)
+                            .into_any_element(),
                         cx,
                     ),
                     setting_row(
                         "更新通道",
                         "可在「设置 → 常规」中切换",
-                        div().text_sm().child(channel_title).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(channel_title)
+                            .into_any_element(),
                         cx,
                     ),
                     setting_row(
                         "最新可用版本",
                         "检查更新后显示",
-                        div().text_sm().child(release_version).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(release_version)
+                            .into_any_element(),
                         cx,
                     ),
                 ],
@@ -511,25 +539,41 @@ impl Render for AboutPage {
                     setting_row(
                         "版本",
                         "读取 Cargo 包版本号",
-                        div().text_sm().child(env!("CARGO_PKG_VERSION")).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(env!("CARGO_PKG_VERSION"))
+                            .into_any_element(),
                         cx,
                     ),
                     setting_row(
                         "构建目标",
                         "编译该二进制时的目标架构三元组",
-                        div().text_sm().child(build_target()).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(build_target())
+                            .into_any_element(),
                         cx,
                     ),
                     setting_row(
                         "GPUI Kit",
                         "界面组件库版本",
-                        div().text_sm().child(GPUI_KIT_VERSION).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(GPUI_KIT_VERSION)
+                            .into_any_element(),
                         cx,
                     ),
                     setting_row(
                         "开源协议",
                         "本项目以该协议开源发布",
-                        div().text_sm().child(LICENSE).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(LICENSE)
+                            .into_any_element(),
                         cx,
                     ),
                     setting_row(
@@ -541,7 +585,11 @@ impl Render for AboutPage {
                     setting_row(
                         "当前主题",
                         "摘要会随复制诊断信息一起写入剪贴板",
-                        div().text_sm().child(theme_note).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(theme_note)
+                            .into_any_element(),
                         cx,
                     ),
                 ],

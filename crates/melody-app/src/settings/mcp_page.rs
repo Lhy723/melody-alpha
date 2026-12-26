@@ -16,7 +16,7 @@ use gpui_kit::component::{
     input::{Input, InputState, Textarea, TextareaState},
     switch::Switch,
     tab::{Tab, TabBar},
-    v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Sizable as _,
 };
 use gpui_kit::*;
 use melody_core::config::{
@@ -29,7 +29,13 @@ use crate::mcp_probe::{
 };
 use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
-use crate::settings::{hint_line, setting_row, settings_group};
+use crate::settings::{
+    hint_line, setting_row, settings_group, SETTINGS_CAPTION_FONT_SIZE,
+    SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_CODE_FONT_SIZE, SETTINGS_CODE_LINE_HEIGHT,
+    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
+    SETTINGS_ROW_LINE_HEIGHT,
+};
+use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
 
 /// 插件桥保留的 MCP Server 名称。
 pub const RESERVED_MCP_SERVER_NAME: &str = "melody";
@@ -814,7 +820,9 @@ impl McpPage {
                 .rounded(px(4.))
                 .border_1()
                 .border_color(border)
-                .text_xs()
+                .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(muted)
                 .child(summary.transport.as_str()),
         );
@@ -824,7 +832,9 @@ impl McpPage {
                     .px(px(6.))
                     .py(px(1.))
                     .rounded(px(4.))
-                    .text_xs()
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(success)
                     .child("已启用"),
             );
@@ -834,7 +844,9 @@ impl McpPage {
                     .px(px(6.))
                     .py(px(1.))
                     .rounded(px(4.))
-                    .text_xs()
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(muted)
                     .child("已停用"),
             );
@@ -848,12 +860,19 @@ impl McpPage {
                 h_flex()
                     .gap(px(8.))
                     .items_center()
-                    .child(div().text_sm().child(summary.name.clone()))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                            .child(summary.name.clone()),
+                    )
                     .child(badges),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(format!("{} · {}", summary.endpoint, summary.id)),
             );
@@ -895,6 +914,7 @@ impl McpPage {
         let border = theme.border;
         let success = theme.success;
         let danger = theme.danger;
+        let mono = theme.mono_font_family.clone();
 
         match state {
             McpProbeState::Running => {
@@ -905,7 +925,8 @@ impl McpPage {
                     .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(muted))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child("测试中…正在连接服务器并请求 tools/list"),
                     );
@@ -934,7 +955,13 @@ impl McpPage {
                         format!("{} · 耗时 {} ms", report.status_text(), report.elapsed_ms),
                     ),
                 };
-                content = content.child(div().text_xs().text_color(color).child(text));
+                content = content.child(
+                    div()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                        .text_color(color)
+                        .child(text),
+                );
                 if report.is_connected() {
                     if let Some(protocol) = report
                         .protocol_version
@@ -943,7 +970,8 @@ impl McpPage {
                     {
                         content = content.child(
                             div()
-                                .text_xs()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                 .text_color(muted)
                                 .child(format!("协议版本：{protocol}")),
                         );
@@ -951,7 +979,8 @@ impl McpPage {
                     if report.tools.is_empty() {
                         content = content.child(
                             div()
-                                .text_xs()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                 .text_color(muted)
                                 .child("服务器没有声明任何工具"),
                         );
@@ -968,8 +997,10 @@ impl McpPage {
                             let mut row = h_flex().w_full().gap(px(8.)).items_start().child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
-                                    .font_semibold()
+                                    .font_family(mono.clone())
+                                    .text_size(px(SETTINGS_CODE_FONT_SIZE))
+                                    .line_height(px(SETTINGS_CODE_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                                     .child(tool.name.clone()),
                             );
                             if !tool.description.is_empty() {
@@ -977,7 +1008,8 @@ impl McpPage {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                         .text_color(muted)
                                         .child(tool.description.clone()),
                                 );
@@ -1008,11 +1040,18 @@ impl McpPage {
                                     report.tools.len()
                                 )
                             };
-                            content = content.child(div().text_xs().text_color(muted).child(note));
+                            content = content.child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child(note),
+                            );
                         } else if report.tool_text_truncated {
                             content = content.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                     .text_color(muted)
                                     .child("部分工具名称或描述已截断"),
                             );
@@ -1029,6 +1068,7 @@ impl McpPage {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let danger = theme.danger;
+        let mono = theme.mono_font_family.clone();
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let editor_key = editor_probe_key(&editor.id);
         let running = self
@@ -1079,19 +1119,37 @@ impl McpPage {
         let mut content = v_flex()
             .w_full()
             .gap(px(10.))
-            .child(div().text_sm().font_semibold().child(title))
+            .child(
+                div()
+                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child(title),
+            )
             .child(
                 v_flex()
                     .w_full()
                     .gap(px(4.))
-                    .child(div().text_xs().text_color(muted).child("名称"))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                            .text_color(muted)
+                            .child("名称"),
+                    )
                     .child(Input::new(&editor.name).small()),
             )
             .child(
                 v_flex()
                     .w_full()
                     .gap(px(4.))
-                    .child(div().text_xs().text_color(muted).child("传输方式"))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                            .text_color(muted)
+                            .child("传输方式"),
+                    )
                     .child(transport_tabs),
             );
 
@@ -1102,15 +1160,14 @@ impl McpPage {
                         v_flex()
                             .w_full()
                             .gap(px(4.))
-                            .child(div().text_xs().text_color(muted).child("启动命令"))
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child("启动命令"),
+                            )
                             .child(Input::new(&editor.command).small()),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(4.))
-                            .child(div().text_xs().text_color(muted).child("参数"))
-                            .child(Textarea::new(&editor.args).h(px(72.)).w_full().text_sm()),
                     )
                     .child(
                         v_flex()
@@ -1118,11 +1175,39 @@ impl McpPage {
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child("参数"),
+                            )
+                            .child(
+                                Textarea::new(&editor.args)
+                                    .h(px(72.))
+                                    .w_full()
+                                    .font_family(mono.clone())
+                                    .text_size(px(SETTINGS_CODE_FONT_SIZE))
+                                    .line_height(px(SETTINGS_CODE_LINE_HEIGHT)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                     .text_color(muted)
                                     .child("环境变量（每行 KEY=VALUE）"),
                             )
-                            .child(Textarea::new(&editor.env).h(px(72.)).w_full().text_sm()),
+                            .child(
+                                Textarea::new(&editor.env)
+                                    .h(px(72.))
+                                    .w_full()
+                                    .font_family(mono)
+                                    .text_size(px(SETTINGS_CODE_FONT_SIZE))
+                                    .line_height(px(SETTINGS_CODE_LINE_HEIGHT)),
+                            ),
                     );
             }
             McpServerTransport::Http | McpServerTransport::Sse => {
@@ -1130,7 +1215,13 @@ impl McpPage {
                     v_flex()
                         .w_full()
                         .gap(px(4.))
-                        .child(div().text_xs().text_color(muted).child("远程地址"))
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                .text_color(muted)
+                                .child("远程地址"),
+                        )
                         .child(Input::new(&editor.url).small()),
                 );
                 if editor.transport == McpServerTransport::Sse {
@@ -1160,7 +1251,13 @@ impl McpPage {
                     h_flex()
                         .gap(px(8.))
                         .items_center()
-                        .child(div().text_xs().text_color(muted).child("启用"))
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                .text_color(muted)
+                                .child("启用"),
+                        )
                         .child(enabled_switch),
                 )
                 .child(
@@ -1236,7 +1333,8 @@ impl Render for McpPage {
                 "已配置",
                 "启用的服务器会注入每个新会话；插件桥 `melody` 由引擎自动追加",
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(format!("{} 项", summaries.len()))
                     .into_any_element(),
@@ -1247,9 +1345,15 @@ impl Render for McpPage {
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(div().text_xs().text_color(muted).child(
-                    "支持本地 stdio 与远程 http / SSE，均可测试连接；改动保存后对新会话生效",
-                ))
+                .child(
+                    div()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                        .text_color(muted)
+                        .child(
+                            "支持本地 stdio 与远程 http / SSE，均可测试连接；改动保存后对新会话生效",
+                        ),
+                )
                 .child(new_button)
                 .into_any_element(),
         ];
@@ -1267,7 +1371,8 @@ impl Render for McpPage {
         if list_rows.is_empty() {
             list_rows.push(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child("还没有 MCP Server。点击「添加服务器」配置本地 stdio 或远程 http / SSE 服务器。")
                     .into_any_element(),

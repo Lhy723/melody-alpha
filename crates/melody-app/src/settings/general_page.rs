@@ -18,7 +18,9 @@ use melody_core::UpdateChannel;
 
 use crate::app_state::AppState;
 use crate::services::AppServices;
-use crate::settings::{setting_row, settings_group};
+use crate::settings::{
+    setting_row, settings_group, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+};
 use crate::tray;
 
 /// 「常规」设置页。
@@ -179,13 +181,15 @@ impl Render for GeneralPage {
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child("托盘菜单提供：显示/隐藏主窗口、快速打开设置、发送测试通知、检查更新、退出。"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child("提示：⌘Q 会直接退出应用；红点关闭按钮是否退出取决于上面的「关闭窗口时最小化到托盘」。"),
                     ),

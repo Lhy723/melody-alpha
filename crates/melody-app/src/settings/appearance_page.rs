@@ -23,7 +23,7 @@ use gpui_kit::component::{
     slider::{Slider, SliderEvent, SliderState, SliderValue},
     switch::Switch,
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -41,8 +41,10 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     apply_appearance, hint_line, setting_row, setting_row_stacked, settings_group,
+    SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_HINT_FONT_SIZE,
+    SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
-use crate::theme_bridge::{self, preview_palette, PreviewPalette};
+use crate::theme_bridge::{self, preview_palette, PreviewPalette, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
 
 /// 颜色模式预览卡宽度。
 const MODE_CARD_WIDTH: Pixels = px(118.);
@@ -620,7 +622,14 @@ impl AppearancePage {
                 let _ = page.update(cx, |page, cx| page.set_mode(mode, window, cx));
             })
             .child(preview)
-            .child(div().text_xs().text_color(label_color).child(mode.title()))
+            .child(
+                div()
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                    .text_color(label_color)
+                    .child(mode.title()),
+            )
             .into_any_element()
     }
 
@@ -739,7 +748,12 @@ impl AppearancePage {
                                 .gap(px(8.))
                                 .items_center()
                                 .child(div().size(px(10.)).rounded(px(5.)).bg(dot))
-                                .child(div().text_sm().child(name))
+                                .child(
+                                    div()
+                                        .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                        .line_height(px(18.))
+                                        .child(name),
+                                )
                         })
                         .checked(selected)
                         .on_click(move |_, window, cx| {
@@ -909,7 +923,9 @@ impl AppearancePage {
                 div()
                     .w(px(30.))
                     .text_center()
-                    .text_sm()
+                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(theme.foreground)
                     .child(format_font_size(size)),
             )
@@ -951,7 +967,8 @@ impl AppearancePage {
                         div()
                             .w(px(32.))
                             .flex_shrink_0()
-                            .text_xs()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child(role.title()),
                     )
@@ -976,7 +993,9 @@ impl AppearancePage {
             .bg(theme.background)
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(theme.muted_foreground)
                     .child("预览"),
             )
@@ -1121,7 +1140,8 @@ impl AppearancePage {
             .child(
                 div()
                     .w(px(40.))
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(format!("{}%", (opacity * 100.).round() as i32)),
             );
@@ -1187,11 +1207,21 @@ impl AppearancePage {
             .border_1()
             .border_color(theme.border)
             .bg(theme.muted)
-            .child(div().text_sm().font_semibold().child("导入主题 JSON"))
             .child(
-                div().text_xs().text_color(muted).child(
-                    "把「复制当前主题 JSON」得到的内容粘贴进来，只接受语义颜色与 6 位 Hex 色值",
-                ),
+                div()
+                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child("导入主题 JSON"),
+            )
+            .child(
+                div()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child(
+                        "把「复制当前主题 JSON」得到的内容粘贴进来，只接受语义颜色与 6 位 Hex 色值",
+                    ),
             )
             .child(Input::new(&self.import_json).small().cleanable(true))
             // 导入 / 导出的提示与错误：文案一变就换动画 id，因此「已导入主题」

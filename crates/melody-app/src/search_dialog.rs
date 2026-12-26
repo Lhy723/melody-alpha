@@ -32,6 +32,9 @@ use gpui_kit::*;
 use crate::app_state::AppState;
 use crate::command_palette::{clamp_highlight, step_highlight};
 use crate::motion::{presence_offset, presence_opacity, PresenceTransition, DURATION_STANDARD};
+use crate::theme_bridge::{
+    CAPTION_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL,
+};
 
 /// 面板宽度（对标 Kettu 搜索弹窗 600px）。
 pub const SEARCH_DIALOG_WIDTH: Pixels = px(600.);
@@ -49,6 +52,22 @@ pub const SEARCH_DEBOUNCE_MS: u64 = 120;
 pub const MIN_QUERY_CHARS: usize = 2;
 /// 单次检索最多展示的命中数。
 pub const SEARCH_RESULT_LIMIT: i64 = 50;
+/// Kettu 搜索弹窗输入框字号。
+const SEARCH_INPUT_FONT_SIZE: f32 = 14.0;
+/// Kettu 搜索弹窗输入框行高（`--line-height-ui`）。
+const SEARCH_INPUT_LINE_HEIGHT: f32 = SEARCH_INPUT_FONT_SIZE * UI_LINE_HEIGHT;
+/// Kettu 搜索弹窗命中标题字号（`--ui-size`）。
+const SEARCH_HIT_TITLE_FONT_SIZE: f32 = 13.0;
+/// Kettu 搜索弹窗命中标题行高（`--text-menu--line-height`）。
+const SEARCH_HIT_TITLE_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 搜索弹窗摘要字号（`--text-small`）。
+const SEARCH_SNIPPET_FONT_SIZE: f32 = SMALL_FONT_SIZE;
+/// Kettu 搜索弹窗摘要行高（`--text-hint--line-height`）。
+const SEARCH_SNIPPET_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 搜索弹窗说明 / 徽章字号（`--text-caption`）。
+const SEARCH_CAPTION_FONT_SIZE: f32 = CAPTION_FONT_SIZE;
+/// Kettu 搜索弹窗说明 / 徽章行高（`--text-caption--line-height`）。
+const SEARCH_CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 // ── 纯模型：查询、摘要、分组、选中 ─────────────────────────────────────────
 
@@ -627,7 +646,9 @@ impl SearchDialog {
                         .py(px(1.))
                         .rounded(px(5.))
                         .bg(role_bg)
-                        .text_size(px(11.))
+                        .text_size(px(SEARCH_CAPTION_FONT_SIZE))
+                        .line_height(px(SEARCH_CAPTION_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                         .text_color(role_fg)
                         .child(hit.role.label()),
                 ),
@@ -636,7 +657,9 @@ impl SearchDialog {
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_sm()
+                    .text_size(px(SEARCH_SNIPPET_FONT_SIZE))
+                    .line_height(px(SEARCH_SNIPPET_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_NORMAL))
                     .text_color(theme.foreground)
                     .child(snippet_text),
             );
@@ -665,15 +688,17 @@ impl SearchDialog {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(SEARCH_HIT_TITLE_FONT_SIZE))
+                    .line_height(px(SEARCH_HIT_TITLE_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(theme.muted_foreground)
                     .child(title),
             )
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_xs()
+                    .text_size(px(SEARCH_CAPTION_FONT_SIZE))
+                    .line_height(px(SEARCH_CAPTION_LINE_HEIGHT))
                     .text_color(theme.muted_foreground.opacity(0.75))
                     .child(format!("{} 条", group.hits.len())),
             )
@@ -700,7 +725,9 @@ impl SearchDialog {
                 .child(Icon::new(icon).size_6().text_color(icon_color))
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(SEARCH_HIT_TITLE_FONT_SIZE))
+                        .line_height(px(SEARCH_HIT_TITLE_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                         .text_color(theme.muted_foreground)
                         .child(title),
                 ),
@@ -709,7 +736,8 @@ impl SearchDialog {
         if let Some(detail) = detail {
             stack = stack.child(
                 div()
-                    .text_xs()
+                    .text_size(px(SEARCH_SNIPPET_FONT_SIZE))
+                    .line_height(px(SEARCH_SNIPPET_LINE_HEIGHT))
                     .text_color(theme.muted_foreground.opacity(0.8))
                     .child(detail),
             );
@@ -764,7 +792,8 @@ impl SearchDialog {
                     .border_1()
                     .border_color(theme.border)
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(px(SEARCH_SNIPPET_FONT_SIZE))
+                    .line_height(px(SEARCH_SNIPPET_LINE_HEIGHT))
                     .text_color(theme.foreground)
                     .child("重试")
                     .on_mouse_down(
@@ -789,13 +818,16 @@ impl SearchDialog {
                         )
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(px(SEARCH_HIT_TITLE_FONT_SIZE))
+                                .line_height(px(SEARCH_HIT_TITLE_LINE_HEIGHT))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
                                 .text_color(theme.foreground)
                                 .child("搜索消息失败"),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(SEARCH_SNIPPET_FONT_SIZE))
+                                .line_height(px(SEARCH_SNIPPET_LINE_HEIGHT))
                                 .text_color(theme.muted_foreground)
                                 .child(message.clone()),
                         )
@@ -860,11 +892,18 @@ impl SearchDialog {
             .border_color(theme.border)
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SEARCH_CAPTION_FONT_SIZE))
+                    .line_height(px(SEARCH_CAPTION_LINE_HEIGHT))
                     .text_color(muted)
                     .child("↑↓ 选择 · ↩ 打开会话 · esc 关闭"),
             )
-            .child(div().text_xs().text_color(muted).child(right_text))
+            .child(
+                div()
+                    .text_size(px(SEARCH_CAPTION_FONT_SIZE))
+                    .line_height(px(SEARCH_CAPTION_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child(right_text),
+            )
             .into_any_element()
     }
 }
@@ -925,10 +964,13 @@ impl Render for SearchDialog {
                                 .text_color(theme.muted_foreground),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.query).appearance(false).bordered(false)),
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.query)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(px(SEARCH_INPUT_FONT_SIZE))
+                                    .line_height(px(SEARCH_INPUT_LINE_HEIGHT)),
+                            ),
                         ),
                 )
                 .child(self.render_body(cx))

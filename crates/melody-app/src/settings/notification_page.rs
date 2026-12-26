@@ -20,7 +20,10 @@ use melody_core::{NotificationOutcome, NotificationRequest, NotificationSettings
 use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
-use crate::settings::{hint_line, setting_row, settings_group};
+use crate::settings::{
+    hint_line, setting_row, settings_group, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
+};
 
 /// 「通知」设置页。
 pub struct NotificationPage {
@@ -184,12 +187,14 @@ impl Render for NotificationPage {
 
         let bundle_value = if status.bundle_ready {
             div()
-                .text_sm()
+                .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
                 .text_color(success)
                 .child("已就绪（.app Bundle）")
         } else {
             div()
-                .text_sm()
+                .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
                 .text_color(warning)
                 .child("未就绪（裸二进制）")
         };
@@ -255,7 +260,11 @@ impl Render for NotificationPage {
                     setting_row(
                         "通知后端",
                         "当前平台使用的系统通知实现",
-                        div().text_sm().child(platform).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(platform)
+                            .into_any_element(),
                         cx,
                     ),
                     setting_row(
@@ -267,7 +276,11 @@ impl Render for NotificationPage {
                     setting_row(
                         "权限状态",
                         "首次发送会触发系统授权弹窗",
-                        div().text_sm().child(permission).into_any_element(),
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .child(permission)
+                            .into_any_element(),
                         cx,
                     ),
                     setting_row(
@@ -276,7 +289,11 @@ impl Render for NotificationPage {
                         animated_fade(
                             last_result_id,
                             motion_enabled,
-                            div().text_sm().max_w(px(280.)).child(last_line),
+                            div()
+                                .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                .max_w(px(280.))
+                                .child(last_line),
                         ),
                         cx,
                     ),
@@ -294,12 +311,24 @@ impl Render for NotificationPage {
                             .flex_1()
                             .min_w_0()
                             .gap(px(3.))
-                            .child(div().text_sm().child("发送测试通知"))
-                            .child(div().text_xs().text_color(muted).child(bundle_hint))
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                    .child("发送测试通知"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child(bundle_hint),
+                            )
                             .when_some(bundle_path, |this, path| {
                                 this.child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                         .text_color(muted)
                                         .child(format!("Bundle 路径：{path}")),
                                 )

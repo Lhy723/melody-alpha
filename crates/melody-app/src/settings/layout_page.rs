@@ -14,7 +14,10 @@ use gpui_kit::*;
 use melody_core::{SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 
 use crate::app_state::AppState;
-use crate::settings::{setting_row, settings_group, SidebarWidthHandler};
+use crate::settings::{
+    setting_row, settings_group, SidebarWidthHandler, SETTINGS_HINT_FONT_SIZE,
+    SETTINGS_HINT_LINE_HEIGHT,
+};
 
 /// 布局与标签页设置页。
 pub struct LayoutPage {
@@ -106,7 +109,8 @@ impl LayoutPage {
             .child(
                 div()
                     .w(px(56.))
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(format!("{} px", width.round() as i32)),
             )

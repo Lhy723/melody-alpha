@@ -15,7 +15,7 @@ use gpui_kit::component::{
     input::{Input, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -27,7 +27,12 @@ use melody_core::config::{
 };
 
 use crate::app_state::AppState;
-use crate::settings::{hint_line, setting_row, settings_group};
+use crate::settings::{
+    hint_line, setting_row, settings_group, SETTINGS_CAPTION_FONT_SIZE,
+    SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
+};
+use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
 
 /// 编辑草稿里的一个步骤（纯数据）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -746,7 +751,9 @@ impl WorkflowsPage {
                 .rounded(px(4.))
                 .border_1()
                 .border_color(border)
-                .text_xs()
+                .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(muted)
                 .child(if summary.builtin {
                     "内置模板"
@@ -760,7 +767,9 @@ impl WorkflowsPage {
                     .px(px(6.))
                     .py(px(1.))
                     .rounded(px(4.))
-                    .text_xs()
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(success)
                     .child("当前"),
             );
@@ -843,18 +852,31 @@ impl WorkflowsPage {
             h_flex()
                 .gap(px(8.))
                 .items_center()
-                .child(div().text_sm().child(summary.name.clone()))
+                .child(
+                    div()
+                        .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                        .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .child(summary.name.clone()),
+                )
                 .child(badges),
         );
         if !summary.description.is_empty() {
             info = info.child(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(summary.description.clone()),
             );
         }
-        info = info.child(div().text_xs().text_color(muted).child(meta));
+        info = info.child(
+            div()
+                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                .text_color(muted)
+                .child(meta),
+        );
 
         h_flex()
             .w_full()
@@ -891,19 +913,37 @@ impl WorkflowsPage {
         let mut content = v_flex()
             .w_full()
             .gap(px(10.))
-            .child(div().text_sm().font_semibold().child(title))
+            .child(
+                div()
+                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child(title),
+            )
             .child(
                 v_flex()
                     .w_full()
                     .gap(px(4.))
-                    .child(div().text_xs().text_color(muted).child("名称"))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                            .text_color(muted)
+                            .child("名称"),
+                    )
                     .child(Input::new(&editor.name).small()),
             )
             .child(
                 v_flex()
                     .w_full()
                     .gap(px(4.))
-                    .child(div().text_xs().text_color(muted).child("说明"))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                            .text_color(muted)
+                            .child("说明"),
+                    )
                     .child(Input::new(&editor.description).small()),
             );
 
@@ -966,7 +1006,9 @@ impl WorkflowsPage {
                     .bg(surface.alpha(0.75))
                     .px(px(7.))
                     .py(px(2.))
-                    .text_xs()
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(muted)
                     .child(
                         Icon::new(IconName::Sparkles)
@@ -993,7 +1035,9 @@ impl WorkflowsPage {
                     .child(
                         div()
                             .truncate()
-                            .text_xs()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
                             .text_color(foreground)
                             .child(preset.clone()),
                     )
@@ -1010,7 +1054,9 @@ impl WorkflowsPage {
                     .border_color(warning.alpha(0.4))
                     .px(px(7.))
                     .py(px(1.))
-                    .text_size(px(10.))
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(warning)
                     .child(
                         Icon::new(IconName::Shield)
@@ -1033,8 +1079,9 @@ impl WorkflowsPage {
                 } else {
                     border.alpha(0.9)
                 })
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                 .text_color(if step.approval_gate { warning } else { muted })
                 .child(format!("{:02}", index + 1));
             let card = v_flex()
@@ -1066,8 +1113,9 @@ impl WorkflowsPage {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_sm()
-                                        .font_semibold()
+                                        .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                        .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                                         .child(format!("步骤 {}", index + 1)),
                                 )
                                 .when_some(gate_pill, |this, pill| this.child(pill))
@@ -1078,7 +1126,13 @@ impl WorkflowsPage {
                                 .flex_shrink_0()
                                 .gap(px(8.))
                                 .items_center()
-                                .child(div().text_xs().text_color(muted).child("人工确认闸门"))
+                                .child(
+                                    div()
+                                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                        .text_color(muted)
+                                        .child("人工确认闸门"),
+                                )
                                 .child(gate)
                                 .child(remove),
                         ),
@@ -1087,25 +1141,50 @@ impl WorkflowsPage {
                     v_flex()
                         .w_full()
                         .gap(px(4.))
-                        .child(div().text_xs().text_color(muted).child("步骤名称"))
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                .text_color(muted)
+                                .child("步骤名称"),
+                        )
                         .child(Input::new(&step.name).small()),
                 )
                 .child(
                     v_flex()
                         .w_full()
                         .gap(px(4.))
-                        .child(div().text_xs().text_color(muted).child("提示词"))
-                        .child(Textarea::new(&step.prompt).h(px(96.)).w_full().text_sm()),
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                .text_color(muted)
+                                .child("提示词"),
+                        )
+                        .child(
+                            Textarea::new(&step.prompt)
+                                .h(px(96.))
+                                .w_full()
+                                .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                .line_height(px(SETTINGS_ROW_LINE_HEIGHT)),
+                        ),
                 )
                 .child(
                     v_flex()
                         .w_full()
                         .gap(px(4.))
-                        .child(div().text_xs().text_color(muted).child("并行组（可选）"))
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                .text_color(muted)
+                                .child("并行组（可选）"),
+                        )
                         .child(Input::new(&step.parallel_group).small())
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                 .text_color(muted)
                                 .child("连续多步填写相同的非空组名会同时并发执行，每步各用独立会话；留空按顺序执行"),
                         ),
@@ -1116,7 +1195,8 @@ impl WorkflowsPage {
                         .gap(px(4.))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                 .text_color(muted)
                                 .child("Agent 预设（换到不同预设时该步会在新会话里执行）"),
                         )
@@ -1174,7 +1254,8 @@ impl WorkflowsPage {
                                 })
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                         .text_color(muted)
                                         .child("留空跟随当前 Agent；预设不同则切换到新会话继续"),
                                 ),
@@ -1348,7 +1429,8 @@ impl Render for WorkflowsPage {
                 "当前工作流",
                 "工作台首页启动卡片默认选中的工作流",
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(selected_label)
                     .into_any_element(),
@@ -1361,7 +1443,8 @@ impl Render for WorkflowsPage {
                 .gap(px(12.))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                         .text_color(muted)
                         .child(format!("共 {} 条定义", summaries.len())),
                 )
@@ -1382,7 +1465,8 @@ impl Render for WorkflowsPage {
         if list_rows.is_empty() {
             list_rows.push(
                 div()
-                    .text_xs()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child("还没有工作流定义。")
                     .into_any_element(),
