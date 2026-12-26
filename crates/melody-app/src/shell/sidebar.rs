@@ -1677,15 +1677,47 @@ impl SidebarView {
         if let Some(fill) = frame.bots_fill.into_element(hover_fill, ROW_RADIUS) {
             bots_host = bots_host.child(fill);
         }
-        if wb.bot_sections.is_empty() {
-            bots_host = bots_host.child(
-                div()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_xs()
-                    .text_color(palette.muted_text)
-                    .child("还没有 Bot。Bot 目前是本地配置标签，点下方新增。"),
-            );
+        let bots_empty = wb.bot_sections.is_empty();
+        if bots_empty {
+            bots_host =
+                bots_host.child(probe(
+                    h_flex()
+                        .id("kettu-bot-empty")
+                        .h(px(BOT_ROW_HEIGHT))
+                        .w_full()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.muted_text)
+                                .child("还没有 Bot"),
+                        )
+                        .child(
+                            Button::new("kettu-bot-add")
+                                .ghost()
+                                .xsmall()
+                                .disabled(!bots_expanded)
+                                .label("新增 Bot")
+                                .on_click(self.dispatch(SidebarAction::AddBot)),
+                        )
+                        .child(
+                            Button::new("kettu-bot-group-add")
+                                .ghost()
+                                .xsmall()
+                                .disabled(!bots_expanded)
+                                .icon(Icon::new(IconName::FolderPlus).size_3())
+                                .tooltip("新建分组")
+                                .on_click(self.dispatch(SidebarAction::OpenCreateBotGroup {
+                                    assign_bot: None,
+                                })),
+                        ),
+                    "kettu-bot-empty",
+                ));
         } else {
             let mut flat_row = 0usize;
             for (section_index, section) in wb.bot_sections.iter().enumerate() {
@@ -1910,12 +1942,10 @@ impl SidebarView {
             }
             debug_assert_eq!(flat_row, bots_len);
         }
-        let bots_body =
-            v_flex()
-                .w_full()
-                .gap(px(ROW_GAP))
-                .child(bots_host)
-                .child(
+        let mut bots_body = v_flex().w_full().gap(px(ROW_GAP)).child(bots_host);
+        if !bots_empty {
+            bots_body =
+                bots_body.child(probe(
                     h_flex()
                         .w_full()
                         .items_center()
@@ -1940,8 +1970,10 @@ impl SidebarView {
                                     assign_bot: None,
                                 })),
                         ),
-                )
-                .into_any_element();
+                    "kettu-bot-actions",
+                ));
+        }
+        let bots_body = bots_body.into_any_element();
 
         // 项目 / 会话列表直接复用工作台原生树：它自带「还没有工作区」的真实
         // 空状态，这里不再叠加第二层提示。
@@ -3798,5 +3830,47 @@ mod render_tests {
             px(BOT_ROW_HEIGHT + ROW_GAP)
         );
         assert!(cx.debug_bounds("kettu-bot-group-row-g2").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn empty_bot_section_renders_one_compact_row_with_inline_actions(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_empty, cx) = cx.add_window_view(|_window, _cx| SidebarHarness {
+            bot_sections: Vec::new(),
+            ..SidebarHarness::new(WorkbenchNav::Overview)
+        });
+        cx.simulate_resize(size(px(240.), px(720.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let empty = cx
+            .debug_bounds("kettu-bot-empty")
+            .unwrap_or_else(|| panic!("空态行未渲染"));
+        assert_eq!(
+            empty.size.height,
+            px(BOT_ROW_HEIGHT),
+            "空态只占一行 Bot 子行高"
+        );
+        assert!(
+            cx.debug_bounds("kettu-bot-actions").is_none(),
+            "空态的行内操作替代底部按钮行"
+        );
+        assert!(cx.debug_bounds("kettu-bot-row-0").is_none());
+
+        let (_filled, cx) =
+            cx.add_window_view(|_window, _cx| SidebarHarness::new(WorkbenchNav::Overview));
+        cx.simulate_resize(size(px(240.), px(720.)));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("kettu-bot-empty").is_none(),
+            "有 Bot 时不渲染空态行"
+        );
+        assert!(
+            cx.debug_bounds("kettu-bot-actions").is_some(),
+            "非空保持底部新增 / 新建分组行"
+        );
     }
 }
