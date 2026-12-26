@@ -14,7 +14,7 @@
 //! - 插件分组只剩「按 `SettingField` 自动生成的插件子页」：插件本身的启停与
 //!   市场浏览在独立的一级「插件中心」（[`crate::shell::ShellRoute::PluginHub`]）。
 
-use gpui_kit::component::{v_flex, ActiveTheme as _, StyledExt as _};
+use gpui_kit::component::{v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -36,6 +36,7 @@ use crate::settings::reset_page::ResetPage;
 use crate::settings::shortcuts_page::ShortcutsPage;
 use crate::settings::workflows_page::WorkflowsPage;
 use crate::settings::{SettingsEntry, SidebarWidthHandler};
+use crate::theme_bridge;
 
 /// 主卡片内的左右内边距。
 const PAGE_PADDING_X: Pixels = px(24.);
@@ -221,6 +222,7 @@ impl Render for SettingsView {
         let entry = self.entry.clone();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let typography = theme_bridge::typography(self.app_state.read(cx).appearance());
         // 关于页自己居中排版，其余页左对齐。
         let centered = entry == SettingsEntry::About;
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
@@ -247,13 +249,15 @@ impl Render for SettingsView {
                     .when(centered, |this| this.items_center())
                     .child(
                         div()
-                            .text_size(px(24.))
-                            .font_semibold()
+                            .text_size(px(typography.title_size))
+                            .line_height(px(typography.title_size * 1.2))
+                            .font_weight(FontWeight(typography.weight_semibold))
                             .child(entry.title()),
                     )
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(typography.small_size))
+                            .line_height(px(18.))
                             .text_color(muted)
                             .child(entry.page_description()),
                     ),

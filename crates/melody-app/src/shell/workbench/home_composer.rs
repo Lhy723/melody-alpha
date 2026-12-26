@@ -1,6 +1,6 @@
 //! Kettu 风格首页：问候语 + Agent 下拉 + 居中输入卡 + 底栏。
 //!
-//! 布局参数对齐 Kettu 的 `new-session`：内容列居中、问候语 28px、卡片 14px 圆角，
+//! 布局参数对齐 Kettu 的 `new-session`：内容列居中、问候语 28–36px（字重 600）、卡片 14px 圆角，
 //! 工具行左侧「+ / 权限」，右侧「模型 / 发送」，底栏一行「本机 / 项目 / 分支」
 //! 与「对话 / 工作流」段控。动效只用 [`crate::motion`] 的时长与缓动，播完即停。
 
@@ -22,6 +22,7 @@ use gpui_kit::*;
 use melody_engine::AgentSummary;
 
 use crate::motion;
+use crate::theme_bridge::{self, Typography, UI_LINE_HEIGHT};
 
 use super::agent_icon;
 use super::context_panel::ContextTab;
@@ -98,6 +99,7 @@ impl WorkbenchView {
         } = palette;
 
         let settings = self.app_state.read(cx).workbench().clone();
+        let typography = theme_bridge::typography(self.app_state.read(cx).appearance());
         let current_agent = self.composer_agent_id(cx);
         let probed = self.agent_options.get(&current_agent).cloned();
         let probing = self.probing_agents.contains(&current_agent);
@@ -298,7 +300,8 @@ impl WorkbenchView {
                     .rounded(px(999.))
                     .border_1()
                     .border_color(border.alpha(0.6))
-                    .text_size(px(12.))
+                    .text_size(px(typography.ui_size))
+                    .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
                     .text_color(muted)
                     .child(if detected {
                         "没有可用的 Agent"
@@ -337,7 +340,8 @@ impl WorkbenchView {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(13.))
+                                    .text_size(px(typography.ui_size))
+                                    .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
                                     .child(current.name.clone()),
                             )
                             .child(
@@ -358,7 +362,8 @@ impl WorkbenchView {
                         div()
                             .px(px(10.))
                             .py(px(8.))
-                            .text_size(px(12.))
+                            .text_size(px(typography.small_size))
+                            .line_height(px(18.))
                             .text_color(muted)
                             .child("没有匹配的 Agent")
                             .into_any_element(),
@@ -417,7 +422,8 @@ impl WorkbenchView {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(13.))
+                                    .text_size(px(typography.ui_size))
+                                    .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
                                     .text_color(foreground)
                                     .child(agent.name.clone()),
                             )
@@ -455,7 +461,10 @@ impl WorkbenchView {
                             .children(rows),
                     );
                 let weak_keys = weak.clone();
-                let filter_input = Input::new(&self.agent_filter).small().w_full();
+                let filter_input = Input::new(&self.agent_filter)
+                    .small()
+                    .text_size(px(typography.ui_size))
+                    .w_full();
                 Some(
                     v_flex()
                         .w(px(300.))
@@ -549,6 +558,10 @@ impl WorkbenchView {
                     .h(px(HOME_FIELD_HEIGHT))
                     .bordered(false)
                     .appearance(false)
+                    .text_size(px(typography.thread_prose_size))
+                    .line_height(px(
+                        typography.thread_prose_size * typography.prose_line_height
+                    ))
                     .accessibility_id("wb-composer-input"),
             )
             .when_some(mention_popover, |this, popover| this.child(popover))
@@ -698,7 +711,15 @@ impl WorkbenchView {
             .ghost()
             .small()
             .icon(Icon::new(IconName::Folder).size_3())
-            .label(workspace_label)
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(typography.ui_size))
+                    .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
+                    .child(workspace_label),
+            )
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
                 let weak_add = weak_workspace.clone();
@@ -739,7 +760,15 @@ impl WorkbenchView {
                 .ghost()
                 .small()
                 .icon(Icon::new(IconName::GitBranch).size_3())
-                .label(branch)
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(typography.ui_size))
+                        .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
+                        .child(branch),
+                )
                 .on_click(move |_, _, cx| {
                     let _ = weak_branch.update(cx, |view, cx| {
                         view.open_context_tab(ContextTab::Git, cx);
@@ -760,8 +789,20 @@ impl WorkbenchView {
                     .with_size(px(13.))
                     .text_color(muted),
             )
-            .child(div().text_size(px(12.)).text_color(muted).child("本机"));
-        let switch = mode_switch(self.home.mode(), motion_enabled, &palette, weak);
+            .child(
+                div()
+                    .text_size(px(typography.ui_size))
+                    .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child("本机"),
+            );
+        let switch = mode_switch(
+            self.home.mode(),
+            motion_enabled,
+            &palette,
+            &typography,
+            weak,
+        );
         let context_row = probe(h_flex().id("wb-new-context"), "wb-new-context")
             .w_full()
             .px(px(6.))
@@ -783,11 +824,14 @@ impl WorkbenchView {
         let drop_overlay = self.render_home_drop_overlay(motion_enabled, &palette);
 
         // 问候语 + StarLine：星标锚在问候语右侧，入场代次变化时播一轮有限爆开。
+        // Kettu `--text-greeting`：28–36px，随容器宽度在区间内缩放，字重 600。
+        let greeting_size = (window.viewport_size().width.as_f32() * 0.05)
+            .clamp(typography.greeting_size_min, typography.greeting_size_max);
         let greeting = probe(
             div()
-                .text_size(px(28.))
-                .line_height(px(34.))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(greeting_size))
+                .line_height(px(greeting_size * 1.2))
+                .font_weight(FontWeight(typography.weight_semibold))
                 .text_color(foreground)
                 .child(greeting_text),
             "wb-home-greeting",
@@ -942,6 +986,7 @@ fn mode_switch(
     mode: HomeMode,
     motion: bool,
     palette: &Palette,
+    typography: &Typography,
     weak: &WeakEntity<WorkbenchView>,
 ) -> AnyElement {
     let Palette {
@@ -1011,7 +1056,9 @@ fn mode_switch(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(px(12.))
+        .text_size(px(typography.small_size))
+        .line_height(px(18.))
+        .font_weight(FontWeight(typography.weight_medium))
         .text_color(if active { foreground } else { muted })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = weak.update(cx, |view, cx| {

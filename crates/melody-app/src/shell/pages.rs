@@ -21,7 +21,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     progress::ProgressCircle,
     switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -35,7 +35,29 @@ use melody_core::routines::{
 use crate::motion::{animated_enter, animated_enter_flow, transition_id};
 use crate::shell::artifacts_preview::{self, ArtifactPreview, PreviewContent};
 use crate::shell::ClickHandler;
-use crate::theme_bridge::ShellPalette;
+use crate::theme_bridge::{
+    ShellPalette, CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE,
+    UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+};
+
+/// Kettu 页面行标签字号（`--text-row` / `--ui-size`）。
+const PAGE_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 页面行标签行高（`--text-row--line-height`）。
+const PAGE_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 卡片数值字号（`--text-figure`）。
+const PAGE_CARD_VALUE_FONT_SIZE: f32 = 24.0;
+/// Kettu 卡片数值行高（`--text-figure--line-height`）。
+const PAGE_CARD_VALUE_LINE_HEIGHT: f32 = 30.0;
+/// Kettu 页面标题行高（`--line-height-title`）。
+const PAGE_TITLE_LINE_HEIGHT: f32 = 1.2;
+/// Kettu 小号提示字号（`--text-small`）。
+const PAGE_HINT_FONT_SIZE: f32 = SMALL_FONT_SIZE;
+/// Kettu 小号提示行高（`--text-hint--line-height`）。
+const PAGE_HINT_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 说明文字字号（`--text-caption`）。
+const PAGE_CAPTION_FONT_SIZE: f32 = CAPTION_FONT_SIZE;
+/// Kettu 说明文字行高（`--text-caption--line-height`）。
+const PAGE_CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 /// 总览页工作区卡片的展示信息（名称 + 路径）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -894,8 +916,9 @@ fn page_frame(
                         .gap(px(10.))
                         .child(
                             div()
-                                .text_size(px(22.))
-                                .font_semibold()
+                                .text_size(px(TITLE_FONT_SIZE))
+                                .line_height(px(TITLE_FONT_SIZE * PAGE_TITLE_LINE_HEIGHT))
+                                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                                 .child(title.to_string()),
                         )
                         .when_some(badge, |this, badge| {
@@ -905,14 +928,17 @@ fn page_frame(
                                     .py(px(2.))
                                     .rounded_full()
                                     .bg(selection.alpha(0.8))
-                                    .text_xs()
+                                    .text_size(px(PAGE_CAPTION_FONT_SIZE))
+                                    .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                                     .child(badge),
                             )
                         }),
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(subtitle.to_string()),
                 ),
@@ -945,21 +971,25 @@ fn stat_card(
         .border_color(palette.muted_text.alpha(0.14))
         .child(
             div()
-                .text_xs()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(palette.muted_text)
                 .child(title.to_string()),
         )
         .child(
             div()
                 .truncate()
-                .text_size(px(20.))
-                .font_semibold()
+                .text_size(px(PAGE_CARD_VALUE_FONT_SIZE))
+                .line_height(px(PAGE_CARD_VALUE_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .child(value.to_string()),
         )
         .child(
             div()
                 .truncate()
-                .text_xs()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(hint.to_string()),
         )
@@ -989,10 +1019,17 @@ fn empty_state(
         .justify_center()
         .gap(px(10.))
         .child(Icon::new(icon).size_8().text_color(palette.muted_text))
-        .child(div().text_sm().font_semibold().child(title.to_string()))
         .child(
             div()
-                .text_sm()
+                .text_size(px(HEADING_FONT_SIZE))
+                .line_height(px(HEADING_FONT_SIZE * UI_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .text_center()
                 .max_w(px(360.))
@@ -1228,7 +1265,13 @@ fn session_board_section(
             .w_full()
             .items_center()
             .gap(px(8.))
-            .child(div().text_sm().font_semibold().child("会话看板"))
+            .child(
+                div()
+                    .text_size(px(HEADING_FONT_SIZE))
+                    .line_height(px(HEADING_FONT_SIZE * UI_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child("会话看板"),
+            )
             .when_some(badge, |this, badge| {
                 this.child(
                     div()
@@ -1236,7 +1279,9 @@ fn session_board_section(
                         .py(px(2.))
                         .rounded_full()
                         .bg(selection.alpha(0.8))
-                        .text_xs()
+                        .text_size(px(PAGE_CAPTION_FONT_SIZE))
+                        .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                         .child(badge),
                 )
             })
@@ -1253,10 +1298,17 @@ fn session_board_section(
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
-                .child(div().text_sm().font_semibold().child("无法读取会话看板"))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(PAGE_ROW_FONT_SIZE))
+                        .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                        .child("无法读取会话看板"),
+                )
+                .child(
+                    div()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(error.to_string()),
                 ),
@@ -1280,10 +1332,17 @@ fn session_board_section(
                         .size_6()
                         .text_color(palette.muted_text),
                 )
-                .child(div().text_sm().font_semibold().child("还没有会话"))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(PAGE_ROW_FONT_SIZE))
+                        .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                        .child("还没有会话"),
+                )
+                .child(
+                    div()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .text_center()
                         .max_w(px(380.))
@@ -1435,10 +1494,17 @@ fn session_board_section(
                         .size_6()
                         .text_color(palette.muted_text),
                 )
-                .child(div().text_sm().font_semibold().child("没有匹配的会话"))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(PAGE_ROW_FONT_SIZE))
+                        .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                        .child("没有匹配的会话"),
+                )
+                .child(
+                    div()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .text_center()
                         .max_w(px(380.))
@@ -1501,7 +1567,8 @@ fn session_board_section(
                     .child(
                         div()
                             .w(px(64.))
-                            .text_xs()
+                            .text_size(px(PAGE_HINT_FONT_SIZE))
+                            .line_height(px(PAGE_HINT_LINE_HEIGHT))
                             .text_color(status_text_color)
                             .child(session_status_label(entry.status)),
                     )
@@ -1510,14 +1577,17 @@ fn session_board_section(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(PAGE_ROW_FONT_SIZE))
+                            .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_NORMAL))
                             .child(entry.title.clone()),
                     )
                     .child(
                         div()
                             .w(px(120.))
                             .truncate()
-                            .text_xs()
+                            .text_size(px(PAGE_HINT_FONT_SIZE))
+                            .line_height(px(PAGE_HINT_LINE_HEIGHT))
                             .text_color(palette.muted_text)
                             .child(entry.workspace_name.clone()),
                     )
@@ -1525,7 +1595,8 @@ fn session_board_section(
                         div()
                             .w(px(84.))
                             .text_right()
-                            .text_xs()
+                            .text_size(px(PAGE_HINT_FONT_SIZE))
+                            .line_height(px(PAGE_HINT_LINE_HEIGHT))
                             .text_color(palette.muted_text)
                             .child(format_relative_time(entry.updated_at, board.loaded_at_ms)),
                     )
@@ -1544,7 +1615,8 @@ fn session_board_section(
             ))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(PAGE_HINT_FONT_SIZE))
+                    .line_height(px(PAGE_HINT_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child("点击任意会话可在工作台切换并继续；状态来自工作台实时运行态。"),
             );
@@ -1553,7 +1625,8 @@ fn session_board_section(
     if board.truncated {
         content = content.child(
             div()
-                .text_xs()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(format!(
                     "看板最多读取 {} 条会话（按最近活动取前 {} 条）；搜索、筛选与排序只作用于已读取的会话，更多会话请到工作台查看。",
@@ -1797,14 +1870,16 @@ impl RenderOnce for ArtifactsPage {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
-                        .font_semibold()
+                        .text_size(px(PAGE_ROW_FONT_SIZE))
+                        .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                         .child(preview.relative_path.clone()),
                 )
                 .when(!size_label.is_empty(), |this| {
                     this.child(
                         div()
-                            .text_xs()
+                            .text_size(px(PAGE_HINT_FONT_SIZE))
+                            .line_height(px(PAGE_HINT_LINE_HEIGHT))
                             .text_color(palette.muted_text)
                             .child(size_label),
                     )
@@ -1927,14 +2002,17 @@ impl RenderOnce for ArtifactsPage {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_sm()
+                                .text_size(px(PAGE_ROW_FONT_SIZE))
+                                .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                                .font_weight(FontWeight(WEIGHT_NORMAL))
                                 .child(entry.relative_path.clone()),
                         )
                         .child(
                             div()
                                 .w(px(84.))
                                 .text_right()
-                                .text_xs()
+                                .text_size(px(PAGE_HINT_FONT_SIZE))
+                                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                                 .text_color(palette.muted_text)
                                 .child(format_bytes(entry.size_bytes)),
                         )
@@ -1942,7 +2020,8 @@ impl RenderOnce for ArtifactsPage {
                             div()
                                 .w(px(96.))
                                 .text_right()
-                                .text_xs()
+                                .text_size(px(PAGE_HINT_FONT_SIZE))
+                                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                                 .text_color(palette.muted_text)
                                 .child(format_relative_time(
                                     entry.modified_ms,
@@ -1969,13 +2048,20 @@ impl RenderOnce for ArtifactsPage {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_xs()
+                                .text_size(px(PAGE_HINT_FONT_SIZE))
+                                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                                 .text_color(palette.muted_text)
                                 .child(workspace_label),
                         )
                         .child(refresh_button),
                 )
-                .child(div().text_xs().text_color(palette.muted_text).child(note))
+                .child(
+                    div()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
+                        .text_color(palette.muted_text)
+                        .child(note),
+                )
                 .child(list)
                 .into_any_element()
         };
@@ -2271,18 +2357,25 @@ impl RenderOnce for RoutinesPage {
             .bg(selection.alpha(0.45))
             .border_1()
             .border_color(palette.muted_text.alpha(0.14))
-            .child(div().text_sm().font_semibold().child(if editing {
-                "编辑定时任务"
-            } else {
-                "新增定时任务"
-            }))
+            .child(
+                div()
+                    .text_size(px(PAGE_ROW_FONT_SIZE))
+                    .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child(if editing {
+                        "编辑定时任务"
+                    } else {
+                        "新增定时任务"
+                    }),
+            )
             .child(div().w_full().child(Input::new(&self.form_name).small()))
             .child(
                 div().w_full().child(
                     Textarea::new(&self.form_prompt)
                         .h(px(72.))
                         .w_full()
-                        .text_sm(),
+                        .text_size(px(PAGE_ROW_FONT_SIZE))
+                        .line_height(px(PAGE_ROW_LINE_HEIGHT)),
                 ),
             )
             .child({
@@ -2305,7 +2398,8 @@ impl RenderOnce for RoutinesPage {
             })
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(PAGE_HINT_FONT_SIZE))
+                    .line_height(px(PAGE_HINT_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child(schedule_hint),
             )
@@ -2323,14 +2417,16 @@ impl RenderOnce for RoutinesPage {
             .child(
                 div()
                     .w_full()
-                    .text_xs()
+                    .text_size(px(PAGE_HINT_FONT_SIZE))
+                    .line_height(px(PAGE_HINT_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child(bot_hint),
             );
         if let Some(error) = self.form_error.as_deref() {
             form = form.child(
                 div()
-                    .text_xs()
+                    .text_size(px(PAGE_HINT_FONT_SIZE))
+                    .line_height(px(PAGE_HINT_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child(format!("无法保存：{error}")),
             );
@@ -2342,7 +2438,8 @@ impl RenderOnce for RoutinesPage {
             .child(form)
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(PAGE_HINT_FONT_SIZE))
+                    .line_height(px(PAGE_HINT_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child("定时任务保存在本机配置目录的 routines.json。壳层每 30 秒检查一次到期任务：启用且未暂停的任务会在工作台新开一个会话，按任务绑定的 Agent 发送提示词，并记录上次运行时间与最近运行历史（成功 / 失败 / 定时 / 补跑）。绑定 Bot 后，到期时改用该 Bot 的 Agent 预设，并把 Bot 开场提示词放在任务提示词之前；未绑定（或绑定的 Bot 已不存在）时使用任务自身的 Agent 预设与提示词。暂停与启用相互独立；一次性任务运行一次后自动停用。每日任务按所选时区偏移的墙钟时间运行；应用关闭期间错过多次计划时，重新打开后只补跑一次并记为「补跑」，下一次运行从当前时间重新计算。"),
             );
@@ -2454,7 +2551,8 @@ fn routine_runs_section(routine: &Routine, palette: &ShellPalette) -> AnyElement
     if routine.runs.is_empty() {
         section = section.child(
             div()
-                .text_xs()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child("运行记录：暂无"),
         );
@@ -2466,7 +2564,13 @@ fn routine_runs_section(routine: &Routine, palette: &ShellPalette) -> AnyElement
     } else {
         format!("运行记录（共 {total} 条，仅记录调度启动结果）")
     };
-    section = section.child(div().text_xs().text_color(palette.muted_text).child(header));
+    section = section.child(
+        div()
+            .text_size(px(PAGE_HINT_FONT_SIZE))
+            .line_height(px(PAGE_HINT_LINE_HEIGHT))
+            .text_color(palette.muted_text)
+            .child(header),
+    );
     let display_offset = routine_display_offset(&routine.schedule);
     for run in routine.runs.iter().rev().take(VISIBLE_RUNS) {
         let mut line = format!(
@@ -2486,7 +2590,8 @@ fn routine_runs_section(routine: &Routine, palette: &ShellPalette) -> AnyElement
             div()
                 .w_full()
                 .truncate()
-                .text_xs()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(line),
         );
@@ -2645,8 +2750,9 @@ fn routine_row(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
-                        .font_semibold()
+                        .text_size(px(PAGE_ROW_FONT_SIZE))
+                        .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                         .child(routine.name.clone()),
                 )
                 .when_some(bot_badge, |this, badge| {
@@ -2657,20 +2763,24 @@ fn routine_row(
                             .py(px(1.))
                             .rounded(px(4.))
                             .bg(selection.alpha(0.9))
-                            .text_xs()
+                            .text_size(px(PAGE_CAPTION_FONT_SIZE))
+                            .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
                             .text_color(palette.muted_text)
                             .child(badge),
                     )
                 })
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(state_label),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(routine_schedule_label(&routine.schedule)),
                 )
@@ -2682,7 +2792,8 @@ fn routine_row(
             div()
                 .w_full()
                 .truncate()
-                .text_xs()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(prompt_preview),
         )
@@ -2693,19 +2804,22 @@ fn routine_row(
                 .gap(px(12.))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(agent_source_line),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(next_run),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(last_run),
                 ),
@@ -2836,7 +2950,8 @@ impl RenderOnce for UsagePage {
                 .child(
                     div()
                         .flex_1()
-                        .text_xs()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child("数字来自本地 SQLite 的 token_usage 表，按 UTC 日桶聚合。"),
                 )
@@ -2917,7 +3032,13 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
             .items_center()
             .gap(px(4.))
             .child(div().size(px(8.)).rounded_full().bg(color))
-            .child(div().text_xs().text_color(palette.muted_text).child(label))
+            .child(
+                div()
+                    .text_size(px(PAGE_HINT_FONT_SIZE))
+                    .line_height(px(PAGE_HINT_LINE_HEIGHT))
+                    .text_color(palette.muted_text)
+                    .child(label),
+            )
     };
 
     let legend = h_flex()
@@ -2931,7 +3052,8 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
     if days.is_empty() {
         columns = columns.child(
             div()
-                .text_sm()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child("还没有可展示的每日用量。"),
         );
@@ -2982,8 +3104,9 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
+                            .text_size(px(PAGE_CAPTION_FONT_SIZE))
+                            .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .text_color(if total > 0 {
                                 palette.text
                             } else {
@@ -3003,7 +3126,8 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(PAGE_CAPTION_FONT_SIZE))
+                            .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
                             .text_color(if is_today {
                                 selection
                             } else {
@@ -3030,8 +3154,9 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
                 .child(
                     div()
                         .flex_1()
-                        .text_sm()
-                        .font_semibold()
+                        .text_size(px(HEADING_FONT_SIZE))
+                        .line_height(px(HEADING_FONT_SIZE * UI_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                         .child("最近 7 天每日用量（UTC 日桶）"),
                 )
                 .child(legend),
@@ -3039,7 +3164,8 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
         .when(all_zero, |this| {
             this.child(
                 div()
-                    .text_xs()
+                    .text_size(px(PAGE_HINT_FONT_SIZE))
+                    .line_height(px(PAGE_HINT_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child("最近 7 天没有用量记录；每一列仍是真实的 UTC 日期。"),
             )
@@ -3068,29 +3194,33 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
         _ if budget.is_some() => selection,
         _ => palette.muted_text,
     };
-    let ring =
-        ProgressCircle::new("kettu-usage-budget-ring")
-            .value(ring_value)
-            .color(ring_color)
-            .size(px(120.))
-            .child(
-                v_flex()
-                    .items_center()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_semibold()
-                            .child(budget_percent_label(used, budget)),
-                    )
-                    .child(div().text_xs().text_color(palette.muted_text).child(
-                        if budget.is_some() {
+    let ring = ProgressCircle::new("kettu-usage-budget-ring")
+        .value(ring_value)
+        .color(ring_color)
+        .size(px(120.))
+        .child(
+            v_flex()
+                .items_center()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(px(PAGE_CARD_VALUE_FONT_SIZE))
+                        .line_height(px(PAGE_CARD_VALUE_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .child(budget_percent_label(used, budget)),
+                )
+                .child(
+                    div()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
+                        .text_color(palette.muted_text)
+                        .child(if budget.is_some() {
                             "已用"
                         } else {
                             "未设置"
-                        },
-                    )),
-            );
+                        }),
+                ),
+        );
 
     let (value_text, hint_text) = match budget {
         Some(budget) => (
@@ -3147,8 +3277,9 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
                 .gap(px(6.))
                 .child(
                     div()
-                        .text_sm()
-                        .font_semibold()
+                        .text_size(px(HEADING_FONT_SIZE))
+                        .line_height(px(HEADING_FONT_SIZE * UI_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                         .child(format!("月度预算{month_suffix}")),
                 )
                 .child(
@@ -3157,7 +3288,9 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
                         .py(px(1.))
                         .rounded_full()
                         .bg(selection.alpha(0.8))
-                        .text_xs()
+                        .text_size(px(PAGE_CAPTION_FONT_SIZE))
+                        .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                         .child("本机统计"),
                 ),
         )
@@ -3172,10 +3305,17 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
                         .flex_1()
                         .min_w(px(0.))
                         .gap(px(6.))
-                        .child(div().text_size(px(16.)).font_semibold().child(value_text))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(PAGE_CARD_VALUE_FONT_SIZE))
+                                .line_height(px(PAGE_CARD_VALUE_LINE_HEIGHT))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .child(value_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(PAGE_HINT_FONT_SIZE))
+                                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                                 .text_color(palette.muted_text)
                                 .child(hint_text),
                         )
@@ -3183,7 +3323,13 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
                 ),
         )
         .when_some(page.budget_error.clone(), |this, error| {
-            this.child(div().text_xs().text_color(danger).child(error))
+            this.child(
+                div()
+                    .text_size(px(PAGE_HINT_FONT_SIZE))
+                    .line_height(px(PAGE_HINT_LINE_HEIGHT))
+                    .text_color(danger)
+                    .child(error),
+            )
         })
         .into_any_element()
 }
@@ -3242,9 +3388,14 @@ fn usage_totals_row(
         .px(px(12.))
         .py(px(7.));
     let row = if header {
-        row.text_xs().text_color(palette.muted_text)
+        row.text_size(px(PAGE_HINT_FONT_SIZE))
+            .line_height(px(PAGE_HINT_LINE_HEIGHT))
+            .font_weight(FontWeight(WEIGHT_MEDIUM))
+            .text_color(palette.muted_text)
     } else {
-        row.text_sm()
+        row.text_size(px(PAGE_ROW_FONT_SIZE))
+            .line_height(px(PAGE_ROW_LINE_HEIGHT))
+            .font_weight(FontWeight(WEIGHT_NORMAL))
     };
     let mut row = row.child(div().w(px(96.)).child(label.to_string()));
     for cell in cells {
@@ -3306,7 +3457,8 @@ fn usage_rank_section(
     if entries.is_empty() {
         list = list.child(
             div()
-                .text_sm()
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .line_height(px(PAGE_HINT_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(empty_hint.to_string()),
         );
@@ -3326,22 +3478,26 @@ fn usage_rank_section(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(PAGE_ROW_FONT_SIZE))
+                            .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_NORMAL))
                             .child(entry.label.clone()),
                     )
                     .child(
                         div()
                             .w(px(88.))
                             .text_right()
-                            .text_sm()
-                            .font_semibold()
+                            .text_size(px(PAGE_ROW_FONT_SIZE))
+                            .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .child(format_tokens(entry.totals.total())),
                     )
                     .child(
                         div()
                             .w(px(150.))
                             .text_right()
-                            .text_xs()
+                            .text_size(px(PAGE_HINT_FONT_SIZE))
+                            .line_height(px(PAGE_HINT_LINE_HEIGHT))
                             .text_color(palette.muted_text)
                             .child(format!(
                                 "输入 {} · 输出 {}",
@@ -3355,7 +3511,13 @@ fn usage_rank_section(
     v_flex()
         .w_full()
         .gap(px(8.))
-        .child(div().text_sm().font_semibold().child(title.to_string()))
+        .child(
+            div()
+                .text_size(px(HEADING_FONT_SIZE))
+                .line_height(px(HEADING_FONT_SIZE * UI_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                .child(title.to_string()),
+        )
         .child(list)
         .into_any_element()
 }
@@ -3412,7 +3574,8 @@ impl RenderOnce for BotPage {
                 list = list.child(
                     div()
                         .w_full()
-                        .text_xs()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(
                         "还没有可用的工作区：先到「工作台」添加并选中一个工作区，再回来开始会话。",
@@ -3534,7 +3697,9 @@ fn bot_row(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
+                        .text_size(px(PAGE_ROW_FONT_SIZE))
+                        .line_height(px(PAGE_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_NORMAL))
                         .child(bot.name.clone()),
                 )
                 .child(preset_button)
@@ -3554,7 +3719,13 @@ fn bot_row(
                 ),
         );
     if let Some(input) = prompt_input {
-        card = card.child(Textarea::new(input).h(px(56.)).w_full().text_sm());
+        card = card.child(
+            Textarea::new(input)
+                .h(px(56.))
+                .w_full()
+                .text_size(px(PAGE_ROW_FONT_SIZE))
+                .line_height(px(PAGE_ROW_LINE_HEIGHT)),
+        );
     }
     card.into_any_element()
 }
