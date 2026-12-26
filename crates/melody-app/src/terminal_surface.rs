@@ -18,7 +18,7 @@ use alacritty_terminal::{
     term::{cell::Flags, color::Colors, Term},
     vte::ansi::{Color, NamedColor, Processor},
 };
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -41,21 +41,72 @@ pub const MAX_COLUMNS: u16 = 400;
 pub const MIN_ROWS: u16 = 4;
 /// 行数上限。
 pub const MAX_ROWS: u16 = 200;
+/// 等宽字符宽度相对字号的估算比例（与旧常量 `7.5 / 12.5` 一致）。
+pub const MONO_CHAR_WIDTH_RATIO: f32 = 0.6;
+/// 终端行高相对字号的比例（Kettu code line-height 1.7）。
+pub const TERMINAL_LINE_HEIGHT_RATIO: f32 = 1.7;
+/// 终端字号兜底值（与默认终端字号一致）。
+pub const TERMINAL_FONT_SIZE_DEFAULT: f32 = 12.0;
+
+/// 由终端字号推出 `(字符宽度, 行高)`；非法字号回退默认值。
+pub fn terminal_metrics(font_size: f32) -> (f32, f32) {
+    let size = if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        TERMINAL_FONT_SIZE_DEFAULT
+    };
+    (
+        size * MONO_CHAR_WIDTH_RATIO,
+        size * TERMINAL_LINE_HEIGHT_RATIO,
+    )
+}
+
+/// 由可视区外框（含 [`TERMINAL_PADDING`]）与显式字符宽度 / 行高推出终端行列数。
+pub fn terminal_grid_with_metrics(
+    outer_width: f32,
+    outer_height: f32,
+    char_width: f32,
+    line_height: f32,
+) -> (u16, u16) {
+    let text_width = (outer_width - TERMINAL_PADDING * 2.).max(0.);
+    let text_height = (outer_height - TERMINAL_PADDING * 2.).max(0.);
+    let char_width = if char_width.is_finite() && char_width > 0.0 {
+        char_width
+    } else {
+        MONO_CHAR_WIDTH
+    };
+    let line_height = if line_height.is_finite() && line_height > 0.0 {
+        line_height
+    } else {
+        WIDGET_LINE_HEIGHT
+    };
+    let columns = (text_width / char_width)
+        .floor()
+        .clamp(f32::from(MIN_COLUMNS), f32::from(MAX_COLUMNS)) as u16;
+    let rows = (text_height / line_height)
+        .floor()
+        .clamp(f32::from(MIN_ROWS), f32::from(MAX_ROWS)) as u16;
+    (columns, rows)
+}
+
+/// 由可视区外框与终端字号推出终端行列数。
+pub fn terminal_grid_for(outer_width: f32, outer_height: f32, font_size: f32) -> (u16, u16) {
+    let (char_width, line_height) = terminal_metrics(font_size);
+    terminal_grid_with_metrics(outer_width, outer_height, char_width, line_height)
+}
 
 /// 由可视区外框（含 [`TERMINAL_PADDING`]）推出终端行列数。
 ///
 /// 量到的是**含内边距**的外框：左右 / 上下各 4px 都不属于文字区域，不扣掉
 /// 就会多算一列 / 一行，最右侧字符与最末一行被 `overflow_hidden` 截掉。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn terminal_grid(outer_width: f32, outer_height: f32) -> (u16, u16) {
-    let text_width = (outer_width - TERMINAL_PADDING * 2.).max(0.);
-    let text_height = (outer_height - TERMINAL_PADDING * 2.).max(0.);
-    let columns = (text_width / MONO_CHAR_WIDTH)
-        .floor()
-        .clamp(f32::from(MIN_COLUMNS), f32::from(MAX_COLUMNS)) as u16;
-    let rows = (text_height / WIDGET_LINE_HEIGHT)
-        .floor()
-        .clamp(f32::from(MIN_ROWS), f32::from(MAX_ROWS)) as u16;
-    (columns, rows)
+    terminal_grid_with_metrics(
+        outer_width,
+        outer_height,
+        MONO_CHAR_WIDTH,
+        WIDGET_LINE_HEIGHT,
+    )
 }
 
 /// 终端的语义色：把 `alacritty` 的 `Color` 归一化成可比较的形式。
@@ -559,23 +610,53 @@ fn control_byte(key: &str) -> Option<u8> {
 
 /// 把窗口坐标换算成 `(row, column)`；越界裁剪到网格内，拿到 `None` 表示可视区
 /// 还没测出来（首帧）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn hit_test(
     position: Point<Pixels>,
     bounds: Bounds<Pixels>,
     columns: u16,
     rows: u16,
 ) -> Option<(usize, usize)> {
+    hit_test_with_metrics(
+        position,
+        bounds,
+        columns,
+        rows,
+        MONO_CHAR_WIDTH,
+        WIDGET_LINE_HEIGHT,
+    )
+}
+
+/// 按显式字符宽度 / 行高做命中测试（终端表面按当前字号计算）。
+pub fn hit_test_with_metrics(
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    columns: u16,
+    rows: u16,
+    char_width: f32,
+    line_height: f32,
+) -> Option<(usize, usize)> {
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
     if width <= 0. || height <= 0. || columns == 0 || rows == 0 {
         return None;
     }
+    let char_width = if char_width.is_finite() && char_width > 0.0 {
+        char_width
+    } else {
+        MONO_CHAR_WIDTH
+    };
+    let line_height = if line_height.is_finite() && line_height > 0.0 {
+        line_height
+    } else {
+        WIDGET_LINE_HEIGHT
+    };
     // 文字区从内边距之后开始：窗口坐标必须同步扣掉 `TERMINAL_PADDING`，
     // 否则点击整体偏移半格（行 / 列都会多算）。
     let x = f32::from(position.x) - f32::from(bounds.origin.x) - TERMINAL_PADDING;
     let y = f32::from(position.y) - f32::from(bounds.origin.y) - TERMINAL_PADDING;
-    let column = (x / MONO_CHAR_WIDTH).floor();
-    let row = (y / WIDGET_LINE_HEIGHT).floor();
+    let column = (x / char_width).floor();
+    let row = (y / line_height).floor();
     let column = column.clamp(0., f32::from(columns.saturating_sub(1))) as usize;
     let row = row.clamp(0., f32::from(rows.saturating_sub(1))) as usize;
     Some((row, column))
@@ -768,7 +849,7 @@ pub struct TerminalSurface {
 }
 
 impl RenderOnce for TerminalSurface {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             id,
             pane,
@@ -783,13 +864,28 @@ impl RenderOnce for TerminalSurface {
             measure_fallback,
         } = self;
 
+        // 终端字体 / 字号来自外观设置（由 theme_bridge 写入全局态）；尚未应用
+        // 外观时回退到组件库主题的等宽字体与字号。
+        let terminal_typography = cx
+            .try_global::<crate::theme_bridge::TerminalTypography>()
+            .cloned();
+        let font_family = terminal_typography
+            .as_ref()
+            .map(|typography| typography.font_family.clone())
+            .unwrap_or_else(|| cx.theme().mono_font_family.clone());
+        let font_size = terminal_typography
+            .as_ref()
+            .map(|typography| typography.font_size)
+            .unwrap_or_else(|| f32::from(cx.theme().mono_font_size));
+        let (char_width, line_height) = terminal_metrics(font_size);
+
         // 1) 量尺寸 → 同步本地 VT 网格 → 通知宿主 resize（PTY / 远端）。
         //    首帧量不到时请求下一帧再量一次，零尺寸容器不会把重绘打成死循环。
         let measured = measure.bounds();
         let width = f32::from(measured.size.width);
         let height = f32::from(measured.size.height);
         if width > 0. && height > 0. {
-            let (cols, rows) = terminal_grid(width, height);
+            let (cols, rows) = terminal_grid_for(width, height, font_size);
             let current = {
                 let pane = pane.borrow();
                 (pane.columns(), pane.screen_rows())
@@ -815,8 +911,8 @@ impl RenderOnce for TerminalSurface {
         let mut grid = v_flex()
             .w_full()
             .min_h_0()
-            .font_family("monospace")
-            .text_size(px(12.));
+            .font_family(font_family)
+            .text_size(px(font_size));
         for (index, row) in snapshot.iter().enumerate() {
             let columns_selected = selection_columns(selection, index, usize::from(cols));
             let cursor_column = if focused {
@@ -827,7 +923,7 @@ impl RenderOnce for TerminalSurface {
                 None
             };
             let runs = build_runs(row, columns_selected, cursor_column, cursor_visible);
-            let mut line = h_flex().w_full().h(px(WIDGET_LINE_HEIGHT)).items_center();
+            let mut line = h_flex().w_full().h(px(line_height)).items_center();
             for run in runs {
                 // 光标块用主色；选区用「选中色」（主色铺一层低透明度）；
                 // 其余格子按 VT 颜色解析。
@@ -872,9 +968,14 @@ impl RenderOnce for TerminalSurface {
                 .try_borrow()
                 .map(|pane| (pane.columns(), pane.screen_rows()))
                 .unwrap_or((0, 0));
-            if let Some((row, column)) =
-                hit_test(event.position, measure_down.bounds(), columns, rows)
-            {
+            if let Some((row, column)) = hit_test_with_metrics(
+                event.position,
+                measure_down.bounds(),
+                columns,
+                rows,
+                char_width,
+                line_height,
+            ) {
                 (start)(row, column, window, cx);
             }
             window.refresh();
@@ -890,9 +991,14 @@ impl RenderOnce for TerminalSurface {
                 .try_borrow()
                 .map(|pane| (pane.columns(), pane.screen_rows()))
                 .unwrap_or((0, 0));
-            if let Some((row, column)) =
-                hit_test(event.position, measure_move.bounds(), columns, rows)
-            {
+            if let Some((row, column)) = hit_test_with_metrics(
+                event.position,
+                measure_move.bounds(),
+                columns,
+                rows,
+                char_width,
+                line_height,
+            ) {
                 (extend)(row, column, window, cx);
                 window.refresh();
             }
@@ -906,9 +1012,7 @@ impl RenderOnce for TerminalSurface {
         let on_wheel = move |event: &ScrollEvent, window: &mut Window, cx: &mut App| {
             let lines = match event.delta {
                 ScrollDelta::Lines(point) => point.y.round() as i32,
-                ScrollDelta::Pixels(point) => {
-                    (f32::from(point.y) / WIDGET_LINE_HEIGHT).round() as i32
-                }
+                ScrollDelta::Pixels(point) => (f32::from(point.y) / line_height).round() as i32,
             };
             if lines == 0 {
                 return;
@@ -973,5 +1077,79 @@ impl RenderOnce for TerminalSurface {
             scroll = scroll.max_h(px(max_height.unwrap_or(TERMINAL_MAX_HEIGHT)));
         }
         scroll.child(grid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        hit_test_with_metrics, terminal_grid_for, terminal_grid_with_metrics, terminal_metrics,
+        TERMINAL_FONT_SIZE_DEFAULT, TERMINAL_PADDING,
+    };
+    use gpui_kit::{point, px, size, Bounds};
+
+    #[test]
+    fn terminal_metrics_scale_with_font_size_and_fall_back() {
+        let (char_width, line_height) = terminal_metrics(12.0);
+        assert!((char_width - 7.2).abs() < 1e-4);
+        assert!((line_height - 20.4).abs() < 1e-4);
+        let (big_char, big_line) = terminal_metrics(20.0);
+        assert!(big_char > char_width);
+        assert!(big_line > line_height);
+        assert_eq!(
+            terminal_metrics(0.0),
+            terminal_metrics(TERMINAL_FONT_SIZE_DEFAULT)
+        );
+        assert_eq!(
+            terminal_metrics(f32::NAN),
+            terminal_metrics(TERMINAL_FONT_SIZE_DEFAULT)
+        );
+    }
+
+    #[test]
+    fn terminal_grid_for_uses_the_font_size_metrics() {
+        let (char_width, line_height) = terminal_metrics(12.0);
+        let (columns, rows) = terminal_grid_for(
+            char_width * 80. + TERMINAL_PADDING * 2.,
+            line_height * 24. + TERMINAL_PADDING * 2.,
+            12.0,
+        );
+        assert_eq!((columns, rows), (80, 24));
+        // 字号变大后同样的外框只能容纳更少的行列。
+        let (big_columns, big_rows) = terminal_grid_for(
+            char_width * 80. + TERMINAL_PADDING * 2.,
+            line_height * 24. + TERMINAL_PADDING * 2.,
+            20.0,
+        );
+        assert!(big_columns < 80);
+        assert!(big_rows < 24);
+        // 非法字号回退默认值，不 panic。
+        let (default_char, default_line) = terminal_metrics(TERMINAL_FONT_SIZE_DEFAULT);
+        assert_eq!(
+            terminal_grid_for(100.0, 100.0, f32::NAN),
+            terminal_grid_with_metrics(100.0, 100.0, default_char, default_line)
+        );
+    }
+
+    #[test]
+    fn hit_test_with_metrics_maps_window_coordinates_to_cells() {
+        let (char_width, line_height) = terminal_metrics(12.0);
+        let bounds = Bounds {
+            origin: point(px(10.), px(20.)),
+            size: size(px(400.), px(300.)),
+        };
+        let position = point(
+            px(10. + TERMINAL_PADDING + char_width * 3. + 1.),
+            px(20. + TERMINAL_PADDING + line_height * 2. + 1.),
+        );
+        assert_eq!(
+            hit_test_with_metrics(position, bounds, 40, 10, char_width, line_height),
+            Some((2, 3))
+        );
+        let outside = point(px(-100.), px(-100.));
+        assert_eq!(
+            hit_test_with_metrics(outside, bounds, 40, 10, char_width, line_height),
+            Some((0, 0))
+        );
     }
 }

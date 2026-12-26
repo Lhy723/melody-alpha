@@ -4,7 +4,7 @@
 //!
 //! - [`theme_colors`]：把外观设置解析成一组语义颜色快照（纯函数，不读 GPUI
 //!   全局态），全部预设 × 明暗 × 毛玻璃组合的唯一真源；
-//! - [`apply_component_theme`]：把快照写进组件库主题并切换颜色模式 / 字体，
+//! - [`apply_component_theme`]：把快照写进组件库主题并切换颜色模式 / 排版，
 //!   供外观设置页的字段 setter 使用（毛玻璃材质由
 //!   [`apply_window_backdrop`] 在拿到 `Window` 时单独同步）；
 //! - [`ShellPalette`]：三段式布局要用的具体颜色快照，同样由 [`theme_colors`]
@@ -42,6 +42,176 @@ pub const MACOS_SYSTEM_UI_FONT: &str = ".SystemUIFont";
 pub const WINDOWS_SYSTEM_UI_FONT: &str = "Microsoft YaHei UI";
 /// 其余平台（Linux / BSD）的字体回退名。
 pub const FALLBACK_SYSTEM_UI_FONT: &str = "Sans";
+
+/// macOS 的系统等宽字体（与 gpui-component 默认一致）。
+pub const MACOS_SYSTEM_MONO_FONT: &str = "Menlo";
+/// Windows 的系统等宽字体（与 gpui-component 默认一致）。
+pub const WINDOWS_SYSTEM_MONO_FONT: &str = "Consolas";
+/// 其余平台（Linux / BSD）的等宽字体回退名。
+pub const FALLBACK_SYSTEM_MONO_FONT: &str = "DejaVu Sans Mono";
+
+/// Kettu 排版 token：界面行高。
+pub const UI_LINE_HEIGHT: f32 = 1.4;
+/// Kettu 排版 token：回复正文行高。
+pub const PROSE_LINE_HEIGHT: f32 = 1.65;
+/// Kettu 排版 token：用户消息行高。
+pub const PROSE_USER_LINE_HEIGHT: f32 = 1.55;
+/// Kettu 排版 token：代码行高。
+pub const CODE_LINE_HEIGHT: f32 = 1.7;
+/// Kettu 排版 token：小号文字字号。
+pub const SMALL_FONT_SIZE: f32 = 12.0;
+/// Kettu 排版 token：说明文字字号。
+pub const CAPTION_FONT_SIZE: f32 = 11.0;
+/// Kettu 排版 token：标题字号。
+pub const HEADING_FONT_SIZE: f32 = 16.5;
+/// Kettu 排版 token：副标题字号。
+pub const SUBHEADING_FONT_SIZE: f32 = 15.0;
+/// Kettu 排版 token：页面标题字号。
+pub const TITLE_FONT_SIZE: f32 = 22.0;
+/// Kettu 排版 token：问候语字号下限。
+pub const GREETING_FONT_SIZE_MIN: f32 = 28.0;
+/// Kettu 排版 token：问候语字号上限。
+pub const GREETING_FONT_SIZE_MAX: f32 = 36.0;
+/// Kettu 排版 token：常规字重。
+pub const WEIGHT_NORMAL: f32 = 400.0;
+/// Kettu 排版 token：中等字重。
+pub const WEIGHT_MEDIUM: f32 = 500.0;
+/// Kettu 排版 token：半粗字重。
+pub const WEIGHT_SEMIBOLD: f32 = 600.0;
+/// Kettu 排版 token：粗体字重。
+pub const WEIGHT_BOLD: f32 = 700.0;
+
+/// 一次外观解析后的排版快照。
+///
+/// 字体族已经按平台解析成 GPUI 可用的字族名；字号已钳制到合法区间。
+/// 行高 / 字重等常量与 Kettu 的 `theme.css` 保持一致，供视图直接引用。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Typography {
+    /// 界面字体（GPUI 字族名）。
+    pub ui_font_family: SharedString,
+    /// 回复正文字体。
+    pub prose_font_family: SharedString,
+    /// 代码字体。
+    pub code_font_family: SharedString,
+    /// 终端字体。
+    pub terminal_font_family: SharedString,
+    /// 界面字号。
+    pub ui_size: f32,
+    /// 回复正文字号。
+    pub prose_size: f32,
+    /// 会话正文（thread prose）字号 = `prose_size - 1`。
+    pub thread_prose_size: f32,
+    /// 代码字号。
+    pub code_size: f32,
+    /// 终端字号。
+    pub terminal_size: f32,
+    /// 界面行高。
+    pub ui_line_height: f32,
+    /// 回复正文行高。
+    pub prose_line_height: f32,
+    /// 用户消息行高。
+    pub prose_user_line_height: f32,
+    /// 代码行高。
+    pub code_line_height: f32,
+    /// 小号文字字号。
+    pub small_size: f32,
+    /// 说明文字字号。
+    pub caption_size: f32,
+    /// 标题字号。
+    pub heading_size: f32,
+    /// 副标题字号。
+    pub subheading_size: f32,
+    /// 页面标题字号。
+    pub title_size: f32,
+    /// 问候语字号下限。
+    pub greeting_size_min: f32,
+    /// 问候语字号上限。
+    pub greeting_size_max: f32,
+    /// 常规字重。
+    pub weight_normal: f32,
+    /// 中等字重。
+    pub weight_medium: f32,
+    /// 半粗字重。
+    pub weight_semibold: f32,
+    /// 粗体字重。
+    pub weight_bold: f32,
+}
+
+impl Typography {
+    /// 终端表面使用的字体快照。
+    pub fn terminal(&self) -> TerminalTypography {
+        TerminalTypography {
+            font_family: self.terminal_font_family.clone(),
+            font_size: self.terminal_size,
+        }
+    }
+}
+
+/// 终端表面使用的字体快照，由 [`apply_component_theme`] 写入 GPUI 全局态。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalTypography {
+    /// 终端字体（GPUI 字族名）。
+    pub font_family: SharedString,
+    /// 终端字号（逻辑像素）。
+    pub font_size: f32,
+}
+
+impl Global for TerminalTypography {}
+
+/// 把外观设置解析成排版快照。
+///
+/// 字体继承规则：界面字体为空时回退旧版 `font_family`；回复为空时继承界面；
+/// 代码为空时回退系统等宽字体；终端为空时继承代码字体。
+pub(crate) fn typography(appearance: &AppearanceSettings) -> Typography {
+    let settings = appearance.typography.sanitized();
+    let ui_font_family = if settings.ui_font_family.is_empty() {
+        resolve_font_family(&appearance.font_family)
+    } else {
+        resolve_font_family(&settings.ui_font_family)
+    };
+    let prose_font_family = if settings.prose_font_family.is_empty() {
+        ui_font_family.clone()
+    } else {
+        resolve_font_family(&settings.prose_font_family)
+    };
+    let code_font_family = if settings.code_font_family.is_empty() {
+        resolve_mono_font_family(SYSTEM_FONT_ID)
+    } else {
+        resolve_mono_font_family(&settings.code_font_family)
+    };
+    let terminal_font_family = if settings.terminal_font_family.is_empty() {
+        code_font_family.clone()
+    } else {
+        resolve_mono_font_family(&settings.terminal_font_family)
+    };
+
+    Typography {
+        ui_font_family,
+        prose_font_family,
+        code_font_family,
+        terminal_font_family,
+        ui_size: settings.ui_size,
+        prose_size: settings.prose_size,
+        thread_prose_size: (settings.prose_size - 1.0).max(1.0),
+        code_size: settings.code_size,
+        terminal_size: settings.terminal_size,
+        ui_line_height: UI_LINE_HEIGHT,
+        prose_line_height: PROSE_LINE_HEIGHT,
+        prose_user_line_height: PROSE_USER_LINE_HEIGHT,
+        code_line_height: CODE_LINE_HEIGHT,
+        small_size: SMALL_FONT_SIZE,
+        caption_size: CAPTION_FONT_SIZE,
+        heading_size: HEADING_FONT_SIZE,
+        subheading_size: SUBHEADING_FONT_SIZE,
+        title_size: TITLE_FONT_SIZE,
+        greeting_size_min: GREETING_FONT_SIZE_MIN,
+        greeting_size_max: GREETING_FONT_SIZE_MAX,
+        weight_normal: WEIGHT_NORMAL,
+        weight_medium: WEIGHT_MEDIUM,
+        weight_semibold: WEIGHT_SEMIBOLD,
+        weight_bold: WEIGHT_BOLD,
+    }
+}
 
 /// 窗口底层材质。
 ///
@@ -237,11 +407,15 @@ pub fn apply_component_theme(appearance: &AppearanceSettings, cx: &mut App) {
     ComponentTheme::change(mode, None, cx);
 
     let colors = theme_colors(appearance, dark);
-    let font_family = resolve_font_family(&appearance.font_family);
+    let typography = typography(appearance);
+    cx.set_global(typography.terminal());
 
     ComponentTheme::update(cx, |theme| {
         colors.apply_to(theme);
-        theme.font_family = font_family;
+        theme.font_family = typography.ui_font_family.clone();
+        theme.font_size = px(typography.ui_size);
+        theme.mono_font_family = typography.code_font_family.clone();
+        theme.mono_font_size = px(typography.code_size);
     });
 
     tracing::debug!(
@@ -249,14 +423,17 @@ pub fn apply_component_theme(appearance: &AppearanceSettings, cx: &mut App) {
         preset = appearance.preset,
         accent = %appearance.accent_hex,
         sidebar_opacity = %clamp_sidebar_opacity(appearance.sidebar_opacity),
+        ui_size = typography.ui_size,
+        code_size = typography.code_size,
         "已应用外观设置到组件库主题"
     );
 }
 
-/// 启动阶段（尚无窗口）只应用颜色模式，避免主题初始化时读取不到窗口外观。
+/// 启动阶段（尚无窗口）只应用颜色模式与排版快照，避免主题初始化时读取不到窗口外观。
 pub fn apply_theme(cx: &mut App, appearance: &AppearanceSettings) {
     let mode = resolve_component_mode(appearance.mode, cx);
     ComponentTheme::change(mode, None, cx);
+    cx.set_global(typography(appearance).terminal());
     tracing::debug!(?mode, "已应用主题颜色模式");
 }
 
@@ -349,6 +526,28 @@ pub fn resolve_font_family_for_platform(font_family: &str, os: &str) -> SharedSt
         "macos" => MACOS_SYSTEM_UI_FONT.into(),
         "windows" => WINDOWS_SYSTEM_UI_FONT.into(),
         _ => FALLBACK_SYSTEM_UI_FONT.into(),
+    }
+}
+
+/// 等宽字体标识到 GPUI 家族名的映射（按目标平台解析系统等宽字体）。
+pub fn resolve_mono_font_family(font_family: &str) -> SharedString {
+    resolve_mono_font_family_for_platform(font_family, std::env::consts::OS)
+}
+
+/// 等宽字体标识到 GPUI 家族名的映射，平台由调用方显式传入。
+///
+/// 与 [`resolve_font_family_for_platform`] 同构：`system` 与空串落到各平台
+/// 的系统等宽字体，显式字族原样透传。
+pub fn resolve_mono_font_family_for_platform(font_family: &str, os: &str) -> SharedString {
+    let trimmed = font_family.trim();
+    if !trimmed.is_empty() && trimmed != SYSTEM_FONT_ID {
+        return trimmed.to_string().into();
+    }
+
+    match os {
+        "macos" => MACOS_SYSTEM_MONO_FONT.into(),
+        "windows" => WINDOWS_SYSTEM_MONO_FONT.into(),
+        _ => FALLBACK_SYSTEM_MONO_FONT.into(),
     }
 }
 
@@ -563,14 +762,16 @@ mod tests {
 
     use super::{
         backdrop_appearance, color_to_hex, component_mode_for, parse_hex, preview_palette,
-        rail_alpha, resolve_font_family, resolve_font_family_for_platform, theme_colors,
-        ShellPalette, ThemeColors, RAIL_HAIRLINE_MIX,
+        rail_alpha, resolve_font_family, resolve_font_family_for_platform,
+        resolve_mono_font_family_for_platform, theme_colors, typography, ShellPalette, ThemeColors,
+        RAIL_HAIRLINE_MIX,
     };
     use gpui_kit::{hsla, Hsla, Rgba, WindowAppearance, WindowBackgroundAppearance};
     use melody_core::{
-        appearance::clamp_sidebar_opacity, default_preset, preset_by_id, AppearanceSettings,
-        ConfigStore, ThemeMode, SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX, SIDEBAR_OPACITY_MIN,
-        SYSTEM_FONT_ID, THEME_PRESETS,
+        appearance::{clamp_sidebar_opacity, TypographySettings},
+        default_preset, preset_by_id, AppearanceSettings, ConfigStore, ThemeMode,
+        SIDEBAR_OPACITY_DEFAULT, SIDEBAR_OPACITY_MAX, SIDEBAR_OPACITY_MIN, SYSTEM_FONT_ID,
+        THEME_PRESETS,
     };
 
     /// 正文的最低可读对比度（WCAG AAA 正文）。
@@ -820,6 +1021,150 @@ mod tests {
                 "Segoe UI"
             );
         }
+    }
+
+    #[test]
+    fn mono_font_family_follows_each_platform() {
+        assert_eq!(
+            resolve_mono_font_family_for_platform(SYSTEM_FONT_ID, "macos").as_ref(),
+            "Menlo"
+        );
+        assert_eq!(
+            resolve_mono_font_family_for_platform(SYSTEM_FONT_ID, "windows").as_ref(),
+            "Consolas"
+        );
+        assert_eq!(
+            resolve_mono_font_family_for_platform(SYSTEM_FONT_ID, "linux").as_ref(),
+            "DejaVu Sans Mono"
+        );
+        for blank in ["", "   ", "\t"] {
+            assert_eq!(
+                resolve_mono_font_family_for_platform(blank, "windows").as_ref(),
+                "Consolas"
+            );
+        }
+        for os in ["macos", "windows", "linux"] {
+            for font in ["JetBrains Mono", "Menlo", "Consolas"] {
+                assert_eq!(
+                    resolve_mono_font_family_for_platform(font, os).as_ref(),
+                    font
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typography_defaults_resolve_to_system_fonts_and_kettu_tokens() {
+        let appearance = AppearanceSettings::default();
+        let resolved = typography(&appearance);
+
+        assert_eq!(resolved.ui_font_family, resolve_font_family(SYSTEM_FONT_ID));
+        assert_eq!(
+            resolved.prose_font_family, resolved.ui_font_family,
+            "回复字体为空时继承界面字体"
+        );
+        assert_eq!(
+            resolved.code_font_family,
+            resolve_mono_font_family_for_platform(SYSTEM_FONT_ID, std::env::consts::OS),
+            "代码字体为空时回退系统等宽字体"
+        );
+        assert_eq!(
+            resolved.terminal_font_family, resolved.code_font_family,
+            "终端字体为空时继承代码字体"
+        );
+
+        assert!((resolved.ui_size - 13.0).abs() < f32::EPSILON);
+        assert!((resolved.prose_size - 15.0).abs() < f32::EPSILON);
+        assert!((resolved.thread_prose_size - 14.0).abs() < f32::EPSILON);
+        assert!((resolved.code_size - 12.0).abs() < f32::EPSILON);
+        assert!((resolved.terminal_size - 12.0).abs() < f32::EPSILON);
+
+        assert!((resolved.ui_line_height - 1.4).abs() < f32::EPSILON);
+        assert!((resolved.prose_line_height - 1.65).abs() < f32::EPSILON);
+        assert!((resolved.prose_user_line_height - 1.55).abs() < f32::EPSILON);
+        assert!((resolved.code_line_height - 1.7).abs() < f32::EPSILON);
+        assert!((resolved.small_size - 12.0).abs() < f32::EPSILON);
+        assert!((resolved.caption_size - 11.0).abs() < f32::EPSILON);
+        assert!((resolved.heading_size - 16.5).abs() < f32::EPSILON);
+        assert!((resolved.subheading_size - 15.0).abs() < f32::EPSILON);
+        assert!((resolved.title_size - 22.0).abs() < f32::EPSILON);
+        assert!((resolved.greeting_size_min - 28.0).abs() < f32::EPSILON);
+        assert!((resolved.greeting_size_max - 36.0).abs() < f32::EPSILON);
+        assert!((resolved.weight_normal - 400.0).abs() < f32::EPSILON);
+        assert!((resolved.weight_medium - 500.0).abs() < f32::EPSILON);
+        assert!((resolved.weight_semibold - 600.0).abs() < f32::EPSILON);
+        assert!((resolved.weight_bold - 700.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn typography_respects_legacy_fallback_and_explicit_overrides() {
+        // 旧配置只写 font_family：界面 / 回复跟随它，代码 / 终端仍走系统等宽。
+        let legacy = AppearanceSettings {
+            font_family: "Menlo".to_string(),
+            ..AppearanceSettings::default()
+        };
+        let resolved = typography(&legacy);
+        assert_eq!(resolved.ui_font_family.as_ref(), "Menlo");
+        assert_eq!(resolved.prose_font_family.as_ref(), "Menlo");
+        assert_eq!(
+            resolved.code_font_family,
+            resolve_mono_font_family_for_platform(SYSTEM_FONT_ID, std::env::consts::OS)
+        );
+        assert_eq!(resolved.terminal_font_family, resolved.code_font_family);
+
+        // 新配置逐项覆盖：界面 / 回复 / 代码 / 终端各自生效。
+        let explicit = AppearanceSettings {
+            typography: TypographySettings {
+                ui_font_family: "Inter".to_string(),
+                prose_font_family: "SF Pro".to_string(),
+                code_font_family: "JetBrains Mono".to_string(),
+                terminal_font_family: "Consolas".to_string(),
+                ui_size: 14.0,
+                prose_size: 18.0,
+                code_size: 13.0,
+                terminal_size: 15.0,
+            },
+            ..AppearanceSettings::default()
+        };
+        let resolved = typography(&explicit);
+        assert_eq!(resolved.ui_font_family.as_ref(), "Inter");
+        assert_eq!(resolved.prose_font_family.as_ref(), "SF Pro");
+        assert_eq!(resolved.code_font_family.as_ref(), "JetBrains Mono");
+        assert_eq!(resolved.terminal_font_family.as_ref(), "Consolas");
+        assert!((resolved.ui_size - 14.0).abs() < f32::EPSILON);
+        assert!((resolved.prose_size - 18.0).abs() < f32::EPSILON);
+        assert!((resolved.thread_prose_size - 17.0).abs() < f32::EPSILON);
+        assert!((resolved.code_size - 13.0).abs() < f32::EPSILON);
+        assert!((resolved.terminal_size - 15.0).abs() < f32::EPSILON);
+
+        // 终端留空时继承代码字体；代码留空时回退系统等宽。
+        let inherit = AppearanceSettings {
+            typography: TypographySettings {
+                code_font_family: "JetBrains Mono".to_string(),
+                ..TypographySettings::default()
+            },
+            ..AppearanceSettings::default()
+        };
+        let resolved = typography(&inherit);
+        assert_eq!(resolved.code_font_family.as_ref(), "JetBrains Mono");
+        assert_eq!(resolved.terminal_font_family.as_ref(), "JetBrains Mono");
+
+        // 未 sanitize 的越界字号在解析快照里也会被钳制。
+        let dirty = AppearanceSettings {
+            typography: TypographySettings {
+                ui_size: 99.0,
+                prose_size: 1.0,
+                code_size: f32::NAN,
+                terminal_size: 99.0,
+                ..TypographySettings::default()
+            },
+            ..AppearanceSettings::default()
+        };
+        let resolved = typography(&dirty);
+        assert!((resolved.ui_size - 18.0).abs() < f32::EPSILON);
+        assert!((resolved.prose_size - 12.0).abs() < f32::EPSILON);
+        assert!((resolved.code_size - 12.0).abs() < f32::EPSILON);
+        assert!((resolved.terminal_size - 20.0).abs() < f32::EPSILON);
     }
 
     #[test]
