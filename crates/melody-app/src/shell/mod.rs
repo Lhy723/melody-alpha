@@ -34,7 +34,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Enter, Input, InputEvent, InputState, TextareaState},
-    v_flex, ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Icon, Selectable as _, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -70,8 +70,17 @@ use crate::shortcuts::{
     OpenWorkbench, SaveWorkbenchFile, ToggleSidebar, ToggleThemeMode, ToggleWorkbenchContextPanel,
     ToggleWorkbenchSplit, ToggleWorkbenchTerminal,
 };
-use crate::theme_bridge::ShellPalette;
+use crate::theme_bridge::{
+    ShellPalette, HEADING_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_SEMIBOLD,
+};
 use melody_plugin_api::{UiEvent, ViewNode};
+
+/// Kettu 浮层行字号（`--text-row`）。
+const OVERLAY_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 浮层行高（`--text-row--line-height`）。
+const OVERLAY_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 提示行高（`--text-hint--line-height`）。
+const HINT_LINE_HEIGHT: f32 = 18.0;
 
 use artifacts_preview::ArtifactPreview;
 use icon_rail::IconRail;
@@ -1514,10 +1523,17 @@ impl ShellView {
                 let rename = action_handler(SidebarAction::OpenRenameBotGroup(group_id.clone()));
                 let delete = action_handler(SidebarAction::DeleteBotGroup(group_id.clone()));
                 panel()
-                    .child(div().text_sm().font_semibold().child(group.name.clone()))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(OVERLAY_ROW_FONT_SIZE))
+                            .line_height(px(OVERLAY_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                            .child(group.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(HINT_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child(format!("{count} 个 Bot")),
                     )
@@ -1549,15 +1565,17 @@ impl ShellView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
-                            .font_semibold()
+                            .text_size(px(OVERLAY_ROW_FONT_SIZE))
+                            .line_height(px(OVERLAY_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .child(format!("移动「{bot}」")),
                     ),
                 );
                 if nav.bot_groups.is_empty() {
                     panel = panel.child(
                         div()
-                            .text_xs()
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(HINT_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child("还没有分组，先新建一个。"),
                     );
@@ -1661,18 +1679,31 @@ impl ShellView {
             // 面板内部点击不关闭遮罩；只阻断冒泡，不影响输入框与按钮。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(Self::on_bot_group_enter))
-            .child(div().text_sm().font_semibold().child(title));
+            .child(
+                div()
+                    .text_size(px(OVERLAY_ROW_FONT_SIZE))
+                    .line_height(px(OVERLAY_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child(title),
+            );
         if let Some(hint) = hint {
             panel = panel.child(
                 div()
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
                     .text_color(theme.muted_foreground)
                     .child(hint),
             );
         }
         panel = panel.child(Input::new(&self.bot_group_input).small().cleanable(false));
         if let Some(error) = self.bot_group_error.clone() {
-            panel = panel.child(div().text_xs().text_color(theme.danger).child(error));
+            panel = panel.child(
+                div()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
+                    .text_color(theme.danger)
+                    .child(error),
+            );
         }
         panel
             .child(
@@ -1998,13 +2029,16 @@ impl ShellView {
             .gap(px(6.))
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(px(HEADING_FONT_SIZE))
+                    .line_height(px(HEADING_FONT_SIZE * UI_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                     .text_color(theme.foreground)
                     .child(format!("插件 `{plugin_id}` 当前不可用")),
             )
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(OVERLAY_ROW_FONT_SIZE))
+                    .line_height(relative(UI_LINE_HEIGHT))
                     .text_color(theme.muted_foreground)
                     .child("在「插件中心」中启用或重新加载后即可使用"),
             )

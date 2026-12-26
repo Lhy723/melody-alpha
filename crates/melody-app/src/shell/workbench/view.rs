@@ -29,7 +29,6 @@ use gpui_kit::component::{
     popover::Popover,
     scroll::ScrollableElement as _,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
-    StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -74,7 +73,10 @@ use crate::terminal_surface::{
     TerminalHooks, TerminalInputHook, TerminalPane, TerminalSelection, TerminalSelectionEndHook,
     TerminalSurface,
 };
-use crate::theme_bridge::Typography;
+use crate::theme_bridge::{
+    Typography, CAPTION_FONT_SIZE, SMALL_FONT_SIZE, SUBHEADING_FONT_SIZE, WEIGHT_MEDIUM,
+    WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+};
 
 #[path = "approval.rs"]
 mod approval;
@@ -141,6 +143,16 @@ const ROW_EXIT_COLLAPSE: Duration = Duration::from_millis(180);
 const ROW_EXIT_TOTAL: Duration = Duration::from_millis(330);
 /// 会话行高（px），退出收高与入场落位都按它计算。
 const SESSION_ROW_HEIGHT: f32 = 28.0;
+/// Kettu 界面字号（`--ui-size` / `--text-row`）。
+const UI_FONT_SIZE: f32 = 13.0;
+/// Kettu 行高（`--text-row--line-height`）。
+const UI_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 提示行高（`--text-hint--line-height`）。
+const HINT_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 小号行高（`--text-small--line-height`）。
+const SMALL_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 说明行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 /// 给布局探针挂上 `debug_selector`（仅测试构建记录边界）。
 ///
@@ -5948,7 +5960,9 @@ impl WorkbenchView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(px(UI_FONT_SIZE))
+                    .line_height(px(UI_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .child(name),
             )
             .child(
@@ -6070,7 +6084,13 @@ impl WorkbenchView {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.))
+                .text_size(px(UI_FONT_SIZE))
+                .line_height(px(UI_ROW_LINE_HEIGHT))
+                .font_weight(FontWeight(if selected {
+                    WEIGHT_MEDIUM
+                } else {
+                    WEIGHT_NORMAL
+                }))
                 .child(session.title.clone())
                 .into_any_element()
         };
@@ -6301,13 +6321,15 @@ impl WorkbenchView {
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_semibold()
+                        .text_size(px(UI_FONT_SIZE))
+                        .line_height(px(UI_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                         .child("还没有工作区"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(HINT_LINE_HEIGHT))
                         .text_color(muted)
                         .text_center()
                         .child("添加一个本地仓库，开始你的第一个会话。"),
@@ -6351,7 +6373,14 @@ impl WorkbenchView {
             .px(px(8.))
             .pt(px(6.))
             .pb(px(4.))
-            .child(div().text_size(px(11.)).text_color(muted).child("会话"))
+            .child(
+                div()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                    .text_color(muted)
+                    .child("会话"),
+            )
             .child(import_button);
 
         let archived_section = self.render_archived_section(weak, cx);
@@ -6414,13 +6443,15 @@ impl WorkbenchView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.))
+                        .text_size(px(UI_FONT_SIZE))
+                        .line_height(px(UI_ROW_LINE_HEIGHT))
                         .child("已归档"),
                 )
                 .child(probe_dynamic(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(muted)
                         .child(count.to_string()),
                     || "wb-archived-count".to_string(),
@@ -6448,7 +6479,8 @@ impl WorkbenchView {
                     div()
                         .px_2()
                         .py_1()
-                        .text_size(px(11.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(HINT_LINE_HEIGHT))
                         .text_color(muted)
                         .child("还没有已归档的会话"),
                 );
@@ -6503,7 +6535,8 @@ impl WorkbenchView {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(12.))
+                                        .text_size(px(UI_FONT_SIZE))
+                                        .line_height(px(UI_ROW_LINE_HEIGHT))
                                         .text_color(muted)
                                         .child(entry.session.title.clone()),
                                 )
@@ -6512,7 +6545,8 @@ impl WorkbenchView {
                                         .flex_shrink_0()
                                         .max_w(px(72.))
                                         .truncate()
-                                        .text_size(px(11.))
+                                        .text_size(px(SMALL_FONT_SIZE))
+                                        .line_height(px(SMALL_LINE_HEIGHT))
                                         .text_color(muted.alpha(0.7))
                                         .child(entry.workspace_name.clone()),
                                 )
@@ -7052,7 +7086,13 @@ impl WorkbenchView {
                         .py(px(8.))
                         .border_b_1()
                         .border_color(border.alpha(0.3))
-                        .child(div().text_xs().text_color(muted).child("当前 Harness"))
+                        .child(
+                            div()
+                                .text_size(px(SMALL_FONT_SIZE))
+                                .line_height(px(HINT_LINE_HEIGHT))
+                                .text_color(muted)
+                                .child("当前 Harness"),
+                        )
                         .child(div().flex_1())
                         .child(selector),
                 )
@@ -12532,7 +12572,8 @@ impl WorkbenchView {
                     .py(px(2.))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(SMALL_LINE_HEIGHT))
                             .text_color(subtitle)
                             .child(format!("@{}", file.relative)),
                     )
@@ -12566,7 +12607,8 @@ impl WorkbenchView {
                     .child(Icon::new(gpui_kit::assets::IconName::Image).size_2())
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(SMALL_LINE_HEIGHT))
                             .text_color(subtitle)
                             .child(image.name.clone()),
                     )
@@ -12918,12 +12960,19 @@ pub(super) fn centered_empty(
         .justify_center()
         .gap_3()
         .px_6()
-        .child(div().text_size(px(15.)).font_semibold().child(title))
+        .child(
+            div()
+                .text_size(px(SUBHEADING_FONT_SIZE))
+                .line_height(px(UI_ROW_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                .child(title),
+        )
         .child(
             div()
                 .max_w(px(360.))
                 .text_center()
-                .text_size(px(12.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(HINT_LINE_HEIGHT))
                 .text_color(muted)
                 .child(description),
         );

@@ -20,7 +20,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Escape, Input, InputEvent, InputState},
     notification::{Notification, NotificationType},
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -33,7 +33,20 @@ use crate::plugins::renderer::{
     palette_from_app, render_markdown_readonly_highlighted, MarkdownFindHighlight,
     MarkdownHighlightStyle,
 };
-use crate::theme_bridge::ShellPalette;
+use crate::theme_bridge::{
+    ShellPalette, CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, SMALL_FONT_SIZE, WEIGHT_SEMIBOLD,
+};
+
+/// Kettu 预览工具栏字号（`--text-small`）。
+const PREVIEW_TOOLBAR_FONT_SIZE: f32 = SMALL_FONT_SIZE;
+/// Kettu 预览工具栏行高（`--text-hint--line-height`）。
+const PREVIEW_TOOLBAR_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 预览正文行高（`--text-row--line-height`）。
+const PREVIEW_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 说明行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 代码行高（12px × 1.7）。
+const CODE_ROW_HEIGHT: f32 = SMALL_FONT_SIZE * CODE_LINE_HEIGHT;
 
 use super::pages::format_bytes;
 
@@ -1865,7 +1878,8 @@ fn render_text_preview(
         div()
             .flex_1()
             .min_w_0()
-            .text_xs()
+            .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+            .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
             .text_color(palette.muted_text)
             .child(meta),
     );
@@ -1922,7 +1936,8 @@ fn render_text_preview(
         body = body.child(
             div()
                 .w_full()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(format!(
                     "文件较大，仅显示前 {}（共 {}）。",
@@ -1935,7 +1950,8 @@ fn render_text_preview(
         return body
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(13.))
+                    .line_height(px(PREVIEW_ROW_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child("（空文件）"),
             )
@@ -2086,7 +2102,8 @@ fn render_find_bar(
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
                 .text_color(count_color)
                 .child(count_text),
         )
@@ -2099,7 +2116,8 @@ fn render_find_bar(
             column = column.child(
                 div()
                     .w_full()
-                    .text_xs()
+                    .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                    .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child(note),
             );
@@ -2179,7 +2197,7 @@ fn render_numbered_text_preview(
             h_flex()
                 .flex_none()
                 .items_start()
-                .h(px(18.))
+                .h(px(CODE_ROW_HEIGHT))
                 .pl(px(10.))
                 .pr(px(16.))
                 .child(
@@ -2188,9 +2206,9 @@ fn render_numbered_text_preview(
                         .flex_shrink_0()
                         .pr(px(10.))
                         .text_right()
-                        .text_size(px(11.))
+                        .text_size(px(CAPTION_FONT_SIZE))
                         .font_family(mono.clone())
-                        .line_height(px(18.))
+                        .line_height(px(CODE_ROW_HEIGHT))
                         .text_color(if line_is_active {
                             palette.text
                         } else {
@@ -2203,8 +2221,8 @@ fn render_numbered_text_preview(
                         .flex_none()
                         .whitespace_nowrap()
                         .font_family(mono.clone())
-                        .text_size(px(12.))
-                        .line_height(px(18.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CODE_ROW_HEIGHT))
                         .text_color(palette.text)
                         .child(content),
                 ),
@@ -2215,7 +2233,8 @@ fn render_numbered_text_preview(
         column = column.child(
             div()
                 .w_full()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(format!(
                     "共 {total_lines} 行，当前显示第 {}–{} 行（跟随当前命中）；查找仍覆盖已读取的全部内容。",
@@ -2438,10 +2457,17 @@ fn render_markdown_preview(
                 .justify_between()
                 .gap(px(8.))
                 .pb(px(4.))
-                .child(div().text_xs().font_semibold().child("大纲"))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                        .child("大纲"),
+                )
+                .child(
+                    div()
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(format!("{} 个标题", headings.len())),
                 ),
@@ -2472,7 +2498,8 @@ fn render_markdown_preview(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_xs()
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(palette.muted_text)
                         .child(format!("H{}", heading.level)),
                 )
@@ -2481,7 +2508,8 @@ fn render_markdown_preview(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_xs()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                         .child(heading.text.clone()),
                 ),
         );
@@ -2505,28 +2533,27 @@ fn render_csv_preview(
     let table = parse_csv_table(text, delimiter, PREVIEW_TABLE_MAX_ROWS);
     if table.headers.is_empty() {
         return div()
-            .text_sm()
+            .text_size(px(13.))
+            .line_height(px(PREVIEW_ROW_LINE_HEIGHT))
             .text_color(palette.muted_text)
             .child("（空表格）")
             .into_any_element();
     }
-    let mut notes =
-        v_flex()
-            .w_full()
-            .gap(px(2.))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.muted_text)
-                    .child(format!(
-                        "{} 列 · {} 行数据",
-                        table.total_columns, table.total_rows
-                    )),
-            );
+    let mut notes = v_flex().w_full().gap(px(2.)).child(
+        div()
+            .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+            .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
+            .text_color(palette.muted_text)
+            .child(format!(
+                "{} 列 · {} 行数据",
+                table.total_columns, table.total_rows
+            )),
+    );
     if table.columns_truncated {
         notes = notes.child(
             div()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(format!(
                     "表格共 {} 列，仅显示前 {} 列（已省略 {} 列）。",
@@ -2539,7 +2566,8 @@ fn render_csv_preview(
     if table.truncated {
         notes = notes.child(
             div()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(format!(
                     "仅显示前 {} 行数据（共 {} 行）。",
@@ -2551,7 +2579,8 @@ fn render_csv_preview(
     if table.ragged {
         notes = notes.child(
             div()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child("部分行的列数与表头不一致，已按最大列数补齐空单元格。"),
         );
@@ -2559,7 +2588,8 @@ fn render_csv_preview(
     if table.rows.is_empty() {
         notes = notes.child(
             div()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child("表格只有表头行，没有数据行。"),
         );
@@ -2580,7 +2610,8 @@ fn render_csv_preview(
                 .flex_shrink_0()
                 .items_center()
                 .px(px(8.))
-                .text_xs()
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child("#"),
         );
@@ -2599,8 +2630,9 @@ fn render_csv_preview(
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_xs()
-                        .font_semibold()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                         .child(cell.clone()),
                 ),
         );
@@ -2625,7 +2657,8 @@ fn render_csv_preview(
                     .flex_shrink_0()
                     .items_center()
                     .px(px(8.))
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child(format!("{}", row_index + 1)),
             );
@@ -2640,7 +2673,14 @@ fn render_csv_preview(
                     .when(column_index > 0, |this| {
                         this.border_l_1().border_color(border)
                     })
-                    .child(div().min_w_0().truncate().text_xs().child(cell.clone())),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
+                            .child(cell.clone()),
+                    ),
             );
         }
         grid = grid.child(line);
@@ -2672,7 +2712,8 @@ fn render_html_source_preview(
         .gap(px(6.))
         .child(
             div()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child("HTML 以净化后的源码显示：已移除控制字符，不执行脚本，也不加载外部资源。"),
         )
@@ -2689,8 +2730,8 @@ fn render_html_source_preview(
                     div()
                         .w_full()
                         .font_family(mono)
-                        .text_size(px(12.))
-                        .line_height(px(18.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CODE_ROW_HEIGHT))
                         .child(sanitized),
                 ),
         )
@@ -2784,7 +2825,8 @@ fn render_image_preview(
             div()
                 .min_w(px(48.))
                 .text_center()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(zoom_label),
         )
@@ -2794,7 +2836,8 @@ fn render_image_preview(
         .child(div().flex_1())
         .child(
             div()
-                .text_xs()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .child(dims_label),
         );
@@ -2897,7 +2940,13 @@ fn render_image_preview(
         .gap(px(8.))
         .child(toolbar)
         .child(stage)
-        .child(div().text_xs().text_color(palette.muted_text).child(footer))
+        .child(
+            div()
+                .text_size(px(PREVIEW_TOOLBAR_FONT_SIZE))
+                .line_height(px(PREVIEW_TOOLBAR_LINE_HEIGHT))
+                .text_color(palette.muted_text)
+                .child(footer),
+        )
         .into_any_element()
 }
 
@@ -2927,10 +2976,17 @@ fn preview_note(icon: IconName, title: &str, body: &str, palette: &ShellPalette)
         .border_1()
         .border_color(palette.muted_text.alpha(0.14))
         .child(Icon::new(icon).size_6().text_color(palette.muted_text))
-        .child(div().text_sm().font_semibold().child(title.to_string()))
         .child(
             div()
-                .text_sm()
+                .text_size(px(13.))
+                .line_height(px(PREVIEW_ROW_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .line_height(px(PREVIEW_ROW_LINE_HEIGHT))
                 .text_color(palette.muted_text)
                 .text_center()
                 .max_w(px(420.))

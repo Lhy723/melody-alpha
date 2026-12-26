@@ -18,7 +18,7 @@ use std::{borrow::Cow, rc::Rc};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    h_flex, v_flex, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -30,6 +30,21 @@ use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
 use crate::plugins::install_queue;
 use crate::plugins::pages::PermissionKind;
 use crate::plugins::renderer::{render_markdown_readonly, render_permission_chip, TokenPalette};
+use crate::theme_bridge::{
+    CAPTION_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM,
+    WEIGHT_SEMIBOLD,
+};
+
+/// Kettu 界面字号（`--ui-size`）。
+const UI_FONT_SIZE: f32 = 13.0;
+/// Kettu 控件行高（`--text-control--line-height`）。
+const CONTROL_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 小号行高（`--text-small--line-height`）。
+const SMALL_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 说明行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 页面标题行高（`--line-height-title`）。
+const TITLE_LINE_HEIGHT: f32 = TITLE_FONT_SIZE * 1.2;
 
 /// 市场列表每页条目数（默认分页大小）。
 pub const MARKET_PAGE_SIZE: usize = 12;
@@ -157,7 +172,8 @@ pub fn render_market_pager(
             }
             None => div()
                 .px(px(4.))
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(SMALL_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .child("…")
                 .into_any_element(),
@@ -172,7 +188,8 @@ pub fn render_market_pager(
         .pt(px(2.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(SMALL_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .child(format!(
                     "第 {} / {} 页 · 共 {} 个插件",
@@ -476,7 +493,8 @@ pub fn render_market_detail(
                 .items_center()
                 .gap(px(4.))
                 .cursor_pointer()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .hover(|style| style.text_color(palette.foreground))
                 .child("←")
@@ -487,7 +505,8 @@ pub fn render_market_detail(
         )
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
                 .text_color(palette.border)
                 .child("/"),
         )
@@ -495,8 +514,9 @@ pub fn render_market_detail(
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(UI_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(palette.foreground)
                 .child(entry.name.clone()),
         );
@@ -621,15 +641,17 @@ pub fn render_market_detail(
                                             div()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(px(22.))
-                                                .font_semibold()
+                                                .text_size(px(TITLE_FONT_SIZE))
+                                                .line_height(px(TITLE_LINE_HEIGHT))
+                                                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                                                 .text_color(palette.foreground)
                                                 .child(entry.name.clone()),
                                         )
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(11.))
+                                                .text_size(px(SMALL_FONT_SIZE))
+                                                .line_height(px(SMALL_LINE_HEIGHT))
                                                 .text_color(palette.muted)
                                                 .child(format!("v{}", entry.version)),
                                         )
@@ -642,7 +664,9 @@ pub fn render_market_detail(
                                                 .bg(state_color.alpha(0.12))
                                                 .border_1()
                                                 .border_color(state_color.alpha(0.35))
-                                                .text_size(px(11.))
+                                                .text_size(px(CAPTION_FONT_SIZE))
+                                                .line_height(px(CAPTION_LINE_HEIGHT))
+                                                .font_weight(FontWeight(WEIGHT_MEDIUM))
                                                 .text_color(state_color)
                                                 .child(state.label()),
                                         )
@@ -650,7 +674,8 @@ pub fn render_market_detail(
                                             this.child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(11.))
+                                                    .text_size(px(CAPTION_FONT_SIZE))
+                                                    .line_height(px(CAPTION_LINE_HEIGHT))
                                                     .text_color(palette.primary)
                                                     .child(change),
                                             )
@@ -660,7 +685,8 @@ pub fn render_market_detail(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(11.))
+                                        .text_size(px(SMALL_FONT_SIZE))
+                                        .line_height(px(SMALL_LINE_HEIGHT))
                                         .text_color(palette.muted)
                                         .child(format!(
                                             "{} · {}",
@@ -691,8 +717,8 @@ pub fn render_market_detail(
         hero = hero.child(
             div()
                 .w_full()
-                .text_size(px(13.))
-                .line_height(relative(1.5))
+                .text_size(px(UI_FONT_SIZE))
+                .line_height(relative(UI_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .child(entry.description.clone()),
         );
@@ -712,7 +738,8 @@ pub fn render_market_detail(
                         .rounded(px(999.))
                         .border_1()
                         .border_color(palette.border)
-                        .text_size(px(11.))
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(palette.muted)
                         .child(tag.clone())
                 })),
@@ -739,7 +766,8 @@ pub fn render_market_detail(
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CONTROL_LINE_HEIGHT))
                         .text_color(palette.danger)
                         .child(format!(
                             "该插件声明了 {risky_permissions} 项高危权限，安装前请确认来源可信。"
@@ -769,7 +797,8 @@ pub fn render_market_detail(
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CONTROL_LINE_HEIGHT))
                         .text_color(palette.primary)
                         .child(format!(
                             "{} · {}",
@@ -783,7 +812,8 @@ pub fn render_market_detail(
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(palette.muted)
                         .child("完整进度见顶部队列"),
                 ),
@@ -793,7 +823,8 @@ pub fn render_market_detail(
     if let Some((message, is_error)) = notice {
         hero = hero.child(
             div()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
                 .text_color(if is_error {
                     palette.danger
                 } else {
@@ -807,7 +838,8 @@ pub fn render_market_detail(
     if !actions.can_open && actions.install_label.is_none() {
         hero = hero.child(
             div()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .child("索引暂未提供安装包，暂时只能通过仓库主页了解该插件。"),
         );
@@ -821,8 +853,9 @@ pub fn render_market_detail(
         .gap(px(8.))
         .child(
             div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(UI_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                 .text_color(palette.foreground)
                 .child(if sidecar {
                     "能力声明（原生进程）"
@@ -833,7 +866,8 @@ pub fn render_market_detail(
         .when(sidecar, |this| {
             this.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
                     .text_color(palette.warning)
                     .child("以下声明由原生进程自行执行，宿主不提供沙箱拦截。"),
             )
@@ -841,7 +875,8 @@ pub fn render_market_detail(
     if chips.is_empty() {
         permissions_section = permissions_section.child(
             div()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .child("未声明任何权限（最小权限运行）"),
         );
@@ -865,70 +900,76 @@ pub fn render_market_detail(
             retry_readme(MarketDetailAction::RetryReadme, event, window, cx);
         });
 
-    let readme_body: AnyElement =
-        match readme {
-            ReadmeState::Idle | ReadmeState::Loading => h_flex()
+    let readme_body: AnyElement = match readme {
+        ReadmeState::Idle | ReadmeState::Loading => h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .py(px(12.))
+            .child(
+                Icon::new(gpui_kit::assets::IconName::LoaderCircle)
+                    .with_size(px(14.))
+                    .text_color(palette.muted),
+            )
+            .child(
+                div()
+                    .text_size(px(UI_FONT_SIZE))
+                    .line_height(px(CONTROL_LINE_HEIGHT))
+                    .text_color(palette.muted)
+                    .child("正在从仓库加载说明…"),
+            )
+            .into_any_element(),
+        ReadmeState::Ready(text) => {
+            let (body, truncated) = clamp_readme(text);
+            v_flex()
                 .w_full()
-                .items_center()
                 .gap(px(6.))
-                .py(px(12.))
-                .child(
-                    Icon::new(gpui_kit::assets::IconName::LoaderCircle)
-                        .with_size(px(14.))
-                        .text_color(palette.muted),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(palette.muted)
-                        .child("正在从仓库加载说明…"),
-                )
-                .into_any_element(),
-            ReadmeState::Ready(text) => {
-                let (body, truncated) = clamp_readme(text);
-                v_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(render_markdown_readonly(body, palette))
-                    .when(truncated, |this| {
-                        this.child(div().text_size(px(11.)).text_color(palette.muted).child(
-                            format!(
+                .child(render_markdown_readonly(body, palette))
+                .when(truncated, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(CAPTION_FONT_SIZE))
+                            .line_height(px(CAPTION_LINE_HEIGHT))
+                            .text_color(palette.muted)
+                            .child(format!(
                                 "说明超过 {} 字符，仅展示前面部分。",
                                 MAX_README_DISPLAY_CHARS
-                            ),
-                        ))
-                    })
-                    .into_any_element()
-            }
-            ReadmeState::Unavailable(reason) => v_flex()
-                .w_full()
-                .gap(px(8.))
-                .py(px(10.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::FileText)
-                                .with_size(px(14.))
-                                .text_color(palette.muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(palette.foreground)
-                                .child("暂时无法显示仓库说明"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(palette.muted)
-                        .child(reason.clone()),
-                )
-                .child(h_flex().items_center().gap(px(4.)).child(retry_button))
-                .into_any_element(),
-        };
+                            )),
+                    )
+                })
+                .into_any_element()
+        }
+        ReadmeState::Unavailable(reason) => v_flex()
+            .w_full()
+            .gap(px(8.))
+            .py(px(10.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::FileText)
+                            .with_size(px(14.))
+                            .text_color(palette.muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(UI_FONT_SIZE))
+                            .line_height(px(CONTROL_LINE_HEIGHT))
+                            .text_color(palette.foreground)
+                            .child("暂时无法显示仓库说明"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(CONTROL_LINE_HEIGHT))
+                    .text_color(palette.muted)
+                    .child(reason.clone()),
+            )
+            .child(h_flex().items_center().gap(px(4.)).child(retry_button))
+            .into_any_element(),
+    };
 
     // 正文左侧的主阅读卡：Markdown 直接落进卡片，不再叠一层「仓库说明」标题行
     // （README 自己的一级标题会紧挨着它，看起来像两个标题摞在一起）。
@@ -954,14 +995,16 @@ pub fn render_market_detail(
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(SMALL_LINE_HEIGHT))
                     .text_color(palette.muted)
                     .child(label),
             )
             .child(
                 div()
                     .min_w_0()
-                    .text_size(px(11.))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(SMALL_LINE_HEIGHT))
                     .text_color(palette.foreground)
                     .child(value),
             )
@@ -974,8 +1017,9 @@ pub fn render_market_detail(
         .border_color(palette.border)
         .child(
             div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(UI_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                 .text_color(palette.foreground)
                 .child("插件信息"),
         )

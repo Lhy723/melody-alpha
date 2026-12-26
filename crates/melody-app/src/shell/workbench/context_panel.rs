@@ -43,6 +43,18 @@ use crate::shell::pages::{
     format_bytes, scan_workspace_artifacts, session_status_label, ArtifactEntry,
     ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
 };
+use crate::theme_bridge::{CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, SMALL_FONT_SIZE, WEIGHT_MEDIUM};
+
+/// Kettu 右栏行字号（`--text-row` / `--ui-size`）。
+const PANEL_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 右栏行高（`--text-row--line-height`）。
+const PANEL_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 控件行高（`--text-control--line-height`）。
+const CONTROL_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 说明行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 代码行高（12px × 1.7）。
+const CODE_ROW_HEIGHT: f32 = SMALL_FONT_SIZE * CODE_LINE_HEIGHT;
 
 /// 右栏顶条高度。
 const PANEL_TABS_HEIGHT: f32 = 32.0;
@@ -1775,7 +1787,9 @@ impl WorkbenchView {
                     .px(px(6.))
                     .flex()
                     .items_center()
-                    .text_xs()
+                    .text_size(px(PANEL_ROW_FONT_SIZE))
+                    .line_height(px(PANEL_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .cursor_pointer()
                     .when(active, |el| el.text_color(palette.foreground))
                     .when(!active, |el| el.text_color(palette.muted.alpha(0.8)))
@@ -2013,22 +2027,25 @@ impl WorkbenchView {
             );
         }
 
-        let sort_row =
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_1()
-                .child(sort_controls(weak, ListTarget::Files, sort, palette))
-                .child(div().flex_1())
-                .when_some(matched_count, |el, count| {
-                    el.child(div().text_size(px(10.)).text_color(palette.muted).child(
-                        if count == 0 {
+        let sort_row = h_flex()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .child(sort_controls(weak, ListTarget::Files, sort, palette))
+            .child(div().flex_1())
+            .when_some(matched_count, |el, count| {
+                el.child(
+                    div()
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
+                        .text_color(palette.muted)
+                        .child(if count == 0 {
                             "无匹配".to_string()
                         } else {
                             format!("{count} 个匹配")
-                        },
-                    ))
-                });
+                        }),
+                )
+            });
 
         let inline = self.render_name_input(weak, root, palette);
         let confirm = self.render_confirm_bar(weak, root, palette);
@@ -2045,7 +2062,8 @@ impl WorkbenchView {
                 .w_full()
                 .px(px(8.))
                 .py(px(4.))
-                .text_xs()
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
                 .text_color(palette.warning)
                 .child(text)
                 .into_any_element()
@@ -2243,7 +2261,8 @@ impl WorkbenchView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CONTROL_LINE_HEIGHT))
                         .text_color(palette.warning)
                         .child(label),
                 )
@@ -2342,7 +2361,8 @@ impl WorkbenchView {
                     .flex_shrink_0()
                     .items_center()
                     .rounded(px(4.))
-                    .text_xs()
+                    .text_size(px(PANEL_ROW_FONT_SIZE))
+                    .line_height(px(PANEL_ROW_LINE_HEIGHT))
                     .cursor_pointer()
                     .when(active, |el| el.bg(palette.primary.alpha(0.12)))
                     .when(!active, |el| el.text_color(palette.muted))
@@ -2397,7 +2417,8 @@ impl WorkbenchView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_xs()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CONTROL_LINE_HEIGHT))
                         .text_color(palette.muted.alpha(0.7))
                         .child("从「文件」或对话流里的路径打开一个文件"),
                 )
@@ -2442,12 +2463,19 @@ impl WorkbenchView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(CONTROL_LINE_HEIGHT))
                     .text_color(palette.muted)
                     .child(relative_label_or_name(&doc)),
             )
             .when(dirty, |el| {
-                el.child(div().text_xs().text_color(palette.accent).child("*"))
+                el.child(
+                    div()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CONTROL_LINE_HEIGHT))
+                        .text_color(palette.accent)
+                        .child("*"),
+                )
             })
             .child(toggle)
             .child(save);
@@ -2458,7 +2486,8 @@ impl WorkbenchView {
                 .w_full()
                 .bordered(false)
                 .appearance(false)
-                .text_sm()
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(relative(CODE_LINE_HEIGHT))
                 .into_any_element()
         } else {
             render_highlighted(&doc, palette)
@@ -2467,7 +2496,8 @@ impl WorkbenchView {
             div()
                 .px(px(8.))
                 .py(px(2.))
-                .text_xs()
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
                 .text_color(palette.warning)
                 .child(format!(
                     "只读预览（{} KiB 起截断）",
@@ -2734,7 +2764,9 @@ impl WorkbenchView {
                     };
                     div()
                         .px(px(8.))
-                        .text_xs()
+                        .font(mono_font())
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(relative(CODE_LINE_HEIGHT))
                         .text_color(color)
                         .child(line.to_string())
                         .into_any_element()
@@ -2756,7 +2788,8 @@ impl WorkbenchView {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_xs()
+                                .text_size(px(SMALL_FONT_SIZE))
+                                .line_height(px(CONTROL_LINE_HEIGHT))
                                 .text_color(palette.muted)
                                 .child(format!(
                                     "{}（{}）",
@@ -2801,7 +2834,8 @@ impl WorkbenchView {
                 div()
                     .px(px(8.))
                     .py(px(2.))
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(CONTROL_LINE_HEIGHT))
                     .text_color(palette.warning)
                     .child(error.message())
             }))
@@ -2906,7 +2940,8 @@ impl WorkbenchView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(10.))
+                            .text_size(px(CAPTION_FONT_SIZE))
+                            .line_height(px(CAPTION_LINE_HEIGHT))
                             .text_color(palette.muted)
                             .child(summary),
                     ),
@@ -2968,7 +3003,8 @@ impl WorkbenchView {
                                             .gap(px(1.))
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(px(PANEL_ROW_FONT_SIZE))
+                                                    .line_height(px(PANEL_ROW_LINE_HEIGHT))
                                                     .truncate()
                                                     .text_color(palette.foreground)
                                                     .child(name.clone()),
@@ -2976,7 +3012,8 @@ impl WorkbenchView {
                                             .when_some(folder.clone(), |el, folder| {
                                                 el.child(
                                                     div()
-                                                        .text_size(px(10.))
+                                                        .text_size(px(CAPTION_FONT_SIZE))
+                                                        .line_height(px(CAPTION_LINE_HEIGHT))
                                                         .truncate()
                                                         .text_color(palette.muted.alpha(0.8))
                                                         .child(folder),
@@ -2986,7 +3023,8 @@ impl WorkbenchView {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(10.))
+                                            .text_size(px(CAPTION_FONT_SIZE))
+                                            .line_height(px(CAPTION_LINE_HEIGHT))
                                             .text_color(palette.muted.alpha(0.8))
                                             .child(size),
                                     ),
@@ -3015,7 +3053,8 @@ impl WorkbenchView {
                 .flex_shrink_0()
                 .px(px(8.))
                 .py(px(4.))
-                .text_size(px(10.))
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
                 .text_color(palette.muted.alpha(0.8))
                 .child(format!("仅展示最近修改的 {ARTIFACTS_MAX_ENTRIES} 个文件"))
                 .into_any_element()
@@ -3070,7 +3109,8 @@ impl WorkbenchView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(10.))
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
                     .text_color(palette.muted)
                     .child(summary),
             );
@@ -3136,14 +3176,16 @@ impl WorkbenchView {
                                 .gap(px(1.))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(PANEL_ROW_FONT_SIZE))
+                                        .line_height(px(PANEL_ROW_LINE_HEIGHT))
                                         .truncate()
                                         .text_color(palette.foreground)
                                         .child(title),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(CAPTION_FONT_SIZE))
+                                        .line_height(px(CAPTION_LINE_HEIGHT))
                                         .truncate()
                                         .text_color(palette.muted.alpha(0.8))
                                         .child(workspace_name),
@@ -3152,7 +3194,8 @@ impl WorkbenchView {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(10.))
+                                .text_size(px(CAPTION_FONT_SIZE))
+                                .line_height(px(CAPTION_LINE_HEIGHT))
                                 .text_color(status_color)
                                 .child(session_status_label(status)),
                         )
@@ -3227,7 +3270,8 @@ impl WorkbenchView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(10.))
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
                     .text_color(palette.muted)
                     .child(summary),
             )
@@ -3257,7 +3301,8 @@ impl WorkbenchView {
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(SMALL_FONT_SIZE))
+                                .line_height(px(CONTROL_LINE_HEIGHT))
                                 .text_color(palette.muted.alpha(0.7))
                                 .child("还没有终端"),
                         )
@@ -3305,7 +3350,8 @@ impl WorkbenchView {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_xs()
+                                .text_size(px(PANEL_ROW_FONT_SIZE))
+                                .line_height(px(PANEL_ROW_LINE_HEIGHT))
                                 .text_color(palette.foreground)
                                 .child(title),
                         )
@@ -3319,7 +3365,8 @@ impl WorkbenchView {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(10.))
+                                .text_size(px(CAPTION_FONT_SIZE))
+                                .line_height(px(CAPTION_LINE_HEIGHT))
                                 .text_color(palette.muted)
                                 .child(terminal_state_label(running)),
                         )
@@ -3369,7 +3416,9 @@ impl WorkbenchView {
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(CONTROL_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(palette.muted)
                     .child(format!("Worktree ({})", self.context_panel.worktrees.len())),
             )
@@ -3531,7 +3580,8 @@ fn push_tree_row(
         .items_center()
         .flex_shrink_0()
         .rounded(px(4.))
-        .text_xs()
+        .text_size(px(PANEL_ROW_FONT_SIZE))
+        .line_height(px(PANEL_ROW_LINE_HEIGHT))
         .text_color(palette.foreground)
         .hover(|style| style.bg(palette.muted.alpha(0.18)))
         .child(icon)
@@ -3613,7 +3663,8 @@ fn push_filter_row(
             .items_center()
             .flex_shrink_0()
             .rounded(px(4.))
-            .text_xs()
+            .text_size(px(PANEL_ROW_FONT_SIZE))
+            .line_height(px(PANEL_ROW_LINE_HEIGHT))
             .text_color(palette.foreground)
             .hover(|style| style.bg(palette.muted.alpha(0.18)))
             .child(file_type_badge(&row.name, palette))
@@ -3793,7 +3844,8 @@ fn sort_controls(
             .px(px(4.))
             .py(px(1.))
             .rounded(px(3.))
-            .text_size(px(10.))
+            .text_size(px(CAPTION_FONT_SIZE))
+            .line_height(px(CAPTION_LINE_HEIGHT))
             .cursor_pointer()
             .when(active, |el| {
                 el.bg(palette.muted.alpha(0.18))
@@ -3952,7 +4004,8 @@ fn render_git_list(
             .child(
                 div()
                     .w(px(12.))
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(CONTROL_LINE_HEIGHT))
                     .text_color(status_color)
                     .child(file.status.to_string()),
             )
@@ -3961,7 +4014,8 @@ fn render_git_list(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .text_size(px(PANEL_ROW_FONT_SIZE))
+                    .line_height(px(PANEL_ROW_LINE_HEIGHT))
                     .when(conflicted, |el| el.text_color(palette.warning))
                     .child(path.clone())
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -3989,7 +4043,9 @@ fn render_git_list(
             div()
                 .px(px(8.))
                 .py(px(3.))
-                .text_xs()
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(palette.muted.alpha(0.8))
                 .child(title),
         )
@@ -4033,14 +4089,16 @@ fn render_worktree_row(
                 .child(
                     div()
                         .truncate()
-                        .text_xs()
+                        .text_size(px(PANEL_ROW_FONT_SIZE))
+                        .line_height(px(PANEL_ROW_LINE_HEIGHT))
                         .text_color(palette.foreground)
                         .child(branch),
                 )
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(10.))
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(palette.muted.alpha(0.8))
                         .child(path.clone()),
                 )
@@ -4102,7 +4160,8 @@ fn render_highlighted(doc: &OpenDoc, palette: &TokenPalette) -> AnyElement {
                         .flex_shrink_0()
                         .text_right()
                         .pr(px(8.))
-                        .text_size(px(10.))
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CODE_ROW_HEIGHT))
                         .text_color(palette.muted.alpha(0.45))
                         .child((index + 1).to_string()),
                 )
@@ -4111,7 +4170,9 @@ fn render_highlighted(doc: &OpenDoc, palette: &TokenPalette) -> AnyElement {
                         .flex_1()
                         .min_w_0()
                         .whitespace_nowrap()
-                        .text_xs()
+                        .font(mono_font())
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CODE_ROW_HEIGHT))
                         .child(StyledText::new(expanded).with_runs(runs)),
                 )
                 .into_any_element(),
@@ -4155,7 +4216,8 @@ fn missing_workspace_state(path: &str, palette: &TokenPalette) -> AnyElement {
             div()
                 .w_full()
                 .text_center()
-                .text_xs()
+                .text_size(px(PANEL_ROW_FONT_SIZE))
+                .line_height(px(PANEL_ROW_LINE_HEIGHT))
                 .text_color(palette.foreground)
                 .child(format!("工作区路径不存在或无法访问：{path}")),
         )
@@ -4163,7 +4225,8 @@ fn missing_workspace_state(path: &str, palette: &TokenPalette) -> AnyElement {
             div()
                 .w_full()
                 .text_center()
-                .text_size(px(10.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .child(WORKSPACE_MISSING_HINT),
         )
@@ -4177,7 +4240,8 @@ fn centered_hint(text: &str, palette: &TokenPalette) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .text_xs()
+        .text_size(px(SMALL_FONT_SIZE))
+        .line_height(px(CONTROL_LINE_HEIGHT))
         .text_color(palette.muted.alpha(0.7))
         .child(text.to_string())
         .into_any_element()
