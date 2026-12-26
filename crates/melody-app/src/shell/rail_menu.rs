@@ -24,6 +24,14 @@ use gpui_kit::*;
 
 use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
 use crate::shell::icon_rail::{ICON_RAIL_WIDTH, TRAFFIC_LIGHT_SAFE_HEIGHT};
+use crate::theme_bridge::{SMALL_FONT_SIZE, WEIGHT_MEDIUM};
+
+/// Kettu 菜单行字号（`--text-menu` / `--ui-size`）。
+const MENU_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 菜单行高（`--text-menu--line-height`）。
+const MENU_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 提示行高（`--text-hint--line-height`）。
+const HINT_LINE_HEIGHT: f32 = 18.0;
 
 /// 菜单宽度（固定，不随内容撑开）。
 pub const RAIL_MENU_WIDTH: Pixels = px(236.);
@@ -97,13 +105,16 @@ impl RailPluginMenu {
             .pb(px(6.))
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(MENU_ROW_FONT_SIZE))
+                    .line_height(px(MENU_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(theme.foreground)
                     .child("侧栏插件"),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
                     .text_color(theme.muted_foreground)
                     .child(format!("{} 个已启用", self.rows.len())),
             )
@@ -159,7 +170,8 @@ impl RailPluginMenu {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(MENU_ROW_FONT_SIZE))
+                    .line_height(px(MENU_ROW_LINE_HEIGHT))
                     .text_color(theme.foreground)
                     .child(row.label.clone()),
             )
@@ -205,7 +217,8 @@ impl RailPluginMenu {
             .py(px(8.))
             .border_t_1()
             .border_color(theme.border)
-            .text_xs()
+            .text_size(px(SMALL_FONT_SIZE))
+            .line_height(px(HINT_LINE_HEIGHT))
             .text_color(theme.muted_foreground)
             .child("拖动侧栏图标可调整顺序")
             .into_any_element()

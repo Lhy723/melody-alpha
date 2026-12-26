@@ -17,6 +17,14 @@ use gpui_kit::*;
 use melody_plugin_api::{TabSpec, UiEvent};
 
 use super::renderer::{ViewRenderContext, CONTROL_RADIUS};
+use crate::theme_bridge::{CAPTION_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL};
+
+/// Kettu 插件标签字号（`--ui-size`）。
+const TAB_FONT_SIZE: f32 = 13.0;
+/// Kettu 插件标签行高（`--text-control--line-height`）。
+const TAB_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 徽标行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 /// 自绘标签条：一行 pill 标签，支持按标签关闭与未保存圆点。
 pub(crate) fn render_tabs(
@@ -73,18 +81,21 @@ pub(crate) fn render_tabs(
         if active {
             item = item
                 .bg(palette.foreground.alpha(0.08))
-                .text_color(palette.foreground);
+                .text_color(palette.foreground)
+                .font_weight(FontWeight(WEIGHT_MEDIUM));
         } else {
             let hover_foreground = palette.foreground.alpha(0.05);
             item = item
                 .text_color(palette.muted)
+                .font_weight(FontWeight(WEIGHT_NORMAL))
                 .hover(move |style| style.bg(hover_foreground));
         }
 
         item = item.child(
             div()
                 .flex_shrink_0()
-                .text_size(px(12.))
+                .text_size(px(TAB_FONT_SIZE))
+                .line_height(px(TAB_LINE_HEIGHT))
                 .child(tab.label.clone()),
         );
 
@@ -96,7 +107,9 @@ pub(crate) fn render_tabs(
                     .py(px(0.))
                     .rounded(px(999.))
                     .bg(palette.primary.alpha(0.12))
-                    .text_size(px(10.))
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(palette.primary)
                     .child(badge.clone()),
             );

@@ -16,13 +16,24 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
-    StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_engine::ToolCallView;
 
 use super::view::{probe, probe_dynamic, WorkbenchView};
+use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+
+/// Kettu 导入行字号（`--text-row`）。
+const IMPORT_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 导入行高（`--text-row--line-height`）。
+const IMPORT_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 提示行高（`--text-hint--line-height`）。
+const HINT_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 小号行高（`--text-small--line-height`）。
+const SMALL_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 说明行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 /// 右侧导入面板宽度。
 const IMPORT_PANEL_WIDTH: f32 = 420.0;
@@ -931,7 +942,13 @@ impl WorkbenchView {
             .border_b_1()
             .border_color(border.alpha(0.4))
             .child(Icon::new(IconName::Import).size_4().text_color(muted))
-            .child(div().text_sm().font_semibold().child("导入会话"))
+            .child(
+                div()
+                    .text_size(px(IMPORT_ROW_FONT_SIZE))
+                    .line_height(px(IMPORT_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child("导入会话"),
+            )
             .child(div().flex_1())
             .child(close);
 
@@ -954,7 +971,8 @@ impl WorkbenchView {
                     div()
                         .px(px(12.))
                         .pb(px(6.))
-                        .text_size(px(11.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(HINT_LINE_HEIGHT))
                         .text_color(danger)
                         .child(format!("上次扫描失败：{error}")),
                 );
@@ -979,7 +997,8 @@ impl WorkbenchView {
                     div()
                         .px(px(12.))
                         .pb(px(4.))
-                        .text_size(px(10.))
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(muted)
                         .child(note),
                 );
@@ -1051,11 +1070,18 @@ impl WorkbenchView {
             .gap_3()
             .px(px(24.))
             .child(Icon::new(icon).with_size(px(22.)).text_color(color))
-            .child(div().text_size(px(13.)).font_semibold().child(title))
+            .child(
+                div()
+                    .text_size(px(IMPORT_ROW_FONT_SIZE))
+                    .line_height(px(IMPORT_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child(title),
+            )
             .child(
                 div()
                     .text_center()
-                    .text_size(px(11.))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child(description),
             )
@@ -1091,7 +1117,8 @@ impl WorkbenchView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(11.))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child("点击会话查看预览并勾选，可多选后批量导入到当前工作区。"),
             )
@@ -1207,7 +1234,8 @@ impl WorkbenchView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(HINT_LINE_HEIGHT))
                         .text_color(if picked > 0 { accent } else { muted })
                         .child(if picked > 0 {
                             format!("已选 {picked} 个")
@@ -1260,7 +1288,9 @@ impl WorkbenchView {
                 .px(px(6.))
                 .py(px(1.))
                 .bg(success.alpha(0.16))
-                .text_size(px(10.))
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(success)
                 .child("已导入")
         });
@@ -1274,8 +1304,9 @@ impl WorkbenchView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(11.))
-                    .font_semibold()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                     .text_color(foreground)
                     .child(format!("预览 · {title}")),
             )
@@ -1283,7 +1314,8 @@ impl WorkbenchView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(10.))
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
                     .text_color(muted)
                     .child(format!("{} 条消息", preview.total)),
             )
@@ -1293,7 +1325,8 @@ impl WorkbenchView {
         if preview.messages.is_empty() {
             lines = lines.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child("这条会话没有可预览的消息"),
             );
@@ -1320,7 +1353,9 @@ impl WorkbenchView {
                             .rounded(px(4.))
                             .py(px(1.))
                             .bg(role_color.alpha(0.14))
-                            .text_size(px(10.))
+                            .text_size(px(CAPTION_FONT_SIZE))
+                            .line_height(px(CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
                             .text_color(role_color)
                             .child(message.role_label),
                     )
@@ -1329,7 +1364,8 @@ impl WorkbenchView {
                             .flex_1()
                             .min_w_0()
                             .line_clamp(3)
-                            .text_size(px(11.))
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(HINT_LINE_HEIGHT))
                             .text_color(foreground)
                             .child(message.text.clone()),
                     ),
@@ -1341,7 +1377,8 @@ impl WorkbenchView {
             lines = lines.child(
                 div()
                     .pt(px(2.))
-                    .text_size(px(10.))
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
                     .text_color(muted)
                     .child(note),
             );
@@ -1419,7 +1456,8 @@ impl WorkbenchView {
                 div()
                     .py(px(16.))
                     .text_center()
-                    .text_size(px(11.))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
                     .text_color(muted)
                     .child("当前筛选下没有会话"),
             );
@@ -1478,7 +1516,9 @@ impl WorkbenchView {
                 .px(px(6.))
                 .py(px(1.))
                 .bg(muted.alpha(0.16))
-                .text_size(px(10.))
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(muted)
                 .child(agent);
             let imported_pill = imported.then(|| {
@@ -1488,7 +1528,9 @@ impl WorkbenchView {
                     .px(px(6.))
                     .py(px(1.))
                     .bg(success.alpha(0.16))
-                    .text_size(px(10.))
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(success)
                     .child("已导入")
             });
@@ -1529,8 +1571,9 @@ impl WorkbenchView {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.))
-                                    .font_semibold()
+                                    .text_size(px(IMPORT_ROW_FONT_SIZE))
+                                    .line_height(px(IMPORT_ROW_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                                     .text_color(foreground)
                                     .child(title),
                             )
@@ -1541,7 +1584,8 @@ impl WorkbenchView {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(10.))
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(SMALL_LINE_HEIGHT))
                             .text_color(muted)
                             .child(format!("{updated} · {count} 条消息")),
                     )
@@ -1550,7 +1594,8 @@ impl WorkbenchView {
                             .w_full()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(10.))
+                            .text_size(px(CAPTION_FONT_SIZE))
+                            .line_height(px(CAPTION_LINE_HEIGHT))
                             .text_color(muted)
                             .child(key),
                     ),
@@ -1611,14 +1656,21 @@ impl WorkbenchView {
             .border_t_1()
             .border_color(border.alpha(0.35));
         if picked > BATCH_IMPORT_LIMIT {
-            footer = footer.child(div().text_size(px(10.)).text_color(muted).child(format!(
-                "已选 {picked} 个，单次最多导入 {BATCH_IMPORT_LIMIT} 个，超出部分仍保持勾选"
-            )));
+            footer = footer.child(
+                div()
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child(format!(
+                        "已选 {picked} 个，单次最多导入 {BATCH_IMPORT_LIMIT} 个，超出部分仍保持勾选"
+                    )),
+            );
         }
         if let Some(summary) = state.batch_result.as_ref() {
             footer = footer.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
                     .text_color(if summary.has_failures() {
                         danger
                     } else {
@@ -1627,12 +1679,19 @@ impl WorkbenchView {
                     .child(summary.summary_text()),
             );
             if let Some(note) = summary.deferred_note() {
-                footer = footer.child(div().text_size(px(10.)).text_color(muted).child(note));
+                footer = footer.child(
+                    div()
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
+                        .text_color(muted)
+                        .child(note),
+                );
             }
             if let Some(error) = summary.first_error.as_deref() {
                 footer = footer.child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(danger)
                         .child(format!("首个失败原因：{error}")),
                 );
@@ -1641,7 +1700,8 @@ impl WorkbenchView {
         if let Some(notice) = state.notice.as_ref() {
             footer = footer.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(HINT_LINE_HEIGHT))
                     .text_color(if notice.error { danger } else { success })
                     .child(notice.text.clone()),
             );
@@ -1657,7 +1717,8 @@ impl WorkbenchView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(HINT_LINE_HEIGHT))
                             .text_color(muted)
                             .child(target),
                     )

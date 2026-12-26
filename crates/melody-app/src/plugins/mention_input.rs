@@ -34,6 +34,16 @@ use gpui_kit::*;
 use melody_plugin_api::{UiEvent, ViewSelectOption, MAX_MENTION_ATTACHMENTS};
 
 use super::renderer::{PluginViewHost, ViewRenderContext, CARD_RADIUS, CONTROL_RADIUS};
+use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE};
+
+/// Kettu 候选行字号（`--text-row`）。
+const MENTION_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 候选行高（`--text-control--line-height`）。
+const MENTION_ROW_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 小号行高（`--text-small--line-height`）。
+const SMALL_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 说明行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 /// 候选浮层的最大高度（超过后内部滚动）。
 pub const MENTION_POPOVER_MAX_HEIGHT: f32 = 220.0;
@@ -321,7 +331,8 @@ pub(crate) fn render_mention_input(
                     .border_color(palette.primary.alpha(0.25))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(SMALL_LINE_HEIGHT))
                             .text_color(palette.primary)
                             .child(attachment.clone()),
                     )
@@ -363,7 +374,8 @@ pub(crate) fn render_mention_input(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(12.))
+                        .text_size(px(MENTION_ROW_FONT_SIZE))
+                        .line_height(px(MENTION_ROW_LINE_HEIGHT))
                         .text_color(if active {
                             palette.foreground
                         } else {
@@ -376,7 +388,8 @@ pub(crate) fn render_mention_input(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(10.))
+                        .text_size(px(CAPTION_FONT_SIZE))
+                        .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(palette.muted)
                         .child(option.value.clone()),
                 );

@@ -29,6 +29,12 @@ use gpui_kit::*;
 
 use super::{runtime_unavailable, TerminalOutbound};
 use crate::plugins::renderer::{ViewRenderContext, WidgetError, WidgetRuntimeHandle};
+use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE};
+
+/// Kettu 终端标题行高（`--text-hint--line-height`）。
+const TERMINAL_TITLE_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 终端状态说明行高（`--text-caption--line-height`）。
+const TERMINAL_CAPTION_LINE_HEIGHT: f32 = 16.0;
 pub(crate) use crate::terminal_surface::{
     TerminalHooks, TerminalPane, TerminalSurface, TERMINAL_MAX_HEIGHT,
 };
@@ -259,13 +265,15 @@ pub fn render(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(TERMINAL_TITLE_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .child(props.title.clone().unwrap_or_else(|| props.pane_id.clone())),
         )
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(TERMINAL_CAPTION_LINE_HEIGHT))
                 .text_color(if focused {
                     palette.primary
                 } else {

@@ -23,6 +23,16 @@ use super::agent_icon;
 use super::chat::{Block, ChatState};
 use super::view::{probe, probe_dynamic, Palette, WorkbenchView};
 use crate::motion;
+use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+
+/// Kettu 蓝图标题字号（`--text-row`）。
+const BLUEPRINT_TITLE_FONT_SIZE: f32 = 13.0;
+/// Kettu 蓝图标题行高（`--text-control--line-height`）。
+const BLUEPRINT_TITLE_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 步骤元信息行高（`--text-meta--line-height`）。
+const STEP_META_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 说明行高（`--text-caption--line-height`）。
+const CAPTION_LINE_HEIGHT: f32 = 16.0;
 
 /// 蓝图左侧轨道列宽（编号圆标 + 竖向连线）。
 const BLUEPRINT_RAIL_WIDTH: f32 = 32.0;
@@ -1703,8 +1713,9 @@ impl WorkbenchView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(BLUEPRINT_TITLE_FONT_SIZE))
+                            .line_height(px(BLUEPRINT_TITLE_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
                             .text_color(foreground)
                             .child(if step_count > 0 {
                                 format!("工作流蓝图 · {step_count} 步")
@@ -1721,7 +1732,8 @@ impl WorkbenchView {
             if !definition.description.is_empty() {
                 body = body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(STEP_META_LINE_HEIGHT))
                         .text_color(subtitle)
                         .child(definition.description.clone()),
                 );
@@ -1773,7 +1785,13 @@ impl WorkbenchView {
             .bg(panel.alpha(0.35))
             .px(px(12.))
             .py(px(8.))
-            .child(div().text_size(px(11.)).text_color(subtitle).child(summary))
+            .child(
+                div()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(STEP_META_LINE_HEIGHT))
+                    .text_color(subtitle)
+                    .child(summary),
+            )
             .child(start);
 
         probe(
@@ -1928,15 +1946,17 @@ fn render_workflow_progress(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(BLUEPRINT_TITLE_FONT_SIZE))
+                        .line_height(px(BLUEPRINT_TITLE_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                         .text_color(foreground)
                         .child(run.workflow_name().to_string()),
                 )
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(11.5))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(STEP_META_LINE_HEIGHT))
                         .text_color(phase_color)
                         .child(run.progress_label()),
                 )
@@ -1957,7 +1977,8 @@ fn render_workflow_progress(
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(px(10.5))
+                                    .text_size(px(CAPTION_FONT_SIZE))
+                                    .line_height(px(CAPTION_LINE_HEIGHT))
                                     .text_color(subtitle)
                                     .child(preset.to_string()),
                             ),
@@ -2202,7 +2223,8 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
                 .child(
                     div()
                         .whitespace_nowrap()
-                        .text_size(px(11.))
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(STEP_META_LINE_HEIGHT))
                         .text_color(subtitle)
                         .child("跟随当前 Agent"),
                 ),
@@ -2233,7 +2255,8 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(STEP_META_LINE_HEIGHT))
                 .text_color(subtitle)
                 .child(format!("{} 个 Agent", agents.len())),
         );
@@ -2251,8 +2274,9 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
                 .border_color(primary.alpha(0.32))
                 .px(px(7.))
                 .py(px(1.))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(primary)
                 .child(
                     Icon::new(IconName::Network)
@@ -2276,8 +2300,9 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
                 .border_color(foreground.alpha(0.14))
                 .px(px(7.))
                 .py(px(1.))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(subtitle)
                 .child(
                     Icon::new(IconName::Shield)
@@ -2311,7 +2336,8 @@ fn empty_blueprint_note(text: &'static str, palette: &Palette) -> AnyElement {
         )
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(STEP_META_LINE_HEIGHT))
                 .text_color(palette.muted)
                 .child(text),
         )
@@ -2329,8 +2355,9 @@ fn blueprint_disc(content: AnyElement, bg: Hsla, fg: Hsla, border: Hsla) -> AnyE
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(CAPTION_FONT_SIZE))
+        .line_height(px(CAPTION_LINE_HEIGHT))
+        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
         .text_color(fg)
         .child(content)
         .into_any_element()
@@ -2433,8 +2460,9 @@ fn agent_preset_chip(index: usize, preset: Option<&str>, palette: &Palette) -> A
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(STEP_META_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                         .text_color(foreground)
                         .child(preset.to_string()),
                 ),
@@ -2453,7 +2481,8 @@ fn agent_preset_chip(index: usize, preset: Option<&str>, palette: &Palette) -> A
             .child(
                 div()
                     .whitespace_nowrap()
-                    .text_size(px(11.5))
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(STEP_META_LINE_HEIGHT))
                     .text_color(subtitle)
                     .child("跟随当前 Agent"),
             )
@@ -2498,8 +2527,9 @@ fn blueprint_step_card(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(BLUEPRINT_TITLE_FONT_SIZE))
+                .line_height(px(BLUEPRINT_TITLE_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(foreground)
                 .child(step.name.clone()),
         )
@@ -2511,8 +2541,9 @@ fn blueprint_step_card(
                     .bg(color.alpha(0.12))
                     .px(px(6.))
                     .py(px(1.))
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(px(CAPTION_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(color)
                     .child(label),
             )
@@ -2553,8 +2584,9 @@ fn blueprint_step_card(
                     .child(
                         div()
                             .whitespace_nowrap()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(CAPTION_FONT_SIZE))
+                            .line_height(px(CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
                             .text_color(primary)
                             .child(label),
                     ),
@@ -2564,7 +2596,8 @@ fn blueprint_step_card(
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(10.))
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
                 .text_color(muted.alpha(0.7))
                 .child("·"),
         )
@@ -2573,7 +2606,8 @@ fn blueprint_step_card(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(STEP_META_LINE_HEIGHT))
                 .text_color(subtitle)
                 .child(step.prompt.clone()),
         );
@@ -2639,8 +2673,9 @@ fn blueprint_gate_card(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(BLUEPRINT_TITLE_FONT_SIZE))
+                        .line_height(px(BLUEPRINT_TITLE_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                         .text_color(foreground)
                         .child("人工确认"),
                 )
@@ -2652,8 +2687,9 @@ fn blueprint_gate_card(
                             .bg(color.alpha(0.12))
                             .px(px(6.))
                             .py(px(1.))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(CAPTION_FONT_SIZE))
+                            .line_height(px(CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
                             .text_color(color)
                             .child(label),
                     )
@@ -2668,8 +2704,9 @@ fn blueprint_gate_card(
                             .border_color(foreground.alpha(0.14))
                             .px(px(7.))
                             .py(px(1.))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(CAPTION_FONT_SIZE))
+                            .line_height(px(CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
                             .text_color(subtitle)
                             .child(visual.pill),
                     )
@@ -2678,7 +2715,8 @@ fn blueprint_gate_card(
         .child(
             div()
                 .truncate()
-                .text_size(px(11.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(STEP_META_LINE_HEIGHT))
                 .text_color(subtitle)
                 .child(visual.description.clone()),
         );
@@ -2807,7 +2845,13 @@ fn blueprint_end_row(phase: Option<&WorkflowRunPhase>, style: &BlueprintStyle<'_
                 .justify_center()
                 .child(disc),
         )
-        .child(div().text_size(px(10.5)).text_color(accent).child(label));
+        .child(
+            div()
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
+                .text_color(accent)
+                .child(label),
+        );
     probe(row, "wb-workflow-end").into_any_element()
 }
 
@@ -2880,8 +2924,9 @@ fn blueprint_parallel_group(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(BLUEPRINT_TITLE_FONT_SIZE))
+                .line_height(px(BLUEPRINT_TITLE_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(foreground)
                 .child(format!("并行组「{group}」")),
         )
@@ -2894,8 +2939,9 @@ fn blueprint_parallel_group(
                 .border_color(accent.alpha(0.35))
                 .px(px(6.))
                 .py(px(1.))
-                .text_size(px(10.))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(CAPTION_FONT_SIZE))
+                .line_height(px(CAPTION_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(accent)
                 .child(group_pill),
         );
