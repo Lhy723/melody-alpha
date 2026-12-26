@@ -1,4 +1,4 @@
-//! Kettu 风格首页：问候语 + Agent 胶囊行 + 居中输入卡 + 底栏。
+//! Kettu 风格首页：问候语 + Agent 下拉 + 居中输入卡 + 底栏。
 //!
 //! 布局参数对齐 Kettu 的 `new-session`：内容列居中、问候语 28px、卡片 14px 圆角，
 //! 工具行左侧「+ / 权限」，右侧「模型 / 发送」，底栏一行「本机 / 项目 / 分支」
@@ -11,9 +11,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::Textarea,
+    input::{Input, Textarea},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    v_flex, ActiveTheme as _, Icon, Sizable as _,
+    popover::Popover,
+    scroll::ScrollableElement as _,
+    v_flex, Icon, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,8 +28,9 @@ use super::context_panel::ContextTab;
 use super::home::{last_started_at, local_hour_weekday, HomeMode, OptionChip, LEAVING_OFFSET};
 use super::home_starline;
 use super::view::{
-    choice_current, choice_label, choice_menu, is_full_access_look, probe, probe_dynamic,
-    ChoiceMenuSpec, OptionKind, Palette, SendOrigin, WorkbenchView,
+    choice_current, choice_label, choice_menu, is_full_access_look, menu_max_height,
+    mode_choice_label, probe, probe_dynamic, ChoiceMenuSpec, OptionKind, Palette, SendOrigin,
+    WorkbenchView,
 };
 
 /// 段控每一段的宽度（两个字的档位名刚好居中）。
@@ -140,11 +143,12 @@ impl WorkbenchView {
                 .as_ref()
                 .and_then(|options| options.current_effort.as_deref()),
         );
-        let mode_label = choice_label(&modes, mode_current, "默认模式");
+        let mode_label = mode_choice_label(&modes, mode_current, "默认模式");
         let effort_label = choice_label(&efforts, effort_current, "思考强度");
         let mode_alert = mode_current.is_some_and(is_full_access_look);
 
-        let pills_motion = !self.app_state.read(cx).reduce_motion();
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let pills_motion = !reduce_motion;
         let motion_enabled = pills_motion && self.window_active;
         let generation = self.home.generation();
         let now_ms = agents_db::now_ms();
@@ -265,7 +269,17 @@ impl WorkbenchView {
             .into_any_element()
         });
 
-        // Agent 胶囊行：选中项展开成「图标 + 名字」，其余收成圆形图标。
+        // Kettu 风格的紧凑 Agent 下拉：触发按钮只显示当前 Agent 图标 + 名称，
+        // 点开后可搜索并列出全部已安装 Agent；选中复用 `choose_composer_agent`。
+        let now = Instant::now();
+        self.agent_menu_presence
+            .set_open(self.agent_menu_open, now, reduce_motion);
+        if self.agent_menu_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let menu_visible = self.agent_menu_open || self.agent_menu_presence.is_mounted(now);
+        let menu_progress = self.agent_menu_presence.progress(now);
+        let menu_seq = self.agent_menu_seq;
         let agents: Vec<AgentSummary> = self
             .agents
             .iter()
@@ -273,15 +287,12 @@ impl WorkbenchView {
             .cloned()
             .collect();
         let detected = !self.agents.is_empty();
-        let switch_seq = self.agent_switch_seq;
-        let previous_agent = self.previous_agent_id.clone();
-        let switching = switch_seq > 0;
-        let mut pills: Vec<AnyElement> = Vec::with_capacity(agents.len().max(1));
-        if agents.is_empty() {
-            pills.push(
+        let agent_row: AnyElement = if agents.is_empty() {
+            probe(
                 div()
-                    .h(px(30.))
-                    .px(px(12.))
+                    .id("wb-new-agents")
+                    .h(px(34.))
+                    .px(px(14.))
                     .flex()
                     .items_center()
                     .rounded(px(999.))
@@ -293,125 +304,212 @@ impl WorkbenchView {
                         "没有可用的 Agent"
                     } else {
                         "正在检测 Agent…"
-                    })
-                    .into_any_element(),
+                    }),
+                "wb-new-agents",
+            )
+            .into_any_element()
+        } else {
+            let current = agents
+                .iter()
+                .find(|agent| agent.id == current_agent)
+                .unwrap_or(&agents[0]);
+            let trigger_icon_id = current.id.clone();
+            let trigger_icon = probe_dynamic(
+                div()
+                    .flex_shrink_0()
+                    .child(agent_icon::agent_icon(&current.id, px(16.))),
+                move || format!("wb-new-agent-trigger-icon-{trigger_icon_id}"),
             );
-        }
-        for agent in &agents {
-            let selected = agent.id == current_agent;
-            let leaving = !selected && previous_agent.as_deref() == Some(agent.id.as_str());
-            let animated = pills_motion && switching && (selected || leaving);
-            let weak_pill = weak.clone();
-            let id = agent.id.clone();
-            // 展开宽度按真实文本量出来，胶囊才能从圆形滑出、再滑回去。
-            let (from_w, to_w) = if animated {
-                let full_w = agent_pill_full_width(window, cx, &agent.name);
-                if selected {
-                    (px(30.), full_w)
-                } else {
-                    (full_w, px(30.))
+            let trigger = probe(
+                Button::new("wb-agent-picker-trigger")
+                    .ghost()
+                    .h(px(34.))
+                    .w(px(196.))
+                    .rounded(px(999.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .child(trigger_icon)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .child(current.name.clone()),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .with_size(px(12.))
+                                    .text_color(muted),
+                            ),
+                    ),
+                "wb-new-agents",
+            );
+            let panel = if menu_visible {
+                let query = self.agent_filter.read(cx).value().to_string();
+                let filtered = filter_agents(&agents, &query);
+                let highlight = self.agent_highlight.min(filtered.len().saturating_sub(1));
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len().max(1));
+                if filtered.is_empty() {
+                    rows.push(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child("没有匹配的 Agent")
+                            .into_any_element(),
+                    );
                 }
+                for (index, agent) in filtered.iter().enumerate() {
+                    let selected = agent.id == current_agent;
+                    let highlighted = index == highlight;
+                    let weak_pick = weak.clone();
+                    let weak_hover = weak.clone();
+                    let id = agent.id.clone();
+                    let icon_id = agent.id.clone();
+                    let row_selector_id = agent.id.clone();
+                    let icon = probe_dynamic(
+                        div()
+                            .flex_shrink_0()
+                            .child(agent_icon::agent_icon(&agent.id, px(16.))),
+                        move || format!("wb-new-agent-icon-{icon_id}"),
+                    );
+                    let row = probe_dynamic(
+                        div()
+                            .id(SharedString::from(format!("wb-new-agent-{}", agent.id)))
+                            .h(px(32.))
+                            .w_full()
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .when(highlighted, |this| this.bg(hover))
+                            .when(selected, |this| {
+                                this.border_1().border_color(border.alpha(0.7))
+                            })
+                            .hover(|this| this.bg(hover))
+                            .on_hover(move |hovered, _, cx| {
+                                if *hovered {
+                                    let _ = weak_hover.update(cx, |view, cx| {
+                                        if view.agent_highlight != index {
+                                            view.agent_highlight = index;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let id = id.clone();
+                                let _ = weak_pick.update(cx, |view, cx| {
+                                    view.choose_composer_agent(id, cx);
+                                    view.close_agent_menu(cx);
+                                });
+                            })
+                            .child(icon)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(foreground)
+                                    .child(agent.name.clone()),
+                            )
+                            .when(selected, |this| {
+                                this.child(
+                                    Icon::new(IconName::Check)
+                                        .with_size(px(13.))
+                                        .text_color(primary),
+                                )
+                            }),
+                        move || format!("wb-new-agent-{row_selector_id}"),
+                    )
+                    .into_any_element();
+                    rows.push(motion::animated_stagger_item(
+                        motion::transition_id("wb-agent-row", &agent.id, menu_seq),
+                        index,
+                        motion_enabled,
+                        row,
+                    ));
+                }
+                let list_cap = (menu_max_height(window) - px(44.)).max(px(120.));
+                let list = v_flex()
+                    .id("wb-agent-list-shell")
+                    .relative()
+                    .w_full()
+                    .vertical_scrollbar(&self.agent_menu_scroll)
+                    .child(
+                        v_flex()
+                            .id("wb-agent-list")
+                            .w_full()
+                            .max_h(list_cap)
+                            .overflow_y_scroll()
+                            .track_scroll(&self.agent_menu_scroll)
+                            .gap_0p5()
+                            .children(rows),
+                    );
+                let weak_keys = weak.clone();
+                let filter_input = Input::new(&self.agent_filter).small().w_full();
+                Some(
+                    v_flex()
+                        .w(px(300.))
+                        .gap(px(6.))
+                        .relative()
+                        .top(motion::presence_offset(menu_progress))
+                        .opacity(motion::presence_opacity(menu_progress))
+                        .capture_key_down(move |event: &KeyDownEvent, _window, cx| {
+                            let key = event.keystroke.key.as_str();
+                            if !matches!(key, "up" | "down" | "enter" | "escape")
+                                || event.keystroke.modifiers.number_of_modifiers() != 0
+                            {
+                                return;
+                            }
+                            let handled = weak_keys
+                                .update(cx, |view, cx| view.on_agent_menu_key(key, cx))
+                                .unwrap_or(false);
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(filter_input)
+                        .child(list),
+                )
             } else {
-                (px(0.), px(0.))
+                None
             };
-            let selector = format!("wb-new-agent-icon-{}", agent.id);
-            // 图标不许被 flex 压缩：宽度动画期间文字让位，否则图标会被挤成 0px。
-            let icon = probe_dynamic(div().flex_shrink_0(), move || selector.clone())
-                .child(agent_icon::agent_icon(&agent.id, px(16.)));
-            let pill = div()
-                .id(SharedString::from(format!("wb-new-agent-{}", agent.id)))
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .rounded(px(999.))
-                .cursor_pointer()
-                .when(animated, |this| {
-                    this.relative().pl(px(6.)).overflow_hidden()
-                })
-                .when(!animated, |this| this.justify_center())
-                .when(!animated && selected, |this| {
-                    this.pl(px(6.))
-                        .pr(px(12.))
-                        .bg(surface.alpha(0.85))
-                        .border_1()
-                        .border_color(border.alpha(0.9))
-                })
-                .when(!selected, |this| {
-                    this.hover(|this| this.bg(surface.alpha(0.5)))
-                })
-                .when(!animated && !selected, |this| this.w(px(30.)))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let id = id.clone();
-                    let _ = weak_pill.update(cx, |view, cx| {
-                        view.choose_composer_agent(id, cx);
+            let weak_open = weak.clone();
+            let mut popover = Popover::new("wb-new-agent-picker")
+                .anchor(Anchor::TopLeft)
+                .offset(px(6.))
+                .open(menu_visible)
+                .on_open_change(move |open, window, cx| {
+                    let open = *open;
+                    let _ = weak_open.update(cx, |view, cx| {
+                        view.agent_menu_open = open;
+                        let reduce_motion = view.app_state.read(cx).reduce_motion();
+                        view.agent_menu_presence
+                            .set_open(open, Instant::now(), reduce_motion);
+                        if open {
+                            view.agent_menu_seq = view.agent_menu_seq.wrapping_add(1);
+                            view.clear_agent_filter(window, cx);
+                            let handle = view.agent_filter.read(cx).focus_handle(cx);
+                            handle.focus(window, cx);
+                        }
+                        cx.notify();
                     });
                 })
-                .child(icon)
-                .when(selected || leaving, |this| {
-                    let label = div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_size(px(13.))
-                        .child(agent.name.clone());
-                    if animated {
-                        // 绝对定位：文字不参与 flex，宽度动画期间不会被压缩或挤掉图标。
-                        this.child(
-                            div()
-                                .absolute()
-                                .left(px(28.))
-                                .top(px(0.))
-                                .h(px(30.))
-                                .flex()
-                                .items_center()
-                                .child(label)
-                                .with_animation(
-                                    crate::motion::transition_id(
-                                        "wb-agent-label",
-                                        &agent.id,
-                                        switch_seq,
-                                    ),
-                                    Animation::new(crate::motion::DURATION_STANDARD)
-                                        .with_easing(crate::motion::ease_out),
-                                    move |this, delta| {
-                                        this.opacity(if selected { delta } else { 1. - delta })
-                                    },
-                                ),
-                        )
-                    } else {
-                        this.child(label)
-                    }
-                });
-            if !animated {
-                pills.push(pill.into_any_element());
-                continue;
+                .trigger(trigger);
+            if let Some(panel) = panel {
+                popover = popover.child(panel);
             }
-            // 宽度、底色、描边同步插值：选中展开、旧的收起。
-            pills.push(
-                pill.with_animation(
-                    crate::motion::transition_id("wb-agent-pill", &agent.id, switch_seq),
-                    Animation::new(crate::motion::DURATION_STANDARD)
-                        .with_easing(crate::motion::ease_out),
-                    move |this, delta| {
-                        let tint = if selected { delta } else { 1. - delta };
-                        this.w(from_w + (to_w - from_w) * delta)
-                            .border_1()
-                            .border_color(border.alpha(0.9 * tint))
-                            .bg(surface.alpha(0.85 * tint))
-                    },
-                )
-                .into_any_element(),
-            );
-        }
-        let agent_row = probe(h_flex().id("wb-new-agents"), "wb-new-agents")
-            .items_center()
-            .gap(px(2.))
-            .p(px(4.))
-            .rounded(px(999.))
-            .border_1()
-            .border_color(border.alpha(0.7))
-            .bg(surface.alpha(0.28))
-            .children(pills);
+            popover.into_any_element()
+        };
 
         // 附件芯片、`@` 与 `/` 浮层与贴底 Composer 共用同一套渲染。
         let attachment_chips = self.render_attachment_chips(weak, border, hover, subtitle);
@@ -717,7 +815,8 @@ impl WorkbenchView {
             greeting.into_any_element()
         };
         let agent_row: AnyElement = if leaving {
-            agent_row
+            div()
+                .child(agent_row)
                 .with_animation(
                     motion::transition_id("wb-home-leaving-chips", "", leaving_generation),
                     Animation::new(motion::DURATION_BASE).with_easing(motion::ease_out),
@@ -939,20 +1038,97 @@ fn mode_switch(
         .into_any_element()
 }
 
-/// 胶囊展开后的真实宽度：左内边距 + 图标 + 间距 + 文本 + 右内边距 + 边框。
-fn agent_pill_full_width(window: &Window, cx: &App, name: &str) -> Pixels {
-    let theme = cx.theme();
-    let run = TextRun {
-        len: name.len(),
-        font: font(theme.font_family.clone()),
-        color: theme.foreground,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let text_width = window
-        .text_system()
-        .shape_line(name.to_string().into(), px(13.), &[run], None)
-        .width();
-    px(6.) + px(16.) + px(6.) + text_width + px(12.) + px(2.)
+/// 按名称 / ID 大小写不敏感子串过滤已安装的 Agent；空查询原样返回全部。
+pub(super) fn filter_agents<'a>(agents: &'a [AgentSummary], query: &str) -> Vec<&'a AgentSummary> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return agents.iter().collect();
+    }
+    agents
+        .iter()
+        .filter(|agent| {
+            agent.name.to_lowercase().contains(&needle) || agent.id.to_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+impl WorkbenchView {
+    /// 收起 Agent 下拉并驱动有限的退场过渡。
+    pub(super) fn close_agent_menu(&mut self, cx: &mut Context<Self>) {
+        self.agent_menu_open = false;
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        self.agent_menu_presence
+            .set_open(false, Instant::now(), reduce_motion);
+        cx.notify();
+    }
+
+    /// 清空 Agent 搜索框并回到列表顶部。
+    pub(super) fn clear_agent_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_filter
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.agent_menu_scroll.set_offset(point(px(0.), px(0.)));
+        self.agent_highlight = 0;
+    }
+
+    /// Agent 下拉的键盘操作：上下移动高亮、回车选择、Esc 收起。
+    pub(super) fn on_agent_menu_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if !self.agent_menu_open {
+            return false;
+        }
+        match key {
+            "escape" => {
+                self.close_agent_menu(cx);
+                true
+            }
+            "up" | "down" => {
+                let query = self.agent_filter.read(cx).value().to_string();
+                let agents: Vec<AgentSummary> = self
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.installed)
+                    .cloned()
+                    .collect();
+                let len = filter_agents(&agents, &query).len();
+                if len == 0 {
+                    return false;
+                }
+                let current = self.agent_highlight.min(len - 1);
+                let next = if key == "up" {
+                    if current == 0 {
+                        len - 1
+                    } else {
+                        current - 1
+                    }
+                } else if current + 1 >= len {
+                    0
+                } else {
+                    current + 1
+                };
+                self.agent_highlight = next;
+                self.agent_menu_scroll.scroll_to_item(next);
+                cx.notify();
+                true
+            }
+            "enter" => {
+                let query = self.agent_filter.read(cx).value().to_string();
+                let agents: Vec<AgentSummary> = self
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.installed)
+                    .cloned()
+                    .collect();
+                let filtered = filter_agents(&agents, &query);
+                let Some(agent) =
+                    filtered.get(self.agent_highlight.min(filtered.len().saturating_sub(1)))
+                else {
+                    return false;
+                };
+                let id = agent.id.clone();
+                self.choose_composer_agent(id, cx);
+                self.close_agent_menu(cx);
+                true
+            }
+            _ => false,
+        }
+    }
 }

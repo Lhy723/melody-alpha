@@ -349,6 +349,20 @@ pub(crate) struct WorkbenchView {
     pub(super) model_menu_scroll: ScrollHandle,
     /// 过滤输入订阅：输入变化要重绘候选列表。
     _model_filter_subscription: Subscription,
+    /// 首页 Agent 下拉是否展开。
+    pub(super) agent_menu_open: bool,
+    /// 首页 Agent 下拉的搜索输入。
+    pub(super) agent_filter: Entity<InputState>,
+    /// Agent 列表滚动状态（过滤词变化后回到顶部）。
+    pub(super) agent_menu_scroll: ScrollHandle,
+    /// Agent 过滤输入订阅。
+    _agent_filter_subscription: Subscription,
+    /// Agent 下拉显隐过渡（有限入场 / 退场，reduce_motion 瞬切）。
+    pub(super) agent_menu_presence: crate::motion::PresenceTransition,
+    /// Agent 下拉每次打开的代次（列表项错峰入场按它换 id）。
+    pub(super) agent_menu_seq: u64,
+    /// 键盘 / 悬停选中的候选下标（基于过滤后的列表）。
+    pub(super) agent_highlight: usize,
     /// `@` 上下文浮层：当前高亮项。
     pub(super) mention_highlight: usize,
     /// `@` 浮层是否可见。
@@ -1360,6 +1374,16 @@ impl WorkbenchView {
                     cx.notify();
                 }
             });
+        let agent_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按名称或 ID 搜索 Agent"));
+        let agent_filter_subscription =
+            cx.subscribe(&agent_filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.agent_menu_scroll.set_offset(point(px(0.), px(0.)));
+                    this.agent_highlight = 0;
+                    cx.notify();
+                }
+            });
         let agents_subscription = cx.observe(&app_state, |this, state, cx| {
             let next = state.read(cx).agents_settings();
             if next == this.agents_settings {
@@ -1451,6 +1475,16 @@ impl WorkbenchView {
             model_filter,
             model_menu_scroll: ScrollHandle::new(),
             _model_filter_subscription: model_filter_subscription,
+            agent_menu_open: false,
+            agent_filter,
+            agent_menu_scroll: ScrollHandle::new(),
+            _agent_filter_subscription: agent_filter_subscription,
+            agent_menu_presence: crate::motion::PresenceTransition::new(
+                false,
+                crate::motion::DURATION_STANDARD,
+            ),
+            agent_menu_seq: 0,
+            agent_highlight: 0,
             mention_highlight: 0,
             mention_open: false,
             mention_suppressed: None,
@@ -4293,9 +4327,9 @@ impl WorkbenchView {
                 .id("wb-outline-rail")
                 .absolute()
                 .top(px(12.))
-                .left(px(4.))
+                .left(px(outline::OUTLINE_PANEL_LEFT))
                 .occlude()
-                .w(px(26.))
+                .w(px(outline::OUTLINE_RAIL_WIDTH))
                 .items_center()
                 .gap(px(1.))
                 .child(probe(
@@ -4364,12 +4398,9 @@ impl WorkbenchView {
             "wb-outline-toggle",
         );
         let card = v_flex()
-            .id("wb-outline")
-            .absolute()
-            .top(px(8.))
-            .left(px(8.))
-            .occlude()
-            .w(px(220.))
+            .id("wb-outline-card")
+            .w(px(outline::OUTLINE_PANEL_WIDTH))
+            .flex_shrink_0()
             .p(px(3.))
             .gap(px(1.))
             .rounded(px(10.))
@@ -4434,7 +4465,23 @@ impl WorkbenchView {
                     .child(note),
             );
         }
-        probe(card.child(list.into_any_element()), "wb-outline").into_any_element()
+        let card = card.child(list.into_any_element());
+        // 有限宽度过渡：外壳宽度随显隐进度从窄轨展开 / 收起，内部卡片保持固定宽度
+        // 并用 `overflow_hidden` 裁切，避免动画期间文字回流；正文留白同步右移。
+        probe(
+            div()
+                .id("wb-outline")
+                .absolute()
+                .top(px(8.))
+                .left(px(outline::OUTLINE_PANEL_LEFT))
+                .occlude()
+                .w(px(outline::outline_panel_width(progress)))
+                .overflow_hidden()
+                .opacity(opacity)
+                .child(card),
+            "wb-outline",
+        )
+        .into_any_element()
     }
 
     /// 发送键长按菜单：绝对定位在发送键上方，含「立即发送 / 排队 / 取消」，
@@ -6522,162 +6569,49 @@ impl WorkbenchView {
                 .child(div().text_size(px(10.)).text_color(muted).child(branch))
                 .into_any_element()
         });
-        let import_sessions = {
-            let weak = weak.clone();
-            probe(
-                Button::new("wb-header-import-sessions")
-                    .ghost()
-                    .small()
-                    .selected(self.import_open)
-                    .tooltip("导入外部 Agent 会话")
-                    .label("导入")
-                    .icon(Icon::new(IconName::Import).size_4())
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| view.toggle_import_panel(cx));
-                    }),
-                "wb-header-import-sessions",
-            )
-        };
         let new_session = {
             let weak = weak.clone();
-            Button::new("wb-header-new-session")
-                .ghost()
-                .small()
-                .disabled(self.active_workspace.is_none())
-                .tooltip("新建会话")
-                .icon(Icon::new(gpui_kit::assets::IconName::Plus).size_4())
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| view.new_session_in_active_workspace(cx));
-                })
-        };
-        let handoff = {
-            let weak = weak.clone();
-            let agents = self.agents.clone();
-            let disabled: HashSet<String> = self.agents_settings.disabled.iter().cloned().collect();
-            let probe_errors = self.agent_probe_errors.clone();
-            let current_agent = self.composer_agent_id(cx);
-            let has_context = self
-                .active_session
-                .as_deref()
-                .and_then(|session_id| self.chats.get(session_id))
-                .is_some_and(|chat| {
-                    chat.blocks.iter().any(|block| match block {
-                        Block::User { text, .. } => !text.trim().is_empty(),
-                        Block::Assistant(assistant) => !assistant.text.trim().is_empty(),
-                        _ => false,
-                    })
-                });
-            let can_handoff = has_context && self.active_workspace.is_some();
-            Button::new("wb-header-handoff")
-                .ghost()
-                .small()
-                .disabled(!can_handoff)
-                .tooltip("交接给另一个 Agent")
-                .label("交接")
-                .icon(Icon::new(gpui_kit::assets::IconName::Split).size_3())
-                .dropdown_caret(true)
-                .dropdown_menu(move |menu, window, _| {
-                    let menu = agents
-                        .iter()
-                        .filter(|agent| agent.installed && !disabled.contains(&agent.id))
-                        .fold(menu, |menu, agent| {
-                            let weak = weak.clone();
-                            let id = agent.id.clone();
-                            let is_current = id == current_agent;
-                            let label = if is_current {
-                                format!("{}（当前）", agent.name)
-                            } else {
-                                agent_menu_label(
-                                    agent,
-                                    probe_errors.get(&agent.id).map(String::as_str),
-                                )
-                            };
-                            menu.item(PopupMenuItem::new(label).disabled(is_current).on_click(
-                                move |_, window, cx| {
-                                    let id = id.clone();
-                                    let _ = weak.update(cx, |view, cx| {
-                                        view.handoff_to_agent(id, window, cx);
-                                    });
-                                },
-                            ))
-                        });
-                    menu.scrollable(true).max_h(menu_max_height(window))
-                })
-                .into_any_element()
-        };
-        let worktree_session = {
-            let weak = weak.clone();
-            let enabled = self.active_workspace.is_some() && self.engine.borrow().is_some();
             probe(
-                Button::new("wb-header-worktree-session")
+                Button::new("wb-header-new-session")
                     .ghost()
                     .small()
-                    .disabled(!enabled)
-                    .tooltip("在新 Worktree 中新建会话")
-                    .icon(Icon::new(gpui_kit::assets::IconName::GitBranch).size_4())
+                    .disabled(self.active_workspace.is_none())
+                    .tooltip("新建会话")
+                    .icon(Icon::new(gpui_kit::assets::IconName::Plus).size(px(16.)))
                     .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| view.new_session_in_new_worktree(cx));
+                        let _ =
+                            weak.update(cx, |view, cx| view.new_session_in_active_workspace(cx));
                     }),
-                "wb-header-worktree-session",
-            )
-        };
-        let native_fork = {
-            let weak = weak.clone();
-            let session_id = self.active_session.clone();
-            let saved = session_id.as_ref().is_some_and(|id| {
-                !self
-                    .draft_session
-                    .as_ref()
-                    .is_some_and(|draft| &draft.id == id)
-            });
-            let engine_ready = self.engine.borrow().is_some();
-            let running = session_id
-                .as_deref()
-                .is_some_and(|id| self.session_is_running(id));
-            let pending = session_id
-                .as_ref()
-                .is_some_and(|id| self.pending_fork.contains(id));
-            let enabled = saved && engine_ready && !running && !pending;
-            let label = if pending {
-                "分叉中…"
-            } else {
-                "原生分叉"
-            };
-            probe(
-                Button::new("wb-header-native-fork")
-                    .ghost()
-                    .small()
-                    .disabled(!enabled)
-                    .tooltip("原生分叉（Agent session/fork，不支持时由引擎降级并如实回报）")
-                    .label(label)
-                    .icon(Icon::new(gpui_kit::assets::IconName::Split).size_3())
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| view.fork_session_native(cx));
-                    }),
-                "wb-header-native-fork",
+                "wb-header-new-session",
             )
         };
         let terminal = {
             let weak = weak.clone();
-            Button::new("wb-header-terminal")
-                .ghost()
-                .small()
-                .tooltip("终端 ⌘J")
-                .icon(Icon::new(gpui_kit::assets::IconName::Terminal).size_4())
-                .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |view, cx| view.toggle_terminal(window, cx));
-                })
+            probe(
+                Button::new("wb-header-terminal")
+                    .ghost()
+                    .small()
+                    .tooltip("终端 ⌘J")
+                    .icon(Icon::new(gpui_kit::assets::IconName::Terminal).size_4())
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |view, cx| view.toggle_terminal(window, cx));
+                    }),
+                "wb-header-terminal",
+            )
         };
         let context_toggle = {
             let weak = weak.clone();
-            Button::new("wb-header-context-panel")
-                .ghost()
-                .small()
-                .tooltip("上下文面板 ⌘⌥B")
-                .icon(Icon::new(gpui_kit::assets::IconName::PanelRight).size_4())
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| view.toggle_context_panel(cx));
-                })
+            probe(
+                Button::new("wb-header-context-panel")
+                    .ghost()
+                    .small()
+                    .tooltip("上下文面板 ⌘⌥B")
+                    .icon(Icon::new(gpui_kit::assets::IconName::PanelRight).size_4())
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| view.toggle_context_panel(cx));
+                    }),
+                "wb-header-context-panel",
+            )
         };
         let refresh = {
             let weak = weak.clone();
@@ -6715,31 +6649,233 @@ impl WorkbenchView {
         let session_menu = {
             let weak = weak.clone();
             let session_id = self.active_session.clone();
-            let enabled = session_id.is_some();
+            let import_open = self.import_open;
+            let worktree_enabled =
+                self.active_workspace.is_some() && self.engine.borrow().is_some();
+            let saved = session_id.as_ref().is_some_and(|id| {
+                !self
+                    .draft_session
+                    .as_ref()
+                    .is_some_and(|draft| &draft.id == id)
+            });
+            let engine_ready = self.engine.borrow().is_some();
+            let running = session_id
+                .as_deref()
+                .is_some_and(|id| self.session_is_running(id));
+            let fork_pending = session_id
+                .as_ref()
+                .is_some_and(|id| self.pending_fork.contains(id));
+            let fork_enabled = saved && engine_ready && !running && !fork_pending;
+            let fork_label = if fork_pending {
+                "分叉中…"
+            } else {
+                "原生分叉"
+            };
+            let menu_agents = self.agents.clone();
+            let menu_disabled: HashSet<String> =
+                self.agents_settings.disabled.iter().cloned().collect();
+            let menu_probe_errors = self.agent_probe_errors.clone();
+            let current_agent = self.composer_agent_id(cx);
+            let has_context = self
+                .active_session
+                .as_deref()
+                .and_then(|session_id| self.chats.get(session_id))
+                .is_some_and(|chat| {
+                    chat.blocks.iter().any(|block| match block {
+                        Block::User { text, .. } => !text.trim().is_empty(),
+                        Block::Assistant(assistant) => !assistant.text.trim().is_empty(),
+                        _ => false,
+                    })
+                });
+            let can_handoff = has_context && self.active_workspace.is_some();
             probe(
                 Button::new("wb-header-session-menu")
                     .ghost()
                     .small()
-                    .disabled(!enabled)
                     .tooltip("会话操作")
                     .icon(Icon::new(IconName::Ellipsis).with_size(px(16.))),
                 "wb-header-session-menu",
             )
-            .dropdown_menu(move |menu, _, _| {
-                let Some(session_id) = session_id.clone() else {
-                    return menu;
-                };
-                let weak = weak.clone();
-                menu.item(
+            .dropdown_menu(move |menu, window, _| {
+                let menu = menu.max_h(menu_max_height(window)).scrollable(true);
+                let export = {
+                    let weak_export = weak.clone();
+                    let session_id_export = session_id.clone();
                     PopupMenuItem::new("导出为 Markdown")
                         .icon(Icon::new(IconName::FileDown).with_size(px(12.)))
+                        .disabled(session_id_export.is_none())
                         .on_click(move |_, window, cx| {
-                            let session_id = session_id.clone();
-                            let _ = weak.update(cx, |view, cx| {
+                            let Some(session_id) = session_id_export.clone() else {
+                                return;
+                            };
+                            let _ = weak_export.update(cx, |view, cx| {
                                 view.export_session_markdown(&session_id, window, cx);
                             });
+                        })
+                };
+                let import = {
+                    let weak_import = weak.clone();
+                    PopupMenuItem::element(move |_, _| {
+                        probe(h_flex().gap_1().items_center(), "wb-header-import-sessions")
+                            .child(Icon::new(IconName::Import).with_size(px(13.)))
+                            .child("导入")
+                            .into_any_element()
+                    })
+                    .checked(import_open)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_import.update(cx, |view, cx| view.toggle_import_panel(cx));
+                    })
+                };
+                let worktree = {
+                    let weak_worktree = weak.clone();
+                    PopupMenuItem::element(move |_, _| {
+                        probe(
+                            h_flex().gap_1().items_center(),
+                            "wb-header-worktree-session",
+                        )
+                        .child(Icon::new(IconName::GitBranch).with_size(px(13.)))
+                        .child("在新 Worktree 中新建会话")
+                        .into_any_element()
+                    })
+                    .disabled(!worktree_enabled)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_worktree
+                            .update(cx, |view, cx| view.new_session_in_new_worktree(cx));
+                    })
+                };
+                let native_fork = {
+                    let weak_fork = weak.clone();
+                    PopupMenuItem::element(move |_, _| {
+                        probe(h_flex().gap_1().items_center(), "wb-header-native-fork")
+                            .child(Icon::new(IconName::Split).with_size(px(13.)))
+                            .child(fork_label)
+                            .into_any_element()
+                    })
+                    .disabled(!fork_enabled)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_fork.update(cx, |view, cx| view.fork_session_native(cx));
+                    })
+                };
+                let mut menu = menu
+                    .item(export)
+                    .separator()
+                    .item(import)
+                    .item(worktree)
+                    .item(native_fork)
+                    .separator();
+                // 委派：列出已安装的 Agent，直接开始子会话（原顶栏委派下拉并入菜单）。
+                let mut first_delegate = true;
+                for agent in menu_agents.iter().filter(|agent| agent.installed) {
+                    let weak_delegate = weak.clone();
+                    let id = agent.id.clone();
+                    let probe_this = first_delegate;
+                    first_delegate = false;
+                    let enabled = !menu_disabled.contains(&agent.id);
+                    let label = agent_menu_label(
+                        agent,
+                        menu_probe_errors.get(&agent.id).map(String::as_str),
+                    );
+                    let text = format!("委派给 {label}");
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            let row = h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Icon::new(IconName::Split).with_size(px(13.)))
+                                .child(text.clone());
+                            if probe_this {
+                                let slot = probe(
+                                    h_flex().gap_1().items_center(),
+                                    "wb-header-delegate-slot",
+                                )
+                                .child(Icon::new(IconName::Split).with_size(px(13.)))
+                                .child(
+                                    probe(div().flex().items_center(), "wb-header-delegate")
+                                        .child(text.clone()),
+                                );
+                                slot.into_any_element()
+                            } else {
+                                row.into_any_element()
+                            }
+                        })
+                        .disabled(!enabled)
+                        .on_click(move |_, window, cx| {
+                            let id = id.clone();
+                            let _ = weak_delegate
+                                .update(cx, |view, cx| view.start_delegation(id, window, cx));
                         }),
-                )
+                    );
+                }
+                if first_delegate {
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            probe(h_flex().gap_1().items_center(), "wb-header-delegate-slot")
+                                .child(Icon::new(IconName::Split).with_size(px(13.)))
+                                .child(
+                                    probe(div().flex().items_center(), "wb-header-delegate")
+                                        .child("委派（没有可用的 Agent）"),
+                                )
+                                .into_any_element()
+                        })
+                        .disabled(true),
+                    );
+                }
+                menu = menu.separator();
+                // 交接：同样把原顶栏下拉展开为菜单项，保留当前 Agent 的禁用标记。
+                let mut first_handoff = true;
+                for agent in menu_agents
+                    .iter()
+                    .filter(|agent| agent.installed && !menu_disabled.contains(&agent.id))
+                {
+                    let weak_handoff = weak.clone();
+                    let id = agent.id.clone();
+                    let probe_this = first_handoff;
+                    first_handoff = false;
+                    let is_current = id == current_agent;
+                    let label = if is_current {
+                        format!("交接给 {}（当前）", agent.name)
+                    } else {
+                        format!(
+                            "交接给 {}",
+                            agent_menu_label(
+                                agent,
+                                menu_probe_errors.get(&agent.id).map(String::as_str),
+                            )
+                        )
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            let row = h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Icon::new(IconName::Split).with_size(px(13.)))
+                                .child(label.clone());
+                            if probe_this {
+                                probe(row, "wb-header-handoff").into_any_element()
+                            } else {
+                                row.into_any_element()
+                            }
+                        })
+                        .disabled(is_current || !can_handoff)
+                        .on_click(move |_, window, cx| {
+                            let id = id.clone();
+                            let _ = weak_handoff
+                                .update(cx, |view, cx| view.handoff_to_agent(id, window, cx));
+                        }),
+                    );
+                }
+                if first_handoff {
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            probe(h_flex().gap_1().items_center(), "wb-header-handoff")
+                                .child(Icon::new(IconName::Split).with_size(px(13.)))
+                                .child("交接（没有可用的 Agent）")
+                                .into_any_element()
+                        })
+                        .disabled(true),
+                    );
+                }
+                menu
             })
             .into_any_element()
         };
@@ -6767,26 +6903,6 @@ impl WorkbenchView {
                     )
                     .children(branch_badge),
             )
-            .child(
-                probe(div().flex_shrink_0(), "wb-header-delegate-slot").child(
-                    render_delegate_button(
-                        "wb-header-delegate",
-                        &weak,
-                        &self.agents,
-                        &self
-                            .agents_settings
-                            .disabled
-                            .iter()
-                            .cloned()
-                            .collect::<HashSet<_>>(),
-                        &self.agent_probe_errors,
-                    ),
-                ),
-            )
-            .child(handoff)
-            .child(native_fork)
-            .child(worktree_session)
-            .child(import_sessions)
             .child(new_session)
             .child(refresh)
             .child(harness)
@@ -7855,6 +7971,10 @@ impl WorkbenchView {
         if self.outline_presence.is_running(now) {
             window.request_animation_frame();
         }
+        // 侧栏展开宽度与正文左内边距由同一段有限进度驱动：正文随面板展开右移，
+        // 面板不会盖住第一条消息；reduce_motion 下 PresenceTransition 直接落位。
+        let outline_progress = self.outline_presence.progress(now);
+        let outline_gutter = outline::outline_transcript_gutter(outline_progress);
         let outline_panel =
             outline_visible.then(|| self.render_outline_panel(weak, &outline, now, cx));
         let theme = cx.theme();
@@ -8028,8 +8148,9 @@ impl WorkbenchView {
             .inset_0()
             .min_h_0()
             .px(px(18.))
-            // 大纲窄轨占左侧 30px，正文左内边距让出同宽，避免遮挡消息与选区拖动。
-            .when(outline_visible, |this| this.pl(px(46.)))
+            // 大纲轨道 / 展开侧栏占左侧一条固定车道：正文左内边距按同一进度预留，
+            // 展开时消息右移让位，收起后回到窄轨留白，始终不压住正文与选区拖动。
+            .when(outline_visible, |this| this.pl(px(outline_gutter)))
             .py(px(14.))
             .gap(px(10.))
             .overflow_y_scroll()
@@ -9583,7 +9704,7 @@ impl WorkbenchView {
                 .as_ref()
                 .and_then(|options| options.current_effort.as_deref()),
         );
-        let mode_label = choice_label(&modes, current_mode, "默认模式");
+        let mode_label = mode_choice_label(&modes, current_mode, "默认模式");
         let effort_label = choice_label(&efforts, current_effort, "思考强度");
         let mode_alert = current_mode.is_some_and(is_full_access_look);
 
@@ -10471,6 +10592,27 @@ fn should_notify_turn_finished(
 /// 一块对话流内容 → 元素。
 ///
 /// 折叠状态留在 [`ChatState`] 里（按块下标），这里只负责画和把点击转成一次
+/// 助手 Markdown 正文的 `TextViewStyle`：正文、链接、代码块按壳层语义色，
+/// 行内代码显式用主题 surface 底 + 正文色，避免深色主题下沿用浅色 accent 底
+/// 出现白底白字；代码块样式保持不变。
+fn assistant_markdown_style(palette: &TokenPalette, is_dark: bool) -> TextViewStyle {
+    TextViewStyle::default()
+        .with_foreground(palette.foreground)
+        .with_muted_foreground(palette.muted)
+        .with_link(palette.primary)
+        .with_selection(palette.primary.alpha(0.26))
+        .with_border(palette.border)
+        .with_code_background(palette.surface.alpha(0.45))
+        .with_inline_code(HighlightStyle {
+            background_color: Some(palette.surface.alpha(0.75)),
+            color: Some(palette.foreground),
+            ..Default::default()
+        })
+        // 代码块右上角常驻语言与复制按钮，顶部留出与默认语言标签一致的空间。
+        .with_code_block(StyleRefinement::default().pt(px(28.)))
+        .with_dark(is_dark)
+}
+
 /// `update`，所以流式重绘不会丢掉用户展开的那几张卡。
 #[allow(clippy::too_many_arguments)]
 fn render_block(
@@ -10672,16 +10814,7 @@ fn render_block(
                 // 助手正文走 GPUI 的 TextView：Markdown 链接真实可点（经
                 // `on_link_click` 进确认框，绝不直接打开），正文与用户消息一样
                 // 参与窗口级文本选区，供「引用到输入框」读取真实选中文本。
-                let markdown_style = TextViewStyle::default()
-                    .with_foreground(palette.foreground)
-                    .with_muted_foreground(palette.muted)
-                    .with_link(palette.primary)
-                    .with_selection(palette.primary.alpha(0.26))
-                    .with_border(palette.border)
-                    .with_code_background(palette.surface.alpha(0.45))
-                    // 代码块右上角常驻语言与复制按钮，顶部留出与默认语言标签一致的空间。
-                    .with_code_block(StyleRefinement::default().pt(px(28.)))
-                    .with_dark(theme.mode.is_dark());
+                let markdown_style = assistant_markdown_style(palette, theme.mode.is_dark());
                 let clicks = link_clicks.clone();
                 let session = session_id.to_string();
                 let weak_code = weak.clone();
@@ -11171,48 +11304,6 @@ fn highlighted_styled_text(
         })
         .collect();
     StyledText::new(text.to_string()).with_runs(runs)
-}
-
-/// 「委派」下拉：列出可用的 Agent，选中后把当前输入交给它另起子会话。
-fn render_delegate_button(
-    id: &'static str,
-    weak: &WeakEntity<WorkbenchView>,
-    agents: &[AgentSummary],
-    disabled: &HashSet<String>,
-    probe_errors: &HashMap<String, String>,
-) -> AnyElement {
-    let weak = weak.clone();
-    let agents = agents.to_vec();
-    let disabled = disabled.clone();
-    let probe_errors = probe_errors.clone();
-    Button::new(id)
-        .ghost()
-        .small()
-        .label("委派")
-        .icon(Icon::new(gpui_kit::assets::IconName::Split).size_3())
-        .dropdown_caret(true)
-        .dropdown_menu(move |menu, window, _| {
-            let menu = agents
-                .iter()
-                .filter(|agent| agent.installed)
-                .fold(menu, |menu, agent| {
-                    let weak = weak.clone();
-                    let id = agent.id.clone();
-                    let enabled = !disabled.contains(&agent.id);
-                    let label =
-                        agent_menu_label(agent, probe_errors.get(&agent.id).map(String::as_str));
-                    menu.item(PopupMenuItem::new(label).disabled(!enabled).on_click(
-                        move |_, window, cx| {
-                            let id = id.clone();
-                            let _ = weak.update(cx, |view, cx| {
-                                view.start_delegation(id, window, cx);
-                            });
-                        },
-                    ))
-                });
-            menu.scrollable(true).max_h(menu_max_height(window))
-        })
-        .into_any_element()
 }
 
 /// 委派状态 → 语义色（卡片与子智能体栏共用）。
@@ -11819,6 +11910,63 @@ pub(super) fn is_full_access_look(value: &str) -> bool {
     FULL_ACCESS_MODES.contains(&value) || value == "danger-full-access-ask"
 }
 
+/// 已知模式 id → Kettu 风格中文展示名；未知名返回 `None`，由调用方保留原名。
+///
+/// 仅用于展示：真正保存、下发与比较的仍是原始 id。
+pub(super) fn known_mode_name(id: &str) -> Option<&'static str> {
+    match id {
+        "full-access"
+        | "danger-full-access"
+        | "bypassPermissions"
+        | "bypass_permissions"
+        | "agent-full-access"
+        | "dangerously-skip-permissions"
+        | "yolo" => Some("完全访问"),
+        "danger-full-access-ask" => Some("完全访问（按需审批）"),
+        "ask" => Some("询问"),
+        "default" => Some("默认"),
+        "auto" => Some("自动"),
+        "acceptEdits" | "accept-edits" => Some("自动接受编辑"),
+        "plan" => Some("规划"),
+        "read-only" => Some("只读"),
+        "workspace-write" => Some("工作区访问"),
+        "agent" => Some("自动审查"),
+        _ => None,
+    }
+}
+
+/// 模式候选项的展示名：已知 id 优先用中文映射，否则保留 Agent 自报名字，再退回 id。
+pub(super) fn mode_option_label(choice: &SessionChoice) -> String {
+    if let Some(label) = known_mode_name(&choice.id) {
+        return label.to_string();
+    }
+    if !choice.name.trim().is_empty() {
+        return choice.name.clone();
+    }
+    choice.id.clone()
+}
+
+/// 当前模式按钮上的展示名：已知 id 映射中文，未知 id 用候选项名字，再退回 id。
+pub(super) fn mode_choice_label(
+    choices: &[SessionChoice],
+    current: Option<&str>,
+    fallback: &str,
+) -> String {
+    match current {
+        None => fallback.to_string(),
+        Some(id) => {
+            if let Some(label) = known_mode_name(id) {
+                return label.to_string();
+            }
+            choices
+                .iter()
+                .find(|choice| choice.id == id)
+                .map(mode_option_label)
+                .unwrap_or_else(|| id.to_string())
+        }
+    }
+}
+
 /// Shift+Tab 切到的下一个模式：按 Agent 顺序循环，跳过完全访问模式
 /// （当前就在完全访问时保留它，下一步会离开它）。只有一个可选模式时不切。
 pub(super) fn next_mode(choices: &[SessionChoice], current: Option<&str>) -> Option<String> {
@@ -12041,8 +12189,13 @@ pub(super) fn choice_menu(
                     let session = session.clone();
                     let value = choice.id.clone();
                     let checked = spec.current.as_deref() == Some(choice.id.as_str());
+                    let display = if kind == OptionKind::Mode {
+                        mode_option_label(choice)
+                    } else {
+                        choice.name.clone()
+                    };
                     let item = if kind == OptionKind::Mode && is_full_access_look(&choice.id) {
-                        let name = choice.name.clone();
+                        let name = display.clone();
                         PopupMenuItem::element(move |_, _| {
                             h_flex()
                                 .gap_1()
@@ -12056,7 +12209,7 @@ pub(super) fn choice_menu(
                                 .child(name.clone())
                         })
                     } else {
-                        PopupMenuItem::new(choice.name.clone())
+                        PopupMenuItem::new(display)
                     };
                     menu.item(item.checked(checked).on_click(move |_, _, cx| {
                         let value = value.clone();
@@ -12965,9 +13118,10 @@ mod layout_tests {
 
     use super::selection_quote::MessageRole as QuoteRole;
     use super::{
-        choice_current, is_full_access_look, next_mode, AttachedFile, CopyPhase, CopyTarget,
-        QueuedPrompt, SessionOptions, TerminalTab, WorkbenchSidebar, WorkbenchView,
-        ARCHIVE_UNDO_WINDOW, DELETE_UNDO_WINDOW, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
+        assistant_markdown_style, choice_current, is_full_access_look, mode_choice_label,
+        mode_option_label, next_mode, outline, AttachedFile, CopyPhase, CopyTarget, QueuedPrompt,
+        SessionOptions, TerminalTab, WorkbenchSidebar, WorkbenchView, ARCHIVE_UNDO_WINDOW,
+        DELETE_UNDO_WINDOW, HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::routines_scheduler;
@@ -12975,6 +13129,7 @@ mod layout_tests {
     use crate::shell::workbench::context_panel::ContextTab;
     use crate::shell::workbench::handoff;
     use crate::shell::workbench::home::{HomeMode, HOME_GREETING};
+    use crate::shell::workbench::home_composer;
     use crate::shell::workbench::home_pickup;
     use crate::shell::workbench::store::{workbench_db_path, WorkbenchStore, WorkspaceNode};
     use crate::shell::workbench::workflow::{WorkflowRunPhase, WorkflowStepState};
@@ -12982,6 +13137,7 @@ mod layout_tests {
     use agents_db::{
         Delegation, Message, MessageRepo, MessageRole, Session, SessionStatus, Workspace,
     };
+    use gpui_kit::base::TextViewStyle;
     use gpui_kit::component::Root;
     use gpui_kit::{
         point, px, size, AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Pixels,
@@ -13124,10 +13280,48 @@ mod layout_tests {
         let root = cx.debug_bounds("wb-root").expect("wb-root");
         let chat_box = cx.debug_bounds("wb-chat").expect("wb-chat");
         let transcript = cx.debug_bounds("wb-transcript").expect("wb-transcript");
+        for selector in [
+            "wb-header-new-session",
+            "wb-refresh",
+            "wb-harness-toggle",
+            "wb-header-context-panel",
+            "wb-header-split",
+            "wb-header-terminal",
+            "wb-header-session-menu",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "紧凑顶栏应保留可见按钮 {selector}"
+            );
+        }
+        for selector in [
+            "wb-header-delegate-slot",
+            "wb-header-handoff",
+            "wb-header-native-fork",
+            "wb-header-worktree-session",
+            "wb-header-import-sessions",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_none(),
+                "次要会话动作 {selector} 应收进「会话操作」菜单"
+            );
+        }
+        open_session_menu(cx);
         let delegate = cx
             .debug_bounds("wb-header-delegate-slot")
-            .expect("委派键应在顶栏");
+            .expect("委派项应在「会话操作」菜单里");
         assert!(delegate.size.width > px(0.0), "委派键宽度为 0");
+        for selector in [
+            "wb-header-handoff",
+            "wb-header-native-fork",
+            "wb-header-worktree-session",
+            "wb-header-import-sessions",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "「会话操作」菜单应包含 {selector}"
+            );
+        }
         let composer = cx.debug_bounds("wb-composer").expect("wb-composer");
         let terminal = cx
             .debug_bounds("wb-terminal-collapsed")
@@ -13807,10 +14001,10 @@ mod layout_tests {
         assert_eq!(choice_current(None, None, None), None);
     }
 
-    /// 空会话走中央新建对话页：Agent 行、大输入框、工作区/分支行依次排开，
+    /// 空会话走中央新建对话页：Agent 下拉、大输入框、工作区/分支行依次排开，
     /// 输入框居中且不再贴底；有内容的会话仍走 `wb-chat`。
-    /// 切换 Agent 时，新选中的胶囊从 30px 圆形开始展开，旧的在首帧还保持展开——
-    /// 宽度插值真的在跑，而不是瞬间换宽度。
+    /// 切换 Agent 触发按钮宽度保持稳定，选中项立即更新；下拉展开后列出全部已安装
+    /// Agent，图标保持 16px 不被压缩。
     #[gpui_kit::test]
     fn switching_agent_animates_pill_width(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -13858,12 +14052,21 @@ mod layout_tests {
             let _ = window.draw(cx);
         });
 
-        let before = cx.debug_bounds("wb-new-agents").expect("Agent 行");
-        // 两个名字宽度不同：真切换后行宽必然变化；首帧动画未跨步时应与旧版一致。
+        let before = cx
+            .debug_bounds("wb-new-agents")
+            .expect("Agent 下拉触发按钮");
         assert!(
             before.size.width > px(100.0) && before.size.width < px(400.0),
-            "胶囊行宽度 {} 异常",
+            "Agent 下拉宽度 {} 异常",
             before.size.width
+        );
+        assert!(
+            cx.debug_bounds("wb-new-agent-trigger-icon-pi").is_some(),
+            "触发按钮应显示当前 Agent 图标"
+        );
+        assert!(
+            cx.debug_bounds("wb-new-agent-trigger-icon-codex").is_none(),
+            "未选中的 Agent 图标不应挤在触发行里"
         );
 
         view.update(cx, |view, cx| {
@@ -13877,34 +14080,198 @@ mod layout_tests {
         let (seq, previous) = view.read_with(cx, |view, _| {
             (view.agent_switch_seq, view.previous_agent_id.clone())
         });
-        let after = cx.debug_bounds("wb-new-agents").expect("Agent 行");
+        let after = cx
+            .debug_bounds("wb-new-agents")
+            .expect("Agent 下拉触发按钮");
         assert_eq!(seq, 1, "切换应推进动画代次");
         assert_eq!(previous.as_deref(), Some("pi"));
         assert!(
             (after.size.width - before.size.width).abs() <= px(1.0),
-            "首帧宽度应停在旧布局（旧胶囊仍展开、新胶囊仍收着）：{} → {}",
+            "紧凑触发按钮宽度应保持稳定：{} → {}",
             before.size.width,
             after.size.width
         );
-        // 两个胶囊都在动画中：图标不能被文字挤出 0 宽。
-        let pi_icon = cx.debug_bounds("wb-new-agent-icon-pi").expect("pi 图标");
-        eprintln!(
-            "DBG pi={:?} codex={:?} row={:?}",
-            pi_icon.size,
-            cx.debug_bounds("wb-new-agent-icon-codex").unwrap().size,
-            after.size
+        assert!(
+            cx.debug_bounds("wb-new-agent-trigger-icon-codex").is_some(),
+            "触发按钮应换成新选中的 Agent 图标"
         );
-        let codex_icon = cx
-            .debug_bounds("wb-new-agent-icon-codex")
-            .expect("codex 图标");
-        assert_eq!(pi_icon.size.width, px(16.0), "pi 图标被压缩");
-        assert_eq!(codex_icon.size.width, px(16.0), "codex 图标被压缩");
+        assert!(
+            cx.debug_bounds("wb-new-agent-trigger-icon-pi").is_none(),
+            "旧 Agent 图标不应留在触发行"
+        );
 
         // 重复点同一个不重播。
         view.update(cx, |view, cx| {
             view.choose_composer_agent("codex".to_string(), cx);
         });
         assert_eq!(view.read_with(cx, |view, _| view.agent_switch_seq), 1);
+
+        // 点开下拉：全部已安装 Agent 都列在弹出列表里，图标完整 16px。
+        let trigger = cx
+            .debug_bounds("wb-new-agents")
+            .expect("Agent 下拉触发按钮");
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert!(
+            view.read_with(cx, |view, _| view.agent_menu_open),
+            "点击触发按钮应展开 Agent 下拉"
+        );
+        assert!(
+            cx.debug_bounds("wb-new-agent-pi").is_some()
+                && cx.debug_bounds("wb-new-agent-codex").is_some(),
+            "下拉应列出全部已安装 Agent"
+        );
+        let pi_icon = cx.debug_bounds("wb-new-agent-icon-pi").expect("pi 图标");
+        let codex_icon = cx
+            .debug_bounds("wb-new-agent-icon-codex")
+            .expect("codex 图标");
+        assert_eq!(pi_icon.size.width, px(16.0), "pi 图标被压缩");
+        assert_eq!(codex_icon.size.width, px(16.0), "codex 图标被压缩");
+    }
+
+    /// 首页 Agent 下拉：搜索过滤、上下键高亮与回车选择，Esc 收起；
+    /// 选择复用 `choose_composer_agent` 并更新设置。
+    #[gpui_kit::test]
+    fn home_agent_dropdown_filters_and_selects_with_keyboard(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            let mut config = AppConfig::default();
+            config.appearance.reduce_motion = true;
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), config))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+
+        let workspace_root = dir.path().join("tst");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new("tst", workspace_root.to_string_lossy().to_string());
+        let session = Session::new(&workspace.id, "workbench", "新会话");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let agent = |id: &str, name: &str| AgentSummary {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            installed: true,
+            version: None,
+            managed_version: None,
+            acp: AgentAcpState::Ready,
+            acp_note: None,
+            install_hint: None,
+            distribution: None,
+        };
+        let mut chat = ChatState::new();
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.agents = vec![
+                agent("pi", "Claude Code"),
+                agent("codex", "Codex CLI"),
+                agent("gemini", "Gemini CLI"),
+            ];
+            view.set_composer_pref(cx, |settings| {
+                settings.composer_agent_id = Some("pi".to_string())
+            });
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let trigger = cx
+            .debug_bounds("wb-new-agents")
+            .expect("Agent 下拉触发按钮");
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert!(view.read_with(cx, |view, _| view.agent_menu_open));
+
+        // 上下键在候选间循环：初始高亮 0，按下移到 1，再按回 0。
+        view.update(cx, |view, cx| {
+            assert!(view.on_agent_menu_key("down", cx));
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.agent_highlight), 1);
+        view.update(cx, |view, cx| {
+            assert!(view.on_agent_menu_key("up", cx));
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.agent_highlight), 0);
+
+        // 输入搜索词过滤：只剩匹配「codex」的 Codex CLI（Claude Code 不匹配）。
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.agent_filter.update(cx, |state, cx| {
+                    state.set_value("codex", window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(cx.debug_bounds("wb-new-agent-codex").is_some());
+        assert!(cx.debug_bounds("wb-new-agent-pi").is_none());
+        assert!(cx.debug_bounds("wb-new-agent-gemini").is_none());
+
+        // 回车选择过滤后的唯一候选：更新 agent 设置并收起。
+        view.update(cx, |view, cx| {
+            assert!(view.on_agent_menu_key("enter", cx));
+        });
+        assert!(!view.read_with(cx, |view, _| view.agent_menu_open));
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.composer_agent_id(cx)),
+            "codex"
+        );
+
+        // 重新打开后 Esc 收起。
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let trigger = cx
+            .debug_bounds("wb-new-agents")
+            .expect("Agent 下拉触发按钮");
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert!(view.read_with(cx, |view, _| view.agent_menu_open));
+        view.update(cx, |view, cx| {
+            assert!(view.on_agent_menu_key("escape", cx));
+        });
+        assert!(!view.read_with(cx, |view, _| view.agent_menu_open));
+
+        // 纯过滤函数：按名称 / ID 忽略大小写匹配，空查询返回全部。
+        let agents = view.read_with(cx, |view, _| view.agents.clone());
+        assert_eq!(home_composer::filter_agents(&agents, "").len(), 3);
+        assert_eq!(
+            home_composer::filter_agents(&agents, "GEMINI")
+                .iter()
+                .map(|agent| agent.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini"]
+        );
+        assert!(home_composer::filter_agents(&agents, "missing").is_empty());
     }
 
     #[gpui_kit::test]
@@ -14007,7 +14374,21 @@ mod layout_tests {
             "Agent 胶囊行宽度 {} 异常",
             agents.size.width
         );
-        // 未安装的 Agent 不进胶囊行。
+        // 未安装的 Agent 不进下拉列表；展开后只有已安装的 pi。
+        let trigger = cx
+            .debug_bounds("wb-new-agents")
+            .expect("Agent 下拉触发按钮");
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert!(
+            cx.debug_bounds("wb-new-agent-pi").is_some(),
+            "已安装的 Agent 应出现在下拉列表"
+        );
         assert!(
             cx.debug_bounds("wb-new-agent-codex").is_none(),
             "未安装的 Agent 不该出现"
@@ -18909,7 +19290,7 @@ mod layout_tests {
             "StarLine 应贴在问候语右侧：starline {starline:?} greeting {greeting:?}"
         );
         assert!(
-            cx.debug_bounds("wb-header-delegate-slot").is_none(),
+            cx.debug_bounds("wb-header-session-menu").is_none(),
             "首页不应显示会话顶栏"
         );
         assert!(
@@ -18931,8 +19312,13 @@ mod layout_tests {
         });
         assert!(cx.debug_bounds("wb-home").is_none(), "有消息后不再渲染首页");
         assert!(
-            cx.debug_bounds("wb-header-delegate-slot").is_some(),
+            cx.debug_bounds("wb-header-session-menu").is_some(),
             "有消息后会话顶栏应恢复"
+        );
+        open_session_menu(cx);
+        assert!(
+            cx.debug_bounds("wb-header-delegate-slot").is_some(),
+            "有消息后会话顶栏的委派入口应在会话操作菜单里恢复"
         );
         assert!(
             cx.debug_bounds("wb-terminal-collapsed").is_some(),
@@ -19554,9 +19940,10 @@ mod layout_tests {
             let _ = window.draw(cx);
         });
 
+        open_session_menu(cx);
         let fork = cx
             .debug_bounds("wb-header-native-fork")
-            .expect("原生分叉按钮");
+            .expect("原生分叉项应在会话操作菜单里");
         cx.simulate_click(fork.center(), Modifiers::default());
         assert!(
             view.read_with(cx, |view, _| view.sent_commands.iter().any(
@@ -19706,6 +20093,107 @@ mod layout_tests {
             None,
             "只有一个可选模式时不循环"
         );
+    }
+
+    /// 模式展示名：已知 id 映射 Kettu 风格中文，未知 id 保留自报名或原始 id；
+    /// 原始 id 仍用于完全访问判定与 Shift+Tab 循环。
+    #[test]
+    fn mode_labels_map_known_ids_to_chinese_and_preserve_unknown() {
+        let label = |id: &str| mode_choice_label(&[], Some(id), "默认模式");
+        for id in [
+            "full-access",
+            "danger-full-access",
+            "bypassPermissions",
+            "agent-full-access",
+            "dangerously-skip-permissions",
+            "yolo",
+        ] {
+            assert_eq!(label(id), "完全访问", "{id} 应显示为完全访问");
+            assert!(is_full_access_look(id), "{id} 仍应保留警示外观");
+        }
+        assert_eq!(label("danger-full-access-ask"), "完全访问（按需审批）");
+        assert_eq!(label("ask"), "询问");
+        assert_eq!(label("auto"), "自动");
+        assert_eq!(label("acceptEdits"), "自动接受编辑");
+        assert_eq!(label("accept-edits"), "自动接受编辑");
+        assert_eq!(label("plan"), "规划");
+        assert_eq!(label("read-only"), "只读");
+        assert_eq!(label("workspace-write"), "工作区访问");
+        assert_eq!(label("default"), "默认");
+
+        // 未知 id 保留 Agent 自报名字，再退回原始 id；缺省仍是「默认模式」。
+        let custom = SessionChoice {
+            id: "custom-mode".to_string(),
+            name: "自定义模式".to_string(),
+        };
+        assert_eq!(
+            mode_choice_label(
+                std::slice::from_ref(&custom),
+                Some("custom-mode"),
+                "默认模式"
+            ),
+            "自定义模式"
+        );
+        assert_eq!(
+            mode_choice_label(&[custom], Some("unknown-mode"), "默认模式"),
+            "unknown-mode"
+        );
+        assert_eq!(mode_choice_label(&[], None, "默认模式"), "默认模式");
+        // 已知 id 即使 Agent 自报英文名也显示中文，但原始 id 保持不变。
+        let bypass = SessionChoice {
+            id: "bypassPermissions".to_string(),
+            name: "Bypass permissions".to_string(),
+        };
+        assert_eq!(mode_option_label(&bypass), "完全访问");
+        assert_eq!(bypass.id, "bypassPermissions");
+        assert!(is_full_access_look(&bypass.id));
+    }
+
+    /// 助手 Markdown 行内代码：深色主题下必须使用主题 surface 底 + 正文色，
+    /// 不能沿用 `TextViewStyle::default()` 的浅色 accent 底（白底白字）；
+    /// 代码块样式保持原有设定。
+    #[test]
+    fn assistant_markdown_inline_code_uses_theme_surface_and_foreground() {
+        let palette = crate::plugins::renderer::TokenPalette {
+            foreground: gpui_kit::hsla(0.0, 0.0, 0.96, 1.0),
+            muted: gpui_kit::hsla(0.0, 0.0, 0.62, 1.0),
+            primary: gpui_kit::hsla(0.58, 0.7, 0.62, 1.0),
+            accent: gpui_kit::hsla(0.58, 0.7, 0.62, 1.0),
+            border: gpui_kit::hsla(0.0, 0.0, 0.28, 1.0),
+            success: gpui_kit::hsla(0.35, 0.6, 0.55, 1.0),
+            warning: gpui_kit::hsla(0.12, 0.8, 0.6, 1.0),
+            danger: gpui_kit::hsla(0.0, 0.7, 0.6, 1.0),
+            surface: gpui_kit::hsla(0.0, 0.0, 0.20, 1.0),
+            background: gpui_kit::hsla(0.0, 0.0, 0.12, 1.0),
+        };
+        let style = assistant_markdown_style(&palette, true);
+        let inline = style.inline_code();
+        assert_eq!(
+            inline.background_color,
+            Some(palette.surface.alpha(0.75)),
+            "行内代码底色应改用主题 surface"
+        );
+        assert_eq!(
+            inline.color,
+            Some(palette.foreground),
+            "行内代码文字应使用正文色"
+        );
+        assert_ne!(
+            inline.background_color,
+            TextViewStyle::default().inline_code().background_color,
+            "不能再沿用默认浅色 accent 底"
+        );
+        assert_eq!(
+            style.code_background(),
+            palette.surface.alpha(0.45),
+            "代码块底色保持原设定"
+        );
+        assert_eq!(
+            style.code_block().padding.top,
+            Some(gpui_kit::px(28.).into()),
+            "代码块顶部留给语言标签的空间保持不变"
+        );
+        assert!(style.is_dark());
     }
 
     /// 首页离开过渡：首条消息发出后的 180ms 内仍渲染首页（标题 / 胶囊淡出），
@@ -20532,9 +21020,10 @@ mod layout_tests {
             let _ = window.draw(cx);
         });
 
+        open_session_menu(cx);
         let header_button = cx
             .debug_bounds("wb-header-import-sessions")
-            .expect("顶栏应有导入会话入口");
+            .expect("会话操作菜单应有导入会话入口");
         // 预置 scanning，避免测试真的扫描本机 home。
         view.update(cx, |view, _| view.import_state.scanning = true);
         cx.simulate_click(header_button.center(), Modifiers::default());
@@ -22565,6 +23054,20 @@ mod layout_tests {
         (view, cx, session_id)
     }
 
+    /// 点开顶栏「会话操作」溢出菜单并重绘一帧，供测试断言收进菜单的动作。
+    fn open_session_menu(cx: &mut VisualTestContext) {
+        let menu = cx
+            .debug_bounds("wb-header-session-menu")
+            .expect("顶栏应有会话操作菜单按钮");
+        cx.simulate_click(menu.center(), Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+    }
+
     #[gpui_kit::test]
     fn jump_to_latest_floats_when_scrolled_away_and_returns_to_bottom(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().expect("临时目录");
@@ -23124,6 +23627,7 @@ mod layout_tests {
             .debug_bounds("wb-outline")
             .expect("有消息时应渲染大纲窄轨");
         let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
+        let collapsed_row0 = cx.debug_bounds("wb-user-row-0").expect("首条消息行");
         assert!(
             panel.left() >= transcript.left() && panel.top() >= transcript.top(),
             "大纲面板应在对话区内"
@@ -23131,6 +23635,10 @@ mod layout_tests {
         assert!(
             panel.right() <= transcript.left() + px(40.),
             "收起的窄轨应停在左侧留白里，不压住正文"
+        );
+        assert!(
+            panel.right() <= collapsed_row0.left(),
+            "收起的窄轨不得压住首条消息：panel {panel:?} row {collapsed_row0:?}"
         );
         assert!(
             cx.debug_bounds("wb-outline-entry-0").is_none(),
@@ -23155,12 +23663,35 @@ mod layout_tests {
         });
         assert!(view.read_with(cx, |view, _| view.outline_open));
         assert!(
+            !view.read_with(cx, |view, _| view
+                .outline_presence
+                .is_running(Instant::now())),
+            "reduce_motion 下大纲展开应瞬切，不留下动画帧"
+        );
+        assert!(
             cx.debug_bounds("wb-outline-entry-0").is_some(),
             "应列出用户提示条目"
         );
         assert!(
             cx.debug_bounds("wb-outline-entry-1").is_some(),
             "应列出助手 Markdown 标题条目"
+        );
+        let expanded_panel = cx.debug_bounds("wb-outline").expect("展开的大纲侧栏");
+        let expanded_row0 = cx
+            .debug_bounds("wb-user-row-0")
+            .expect("展开后的首条消息行");
+        assert!(
+            (expanded_panel.size.width - px(outline::OUTLINE_PANEL_WIDTH)).abs() <= px(1.0),
+            "展开侧栏宽度应达到固定侧栏宽度：{:?}",
+            expanded_panel
+        );
+        assert!(
+            expanded_panel.right() <= expanded_row0.left(),
+            "展开侧栏不得压住首条消息：panel {expanded_panel:?} row {expanded_row0:?}"
+        );
+        assert!(
+            expanded_row0.left() > collapsed_row0.left() + px(100.),
+            "展开大纲时正文应右移让位：collapsed {collapsed_row0:?} expanded {expanded_row0:?}"
         );
 
         // 折叠后列表收起，标题按钮与窄轨仍在。
@@ -23182,6 +23713,20 @@ mod layout_tests {
         assert!(
             cx.debug_bounds("wb-outline-dash-0").is_some(),
             "折叠后回到窄轨"
+        );
+        let folded_row0 = cx
+            .debug_bounds("wb-user-row-0")
+            .expect("折叠后的首条消息行");
+        let folded_panel = cx.debug_bounds("wb-outline").expect("折叠后的窄轨");
+        assert!(
+            folded_panel.right() <= folded_row0.left(),
+            "折叠后窄轨仍不压住首条消息"
+        );
+        assert!(
+            (folded_row0.left() - collapsed_row0.left()).abs() <= px(1.0),
+            "折叠后正文回到窄轨留白：{:?} vs {:?}",
+            collapsed_row0,
+            folded_row0
         );
 
         // 再次展开并点击首条：滚到顶部并高亮首条。
@@ -23217,6 +23762,92 @@ mod layout_tests {
         assert!(
             cx.debug_bounds("wb-outline-dash-0").is_some(),
             "跳转后窄轨仍显示当前段"
+        );
+    }
+
+    /// 默认动效下大纲侧栏有有限的宽度过渡（先处于动画中，播完后达到完整宽度）；
+    /// reduce_motion 下瞬切（由主用例断言不调度帧）。
+    #[gpui_kit::test]
+    fn outline_expansion_has_finite_width_transition(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("临时目录");
+        let app_state = cx.update(|cx| {
+            cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
+        let workspace_root = dir.path().join("outline-motion");
+        std::fs::create_dir_all(&workspace_root).expect("工作区目录");
+        let workspace = Workspace::new(
+            "outline-motion",
+            workspace_root.to_string_lossy().to_string(),
+        );
+        let session = Session::new(&workspace.id, "workbench", "大纲动效");
+        let session_id = session.id.clone();
+        let workspace_id = workspace.id.clone();
+        let mut chat = ChatState::new();
+        chat.blocks.push(Block::User {
+            text: "第一条消息".to_string(),
+            message_id: None,
+        });
+        chat.blocks.push(Block::Assistant(AssistantBlock {
+            text: "## 小节\n这是一段用来撑高对话流的说明文字。".repeat(3),
+            thinking: String::new(),
+            thinking_open: false,
+            streaming: false,
+            usage: None,
+            duration_ms: 0,
+            message_id: None,
+        }));
+        chat.loaded = true;
+        view.update(cx, |view, cx| {
+            view.nodes = vec![WorkspaceNode {
+                workspace,
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(workspace_id);
+            view.active_session = Some(session_id.clone());
+            view.chats.insert(session_id.clone(), chat);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let toggle = cx.debug_bounds("wb-outline-toggle").expect("展开按钮");
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.outline_open));
+        assert!(
+            view.read_with(cx, |view, _| view
+                .outline_presence
+                .is_running(Instant::now())),
+            "默认动效下展开应启动有限宽度过渡"
+        );
+
+        // 过渡播放完成后达到固定侧栏宽度，正文已右移让位。
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            !view.read_with(cx, |view, _| view
+                .outline_presence
+                .is_running(Instant::now())),
+            "有限过渡播完应停止调度，不常驻动画"
+        );
+        let panel = cx.debug_bounds("wb-outline").expect("展开侧栏");
+        let row0 = cx.debug_bounds("wb-user-row-0").expect("首条消息行");
+        assert!(
+            (panel.size.width - px(outline::OUTLINE_PANEL_WIDTH)).abs() <= px(1.0),
+            "过渡结束宽度应落在固定侧栏宽度：{:?}",
+            panel
+        );
+        assert!(
+            panel.right() <= row0.left(),
+            "过渡完成后侧栏仍不压住正文：panel {panel:?} row {row0:?}"
         );
     }
 

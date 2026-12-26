@@ -14,6 +14,33 @@ pub(super) const MAX_OUTLINE_ENTRIES: usize = 32;
 pub(super) const HOLD_MS: Duration = Duration::from_millis(450);
 /// 阅读线：视口顶部往下这么多像素内的最后一段视为当前激活区。
 pub(super) const READING_LINE_OFFSET: f32 = 56.0;
+/// 大纲收起时左侧窄轨宽度（与正文留白配合，不压住消息正文）。
+pub(super) const OUTLINE_RAIL_WIDTH: f32 = 26.0;
+/// 大纲展开时左侧边栏宽度。
+pub(super) const OUTLINE_PANEL_WIDTH: f32 = 220.0;
+/// 展开侧栏距对话区左边缘的偏移。
+pub(super) const OUTLINE_PANEL_LEFT: f32 = 8.0;
+/// 展开侧栏与正文之间的呼吸间距。
+pub(super) const OUTLINE_PANEL_GAP: f32 = 12.0;
+/// 收起时对话正文左内边距：让出窄轨与间距。
+pub(super) const OUTLINE_RAIL_GUTTER: f32 = 46.0;
+/// 展开时对话正文左内边距：侧栏右缘 + 间距，正文随侧栏展开右移，不被遮挡。
+pub(super) const OUTLINE_PANEL_GUTTER: f32 =
+    OUTLINE_PANEL_LEFT + OUTLINE_PANEL_WIDTH + OUTLINE_PANEL_GAP;
+
+/// 侧栏宽度按显隐进度在窄轨与展开宽度之间插值；越界夹紧，保证过渡有限且可逆。
+pub(super) fn outline_panel_width(progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    OUTLINE_RAIL_WIDTH + (OUTLINE_PANEL_WIDTH - OUTLINE_RAIL_WIDTH) * t
+}
+
+/// 对话正文左内边距按显隐进度在窄轨留白与展开留白之间插值。
+///
+/// 始终比分栏右缘多出 [`OUTLINE_PANEL_GAP`]，过渡过程中也不会压住正文。
+pub(super) fn outline_transcript_gutter(progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    OUTLINE_RAIL_GUTTER + (OUTLINE_PANEL_GUTTER - OUTLINE_RAIL_GUTTER) * t
+}
 
 /// 大纲条目的来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -544,6 +571,42 @@ mod tests {
             outline.entries[0].label, "提示 0",
             "截断保留最早的条目，顺序不变"
         );
+    }
+
+    #[test]
+    fn outline_geometry_reserves_gutter_and_interpolates_finitely() {
+        assert_eq!(outline_panel_width(0.0), OUTLINE_RAIL_WIDTH);
+        assert_eq!(outline_panel_width(1.0), OUTLINE_PANEL_WIDTH);
+        assert_eq!(outline_transcript_gutter(0.0), OUTLINE_RAIL_GUTTER);
+        assert_eq!(outline_transcript_gutter(1.0), OUTLINE_PANEL_GUTTER);
+        // 越界输入夹紧，进度 0→1 时宽度与留白单调递增。
+        assert_eq!(outline_panel_width(-1.0), OUTLINE_RAIL_WIDTH);
+        assert_eq!(outline_panel_width(2.0), OUTLINE_PANEL_WIDTH);
+        assert_eq!(outline_transcript_gutter(-1.0), OUTLINE_RAIL_GUTTER);
+        assert_eq!(outline_transcript_gutter(2.0), OUTLINE_PANEL_GUTTER);
+        let mut last_width = 0.0;
+        let mut last_gutter = 0.0;
+        for step in 0..=10 {
+            let progress = step as f32 / 10.0;
+            let width = outline_panel_width(progress);
+            let gutter = outline_transcript_gutter(progress);
+            assert!(width > last_width || step == 0);
+            assert!(gutter > last_gutter || step == 0);
+            assert!(
+                gutter >= OUTLINE_PANEL_LEFT + width + 0.01,
+                "进度 {progress} 时正文留白 {gutter} 必须让开侧栏右缘 {}",
+                OUTLINE_PANEL_LEFT + width
+            );
+            last_width = width;
+            last_gutter = gutter;
+        }
+        const {
+            assert!(
+                OUTLINE_PANEL_GUTTER
+                    >= OUTLINE_PANEL_LEFT + OUTLINE_PANEL_WIDTH + OUTLINE_PANEL_GAP,
+                "展开留白至少要覆盖侧栏右缘与间距"
+            );
+        }
     }
 
     #[test]
