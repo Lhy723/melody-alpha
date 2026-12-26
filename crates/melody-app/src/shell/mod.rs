@@ -80,10 +80,10 @@ use pages::{
     ArtifactOpenHandler, ArtifactsData, ArtifactsPage, BoardResumeHandler, BoardSort,
     BoardSortHandler, BoardStatusFilter, BoardStatusFilterHandler, BoardViewState,
     BoardWorkspaceHandler, BotEntry, BotLaunchHandler, BotPage, BotPageActions, BotPresetHandler,
-    BotRemoveHandler, OverviewData, OverviewPage, PageActions, RoutineBotHandler, RoutineIdHandler,
-    RoutinePausedHandler, RoutinePresetHandler, RoutineScheduleKindHandler, RoutineToggleHandler,
-    RoutinesPage, RoutinesPageActions, SessionBoardData, UsageData, UsagePage,
-    ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
+    BotRemoveHandler, OverviewData, OverviewPage, OverviewSession, OverviewWorkspace, PageActions,
+    RoutineBotHandler, RoutineIdHandler, RoutinePausedHandler, RoutinePresetHandler,
+    RoutineScheduleKindHandler, RoutineToggleHandler, RoutinesPage, RoutinesPageActions,
+    SessionBoardData, UsageData, UsagePage, ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
 };
 use sidebar::{
     bot_group_sections, nav_customize_entries, nav_customize_menu_origin, NavCustomizeMenu,
@@ -495,6 +495,14 @@ pub struct ShellView {
     ///
     /// 只在进入总览页 / 点「刷新」/ 低频调度器 tick 时重建。
     session_board: SessionBoardData,
+    /// 总览页工作区卡片的展示信息（进入总览页时从工作台 SQLite 解析）。
+    ///
+    /// 渲染路径不读 SQLite；`None` 表示还没有活动工作区。
+    overview_workspace: Option<OverviewWorkspace>,
+    /// 总览页活跃会话卡片的展示信息（进入总览页时从工作台 SQLite 解析）。
+    ///
+    /// 渲染路径不读 SQLite；`None` 表示当前没有活跃会话。
+    overview_session: Option<OverviewSession>,
     /// 总览会话看板的搜索输入框（跨重绘保留查询词）。
     board_search_input: Entity<InputState>,
     /// 看板搜索输入的订阅（输入变化即重绘过滤结果）。
@@ -971,6 +979,8 @@ impl ShellView {
             artifacts: ArtifactsData::default(),
             artifacts_preview: None,
             session_board: SessionBoardData::default(),
+            overview_workspace: None,
+            overview_session: None,
             board_search_input,
             _board_search_subscription: board_search_subscription,
             board_status_filter: BoardStatusFilter::All,
@@ -2315,15 +2325,30 @@ impl ShellView {
         }
     }
 
-    /// 重新读取工作台会话与实时状态，刷新总览页的会话看板。
+    /// 重新读取工作台会话与实时状态，刷新总览页的会话看板与身份卡片。
     fn refresh_session_board(&mut self, cx: &mut Context<Self>) {
-        let config_root = self.app_state.read(cx).config_root();
+        let (config_root, active_workspace_id, active_session_id) = {
+            let state = self.app_state.read(cx);
+            let config = state.config_snapshot();
+            (
+                state.config_root(),
+                config.workbench.active_workspace_id,
+                config.workbench.active_session_id,
+            )
+        };
         let (live_statuses, hidden) = {
             let view = self.workbench_view.read(cx);
             let hidden: std::collections::HashSet<String> =
                 view.pending_delete_ids().into_iter().collect();
             (view.statuses.clone(), hidden)
         };
+        let (overview_workspace, overview_session) = read_overview_card_data(
+            &config_root,
+            active_workspace_id.as_deref(),
+            active_session_id.as_deref(),
+        );
+        self.overview_workspace = overview_workspace;
+        self.overview_session = overview_session;
         self.session_board = read_session_board_snapshot(&config_root, &live_statuses, &hidden);
         // 工作区选项来自当前快照：读取成功且原筛选工作区已不在快照里时清掉，避免停留在空结果。
         if self.session_board.error.is_none() {
@@ -3210,7 +3235,6 @@ impl ShellView {
             ShellRoute::Settings => self.settings_view.clone().into_any_element(),
             ShellRoute::Overview => {
                 let state = self.app_state.read(cx);
-                let config = state.config_snapshot();
                 let actions = page_actions_from(&dispatch);
                 let weak = cx.weak_entity();
                 let board_query = self.board_search_input.read(cx).value().to_string();
@@ -3218,8 +3242,8 @@ impl ShellView {
                     data: OverviewData {
                         enabled_plugins: self.plugin_center.read(cx).enabled_summaries(cx).len(),
                         agents: state.agent_catalog().len(),
-                        workspace: config.workbench.active_workspace_id.clone(),
-                        session: config.workbench.active_session_id.clone(),
+                        workspace: self.overview_workspace.clone(),
+                        session: self.overview_session.clone(),
                         board: self.session_board.clone(),
                     },
                     actions,
@@ -4335,6 +4359,69 @@ fn read_artifacts_snapshot(config_root: &Path, active_workspace_id: Option<&str>
     }
 }
 
+/// 读取总览页工作区 / 活跃会话卡片的展示信息。
+///
+/// 只读查询（不跑 migrate）：工作台数据库还没创建或读取失败时，仍按活动 id
+/// 是否存在如实给出「未知工作区」/「未命名会话」，不伪造名称、路径或 Agent。
+fn read_overview_card_data(
+    config_root: &Path,
+    active_workspace_id: Option<&str>,
+    active_session_id: Option<&str>,
+) -> (Option<OverviewWorkspace>, Option<OverviewSession>) {
+    if active_workspace_id.is_none() && active_session_id.is_none() {
+        return (None, None);
+    }
+    let fallback = || {
+        (
+            pages::resolve_overview_workspace(active_workspace_id, &[]),
+            pages::resolve_overview_session(active_session_id, &[], &[]),
+        )
+    };
+    let path = config_root.join("workbench").join("workbench.db");
+    if !path.exists() {
+        return fallback();
+    }
+    let result =
+        (|| -> agents_db::DbResult<(Vec<agents_db::Workspace>, Vec<agents_db::Session>)> {
+            // 只读查询：迁移由 WorkbenchStore::open / 引擎启动负责，这里再跑一次
+            // migrate 会和引擎线程的 open_db 并发抢写锁。
+            let db = agents_db::Db::open(&path)?;
+            let workspace_repo = agents_db::WorkspaceRepo::new(db.clone());
+            let session_repo = agents_db::SessionRepo::new(db);
+            let mut workspaces = Vec::new();
+            if let Some(workspace_id) = active_workspace_id {
+                if let Some(workspace) = workspace_repo.get(workspace_id)? {
+                    workspaces.push(workspace);
+                }
+            }
+            let mut sessions = Vec::new();
+            if let Some(session_id) = active_session_id {
+                if let Some(session) = session_repo.get(session_id)? {
+                    if !workspaces
+                        .iter()
+                        .any(|workspace| workspace.id == session.workspace_id)
+                    {
+                        if let Some(workspace) = workspace_repo.get(&session.workspace_id)? {
+                            workspaces.push(workspace);
+                        }
+                    }
+                    sessions.push(session);
+                }
+            }
+            Ok((workspaces, sessions))
+        })();
+    match result {
+        Ok((workspaces, sessions)) => (
+            pages::resolve_overview_workspace(active_workspace_id, &workspaces),
+            pages::resolve_overview_session(active_session_id, &sessions, &workspaces),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "读取总览工作区 / 活跃会话信息失败");
+            fallback()
+        }
+    }
+}
+
 /// 读取工作台 SQLite 的会话看板快照。
 ///
 /// 只读查询（不跑 migrate）；工作台数据库还没创建时返回空看板，读取失败时
@@ -4511,8 +4598,9 @@ mod tests {
     };
 
     use super::{
-        fallback_route_for, read_session_board_snapshot, sidebar_content_opacity, start_route_for,
-        MotionGenerations, ShellRoute, SidebarRouteWidth, SESSION_BOARD_MAX_ENTRIES,
+        fallback_route_for, read_overview_card_data, read_session_board_snapshot,
+        sidebar_content_opacity, start_route_for, MotionGenerations, ShellRoute, SidebarRouteWidth,
+        SESSION_BOARD_MAX_ENTRIES,
     };
     use crate::plugins::pages::PluginSummary;
     use crate::shell::pages::board_status_counts;
@@ -5565,6 +5653,60 @@ mod tests {
             !production.contains("on_rail_menu_escape"),
             "不能回退到 Escape 动作（菜单不抢焦点时永不触发）"
         );
+    }
+
+    #[test]
+    fn overview_card_data_resolves_real_names_from_db_and_falls_back_honestly(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let (workspace, session) = read_overview_card_data(dir.path(), Some("ws-1"), Some("s-1"));
+        let workspace = workspace.expect("有工作区 id 时必须有工作区卡片");
+        assert_eq!(workspace.name, "未知工作区", "数据库缺失时不能伪造名称");
+        assert!(workspace.path.is_none());
+        let session = session.expect("有会话 id 时必须有会话卡片");
+        assert_eq!(session.title, "未命名会话");
+        assert_eq!(session.workspace_name, "未知工作区");
+        assert!(session.agent.is_none());
+        assert_eq!(
+            read_overview_card_data(dir.path(), None, None),
+            (None, None)
+        );
+
+        let workbench_dir = dir.path().join("workbench");
+        std::fs::create_dir_all(&workbench_dir)?;
+        let db = agents_db::Db::open(&workbench_dir.join("workbench.db"))?;
+        db.migrate()?;
+        let mut stored_workspace = agents_db::Workspace::new("melody", "/tmp/melody");
+        stored_workspace.id = "ws-1".to_string();
+        agents_db::WorkspaceRepo::new(db.clone()).insert(&stored_workspace)?;
+        let mut stored_session = agents_db::Session::new("ws-1", "claude-code", "实现总览卡片");
+        stored_session.id = "s-1".to_string();
+        agents_db::SessionRepo::new(db.clone()).insert(&stored_session)?;
+        let mut untitled = agents_db::Session::new("ws-1", "codex", "");
+        untitled.id = "s-2".to_string();
+        agents_db::SessionRepo::new(db).insert(&untitled)?;
+
+        let (workspace, session) = read_overview_card_data(dir.path(), Some("ws-1"), Some("s-1"));
+        let workspace = workspace.expect("工作区记录存在");
+        assert_eq!(workspace.name, "melody");
+        assert_eq!(workspace.path.as_deref(), Some("/tmp/melody"));
+        let session = session.expect("会话记录存在");
+        assert_eq!(session.title, "实现总览卡片");
+        assert_eq!(session.workspace_name, "melody");
+        assert_eq!(session.agent.as_deref(), Some("claude-code"));
+
+        let (_, untitled_card) = read_overview_card_data(dir.path(), Some("ws-1"), Some("s-2"));
+        let untitled_card = untitled_card.expect("会话记录存在");
+        assert_eq!(untitled_card.title, "未命名会话");
+        assert_eq!(untitled_card.workspace_name, "melody");
+        assert_eq!(untitled_card.agent.as_deref(), Some("codex"));
+
+        let (_, missing) = read_overview_card_data(dir.path(), Some("ws-1"), Some("s-missing"));
+        let missing = missing.expect("缺失记录也要如实显示");
+        assert_eq!(missing.title, "未命名会话");
+        assert_eq!(missing.workspace_name, "未知工作区");
+        assert!(missing.agent.is_none());
+        Ok(())
     }
 
     #[test]

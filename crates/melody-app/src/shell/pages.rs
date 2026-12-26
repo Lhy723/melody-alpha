@@ -37,6 +37,26 @@ use crate::shell::artifacts_preview::{self, ArtifactPreview, PreviewContent};
 use crate::shell::ClickHandler;
 use crate::theme_bridge::ShellPalette;
 
+/// 总览页工作区卡片的展示信息（名称 + 路径）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverviewWorkspace {
+    /// 工作区展示名（记录缺失或名称为空时为「未知工作区」）。
+    pub name: String,
+    /// 工作区根目录（记录缺失或为空时为 `None`）。
+    pub path: Option<String>,
+}
+
+/// 总览页活跃会话卡片的展示信息（标题 + 工作区 + Agent）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverviewSession {
+    /// 会话标题（空标题或记录缺失时为「未命名会话」）。
+    pub title: String,
+    /// 所属工作区名称（找不到时为「未知工作区」）。
+    pub workspace_name: String,
+    /// 驱动会话的 Agent 预设 id（记录缺失或为空时为 `None`）。
+    pub agent: Option<String>,
+}
+
 /// 总览页的真实数据快照（由 `ShellView` 从 `AppState` 组装）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverviewData {
@@ -44,12 +64,99 @@ pub struct OverviewData {
     pub enabled_plugins: usize,
     /// Agent 目录条目数。
     pub agents: usize,
-    /// 上次选中的工作区 id（`None` 表示还没有工作区）。
-    pub workspace: Option<String>,
-    /// 上次选中的会话 id（`None` 表示当前没有活跃会话）。
-    pub session: Option<String>,
+    /// 上次选中的工作区展示信息（`None` 表示还没有工作区）。
+    pub workspace: Option<OverviewWorkspace>,
+    /// 上次选中的会话展示信息（`None` 表示当前没有活跃会话）。
+    pub session: Option<OverviewSession>,
     /// 跨工作区的会话看板快照。
     pub board: SessionBoardData,
+}
+
+/// 工作区 id 对应的展示名；记录缺失或名称为空时如实返回「未知工作区」。
+fn workspace_display_name(workspace_id: &str, workspaces: &[Workspace]) -> String {
+    workspaces
+        .iter()
+        .find(|workspace| workspace.id == workspace_id)
+        .map(|workspace| workspace.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("未知工作区")
+        .to_string()
+}
+
+/// 把活动工作区 id 与真实工作区记录解析成总览卡片展示信息。
+///
+/// 没有工作区 id 时返回 `None`（页面显示「未选择」）；id 存在但记录缺失或
+/// 名称为空时如实返回「未知工作区」，不伪造名称与路径。
+pub fn resolve_overview_workspace(
+    workspace_id: Option<&str>,
+    workspaces: &[Workspace],
+) -> Option<OverviewWorkspace> {
+    let workspace_id = workspace_id?;
+    let Some(workspace) = workspaces
+        .iter()
+        .find(|workspace| workspace.id == workspace_id)
+    else {
+        return Some(OverviewWorkspace {
+            name: "未知工作区".to_string(),
+            path: None,
+        });
+    };
+    let name = workspace.name.trim();
+    let path = workspace.root_path.trim();
+    Some(OverviewWorkspace {
+        name: if name.is_empty() {
+            "未知工作区".to_string()
+        } else {
+            name.to_string()
+        },
+        path: if path.is_empty() {
+            None
+        } else {
+            Some(path.to_string())
+        },
+    })
+}
+
+/// 把活动会话 id 与真实会话 / 工作区记录解析成总览卡片展示信息。
+///
+/// 没有会话 id 时返回 `None`（页面显示「无」）；id 存在但记录缺失时如实返回
+/// 「未命名会话」+「未知工作区」，不伪造标题、工作区与 Agent。
+pub fn resolve_overview_session(
+    session_id: Option<&str>,
+    sessions: &[Session],
+    workspaces: &[Workspace],
+) -> Option<OverviewSession> {
+    let session_id = session_id?;
+    let Some(session) = sessions.iter().find(|session| session.id == session_id) else {
+        return Some(OverviewSession {
+            title: "未命名会话".to_string(),
+            workspace_name: "未知工作区".to_string(),
+            agent: None,
+        });
+    };
+    let title = session.title.trim();
+    let agent = session.agent_id.trim();
+    Some(OverviewSession {
+        title: if title.is_empty() {
+            "未命名会话".to_string()
+        } else {
+            title.to_string()
+        },
+        workspace_name: workspace_display_name(&session.workspace_id, workspaces),
+        agent: if agent.is_empty() {
+            None
+        } else {
+            Some(agent.to_string())
+        },
+    })
+}
+
+/// 活跃会话卡片的次级说明：所属工作区 + 驱动会话的 Agent 预设。
+pub fn overview_session_meta(session: &OverviewSession) -> String {
+    match session.agent.as_deref() {
+        Some(agent) => format!("工作区 {} · Agent {agent}", session.workspace_name),
+        None => format!("工作区 {}", session.workspace_name),
+    }
 }
 
 /// 会话看板最多展示的会话数。
@@ -844,12 +951,14 @@ fn stat_card(
         )
         .child(
             div()
+                .truncate()
                 .text_size(px(20.))
                 .font_semibold()
                 .child(value.to_string()),
         )
         .child(
             div()
+                .truncate()
                 .text_xs()
                 .text_color(palette.muted_text)
                 .child(hint.to_string()),
@@ -953,6 +1062,29 @@ impl RenderOnce for OverviewPage {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = self.palette.clone();
         let selection = cx.theme().sidebar_accent;
+        let workspace_value = self
+            .data
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.name.clone())
+            .unwrap_or_else(|| "未选择".to_string());
+        let workspace_hint = match &self.data.workspace {
+            Some(workspace) => workspace
+                .path
+                .clone()
+                .unwrap_or_else(|| "路径未知".to_string()),
+            None => "当前上下文目录".to_string(),
+        };
+        let session_value = self
+            .data
+            .session
+            .as_ref()
+            .map(|session| session.title.clone())
+            .unwrap_or_else(|| "无".to_string());
+        let session_hint = match &self.data.session {
+            Some(session) => overview_session_meta(session),
+            None => "工作台 SQLite 中记录的会话".to_string(),
+        };
         let cards = v_flex()
             .w_full()
             .gap(px(14.))
@@ -962,15 +1094,15 @@ impl RenderOnce for OverviewPage {
                     .gap(px(10.))
                     .child(stat_card(
                         "工作区",
-                        self.data.workspace.as_deref().unwrap_or("未选择"),
-                        "当前上下文目录",
+                        &workspace_value,
+                        &workspace_hint,
                         &palette,
                         selection,
                     ))
                     .child(stat_card(
                         "活跃会话",
-                        self.data.session.as_deref().unwrap_or("无"),
-                        "工作台 SQLite 中记录的会话",
+                        &session_value,
+                        &session_hint,
                         &palette,
                         selection,
                     )),
@@ -3436,10 +3568,12 @@ mod tests {
         budget_percent, budget_percent_label, budget_ring_value, budget_summary_text,
         filter_board_sessions, format_bytes, format_relative_time, format_tokens,
         format_usage_badge, load_usage_snapshot, map_artifact_entries, map_daily_buckets,
-        map_session_board, month_start_ms, parse_monthly_budget_input, scan_workspace_artifacts,
+        map_session_board, month_start_ms, overview_session_meta, parse_monthly_budget_input,
+        resolve_overview_session, resolve_overview_workspace, scan_workspace_artifacts,
         session_status_label, short_day_label, ArtifactEntry, BoardSession, BoardSort,
-        BoardStatusFilter, BoardViewState, BudgetLevel, OverviewData, SessionBoardData,
-        TokenTotals, UsageDay, SESSION_BOARD_MAX_ENTRIES, USAGE_DAILY_DAYS,
+        BoardStatusFilter, BoardViewState, BudgetLevel, OverviewData, OverviewSession,
+        OverviewWorkspace, SessionBoardData, TokenTotals, UsageDay, SESSION_BOARD_MAX_ENTRIES,
+        USAGE_DAILY_DAYS,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -3455,15 +3589,86 @@ mod tests {
         let overview = OverviewData {
             enabled_plugins: 2,
             agents: 3,
-            workspace: Some("melody".to_string()),
+            workspace: Some(OverviewWorkspace {
+                name: "melody".to_string(),
+                path: Some("/tmp/melody".to_string()),
+            }),
             session: None,
             board: SessionBoardData::default(),
         };
         assert_eq!(overview.enabled_plugins, 2);
         assert_eq!(overview.agents, 3);
-        assert_eq!(overview.workspace.as_deref(), Some("melody"));
+        assert_eq!(
+            overview.workspace.as_ref().map(|w| w.name.as_str()),
+            Some("melody")
+        );
+        assert_eq!(
+            overview.workspace.as_ref().and_then(|w| w.path.as_deref()),
+            Some("/tmp/melody")
+        );
         assert!(overview.session.is_none());
         assert!(overview.board.sessions.is_empty());
+    }
+
+    #[test]
+    fn overview_cards_resolve_real_names_and_honest_fallbacks() -> TestResult {
+        use agents_db::{Session, Workspace};
+
+        let mut workspace = Workspace::new("melody", "/tmp/melody");
+        workspace.id = "ws-1".to_string();
+
+        let mut named = Session::new("ws-1", "claude-code", "实现总览卡片");
+        named.id = "s-1".to_string();
+
+        let mut untitled = Session::new("ws-1", "codex", "  ");
+        untitled.id = "s-2".to_string();
+
+        let workspaces = [workspace];
+        let sessions = [named, untitled];
+
+        let workspace_card = resolve_overview_workspace(Some("ws-1"), &workspaces)
+            .ok_or("有工作区 id 必须解析出卡片")?;
+        assert_eq!(workspace_card.name, "melody");
+        assert_eq!(workspace_card.path.as_deref(), Some("/tmp/melody"));
+        assert!(resolve_overview_workspace(None, &workspaces).is_none());
+
+        let missing_workspace = resolve_overview_workspace(Some("ws-missing"), &workspaces)
+            .ok_or("记录缺失仍要如实显示")?;
+        assert_eq!(missing_workspace.name, "未知工作区");
+        assert!(missing_workspace.path.is_none());
+
+        let session_card = resolve_overview_session(Some("s-1"), &sessions, &workspaces)
+            .ok_or("有会话 id 必须解析出卡片")?;
+        assert_eq!(session_card.title, "实现总览卡片");
+        assert_eq!(session_card.workspace_name, "melody");
+        assert_eq!(session_card.agent.as_deref(), Some("claude-code"));
+        assert_eq!(
+            overview_session_meta(&session_card),
+            "工作区 melody · Agent claude-code"
+        );
+        assert!(resolve_overview_session(None, &sessions, &workspaces).is_none());
+
+        let untitled_card = resolve_overview_session(Some("s-2"), &sessions, &workspaces)
+            .ok_or("空标题会话仍要如实显示")?;
+        assert_eq!(untitled_card.title, "未命名会话");
+        assert_eq!(untitled_card.workspace_name, "melody");
+        assert_eq!(untitled_card.agent.as_deref(), Some("codex"));
+
+        let missing_session = resolve_overview_session(Some("s-missing"), &sessions, &workspaces)
+            .ok_or("记录缺失仍要如实显示")?;
+        assert_eq!(missing_session.title, "未命名会话");
+        assert_eq!(missing_session.workspace_name, "未知工作区");
+        assert!(missing_session.agent.is_none());
+        assert_eq!(overview_session_meta(&missing_session), "工作区 未知工作区");
+        assert_eq!(
+            missing_session,
+            OverviewSession {
+                title: "未命名会话".to_string(),
+                workspace_name: "未知工作区".to_string(),
+                agent: None,
+            }
+        );
+        Ok(())
     }
 
     #[test]
