@@ -16,9 +16,8 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState},
-    sidebar::{Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenuItem},
-    v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
-    StyledExt as _,
+    sidebar::{Sidebar, SidebarCollapsible, SidebarItem, SidebarMenuItem},
+    v_flex, ActiveTheme as _, Collapsible, Disableable as _, Icon, Selectable as _, Sizable as _,
 };
 use gpui_kit::*;
 
@@ -34,7 +33,27 @@ use crate::settings::{SettingsEntry, SettingsSection};
 use crate::shell::icon_rail::ICON_RAIL_WIDTH;
 use crate::shell::titlebar::{SidebarTitleBar, TITLEBAR_HEIGHT};
 use crate::shell::{ClickHandler, SidebarActionHandler};
-use crate::theme_bridge::ShellPalette;
+use crate::theme_bridge::{
+    ShellPalette, CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT,
+    WEIGHT_MEDIUM, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+};
+
+/// Kettu 侧栏行字号（`--text-row` / `--ui-size`）。
+const SIDEBAR_ROW_FONT_SIZE: f32 = 13.0;
+/// Kettu 侧栏行高（`--text-row--line-height`）。
+const SIDEBAR_ROW_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 侧栏分组标签字号（`--text-small`）。
+const SIDEBAR_GROUP_FONT_SIZE: f32 = SMALL_FONT_SIZE;
+/// Kettu 侧栏分组标签行高（`--text-group--line-height`）。
+const SIDEBAR_GROUP_LINE_HEIGHT: f32 = 18.0;
+/// Kettu 侧栏提示 / 计数 / 快捷键字号（`--text-caption`）。
+const SIDEBAR_HINT_FONT_SIZE: f32 = CAPTION_FONT_SIZE;
+/// Kettu 侧栏提示行高（`--text-caption--line-height`）。
+const SIDEBAR_HINT_LINE_HEIGHT: f32 = 16.0;
+/// Kettu 设置侧栏标题字号（`kettu-settings__title`）。
+const SETTINGS_NAV_TITLE_FONT_SIZE: f32 = 14.0;
+/// Kettu 设置侧栏标题行高。
+const SETTINGS_NAV_TITLE_LINE_HEIGHT: f32 = 20.0;
 
 /// 侧边栏模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1188,8 +1207,59 @@ impl SidebarView {
     }
 }
 
+/// 设置侧栏分组：12px / 18px、字重 500、次级文字色的分组标题 + 13px 导航行。
+#[derive(Clone)]
+struct SettingsSidebarGroup {
+    label: SharedString,
+    children: Vec<SidebarMenuItem>,
+}
+
+impl Collapsible for SettingsSidebarGroup {
+    fn is_collapsed(&self) -> bool {
+        false
+    }
+
+    fn collapsed(self, _collapsed: bool) -> Self {
+        self
+    }
+}
+
+impl SidebarItem for SettingsSidebarGroup {
+    fn render(
+        self,
+        id: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let id = id.into();
+        v_flex()
+            .relative()
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .h(px(32.))
+                    .items_center()
+                    .text_size(px(SIDEBAR_GROUP_FONT_SIZE))
+                    .line_height(px(SIDEBAR_GROUP_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                    .text_color(cx.theme().sidebar_foreground.opacity(0.7))
+                    .child(self.label),
+            )
+            .child(
+                v_flex()
+                    .gap(px(8.))
+                    .children(self.children.into_iter().enumerate().map(|(ix, child)| {
+                        child
+                            .render(format!("{}-{}", id, ix), window, cx)
+                            .into_any_element()
+                    })),
+            )
+    }
+}
+
 /// 侧边栏内容段落：带标题的设置分组。
-type SidebarSection = SidebarGroup<SidebarMenuItem>;
+type SidebarSection = SettingsSidebarGroup;
 
 impl RenderOnce for SidebarView {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -1321,8 +1391,9 @@ fn render_plugin_header(panel: &PluginSidebar) -> AnyElement {
         .child(
             div()
                 .min_w_0()
-                .text_size(px(16.))
-                .font_semibold()
+                .text_size(px(HEADING_FONT_SIZE))
+                .line_height(px(HEADING_FONT_SIZE * UI_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                 .child(panel.name.clone()),
         )
         .child(actions)
@@ -1339,7 +1410,13 @@ impl SidebarView {
             .px(px(14.))
             .pt(px(2.))
             .pb(px(8.))
-            .child(div().text_size(px(20.)).font_semibold().child("设置"));
+            .child(
+                div()
+                    .text_size(px(SETTINGS_NAV_TITLE_FONT_SIZE))
+                    .line_height(px(SETTINGS_NAV_TITLE_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .child("设置"),
+            );
 
         if let Some(search) = self.settings_search.clone() {
             let escape_search = search.clone();
@@ -1353,6 +1430,7 @@ impl SidebarView {
                     .child(
                         Input::new(&search)
                             .small()
+                            .text_size(px(SIDEBAR_ROW_FONT_SIZE))
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search).size_4()),
                     ),
@@ -1360,7 +1438,8 @@ impl SidebarView {
         } else {
             header = header.child(
                 div()
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(18.))
                     .text_color(self.palette.muted_text)
                     .child("管理外观、布局与数据"),
             );
@@ -1406,11 +1485,19 @@ impl SidebarView {
         section: SettingsSection,
         entries: &[SettingsEntry],
     ) -> SidebarSection {
-        SidebarGroup::new(section.title()).children(entries.iter().map(|entry| {
-            SidebarMenuItem::new(entry.title())
-                .active(&self.active_settings == entry)
-                .on_click(self.dispatch(SidebarAction::SelectSettings(entry.clone())))
-        }))
+        SettingsSidebarGroup {
+            label: section.title().into(),
+            children: entries
+                .iter()
+                .map(|entry| {
+                    SidebarMenuItem::new(entry.title())
+                        .active(&self.active_settings == entry)
+                        .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                        .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                        .on_click(self.dispatch(SidebarAction::SelectSettings(entry.clone())))
+                })
+                .collect(),
+        }
     }
 
     /// 搜索无匹配时的中文空状态。
@@ -1429,19 +1516,23 @@ impl SidebarView {
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                    .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(self.palette.text)
                     .child("没有匹配的设置项"),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(18.))
                     .text_color(self.palette.muted_text)
                     .child(format!("没有找到「{query}」，试试搜索「外观」「字体」")),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(18.))
                     .text_color(self.palette.muted_text)
                     .child("按 Esc 清空搜索"),
             )
@@ -1491,7 +1582,8 @@ impl SidebarView {
             active: wb.active == WorkbenchNav::NewSession,
             end: Some(
                 div()
-                    .text_xs()
+                    .text_size(px(SIDEBAR_HINT_FONT_SIZE))
+                    .line_height(px(SIDEBAR_HINT_LINE_HEIGHT))
                     .text_color(palette.muted_text)
                     .child(new_shortcut)
                     .into_any_element(),
@@ -1511,7 +1603,8 @@ impl SidebarView {
                     .then(|| {
                         wb.usage_badge.as_ref().map(|badge| {
                             div()
-                                .text_xs()
+                                .text_size(px(SIDEBAR_HINT_FONT_SIZE))
+                                .line_height(px(SIDEBAR_HINT_LINE_HEIGHT))
                                 .text_color(palette.muted_text)
                                 .child(badge.clone())
                                 .into_any_element()
@@ -1693,7 +1786,8 @@ impl SidebarView {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_xs()
+                                .text_size(px(SMALL_FONT_SIZE))
+                                .line_height(px(18.))
                                 .text_color(palette.muted_text)
                                 .child("还没有 Bot"),
                         )
@@ -1808,13 +1902,17 @@ impl SidebarView {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_sm()
+                                            .text_size(px(SIDEBAR_GROUP_FONT_SIZE))
+                                            .line_height(px(SIDEBAR_GROUP_LINE_HEIGHT))
+                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                            .text_color(palette.muted_text)
                                             .child(section.name.clone()),
                                     )
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_xs()
+                                            .text_size(px(SIDEBAR_HINT_FONT_SIZE))
+                                            .line_height(px(SIDEBAR_HINT_LINE_HEIGHT))
                                             .text_color(palette.muted_text)
                                             .child(format!("{}", section.bots.len())),
                                     ),
@@ -1871,7 +1969,8 @@ impl SidebarView {
                                     .px(px(8.))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(SMALL_FONT_SIZE))
+                                            .line_height(px(18.))
                                             .text_color(palette.muted_text)
                                             .child("这个分组还没有 Bot。"),
                                     ),
@@ -1911,15 +2010,17 @@ impl SidebarView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
-                                        .font_semibold()
+                                        .text_size(px(SIDEBAR_GROUP_FONT_SIZE))
+                                        .line_height(px(SIDEBAR_GROUP_LINE_HEIGHT))
+                                        .font_weight(FontWeight(WEIGHT_MEDIUM))
                                         .text_color(palette.muted_text)
                                         .child(section.name.clone()),
                                 )
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_xs()
+                                        .text_size(px(SIDEBAR_HINT_FONT_SIZE))
+                                        .line_height(px(SIDEBAR_HINT_LINE_HEIGHT))
                                         .text_color(palette.muted_text)
                                         .child(format!("{}", section.bots.len())),
                                 ),
@@ -2070,8 +2171,9 @@ impl SidebarView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_sm()
-                                    .font_semibold()
+                                    .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                                    .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                                     .child(format!("{} 个更新", wb.update_count)),
                             )
                             .child(
@@ -2087,7 +2189,8 @@ impl SidebarView {
                         div()
                             .w_full()
                             .truncate()
-                            .text_xs()
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(18.))
                             .text_color(palette.muted_text)
                             .child(wb.update_detail),
                     )
@@ -2138,8 +2241,9 @@ impl SidebarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_xs()
-                    .font_semibold()
+                    .text_size(px(SMALL_FONT_SIZE))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                     .child(initial),
             )
             .child(
@@ -2147,7 +2251,9 @@ impl SidebarView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                    .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .child(wb.display_name.clone()),
             )
             .child(
@@ -2237,7 +2343,9 @@ impl SidebarView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
+                        .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                        .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_NORMAL))
                         .child(name.to_string()),
                 )
                 // A25：行尾工具占好位置，悬停时 150ms 渐显；隐藏期间不可点
@@ -2359,7 +2467,13 @@ impl SidebarView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                    .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(if active {
+                        WEIGHT_MEDIUM
+                    } else {
+                        WEIGHT_NORMAL
+                    }))
                     .child(label.to_string()),
             );
         if let Some(badge) = badge {
@@ -2414,8 +2528,9 @@ impl SidebarView {
             .px(px(4.))
             .py(px(4.))
             .cursor_pointer()
-            .text_xs()
-            .font_semibold()
+            .text_size(px(SIDEBAR_GROUP_FONT_SIZE))
+            .line_height(px(SIDEBAR_GROUP_LINE_HEIGHT))
+            .font_weight(FontWeight(WEIGHT_MEDIUM))
             .text_color(label_color)
             .child(
                 div()
@@ -2573,7 +2688,9 @@ impl RenderOnce for NavCustomizeMenu {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                            .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_NORMAL))
                             .text_color(label_color)
                             .child(entry.label),
                     )
@@ -2649,13 +2766,16 @@ impl RenderOnce for NavCustomizeMenu {
                     .pb(px(6.))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                            .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                             .text_color(theme.foreground)
                             .child("自定义导航"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(SIDEBAR_HINT_FONT_SIZE))
+                            .line_height(px(SIDEBAR_HINT_LINE_HEIGHT))
                             .text_color(theme.muted_foreground)
                             .child(format!("{} 项", self.entries.len())),
                     ),
