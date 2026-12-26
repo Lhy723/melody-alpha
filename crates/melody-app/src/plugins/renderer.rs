@@ -84,6 +84,24 @@ const MARKDOWN_READING_WIDTH: Pixels = px(720.);
 const MARKDOWN_BODY_SIZE: f32 = 14.;
 /// Markdown 正文行高（相对字号的倍数）。
 const MARKDOWN_LINE_HEIGHT: f32 = 1.65;
+/// Markdown 标题相对正文的字号比例（对齐 Kettu `--type-ratio-h1/h2/h3`）。
+const MARKDOWN_H1_SCALE: f32 = 1.3333;
+const MARKDOWN_H2_SCALE: f32 = 1.1;
+const MARKDOWN_H3_SCALE: f32 = 1.0;
+/// Markdown 行内代码相对正文的字号比例（Kettu `0.8667em`）。
+const MARKDOWN_INLINE_CODE_SCALE: f32 = 0.8667;
+/// Markdown 代码块字号与行高（Kettu `--text-code` 12px / 20px）。
+const MARKDOWN_CODE_SIZE: f32 = 12.;
+const MARKDOWN_CODE_LINE_HEIGHT: f32 = 1.7;
+/// Markdown 表格与引用块字号（Kettu 13px）。
+const MARKDOWN_TABLE_SIZE: f32 = 13.;
+const MARKDOWN_BLOCKQUOTE_SIZE: f32 = 13.;
+/// Markdown 标题行高（Kettu `--line-height-heading` / `--line-height-tight`）。
+const MARKDOWN_HEADING_LINE_HEIGHT: f32 = 1.4;
+const MARKDOWN_HEADING_TIGHT_LINE_HEIGHT: f32 = 1.35;
+const MARKDOWN_HEADING_3_LINE_HEIGHT: f32 = 1.5;
+/// Markdown 语言标签 / 说明文字字号（Kettu caption 11px）。
+const MARKDOWN_CAPTION_SIZE: f32 = 11.;
 /// 树 / 列表行与壳层原生侧栏一致的紧凑字号。
 const SIDEBAR_ROW_TEXT_SIZE: f32 = 13.;
 /// 侧栏行的左右内边距。
@@ -238,7 +256,7 @@ pub fn render_runtime_tier_chip(
         .py(px(1.))
         .rounded(px(999.))
         .bg(background)
-        .text_size(px(10.))
+        .text_size(px(11.))
         .text_color(tone)
         .child(runtime_tier_label(tier))
         .into_any_element()
@@ -284,7 +302,7 @@ pub fn render_runtime_tier_notice(
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.))
                         .text_color(palette.muted)
                         .child(body),
                 ),
@@ -4524,18 +4542,47 @@ fn render_markdown_blocks(
         children.push(match block {
             MappedBlock::Heading { level, text } => {
                 // 标题拉出上下呼吸间距：H1 居首收紧，H2/H3 靠上留白与前文分层。
-                let (size, padding_top, padding_bottom) = match level {
-                    1 => (24.0, 4.0, 4.0),
-                    2 => (19.0, 12.0, 2.0),
-                    3 => (16.0, 8.0, 0.0),
-                    _ => (MARKDOWN_BODY_SIZE, 8.0, 0.0),
+                // 字号比例与字重对齐 Kettu：H1 1.3333em 粗体，H2 1.1em / H3 1em 半粗。
+                let (size, padding_top, padding_bottom, weight, line_height, color) = match level {
+                    1 => (
+                        MARKDOWN_BODY_SIZE * MARKDOWN_H1_SCALE,
+                        4.0,
+                        4.0,
+                        FontWeight::BOLD,
+                        MARKDOWN_HEADING_TIGHT_LINE_HEIGHT,
+                        palette.foreground,
+                    ),
+                    2 => (
+                        MARKDOWN_BODY_SIZE * MARKDOWN_H2_SCALE,
+                        12.0,
+                        2.0,
+                        FontWeight::SEMIBOLD,
+                        MARKDOWN_HEADING_LINE_HEIGHT,
+                        palette.foreground,
+                    ),
+                    3 => (
+                        MARKDOWN_BODY_SIZE * MARKDOWN_H3_SCALE,
+                        8.0,
+                        0.0,
+                        FontWeight::SEMIBOLD,
+                        MARKDOWN_HEADING_3_LINE_HEIGHT,
+                        palette.foreground,
+                    ),
+                    _ => (
+                        MARKDOWN_BODY_SIZE,
+                        8.0,
+                        0.0,
+                        FontWeight::SEMIBOLD,
+                        MARKDOWN_HEADING_3_LINE_HEIGHT,
+                        palette.muted,
+                    ),
                 };
                 div()
                     .w_full()
                     .text_size(px(size))
-                    .line_height(relative(1.3))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.foreground)
+                    .line_height(relative(line_height))
+                    .font_weight(weight)
+                    .text_color(color)
                     .pt(px(padding_top))
                     .pb(px(padding_bottom))
                     .child(highlighted_plain_text(&text, highlight))
@@ -4543,7 +4590,7 @@ fn render_markdown_blocks(
             }
             MappedBlock::Summary(text) => div()
                 .w_full()
-                .text_size(px(13.))
+                .text_size(px(MARKDOWN_TABLE_SIZE))
                 .line_height(relative(1.4))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.muted)
@@ -4551,7 +4598,14 @@ fn render_markdown_blocks(
                 .pb(px(2.))
                 .child(highlighted_plain_text(&text, highlight))
                 .into_any_element(),
-            MappedBlock::Paragraph(text) => inline_line_aligned(&text, palette, None, highlight),
+            MappedBlock::Paragraph(text) => inline_line_aligned(
+                &text,
+                palette,
+                None,
+                highlight,
+                MARKDOWN_BODY_SIZE,
+                palette.foreground,
+            ),
             MappedBlock::Bullet(text) => h_flex()
                 .w_full()
                 .items_start()
@@ -4564,12 +4618,14 @@ fn render_markdown_blocks(
                         .text_color(palette.muted)
                         .child("•"),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(inline_line_aligned(&text, palette, None, highlight)),
-                )
+                .child(div().flex_1().min_w_0().child(inline_line_aligned(
+                    &text,
+                    palette,
+                    None,
+                    highlight,
+                    MARKDOWN_BODY_SIZE,
+                    palette.foreground,
+                )))
                 .into_any_element(),
             MappedBlock::Ordered { number, text } => h_flex()
                 .w_full()
@@ -4584,12 +4640,14 @@ fn render_markdown_blocks(
                         .text_color(palette.muted)
                         .child(format!("{number}.")),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(inline_line_aligned(&text, palette, None, highlight)),
-                )
+                .child(div().flex_1().min_w_0().child(inline_line_aligned(
+                    &text,
+                    palette,
+                    None,
+                    highlight,
+                    MARKDOWN_BODY_SIZE,
+                    palette.foreground,
+                )))
                 .into_any_element(),
             // 一整条连续引用块：左侧一条不断开的竖线 + 整块浅底，不再每行一根断竖线。
             MappedBlock::Quote(lines) => h_flex()
@@ -4615,7 +4673,16 @@ fn render_markdown_blocks(
                             .children(
                                 lines
                                     .iter()
-                                    .map(|line| inline_line_aligned(line, palette, None, highlight))
+                                    .map(|line| {
+                                        inline_line_aligned(
+                                            line,
+                                            palette,
+                                            None,
+                                            highlight,
+                                            MARKDOWN_BLOCKQUOTE_SIZE,
+                                            palette.muted,
+                                        )
+                                    })
                                     .collect::<Vec<_>>(),
                             ),
                     ),
@@ -4700,9 +4767,15 @@ fn render_markdown_table(
                         palette,
                         align.get(column),
                         highlight,
+                        MARKDOWN_TABLE_SIZE,
+                        if is_header {
+                            palette.muted
+                        } else {
+                            palette.foreground
+                        },
                     ));
                 if is_header {
-                    cell = cell.font_weight(FontWeight::SEMIBOLD);
+                    cell = cell.font_weight(FontWeight::MEDIUM);
                 }
                 cell.into_any_element()
             }))
@@ -4740,6 +4813,8 @@ fn inline_line_aligned(
     palette: &TokenPalette,
     align: Option<&Align>,
     highlight: Option<&MarkdownFindHighlight<'_>>,
+    size: f32,
+    color: Hsla,
 ) -> AnyElement {
     let spans = parse_inline_mapped(text);
     let mono = "monospace";
@@ -4751,9 +4826,9 @@ fn inline_line_aligned(
     };
     row.children(spans.into_iter().map(|span| {
         let mut element = div()
-            .text_size(px(MARKDOWN_BODY_SIZE))
-            .line_height(relative(MARKDOWN_LINE_HEIGHT))
-            .text_color(palette.foreground);
+            .text_size(px(size))
+            .line_height(px(size * MARKDOWN_LINE_HEIGHT))
+            .text_color(color);
         if span.bold {
             element = element.font_weight(FontWeight::SEMIBOLD);
         }
@@ -4765,7 +4840,8 @@ fn inline_line_aligned(
                 .px(px(3.))
                 .rounded(px(4.))
                 .bg(palette.surface)
-                .font_family(mono);
+                .font_family(mono)
+                .text_size(px(size * MARKDOWN_INLINE_CODE_SCALE));
         }
         element
             .child(highlighted_plain_text(&span.text, highlight))
@@ -4846,7 +4922,7 @@ fn render_code_block(
         .py(px(4.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(MARKDOWN_CAPTION_SIZE))
                 .text_color(palette.muted)
                 .child(language_owned.clone().unwrap_or_else(|| "text".to_string())),
         )
@@ -4887,7 +4963,8 @@ fn render_code_block(
             .child(
                 div()
                     .font_family("monospace")
-                    .text_size(px(12.))
+                    .text_size(px(MARKDOWN_CODE_SIZE))
+                    .line_height(relative(MARKDOWN_CODE_LINE_HEIGHT))
                     .text_color(palette.foreground)
                     .child(truncate_lines(code, MAX_CODE_BLOCK_LINES)),
             ),
@@ -4910,7 +4987,7 @@ fn render_code_body(
     if let Some(label) = title.or(language) {
         body = body.child(
             div()
-                .text_size(px(11.))
+                .text_size(px(MARKDOWN_CAPTION_SIZE))
                 .text_color(palette.muted)
                 .child(label.to_string()),
         );
@@ -4921,7 +4998,8 @@ fn render_code_body(
             .w_full()
             .overflow_x_scroll()
             .font_family("monospace")
-            .text_size(px(12.))
+            .text_size(px(MARKDOWN_CODE_SIZE))
+            .line_height(relative(MARKDOWN_CODE_LINE_HEIGHT))
             .text_color(palette.foreground)
             .child(highlighted_plain_text(code, highlight)),
     )

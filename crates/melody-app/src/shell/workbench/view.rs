@@ -74,6 +74,7 @@ use crate::terminal_surface::{
     TerminalHooks, TerminalInputHook, TerminalPane, TerminalSelection, TerminalSelectionEndHook,
     TerminalSurface,
 };
+use crate::theme_bridge::Typography;
 
 #[path = "approval.rs"]
 mod approval;
@@ -4311,6 +4312,7 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::from_app(cx);
+        let typography = self.typography(cx);
         let Palette {
             border,
             panel,
@@ -4391,7 +4393,11 @@ impl WorkbenchView {
                 .small()
                 .accessibility_label("收起大纲")
                 .icon(Icon::new(chevron).with_size(px(11.)))
-                .label(format!("大纲 · {}", outline.count_label()))
+                .child(
+                    div()
+                        .text_size(px(typography.small_size))
+                        .child(format!("大纲 · {}", outline.count_label())),
+                )
                 .on_click(move |_, _, cx| {
                     let _ = weak_toggle.update(cx, |view, cx| view.toggle_outline(cx));
                 }),
@@ -4446,7 +4452,8 @@ impl WorkbenchView {
                     .custom(variant)
                     .small()
                     .w_full()
-                    .label(label)
+                    .accessibility_label(label.clone())
+                    .child(div().text_size(px(typography.small_size)).child(label))
                     .on_click(move |_, _, cx| {
                         let _ = weak_entry
                             .update(cx, |view, cx| view.jump_to_outline(index, block, cx));
@@ -4460,7 +4467,7 @@ impl WorkbenchView {
                 div()
                     .px(px(6.))
                     .py(px(2.))
-                    .text_size(px(10.))
+                    .text_size(px(typography.caption_size))
                     .text_color(muted)
                     .child(note),
             );
@@ -6505,7 +6512,7 @@ impl WorkbenchView {
                                         .flex_shrink_0()
                                         .max_w(px(72.))
                                         .truncate()
-                                        .text_size(px(10.))
+                                        .text_size(px(11.))
                                         .text_color(muted.alpha(0.7))
                                         .child(entry.workspace_name.clone()),
                                 )
@@ -6525,8 +6532,15 @@ impl WorkbenchView {
         probe(section, "wb-archived-section").into_any_element()
     }
 
+    /// 当前外观解析出的排版快照（Kettu 字号 / 行高 / 字重 token）。
+    fn typography(&self, cx: &App) -> Typography {
+        crate::theme_bridge::typography(self.app_state.read(cx).appearance())
+    }
+
     fn render_main_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let typography = self.typography(cx);
         let title = match (self.active_node(), self.active_session()) {
             (Some(node), Some(session)) => format!("{} / {}", node.workspace.name, session.title),
             (Some(node), None) => node.workspace.name.clone(),
@@ -6566,7 +6580,12 @@ impl WorkbenchView {
                 .px(px(6.))
                 .py(px(1.))
                 .child(Icon::new(gpui_kit::assets::IconName::GitBranch).size_3())
-                .child(div().text_size(px(10.)).text_color(muted).child(branch))
+                .child(
+                    div()
+                        .text_size(px(typography.caption_size))
+                        .text_color(muted)
+                        .child(branch),
+                )
                 .into_any_element()
         });
         let new_session = {
@@ -6897,8 +6916,10 @@ impl WorkbenchView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
-                            .text_color(muted)
+                            .text_size(px(typography.subheading_size))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(foreground)
                             .child(title),
                     )
                     .children(branch_badge),
@@ -7000,7 +7021,12 @@ impl WorkbenchView {
             .border_b_1()
             .border_color(border.alpha(0.4))
             .child(Icon::new(IconName::Wrench).size_4().text_color(muted))
-            .child(div().text_sm().font_semibold().child("Harness"))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Harness"),
+            )
             .child(div().flex_1())
             .child(close);
         let selector = self.render_harness_selector(weak, cx);
@@ -7213,7 +7239,13 @@ impl WorkbenchView {
                 .bg(background)
                 .shadow(vec![box_shadow(0., 8., 24., 0., black().opacity(0.18))])
                 .child(Icon::new(IconName::Trash).size_3().text_color(muted))
-                .child(div().max_w(px(260.)).truncate().text_sm().child(message))
+                .child(
+                    div()
+                        .max_w(px(260.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(message),
+                )
                 .child(probe(
                     Button::new("wb-undo-delete-action")
                         .ghost()
@@ -7289,7 +7321,13 @@ impl WorkbenchView {
                 .bg(background)
                 .shadow(vec![box_shadow(0., 8., 24., 0., black().opacity(0.18))])
                 .child(Icon::new(IconName::Archive).size_3().text_color(muted))
-                .child(div().max_w(px(260.)).truncate().text_sm().child(message))
+                .child(
+                    div()
+                        .max_w(px(260.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(message),
+                )
                 .child(probe(
                     Button::new("wb-undo-archive-action")
                         .ghost()
@@ -7358,7 +7396,7 @@ impl WorkbenchView {
             .bg(theme.muted.alpha(0.35))
             .px(px(10.))
             .py(px(7.))
-            .text_size(px(12.))
+            .text_size(px(13.))
             .text_color(if openable { foreground } else { danger })
             .child(display);
         let hover_block = hover_full.then(|| {
@@ -7469,8 +7507,9 @@ impl WorkbenchView {
             .shadow(vec![box_shadow(0., 12., 32., 0., black().opacity(0.22))])
             .child(
                 div()
-                    .text_size(px(14.))
-                    .font_semibold()
+                    .text_size(px(15.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(foreground)
                     .child("打开外部链接？"),
             )
@@ -7478,19 +7517,19 @@ impl WorkbenchView {
         if !openable {
             card = card.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .text_color(danger)
                     .child("仅支持打开 http / https 链接，已阻止该地址。"),
             );
         } else if let Some(feedback) = feedback {
             card = card.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .text_color(success)
                     .child(feedback.to_string()),
             );
         } else {
-            card = card.child(div().text_size(px(11.)).text_color(muted).child(
+            card = card.child(div().text_size(px(12.)).text_color(muted).child(
                 if state.is_truncated() {
                     "将在系统默认浏览器中打开。悬停地址可查看完整链接。"
                 } else {
@@ -7829,6 +7868,7 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = palette_from_app(cx);
+        let typography = self.typography(cx);
         // 历史还没到（`chats` 里没有这条会话）与历史为空走同一个空态：
         // 否则 `History` 到达前的那几帧会闪成一片纯白。
         if !self
@@ -7846,18 +7886,22 @@ impl WorkbenchView {
                 .justify_center()
                 .gap_2()
                 .px(px(24.))
-                .child(div().text_size(px(13.)).child("正在载入对话…"))
+                .child(
+                    div()
+                        .text_size(px(typography.ui_size))
+                        .child("正在载入对话…"),
+                )
                 .child(
                     div()
                         .max_w(px(560.))
                         .truncate()
-                        .text_size(px(11.))
+                        .text_size(px(typography.caption_size))
                         .text_color(muted)
                         .child(workspace_path.to_string()),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(typography.caption_size))
                         .text_color(muted)
                         .child("输入一条指令，Agent 会在当前工作区里执行。"),
                 )
@@ -7922,6 +7966,7 @@ impl WorkbenchView {
                 find_overlay.as_ref(),
                 &copy_phases,
                 reduce_motion,
+                &typography,
                 cx,
             ));
         }
@@ -8025,7 +8070,7 @@ impl WorkbenchView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(typography.caption_size))
                             .text_color(theme_foreground)
                             .child("跳到最新"),
                     )
@@ -8037,7 +8082,7 @@ impl WorkbenchView {
                                 .child(div().size(px(6.)).rounded_full().bg(theme_primary))
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(typography.caption_size))
                                         .text_color(theme_primary)
                                         .child("新消息"),
                                 ),
@@ -8081,7 +8126,7 @@ impl WorkbenchView {
                                 div()
                                     .max_w(px(320.))
                                     .truncate()
-                                    .text_size(px(11.))
+                                    .text_size(px(typography.caption_size))
                                     .text_color(theme_foreground)
                                     .child(format!("{label} · {preview}")),
                             )
@@ -8230,6 +8275,7 @@ impl WorkbenchView {
             window.request_animation_frame();
         }
         let theme = cx.theme();
+        let typography = self.typography(cx);
         let border = theme.border;
         let surface = theme.muted;
         let muted = theme.muted_foreground;
@@ -8297,7 +8343,9 @@ impl WorkbenchView {
                         div()
                             .w_full()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(typography.subheading_size))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(foreground)
                             .child(card.title.clone()),
                     )
@@ -8307,7 +8355,7 @@ impl WorkbenchView {
                             this.child(
                                 div()
                                     .w_full()
-                                    .text_size(px(11.))
+                                    .text_size(px(typography.small_size))
                                     .text_color(muted)
                                     .child(card.message.clone()),
                             )
@@ -8318,7 +8366,7 @@ impl WorkbenchView {
                 this.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.))
+                        .text_size(px(typography.small_size))
                         .text_color(muted)
                         .child(format!("还有 {remaining} 个待回答")),
                 )
@@ -8330,7 +8378,7 @@ impl WorkbenchView {
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(typography.small_size))
                             .text_color(muted)
                             .child(format!("问题 {step_label}")),
                     )
@@ -8375,7 +8423,7 @@ impl WorkbenchView {
                     .bg(primary.alpha(0.14))
                     .px(px(5.))
                     .py(px(1.))
-                    .text_size(px(10.))
+                    .text_size(px(typography.caption_size))
                     .text_color(primary)
                     .child("必答"),
             );
@@ -8384,7 +8432,7 @@ impl WorkbenchView {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(13.))
+                .text_size(px(typography.ui_size))
                 .text_color(foreground)
                 .child(question.title.clone()),
         );
@@ -8393,7 +8441,7 @@ impl WorkbenchView {
             body = body.child(
                 div()
                     .w_full()
-                    .text_size(px(11.))
+                    .text_size(px(typography.ui_size))
                     .text_color(muted)
                     .child(description),
             );
@@ -8443,14 +8491,14 @@ impl WorkbenchView {
                 };
                 let mut label_col = v_flex().flex_1().min_w_0().gap(px(1.)).child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(typography.ui_size))
                         .text_color(foreground)
                         .child(option.label.clone()),
                 );
                 if let Some(description) = option.description.clone() {
                     label_col = label_col.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(typography.small_size))
                             .text_color(muted)
                             .child(description),
                     );
@@ -8482,7 +8530,7 @@ impl WorkbenchView {
                     row = row.child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(9.))
+                            .text_size(px(typography.caption_size))
                             .text_color(muted)
                             .child(format!("{}", index + 1)),
                     );
@@ -8517,7 +8565,8 @@ impl WorkbenchView {
             probe(
                 Button::new("wb-question-back")
                     .small()
-                    .label("上一步")
+                    .accessibility_label("上一步")
+                    .child(div().text_size(px(typography.ui_size)).child("上一步"))
                     .disabled(is_first)
                     .on_click(move |_, _, cx| {
                         let _ = weak_back.update(cx, |view, cx| view.back_question(cx));
@@ -8530,7 +8579,8 @@ impl WorkbenchView {
             probe(
                 Button::new("wb-question-decline")
                     .small()
-                    .label("拒绝")
+                    .accessibility_label("拒绝")
+                    .child(div().text_size(px(typography.ui_size)).child("拒绝"))
                     .on_click(move |_, _, cx| {
                         let _ = weak_decline.update(cx, |view, cx| {
                             view.submit_question(QuestionAction::Decline, cx);
@@ -8544,7 +8594,8 @@ impl WorkbenchView {
             probe(
                 Button::new("wb-question-cancel")
                     .small()
-                    .label("取消")
+                    .accessibility_label("取消")
+                    .child(div().text_size(px(typography.ui_size)).child("取消"))
                     .on_click(move |_, _, cx| {
                         let _ = weak_cancel.update(cx, |view, cx| {
                             view.submit_question(QuestionAction::Cancel, cx);
@@ -8563,7 +8614,8 @@ impl WorkbenchView {
                 Button::new("wb-question-next")
                     .primary()
                     .small()
-                    .label(label)
+                    .accessibility_label(label)
+                    .child(div().text_size(px(typography.ui_size)).child(label))
                     .disabled(disabled)
                     .on_click(move |_, _, cx| {
                         let _ = weak_primary.update(cx, |view, cx| {
@@ -8604,7 +8656,12 @@ impl WorkbenchView {
                 v_flex()
                     .w_full()
                     .gap_1()
-                    .child(div().text_size(px(11.)).text_color(muted).child(label))
+                    .child(
+                        div()
+                            .text_size(px(typography.small_size))
+                            .text_color(muted)
+                            .child(label),
+                    )
                     .child(probe(
                         div().w_full().child(Input::new(&input).small().w_full()),
                         "wb-question-input",
@@ -8635,7 +8692,10 @@ impl WorkbenchView {
                             muted,
                         ),
                     };
-                    div().text_size(px(10.)).text_color(hint_color).child(hint)
+                    div()
+                        .text_size(px(typography.small_size))
+                        .text_color(hint_color)
+                        .child(hint)
                 })
                 .child(primary_button),
         );
@@ -8660,6 +8720,7 @@ impl WorkbenchView {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let typography = self.typography(cx);
         let Some(chat) = self.chats.get(session_id) else {
             return div().into_any_element();
         };
@@ -8717,7 +8778,14 @@ impl WorkbenchView {
                     }
                     block = block.child(probe(badges, "wb-perm-risk"));
                 }
-                block = block.child(div().w_full().text_size(px(11.)).child(command));
+                block = block.child(
+                    div()
+                        .w_full()
+                        .font_family(mono.clone())
+                        .text_size(px(typography.small_size))
+                        .line_height(relative(typography.code_line_height))
+                        .child(command),
+                );
                 body = body.child(block);
             }
             let chips = approval::path_chips(&permission.paths);
@@ -8738,14 +8806,14 @@ impl WorkbenchView {
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(typography.small_size))
                                 .text_color(foreground)
                                 .child(chip.label.clone()),
                         );
                     if !chip.dir.is_empty() {
                         chip_row = chip_row.child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(typography.caption_size))
                                 .text_color(muted)
                                 .child(chip.dir.clone()),
                         );
@@ -8763,6 +8831,7 @@ impl WorkbenchView {
                     &accent,
                     &foreground,
                     &mono,
+                    &typography,
                 ));
             }
             let mut options = h_flex().w_full().gap_1().flex_wrap();
@@ -8781,7 +8850,8 @@ impl WorkbenchView {
                     request_id, option_id
                 )))
                 .small()
-                .label(label);
+                .accessibility_label(label.clone())
+                .child(div().text_size(px(typography.ui_size)).child(label));
                 let button = if option.allow {
                     button.primary()
                 } else {
@@ -8826,13 +8896,15 @@ impl WorkbenchView {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(12.))
+                                        .text_size(px(typography.subheading_size))
+                                        .line_height(px(20.))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .child(permission.title.clone()),
                                 )
                                 .when(queue > 1, |element| {
                                     element.child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(typography.small_size))
                                             .text_color(muted)
                                             .child(format!("还有 {queue} 个待审批")),
                                     )
@@ -9124,6 +9196,7 @@ impl WorkbenchView {
             return None;
         }
         let theme = cx.theme();
+        let typography = self.typography(cx);
         let muted = theme.muted_foreground;
         let accent = theme.accent;
         let success = theme.success;
@@ -9160,10 +9233,16 @@ impl WorkbenchView {
                         .size_3()
                         .text_color(accent),
                 )
-                .child(div().text_size(px(11.)).text_color(muted).child("任务计划"))
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(typography.small_size))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child("任务计划"),
+                )
+                .child(
+                    div()
+                        .text_size(px(typography.small_size))
                         .text_color(muted.alpha(0.75))
                         .child(format!("{done}/{total}")),
                 )
@@ -9215,7 +9294,7 @@ impl WorkbenchView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(typography.small_size))
                             .text_color(if checked { muted.alpha(0.7) } else { muted })
                             .when(checked, |this| this.line_through())
                             .child(entry.content.clone()),
@@ -9285,6 +9364,7 @@ impl WorkbenchView {
             )
         };
         let theme = cx.theme();
+        let typography = self.typography(cx);
         let border = theme.border;
         let surface = theme.muted;
         let foreground = theme.foreground;
@@ -9330,8 +9410,8 @@ impl WorkbenchView {
             .child(Icon::new(IconName::Split).size_3().text_color(badge_color))
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .font_semibold()
+                    .text_size(px(typography.small_size))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(foreground)
                     .child("子智能体"),
             )
@@ -9342,7 +9422,7 @@ impl WorkbenchView {
                     .bg(badge_color.alpha(0.12))
                     .px(px(5.))
                     .py(px(1.))
-                    .text_size(px(10.))
+                    .text_size(px(typography.caption_size))
                     .text_color(badge_color)
                     .child(badge_text),
                 "wb-subagent-count",
@@ -9365,7 +9445,7 @@ impl WorkbenchView {
                 div()
                     .id("wb-subagent-note")
                     .w_full()
-                    .text_size(px(10.5))
+                    .text_size(px(typography.small_size))
                     .text_color(warning)
                     .child(note),
                 "wb-subagent-note",
@@ -9383,7 +9463,7 @@ impl WorkbenchView {
                 .pt(px(2.) + rise)
                 .opacity(opacity);
             for row in &model.rows {
-                list = list.child(render_subagent_bar_row(weak, row, cx));
+                list = list.child(render_subagent_bar_row(weak, row, &typography, cx));
             }
             card = card.child(list);
         }
@@ -9444,6 +9524,7 @@ impl WorkbenchView {
             })
             .collect();
         let palette = Palette::from_app(cx);
+        let typography = self.typography(cx);
         let Palette {
             border,
             surface,
@@ -9504,14 +9585,15 @@ impl WorkbenchView {
             .px(px(4.))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(typography.small_size))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
                     .child(format!("排队 · {} 条", rows.len())),
             )
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(11.))
+                    .text_size(px(typography.small_size))
                     .text_color(subtitle)
                     .child(hint),
             )
@@ -9537,7 +9619,7 @@ impl WorkbenchView {
                         .rounded(px(4.))
                         .px(px(5.))
                         .py(px(1.))
-                        .text_size(px(11.))
+                        .text_size(px(typography.small_size))
                         .text_color(primary)
                         .cursor_pointer()
                         .hover(|style| style.bg(hover))
@@ -9593,7 +9675,7 @@ impl WorkbenchView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(typography.ui_size))
                             .text_color(foreground)
                             .child(row.text.clone()),
                     )
@@ -9601,7 +9683,7 @@ impl WorkbenchView {
                         this.child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.))
+                                .text_size(px(typography.caption_size))
                                 .text_color(muted)
                                 .child(format!("附件 {}", row.attachments)),
                         )
@@ -9645,6 +9727,7 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::from_app(cx);
+        let typography = self.typography(cx);
         let (primary, border, surface) = (palette.primary, palette.border, palette.surface);
         let border_color = if self.composer_focused {
             primary.alpha(0.55)
@@ -9757,7 +9840,8 @@ impl WorkbenchView {
             let button = Button::new("wb-composer-send")
                 .primary()
                 .small()
-                .label("发送")
+                .accessibility_label("发送")
+                .child(div().text_size(px(typography.ui_size)).child("发送"))
                 .icon(Icon::new(gpui_kit::assets::IconName::ArrowUp).size_3())
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = weak_down.update(cx, |view, cx| {
@@ -9791,7 +9875,8 @@ impl WorkbenchView {
                 Button::new("wb-composer-stop")
                     .danger()
                     .small()
-                    .label("停止")
+                    .accessibility_label("停止")
+                    .child(div().text_size(px(typography.ui_size)).child("停止"))
                     .icon(Icon::new(gpui_kit::assets::IconName::Square).size_3())
                     .on_click(move |_, _, cx| {
                         let _ = weak_stop.update(cx, |view, cx| view.cancel_turn(cx));
@@ -9831,7 +9916,7 @@ impl WorkbenchView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.))
+                            .text_size(px(typography.caption_size))
                             .text_color(primary)
                             .child(label),
                     )
@@ -9840,7 +9925,7 @@ impl WorkbenchView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(typography.small_size))
                             .text_color(subtitle)
                             .child(preview),
                     )
@@ -9866,7 +9951,7 @@ impl WorkbenchView {
                             })
                             .child(
                                 Icon::new(IconName::X)
-                                    .with_size(px(10.))
+                                    .with_size(px(11.))
                                     .text_color(subtitle),
                             ),
                         "wb-composer-quote-remove",
@@ -9910,6 +9995,9 @@ impl WorkbenchView {
                     .h(px(52.))
                     .bordered(false)
                     .appearance(false)
+                    .font_family(typography.ui_font_family.clone())
+                    .text_size(px(typography.thread_prose_size))
+                    .line_height(relative(typography.prose_line_height))
                     .accessibility_id("wb-composer-input"),
             )
             .when_some(mention_popover, |this, popover| this.child(popover))
@@ -10238,7 +10326,8 @@ impl WorkbenchView {
             .max_w(px(260.))
             .ghost()
             .small()
-            .label(label)
+            .accessibility_label(label.clone())
+            .child(div().text_size(px(13.)).child(label))
             .dropdown_caret(true);
         // 和其他浮层一样锚在按钮上方：Composer 贴底，上方才有空间放列表。
         let mut popover = Popover::new("wb-composer-model")
@@ -10299,7 +10388,7 @@ impl WorkbenchView {
                             .with_size(px(13.))
                             .text_color(muted),
                     )
-                    .child(div().text_size(px(12.)).child("终端"))
+                    .child(div().text_size(px(13.)).child("终端"))
             };
             let new_terminal = {
                 let weak = weak.clone();
@@ -10355,7 +10444,7 @@ impl WorkbenchView {
                     .items_center()
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .when(selected, |element| element.bg(accent.alpha(0.16)))
                     .hover(move |style| style.bg(hover))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -10464,7 +10553,7 @@ impl WorkbenchView {
                 .justify_center()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(13.))
                         .text_color(cx.theme().muted_foreground)
                         .child("先在左栏添加本地仓库"),
                 )
@@ -10478,7 +10567,7 @@ impl WorkbenchView {
             .gap_2()
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(13.))
                     .text_color(cx.theme().muted_foreground)
                     .child("还没有终端"),
             )
@@ -10594,8 +10683,28 @@ fn should_notify_turn_finished(
 /// 折叠状态留在 [`ChatState`] 里（按块下标），这里只负责画和把点击转成一次
 /// 助手 Markdown 正文的 `TextViewStyle`：正文、链接、代码块按壳层语义色，
 /// 行内代码显式用主题 surface 底 + 正文色，避免深色主题下沿用浅色 accent 底
-/// 出现白底白字；代码块样式保持不变。
-fn assistant_markdown_style(palette: &TokenPalette, is_dark: bool) -> TextViewStyle {
+/// 出现白底白字；标题 / 行内代码 / 代码块 / 表格 / 引用块的字号与字重对齐
+/// Kettu 排版 token。
+fn assistant_markdown_style(
+    palette: &TokenPalette,
+    is_dark: bool,
+    typography: &Typography,
+) -> TextViewStyle {
+    let body = typography.thread_prose_size;
+    let heading = move |level: u8| match level {
+        1 => StyleRefinement::default()
+            .text_size(px(body * 1.3333))
+            .line_height(relative(1.35))
+            .font_weight(FontWeight::BOLD),
+        2 => StyleRefinement::default()
+            .text_size(px(body * 1.1))
+            .line_height(relative(1.4))
+            .font_weight(FontWeight::SEMIBOLD),
+        _ => StyleRefinement::default()
+            .text_size(px(body))
+            .line_height(relative(1.5))
+            .font_weight(FontWeight::SEMIBOLD),
+    };
     TextViewStyle::default()
         .with_foreground(palette.foreground)
         .with_muted_foreground(palette.muted)
@@ -10608,8 +10717,27 @@ fn assistant_markdown_style(palette: &TokenPalette, is_dark: bool) -> TextViewSt
             color: Some(palette.foreground),
             ..Default::default()
         })
+        .with_inline_code_style(
+            StyleRefinement::default()
+                .text_size(px(body * 0.8667))
+                .font_family(typography.code_font_family.clone()),
+        )
+        .with_heading(heading)
         // 代码块右上角常驻语言与复制按钮，顶部留出与默认语言标签一致的空间。
-        .with_code_block(StyleRefinement::default().pt(px(28.)))
+        .with_code_block(
+            StyleRefinement::default()
+                .pt(px(28.))
+                .text_size(px(typography.code_size))
+                .line_height(relative(typography.code_line_height)),
+        )
+        .with_table_cell(StyleRefinement::default().text_size(px(13.)))
+        .with_table_head(
+            StyleRefinement::default()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.muted),
+        )
+        .with_blockquote_style(StyleRefinement::default().text_size(px(13.)))
         .with_dark(is_dark)
 }
 
@@ -10626,6 +10754,7 @@ fn render_block(
     find: Option<&FindOverlay<'_>>,
     copy_phases: &HashMap<CopyTarget, CopyPhase>,
     reduce_motion: bool,
+    typography: &Typography,
     cx: &mut Context<WorkbenchView>,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -10635,22 +10764,22 @@ fn render_block(
         Block::User { text, .. } => {
             let highlight = find.and_then(|overlay| overlay.highlight(index, FindField::UserText));
             let body = match highlight {
-                Some(highlight) => {
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .child(highlighted_styled_text(
-                            text,
-                            &highlight,
-                            theme.font_family.clone(),
-                            theme.foreground,
-                            theme.warning.alpha(0.30),
-                            theme.warning.alpha(0.75),
-                        ))
-                }
+                Some(highlight) => div()
+                    .text_size(px(typography.thread_prose_size))
+                    .line_height(relative(typography.prose_user_line_height))
+                    .font_family(typography.prose_font_family.clone())
+                    .child(highlighted_styled_text(
+                        text,
+                        &highlight,
+                        typography.prose_font_family.clone(),
+                        theme.foreground,
+                        theme.warning.alpha(0.30),
+                        theme.warning.alpha(0.75),
+                    )),
                 None => div()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
+                    .text_size(px(typography.thread_prose_size))
+                    .line_height(relative(typography.prose_user_line_height))
+                    .font_family(typography.prose_font_family.clone())
                     .child(SelectableText::new(
                         SharedString::from(format!(
                             "wb-user-sel-{}-{session_id}-{index}",
@@ -10755,7 +10884,7 @@ fn render_block(
                         .gap_1()
                         .items_center()
                         .cursor_pointer()
-                        .text_size(px(11.))
+                        .text_size(px(typography.caption_size))
                         .text_color(muted)
                         .on_click(move |_, _, cx: &mut App| {
                             let _ = weak_toggle.update(cx, |view, cx| {
@@ -10771,8 +10900,8 @@ fn render_block(
                         div()
                             .w_full()
                             .pl_4()
-                            .text_size(px(12.))
-                            .line_height(px(19.))
+                            .text_size(px(typography.small_size))
+                            .line_height(relative(typography.prose_line_height))
                             .text_color(muted)
                             .child(assistant.thinking.clone()),
                     );
@@ -10787,7 +10916,7 @@ fn render_block(
                     h_flex()
                         .gap_1()
                         .items_center()
-                        .text_size(px(11.))
+                        .text_size(px(typography.caption_size))
                         .text_color(theme.warning)
                         .child(Icon::new(IconName::Search).with_size(px(11.)))
                         .child(if active {
@@ -10814,7 +10943,9 @@ fn render_block(
                 // 助手正文走 GPUI 的 TextView：Markdown 链接真实可点（经
                 // `on_link_click` 进确认框，绝不直接打开），正文与用户消息一样
                 // 参与窗口级文本选区，供「引用到输入框」读取真实选中文本。
-                let markdown_style = assistant_markdown_style(palette, theme.mode.is_dark());
+                let markdown_style =
+                    assistant_markdown_style(palette, theme.mode.is_dark(), typography);
+                let code_caption_size = typography.caption_size;
                 let clicks = link_clicks.clone();
                 let session = session_id.to_string();
                 let weak_code = weak.clone();
@@ -10824,8 +10955,9 @@ fn render_block(
                 column = column.child(
                     div()
                         .w_full()
-                        .text_size(px(14.))
-                        .line_height(relative(1.65))
+                        .text_size(px(typography.thread_prose_size))
+                        .line_height(relative(typography.prose_line_height))
+                        .font_family(typography.prose_font_family.clone())
                         .child(
                             TextView::markdown(
                                 SharedString::from(format!(
@@ -10882,7 +11014,7 @@ fn render_block(
                                 {
                                     actions = actions.child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(code_caption_size))
                                             .text_color(code_palette.muted)
                                             .child(lang),
                                     );
@@ -10925,7 +11057,7 @@ fn render_block(
                 }
                 column = column.child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(typography.caption_size))
                         .text_color(muted)
                         .child(parts.join(" · ")),
                 );
@@ -10968,7 +11100,7 @@ fn render_block(
                     .child(probe_dynamic(
                         div()
                             .id(SharedString::from(format!("wb-fork-{index}")))
-                            .text_size(px(11.))
+                            .text_size(px(typography.caption_size))
                             .text_color(muted)
                             .cursor_pointer()
                             .opacity(0.)
@@ -11030,7 +11162,8 @@ fn render_block(
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(12.))
+                                .text_size(px(typography.ui_size))
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(view.title.clone()),
                         )
                         .when_some(view.plugin_name.clone(), |element, plugin| {
@@ -11047,7 +11180,7 @@ fn render_block(
                                     .py(px(1.))
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(typography.caption_size))
                                             .text_color(theme.primary)
                                             .child(format!("via {plugin}")),
                                     ),
@@ -11059,7 +11192,7 @@ fn render_block(
                                     .flex_shrink_0()
                                     .max_w(px(180.))
                                     .truncate()
-                                    .text_size(px(10.))
+                                    .text_size(px(typography.caption_size))
                                     .font_family(mono.clone())
                                     .text_color(muted)
                                     .child(tool),
@@ -11068,7 +11201,7 @@ fn render_block(
                         .when_some(view.duration_ms, |element, ms| {
                             element.child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(typography.caption_size))
                                     .text_color(muted)
                                     .child(format!("{:.1}s", ms as f64 / 1000.0)),
                             )
@@ -11119,7 +11252,7 @@ fn render_block(
                             )))
                             .w_full()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(typography.small_size))
                             .text_color(muted)
                             .cursor_pointer()
                             .hover(|style| style.underline())
@@ -11153,6 +11286,7 @@ fn render_block(
                         muted,
                         theme.muted,
                         Some(action),
+                        typography,
                     ));
                 }
                 if let Some(output) = view.output.as_ref() {
@@ -11169,6 +11303,7 @@ fn render_block(
                         muted,
                         theme.muted,
                         Some(action),
+                        typography,
                     ));
                 }
                 if !view.content.is_empty() {
@@ -11185,6 +11320,7 @@ fn render_block(
                         muted,
                         theme.muted,
                         Some(action),
+                        typography,
                     ));
                 }
                 for diff in &view.diffs {
@@ -11196,13 +11332,16 @@ fn render_block(
                         &theme.accent,
                         &theme.foreground,
                         &mono,
+                        typography,
                     ));
                 }
                 card = card.child(details);
             }
             card.into_any_element()
         }
-        Block::Delegation { id } => render_delegation_card(weak, id, delegations.get(id), cx),
+        Block::Delegation { id } => {
+            render_delegation_card(weak, id, delegations.get(id), typography, cx)
+        }
         Block::Notice { text } => h_flex()
             .w_full()
             .gap_1()
@@ -11215,7 +11354,7 @@ fn render_block(
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(11.))
+                    .text_size(px(typography.small_size))
                     .text_color(muted)
                     .child(text.clone()),
             )
@@ -11328,6 +11467,7 @@ fn subagent_state_color(
 fn render_subagent_bar_row(
     weak: &WeakEntity<WorkbenchView>,
     row: &SubagentBarRow,
+    typography: &Typography,
     cx: &mut Context<WorkbenchView>,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -11382,7 +11522,7 @@ fn render_subagent_bar_row(
                     div()
                         .w_full()
                         .truncate()
-                        .text_size(px(11.5))
+                        .text_size(px(typography.small_size))
                         .text_color(foreground)
                         .child(row.title.clone()),
                 )
@@ -11390,7 +11530,7 @@ fn render_subagent_bar_row(
                     div()
                         .w_full()
                         .truncate()
-                        .text_size(px(10.5))
+                        .text_size(px(typography.caption_size))
                         .text_color(muted)
                         .child(row.prompt_preview.clone()),
                 ),
@@ -11402,7 +11542,7 @@ fn render_subagent_bar_row(
                 .bg(accent.alpha(0.12))
                 .px(px(5.))
                 .py(px(1.))
-                .text_size(px(10.))
+                .text_size(px(typography.caption_size))
                 .text_color(accent)
                 .child(status_text),
         );
@@ -11416,6 +11556,7 @@ fn render_delegation_card(
     weak: &WeakEntity<WorkbenchView>,
     id: &str,
     card: Option<&DelegationCard>,
+    typography: &Typography,
     cx: &mut Context<WorkbenchView>,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -11485,8 +11626,8 @@ fn render_delegation_card(
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .font_semibold()
+                        .text_size(px(typography.small_size))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("委派 · {agent_name}")),
                 )
                 .child(
@@ -11495,7 +11636,7 @@ fn render_delegation_card(
                         .bg(color.alpha(0.12))
                         .px(px(5.))
                         .py(px(1.))
-                        .text_size(px(10.))
+                        .text_size(px(typography.caption_size))
                         .text_color(color)
                         .child(label),
                 )
@@ -11505,15 +11646,15 @@ fn render_delegation_card(
         )
         .child(
             div()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(px(typography.small_size))
+                .line_height(relative(1.4))
                 .text_color(muted)
                 .child(truncate_chars(&delegation.prompt, 160)),
         );
     if let Some(message) = delegation.message.as_ref().filter(|text| !text.is_empty()) {
         body = body.child(
             div()
-                .text_size(px(10.))
+                .text_size(px(typography.caption_size))
                 .text_color(muted)
                 .child(message.clone()),
         );
@@ -11528,8 +11669,8 @@ fn render_delegation_card(
                 .w_full()
                 .max_h(px(64.))
                 .overflow_hidden()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(px(typography.small_size))
+                .line_height(relative(1.4))
                 .text_color(theme.foreground)
                 .child(truncate_chars(summary, 320)),
         );
@@ -11537,7 +11678,7 @@ fn render_delegation_card(
     if let Some(error) = delegation.error.as_ref().filter(|text| !text.is_empty()) {
         body = body.child(
             div()
-                .text_size(px(11.))
+                .text_size(px(typography.small_size))
                 .text_color(theme.danger)
                 .child(truncate_chars(error, 200)),
         );
@@ -11709,6 +11850,7 @@ fn preview_block(
     muted: Hsla,
     surface: Hsla,
     action: Option<AnyElement>,
+    typography: &Typography,
 ) -> AnyElement {
     let lines: Vec<&str> = text.lines().collect();
     let shown = lines.len().min(TOOL_PREVIEW_LINES);
@@ -11731,7 +11873,7 @@ fn preview_block(
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(typography.caption_size))
                         .text_color(muted)
                         .child(label.to_string()),
                 )
@@ -11744,8 +11886,8 @@ fn preview_block(
                 .bg(surface.alpha(0.35))
                 .px_2()
                 .py_1()
-                .text_size(px(11.))
-                .line_height(px(16.))
+                .text_size(px(typography.code_size))
+                .line_height(relative(typography.code_line_height))
                 .font_family(mono.clone())
                 .child(body.trim_end().to_string()),
         )
@@ -11768,7 +11910,7 @@ fn approval_badge(
         .border_color(color.alpha(0.35))
         .px(px(5.))
         .py(px(1.))
-        .text_size(px(10.))
+        .text_size(px(crate::theme_bridge::CAPTION_FONT_SIZE))
         .text_color(color);
     if let Some(icon) = icon {
         badge = badge.child(Icon::new(icon).with_size(px(10.)).text_color(color));
@@ -11777,6 +11919,7 @@ fn approval_badge(
 }
 
 /// 审批卡的 diff 预览：解析统一 diff 的增删 / 上下文行，按行类型着色并显示增删统计。
+#[allow(clippy::too_many_arguments)]
 fn render_diff(
     diff: &melody_engine::ToolDiff,
     danger: &Hsla,
@@ -11785,6 +11928,7 @@ fn render_diff(
     accent: &Hsla,
     foreground: &Hsla,
     mono: &SharedString,
+    typography: &Typography,
 ) -> AnyElement {
     let parsed = approval::parse_diff_cached(&diff.old, &diff.new);
     let mut header = h_flex().w_full().gap_1().items_center().child(
@@ -11792,7 +11936,7 @@ fn render_diff(
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_size(px(10.))
+            .text_size(px(typography.caption_size))
             .text_color(*muted)
             .child(diff.path.clone()),
     );
@@ -11800,13 +11944,13 @@ fn render_diff(
         header = header
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(typography.caption_size))
                     .text_color(*success)
                     .child(format!("+{}", parsed.stats.additions)),
             )
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(typography.caption_size))
                     .text_color(*danger)
                     .child(format!("−{}", parsed.stats.deletions)),
             );
@@ -11832,8 +11976,8 @@ fn render_diff(
             .w_full()
             .rounded(px(2.))
             .px(px(2.))
-            .text_size(px(11.))
-            .line_height(px(15.))
+            .text_size(px(typography.code_size))
+            .line_height(relative(typography.code_line_height))
             .font_family(mono.clone())
             .text_color(color.alpha(0.95));
         if let Some(background) = background {
@@ -11844,7 +11988,7 @@ fn render_diff(
     if clipped > 0 {
         rows.push(
             div()
-                .text_size(px(10.))
+                .text_size(px(typography.caption_size))
                 .text_color(*muted)
                 .child(format!("…（还有 {clipped} 行）"))
                 .into_any_element(),
@@ -12149,7 +12293,8 @@ pub(super) fn choice_menu(
             OptionKind::Mode => 180.0,
             OptionKind::Effort => 120.0,
         }))
-        .label(spec.label)
+        .accessibility_label(spec.label.clone())
+        .child(div().text_size(px(13.)).child(spec.label))
         .dropdown_caret(true)
         .dropdown_menu(move |menu, window, _| {
             let menu = menu.item(
@@ -12296,12 +12441,17 @@ pub(super) fn model_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_sm()
+                .text_size(px(13.))
                 .truncate()
                 .child(label.to_string()),
         )
         .when_some(meta, |this, meta| {
-            this.child(div().text_xs().text_color(muted).child(meta.to_string()))
+            this.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(meta.to_string()),
+            )
         })
 }
 
@@ -12310,7 +12460,7 @@ pub(super) fn menu_note_row(text: &str, muted: Hsla) -> AnyElement {
     div()
         .px(px(8.))
         .py(px(6.))
-        .text_xs()
+        .text_size(px(12.))
         .text_color(muted)
         .child(text.to_string())
         .into_any_element()
@@ -12498,8 +12648,8 @@ impl WorkbenchView {
                             view.accept_mention(index, window, cx);
                         });
                     })
-                    .child(div().flex_1().text_sm().truncate().child(title))
-                    .child(div().text_xs().text_color(subtitle).child(meta))
+                    .child(div().flex_1().text_size(px(13.)).truncate().child(title))
+                    .child(div().text_size(px(11.)).text_color(subtitle).child(meta))
                     .into_any_element()
             })
             .collect::<Vec<_>>();
@@ -12577,14 +12727,14 @@ impl WorkbenchView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_sm()
+                            .text_size(px(13.))
                             .child(format!("/{}", command.name)),
                     )
                     .when_some(hint, |this, hint| {
                         this.child(
                             div()
                                 .flex_shrink_0()
-                                .text_xs()
+                                .text_size(px(12.))
                                 .text_color(subtitle.alpha(0.8))
                                 .child(hint),
                         )
@@ -12594,7 +12744,7 @@ impl WorkbenchView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .text_size(px(12.))
                             .text_color(subtitle)
                             .child(description),
                     )
@@ -12773,7 +12923,7 @@ pub(super) fn centered_empty(
             div()
                 .max_w(px(360.))
                 .text_center()
-                .text_size(px(11.))
+                .text_size(px(12.))
                 .text_color(muted)
                 .child(description),
         );
@@ -20166,7 +20316,10 @@ mod layout_tests {
             surface: gpui_kit::hsla(0.0, 0.0, 0.20, 1.0),
             background: gpui_kit::hsla(0.0, 0.0, 0.12, 1.0),
         };
-        let style = assistant_markdown_style(&palette, true);
+        let typography = crate::theme_bridge::typography(
+            &melody_core::appearance::AppearanceSettings::default(),
+        );
+        let style = assistant_markdown_style(&palette, true, &typography);
         let inline = style.inline_code();
         assert_eq!(
             inline.background_color,
@@ -20194,6 +20347,70 @@ mod layout_tests {
             "代码块顶部留给语言标签的空间保持不变"
         );
         assert!(style.is_dark());
+    }
+
+    /// 助手 Markdown 排版对齐 Kettu：标题比例 / 字重、行内代码 0.8667em、
+    /// 代码块 12px/1.7、表格与引用块 13px。
+    #[test]
+    fn assistant_markdown_style_matches_kettu_typography() {
+        let palette = crate::plugins::renderer::TokenPalette {
+            foreground: gpui_kit::hsla(0.0, 0.0, 0.96, 1.0),
+            muted: gpui_kit::hsla(0.0, 0.0, 0.62, 1.0),
+            primary: gpui_kit::hsla(0.58, 0.7, 0.62, 1.0),
+            accent: gpui_kit::hsla(0.58, 0.7, 0.62, 1.0),
+            border: gpui_kit::hsla(0.0, 0.0, 0.28, 1.0),
+            success: gpui_kit::hsla(0.35, 0.6, 0.55, 1.0),
+            warning: gpui_kit::hsla(0.12, 0.8, 0.6, 1.0),
+            danger: gpui_kit::hsla(0.0, 0.7, 0.6, 1.0),
+            surface: gpui_kit::hsla(0.0, 0.0, 0.20, 1.0),
+            background: gpui_kit::hsla(0.0, 0.0, 0.12, 1.0),
+        };
+        let typography = crate::theme_bridge::typography(
+            &melody_core::appearance::AppearanceSettings::default(),
+        );
+        let style = assistant_markdown_style(&palette, true, &typography);
+        let body = typography.thread_prose_size;
+        assert_eq!(body, 14.0);
+        assert_eq!(
+            style.heading(1).text.font_size,
+            Some(px(body * 1.3333).into())
+        );
+        assert_eq!(
+            style.heading(1).text.font_weight,
+            Some(gpui_kit::FontWeight::BOLD)
+        );
+        assert_eq!(style.heading(2).text.font_size, Some(px(body * 1.1).into()));
+        assert_eq!(
+            style.heading(2).text.font_weight,
+            Some(gpui_kit::FontWeight::SEMIBOLD)
+        );
+        assert_eq!(style.heading(3).text.font_size, Some(px(body).into()));
+        assert_eq!(
+            style.heading(3).text.font_weight,
+            Some(gpui_kit::FontWeight::SEMIBOLD)
+        );
+        assert_eq!(
+            style.inline_code_style().text.font_size,
+            Some(px(body * 0.8667).into())
+        );
+        assert_eq!(
+            style.code_block().text.font_size,
+            Some(px(typography.code_size).into())
+        );
+        assert_eq!(
+            style.code_block().text.line_height,
+            Some(gpui_kit::relative(typography.code_line_height))
+        );
+        assert_eq!(style.table_cell().text.font_size, Some(px(13.).into()));
+        assert_eq!(style.table_head().text.font_size, Some(px(13.).into()));
+        assert_eq!(
+            style.table_head().text.font_weight,
+            Some(gpui_kit::FontWeight::MEDIUM)
+        );
+        assert_eq!(
+            style.blockquote_style().text.font_size,
+            Some(px(13.).into())
+        );
     }
 
     /// 首页离开过渡：首条消息发出后的 180ms 内仍渲染首页（标题 / 胶囊淡出），
@@ -23817,13 +24034,14 @@ mod layout_tests {
         });
 
         let toggle = cx.debug_bounds("wb-outline-toggle").expect("展开按钮");
+        // 以点击时刻采样：并行测试负载下 `run_until_parked` 可能晚于 160ms 过渡结束，
+        // 用点击前的时间戳仍能验证「默认动效启动了有限过渡」而非瞬切。
+        let clicked_at = Instant::now();
         cx.simulate_click(toggle.center(), Modifiers::default());
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.outline_open));
         assert!(
-            view.read_with(cx, |view, _| view
-                .outline_presence
-                .is_running(Instant::now())),
+            view.read_with(cx, |view, _| view.outline_presence.is_running(clicked_at)),
             "默认动效下展开应启动有限宽度过渡"
         );
 
