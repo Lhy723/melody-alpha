@@ -18,7 +18,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     box_shadow,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _,
+    h_flex, v_flex, ActiveTheme as _, Colorize as _, Icon, Sizable as _,
 };
 use gpui_kit::*;
 
@@ -236,10 +236,10 @@ impl RenderOnce for RailPluginMenu {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
-        let panel_bg: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
+        let panel_bg = if is_dark {
+            theme.popover.mix(theme.foreground, 0.94)
         } else {
-            theme.background
+            theme.popover
         };
         let panel_border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
         let rows: Vec<AnyElement> = self

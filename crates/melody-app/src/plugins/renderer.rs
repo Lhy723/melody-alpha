@@ -43,7 +43,7 @@ use gpui_kit::component::{
     skeleton::Skeleton,
     slider::{Slider, SliderState},
     switch::Switch,
-    v_flex, ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _, Size as KitSize,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size as KitSize,
 };
 use gpui_kit::prelude::{
     FluentBuilder as _, InteractiveElement as _, StatefulInteractiveElement as _,
@@ -4787,10 +4787,11 @@ fn render_markdown_table(
         .bg(palette.foreground.alpha(TABLE_HEADER_ALPHA))
         .child(row_cells(header, true));
 
+    let hairline = palette.border.alpha(0.52);
     let body = v_flex().w_full().children(rows.iter().map(|cells| {
         v_flex()
             .w_full()
-            .child(div().w_full().h(px(1.)).bg(palette.border))
+            .child(div().w_full().h(px(1.)).bg(hairline))
             .child(row_cells(cells, false))
             .into_any_element()
     }));
@@ -4798,9 +4799,9 @@ fn render_markdown_table(
     v_flex()
         .w_full()
         .overflow_hidden()
-        .rounded(px(8.))
+        .rounded(px(10.))
         .border_1()
-        .border_color(palette.border)
+        .border_color(palette.border.alpha(0.58))
         .child(header_row)
         .child(body)
         .into_any_element()
@@ -4915,13 +4916,16 @@ fn render_code_block(
     let palette = ctx.palette;
     let header = h_flex()
         .w_full()
+        .h(px(32.))
         .items_center()
         .justify_between()
         .gap(px(Spacing::Xs.value()))
-        .px(px(Spacing::Sm.value()))
-        .py(px(4.))
+        .px(px(12.))
+        .border_b_1()
+        .border_color(palette.border.alpha(0.45))
         .child(
             div()
+                .font_family("monospace")
                 .text_size(px(MARKDOWN_CAPTION_SIZE))
                 .text_color(palette.muted)
                 .child(language_owned.clone().unwrap_or_else(|| "text".to_string())),
@@ -4929,8 +4933,9 @@ fn render_code_block(
         .child(
             Button::new(SharedString::from(format!("plugin-copy-{id}")))
                 .ghost()
-                .small()
-                .label("复制")
+                .xsmall()
+                .tooltip("复制代码")
+                .icon(Icon::new(IconName::Copy).with_size(px(12.)))
                 .on_click({
                     let copy_text = copy_text.clone();
                     let on_event = on_event.clone();
@@ -4952,14 +4957,13 @@ fn render_code_block(
                 }),
         );
 
-    let body = v_flex().w_full().gap(px(2.)).child(header).child(
+    let body = v_flex().w_full().child(header).child(
         div()
             .id("plugin-code-scroll")
             .w_full()
             .overflow_x_scroll()
-            .p(px(Spacing::Sm.value()))
-            .rounded(px(6.))
-            .bg(palette.surface.mix(palette.border, 0.85))
+            .px(px(12.))
+            .py(px(10.))
             .child(
                 div()
                     .font_family("monospace")
@@ -4970,9 +4974,11 @@ fn render_code_block(
             ),
     );
 
-    body.rounded(CONTROL_RADIUS)
+    body.overflow_hidden()
+        .rounded(px(10.))
+        .bg(palette.surface.alpha(0.55))
         .border_1()
-        .border_color(palette.border)
+        .border_color(palette.border.alpha(0.55))
         .into_any_element()
 }
 
@@ -4983,13 +4989,23 @@ fn render_code_body(
     title: Option<&str>,
     highlight: Option<&MarkdownFindHighlight<'_>>,
 ) -> AnyElement {
-    let mut body = v_flex().w_full().gap(px(2.)).p(px(Spacing::Sm.value()));
+    let mut body = v_flex().w_full();
     if let Some(label) = title.or(language) {
         body = body.child(
-            div()
-                .text_size(px(MARKDOWN_CAPTION_SIZE))
-                .text_color(palette.muted)
-                .child(label.to_string()),
+            h_flex()
+                .w_full()
+                .h(px(32.))
+                .px(px(12.))
+                .items_center()
+                .border_b_1()
+                .border_color(palette.border.alpha(0.45))
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_size(px(MARKDOWN_CAPTION_SIZE))
+                        .text_color(palette.muted)
+                        .child(label.to_string()),
+                ),
         );
     }
     body.child(
@@ -4997,14 +5013,19 @@ fn render_code_body(
             .id("plugin-code-body-scroll")
             .w_full()
             .overflow_x_scroll()
+            .px(px(12.))
+            .py(px(10.))
             .font_family("monospace")
             .text_size(px(MARKDOWN_CODE_SIZE))
             .line_height(relative(MARKDOWN_CODE_LINE_HEIGHT))
             .text_color(palette.foreground)
             .child(highlighted_plain_text(code, highlight)),
     )
-    .rounded(px(6.))
-    .bg(palette.surface.mix(palette.border, 0.85))
+    .overflow_hidden()
+    .rounded(px(10.))
+    .bg(palette.surface.alpha(0.55))
+    .border_1()
+    .border_color(palette.border.alpha(0.55))
     .into_any_element()
 }
 

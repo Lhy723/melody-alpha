@@ -593,36 +593,30 @@ impl WorkbenchView {
             v_flex()
                 .id("wb-composer")
                 .w_full()
-                .rounded(px(14.))
+                .rounded(px(16.))
                 .border_1()
-                .border_color(if focused {
-                    primary.alpha(0.55)
-                } else if is_dark {
-                    border.alpha(0.65)
+                .border_color(if is_dark {
+                    gpui::white().alpha(0.08)
                 } else {
-                    gpui::black().alpha(0.08)
+                    gpui::black().alpha(0.06)
                 })
                 .bg(if is_dark {
-                    surface.alpha(0.32)
+                    gpui::rgb(0x1c1c1f).into()
                 } else {
                     cx.theme().background
                 })
-                .shadow(vec![
-                    box_shadow(
-                        px(0.),
-                        px(1.),
-                        px(2.),
-                        px(0.),
-                        gpui::black().alpha(if is_dark { 0.32 } else { 0.05 }),
-                    ),
-                    box_shadow(
-                        px(0.),
-                        px(1.),
-                        px(1.),
-                        px(-1.),
-                        gpui::black().alpha(if is_dark { 0.20 } else { 0.08 }),
-                    ),
-                ])
+                .shadow(if is_dark {
+                    vec![
+                        box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::white().alpha(0.10)),
+                        box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.40)),
+                    ]
+                } else {
+                    vec![
+                        box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::black().alpha(0.06)),
+                        box_shadow(px(0.), px(1.), px(1.), px(-1.), gpui::black().alpha(0.10)),
+                        box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.05)),
+                    ]
+                })
                 .px(px(14.))
                 .py(px(12.))
                 .gap(px(6.))

@@ -11135,15 +11135,13 @@ impl WorkbenchView {
             palette.primary_foreground,
         );
         let is_dark = cx.theme().mode.is_dark();
-        let border_color = if self.composer_focused {
-            primary.alpha(0.55)
-        } else if is_dark {
-            border.alpha(0.65)
+        let border_color = if is_dark {
+            gpui::white().alpha(0.08)
         } else {
-            gpui::black().alpha(0.08)
+            gpui::black().alpha(0.06)
         };
-        let card_bg = if is_dark {
-            surface.alpha(0.32)
+        let card_bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
         } else {
             panel_bg
         };
@@ -11246,7 +11244,15 @@ impl WorkbenchView {
         let (send_bg, send_fg) = if has_content {
             (primary, primary_fg)
         } else {
-            (surface.alpha(0.85), subtitle)
+            (surface.alpha(0.55), subtitle)
+        };
+        let send_shadow = if has_content {
+            vec![
+                box_shadow(px(0.), px(2.), px(6.), px(0.), primary.alpha(0.28)),
+                box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.12)),
+            ]
+        } else {
+            vec![]
         };
         let send_action = {
             let weak_down = weak.clone();
@@ -11263,6 +11269,7 @@ impl WorkbenchView {
                 .justify_center()
                 .rounded(px(999.))
                 .bg(send_bg)
+                .shadow(send_shadow)
                 .cursor_pointer()
                 .hover(|style| style.opacity(0.9))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -11352,17 +11359,23 @@ impl WorkbenchView {
                     .id("wb-composer-quote")
                     .w_full()
                     .items_center()
-                    .gap_1p5()
-                    .rounded(px(6.))
-                    .border_l_2()
-                    .border_color(primary.alpha(0.75))
-                    .bg(primary.alpha(0.07))
-                    .px(px(8.))
-                    .py(px(4.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border.alpha(if is_dark { 0.48 } else { 0.56 }))
+                    .bg(surface.alpha(if is_dark { 0.36 } else { 0.48 }))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::MessageSquareQuote)
+                            .with_size(px(13.))
+                            .text_color(primary),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
                             .text_size(px(typography.caption_size))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(primary)
                             .child(label),
                     )
@@ -11481,28 +11494,24 @@ impl WorkbenchView {
             .child(
                 v_flex()
                     .w_full()
-                    .rounded(px(14.))
+                    .rounded(px(16.))
                     .border_1()
                     .border_color(border_color)
                     .bg(card_bg)
-                    .shadow(vec![
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(2.),
-                            px(0.),
-                            gpui::black().alpha(if is_dark { 0.32 } else { 0.05 }),
-                        ),
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(1.),
-                            px(-1.),
-                            gpui::black().alpha(if is_dark { 0.20 } else { 0.08 }),
-                        ),
-                    ])
+                    .shadow(if is_dark {
+                        vec![
+                            box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::white().alpha(0.10)),
+                            box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.40)),
+                        ]
+                    } else {
+                        vec![
+                            box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::black().alpha(0.06)),
+                            box_shadow(px(0.), px(1.), px(1.), px(-1.), gpui::black().alpha(0.10)),
+                            box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.05)),
+                        ]
+                    })
                     .px(px(14.))
-                    .py(px(10.))
+                    .py(px(11.))
                     .gap(px(6.))
                     .when_some(attachment_chips, |this, chips| this.child(chips))
                     .when_some(quote_chip, |this, chip| this.child(chip))
@@ -12816,10 +12825,10 @@ fn assistant_markdown_style(
                 .font_family(typography.code_font_family.clone()),
         )
         .with_heading(heading)
-        // 代码块右上角常驻语言与复制按钮，顶部留出与默认语言标签一致的空间。
+        // 对齐 Kettu `--code-block-header-height: 32px`，给右上角语言标签与复制图标留足呼吸空间。
         .with_code_block(
             StyleRefinement::default()
-                .pt(px(28.))
+                .pt(px(32.))
                 .text_size(px(typography.code_size))
                 .line_height(relative(typography.code_line_height)),
         )
@@ -13132,6 +13141,7 @@ fn render_block(
                 let markdown_style =
                     assistant_markdown_style(palette, theme.mode.is_dark(), typography);
                 let code_caption_size = typography.caption_size;
+                let code_mono = typography.code_font_family.clone();
                 let clicks = link_clicks.clone();
                 let session = session_id.to_string();
                 let weak_code = weak.clone();
@@ -13175,10 +13185,10 @@ fn render_block(
                                         idle_label: "复制代码",
                                         phase,
                                         show_text: true,
-                                        show_idle_text: true,
+                                        show_idle_text: false,
                                         enabled: copy_action::has_copyable_text(&code),
-                                        compact: false,
-                                        icon_size: px(12.),
+                                        compact: true,
+                                        icon_size: px(13.),
                                         palette: &code_palette,
                                         reduce_motion,
                                     },
@@ -13200,6 +13210,7 @@ fn render_block(
                                 {
                                     actions = actions.child(
                                         div()
+                                            .font_family(code_mono.clone())
                                             .text_size(px(code_caption_size))
                                             .text_color(code_palette.muted)
                                             .child(lang),
@@ -22918,8 +22929,8 @@ mod layout_tests {
         );
         assert_eq!(
             style.code_block().padding.top,
-            Some(gpui_kit::px(28.).into()),
-            "代码块顶部留给语言标签的空间保持不变"
+            Some(gpui_kit::px(32.).into()),
+            "代码块顶部对齐 Kettu --code-block-header-height: 32px"
         );
         assert!(style.is_dark());
     }
