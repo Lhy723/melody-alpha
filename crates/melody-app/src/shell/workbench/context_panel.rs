@@ -1746,7 +1746,7 @@ impl WorkbenchView {
         if active_tab == ContextTab::Artifacts {
             self.ensure_artifacts_loaded(cx);
         }
-        let motion_enabled = !self.app_state.read(cx).reduce_motion() && self.window_active;
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let tab_seq = self.context_panel.tab_seq;
         let body = match active_tab {
             ContextTab::Files => self.render_files_tab(weak, &root, &palette, motion_enabled, cx),

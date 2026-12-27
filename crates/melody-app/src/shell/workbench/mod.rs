@@ -18,5 +18,6 @@ mod import;
 mod store;
 mod view;
 mod workflow;
+pub(crate) mod workspace_hover;
 
 pub(crate) use view::{WorkbenchSidebar, WorkbenchView};

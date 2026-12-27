@@ -9,13 +9,13 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, Textarea},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
-    v_flex, Icon, Sizable as _,
+    v_flex, ActiveTheme as _, Icon, Selectable as _, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,16 +26,17 @@ use crate::theme_bridge::{self, Typography, UI_LINE_HEIGHT};
 
 use super::agent_icon;
 use super::context_panel::ContextTab;
-use super::home::{last_started_at, local_hour_weekday, HomeMode, OptionChip, LEAVING_OFFSET};
+use super::home::{last_started_at, local_hour_weekday, HomeMode, LEAVING_OFFSET};
 use super::home_starline;
 use super::view::{
-    choice_current, choice_label, choice_menu, is_full_access_look, menu_max_height,
-    mode_choice_label, probe, probe_dynamic, ChoiceMenuSpec, OptionKind, Palette, SendOrigin,
-    WorkbenchView,
+    choice_current, choice_label, is_full_access_look, menu_max_height, mode_choice_label,
+    mode_look, mode_look_icon, probe, probe_dynamic, ChoiceMenuSpec, ModelEffortSpec, Palette,
+    SendOrigin, WorkbenchView,
 };
+use super::workspace_hover;
 
-/// 段控每一段的宽度（两个字的档位名刚好居中）。
-const MODE_SEGMENT_WIDTH: f32 = 74.0;
+/// 段控每一段的宽度（14px 图标 + 5px 间距 + 2~3 个汉字 + 左右留白）。
+const MODE_SEGMENT_WIDTH: f32 = 86.0;
 /// 首页输入卡里文本域的高度。
 const HOME_FIELD_HEIGHT: f32 = 84.0;
 
@@ -146,12 +147,10 @@ impl WorkbenchView {
                 .and_then(|options| options.current_effort.as_deref()),
         );
         let mode_label = mode_choice_label(&modes, mode_current, "默认模式");
-        let effort_label = choice_label(&efforts, effort_current, "思考强度");
         let mode_alert = mode_current.is_some_and(is_full_access_look);
 
         let reduce_motion = self.app_state.read(cx).reduce_motion();
-        let pills_motion = !reduce_motion;
-        let motion_enabled = pills_motion && self.window_active;
+        let motion_enabled = !reduce_motion;
         let generation = self.home.generation();
         let now_ms = agents_db::now_ms();
         let last_started = last_started_at(&self.nodes);
@@ -166,110 +165,47 @@ impl WorkbenchView {
         if self.home.drop_hover() && !cx.has_active_drag() {
             self.home.set_drop_hover(false);
         }
-        // 下拉选中项切换（A8）：胶囊文字淡入并自下方 3px 落位，代次由 `choice_menu`
-        // 按类别推进（模型 / 模式 / 思考强度各管各的，改一个不会重播另外两个）。
-        let model_morph = self.home.option_morph_seq(OptionChip::Model);
-        let mode_morph = self.home.option_morph_seq(OptionChip::Mode);
-        let effort_morph = self.home.option_morph_seq(OptionChip::Effort);
-        let chip_morph = move |chip_kind: OptionChip,
-                               id: &'static str,
-                               key: String,
-                               chip: AnyElement|
-              -> AnyElement {
-            if !motion_enabled {
-                return chip;
-            }
-            let seq = match chip_kind {
-                OptionChip::Model => model_morph,
-                OptionChip::Mode => mode_morph,
-                OptionChip::Effort => effort_morph,
-            };
-            div()
-                .child(chip)
-                .with_animation(
-                    motion::transition_id(id, &key, seq),
-                    Animation::new(motion::DURATION_FRAME_RISE).with_easing(motion::ease_out_quint),
-                    |this, delta| {
-                        this.opacity(motion::enter_opacity(delta))
-                            .relative()
-                            .top(motion::fade_slide_offset(3.0, delta))
-                    },
-                )
-                .into_any_element()
-        };
 
-        // 工具行右侧：模型浮层（长列表带过滤）；选中项变了胶囊同样重播形态过渡。
-        let model_menu = chip_morph(
-            OptionChip::Model,
-            "wb-chip-model",
-            model_label.clone(),
-            self.render_model_menu(
-                ChoiceMenuSpec {
-                    label: model_label,
-                    choices: models,
-                    current: settings.composer_model.clone(),
-                    session_id: Some(session_id.to_string()),
-                    kind: OptionKind::Model,
-                    loading: probing,
-                    note: probe_note.clone(),
-                    alert: false,
-                },
-                weak,
-                window,
-                cx,
-            ),
-        );
-        // 权限 / 模式胶囊：Agent 自报的 `mode` 候选。
-        let mode_chip = chip_morph(
-            OptionChip::Mode,
-            "wb-chip-mode",
-            mode_label.clone(),
-            choice_menu(
-                "wb-composer-mode",
-                ChoiceMenuSpec {
-                    label: mode_label,
-                    choices: modes,
-                    current: settings.composer_mode.clone(),
-                    session_id: Some(session_id.to_string()),
-                    kind: OptionKind::Mode,
-                    loading: probing,
-                    note: probe_note.clone(),
-                    alert: mode_alert,
-                },
-                weak.clone(),
-                |settings, value| settings.composer_mode = value,
-                cx,
-            ),
-        );
-        // 思考强度只有 Agent 报了 `thought_level` 才出现，否则整段不渲染。
-        let effort_chip = (!efforts.is_empty()).then(|| {
-            probe(
-                div().id("wb-composer-effort-slot").flex_shrink_0(),
-                "wb-composer-effort-slot",
-            )
-            .child(chip_morph(
-                OptionChip::Effort,
-                "wb-chip-effort",
-                effort_label.clone(),
-                choice_menu(
-                    "wb-composer-effort",
-                    ChoiceMenuSpec {
-                        label: effort_label,
-                        choices: efforts,
-                        current: settings.composer_effort.clone(),
-                        session_id: Some(session_id.to_string()),
-                        kind: OptionKind::Effort,
-                        loading: probing,
-                        note: probe_note.clone(),
-                        alert: false,
-                    },
-                    weak.clone(),
-                    |settings, value| settings.composer_effort = value,
-                    cx,
-                ),
-            ))
-            .into_any_element()
+        // 工具行右侧：模型浮层（长列表带过滤，内嵌思考强度分段）。
+        // 不把整棵 Popover 包进 `chip_morph`，否则选中模型关闭浮层时外层淡入动画
+        // 会和浮层自身的淡出动画打架导致抽搐。
+        let effort_spec = (!efforts.is_empty()).then(|| ModelEffortSpec {
+            choices: efforts,
+            current: effort_current.map(str::to_string),
         });
+        let model_menu = self.render_model_menu(
+            ChoiceMenuSpec {
+                label: model_label,
+                choices: models,
+                current: settings.composer_model.clone(),
+                session_id: Some(session_id.to_string()),
+                loading: probing,
+                note: probe_note.clone(),
+                alert: false,
+                icon: None,
+            },
+            effort_spec,
+            Anchor::BottomRight,
+            weak,
+            window,
+            cx,
+        );
+        // 权限 / 模式胶囊：向上展开的自定义 Popover，对齐 Kettu `useModeControl`。
+        let mode_chip = self.render_mode_menu(
+            ChoiceMenuSpec {
+                label: mode_label,
+                choices: modes,
+                current: mode_current.map(str::to_string),
+                session_id: Some(session_id.to_string()),
+                loading: probing,
+                note: probe_note,
+                alert: mode_alert,
+                icon: Some(mode_look_icon(mode_look(mode_current))),
+            },
+            weak,
+            window,
+            cx,
+        );
 
         // Kettu 风格的紧凑 Agent 下拉：触发按钮只显示当前 Agent 图标 + 名称，
         // 点开后可搜索并列出全部已安装 Agent；选中复用 `choose_composer_agent`。
@@ -320,7 +256,11 @@ impl WorkbenchView {
             let trigger_icon = probe_dynamic(
                 div()
                     .flex_shrink_0()
-                    .child(agent_icon::agent_icon(&current.id, px(16.))),
+                    .child(agent_icon::agent_icon_for_theme(
+                        &current.id,
+                        px(16.),
+                        foreground,
+                    )),
                 move || format!("wb-new-agent-trigger-icon-{trigger_icon_id}"),
             );
             let trigger = probe(
@@ -380,7 +320,11 @@ impl WorkbenchView {
                     let icon = probe_dynamic(
                         div()
                             .flex_shrink_0()
-                            .child(agent_icon::agent_icon(&agent.id, px(16.))),
+                            .child(agent_icon::agent_icon_for_theme(
+                                &agent.id,
+                                px(16.),
+                                foreground,
+                            )),
                         move || format!("wb-new-agent-icon-{icon_id}"),
                     );
                     let row = probe_dynamic(
@@ -567,7 +511,7 @@ impl WorkbenchView {
             .when_some(mention_popover, |this, popover| this.child(popover))
             .when_some(slash_popover, |this, popover| this.child(popover));
 
-        // 工具行：左侧「+ / 权限 / 思考强度」，右侧「模型 / 发送」。
+        // 工具行：左侧「+ / 权限」，右侧「模型（含思考强度）/ 发送」。
         let weak_attach = weak.clone();
         let attach = Button::new("wb-composer-attach")
             .ghost()
@@ -637,13 +581,13 @@ impl WorkbenchView {
             .gap_1()
             .child(attach)
             .child(mode_chip)
-            .when_some(effort_chip, |this, chip| this.child(chip))
             .child(div().flex_1())
             .child(model_menu)
             .child(send);
 
         let focused = self.composer_focused;
         let pulse_seq = self.home.focus_pulse_seq();
+        let is_dark = cx.theme().mode.is_dark();
         let weak_drop = weak.clone();
         let card = probe(
             v_flex()
@@ -653,10 +597,32 @@ impl WorkbenchView {
                 .border_1()
                 .border_color(if focused {
                     primary.alpha(0.55)
+                } else if is_dark {
+                    border.alpha(0.65)
                 } else {
-                    border.alpha(0.6)
+                    gpui::black().alpha(0.08)
                 })
-                .bg(surface.alpha(0.42))
+                .bg(if is_dark {
+                    surface.alpha(0.32)
+                } else {
+                    cx.theme().background
+                })
+                .shadow(vec![
+                    box_shadow(
+                        px(0.),
+                        px(1.),
+                        px(2.),
+                        px(0.),
+                        gpui::black().alpha(if is_dark { 0.32 } else { 0.05 }),
+                    ),
+                    box_shadow(
+                        px(0.),
+                        px(1.),
+                        px(1.),
+                        px(-1.),
+                        gpui::black().alpha(if is_dark { 0.20 } else { 0.08 }),
+                    ),
+                ])
                 .px(px(14.))
                 .py(px(12.))
                 .gap(px(6.))
@@ -687,8 +653,8 @@ impl WorkbenchView {
             card.into_any_element()
         };
 
-        // 底栏：本机 / 项目 / 分支，右侧「对话 / 工作流」。
-        let workspaces: Vec<(String, String)> = self
+        // 底栏：本机 / 项目（向上弹出自定义浮层，对齐 Kettu ProjectMenu）/ 分支，右侧「对话 / 工作流」。
+        let workspaces: Vec<(String, String, String)> = self
             .nodes
             .iter()
             .map(|node| {
@@ -697,7 +663,8 @@ impl WorkbenchView {
                     .and_then(|name| name.to_str())
                     .unwrap_or(&node.workspace.root_path)
                     .to_string();
-                (node.workspace.id.clone(), name)
+                let hint = workspace_hover::compact_display_path(&node.workspace.root_path);
+                (node.workspace.id.clone(), name, hint)
             })
             .collect();
         let workspace_label = Path::new(workspace_path)
@@ -706,48 +673,248 @@ impl WorkbenchView {
             .unwrap_or(workspace_path)
             .to_string();
         let active_workspace = workspace_id.to_string();
-        let weak_workspace = weak.clone();
-        let workspace_menu = Button::new("wb-new-workspace")
+        let ws_now = Instant::now();
+        self.workspace_menu_presence
+            .set_open(self.workspace_menu_open, ws_now, reduce_motion);
+        if self.workspace_menu_presence.is_running(ws_now) {
+            window.request_animation_frame();
+        }
+        let ws_menu_visible =
+            self.workspace_menu_open || self.workspace_menu_presence.is_mounted(ws_now);
+        let ws_menu_progress = self.workspace_menu_presence.progress(ws_now);
+        let popover_bg = cx.theme().popover;
+        let popover_radius = cx.theme().radius_lg.max(px(12.));
+
+        let ws_panel = if ws_menu_visible {
+            let mut list = v_flex().w_full().gap(px(2.));
+            let header = h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .pt(px(8.))
+                .pb(px(5.))
+                .child(
+                    Icon::new(IconName::Monitor)
+                        .with_size(px(13.))
+                        .text_color(muted)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child("本机"),
+                );
+            for (index, (id, name, hint)) in workspaces.iter().enumerate() {
+                let is_active = *id == active_workspace;
+                let weak_pick = weak.clone();
+                let pick_id = id.clone();
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("wb-ws-row-{index}")))
+                        .w_full()
+                        .h(px(36.))
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(is_active, |this| this.bg(hover))
+                        .hover(move |style| style.bg(hover))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let id = pick_id.clone();
+                            let _ = weak_pick.update(cx, |view, cx| {
+                                view.close_workspace_menu(cx);
+                                view.create_session(&id, cx);
+                            });
+                        })
+                        .child(
+                            Icon::new(if is_active {
+                                IconName::FolderOpen
+                            } else {
+                                IconName::Folder
+                            })
+                            .with_size(px(15.))
+                            .text_color(if is_active { foreground } else { muted })
+                            .flex_shrink_0(),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .when(is_active, |this| {
+                                            this.font_weight(FontWeight::MEDIUM)
+                                        })
+                                        .text_color(foreground)
+                                        .child(name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(muted)
+                                        .child(hint.clone()),
+                                ),
+                        )
+                        .when(is_active, |this| {
+                            this.child(
+                                Icon::new(IconName::Check)
+                                    .with_size(px(14.))
+                                    .text_color(foreground)
+                                    .flex_shrink_0(),
+                            )
+                        }),
+                );
+            }
+            let weak_add = weak.clone();
+            let add_row = h_flex()
+                .id("wb-ws-add")
+                .w_full()
+                .h(px(34.))
+                .px(px(10.))
+                .gap(px(8.))
+                .items_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    let _ = weak_add.update(cx, |view, cx| {
+                        view.close_workspace_menu(cx);
+                        view.pick_workspace(window, cx);
+                    });
+                })
+                .child(
+                    Icon::new(IconName::Plus)
+                        .with_size(px(14.))
+                        .text_color(muted)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(foreground)
+                        .child("添加本地仓库…"),
+                );
+
+            let opacity = motion::presence_opacity(ws_menu_progress);
+            let shadow_strength = opacity * opacity * opacity;
+            Some(
+                v_flex()
+                    .id("wb-new-workspace-panel")
+                    .w(px(280.))
+                    .p(px(6.))
+                    .gap(px(2.))
+                    .rounded(popover_radius)
+                    .bg(popover_bg)
+                    .border_1()
+                    .border_color(border.alpha(0.65))
+                    .shadow(vec![
+                        box_shadow(
+                            px(0.),
+                            px(6.),
+                            px(20.),
+                            px(0.),
+                            gpui::black().alpha(0.12 * shadow_strength),
+                        ),
+                        box_shadow(
+                            px(0.),
+                            px(1.),
+                            px(3.),
+                            px(0.),
+                            gpui::black().alpha(0.06 * shadow_strength),
+                        ),
+                    ])
+                    .relative()
+                    .top(motion::presence_offset(ws_menu_progress))
+                    .opacity(opacity)
+                    .child(header)
+                    .child(
+                        div()
+                            .id("wb-new-workspace-scroll")
+                            .w_full()
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(div().w_full().h(px(1.)).my(px(4.)).bg(border.alpha(0.55)))
+                    .child(add_row),
+            )
+        } else {
+            None
+        };
+
+        let ws_fg = if ws_menu_visible { foreground } else { muted };
+        let ws_trigger = Button::new("wb-new-workspace")
             .ghost()
             .small()
-            .icon(Icon::new(IconName::Folder).size_3())
+            .h(px(26.))
+            .rounded(px(999.))
+            .selected(ws_menu_visible)
             .accessibility_label(workspace_label.clone())
+            .tooltip(workspace_hover::compact_display_path(workspace_path))
             .child(
-                div()
+                h_flex()
                     .min_w_0()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(typography.ui_size))
-                    .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
-                    .child(workspace_label),
-            )
-            .dropdown_caret(true)
-            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                let weak_add = weak_workspace.clone();
-                menu = menu
-                    .item(
-                        PopupMenuItem::new("添加本地仓库")
-                            .icon(Icon::new(IconName::Plus))
-                            .on_click(move |_, window, cx| {
-                                let _ =
-                                    weak_add.update(cx, |view, cx| view.pick_workspace(window, cx));
-                            }),
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .with_size(px(13.))
+                            .text_color(ws_fg)
+                            .flex_shrink_0(),
                     )
-                    .separator();
-                for (id, name) in &workspaces {
-                    let weak = weak_workspace.clone();
-                    let id = id.clone();
-                    let mut item = PopupMenuItem::new(name.clone());
-                    if id == active_workspace {
-                        item = item.checked(true);
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(typography.ui_size))
+                            .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
+                            .text_color(ws_fg)
+                            .child(workspace_label),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .with_size(px(12.))
+                            .text_color(ws_fg)
+                            .flex_shrink_0(),
+                    ),
+            );
+        let weak_ws_open = weak.clone();
+        let mut ws_popover = Popover::new("wb-new-workspace-popover")
+            .anchor(Anchor::BottomLeft)
+            .offset(px(6.))
+            .appearance(false)
+            .overlay_closable(true)
+            .open(ws_menu_visible)
+            .on_open_change(move |open, _, cx| {
+                let open = *open;
+                let _ = weak_ws_open.update(cx, |view, cx| {
+                    view.workspace_menu_open = open;
+                    if open {
+                        if view.model_menu_open {
+                            view.close_model_menu(cx);
+                        }
+                        if view.mode_menu_open {
+                            view.close_mode_menu(cx);
+                        }
                     }
-                    menu = menu.item(item.on_click(move |_, _, cx| {
-                        let id = id.clone();
-                        let _ = weak.update(cx, |view, cx| view.create_session(&id, cx));
-                    }));
-                }
-                menu
-            });
+                    let reduce_motion = view.app_state.read(cx).reduce_motion();
+                    view.workspace_menu_presence
+                        .set_open(open, Instant::now(), reduce_motion);
+                    cx.notify();
+                });
+            })
+            .trigger(ws_trigger);
+        if let Some(panel) = ws_panel {
+            ws_popover = ws_popover.child(panel);
+        }
+        let workspace_menu = ws_popover.into_any_element();
         let branch = self
             .context_panel
             .git
@@ -760,6 +927,8 @@ impl WorkbenchView {
             Button::new("wb-new-branch")
                 .ghost()
                 .small()
+                .h(px(26.))
+                .rounded(px(999.))
                 .icon(Icon::new(IconName::GitBranch).size_3())
                 .accessibility_label(branch.clone())
                 .child(
@@ -769,6 +938,7 @@ impl WorkbenchView {
                         .text_ellipsis()
                         .text_size(px(typography.ui_size))
                         .line_height(px(typography.ui_size * UI_LINE_HEIGHT))
+                        .text_color(muted)
                         .child(branch),
                 )
                 .on_click(move |_, _, cx| {
@@ -800,6 +970,8 @@ impl WorkbenchView {
             );
         let switch = mode_switch(
             self.home.mode(),
+            self.home.mode_seq(),
+            cx.theme().background,
             motion_enabled,
             &palette,
             &typography,
@@ -983,9 +1155,12 @@ impl WorkbenchView {
     }
 }
 
-/// 底栏右侧的「对话 / 工作流」段控：滑块按真实宽度滑动，换档时重放一次。
+/// 底栏右侧的「对话 / 工作流」段控（对齐 Kettu `ModeSwitch` / `ui-segc`）：
+/// 14px 语义图标 + 5px 间距、白底微阴影浮起滑块、只有真的切档（`mode_seq > 0`）才滑动。
 fn mode_switch(
     mode: HomeMode,
+    mode_seq: u64,
+    thumb_bg: Hsla,
     motion: bool,
     palette: &Palette,
     typography: &Typography,
@@ -993,75 +1168,73 @@ fn mode_switch(
 ) -> AnyElement {
     let Palette {
         border,
-        surface,
         muted,
         foreground,
-        panel,
         ..
     } = *palette;
-    let total = MODE_SEGMENT_WIDTH * 2.0 + 4.0;
+    let total = MODE_SEGMENT_WIDTH * 2.0 + 6.0;
     // 滑块静止位置：由档位下标决定。
     let rest = match mode {
         HomeMode::Chat => px(0.),
         HomeMode::Workflow => px(MODE_SEGMENT_WIDTH),
     };
-    // 动画起点：从另一档滑过来，而不是瞬移。
+    // 动画起点：从另一档滑过来，仅在真实切换（mode_seq > 0）时播放。
     let from = match mode {
         HomeMode::Chat => px(MODE_SEGMENT_WIDTH),
         HomeMode::Workflow => px(0.),
     };
-    let thumb: AnyElement = if motion {
-        div()
-            .absolute()
-            .top(px(2.))
-            .h(px(24.))
-            .w(px(MODE_SEGMENT_WIDTH))
-            .rounded(px(999.))
-            .bg(panel)
-            .border_1()
-            .border_color(border.alpha(0.5))
+    let thumb_shadows = vec![
+        box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::black().alpha(0.06)),
+        box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.06)),
+    ];
+    let thumb_base = div()
+        .absolute()
+        .top(px(2.))
+        .h(px(22.))
+        .w(px(MODE_SEGMENT_WIDTH))
+        .rounded(px(999.))
+        .bg(thumb_bg)
+        .shadow(thumb_shadows);
+    let thumb: AnyElement = if motion && mode_seq > 0 {
+        thumb_base
             .with_animation(
-                crate::motion::transition_id("wb-home-mode-thumb", mode.label(), 0),
+                crate::motion::transition_id("wb-home-mode-thumb", mode.label(), mode_seq),
                 Animation::new(crate::motion::DURATION_STANDARD)
                     .with_easing(crate::motion::ease_out),
                 move |this, delta| this.left(px(2.) + from + (rest - from) * delta),
             )
             .into_any_element()
     } else {
-        div()
-            .absolute()
-            .top(px(2.))
-            .left(px(2.) + rest)
-            .h(px(24.))
-            .w(px(MODE_SEGMENT_WIDTH))
-            .rounded(px(999.))
-            .bg(panel)
-            .border_1()
-            .border_color(border.alpha(0.5))
-            .into_any_element()
+        thumb_base.left(px(2.) + rest).into_any_element()
     };
     let segment = |value: HomeMode| -> AnyElement {
         let weak = weak.clone();
         let active = mode == value;
         let label = value.label();
-        let selector = match value {
-            HomeMode::Chat => "wb-home-mode-chat",
-            HomeMode::Workflow => "wb-home-mode-workflow",
+        let (selector, icon_name) = match value {
+            HomeMode::Chat => ("wb-home-mode-chat", IconName::MessageCircle),
+            HomeMode::Workflow => ("wb-home-mode-workflow", IconName::Workflow),
         };
+        let fg = if active { foreground } else { muted };
         probe(
             div().id(SharedString::from(format!("wb-home-mode-{label}"))),
             selector,
         )
         .w(px(MODE_SEGMENT_WIDTH))
-        .h(px(24.))
+        .h(px(22.))
         .flex()
         .items_center()
         .justify_center()
+        .gap(px(5.))
+        .rounded(px(999.))
         .cursor_pointer()
         .text_size(px(typography.small_size))
-        .line_height(px(18.))
+        .line_height(px(16.))
         .font_weight(FontWeight(typography.weight_medium))
-        .text_color(if active { foreground } else { muted })
+        .text_color(fg)
+        .when(!active, |this| {
+            this.hover(move |style| style.text_color(foreground))
+        })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             let _ = weak.update(cx, |view, cx| {
                 if view.home.select(value) {
@@ -1069,6 +1242,12 @@ fn mode_switch(
                 }
             });
         })
+        .child(
+            Icon::new(icon_name)
+                .with_size(px(14.))
+                .text_color(fg)
+                .flex_shrink_0(),
+        )
         .child(label)
         .into_any_element()
     };
@@ -1080,7 +1259,9 @@ fn mode_switch(
         .flex_shrink_0()
         .p(px(2.))
         .rounded(px(999.))
-        .bg(surface.alpha(0.35))
+        .bg(muted.alpha(0.10))
+        .border_1()
+        .border_color(border.alpha(0.45))
         .child(thumb)
         .child(segment(HomeMode::Chat))
         .child(segment(HomeMode::Workflow))

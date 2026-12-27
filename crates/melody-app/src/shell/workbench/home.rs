@@ -312,6 +312,8 @@ impl OptionChip {
 /// 首页状态：档位、入场代次、Pickup 折叠、焦点脉冲与下拉形态代次。
 pub(super) struct HomeState {
     mode: HomeMode,
+    /// 档位切换代次：只有真的切换档位时才自增，避免首页首次挂载时滑块从另一侧误滑。
+    mode_seq: u64,
     /// 入场代次：换一个首页草稿会话时自增，问候语、胶囊、输入卡与底栏重新入场，
     /// StarLine 星标也随之重播一轮。
     generation: u64,
@@ -355,6 +357,7 @@ impl HomeState {
             .unwrap_or(0x9E37_79B9_7F4A_7C15);
         Self {
             mode: HomeMode::Chat,
+            mode_seq: 0,
             generation: 0,
             session: None,
             pickup_collapsed: false,
@@ -384,7 +387,13 @@ impl HomeState {
             return false;
         }
         self.mode = mode;
+        self.mode_seq = self.mode_seq.wrapping_add(1);
         true
+    }
+
+    /// 当前档位切换代次（`0` 表示尚未切换过，滑块静止就位不播放误滑动画）。
+    pub(super) fn mode_seq(&self) -> u64 {
+        self.mode_seq
     }
 
     /// 进入某个首页会话。同一个会话重复进入不推进代次，普通重绘不会重播入场。
@@ -535,6 +544,7 @@ impl HomeState {
     }
 
     /// 某个下拉胶囊当前的形态代次。
+    #[cfg(test)]
     pub(super) fn option_morph_seq(&self, chip: OptionChip) -> u64 {
         self.option_morph[chip.index()]
     }

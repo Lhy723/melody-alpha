@@ -328,6 +328,10 @@ pub(super) struct ChatState {
     pub subagent_bar_presence: PresenceTransition,
     /// 点击不可用子会话时的诚实提示（挂在对应会话上）。
     pub subagent_note: Option<String>,
+    /// 工具卡片展开 / 收起的有限过渡（按块索引；`reduce_motion` 下瞬切）。
+    pub tool_presence: HashMap<usize, PresenceTransition>,
+    /// 思考块展开 / 收起的有限过渡（按块索引；`reduce_motion` 下瞬切）。
+    pub thinking_presence: HashMap<usize, PresenceTransition>,
     /// 消息 / 代码块复制按钮的短时反馈（按目标分开，换历史时清掉）。
     pub copy_feedback: HashMap<CopyTarget, CopyFeedback>,
     /// 复制反馈的单调代次：不随 `history()` 归零，旧计时器永远撞不上新代次。
@@ -363,6 +367,8 @@ impl ChatState {
             subagent_bar_open: true,
             subagent_bar_presence: PresenceTransition::new(false, DURATION_STANDARD),
             subagent_note: None,
+            tool_presence: HashMap::new(),
+            thinking_presence: HashMap::new(),
             copy_feedback: HashMap::new(),
             copy_generation: 0,
         }

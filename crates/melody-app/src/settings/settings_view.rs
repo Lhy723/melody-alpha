@@ -32,6 +32,7 @@ use crate::settings::general_page::GeneralPage;
 use crate::settings::layout_page::LayoutPage;
 use crate::settings::mcp_page::McpPage;
 use crate::settings::notification_page::NotificationPage;
+use crate::settings::preview_page::PreviewPage;
 use crate::settings::reset_page::ResetPage;
 use crate::settings::shortcuts_page::ShortcutsPage;
 use crate::settings::workflows_page::WorkflowsPage;
@@ -58,6 +59,7 @@ pub struct SettingsView {
     notifications: Entity<NotificationPage>,
     layout: Entity<LayoutPage>,
     shortcuts: Entity<ShortcutsPage>,
+    preview: Entity<PreviewPage>,
     workflows: Entity<WorkflowsPage>,
     about: Entity<AboutPage>,
     /// 按插件 id 缓存的设置子页（首次进入时创建）。
@@ -110,6 +112,10 @@ impl SettingsView {
             let app_state = app_state.clone();
             cx.new(|cx| ShortcutsPage::new(app_state, window, cx))
         };
+        let preview = {
+            let app_state = app_state.clone();
+            cx.new(|cx| PreviewPage::new(app_state, cx))
+        };
         let workflows = {
             let app_state = app_state.clone();
             cx.new(|cx| WorkflowsPage::new(app_state, cx))
@@ -138,6 +144,7 @@ impl SettingsView {
             notifications,
             layout,
             shortcuts,
+            preview,
             workflows,
             about,
             plugin_settings: HashMap::new(),
@@ -200,6 +207,7 @@ impl SettingsView {
             SettingsEntry::Notifications => self.notifications.clone().into_any_element(),
             SettingsEntry::LayoutAndTabs => self.layout.clone().into_any_element(),
             SettingsEntry::Shortcuts => self.shortcuts.clone().into_any_element(),
+            SettingsEntry::Preview => self.preview.clone().into_any_element(),
             SettingsEntry::About => self.about.clone().into_any_element(),
             SettingsEntry::PluginSettings { id, .. } => self
                 .plugin_settings

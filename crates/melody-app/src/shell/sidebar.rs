@@ -25,7 +25,7 @@ use melody_core::config::{BotGroup, SIDEBAR_NAV_IDS};
 
 use crate::motion::{
     animated_fade, animated_fade_overlay, ease_out, enter_opacity, pulse_opacity, transition_id,
-    FoldTransition, GlideRect, GlideTransition, InterruptibleTransition, DURATION_FAST,
+    FoldGlide, GlideRect, GlideTransition, InterruptibleTransition, DURATION_FAST,
     DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS,
 };
 use crate::plugins::pages::PluginSummary;
@@ -641,61 +641,6 @@ impl RevealPulse {
     }
 }
 
-/// 一个折叠分组的 A19 高度滑行状态（Kettu `fold-glide.ts`：320ms 高度 + 180ms 内容透明度）。
-///
-/// 展开高度来自 `on_children_prepainted` 量到的内容自然高度：内容高度变化且
-/// 当前静止时重建状态机，避免用旧高度把内容裁掉；`reduce_motion` 时瞬切。
-struct FoldGlide {
-    transition: FoldTransition,
-    /// 构建 `transition` 时使用的展开高度（px）。
-    height: f32,
-    /// 最近一次量到的内容自然高度（px）。
-    measured: f32,
-    /// 是否经历过收起态：区分「启动就展开」与「启动收起、首次展开」。
-    was_collapsed: bool,
-}
-
-impl FoldGlide {
-    fn new() -> Self {
-        Self {
-            transition: FoldTransition::new(0.0, true),
-            height: 0.0,
-            measured: 0.0,
-            was_collapsed: false,
-        }
-    }
-
-    /// 每帧推进：内容高度变化且当前静止时重建状态机，再按展开态切换目标。
-    ///
-    /// 启动就展开的分组首帧量到高度时直接落位（不该在启动时播展开动画）；
-    /// 启动收起的分组首次展开时高度是展开后才量到的，此时重建为收起态再展开，
-    /// 让它走 0 → 实测高度的 320ms 滑行（Kettu `SidebarFold` 的 `none → full`）。
-    fn sync(&mut self, expanded: bool, now: Instant, reduce_motion: bool) {
-        let height_changed = (self.measured - self.height).abs() > 0.5;
-        if !self.transition.is_running(now) && height_changed {
-            let glide_open = expanded && self.height <= 0.5 && self.was_collapsed;
-            self.transition = FoldTransition::new(self.measured, !expanded || glide_open);
-            self.height = self.measured;
-        }
-        if !expanded {
-            self.was_collapsed = true;
-        }
-        self.transition.set_collapsed(!expanded, now, reduce_motion);
-    }
-
-    fn height_at(&self, now: Instant) -> f32 {
-        self.transition.height_at(now)
-    }
-
-    fn content_opacity(&self, now: Instant) -> f32 {
-        self.transition.content_opacity(now)
-    }
-
-    fn is_running(&self, now: Instant) -> bool {
-        self.transition.is_running(now)
-    }
-}
-
 /// 一个折叠分组的状态：A26 悬停进度 + A19 高度滑行。
 struct FoldState {
     hover: InterruptibleTransition,
@@ -745,11 +690,7 @@ impl BotGroupMotionState {
         let Some(glide) = self.folds.get_mut(id) else {
             return false;
         };
-        let changed = (glide.measured - height).abs() > 0.5;
-        if changed {
-            glide.measured = height;
-        }
-        changed
+        glide.set_measured(height)
     }
 
     /// 采样某个分组的一帧折叠状态。
@@ -1089,13 +1030,7 @@ impl SidebarMotionState {
     /// 记录折叠内容的自然高度（来自 `on_children_prepainted`）；变化超过半像素才返回 true。
     fn set_fold_height(&mut self, fold: usize, height: f32) -> bool {
         match self.folds.get_mut(fold) {
-            Some(state) => {
-                let changed = (state.glide.measured - height).abs() > 0.5;
-                if changed {
-                    state.glide.measured = height;
-                }
-                changed
-            }
+            Some(state) => state.glide.set_measured(height),
             None => false,
         }
     }
@@ -1725,13 +1660,13 @@ impl SidebarView {
             .flex_shrink_0()
             .px(px(10.))
             .pt(px(4.))
-            .pb(px(10.))
+            .pb(px(4.))
             .child(nav_host)
             .child(
                 h_flex()
                     .w_full()
-                    .mt(px(ROW_GAP))
-                    .h(px(22.))
+                    .mt(px(4.))
+                    .h(px(18.))
                     .items_center()
                     .gap(px(6.))
                     .child(div().flex_1().h(px(1.)).bg(hairline))
@@ -3360,7 +3295,7 @@ mod tests {
     fn fold_glide_animates_height_and_content_opacity() {
         let start = Instant::now();
         let mut glide = FoldGlide::new();
-        glide.measured = 120.0;
+        glide.set_measured(120.0);
 
         // 首次量到高度并展开：直接落位（启动时不该播展开动画）。
         glide.sync(true, start, false);
@@ -3404,7 +3339,7 @@ mod tests {
         assert!(!glide.is_running(open + DURATION_OPEN));
 
         // 展开态内容高度变化：静止时直接落到新高度，不裁切。
-        glide.measured = 160.0;
+        glide.set_measured(160.0);
         glide.sync(true, open + DURATION_OPEN, false);
         assert!((glide.height_at(open + DURATION_OPEN) - 160.0).abs() < f32::EPSILON);
         assert!(!glide.is_running(open + DURATION_OPEN));
@@ -3429,7 +3364,7 @@ mod tests {
         // 而不是直接弹出（Kettu `SidebarFold` 的 none → full）。
         let open = start + step(16);
         glide.sync(true, open, false);
-        glide.measured = 120.0;
+        glide.set_measured(120.0);
         glide.sync(true, open, false);
         assert!(glide.is_running(open), "首次展开必须滑行而不是直接弹出");
         let mid = glide.height_at(open + step(160));

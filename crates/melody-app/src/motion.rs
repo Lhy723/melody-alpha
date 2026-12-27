@@ -154,6 +154,12 @@ pub fn ease_picker_glide(delta: f32) -> f32 {
     cubic_bezier(0.25, 1.0, 0.3, 1.0)(delta)
 }
 
+/// CSS `ease` 关键字（`cubic-bezier(0.25, 0.1, 0.25, 1)`）：折叠区内容透明度的
+/// `transition: opacity 180ms ease`（Kettu `affect/sidebar.css`）。
+pub fn ease_css(delta: f32) -> f32 {
+    cubic_bezier(0.25, 0.1, 0.25, 1.0)(delta)
+}
+
 /// 第 `index` 项的错峰延迟；超出前 [`STAGGER_LIMIT`] 项时返回 `None`（直接就位）。
 pub fn stagger_delay(index: usize) -> Option<Duration> {
     (index < STAGGER_LIMIT).then(|| STAGGER_STEP.saturating_mul(index as u32))
@@ -1206,44 +1212,46 @@ pub fn fold_height(from: f32, to: f32, delta: f32) -> f32 {
 
 /// 分组折叠的内容透明度：Kettu `glideFold`（A19）几何 320ms、内容 180ms。
 ///
-/// 展开时内容在前 180ms 淡入，折叠时内容在后 180ms 淡出；`opening` 由
-/// [`FoldTransition`] 根据目标高度方向决定。
-pub fn fold_content_opacity(opening: bool, delta: f32) -> f32 {
-    let ratio = DURATION_BASE.as_secs_f32() / DURATION_OPEN.as_secs_f32();
-    let t = delta.clamp(0.0, 1.0);
-    if opening {
-        ease_out((t / ratio).clamp(0.0, 1.0))
-    } else {
-        1.0 - ease_out(((t - (1.0 - ratio)) / ratio).clamp(0.0, 1.0))
-    }
+/// `glideFold`（`fold-glide.ts`）的 `from`/`to` 是切换瞬间采样到的当前透明度
+/// （0..=1）；透明度在切换瞬间立即起步，走 [`DURATION_BASE`] + CSS [`ease_css`]
+/// （Kettu `transition: height 320ms --ease-fold, opacity 180ms ease`），展开与
+/// 收起同曲线。中途折返时 `from` 是折返瞬间的当前值，因此不会跳变。
+pub fn fold_content_opacity(from: f32, to: f32, delta: f32) -> f32 {
+    let t = ease_css(delta.clamp(0.0, 1.0));
+    (from + (to - from) * t).clamp(0.0, 1.0)
 }
 
-/// 侧栏分组折叠的可打断状态机（Kettu `fold-glide.ts` + `--ease-fold`）。
+/// 侧栏分组折叠的可打断状态机（Kettu `fold-glide.ts` + `sidebar.css` 的
+/// `[data-folding='glide']`）。
 ///
-/// 高度走 [`DURATION_OPEN`] 320ms + [`ease_fold`]，内容透明度按
-/// [`DURATION_BASE`] 180ms 的节奏同步；快速连点箭头从当前采样高度折返，
-/// `reduce_motion == true` 时瞬切且 `is_running == false`。高度仅建议用于
-/// 侧栏局部折叠区，避免每帧触发整窗 Taffy 重排。
+/// 高度走 [`DURATION_OPEN`] 320ms + [`ease_fold`]，内容透明度走 [`DURATION_BASE`]
+/// 180ms + CSS `ease`，两者在切换瞬间同时起步；快速连点箭头时从当前采样到的
+/// 高度与透明度折返（Kettu `foldMidway`），`reduce_motion == true` 时瞬切且
+/// `is_running == false`。高度仅建议用于侧栏局部折叠区，避免每帧触发整窗 Taffy 重排。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoldTransition {
     from_height: f32,
     to_height: f32,
     expanded_height: f32,
+    from_opacity: f32,
+    to_opacity: f32,
     started_at: Option<Instant>,
     duration: Duration,
 }
 
 impl FoldTransition {
     pub fn new(expanded_height: f32, initially_collapsed: bool) -> Self {
-        let height = if initially_collapsed {
-            0.0
+        let (height, opacity) = if initially_collapsed {
+            (0.0, 0.0)
         } else {
-            expanded_height
+            (expanded_height, 1.0)
         };
         Self {
             from_height: height,
             to_height: height,
             expanded_height,
+            from_opacity: opacity,
+            to_opacity: opacity,
             started_at: None,
             duration: DURATION_OPEN,
         }
@@ -1255,18 +1263,24 @@ impl FoldTransition {
         if (self.to_height - target).abs() < f32::EPSILON {
             return;
         }
+        let target_opacity = if collapsed { 0.0 } else { 1.0 };
         if reduce_motion || self.duration.is_zero() {
             self.from_height = target;
             self.to_height = target;
+            self.from_opacity = target_opacity;
+            self.to_opacity = target_opacity;
             self.started_at = None;
             return;
         }
+        // 折返时同时接住当前高度与当前透明度（Kettu `foldMidway`）。
         self.from_height = self.height_at(now);
+        self.from_opacity = self.content_opacity(now);
         self.to_height = target;
+        self.to_opacity = target_opacity;
         self.started_at = Some(now);
     }
 
-    fn progress(&self, now: Instant) -> f32 {
+    fn height_progress(&self, now: Instant) -> f32 {
         let Some(started_at) = self.started_at else {
             return 1.0;
         };
@@ -1280,19 +1294,27 @@ impl FoldTransition {
         ease_fold(elapsed.as_secs_f32() / self.duration.as_secs_f32())
     }
 
-    /// 当前高度，供折叠区 `h(px(...))` 或 `overflow_hidden` 采样。
-    pub fn height_at(&self, now: Instant) -> f32 {
-        fold_height(self.from_height, self.to_height, self.progress(now))
+    /// 透明度时间进度（线性，0..=1，[`DURATION_BASE`] 走完，早于高度）。
+    fn opacity_progress(&self, now: Instant) -> f32 {
+        let Some(started_at) = self.started_at else {
+            return 1.0;
+        };
+        let elapsed = now.saturating_duration_since(started_at);
+        (elapsed.as_secs_f32() / DURATION_BASE.as_secs_f32()).clamp(0.0, 1.0)
     }
 
-    /// 当前内容透明度，按 180ms 的内容节奏淡入 / 淡出。
+    /// 当前高度，供折叠区 `h(px(...))` 或 `overflow_hidden` 采样。
+    pub fn height_at(&self, now: Instant) -> f32 {
+        fold_height(self.from_height, self.to_height, self.height_progress(now))
+    }
+
+    /// 当前内容透明度：切换瞬间起步，180ms CSS `ease`，从当前值走向目标值。
     pub fn content_opacity(&self, now: Instant) -> f32 {
-        let opening = if self.is_running(now) {
-            self.to_height > self.from_height
-        } else {
-            self.to_height > 0.0
-        };
-        fold_content_opacity(opening, self.progress(now))
+        fold_content_opacity(
+            self.from_opacity,
+            self.to_opacity,
+            self.opacity_progress(now),
+        )
     }
 
     /// 是否仍需请求下一帧重绘；播完即返回 `false`。
@@ -1304,6 +1326,72 @@ impl FoldTransition {
     }
 }
 
+/// 一个可折叠列表的 A19 高度滑行状态（Kettu `fold-glide.ts`：320ms 高度 + 180ms 内容透明度）。
+///
+/// 展开高度来自 `on_children_prepainted` 量到的内容自然高度：内容高度变化且
+/// 当前静止时重建状态机，避免用旧高度把内容裁掉；`reduce_motion` 时瞬切。
+/// 侧栏 Bot/项目分组与工作台项目下的会话列表共用这一状态机。
+#[derive(Debug, Clone)]
+pub struct FoldGlide {
+    transition: FoldTransition,
+    /// 构建 `transition` 时使用的展开高度（px）。
+    height: f32,
+    /// 最近一次量到的内容自然高度（px）。
+    measured: f32,
+    /// 是否经历过收起态：区分「启动就展开」与「启动收起、首次展开」。
+    was_collapsed: bool,
+}
+
+impl FoldGlide {
+    pub fn new() -> Self {
+        Self {
+            transition: FoldTransition::new(0.0, true),
+            height: 0.0,
+            measured: 0.0,
+            was_collapsed: false,
+        }
+    }
+
+    /// 每帧推进：内容高度变化且当前静止时重建状态机，再按展开态切换目标。
+    ///
+    /// 启动就展开的分组首帧量到高度时直接落位（不该在启动时播展开动画）；
+    /// 启动收起的分组首次展开时高度是展开后才量到的，此时重建为收起态再展开，
+    /// 让它走 0 → 实测高度的 320ms 滑行（Kettu `SidebarFold` 的 `none → full`）。
+    pub fn sync(&mut self, expanded: bool, now: Instant, reduce_motion: bool) {
+        let height_changed = (self.measured - self.height).abs() > 0.5;
+        if !self.transition.is_running(now) && height_changed {
+            let glide_open = expanded && self.height <= 0.5 && self.was_collapsed;
+            self.transition = FoldTransition::new(self.measured, !expanded || glide_open);
+            self.height = self.measured;
+        }
+        if !expanded {
+            self.was_collapsed = true;
+        }
+        self.transition.set_collapsed(!expanded, now, reduce_motion);
+    }
+
+    /// 记录内容的自然高度；变化超过半像素返回 `true`。
+    pub fn set_measured(&mut self, height: f32) -> bool {
+        let changed = (self.measured - height).abs() > 0.5;
+        if changed {
+            self.measured = height;
+        }
+        changed
+    }
+
+    pub fn height_at(&self, now: Instant) -> f32 {
+        self.transition.height_at(now)
+    }
+
+    pub fn content_opacity(&self, now: Instant) -> f32 {
+        self.transition.content_opacity(now)
+    }
+
+    pub fn is_running(&self, now: Instant) -> bool {
+        self.transition.is_running(now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // 说明：这里逐个导入，避免 `use super::*` 把 gpui 的 `test` 属性宏带进来，
@@ -1311,20 +1399,21 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        directional_offset, ease_fold, ease_out, ease_out_expo, ease_out_quart, ease_out_quint,
-        ease_picker_glide, ease_segment, ease_standard, enter_offset, enter_opacity,
-        fade_slide_offset, fold_content_opacity, fold_height, glide_opacity, glide_rect,
-        glide_slide_offset, pop_scale, popover_offset, presence_offset, presence_opacity,
-        press_scale, pulse_opacity, stagger_delay, star_fly_opacity, star_pop_scale,
-        star_ring_sample, transition_id, FoldTransition, GlideRect, GlideTransition,
-        InterruptibleTransition, MotionDirection, PresenceTransition, ScaleTransition,
-        CARD_ENTER_INSET, DIRECTION_OFFSET, DURATION_BASE, DURATION_FAST, DURATION_FRAME_RISE,
-        DURATION_GLIDE, DURATION_LG, DURATION_MICRO, DURATION_OPEN, DURATION_POP, DURATION_PRESS,
-        DURATION_PULSE_ATTENTION, DURATION_PULSE_REVEAL, DURATION_RISE, DURATION_SPATIAL,
-        DURATION_STANDARD, DURATION_STAR_FLY, DURATION_STAR_POP, DURATION_STAR_RING,
-        DURATION_THUMB, DURATION_XS, ENTER_OFFSET, OVERLAY_OFFSET, PEEK_OFFSET, POP_OVERSHOOT_AT,
-        POP_SCALE_FROM, POP_SCALE_OVERSHOOT, PRESENCE_OFFSET, PRESS_SCALE, QUEUE_CARD_STAGGER,
-        QUEUE_FANOUT_INSET, QUEUE_FANOUT_OFFSET, RISE_OFFSET, STAGGER_LIMIT, STAGGER_STEP,
+        directional_offset, ease_css, ease_fold, ease_out, ease_out_expo, ease_out_quart,
+        ease_out_quint, ease_picker_glide, ease_segment, ease_standard, enter_offset,
+        enter_opacity, fade_slide_offset, fold_content_opacity, fold_height, glide_opacity,
+        glide_rect, glide_slide_offset, pop_scale, popover_offset, presence_offset,
+        presence_opacity, press_scale, pulse_opacity, stagger_delay, star_fly_opacity,
+        star_pop_scale, star_ring_sample, transition_id, FoldTransition, GlideRect,
+        GlideTransition, InterruptibleTransition, MotionDirection, PresenceTransition,
+        ScaleTransition, CARD_ENTER_INSET, DIRECTION_OFFSET, DURATION_BASE, DURATION_FAST,
+        DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_LG, DURATION_MICRO, DURATION_OPEN,
+        DURATION_POP, DURATION_PRESS, DURATION_PULSE_ATTENTION, DURATION_PULSE_REVEAL,
+        DURATION_RISE, DURATION_SPATIAL, DURATION_STANDARD, DURATION_STAR_FLY, DURATION_STAR_POP,
+        DURATION_STAR_RING, DURATION_THUMB, DURATION_XS, ENTER_OFFSET, OVERLAY_OFFSET, PEEK_OFFSET,
+        POP_OVERSHOOT_AT, POP_SCALE_FROM, POP_SCALE_OVERSHOOT, PRESENCE_OFFSET, PRESS_SCALE,
+        QUEUE_CARD_STAGGER, QUEUE_FANOUT_INSET, QUEUE_FANOUT_OFFSET, RISE_OFFSET, STAGGER_LIMIT,
+        STAGGER_STEP,
     };
 
     /// 采样步长（16ms ≈ 60fps）。
@@ -2062,6 +2151,7 @@ mod tests {
             ease_fold,
             ease_segment,
             ease_picker_glide,
+            ease_css,
         ] {
             assert!(curve(0.0).abs() < 1e-4);
             assert!((curve(1.0) - 1.0).abs() < 1e-4);
@@ -2101,52 +2191,79 @@ mod tests {
         assert_eq!(fold_height(0.0, 120.0, 1.0), 120.0);
         assert_eq!(fold_height(0.0, 120.0, 2.0), 120.0);
 
-        // 展开时内容在前 180ms 淡入，折叠时内容在后 180ms 淡出。
-        assert!(fold_content_opacity(true, 0.0).abs() < f32::EPSILON);
-        let ratio = DURATION_BASE.as_secs_f32() / DURATION_OPEN.as_secs_f32();
-        assert!((fold_content_opacity(true, ratio) - 1.0).abs() < 1e-4);
-        assert!((fold_content_opacity(false, 0.0) - 1.0).abs() < 1e-4);
-        assert!((fold_content_opacity(false, 1.0 - ratio) - 1.0).abs() < 1e-4);
-        assert!(fold_content_opacity(false, 1.0).abs() < 1e-4);
+        // 透明度在切换瞬间起步，180ms 内走 CSS ease；展开与收起是同一曲线的对称补。
+        assert!(fold_content_opacity(0.0, 1.0, 0.0).abs() < f32::EPSILON);
+        assert!((fold_content_opacity(0.0, 1.0, 1.0) - 1.0).abs() < 1e-4);
+        assert!((fold_content_opacity(1.0, 0.0, 0.0) - 1.0).abs() < f32::EPSILON);
+        assert!(fold_content_opacity(1.0, 0.0, 1.0).abs() < 1e-4);
+        let half = fold_content_opacity(0.0, 1.0, 0.5);
+        assert!(half > 0.0 && half < 1.0);
+        assert!((fold_content_opacity(1.0, 0.0, 0.5) - (1.0 - half)).abs() < 1e-5);
 
         let start = Instant::now();
         let mut fold = FoldTransition::new(120.0, true);
         assert!((fold.height_at(start) - 0.0).abs() < f32::EPSILON);
+        assert!(fold.content_opacity(start).abs() < f32::EPSILON);
         assert!(!fold.is_running(start));
 
+        // 展开：透明度在切换瞬间就开始淡入（180ms 到位），高度 320ms 滑行。
         fold.set_collapsed(false, start, false);
         assert!(fold.is_running(start));
+        assert!(fold.content_opacity(start + step(90)) > 0.0);
+        assert!((fold.content_opacity(start + DURATION_BASE) - 1.0).abs() < 1e-4);
+        assert!(
+            fold.is_running(start + DURATION_BASE),
+            "透明度到位时高度仍在滑行"
+        );
         let mid = fold.height_at(start + step(160));
         assert!(mid > 0.0 && mid < 120.0, "中途高度越界：{mid}");
-        assert!(fold.content_opacity(start + step(160)) > 0.0);
         assert!((fold.height_at(start + DURATION_OPEN) - 120.0).abs() < f32::EPSILON);
-        assert!((fold.content_opacity(start + DURATION_OPEN) - 1.0).abs() < f32::EPSILON);
         assert!(!fold.is_running(start + DURATION_OPEN));
 
         // 重复目标不重播。
         fold.set_collapsed(false, start + DURATION_OPEN, false);
         assert!(!fold.is_running(start + DURATION_OPEN));
 
-        // 折叠途中反向：从当前高度折返，播完回到展开高度。
-        fold.set_collapsed(true, start + DURATION_OPEN, false);
-        let interrupt = start + DURATION_OPEN + step(80);
-        let sampled = fold.height_at(interrupt);
-        assert!(sampled > 0.0 && sampled < 120.0);
+        // 收起：透明度立刻开始淡出，不是推迟到最后 180ms。
+        let collapse = start + DURATION_OPEN;
+        fold.set_collapsed(true, collapse, false);
+        assert!((fold.content_opacity(collapse) - 1.0).abs() < 1e-4);
+        let fade90 = fold.content_opacity(collapse + step(90));
+        assert!(
+            fade90 > 0.0 && fade90 < 1.0,
+            "收起起跑后透明度应已下降：{fade90}"
+        );
+        assert!(fold.content_opacity(collapse + DURATION_BASE).abs() < 1e-4);
+
+        // 收起途中折返：高度与透明度都从当前采样接住，不跳变。
+        let interrupt = collapse + step(90);
+        let sampled_height = fold.height_at(interrupt);
+        let sampled_opacity = fold.content_opacity(interrupt);
+        assert!(sampled_opacity > 0.0 && sampled_opacity < 1.0);
         fold.set_collapsed(false, interrupt, false);
-        assert!((fold.height_at(interrupt) - sampled).abs() < f32::EPSILON);
+        assert!((fold.height_at(interrupt) - sampled_height).abs() < f32::EPSILON);
+        assert!((fold.content_opacity(interrupt) - sampled_opacity).abs() < f32::EPSILON);
+        assert!(fold.content_opacity(interrupt + step(16)) > sampled_opacity);
+        assert!((fold.content_opacity(interrupt + DURATION_BASE) - 1.0).abs() < 1e-4);
         assert!((fold.height_at(interrupt + DURATION_OPEN) - 120.0).abs() < f32::EPSILON);
 
-        // 完整折叠到 0 后内容透明度收敛到 0。
-        fold.set_collapsed(true, interrupt + DURATION_OPEN, false);
-        let done = interrupt + DURATION_OPEN + DURATION_OPEN;
-        assert!(fold.height_at(done).abs() < f32::EPSILON);
-        assert!(fold.content_opacity(done).abs() < f32::EPSILON);
-        assert!(!fold.is_running(done));
+        // 展开途中再折返收起：透明度同样连续，落到 0。
+        let again = interrupt + step(80);
+        let turned = fold.content_opacity(again);
+        assert!(turned > 0.0 && turned < 1.0);
+        fold.set_collapsed(true, again, false);
+        assert!((fold.content_opacity(again) - turned).abs() < f32::EPSILON);
+        assert!(fold.content_opacity(again + step(80)) < turned);
+        assert!(fold.content_opacity(again + DURATION_BASE).abs() < 1e-4);
+        assert!(fold.height_at(again + DURATION_OPEN).abs() < f32::EPSILON);
+        assert!(fold.content_opacity(again + DURATION_OPEN).abs() < f32::EPSILON);
+        assert!(!fold.is_running(again + DURATION_OPEN));
 
         // reduce_motion：瞬切并停止调度。
-        fold.set_collapsed(false, done, true);
-        assert!((fold.height_at(done) - 120.0).abs() < f32::EPSILON);
-        assert!(!fold.is_running(done));
+        fold.set_collapsed(false, again + DURATION_OPEN, true);
+        assert!((fold.height_at(again + DURATION_OPEN) - 120.0).abs() < f32::EPSILON);
+        assert!((fold.content_opacity(again + DURATION_OPEN) - 1.0).abs() < f32::EPSILON);
+        assert!(!fold.is_running(again + DURATION_OPEN));
     }
 
     #[test]

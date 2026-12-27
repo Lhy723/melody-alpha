@@ -28,6 +28,7 @@ pub mod general_page;
 pub mod layout_page;
 pub mod mcp_page;
 pub mod notification_page;
+pub mod preview_page;
 pub mod reset_page;
 pub mod settings_view;
 pub mod shortcuts_page;
@@ -285,6 +286,7 @@ impl SettingsSection {
                 SettingsEntry::Notifications,
                 SettingsEntry::LayoutAndTabs,
                 SettingsEntry::Shortcuts,
+                SettingsEntry::Preview,
                 SettingsEntry::About,
             ],
             Self::Plugins => plugins
@@ -329,6 +331,8 @@ pub enum SettingsEntry {
     LayoutAndTabs,
     /// 快捷键。
     Shortcuts,
+    /// 临时组件预览页。
+    Preview,
     /// 关于。
     About,
     /// 某个插件的专属设置子页（参数是插件 id 与展示名）。
@@ -350,7 +354,7 @@ impl SettingsEntry {
     /// 顺序与侧栏分组一致：应用分组 10 项 + 数据与隐私分组 2 项，共 12 个
     /// 带命令面板入口的设置页。
     #[cfg(test)]
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::General,
         Self::Appearance,
         Self::Chat,
@@ -360,6 +364,7 @@ impl SettingsEntry {
         Self::Notifications,
         Self::LayoutAndTabs,
         Self::Shortcuts,
+        Self::Preview,
         Self::About,
         Self::ConfigImportExport,
         Self::ResetAndCleanup,
@@ -377,6 +382,7 @@ impl SettingsEntry {
             Self::Notifications => "通知".to_string(),
             Self::LayoutAndTabs => "布局与标签页".to_string(),
             Self::Shortcuts => "快捷键".to_string(),
+            Self::Preview => "组件预览".to_string(),
             Self::About => "关于".to_string(),
             Self::PluginSettings { name, .. } => name.clone(),
             Self::ConfigImportExport => "配置导入导出".to_string(),
@@ -396,6 +402,7 @@ impl SettingsEntry {
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
+            Self::Preview => "临时展示会话页组件状态与过渡动效".to_string(),
             Self::About => "版本信息、诊断与更新".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),
             Self::ConfigImportExport => "导入或导出当前配置".to_string(),
@@ -516,6 +523,7 @@ impl SettingsEntry {
                 "⌘",
                 "菜单栏",
             ],
+            Self::Preview => &["组件", "预览", "展示", "动效", "preview", "showcase"],
             Self::About => &["关于", "版本", "架构", "更新", "诊断", "协议", "仓库"],
             Self::PluginSettings { .. } => &["插件", "plugin", "设置", "配置", "参数"],
             Self::ConfigImportExport => &["配置", "导入", "导出", "备份", "JSON"],
@@ -545,6 +553,7 @@ impl SettingsEntry {
             Self::Notifications => "notifications".to_string(),
             Self::LayoutAndTabs => "layout-tabs".to_string(),
             Self::Shortcuts => "shortcuts".to_string(),
+            Self::Preview => "preview".to_string(),
             Self::About => "about".to_string(),
             Self::PluginSettings { id, .. } => format!("plugin-settings-{id}"),
             Self::ConfigImportExport => "config-io".to_string(),

@@ -919,7 +919,7 @@ impl WorkbenchView {
         let foreground = theme.foreground;
         let state = &self.import_state;
         let now = agents_db::now_ms();
-        let motion_enabled = !self.app_state.read(cx).reduce_motion() && self.window_active;
+        let motion_enabled = !self.app_state.read(cx).reduce_motion();
 
         let close = {
             let weak = weak.clone();

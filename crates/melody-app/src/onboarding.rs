@@ -15,7 +15,7 @@
 //!    文案会明确写出来；
 //! 3. **视图**（[`OnboardingView`]）：从 `ShellView` 根节点按配置挂载，入场与
 //!    退场走 [`PresenceTransition`]，阶段切换走 [`animated_fade_slide`]，
-//!    时长 / 缓动都来自 [`crate::motion`]，`reduce_motion` 或窗口不在前台时瞬时完成。
+//!    时长 / 缓动都来自 [`crate::motion`]，`reduce_motion` 时瞬时完成；失焦不卸动画（切回不重播）。
 //!
 //! 键盘：`Esc` 在后续阶段返回上一步、在欢迎页等同于跳过；`Enter` 前进，
 //! 在完成阶段相当于点击「完成」。跳过与完成都会把 `onboarding.completed`
@@ -434,9 +434,7 @@ pub struct OnboardingView {
     detection: AgentDetection,
     presence: PresenceTransition,
     visible: bool,
-    window_active: bool,
     on_dismissed: OnboardingDismissed,
-    _activation_subscription: Subscription,
 }
 
 impl OnboardingView {
@@ -444,7 +442,6 @@ impl OnboardingView {
     pub fn new(
         app_state: Entity<AppState>,
         on_dismissed: OnboardingDismissed,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let visible = app_state
@@ -457,11 +454,6 @@ impl OnboardingView {
         } else {
             AgentDetection::default()
         };
-        let window_active = window.is_window_active();
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            this.window_active = window.is_window_active();
-            cx.notify();
-        });
         Self {
             app_state,
             flow: OnboardingFlow::new(),
@@ -469,9 +461,7 @@ impl OnboardingView {
             // 从 0 起跑：装配后的第一帧 `set_open(true)` 才会播入场淡入。
             presence: PresenceTransition::new(false, DURATION_OPEN),
             visible,
-            window_active,
             on_dismissed,
-            _activation_subscription: activation_subscription,
         }
     }
 
@@ -571,7 +561,7 @@ impl OnboardingView {
         }
         self.visible = false;
         let reduce_motion = self.app_state.read(cx).reduce_motion();
-        let motion_enabled = self.window_active && !reduce_motion;
+        let motion_enabled = !reduce_motion;
         self.presence
             .set_open(false, Instant::now(), !motion_enabled);
         self.app_state.update(cx, |state, cx| {
@@ -1160,7 +1150,7 @@ impl Render for OnboardingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
         let reduce_motion = self.app_state.read(cx).reduce_motion();
-        let motion_enabled = self.window_active && !reduce_motion;
+        let motion_enabled = !reduce_motion;
 
         // 配置是显隐的唯一真源：外部导入 / 重置配置时这里也会跟着对齐。
         let should_show = self
@@ -1508,8 +1498,7 @@ mod tests {
         let (harness, cx) = cx.add_window_view(move |window, cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
-            let onboarding =
-                cx.new(|cx| OnboardingView::new(app_state.clone(), on_dismissed, window, cx));
+            let onboarding = cx.new(|cx| OnboardingView::new(app_state.clone(), on_dismissed, cx));
             FlowHarness { onboarding, focus }
         });
         cx.simulate_resize(size(px(960.), px(700.)));

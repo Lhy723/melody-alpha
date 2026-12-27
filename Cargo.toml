@@ -69,6 +69,13 @@ tokio = { version = "1", features = [
 #   本工程构建耗时不增反降（见验收数据），故不退回 `thin`。
 # - `codegen-units = 1`：配合 fat LTO 换来最彻底的跨模块优化。
 # - `strip = "symbols"`：macOS 默认把符号表留在二进制里，单这一项就占原体积的 25%。
+# 菜单滑行高亮（对标 Kettu `GlideHighlight`）：gpui-component 0.11 的 `PopupMenu`
+# 行内高亮为随悬停瞬切、无滑动过渡，上游无扩展点；此处 vendor 0.11.0 并补上
+# 共享填充层（见 `vendor/gpui-component/src/menu/popup_menu.rs`）。
+# 升级 gpui-kit / gpui-component 时需重放 `docs/21-VENDORED-GPUI-COMPONENT.md` 记录的补丁。
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

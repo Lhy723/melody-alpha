@@ -468,6 +468,10 @@ pub struct ShellView {
     mcp_probe_hub: Entity<McpProbeHub>,
     /// 工作台侧栏：渲染进壳层毛玻璃槽位，与主卡片共享同一份工作台状态。
     workbench_sidebar: Entity<WorkbenchSidebar>,
+    /// 项目行悬停卡状态（WorkbenchView 驱动，壳层根覆盖层渲染）。
+    workspace_hover: Entity<workbench::workspace_hover::WorkspaceHoverCard>,
+    /// 悬停卡状态订阅（保活并触发壳层重绘）。
+    _workspace_hover_observation: Subscription,
     /// 侧栏宽度的可打断插值（`0 ↔ sidebar_width`）。
     ///
     /// 这里存的只是动画中的瞬时值，**不会**回写到 `AppState`：动画期间
@@ -866,6 +870,8 @@ impl ShellView {
             let workbench = workbench_view.clone();
             cx.new(|cx| WorkbenchSidebar::new(workbench, cx))
         };
+        let workspace_hover = workbench_view.read(cx).workspace_hover.clone();
+        let workspace_hover_observation = cx.observe(&workspace_hover, |_, _, cx| cx.notify());
         // 工作台视图已打开（或创建）工作台数据库，此时读累计用量才有意义。
         let usage_badge = {
             let config_root = app_state.read(cx).config_root();
@@ -934,7 +940,7 @@ impl ShellView {
         });
         let onboarding = {
             let app_state = app_state.clone();
-            cx.new(|cx| OnboardingView::new(app_state, on_onboarding_dismissed, window, cx))
+            cx.new(|cx| OnboardingView::new(app_state, on_onboarding_dismissed, cx))
         };
 
         let plugin_observation = cx.observe(&plugin_center, |this, _, cx| {
@@ -952,6 +958,8 @@ impl ShellView {
             settings_view,
             plugin_hub_view,
             workbench_view,
+            workspace_hover,
+            _workspace_hover_observation: workspace_hover_observation,
             workbench_split: SplitPaneState::restore(initial_split_open, initial_split_ratio),
             workbench_secondary: None,
             split_extent: Rc::new(Cell::new(0.0)),
@@ -3099,6 +3107,9 @@ impl ShellView {
             CommandId::OpenSettingsShortcuts => {
                 self.open_settings_entry(SettingsEntry::Shortcuts, cx);
             }
+            CommandId::OpenSettingsPreview => {
+                self.open_settings_entry(SettingsEntry::Preview, cx);
+            }
             CommandId::OpenSettingsAbout => self.open_settings_entry(SettingsEntry::About, cx),
             CommandId::OpenSettingsConfigIo => {
                 self.open_settings_entry(SettingsEntry::ConfigImportExport, cx);
@@ -3928,6 +3939,33 @@ impl Render for ShellView {
 
         let route = self.route.clone();
         let card = self.render_card(&route, motion_enabled, window, cx);
+        let workspace_hover_layer = if mode == SidebarMode::Workbench && animated_width > 0.5 {
+            let viewport_height = window.viewport_size().height.as_f32();
+            let theme = cx.theme();
+            let hover_palette = workbench::workspace_hover::HoverCardPalette {
+                popover: theme.popover,
+                ink: theme.popover_foreground,
+                muted: theme.muted_foreground,
+                subtle: theme.muted,
+                border: theme.border,
+                folder: theme.blue,
+            };
+            let state = self.workspace_hover.read(cx);
+            workbench::workspace_hover::render_workspace_hover_card(
+                state,
+                icon_rail::ICON_RAIL_WIDTH.as_f32() + animated_width,
+                viewport_height,
+                hover_palette,
+                self.workbench_view.downgrade(),
+                motion_enabled,
+            )
+        } else {
+            if self.workspace_hover.read(cx).is_active() {
+                self.workbench_view
+                    .update(cx, |view, cx| view.clear_workspace_hover(cx));
+            }
+            None
+        };
         // 命令面板是窗口最上层的覆盖层：只有可见时才挂进来（关闭后不留隐形
         // 输入框，空闲时不会因为光标闪烁请求重绘）。
         let command_palette = self
@@ -4027,6 +4065,7 @@ impl Render for ShellView {
             .when_some(rail_menu_layer, |this, layer| this.child(layer))
             .when_some(nav_customize_layer, |this, layer| this.child(layer))
             .when_some(bot_overlay_layer, |this, layer| this.child(layer))
+            .when_some(workspace_hover_layer, |this, layer| this.child(layer))
             .when_some(command_palette, |this, palette| this.child(palette))
             .when_some(search_dialog, |this, dialog| this.child(dialog))
             .when_some(onboarding, |this, onboarding| this.child(onboarding))

@@ -341,12 +341,13 @@ pub(super) fn copy_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(px(if !compact && !show_text { 6. } else { 4. }))
         .cursor_pointer()
         .text_size(px(11.))
         .text_color(button_text_color)
         .when(compact, |this| this.size(px(16.)))
-        .when(!compact, |this| this.px(px(5.)).py(px(2.)))
+        .when(!compact && !show_text, |this| this.size(px(28.)))
+        .when(!compact && show_text, |this| this.px(px(5.)).py(px(2.)))
         .when(!enabled, |this| this.opacity(0.4).cursor_default())
         .hover(move |style| {
             if enabled {

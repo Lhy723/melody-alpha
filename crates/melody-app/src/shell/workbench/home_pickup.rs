@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use agents_db::SessionStatus;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{box_shadow, h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::*;
 
 use super::agent_icon;
@@ -31,8 +31,6 @@ pub(super) const PICKUP_ROW_GAP: f32 = 2.0;
 pub(super) const PICKUP_LABEL_HEIGHT: f32 = 24.0;
 /// 列表最多展示的会话数。
 pub(super) const PICKUP_LIMIT: usize = 5;
-/// 与 Composer 卡对齐的内容宽度上限（Kettu `max-width: 640px`）。
-pub(super) const PICKUP_MAX_WIDTH: f32 = 640.0;
 /// A1 入场延迟（Kettu `var(--duration-xs)` = 120ms）。
 const PICKUP_ENTER_DELAY: Duration = Duration::from_millis(120);
 /// A1 入场起点位移（Kettu `translateY(-6px)`）。
@@ -124,6 +122,34 @@ fn status_color(status: SessionStatus, palette: &Palette, danger: Hsla) -> Hsla 
     }
 }
 
+/// Kettu `longAgo` 风格的简洁相对时间（用于空闲会话，避免「● 空闲」噪音）。
+fn format_relative_ago(updated_at_ms: i64, now_ms: i64) -> Option<String> {
+    if updated_at_ms <= 0 || now_ms <= 0 {
+        return None;
+    }
+    let diff_secs = (now_ms.saturating_sub(updated_at_ms)) / 1000;
+    if diff_secs < 60 {
+        return Some("刚刚".to_string());
+    }
+    let mins = diff_secs / 60;
+    if mins < 60 {
+        return Some(format!("{mins} 分钟前"));
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return Some(format!("{hours} 小时前"));
+    }
+    let days = hours / 24;
+    if days < 30 {
+        return Some(format!("{days} 天前"));
+    }
+    let months = days / 30;
+    if months < 12 {
+        return Some(format!("{months} 个月前"));
+    }
+    Some(format!("{} 年前", months / 12))
+}
+
 impl WorkbenchView {
     /// 首页下方「继续会话」Pickup：没有可继续的真实会话时返回 `None`。
     pub(super) fn render_home_pickup(
@@ -146,8 +172,6 @@ impl WorkbenchView {
 
         let palette = Palette::from_app(cx);
         let Palette {
-            border,
-            surface,
             muted,
             foreground,
             hover,
@@ -155,8 +179,9 @@ impl WorkbenchView {
             ..
         } = palette;
         let danger = cx.theme().danger;
+        let now_ms = agents_db::now_ms();
         let reduce_motion = self.app_state.read(cx).reduce_motion();
-        let motion = !reduce_motion && self.window_active;
+        let motion = !reduce_motion;
         let collapsed = self.home.pickup_collapsed();
         let generation = self.home.generation();
         let now = Instant::now();
@@ -165,7 +190,7 @@ impl WorkbenchView {
             window.request_animation_frame();
         }
 
-        // 标题行：「继续会话」+ 收起 / 展开按钮（折叠后仍可见，用来再展开）。
+        // 标题行：无边框直接浮在画布上，左侧「继续会话」，右侧收起/展开箭头。
         let weak_toggle = weak.clone();
         let toggle = probe_dynamic(
             div()
@@ -201,22 +226,13 @@ impl WorkbenchView {
             .items_center()
             .justify_between()
             .px(px(10.))
+            .pb(px(4.))
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(subtitle)
-                            .child("继续会话"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(muted.alpha(0.7))
-                            .child(entries.len().to_string()),
-                    ),
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(subtitle)
+                    .child("继续会话"),
             )
             .child(toggle);
 
@@ -228,6 +244,77 @@ impl WorkbenchView {
                 let session_id = entry.session_id.clone();
                 let status = entry.status;
                 let dot = status_color(status, &palette, danger);
+                let row_icon: AnyElement =
+                    if entry.agent_id.is_empty() || entry.agent_id == "workbench" {
+                        div()
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::MessageCircle)
+                                    .with_size(px(14.))
+                                    .text_color(muted),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(agent_icon::agent_icon_for_theme(
+                                &entry.agent_id,
+                                px(16.),
+                                foreground,
+                            ))
+                            .into_any_element()
+                    };
+                let status_node: AnyElement = match status {
+                    SessionStatus::Idle => div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .child(
+                            format_relative_ago(entry.updated_at, now_ms)
+                                .unwrap_or_else(|| status_label(status).to_string()),
+                        )
+                        .into_any_element(),
+                    SessionStatus::Running => h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().size(px(6.)).rounded(px(999.)).bg(dot))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(muted)
+                                .child(status_label(status)),
+                        )
+                        .into_any_element(),
+                    SessionStatus::WaitingApproval => h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().size(px(7.)).rounded(px(999.)).bg(dot).shadow(vec![
+                            box_shadow(px(0.), px(0.), px(0.), px(3.), dot.alpha(0.22)),
+                        ]))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.primary)
+                                .child(status_label(status)),
+                        )
+                        .into_any_element(),
+                    SessionStatus::Error => div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(danger)
+                        .child(status_label(status))
+                        .into_any_element(),
+                };
                 let row = probe_dynamic(
                     h_flex()
                         .id(SharedString::from(format!(
@@ -240,7 +327,7 @@ impl WorkbenchView {
                         .items_center()
                         .gap(px(10.))
                         .px(px(10.))
-                        .rounded(px(8.))
+                        .rounded(px(9.))
                         .cursor_pointer()
                         .hover(|style| style.bg(hover))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -250,39 +337,24 @@ impl WorkbenchView {
                                 view.select_session(&workspace_id, &session_id, cx);
                             });
                         })
-                        .child(agent_icon::agent_icon(&entry.agent_id, px(16.)))
+                        .child(row_icon)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(12.))
+                                .text_size(px(13.))
                                 .text_color(foreground)
                                 .child(entry.title.clone()),
                         )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_1()
-                                .child(div().size(px(6.)).rounded(px(999.)).bg(dot))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(if status == SessionStatus::Error {
-                                            danger
-                                        } else {
-                                            muted
-                                        })
-                                        .child(status_label(status)),
-                                ),
-                        )
+                        .child(status_node)
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .max_w(px(96.))
+                                .w(px(96.))
                                 .truncate()
-                                .text_size(px(11.))
+                                .text_right()
+                                .text_size(px(12.))
                                 .text_color(subtitle)
                                 .child(entry.workspace_name.clone()),
                         ),
@@ -308,19 +380,9 @@ impl WorkbenchView {
             v_flex()
                 .id("wb-pickup")
                 .w_full()
-                .max_w(px(PICKUP_MAX_WIDTH))
                 .mt(px(28.))
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(border.alpha(0.5))
-                        .bg(surface.alpha(0.25))
-                        .py(px(4.))
-                        .child(header)
-                        .child(body),
-                ),
+                .child(header)
+                .child(body),
             "wb-pickup",
         );
 
@@ -365,8 +427,8 @@ pub(super) fn pickup_visible(entries: &[PickupEntry], home: &HomeState, now: Ins
 #[cfg(test)]
 mod tests {
     use super::{
-        collect, expanded_height, pickup_visible, status_label, PickupEntry, PICKUP_LABEL_HEIGHT,
-        PICKUP_LIMIT, PICKUP_ROW_GAP, PICKUP_ROW_HEIGHT,
+        collect, expanded_height, format_relative_ago, pickup_visible, status_label, PickupEntry,
+        PICKUP_LABEL_HEIGHT, PICKUP_LIMIT, PICKUP_ROW_GAP, PICKUP_ROW_HEIGHT,
     };
     use crate::shell::workbench::home::HomeState;
     use crate::shell::workbench::store::WorkspaceNode;
@@ -466,6 +528,28 @@ mod tests {
         let two = expanded_height(2);
         let three = expanded_height(3);
         assert!((three - two - (PICKUP_ROW_HEIGHT + PICKUP_ROW_GAP)).abs() < 0.01);
+    }
+
+    #[test]
+    fn format_relative_ago_uses_compact_chinese_units() {
+        let now = 1_000_000_000_i64;
+        assert_eq!(format_relative_ago(0, now), None);
+        assert_eq!(
+            format_relative_ago(now - 20_000, now).as_deref(),
+            Some("刚刚")
+        );
+        assert_eq!(
+            format_relative_ago(now - 5 * 60_000, now).as_deref(),
+            Some("5 分钟前")
+        );
+        assert_eq!(
+            format_relative_ago(now - 3 * 3_600_000, now).as_deref(),
+            Some("3 小时前")
+        );
+        assert_eq!(
+            format_relative_ago(now - 2 * 86_400_000, now).as_deref(),
+            Some("2 天前")
+        );
     }
 
     #[test]

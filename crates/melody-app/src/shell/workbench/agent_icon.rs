@@ -47,6 +47,99 @@ fn brand_icon(agent_id: &str) -> Option<BrandIcon> {
 
 /// 渲染某个 Agent 的图标。
 pub fn agent_icon(agent_id: &str, size: Pixels) -> AnyElement {
+    render_agent_icon(agent_id, size, None)
+}
+
+/// 按模型 id 与展示名识别上游厂商，映射到已内嵌的品牌图标 id（对齐 Kettu `model-vendor.ts` 顺序）。
+/// DeepSeek 放在 OpenAI / Codex 之前，因为路由名可能以 Codex 结尾。
+pub fn model_brand_id(model_id: Option<&str>, model_name: &str) -> Option<&'static str> {
+    let id_lower = model_id.unwrap_or_default().to_ascii_lowercase();
+    let name_lower = model_name.to_ascii_lowercase();
+    let matches_any = |predicate: &dyn Fn(&str) -> bool| -> bool {
+        (!id_lower.is_empty() && predicate(&id_lower)) || predicate(&name_lower)
+    };
+
+    if matches_any(&|s| {
+        s.contains("claude")
+            || s.contains("anthropic")
+            || contains_word(s, "opus")
+            || contains_word(s, "sonnet")
+            || contains_word(s, "haiku")
+    }) {
+        return Some("claude-code");
+    }
+    if matches_any(&|s| s.contains("deepseek")) {
+        return Some("deepseek-harness");
+    }
+    if matches_any(&|s| s.contains("gemini") || s.contains("gemma") || s.contains("google/")) {
+        return Some("gemini");
+    }
+    if matches_any(&|s| s.contains("kimi") || s.contains("moonshot")) {
+        return Some("kimi");
+    }
+    if matches_any(&|s| s.contains("grok") || s.contains("xai/") || s.contains("x-ai/")) {
+        return Some("grok");
+    }
+    if matches_any(&|s| s.contains("minimax")) {
+        return Some("minimax");
+    }
+    if matches_any(&|s| s.contains("qwen")) {
+        return Some("qwen");
+    }
+    if matches_any(&|s| {
+        s.contains("gpt")
+            || s.contains("openai")
+            || s.contains("codex")
+            || contains_word(s, "o1")
+            || contains_word(s, "o3")
+            || contains_word(s, "o4")
+    }) {
+        return Some("codex");
+    }
+    None
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let pos = start + offset;
+        let end = pos + needle.len();
+        let left_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + needle.len();
+    }
+    false
+}
+
+/// 渲染模型图标：优先匹配模型厂商品牌图标（如 DeepSeek / Claude / GPT / Gemini），
+/// 否则退回当前 Agent 的主题适配图标。
+pub fn model_icon_for_theme(
+    model_id: Option<&str>,
+    model_name: &str,
+    agent_id: &str,
+    size: Pixels,
+    mono_foreground: Hsla,
+) -> AnyElement {
+    let target = model_brand_id(model_id, model_name).unwrap_or(agent_id);
+    agent_icon_for_theme(target, size, mono_foreground)
+}
+
+/// 按主题前景色渲染 Agent 图标：单色浅灰品牌标（如 OpenCode / Codex）在浅色主题下改用前景色，
+/// 避免在白底上几乎不可见；彩色品牌标、PNG 与首字母色块保持原样。
+pub fn agent_icon_for_theme(agent_id: &str, size: Pixels, mono_foreground: Hsla) -> AnyElement {
+    render_agent_icon(agent_id, size, Some(mono_foreground))
+}
+
+fn render_agent_icon(agent_id: &str, size: Pixels, mono_foreground: Option<Hsla>) -> AnyElement {
     match brand_icon(agent_id) {
         Some(icon) => {
             let path = SharedString::from(format!("icons/agents/{}", icon.file));
@@ -56,10 +149,15 @@ pub fn agent_icon(agent_id: &str, size: Pixels) -> AnyElement {
                     .object_fit(ObjectFit::Contain)
                     .into_any_element()
             } else {
+                let color = if icon.tint == 0xe8e8e8 {
+                    mono_foreground.unwrap_or_else(|| rgb(icon.tint).into())
+                } else {
+                    rgb(icon.tint).into()
+                };
                 svg()
                     .path(path)
                     .size(size)
-                    .text_color(rgb(icon.tint))
+                    .text_color(color)
                     .into_any_element()
             }
         }
@@ -97,9 +195,48 @@ fn monogram(agent_id: &str, size: Pixels) -> AnyElement {
 mod tests {
     #![allow(clippy::expect_used)]
 
-    use super::brand_icon;
+    use super::{brand_icon, model_brand_id};
     use crate::assets::AppAssets;
     use gpui_kit::AssetSource as _;
+
+    #[test]
+    fn model_brand_id_matches_vendors_before_openai_fallback() {
+        assert_eq!(
+            model_brand_id(
+                Some("magpie/opencode-go/deepseek-v4.1-flash"),
+                "magpie / DeepSeek V4.1 Flash · OpenCode Go"
+            ),
+            Some("deepseek-harness")
+        );
+        assert_eq!(
+            model_brand_id(Some("deepseek/deepseek-codex"), "DeepSeek Codex"),
+            Some("deepseek-harness")
+        );
+        assert_eq!(
+            model_brand_id(Some("anthropic/claude-opus-4-6"), "Opus 4.6"),
+            Some("claude-code")
+        );
+        assert_eq!(model_brand_id(Some("openai/gpt-5"), "GPT-5"), Some("codex"));
+        assert_eq!(model_brand_id(Some("o3-mini"), "o3-mini"), Some("codex"));
+        assert_eq!(
+            model_brand_id(Some("google/gemini-2.5-pro"), "Gemini 2.5 Pro"),
+            Some("gemini")
+        );
+        assert_eq!(
+            model_brand_id(Some("moonshot/kimi-k2"), "Kimi K2"),
+            Some("kimi")
+        );
+        assert_eq!(
+            model_brand_id(Some("qwen/qwen3-coder"), "Qwen3 Coder"),
+            Some("qwen")
+        );
+        assert_eq!(model_brand_id(Some("xai/grok-3"), "Grok 3"), Some("grok"));
+        assert_eq!(
+            model_brand_id(Some("minimax/m1"), "MiniMax M1"),
+            Some("minimax")
+        );
+        assert_eq!(model_brand_id(None, "默认模型"), None);
+    }
 
     /// 预设里的每个 Agent 都必须能解析到内嵌资源；漏一个就画不出图标。
     #[test]
