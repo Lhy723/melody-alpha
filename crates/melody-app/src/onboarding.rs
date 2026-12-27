@@ -35,8 +35,8 @@ use gpui_kit::*;
 
 use crate::app_state::AppState;
 use crate::motion::{
-    animated_fade_slide, presence_offset, presence_opacity, transition_id, PresenceTransition,
-    DURATION_OPEN, RISE_OFFSET,
+    ease_standard, presence_offset, presence_opacity, transition_id, InterruptibleTransition,
+    PresenceTransition, DURATION_OPEN,
 };
 use crate::theme_bridge::{
     CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE, UI_LINE_HEIGHT,
@@ -433,6 +433,12 @@ pub struct OnboardingView {
     flow: OnboardingFlow,
     detection: AgentDetection,
     presence: PresenceTransition,
+    /// 步进指示条连续滑行位置（`0..=2`，320ms）。
+    step_anim: InterruptibleTransition,
+    /// 阶段切换方向：`+1.0` 前进、`-1.0` 后退。
+    step_dir: f32,
+    /// 上一帧的阶段下标（用于推导切换方向）。
+    last_stage_index: usize,
     visible: bool,
     on_dismissed: OnboardingDismissed,
 }
@@ -460,6 +466,9 @@ impl OnboardingView {
             detection,
             // 从 0 起跑：装配后的第一帧 `set_open(true)` 才会播入场淡入。
             presence: PresenceTransition::new(false, DURATION_OPEN),
+            step_anim: InterruptibleTransition::new(0.0, DURATION_OPEN),
+            step_dir: 1.0,
+            last_stage_index: 0,
             visible,
             on_dismissed,
         }
@@ -577,17 +586,19 @@ impl OnboardingView {
         on_dismissed(window, cx);
     }
 
-    fn render_steps(&self, theme: &Theme, stage: OnboardingStage) -> AnyElement {
+    fn render_steps(&self, theme: &Theme, stage: OnboardingStage, step_pos: f32) -> AnyElement {
         let at = stage.index() + 1;
         let count = OnboardingStage::ALL.len();
         let mut bars = h_flex().items_center().gap(px(6.));
         for index in 0..count {
-            let (width, color) = if index + 1 == at {
-                (29., theme.accent)
+            let weight = (1.0 - (step_pos - index as f32).abs()).clamp(0.0, 1.0);
+            let width = 18.0 + 11.0 * weight;
+            let color = if index + 1 == at {
+                theme.primary
             } else if index + 1 < at {
-                (18., theme.foreground.alpha(0.34))
+                theme.foreground.alpha(0.34)
             } else {
-                (18., theme.border)
+                theme.border
             };
             bars = bars.child(div().w(px(width)).h(px(4.)).rounded(px(2.)).bg(color));
         }
@@ -664,7 +675,7 @@ impl OnboardingView {
                     .justify_center()
                     .rounded(px(8.))
                     .bg(if installed {
-                        theme.accent.alpha(0.14)
+                        theme.primary.alpha(0.14)
                     } else {
                         theme.muted
                     })
@@ -672,7 +683,7 @@ impl OnboardingView {
                     .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
                     .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                     .text_color(if installed {
-                        theme.accent
+                        theme.primary
                     } else {
                         theme.muted_foreground
                     })
@@ -730,8 +741,8 @@ impl OnboardingView {
                         .items_center()
                         .justify_center()
                         .rounded(px(14.))
-                        .bg(theme.accent.alpha(0.14))
-                        .text_color(theme.accent)
+                        .bg(theme.primary.alpha(0.14))
+                        .text_color(theme.primary)
                         .child(Icon::new(IconName::Sparkles).size_6()),
                 )
                 .child(
@@ -864,7 +875,7 @@ impl OnboardingView {
                                 .mt(px(6.))
                                 .text_size(px(ONBOARDING_HINT_FONT_SIZE))
                                 .line_height(px(ONBOARDING_HINT_LINE_HEIGHT))
-                                .text_color(theme.accent)
+                                .text_color(theme.primary)
                                 .child(format!("可用：{}", names.join("、"))),
                         )
                     })
@@ -1100,7 +1111,7 @@ impl OnboardingView {
                             .text_size(px(ONBOARDING_CAPTION_FONT_SIZE))
                             .line_height(px(ONBOARDING_CAPTION_LINE_HEIGHT))
                             .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                            .text_color(theme.accent)
+                            .text_color(theme.primary)
                             .child(label),
                     )
                     .child(
@@ -1174,15 +1185,42 @@ impl Render for OnboardingView {
         let progress = self.presence.progress(now);
         let theme = cx.theme().clone();
         let stage = self.flow.stage();
+        let stage_idx = stage.index();
+        if stage_idx != self.last_stage_index {
+            self.step_dir = if stage_idx >= self.last_stage_index {
+                1.0
+            } else {
+                -1.0
+            };
+            self.last_stage_index = stage_idx;
+        }
+        self.step_anim
+            .retarget(stage_idx as f32, now, !motion_enabled);
+        if self.step_anim.is_running(now) {
+            window.request_animation_frame();
+        }
+        let step_pos = self.step_anim.value_at(now);
+        let step_dir = self.step_dir;
 
-        let steps = self.render_steps(&theme, stage);
+        let steps = self.render_steps(&theme, stage, step_pos);
         let body = self.render_stage_body(stage, &theme);
-        let animated_body = animated_fade_slide(
-            transition_id("onboarding-stage", stage.key(), self.flow.generation()),
-            motion_enabled,
-            RISE_OFFSET,
-            body,
-        );
+        let animated_body = if motion_enabled {
+            div()
+                .w_full()
+                .overflow_hidden()
+                .child(div().w_full().child(body).with_animation(
+                    transition_id("onboarding-stage", stage.key(), self.flow.generation()),
+                    Animation::new(DURATION_OPEN).with_easing(ease_standard),
+                    move |this, delta| {
+                        this.opacity(delta)
+                            .relative()
+                            .left(px(12.0 * step_dir * (1.0 - delta)))
+                    },
+                ))
+                .into_any_element()
+        } else {
+            body
+        };
         let footer = self.render_footer(stage, &theme, cx);
         let side = self.render_side_stage(stage, &theme);
 
