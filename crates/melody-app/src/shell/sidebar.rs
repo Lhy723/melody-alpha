@@ -3031,23 +3031,39 @@ impl RenderOnce for NavCustomizeMenu {
                     .into_any_element()
             })
             .collect();
+        let is_dark = theme.mode.is_dark();
+        let panel_bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
+        let panel_border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
         let on_reset = self.on_action.clone();
         v_flex()
             .id("kettu-nav-customize-menu")
             .w(NAV_CUSTOMIZE_WIDTH)
             .max_h(NAV_CUSTOMIZE_MAX_HEIGHT)
             .rounded(px(12.))
-            .bg(theme.popover)
+            .bg(panel_bg)
             .text_color(theme.foreground)
             .border_1()
-            .border_color(theme.border)
-            .shadow(vec![box_shadow(
-                0.,
-                12.,
-                32.,
-                0.,
-                theme.foreground.alpha(0.16),
-            )])
+            .border_color(panel_border)
+            .shadow(vec![
+                box_shadow(
+                    0.,
+                    16.,
+                    40.,
+                    0.,
+                    black().opacity(if is_dark { 0.42 } else { 0.14 }),
+                ),
+                box_shadow(
+                    0.,
+                    2.,
+                    8.,
+                    0.,
+                    black().opacity(if is_dark { 0.28 } else { 0.06 }),
+                ),
+            ])
             .overflow_hidden()
             // 菜单内部点击不冒泡到遮罩（遮罩负责「点外部关闭」）。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3059,7 +3075,9 @@ impl RenderOnce for NavCustomizeMenu {
                     .gap(px(8.))
                     .px(px(12.))
                     .pt(px(10.))
-                    .pb(px(6.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(theme.border.alpha(if is_dark { 0.42 } else { 0.48 }))
                     .child(
                         div()
                             .text_size(px(SIDEBAR_ROW_FONT_SIZE))

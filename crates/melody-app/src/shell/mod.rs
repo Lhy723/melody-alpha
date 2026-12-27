@@ -1478,6 +1478,13 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let is_dark = theme.mode.is_dark();
+        let panel_bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
+        let panel_border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
         let action_handler = |action: SidebarAction| {
             let on_action = on_action.clone();
             move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -1491,11 +1498,26 @@ impl ShellView {
                 .gap(px(10.))
                 .p(px(14.))
                 .rounded(px(12.))
-                .bg(theme.popover)
+                .bg(panel_bg)
                 .text_color(theme.foreground)
                 .border_1()
-                .border_color(theme.border)
-                .shadow(vec![box_shadow(0., 16., 40., 0., black().opacity(0.24))])
+                .border_color(panel_border)
+                .shadow(vec![
+                    box_shadow(
+                        0.,
+                        16.,
+                        40.,
+                        0.,
+                        black().opacity(if is_dark { 0.42 } else { 0.16 }),
+                    ),
+                    box_shadow(
+                        0.,
+                        2.,
+                        8.,
+                        0.,
+                        black().opacity(if is_dark { 0.28 } else { 0.08 }),
+                    ),
+                ])
                 // 面板内部点击不关闭遮罩；只阻断冒泡，不影响按钮自己的点击。
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };

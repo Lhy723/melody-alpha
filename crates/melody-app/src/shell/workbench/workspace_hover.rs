@@ -465,7 +465,10 @@ pub(crate) fn render_workspace_hover_card(
             .w(px(CARD_WIDTH))
             .rounded(px(CARD_RADIUS))
             .bg(palette.popover)
-            .shadow(vec![box_shadow(0., 12., 32., 0., black().opacity(0.18))])
+            .shadow(vec![
+                box_shadow(0., 14., 36., 0., black().opacity(0.22)),
+                box_shadow(0., 2., 8., 0., black().opacity(0.10)),
+            ])
             .on_hover(move |hovered, _, cx| {
                 let _ = weak.update(cx, |view, cx| view.workspace_card_hover(*hovered, cx));
             })

@@ -1,38 +1,30 @@
-//! 临时「组件预览」设置页（第 7 批）：
-//! 1. 真实 `RailPluginMenu`（Icon Rail `...` 插件管理浮层）；
-//! 2. 真实 `status_dot_badge`（Kettu `.ui-ss-badge[data-tone='ok']` 圆点状态指示）；
-//! 3. `RailDragPreview` 悬浮胶囊与 `AboutPage` 双层柔影图标块；
-//! 4. 模型行选中底色（`theme.primary.alpha(0.12)` 替换 `theme.accent`）。
-
-use std::rc::Rc;
+//! 临时「组件预览」设置页（第 8 批）：
+//! 统一全仓最后几处单层阴影浮层与重置页状态点：
+//! 1. `kettu-nav-customize-menu`（`shell/sidebar.rs`）；
+//! 2. `bot-overlay-panel`（`shell/mod.rs`）；
+//! 3. `workspace-hover-card`（`shell/workbench/workspace_hover.rs`）；
+//! 4. `reset_page.rs` 残留备份 `status_dot_badge`。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{box_shadow, h_flex, v_flex, ActiveTheme as _, Icon};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_state::AppState;
-use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
 use crate::settings::{setting_row, settings_group, status_dot_badge};
-use crate::shell::rail_menu::{RailMenuRow, RailPluginMenu};
-use crate::theme_bridge::{self, CAPTION_FONT_SIZE, WEIGHT_MEDIUM};
+use crate::theme_bridge;
 
-/// 临时组件展示页（第 7 批）。
+/// 临时组件展示页（第 8 批）。
 pub struct PreviewPage {
     app_state: Entity<AppState>,
-    rail_hovered: Option<String>,
-    rail_pinned: [bool; 3],
-    selected_model: usize,
+    has_backup: bool,
 }
 
 impl PreviewPage {
-    /// 创建第 7 批组件预览页。
+    /// 创建第 8 批组件预览页。
     pub fn new(app_state: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
         Self {
             app_state,
-            rail_hovered: Some("melody.git".to_string()),
-            rail_pinned: [true, false, true],
-            selected_model: 1,
+            has_backup: false,
         }
     }
 
@@ -57,277 +49,258 @@ impl PreviewPage {
             .into_any_element()
     }
 
-    /// 1. 直接复用真实 `RailPluginMenu`
-    fn render_rail_menu_demo(&self, cx: &Context<Self>) -> AnyElement {
-        let weak_pin = cx.entity().downgrade();
-        let weak_hover = cx.entity().downgrade();
-        let rows = vec![
-            RailMenuRow {
-                id: "melody.notes".to_string(),
-                label: "本地文档库".to_string(),
-                icon_source: PluginIconSource::Builtin("book-open".to_string()),
-                pinned: self.rail_pinned[0],
-            },
-            RailMenuRow {
-                id: "melody.git".to_string(),
-                label: "Git 工作流".to_string(),
-                icon_source: PluginIconSource::Builtin("git-branch".to_string()),
-                pinned: self.rail_pinned[1],
-            },
-            RailMenuRow {
-                id: "melody.terminal".to_string(),
-                label: "快捷终端".to_string(),
-                icon_source: PluginIconSource::Builtin("terminal".to_string()),
-                pinned: self.rail_pinned[2],
-            },
-        ];
-
-        let menu = RailPluginMenu {
-            rows,
-            hovered: self.rail_hovered.clone(),
-            on_open: Rc::new(|_, _, _, _| {}),
-            on_toggle_pin: Rc::new(move |id, next, _, _, cx| {
-                let idx = match id {
-                    "melody.notes" => Some(0),
-                    "melody.git" => Some(1),
-                    "melody.terminal" => Some(2),
-                    _ => None,
-                };
-                if let Some(idx) = idx {
-                    let _ = weak_pin.update(cx, |this, cx| {
-                        this.rail_pinned[idx] = next;
-                        cx.notify();
-                    });
-                }
-            }),
-            on_hover_row: Rc::new(move |id, entered, _, cx| {
-                let id = id.to_string();
-                let _ = weak_hover.update(cx, |this, cx| {
-                    if entered {
-                        this.rail_hovered = Some(id);
-                    } else if this.rail_hovered.as_deref() == Some(id.as_str()) {
-                        this.rail_hovered = None;
-                    }
-                    cx.notify();
-                });
-            }),
-        };
-
-        v_flex()
-            .w_full()
-            .gap(px(10.))
-            .child(Self::section_header(
-                "1. 侧栏插件浮层菜单（shell/rail_menu.rs）",
-                "直接渲染真实 RailPluginMenu：深色 #1c1c1f + 双层柔影 + 分割线 + 悬停图钉",
-                cx,
-            ))
-            .child(h_flex().w_full().py(px(6.)).child(menu))
-            .into_any_element()
-    }
-
-    /// 2. 真实 `status_dot_badge`（Kettu `.ui-ss-badge[data-tone='ok']`）与通知调试分组
-    fn render_status_badges_demo(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let group = settings_group(
-            "状态指示与通知调试",
-            Some("直接调用真实 status_dot_badge，无胶囊底、6px 语义色圆点 + 正文"),
-            vec![
-                setting_row(
-                    "Bundle 就绪状态",
-                    "对齐 Kettu .ui-ss-badge[data-tone='ok']",
-                    status_dot_badge("已就绪（.app Bundle）", theme.success, cx),
-                    cx,
-                ),
-                setting_row(
-                    "裸二进制降级",
-                    "未签名时自动走应用内 Toast 提醒",
-                    status_dot_badge("未就绪（裸二进制）", theme.warning, cx),
-                    cx,
-                ),
-            ],
-            cx,
-        );
-
-        v_flex()
-            .w_full()
-            .gap(px(10.))
-            .child(Self::section_header(
-                "2. 圆点状态指示（settings/mod.rs + notification_page.rs）",
-                "同步收口「发送测试通知」进 settings_group 卡片，统一状态视觉",
-                cx,
-            ))
-            .child(group)
-            .into_any_element()
-    }
-
-    /// 3. `RailDragPreview` 悬浮胶囊与 `AboutPage` 双层柔影图标块
-    fn render_drag_and_about_demo(&self, cx: &Context<Self>) -> AnyElement {
+    fn popover_surface(cx: &Context<Self>) -> (Hsla, Hsla, Vec<BoxShadow>) {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
-        let drag_bg: Hsla = if is_dark {
+        let bg: Hsla = if is_dark {
             gpui::rgb(0x1c1c1f).into()
         } else {
             theme.background
         };
-
-        let drag_chip = h_flex()
-            .items_center()
-            .gap(px(6.))
-            .px(px(9.))
-            .py(px(5.))
-            .rounded(px(8.))
-            .bg(drag_bg)
-            .border_1()
-            .border_color(theme.border.alpha(if is_dark { 0.60 } else { 0.68 }))
-            .shadow(vec![
-                box_shadow(
-                    0.,
-                    10.,
-                    24.,
-                    0.,
-                    black().opacity(if is_dark { 0.38 } else { 0.14 }),
-                ),
-                box_shadow(
-                    0.,
-                    2.,
-                    6.,
-                    0.,
-                    black().opacity(if is_dark { 0.24 } else { 0.06 }),
-                ),
-            ])
-            .opacity(0.95)
-            .child(render_plugin_icon(
-                &PluginIconSource::Builtin("book-open".to_string()),
-                px(14.),
-                theme.foreground,
-            ))
-            .child(
-                div()
-                    .text_size(px(CAPTION_FONT_SIZE))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .text_color(theme.foreground)
-                    .child("本地文档库"),
-            );
-
-        let about_icon = div()
-            .size(px(64.))
-            .rounded(px(16.))
-            .bg(theme.primary)
-            .border_1()
-            .border_color(gpui::white().opacity(if is_dark { 0.16 } else { 0.24 }))
-            .shadow(vec![
-                box_shadow(0., 10., 24., 0., theme.primary.alpha(0.28)),
-                box_shadow(0., 2., 6., 0., black().opacity(0.14)),
-            ])
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                Icon::new(IconName::Music4)
-                    .size_8()
-                    .text_color(theme.primary_foreground),
-            );
-
-        v_flex()
-            .w_full()
-            .gap(px(10.))
-            .child(Self::section_header(
-                "3. 拖拽悬浮胶囊与关于页图标块（icon_rail.rs + about_page.rs）",
-                "补齐 Kettu --elevation-float 双层柔影与亮边描边",
-                cx,
-            ))
-            .child(settings_group(
-                "悬浮层次对比",
-                None,
-                vec![
-                    setting_row(
-                        "Icon Rail 拖拽预览胶囊",
-                        "拖动固定区插件图标时的浮动芯片",
-                        drag_chip.into_any_element(),
-                        cx,
-                    ),
-                    setting_row(
-                        "关于页应用图标块",
-                        "64×64 圆角主色图标，增加主题色柔光投影",
-                        about_icon.into_any_element(),
-                        cx,
-                    ),
-                ],
-                cx,
-            ))
-            .into_any_element()
+        let border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
+        let shadow = vec![
+            box_shadow(
+                0.,
+                16.,
+                40.,
+                0.,
+                black().opacity(if is_dark { 0.42 } else { 0.14 }),
+            ),
+            box_shadow(
+                0.,
+                2.,
+                8.,
+                0.,
+                black().opacity(if is_dark { 0.28 } else { 0.06 }),
+            ),
+        ];
+        (bg, border, shadow)
     }
 
-    /// 4. 模型行选中底色（修复 `view.rs:12008` 最后一处 `theme.accent`）
-    fn render_model_row_demo(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_popover_pair(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
-        let hover = theme.muted.alpha(if is_dark { 0.34 } else { 0.46 });
-        let selected_bg = theme.primary.alpha(0.12);
-        let items = [
-            ("Claude Sonnet 4.5", "anthropic"),
-            ("Gemini 2.5 Pro", "google"),
-            ("GPT-5", "openai"),
-        ];
+        let (bg, border, shadow) = Self::popover_surface(cx);
+        let divider = theme.border.alpha(if is_dark { 0.42 } else { 0.48 });
 
-        let mut list = v_flex().w_full().gap(px(2.));
-        for (i, (label, meta)) in items.iter().enumerate() {
-            let checked = self.selected_model == i;
-            let weak = cx.entity().downgrade();
-            list = list.child(
+        let nav_menu = v_flex()
+            .w(px(236.))
+            .rounded(px(12.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow(shadow.clone())
+            .overflow_hidden()
+            .child(
                 h_flex()
-                    .id(SharedString::from(format!("pv7-model-{i}")))
                     .w_full()
-                    .gap(px(8.))
                     .items_center()
-                    .rounded(px(6.))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .when(checked, |s| s.bg(selected_bg))
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.selected_model = i;
-                            cx.notify();
-                        });
-                    })
-                    .child(div().w(px(14.)).flex_shrink_0().when(checked, |s| {
-                        s.child(
-                            Icon::new(IconName::Check)
-                                .size_3()
-                                .text_color(theme.primary),
-                        )
-                    }))
+                    .justify_between()
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(divider)
                     .child(
                         div()
-                            .flex_1()
                             .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child(*label),
+                            .child("自定义导航"),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(theme.muted_foreground)
-                            .child(*meta),
+                            .text_color(theme.primary)
+                            .child("恢复默认"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p(px(6.))
+                    .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .h(px(30.))
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(8.))
+                            .child(Icon::new(IconName::LayoutDashboard).size_4())
+                            .child(div().text_size(px(13.)).child("总览")),
+                    )
+                    .child(
+                        h_flex()
+                            .h(px(30.))
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(8.))
+                            .bg(theme.muted.alpha(if is_dark { 0.34 } else { 0.46 }))
+                            .child(Icon::new(IconName::Package).size_4())
+                            .child(div().text_size(px(13.)).child("产物")),
                     ),
             );
-        }
+
+        let bot_panel = v_flex()
+            .w(px(286.))
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(12.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow(shadow)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child("Bot 分组菜单"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child("已与 shell/mod.rs 另一处 bot-overlay-panel 完全统一为深色 #1c1c1f + 细描边 + 双层柔影。"),
+            );
 
         v_flex()
             .w_full()
             .gap(px(10.))
             .child(Self::section_header(
-                "4. 模型行选中底色（shell/workbench/view.rs:12008）",
-                "替换最后一处 theme.accent 选中底色为统一 theme.primary.alpha(0.12)",
+                "1. 统一浮层表面与双层柔影（sidebar.rs + shell/mod.rs）",
+                "替换 kettu-nav-customize-menu 与 bot-overlay-panel 最后两处单层旧阴影",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(18.))
+                    .py(px(6.))
+                    .child(nav_menu)
+                    .child(bot_panel),
+            )
+            .into_any_element()
+    }
+
+    fn render_hover_card_demo(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let (bg, border, _) = Self::popover_surface(cx);
+        let card = v_flex()
+            .w(px(296.))
+            .rounded(px(12.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow(vec![
+                box_shadow(0., 14., 36., 0., black().opacity(0.22)),
+                box_shadow(0., 2., 8., 0., black().opacity(0.10)),
+            ])
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .h(px(38.))
+                    .px(px(14.))
+                    .items_center()
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(theme.border.alpha(if is_dark { 0.42 } else { 0.48 }))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.muted_foreground)
+                            .child("本机 · 这台 Mac"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p(px(14.))
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("melody-alpha"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child("~/Project/Client/melody-alpha"),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child("1 个 git 仓库 · 双层阴影已对齐"),
+                    ),
+            );
+
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(Self::section_header(
+                "2. 项目悬停卡阴影升级（workspace_hover.rs）",
+                "从单层 black(0.18) 升级为 14/36 + 2/8 双层阴影",
+                cx,
+            ))
+            .child(h_flex().w_full().py(px(6.)).child(card))
+            .into_any_element()
+    }
+
+    fn render_reset_badge_demo(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let weak = cx.entity().downgrade();
+        let badge = if self.has_backup {
+            status_dot_badge("检测到 config.json.bak（2.4 KB）", theme.warning, cx)
+        } else {
+            status_dot_badge("没有需要清理的残留备份", theme.success, cx)
+        };
+        let toggle = div()
+            .id("pv8-toggle-backup")
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(999.))
+            .bg(theme.primary.alpha(0.12))
+            .border_1()
+            .border_color(theme.primary.alpha(0.32))
+            .text_size(px(12.))
+            .text_color(theme.primary)
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.has_backup = !this.has_backup;
+                    cx.notify();
+                });
+            })
+            .child("切换状态");
+
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(Self::section_header(
+                "3. 重置页备份状态点（settings/reset_page.rs）",
+                "复用共享 status_dot_badge（6px 语义色圆点 + 正文），与通知页一致",
                 cx,
             ))
             .child(settings_group(
-                "模型列表",
+                "备份与清理",
                 None,
-                vec![list.into_any_element()],
+                vec![setting_row(
+                    "残留备份",
+                    "点击右侧按钮切换有/无备份状态",
+                    h_flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(badge)
+                        .child(toggle)
+                        .into_any_element(),
+                    cx,
+                )],
                 cx,
             ))
             .into_any_element()
@@ -355,12 +328,11 @@ impl Render for PreviewPage {
                     .text_size(px(typography.small_size))
                     .text_color(cx.theme().foreground)
                     .child(
-                        "临时预览页（第 7 批）：全部改动已应用到真实模块，这里复用真实组件展示。",
+                        "临时预览页（第 8 批）：统一全仓最后 3 处单层旧阴影浮层与重置页状态圆点。",
                     ),
             )
-            .child(self.render_rail_menu_demo(cx))
-            .child(self.render_status_badges_demo(cx))
-            .child(self.render_drag_and_about_demo(cx))
-            .child(self.render_model_row_demo(cx))
+            .child(self.render_popover_pair(cx))
+            .child(self.render_hover_card_demo(cx))
+            .child(self.render_reset_badge_demo(cx))
     }
 }

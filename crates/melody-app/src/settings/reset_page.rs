@@ -28,9 +28,9 @@ use melody_core::{AppConfig, AppearanceSettings, CONFIG_BACKUP_FILE_NAME, SIDEBA
 use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
-    apply_appearance, hint_line, setting_row, settings_group, SidebarWidthHandler,
-    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
-    SETTINGS_ROW_LINE_HEIGHT,
+    apply_appearance, hint_line, setting_row, settings_group, status_dot_badge,
+    SidebarWidthHandler, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
 
 /// 残留备份的完整路径。
@@ -253,7 +253,11 @@ impl Render for ResetPage {
             ),
             None => "没有需要清理的残留备份".to_string(),
         };
-        let backup_color = if backup.is_some() { warning } else { muted };
+        let backup_badge = if backup.is_some() {
+            status_dot_badge(backup_status, warning, cx)
+        } else {
+            status_dot_badge(backup_status, success, cx)
+        };
 
         let cleanup_button = {
             let view = cx.entity().downgrade();
@@ -307,13 +311,7 @@ impl Render for ResetPage {
                     h_flex()
                         .items_center()
                         .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                                .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                                .text_color(backup_color)
-                                .child(backup_status),
-                        )
+                        .child(backup_badge)
                         .child(cleanup_button)
                         .into_any_element(),
                     cx,
