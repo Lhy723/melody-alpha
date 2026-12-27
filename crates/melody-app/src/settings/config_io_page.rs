@@ -262,10 +262,14 @@ impl ConfigIoPage {
                                 .w_full()
                                 .px(px(10.))
                                 .py(px(6.))
-                                .rounded(px(7.))
-                                .bg(theme.background)
+                                .rounded(px(8.))
+                                .bg(theme.muted.alpha(if theme.mode.is_dark() {
+                                    0.35
+                                } else {
+                                    0.45
+                                }))
                                 .border_1()
-                                .border_color(theme.border)
+                                .border_color(theme.border.alpha(0.55))
                                 .text_size(px(SETTINGS_HINT_FONT_SIZE))
                                 .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                                 .text_color(theme.foreground)

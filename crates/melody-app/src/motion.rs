@@ -239,6 +239,11 @@ impl InterruptibleTransition {
 
     /// 按 `ease_out_cubic` 采样当前值；超过时长自动收敛到目标值。
     pub fn value_at(&self, now: Instant) -> f32 {
+        self.value_at_eased(now, ease_out)
+    }
+
+    /// 按自定义缓动曲线采样当前值；超过时长自动收敛到目标值。
+    pub fn value_at_eased(&self, now: Instant, ease: impl Fn(f32) -> f32) -> f32 {
         let Some(started_at) = self.started_at else {
             return self.to;
         };
@@ -250,7 +255,7 @@ impl InterruptibleTransition {
             return self.to;
         }
         let progress = elapsed.as_secs_f32() / self.duration().as_secs_f32();
-        self.from + (self.to - self.from) * ease_out(progress)
+        self.from + (self.to - self.from) * ease(progress)
     }
 
     /// 是否仍需请求下一帧重绘；超时即返回 `false`（零残留调度）。

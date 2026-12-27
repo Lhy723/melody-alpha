@@ -12,23 +12,25 @@
 //! - 无结果时显示中文空状态，并用 [`animated_fade`] 淡入（尊重 `reduce_motion`）。
 
 use gpui_kit::component::{
-    h_flex,
+    box_shadow, h_flex,
     input::{Escape, Input, InputEvent, InputState},
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
-    settings_group, SETTINGS_CODE_FONT_SIZE, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    settings_card_bg, settings_card_shadow, SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CODE_FONT_SIZE,
+    SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
     SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
 use crate::shortcuts::{filter_shortcuts, ShortcutGroup, ShortcutSpec};
-use crate::theme_bridge::WEIGHT_MEDIUM;
+use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
 
-/// 搜索框最大宽度（设置页留白较大，整行铺满会显得空）。
-const SEARCH_MAX_WIDTH: Pixels = px(420.);
+/// 搜索框最大宽度（设置页留白较大，与摘要同行紧凑排布）。
+const SEARCH_MAX_WIDTH: Pixels = px(280.);
 /// 键帽徽章高度。
 const KEYCAP_HEIGHT: Pixels = px(20.);
 /// 键帽徽章最小宽度（单字符键帽保持正方感）。
@@ -67,31 +69,43 @@ impl ShortcutsPage {
         self.search.read(cx).value().to_string()
     }
 
-    /// 顶部搜索框（`Esc` 清空）。
-    fn render_search(&self) -> AnyElement {
+    /// 顶部紧凑搜索框（`Esc` 清空，对齐 Kettu `.k-sc-filter`）。
+    fn render_search(&self, cx: &App) -> AnyElement {
         let escape_search = self.search.clone();
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
 
         div()
             .w_full()
             .max_w(SEARCH_MAX_WIDTH)
+            .rounded(px(8.))
+            .bg(theme.muted.alpha(if is_dark { 0.42 } else { 0.50 }))
+            .border_1()
+            .border_color(theme.border.alpha(if is_dark { 0.50 } else { 0.55 }))
             // 输入框会把用不到的 `Esc` 冒泡上来：清空搜索串，恢复完整列表。
             .on_action(move |_: &Escape, window, cx| {
                 escape_search.update(cx, |input, cx| input.clean(window, cx));
             })
             .child(
                 Input::new(&self.search)
+                    .appearance(false)
                     .small()
                     .cleanable(true)
-                    .prefix(Icon::new(IconName::Search).size_4()),
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .size_4()
+                            .text_color(theme.muted_foreground),
+                    ),
             )
             .into_any_element()
     }
 
-    /// 一格键帽徽章（等宽字体 + 细描边，视觉上像外接键盘的键）。
-    fn render_keycap(label: String, mono: SharedString, cx: &App) -> AnyElement {
+    /// 一格键帽徽章（等宽字体 + 细描边 + 轻投影，对齐 Kettu `.k-sc-btn`）。
+    pub(crate) fn render_keycap(label: String, mono: SharedString, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        let background = theme.background;
-        let border = theme.border;
+        let is_dark = theme.mode.is_dark();
+        let background = settings_card_bg(cx);
+        let border = theme.border.alpha(if is_dark { 0.78 } else { 0.82 });
         let foreground = theme.foreground;
 
         div()
@@ -105,9 +119,17 @@ impl ShortcutsPage {
             .bg(background)
             .border_1()
             .border_color(border)
+            .shadow(vec![box_shadow(
+                0.,
+                1.,
+                0.,
+                0.,
+                black().opacity(if is_dark { 0.35 } else { 0.08 }),
+            )])
             .font_family(mono)
             .text_size(px(SETTINGS_CODE_FONT_SIZE))
-            .line_height(px(16.))
+            .line_height(px(15.))
+            .font_weight(FontWeight(WEIGHT_MEDIUM))
             .text_color(foreground)
             .child(label)
             .into_any_element()
@@ -126,7 +148,7 @@ impl ShortcutsPage {
 
         h_flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(3.))
             .children(
                 spec.keycaps()
                     .into_iter()
@@ -135,36 +157,55 @@ impl ShortcutsPage {
             .into_any_element()
     }
 
-    /// 一行快捷键：左侧名称 + 说明，右侧键帽。
-    fn render_row(spec: &ShortcutSpec, mono: SharedString, cx: &App) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
+    /// 紧凑快捷键行（对齐 Kettu `.k-sc-row`：左侧名称 + 悬浮提示，右侧键帽，带悬停底色）。
+    fn render_row(
+        index: usize,
+        is_last: bool,
+        spec: &ShortcutSpec,
+        mono: SharedString,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let divider_color = theme.border.alpha(if is_dark { 0.36 } else { 0.42 });
+        let hover_bg = theme.muted.alpha(if is_dark { 0.28 } else { 0.38 });
         let keys = Self::render_keys(spec, mono, cx);
 
-        h_flex()
+        let description = spec.description;
+
+        div()
             .w_full()
-            .items_center()
-            .justify_between()
-            .gap(px(16.))
+            .when(!is_last, |this| {
+                this.border_b_1().border_color(divider_color)
+            })
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
+                h_flex()
+                    .id(SharedString::from(format!("sc-row-{index}")))
+                    .w_full()
+                    .min_h(px(34.))
+                    .px(px(6.))
+                    .py(px(5.))
+                    .mx(px(-6.))
+                    .rounded(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .hover(move |style| style.bg(hover_bg))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(description).build(window, cx)
+                    })
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(SETTINGS_ROW_FONT_SIZE))
                             .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .text_color(theme.foreground)
                             .child(spec.title),
                     )
-                    .child(
-                        div()
-                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                            .text_color(muted)
-                            .child(spec.description),
-                    ),
+                    .child(div().flex_shrink_0().child(keys)),
             )
-            .child(div().flex_shrink_0().child(keys))
             .into_any_element()
     }
 
@@ -210,30 +251,55 @@ impl Render for ShortcutsPage {
         let matched = filter_shortcuts(&query);
         let mono = cx.theme().mono_font_family.clone();
 
-        let search = self.render_search();
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let card_bg = settings_card_bg(cx);
+        let card_border = theme.border.alpha(if is_dark { 0.55 } else { 0.62 });
+        let muted = theme.muted_foreground;
+        let search = self.render_search(cx);
         // 分组顺序与静态表分组顺序一致；组内保持静态表顺序。
+        let mut row_counter = 0usize;
         let groups: Vec<AnyElement> = ShortcutGroup::ALL
             .iter()
             .filter_map(|group| {
-                let rows: Vec<AnyElement> = matched
+                let specs: Vec<_> = matched
                     .iter()
                     .copied()
                     .filter(|spec| spec.group == *group)
-                    .map(|spec| Self::render_row(spec, mono.clone(), cx))
                     .collect();
-                if rows.is_empty() {
+                if specs.is_empty() {
                     return None;
                 }
+                let len = specs.len();
+                let rows: Vec<AnyElement> = specs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, spec)| {
+                        let id_idx = row_counter;
+                        row_counter += 1;
+                        Self::render_row(id_idx, i + 1 == len, spec, mono.clone(), cx)
+                    })
+                    .collect();
+                let group_desc = group.description();
                 Some(
-                    div()
+                    v_flex()
                         .id(crate::ui::element_id("shortcuts-group", group.key()))
                         .w_full()
-                        .child(settings_group(
-                            group.title(),
-                            Some(group.description()),
-                            rows,
-                            cx,
-                        ))
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id(crate::ui::element_id("shortcuts-group-title", group.key()))
+                                .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                .text_color(muted)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(group_desc)
+                                        .build(window, cx)
+                                })
+                                .child(group.title()),
+                        )
+                        .child(v_flex().w_full().children(rows))
                         .into_any_element(),
                 )
             })
@@ -242,27 +308,56 @@ impl Render for ShortcutsPage {
         let body = if groups.is_empty() {
             self.render_empty(&query, motion_enabled, cx)
         } else {
+            let mut left_col = Vec::new();
+            let mut right_col = Vec::new();
+            for (idx, group_el) in groups.into_iter().enumerate() {
+                if idx % 2 == 0 {
+                    left_col.push(group_el);
+                } else {
+                    right_col.push(group_el);
+                }
+            }
             v_flex()
                 .w_full()
-                .gap(px(16.))
-                .children(groups)
+                .rounded(SETTINGS_GROUP_RADIUS)
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .shadow(settings_card_shadow(is_dark))
+                .px(px(18.))
+                .py(px(16.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap(px(26.))
+                        .child(v_flex().flex_1().min_w_0().gap(px(16.)).children(left_col))
+                        .child(v_flex().flex_1().min_w_0().gap(px(16.)).children(right_col)),
+                )
                 .into_any_element()
         };
 
         v_flex()
             .id("shortcuts-page")
             .w_full()
-            .gap(px(16.))
-            .child(search)
+            .gap(px(14.))
             .child(
-                div()
-                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "共 {} 条全局快捷键 · 自定义绑定将在后续版本开放",
-                        matched.len()
-                    )),
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                            .text_color(muted)
+                            .child(format!(
+                                "共 {} 条全局快捷键 · 悬停可查看完整说明",
+                                matched.len()
+                            )),
+                    )
+                    .child(search),
             )
             .child(body)
     }

@@ -36,7 +36,7 @@ pub mod workflows_page;
 
 use std::rc::Rc;
 
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{box_shadow, h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::AppearanceSettings;
@@ -54,8 +54,33 @@ use crate::theme_bridge::{
 /// 插值，避免滑块与侧栏脱节），同时写 `AppState`（内部防抖落盘）。
 pub type SidebarWidthHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
-/// 设置分组卡片的圆角。
-const SETTINGS_GROUP_RADIUS: Pixels = px(10.);
+/// 设置分组卡片的圆角（对齐 Kettu `--radius-card` = 12px）。
+pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(12.);
+
+/// 设置分组卡片背景色（对齐 Kettu `--card`）。
+pub(crate) fn settings_card_bg(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if theme.mode.is_dark() {
+        gpui::rgb(0x1c1c1f).into()
+    } else {
+        theme.background
+    }
+}
+
+/// 设置分组卡片双层柔影（对齐 Kettu `--card-shadow`）。
+pub(crate) fn settings_card_shadow(is_dark: bool) -> Vec<BoxShadow> {
+    if is_dark {
+        vec![
+            box_shadow(0., 2., 6., 0., black().opacity(0.28)),
+            box_shadow(0., 1., 2., 0., black().opacity(0.22)),
+        ]
+    } else {
+        vec![
+            box_shadow(0., 2., 8., 0., black().opacity(0.05)),
+            box_shadow(0., 1., 2., 0., black().opacity(0.04)),
+        ]
+    }
+}
 
 /// Kettu 设置页页面标题字号（`--text-title`）。
 pub(crate) const SETTINGS_TITLE_FONT_SIZE: f32 = TITLE_FONT_SIZE;
@@ -106,7 +131,7 @@ pub(crate) fn apply_appearance(
     }
 }
 
-/// 一个设置分组：标题 + 灰色说明 + 卡片内以细分割线隔开的多行设置项。
+/// 一个设置分组：标题 + 灰色说明 + Kettu 风格圆角卡片内以细分割线隔开的多行设置项。
 pub(crate) fn settings_group(
     title: &'static str,
     description: Option<&'static str>,
@@ -114,9 +139,12 @@ pub(crate) fn settings_group(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
     let muted_foreground = theme.muted_foreground;
     let border = theme.border;
-    let surface = theme.muted;
+    let card_bg = settings_card_bg(cx);
+    let card_border = border.alpha(if is_dark { 0.55 } else { 0.62 });
+    let divider_color = border.alpha(if is_dark { 0.42 } else { 0.48 });
     let row_count = rows.len();
 
     v_flex()
@@ -125,6 +153,7 @@ pub(crate) fn settings_group(
         .child(
             v_flex()
                 .gap(px(2.))
+                .px(px(2.))
                 .child(
                     div()
                         .text_size(px(SETTINGS_HEADING_FONT_SIZE))
@@ -146,16 +175,21 @@ pub(crate) fn settings_group(
             v_flex()
                 .w_full()
                 .rounded(SETTINGS_GROUP_RADIUS)
-                .bg(surface)
+                .bg(card_bg)
                 .border_1()
-                .border_color(border)
-                .px(px(14.))
+                .border_color(card_border)
+                .shadow(settings_card_shadow(is_dark))
+                .px(px(16.))
                 .children(rows.into_iter().enumerate().map(|(index, row)| {
                     div()
                         .w_full()
-                        .py(px(10.))
+                        .min_h(px(40.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .py(px(11.))
                         .when(index + 1 < row_count, |this| {
-                            this.border_b_1().border_color(border)
+                            this.border_b_1().border_color(divider_color)
                         })
                         .child(row)
                 })),
@@ -402,7 +436,7 @@ impl SettingsEntry {
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
-            Self::Preview => "临时展示组件状态与过渡动效".to_string(),
+            Self::Preview => "第 6 批临时预览：设置卡片、快捷键双栏与预览查找条".to_string(),
             Self::About => "版本信息、诊断与更新".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),
             Self::ConfigImportExport => "导入或导出当前配置".to_string(),

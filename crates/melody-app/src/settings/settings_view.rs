@@ -19,9 +19,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::app_state::AppState;
-use crate::motion::{animated_enter_flow, transition_id};
+use crate::motion::{ease_out_quint, InterruptibleTransition, DURATION_LG};
 use crate::plugins::pages::{PluginCenter, PluginSettingsPage};
 use crate::settings::about_page::AboutPage;
 use crate::settings::agents_page::AgentsPage;
@@ -46,11 +47,12 @@ const PAGE_PADDING_X: Pixels = px(24.);
 pub struct SettingsView {
     app_state: Entity<AppState>,
     entry: SettingsEntry,
-    /// 子页切换代次：入场动画的 `ElementId` 一环。
-    ///
-    /// 只有真的换了子页才自增，因此同一页里的输入、勾选、窗口失焦
-    /// 都不会让入场动画重播。
-    generation: u64,
+    /// 切换方向（向下 +1.0 / 向上 -1.0，按侧栏顺序）。
+    entry_dir: f32,
+    /// 待启动入场动画（在 `render` 首帧按 `Instant::now()` 起跑，避免首帧跳变）。
+    enter_dirty: bool,
+    /// 入场进度（`ease_out_quint` + `DURATION_LG`，对齐 Kettu `--ease: var(--ease-out-quint)`）。
+    enter_t: InterruptibleTransition,
     general: Entity<GeneralPage>,
     appearance: Entity<AppearancePage>,
     chat: Entity<ChatPage>,
@@ -135,7 +137,9 @@ impl SettingsView {
         Self {
             app_state,
             entry: SettingsEntry::default(),
-            generation: 0,
+            entry_dir: 1.0,
+            enter_dirty: false,
+            enter_t: InterruptibleTransition::new(1.0, DURATION_LG),
             general,
             appearance,
             chat,
@@ -190,9 +194,34 @@ impl SettingsView {
         if self.entry == entry {
             return;
         }
+        self.entry_dir = if Self::entry_order(&entry) >= Self::entry_order(&self.entry) {
+            1.0
+        } else {
+            -1.0
+        };
         self.entry = entry;
-        self.generation = self.generation.wrapping_add(1);
+        self.enter_dirty = true;
         cx.notify();
+    }
+
+    /// 侧栏顺序索引，用于确定子页切换的垂直方向。
+    fn entry_order(entry: &SettingsEntry) -> usize {
+        match entry {
+            SettingsEntry::General => 0,
+            SettingsEntry::Appearance => 1,
+            SettingsEntry::Chat => 2,
+            SettingsEntry::Agents => 3,
+            SettingsEntry::McpServers => 4,
+            SettingsEntry::Workflows => 5,
+            SettingsEntry::Notifications => 6,
+            SettingsEntry::LayoutAndTabs => 7,
+            SettingsEntry::Shortcuts => 8,
+            SettingsEntry::Preview => 9,
+            SettingsEntry::About => 10,
+            SettingsEntry::PluginSettings { .. } => 11,
+            SettingsEntry::ConfigImportExport => 12,
+            SettingsEntry::ResetAndCleanup => 13,
+        }
     }
 
     /// 当前页的内容。
@@ -226,7 +255,7 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entry = self.entry.clone();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -234,26 +263,47 @@ impl Render for SettingsView {
         // 关于页自己居中排版，其余页左对齐。
         let centered = entry == SettingsEntry::About;
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let now = Instant::now();
+        if self.enter_dirty {
+            self.enter_dirty = false;
+            if motion_enabled {
+                self.enter_t.set_immediate(0.0);
+                self.enter_t.retarget(1.0, now, false);
+            } else {
+                self.enter_t.set_immediate(1.0);
+            }
+        }
+        if self.enter_t.is_running(now) {
+            window.request_animation_frame();
+        }
+        let progress = if motion_enabled {
+            self.enter_t.value_at_eased(now, ease_out_quint)
+        } else {
+            1.0
+        };
+        let opacity = 0.22 + 0.78 * progress;
+        let offset_y = 8.0 * self.entry_dir * (1.0 - progress);
+        let body = self.render_body(cx);
 
-        // 子页切换的入场动画：id = 子页 key + 切换代次。
-        let body = animated_enter_flow(
-            transition_id("settings-body", &entry.key(), self.generation),
-            motion_enabled,
-            self.render_body(cx),
-        );
-
-        v_flex()
-            .id("settings-view")
-            .size_full()
-            .min_h_0()
+        // 对齐 Kettu `.kettu-settings__body`：标题 + 副标题 + 卡片作为整体平滑进入，
+        // 避免标题瞬间硬切而卡片在下方单独晃动；低门槛透明度消除首帧闪白。
+        let sheet = v_flex()
+            .id(SharedString::from(format!(
+                "settings-sheet-{}",
+                entry.key()
+            )))
+            .w_full()
+            .when(centered, |this| this.items_center())
+            .when(motion_enabled && self.enter_t.is_running(now), |this| {
+                this.opacity(opacity).relative().top(px(offset_y))
+            })
             .child(
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .gap(px(3.))
-                    .px(PAGE_PADDING_X)
-                    .pt(px(20.))
-                    .pb(px(14.))
+                    .gap(px(4.))
+                    .pt(px(24.))
+                    .pb(px(16.))
                     .when(centered, |this| this.items_center())
                     .child(
                         div()
@@ -270,16 +320,18 @@ impl Render for SettingsView {
                             .child(entry.page_description()),
                     ),
             )
-            .child(
-                v_flex()
-                    .id("settings-content")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(PAGE_PADDING_X)
-                    .pb(px(28.))
-                    .when(centered, |this| this.items_center())
-                    .child(body),
-            )
+            .child(body);
+
+        v_flex().id("settings-view").size_full().min_h_0().child(
+            v_flex()
+                .id("settings-content")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(PAGE_PADDING_X)
+                .pb(px(28.))
+                .when(centered, |this| this.items_center())
+                .child(sheet),
+        )
     }
 }

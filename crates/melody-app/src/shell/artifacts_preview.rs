@@ -2076,6 +2076,15 @@ fn render_find_bar(
         .w_full()
         .cleanable(false)
         .into_any_element();
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let bar_bg: Hsla = if is_dark {
+        gpui::rgb(0x1c1c1f).into()
+    } else {
+        theme.background
+    };
+    let bar_border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
+    let _ = selection;
     let bar = h_flex()
         .id(SharedString::from(format!(
             "artifact-preview-find-bar-{relative_path}"
@@ -2085,10 +2094,26 @@ fn render_find_bar(
         .items_center()
         .gap(px(6.))
         .px(px(10.))
-        .rounded(px(8.))
+        .rounded(px(10.))
         .border_1()
-        .border_color(palette.muted_text.alpha(0.18))
-        .bg(selection.alpha(0.35))
+        .border_color(bar_border)
+        .bg(bar_bg)
+        .shadow(vec![
+            gpui_kit::component::box_shadow(
+                0.,
+                4.,
+                14.,
+                0.,
+                black().opacity(if is_dark { 0.30 } else { 0.08 }),
+            ),
+            gpui_kit::component::box_shadow(
+                0.,
+                1.,
+                3.,
+                0.,
+                black().opacity(if is_dark { 0.22 } else { 0.05 }),
+            ),
+        ])
         .capture_action(move |_: &Escape, window, cx| {
             cx.stop_propagation();
             close_find(cx, window);
@@ -2102,6 +2127,7 @@ fn render_find_bar(
         .child(
             div()
                 .flex_shrink_0()
+                .font_family(theme.mono_font_family.clone())
                 .text_size(px(SMALL_FONT_SIZE))
                 .line_height(px(CAPTION_LINE_HEIGHT))
                 .text_color(count_color)
