@@ -3205,7 +3205,7 @@ impl WorkbenchView {
                         .flex_shrink_0()
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .when(active, |el| el.bg(palette.accent.alpha(0.12)))
+                        .when(active, |el| el.bg(palette.primary.alpha(0.12)))
                         .hover(|style| style.bg(palette.muted.alpha(0.18)))
                         .child(
                             div()
@@ -3263,7 +3263,7 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    /// 「终端」页：列出工作台终端，点击切换并展开底部抽屉，支持新建 / 收起。
+    /// 「终端」页：列出工作台终端并直接内嵌显示活跃终端；底部抽屉按需通过顶栏按钮切换。
     fn render_terminal_tab(
         &self,
         weak: &WeakEntity<Self>,
@@ -3383,7 +3383,7 @@ impl WorkbenchView {
                         .flex_shrink_0()
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .when(active, |el| el.bg(palette.accent.alpha(0.12)))
+                        .when(active, |el| el.bg(palette.primary.alpha(0.12)))
                         .hover(|style| style.bg(palette.muted.alpha(0.18)))
                         .child(
                             Icon::new(IconName::Terminal)
@@ -3424,11 +3424,32 @@ impl WorkbenchView {
                 )
                 .into_any_element()
             }));
+        let inline_surface = (!drawer_open)
+            .then(|| self.render_active_terminal_surface(weak, cx))
+            .flatten();
+        let list = if inline_surface.is_some() {
+            list.flex_none().max_h(px(120.))
+        } else {
+            list
+        };
         v_flex()
             .h_full()
             .min_w_0()
             .child(head)
             .child(list)
+            .when_some(inline_surface, |el, surface| {
+                el.child(probe_dynamic(
+                    div()
+                        .id("wb-context-terminal-surface")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(palette.border.alpha(0.4))
+                        .child(surface),
+                    || "wb-context-terminal-surface".to_string(),
+                ))
+            })
             .into_any_element()
     }
 

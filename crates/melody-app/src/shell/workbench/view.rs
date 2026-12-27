@@ -5984,7 +5984,7 @@ impl WorkbenchView {
             .collect()
     }
 
-    /// 右栏「终端」页点击某行：切换激活终端并展开底部抽屉。
+    /// 右栏「终端」页点击某行：直接在侧栏切换激活终端，不自动弹开底部抽屉。
     pub(super) fn panel_activate_terminal(
         &mut self,
         index: usize,
@@ -5995,12 +5995,6 @@ impl WorkbenchView {
             return;
         }
         self.active_terminal = index;
-        let mut settings = self.app_state.read(cx).workbench().clone();
-        if !settings.terminal_open {
-            settings.terminal_open = true;
-            self.app_state
-                .update(cx, |state, cx| state.set_workbench(settings, cx));
-        }
         if let Some(tab) = self.terminals.get(index) {
             window.focus(&tab.focus, cx);
         }
@@ -6008,13 +6002,29 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 右栏「终端」页触发新建终端。
+    /// 右栏「终端」页触发新建终端（留在侧栏内嵌显示，不自动弹开底部抽屉）。
     pub(super) fn panel_new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_terminal(window, cx);
+        self.spawn_terminal(false, window, cx);
     }
 
-    /// 新建一个终端并展开抽屉；工作目录优先取当前工作区。
+    /// 新建一个终端并展开底部抽屉；工作目录优先取当前工作区。
     fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.spawn_terminal(true, window, cx);
+    }
+
+    /// 供右侧栏「终端」页内嵌渲染当前活跃终端表面（仅在底部抽屉未展开时使用）。
+    pub(super) fn render_active_terminal_surface(
+        &self,
+        weak: &WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.terminals
+            .get(self.active_terminal)
+            .map(|tab| self.render_terminal_surface(weak, tab, cx))
+    }
+
+    /// 创建终端会话并可选展开底部抽屉。
+    fn spawn_terminal(&mut self, open_drawer: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_seq += 1;
         let id = self.terminal_seq;
         let cwd = self
@@ -6042,10 +6052,12 @@ impl WorkbenchView {
         });
         self.active_terminal = self.terminals.len() - 1;
         window.focus(&surface_focus, cx);
-        let mut settings = self.app_state.read(cx).workbench().clone();
-        settings.terminal_open = true;
-        self.app_state
-            .update(cx, |state, cx| state.set_workbench(settings, cx));
+        if open_drawer {
+            let mut settings = self.app_state.read(cx).workbench().clone();
+            settings.terminal_open = true;
+            self.app_state
+                .update(cx, |state, cx| state.set_workbench(settings, cx));
+        }
         self.ensure_pump(cx);
         cx.notify();
     }
@@ -6257,7 +6269,7 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
+        let accent = cx.theme().primary;
         let workspace_id = node.workspace.id.clone();
         let expanded = !self.collapsed.contains(&workspace_id);
         let selected = self.active_workspace.as_deref() == Some(workspace_id.as_str());
@@ -6395,7 +6407,7 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
+        let accent = cx.theme().primary;
         let primary = cx.theme().primary;
         let warning = cx.theme().warning;
         let danger = cx.theme().danger;
@@ -9216,8 +9228,12 @@ impl WorkbenchView {
                             .gap_2()
                             .rounded(px(999.))
                             .border_1()
-                            .border_color(theme_border.alpha(0.7))
-                            .bg(theme_background.alpha(0.96))
+                            .border_color(theme_border.alpha(0.65))
+                            .bg(theme_background)
+                            .shadow(vec![
+                                box_shadow(px(0.), px(8.), px(24.), px(0.), black().opacity(0.14)),
+                                box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.06)),
+                            ])
                             .px(px(10.))
                             .py(px(5.))
                             .child(
@@ -9257,7 +9273,28 @@ impl WorkbenchView {
                                         });
                                     }),
                                 "wb-quote-selection-cancel",
-                            )),
+                            ))
+                            .map(|el| {
+                                if self.app_state.read(cx).reduce_motion() {
+                                    el.into_any_element()
+                                } else {
+                                    el.with_animation(
+                                        crate::motion::transition_id(
+                                            "wb-quote-selection-enter",
+                                            session_id,
+                                            0,
+                                        ),
+                                        Animation::new(crate::motion::DURATION_OPEN)
+                                            .with_easing(crate::motion::ease_standard),
+                                        |this, delta| {
+                                            this.opacity(delta)
+                                                .relative()
+                                                .top(px(8.0 * (1.0 - delta)))
+                                        },
+                                    )
+                                    .into_any_element()
+                                }
+                            }),
                     ),
                 "wb-quote-selection",
             )
@@ -9384,7 +9421,6 @@ impl WorkbenchView {
         let muted = theme.muted_foreground;
         let foreground = theme.foreground;
         let primary = theme.primary;
-        let accent = theme.accent;
         let background = theme.background;
         let warning = theme.warning;
         let card = deck.card.clone();
@@ -9433,9 +9469,19 @@ impl WorkbenchView {
                 window.focus(&focus_handle, cx);
             })
             .child(
-                Icon::new(IconName::MessageCircleReply)
-                    .with_size(px(14.))
-                    .text_color(primary),
+                div()
+                    .flex_shrink_0()
+                    .size(px(26.))
+                    .rounded(px(7.))
+                    .bg(surface.alpha(0.45))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::MessageCircleReply)
+                            .with_size(px(14.))
+                            .text_color(primary),
+                    ),
             )
             .child(
                 v_flex()
@@ -9611,22 +9657,22 @@ impl WorkbenchView {
                     .w_full()
                     .gap_2()
                     .items_start()
-                    .px_2()
-                    .py(px(6.))
-                    .rounded(px(6.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(if selected {
-                        primary.alpha(0.55)
+                        primary.alpha(0.45)
                     } else {
                         border.alpha(0.55)
                     })
                     .bg(if selected {
                         primary.alpha(0.10)
                     } else {
-                        surface.alpha(0.12)
+                        surface.alpha(0.10)
                     })
                     .cursor_pointer()
-                    .hover(move |style| style.bg(surface.alpha(0.35)))
+                    .hover(move |style| style.bg(surface.alpha(0.32)))
                     .child(indicator)
                     .child(label_col);
                 if index < 9 {
@@ -9729,6 +9775,12 @@ impl WorkbenchView {
             )
         };
 
+        let q_is_dark = cx.theme().mode.is_dark();
+        let q_card_bg: Hsla = if q_is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            cx.theme().background
+        };
         let mut card_el = v_flex()
             .id(SharedString::from(format!(
                 "wb-question-card-{}",
@@ -9736,13 +9788,17 @@ impl WorkbenchView {
             )))
             .track_focus(&self.question_focus)
             .w_full()
-            .rounded(px(10.))
+            .rounded(px(12.))
             .border_1()
-            .border_color(accent.alpha(0.35))
-            .bg(surface.alpha(0.28))
-            .px_3()
-            .py_2()
-            .gap_2()
+            .border_color(border.alpha(0.65))
+            .bg(q_card_bg)
+            .shadow(vec![
+                box_shadow(px(0.), px(6.), px(18.), px(0.), black().opacity(0.08)),
+                box_shadow(px(0.), px(1.), px(3.), px(0.), black().opacity(0.04)),
+            ])
+            .px(px(14.))
+            .py(px(12.))
+            .gap(px(10.))
             .opacity((entrance.progress * step_visual.progress).clamp(0.0, 1.0))
             .relative()
             .left(px(step_visual.offset))
@@ -12390,7 +12446,7 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
+        let accent = cx.theme().primary;
         let border = cx.theme().border.alpha(0.5);
         let hover = cx.theme().muted.alpha(0.45);
         if !self.terminal_open(cx) {
@@ -12461,16 +12517,23 @@ impl WorkbenchView {
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("wb-terminal-tab-{id}")))
-                    .h(px(22.))
+                    .h(px(24.))
                     .max_w(px(160.))
                     .flex_shrink_0()
-                    .px_2()
+                    .px(px(9.))
                     .flex()
                     .items_center()
-                    .rounded(px(5.))
+                    .rounded(px(6.))
                     .cursor_pointer()
                     .text_size(px(12.))
-                    .when(selected, |element| element.bg(accent.alpha(0.16)))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(selected, |element| {
+                        element.bg(accent.alpha(0.12)).text_color(accent)
+                    })
                     .hover(move |style| style.bg(hover))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = weak.update(cx, |view, cx| {
@@ -15222,7 +15285,10 @@ impl Render for WorkbenchView {
         let header = (!home_active || self.compact || self.split_open)
             .then(|| self.render_main_header(window, cx));
         let body = self.render_main_body(&weak, window, cx);
-        let drawer = (!home_active).then(|| self.render_terminal_drawer(&weak, cx));
+        // 对齐 Kettu 方案 B：保留底部停靠终端能力，但未打开时不在底部常驻折叠条，
+        // 统一通过顶栏 `>_` 按钮或 `⌘J` 按需唤出。
+        let drawer = (!home_active && self.terminal_open(cx))
+            .then(|| self.render_terminal_drawer(&weak, cx));
         let undo_banner = self.render_undo_banner(cx);
         let link_confirm = self.render_link_confirm(&weak, cx);
 
@@ -15625,7 +15691,7 @@ mod layout_tests {
         mode_look, mode_option_label, next_mode, outline, split_model_trigger_parts, AttachedFile,
         CopyPhase, CopyTarget, ModeLook, ModelTriggerParts, QueuedPrompt, SessionOptions,
         TerminalTab, WorkbenchSidebar, WorkbenchView, ARCHIVE_UNDO_WINDOW, DELETE_UNDO_WINDOW,
-        HEADER_HEIGHT, TERMINAL_BAR_HEIGHT,
+        HEADER_HEIGHT,
     };
     use crate::app_state::AppState;
     use crate::shell::routines_scheduler;
@@ -15827,43 +15893,37 @@ mod layout_tests {
             );
         }
         let composer = cx.debug_bounds("wb-composer").expect("wb-composer");
-        let terminal = cx
-            .debug_bounds("wb-terminal-collapsed")
-            .expect("终端折叠条");
+        assert!(
+            cx.debug_bounds("wb-terminal-collapsed").is_none(),
+            "终端未打开时底部不应常驻折叠条"
+        );
 
         assert!(root.size.height >= px(WINDOW_H - 1.0) && root.size.height <= px(WINDOW_H + 1.0));
         // 关键回归 1：对话区被限高在窗口内，而不是被长表格撑成 2000px。
         assert!(
-            chat_box.size.height <= px(WINDOW_H - HEADER_HEIGHT - TERMINAL_BAR_HEIGHT + 1.0),
-            "wb-chat 高度 {} 超过窗口 {} 减去顶栏/终端条后的高度",
+            chat_box.size.height <= px(WINDOW_H - HEADER_HEIGHT + 1.0),
+            "wb-chat 高度 {} 超过窗口 {} 减去顶栏后的高度",
             chat_box.size.height,
             WINDOW_H
         );
         assert!(chat_box.bottom() <= px(WINDOW_H));
-        // 对话区必须占满「顶栏之下、终端条之上」，不能缩成内容高度。
+        // 对话区必须占满「顶栏之下、窗口底边之上」，不能缩成内容高度。
         assert!(
-            chat_box.size.height >= px(WINDOW_H - HEADER_HEIGHT - TERMINAL_BAR_HEIGHT - 1.0),
+            chat_box.size.height >= px(WINDOW_H - HEADER_HEIGHT - 1.0),
             "wb-chat 高度 {} 没有占满主区 {}",
             chat_box.size.height,
-            WINDOW_H - HEADER_HEIGHT - TERMINAL_BAR_HEIGHT
+            WINDOW_H - HEADER_HEIGHT
         );
-        // 关键回归 2：Composer 完整可见，且紧贴终端折叠条上方。
+        // 关键回归 2：Composer 完整可见，且贴住窗口底边。
         assert!(
-            composer.top() > transcript.top()
-                && composer.bottom() <= px(WINDOW_H - TERMINAL_BAR_HEIGHT + 1.0),
+            composer.top() > transcript.top() && composer.bottom() <= px(WINDOW_H + 1.0),
             "composer {:?} 被挤出视口（窗口高 {WINDOW_H}）",
             composer
         );
         assert!(
-            (composer.bottom() - terminal.top()).abs() <= px(1.0),
-            "composer 底边 {:?} 未贴住终端条顶边 {:?}",
+            (composer.bottom() - px(WINDOW_H)).abs() <= px(1.0),
+            "composer 底边 {:?} 未贴住窗口底边",
             composer.bottom(),
-            terminal.top()
-        );
-        assert!(
-            (terminal.bottom() - px(WINDOW_H)).abs() <= px(1.0),
-            "终端折叠条 {:?} 不在窗口底边",
-            terminal
         );
         // 关键回归 3：transcript 是真正的滚动视口。
         let (offset, max) = scroll_state(cx, &view, &session_id);
@@ -15933,11 +15993,9 @@ mod layout_tests {
         });
         let chat_with_panel = cx.debug_bounds("wb-chat").expect("wb-chat");
         let composer_with_panel = cx.debug_bounds("wb-composer").expect("wb-composer");
+        assert!(chat_with_panel.size.height <= px(WINDOW_H - HEADER_HEIGHT + 1.0));
         assert!(
-            chat_with_panel.size.height <= px(WINDOW_H - HEADER_HEIGHT - TERMINAL_BAR_HEIGHT + 1.0)
-        );
-        assert!(
-            composer_with_panel.bottom() <= px(WINDOW_H - TERMINAL_BAR_HEIGHT + 1.0),
+            composer_with_panel.bottom() <= px(WINDOW_H + 1.0),
             "右栏打开后 composer 被挤出视口：{:?}",
             composer_with_panel
         );
@@ -21973,8 +22031,8 @@ mod layout_tests {
             "有消息后会话顶栏的委派入口应在会话操作菜单里恢复"
         );
         assert!(
-            cx.debug_bounds("wb-terminal-collapsed").is_some(),
-            "有消息后终端条应恢复"
+            cx.debug_bounds("wb-terminal-collapsed").is_none(),
+            "终端未打开时底部不应常驻折叠条（由顶栏 `>_` 或 `⌘J` 按需唤出）"
         );
     }
 
@@ -25592,10 +25650,26 @@ mod layout_tests {
         cx.run_until_parked();
         assert_eq!(view.read_with(cx, |view, _| view.active_terminal), 1);
         assert!(
+            !view.read_with(cx, |view, cx| {
+                view.app_state.read(cx).workbench().terminal_open
+            }),
+            "在侧栏点击终端行应直接在侧栏切换，不自动弹开底部抽屉"
+        );
+        assert!(
+            cx.debug_bounds("wb-context-terminal-surface").is_some(),
+            "底部未展开时，侧栏应直接内嵌活跃终端画面"
+        );
+        // 主动点击「停靠到底部」按钮才展开底部抽屉。
+        let dock = cx
+            .debug_bounds("wb-context-terminal-toggle")
+            .expect("终端页应有停靠到底部切换按钮");
+        cx.simulate_click(dock.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
             view.read_with(cx, |view, cx| {
                 view.app_state.read(cx).workbench().terminal_open
             }),
-            "点击终端行应展开底部终端抽屉"
+            "点击停靠按钮应展开底部终端抽屉"
         );
     }
 
