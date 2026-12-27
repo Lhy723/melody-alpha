@@ -566,42 +566,52 @@ impl AppearancePage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         let selected = mode == current;
+        let card_bg = crate::settings::settings_card_bg(cx);
         let border = if selected {
             theme.primary
         } else {
-            theme.border
-        };
-        let card_bg = if selected {
-            theme.accent
-        } else {
-            theme.background
+            theme.border.alpha(if is_dark { 0.55 } else { 0.62 })
         };
         let label_color = if selected {
-            theme.primary
+            theme.foreground
         } else {
             theme.muted_foreground
         };
+        let mut shadow = crate::settings::settings_card_shadow(is_dark);
+        if selected {
+            shadow.insert(
+                0,
+                gpui_kit::component::box_shadow(0., 0., 0., 2., theme.primary),
+            );
+        }
 
         let preview = match mode {
             ThemeMode::System => h_flex()
                 .w_full()
                 .h(MODE_PREVIEW_HEIGHT)
                 .overflow_hidden()
-                .rounded(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border.alpha(0.45))
                 .child(preview_panel(preview_palette(preset, false)))
                 .child(preview_panel(preview_palette(preset, true))),
             ThemeMode::Light => div()
                 .w_full()
                 .h(MODE_PREVIEW_HEIGHT)
                 .overflow_hidden()
-                .rounded(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border.alpha(0.45))
                 .child(preview_panel(preview_palette(preset, false))),
             ThemeMode::Dark => div()
                 .w_full()
                 .h(MODE_PREVIEW_HEIGHT)
                 .overflow_hidden()
-                .rounded(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border.alpha(0.45))
                 .child(preview_panel(preview_palette(preset, true))),
         };
 
@@ -610,14 +620,15 @@ impl AppearancePage {
         v_flex()
             .id(crate::ui::element_id("appearance-mode", mode.key()))
             .w(MODE_CARD_WIDTH)
-            .gap(px(6.))
-            .p(px(6.))
-            .rounded(px(9.))
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(12.))
             .border_1()
             .border_color(border)
             .bg(card_bg)
+            .shadow(shadow)
             .cursor_pointer()
-            .hover(|this| this.border_color(theme.primary))
+            .hover(|this| this.border_color(theme.primary.alpha(0.75)))
             .on_click(move |_, window, cx| {
                 let _ = page.update(cx, |page, cx| page.set_mode(mode, window, cx));
             })

@@ -76,11 +76,6 @@ tokio = { version = "1", features = [
 [patch.crates-io]
 gpui-component = { path = "vendor/gpui-component" }
 
-# 调试构建仅优化第三方依赖（GPUI / Taffy / 文本排版等），工作区 crate 保持
-# opt-level = 0 以维持增量编译速度，消除开发态动画与滚动掉帧。
-[profile.dev.package."*"]
-opt-level = 2
-
 [profile.release]
 opt-level = "z"
 lto = "fat"

@@ -147,7 +147,7 @@ const ROW_EXIT_COLLAPSE: Duration = Duration::from_millis(180);
 /// 行退出动画总时长：超过后行不再占位（撤销窗口仍继续）。
 const ROW_EXIT_TOTAL: Duration = Duration::from_millis(330);
 /// 会话行高（px），退出收高与入场落位都按它计算。
-const SESSION_ROW_HEIGHT: f32 = 28.0;
+const SESSION_ROW_HEIGHT: f32 = 30.0;
 /// 行尾三工具（更多 / 置顶 / 归档）的悬停预留宽度：3×24px 按钮 + 2×2px 间距 + 4px 右侧偏移
 /// 再留 4px 间隙（Kettu `sidebar.css` 的 `--kettu-row-tools-reserve` 78px）。
 const SESSION_TOOLS_RESERVE: f32 = 78.0;
@@ -6407,18 +6407,40 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().primary;
         let primary = cx.theme().primary;
         let warning = cx.theme().warning;
         let danger = cx.theme().danger;
-        let dot = match self.session_status(session) {
-            SessionStatus::Idle => muted,
-            SessionStatus::Running => primary,
-            SessionStatus::WaitingApproval => warning,
-            SessionStatus::Error => danger,
+        let is_dark = cx.theme().mode.is_dark();
+        let status = self.session_status(session);
+        let status_dot = match status {
+            SessionStatus::Idle => None,
+            SessionStatus::Running => Some(primary),
+            SessionStatus::WaitingApproval => Some(warning),
+            SessionStatus::Error => Some(danger),
         };
         let selected = self.active_session.as_deref() == Some(session.id.as_str());
-        let hover = cx.theme().muted.alpha(0.55);
+        // 对齐 Kettu tokens.css:1101-1105 / 1845-1849（中性灰，不用彩色 primary 底）。
+        let row_fg = if is_dark {
+            gpui::white().alpha(0.80)
+        } else {
+            gpui::black().alpha(0.78)
+        };
+        let active_fg = if is_dark {
+            gpui::white().alpha(0.90)
+        } else {
+            gpui::black().alpha(0.88)
+        };
+        let hover_bg = if is_dark {
+            gpui::white().alpha(0.05)
+        } else {
+            gpui::black().alpha(0.03)
+        };
+        let active_bg = if is_dark {
+            gpui::white().alpha(0.08)
+        } else {
+            gpui::black().alpha(0.055)
+        };
+        let text_color = if selected { active_fg } else { row_fg };
         let select_weak = weak.clone();
         let renaming = self.renaming.as_deref() == Some(session.id.as_str());
         let session_id = session.id.clone();
@@ -6615,6 +6637,7 @@ impl WorkbenchView {
                 .truncate()
                 .text_size(px(UI_FONT_SIZE))
                 .line_height(px(UI_ROW_LINE_HEIGHT))
+                .text_color(text_color)
                 .font_weight(FontWeight(if selected {
                     WEIGHT_MEDIUM
                 } else {
@@ -6639,6 +6662,18 @@ impl WorkbenchView {
             }
         };
 
+        let logo = div()
+            .size(px(16.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(agent_icon::agent_icon_for_theme(
+                &session.agent_id,
+                px(14.),
+                text_color,
+            ));
+
         let mut row = h_flex()
             .id(SharedString::from(format!("wb-session-{}", session.id)))
             .relative()
@@ -6651,14 +6686,12 @@ impl WorkbenchView {
             } else {
                 8.0
             }))
-            .gap_2()
+            .gap(px(8.))
             .items_center()
-            .rounded(px(6.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .when(selected && !leaving, |element| {
-                element.bg(accent.alpha(0.10))
-            })
-            .hover(move |style| style.bg(hover))
+            .when(selected && !leaving, |element| element.bg(active_bg))
+            .hover(move |style| style.bg(hover_bg))
             .on_hover(move |hovered, _, cx| {
                 if leaving {
                     return;
@@ -6696,7 +6729,7 @@ impl WorkbenchView {
                 });
             })
             .on_mouse_down(MouseButton::Left, select_handler)
-            .child(div().flex_shrink_0().size(px(6.)).rounded(px(999.)).bg(dot));
+            .child(logo);
         if pinned {
             let pin_selector_id = session.id.clone();
             row = row.child(probe_dynamic(
@@ -6709,6 +6742,17 @@ impl WorkbenchView {
             ));
         }
         row = row.child(body);
+        if let Some(dot_color) = status_dot {
+            if !tools_visible {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(6.))
+                        .rounded(px(999.))
+                        .bg(dot_color),
+                );
+            }
+        }
         if !leaving && tools_visible {
             // Kettu `.ui-as-chat-row__tools`：绝对定位在行尾（right 4px），
             // 静止不挤压标题，悬停时由行的右内边距腾出 78px 预留。
@@ -13644,23 +13688,36 @@ fn render_block(
         Block::Delegation { id } => {
             render_delegation_card(weak, id, delegations.get(id), typography, cx)
         }
-        Block::Notice { text } => h_flex()
-            .w_full()
-            .gap_1()
-            .items_start()
-            .child(
-                Icon::new(gpui_kit::assets::IconName::Info)
-                    .with_size(px(11.))
-                    .text_color(muted),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(typography.small_size))
-                    .text_color(muted)
-                    .child(text.clone()),
-            )
-            .into_any_element(),
+        Block::Notice { text } => {
+            let is_dark = theme.mode.is_dark();
+            h_flex()
+                .w_full()
+                .gap(px(8.))
+                .items_start()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .bg(theme.muted.alpha(if is_dark { 0.34 } else { 0.44 }))
+                .border_1()
+                .border_color(theme.border.alpha(0.48))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::Info)
+                        .with_size(px(13.))
+                        .mt(px(2.))
+                        .flex_shrink_0()
+                        .text_color(muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(typography.small_size))
+                        .line_height(px(18.))
+                        .text_color(muted)
+                        .child(text.clone()),
+                )
+                .into_any_element()
+        }
     };
     let role = match block {
         Block::User { .. } => Some(MessageRole::User),
