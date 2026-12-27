@@ -143,8 +143,6 @@ pub enum CommandId {
     OpenSettingsLayout,
     /// 打开「设置 → 快捷键」。
     OpenSettingsShortcuts,
-    /// 打开「设置 → 组件预览」（临时展示页）。
-    OpenSettingsPreview,
     /// 打开「设置 → 关于」。
     OpenSettingsAbout,
     /// 打开「设置 → 配置导入导出」。
@@ -220,7 +218,6 @@ impl CommandId {
             Self::OpenSettingsNotifications => "open-settings-notifications".to_string(),
             Self::OpenSettingsLayout => "open-settings-layout".to_string(),
             Self::OpenSettingsShortcuts => "open-settings-shortcuts".to_string(),
-            Self::OpenSettingsPreview => "open-settings-preview".to_string(),
             Self::OpenSettingsAbout => "open-settings-about".to_string(),
             Self::OpenSettingsConfigIo => "open-settings-config-io".to_string(),
             Self::OpenSettingsReset => "open-settings-reset".to_string(),
@@ -293,7 +290,7 @@ impl CommandItem {
 }
 
 /// 命令目录：顺序 = 面板默认顺序 = 分类顺序，**不要**在视图里另排一遍。
-pub static COMMANDS: [CommandItem; 34] = [
+pub static COMMANDS: [CommandItem; 33] = [
     CommandItem {
         id: CommandId::OpenWorkbench,
         title: Cow::Borrowed("工作台"),
@@ -510,14 +507,6 @@ pub static COMMANDS: [CommandItem; 34] = [
         subtitle: Cow::Borrowed("查看全部全局快捷键与键位"),
         category: CommandCategory::Navigation,
         keywords: &["shortcuts", "keyboard", "快捷键", "键盘", "键位", "cmd"],
-        shortcut: None,
-    },
-    CommandItem {
-        id: CommandId::OpenSettingsPreview,
-        title: Cow::Borrowed("设置：组件预览"),
-        subtitle: Cow::Borrowed("临时展示会话页组件状态与过渡动效"),
-        category: CommandCategory::Navigation,
-        keywords: &["preview", "showcase", "组件", "预览", "动效"],
         shortcut: None,
     },
     CommandItem {
@@ -1579,7 +1568,6 @@ mod tests {
             CommandId::OpenSettingsNotifications,
             CommandId::OpenSettingsLayout,
             CommandId::OpenSettingsShortcuts,
-            CommandId::OpenSettingsPreview,
             CommandId::OpenSettingsAbout,
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,
@@ -1607,7 +1595,7 @@ mod tests {
         ] {
             assert!(COMMANDS.iter().any(|command| command.id == required));
         }
-        assert_eq!(COMMANDS.len(), 34);
+        assert_eq!(COMMANDS.len(), 33);
     }
 
     #[test]
@@ -1642,7 +1630,6 @@ mod tests {
             (SettingsEntry::Notifications, "设置：通知"),
             (SettingsEntry::LayoutAndTabs, "设置：布局与标签页"),
             (SettingsEntry::Shortcuts, "设置：快捷键"),
-            (SettingsEntry::Preview, "设置：组件预览"),
             (SettingsEntry::About, "设置：关于"),
             (SettingsEntry::ConfigImportExport, "设置：配置导入导出"),
             (SettingsEntry::ResetAndCleanup, "设置：重置与清理"),
@@ -1903,7 +1890,6 @@ mod tests {
             CommandId::OpenSettingsNotifications,
             CommandId::OpenSettingsLayout,
             CommandId::OpenSettingsShortcuts,
-            CommandId::OpenSettingsPreview,
             CommandId::OpenSettingsAbout,
             CommandId::OpenSettingsConfigIo,
             CommandId::OpenSettingsReset,

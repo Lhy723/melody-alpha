@@ -567,7 +567,7 @@ pub struct AccountMenuProps<'a> {
 }
 
 /// 侧栏账户行触发内容（对齐 Kettu `.ui-as-user`：22px 圆形头像 + 5px 间距 + 单行名称，
-/// 无边框、无行内徽标、无双箭头）。真实侧栏与组件预览页共用此函数。
+/// 无边框、无行内徽标、无双箭头）。
 pub fn render_account_trigger_content(
     display_name: &str,
     avatar_bg: Hsla,
@@ -613,7 +613,6 @@ pub fn render_account_trigger_content(
 }
 
 /// 侧栏账户弹出卡（对齐 Kettu `ProfileMenu` / `account-menu.tsx` / `sidebar-foot.css`）。
-/// 真实侧栏与组件预览页共用此函数。
 pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> AnyElement {
     let is_dark = theme.mode.is_dark();
     let op = presence_opacity(props.progress);

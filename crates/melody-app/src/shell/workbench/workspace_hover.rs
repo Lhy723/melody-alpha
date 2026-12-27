@@ -498,11 +498,12 @@ mod tests {
     }
 
     #[test]
-    fn compute_git_summary_distinguishes_repo_and_non_repo() {
-        let dir = tempfile::tempdir().unwrap();
+    fn compute_git_summary_distinguishes_repo_and_non_repo() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
         assert_eq!(
             compute_git_summary(&dir.path().to_string_lossy()),
             GitSummary::NotRepo
         );
+        Ok(())
     }
 }
