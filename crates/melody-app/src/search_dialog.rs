@@ -31,7 +31,7 @@ use gpui_kit::*;
 
 use crate::app_state::AppState;
 use crate::command_palette::{clamp_highlight, step_highlight};
-use crate::motion::{presence_offset, presence_opacity, PresenceTransition, DURATION_STANDARD};
+use crate::motion::{ease_standard, presence_opacity, PresenceTransition};
 use crate::theme_bridge::{
     CAPTION_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL,
 };
@@ -371,7 +371,7 @@ impl SearchDialog {
         Self {
             app_state,
             visible: false,
-            presence: PresenceTransition::new(false, DURATION_STANDARD),
+            presence: PresenceTransition::new(false, Duration::from_millis(280)),
             query,
             request_seq: 0,
             search_task: None,
@@ -610,16 +610,19 @@ impl SearchDialog {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let is_dark = theme.mode.is_dark();
         let (role_fg, role_bg) = match hit.role {
-            HitRole::User => (theme.accent, theme.accent.alpha(0.14)),
-            _ => (theme.muted_foreground, theme.muted.alpha(0.16)),
+            HitRole::User => (theme.primary, theme.primary.alpha(0.12)),
+            _ => (theme.muted_foreground, theme.muted.alpha(0.20)),
         };
+        let selected_bg = theme.muted.alpha(if is_dark { 0.42 } else { 0.55 });
+        let hover_bg = theme.muted.alpha(if is_dark { 0.24 } else { 0.30 });
         let snippet_text = snippet_styled_text(
             &hit.snippet,
             theme.font_family.clone(),
             theme.foreground.alpha(0.88),
             theme.foreground,
-            theme.accent.alpha(0.22),
+            theme.warning.alpha(0.28),
         );
 
         let row = v_flex()
@@ -628,10 +631,12 @@ impl SearchDialog {
             .flex_shrink_0()
             .min_w_0()
             .gap(px(4.))
-            .px(px(14.))
+            .px(px(10.))
             .py(px(8.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .when(selected, |this| this.bg(theme.accent.alpha(0.14)))
+            .when(selected, |this| this.bg(selected_bg))
+            .when(!selected, |this| this.hover(move |s| s.bg(hover_bg)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -858,7 +863,8 @@ impl SearchDialog {
                     .max_h(RESULTS_MAX_HEIGHT)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .py(px(4.))
+                    .px(px(6.))
+                    .py(px(6.))
                     .children(elements)
                     .into_any_element()
             }
@@ -881,6 +887,33 @@ impl SearchDialog {
             SearchStatus::NoResults => "0 条命中".to_string(),
             SearchStatus::Error(_) => "搜索失败".to_string(),
         };
+        let keycap = |text: &'static str| {
+            div()
+                .flex_shrink_0()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(theme
+                    .muted
+                    .alpha(if theme.mode.is_dark() { 0.42 } else { 0.55 }))
+                .text_size(px(10.5))
+                .line_height(px(14.))
+                .text_color(muted)
+                .child(text)
+        };
+        let hint = |key: &'static str, label: &'static str| {
+            h_flex()
+                .items_center()
+                .gap(px(4.))
+                .child(keycap(key))
+                .child(
+                    div()
+                        .text_size(px(SEARCH_CAPTION_FONT_SIZE))
+                        .line_height(px(SEARCH_CAPTION_LINE_HEIGHT))
+                        .text_color(muted)
+                        .child(label),
+                )
+        };
         h_flex()
             .w_full()
             .items_center()
@@ -889,13 +922,14 @@ impl SearchDialog {
             .px(px(14.))
             .py(px(8.))
             .border_t_1()
-            .border_color(theme.border)
+            .border_color(theme.border.alpha(0.5))
             .child(
-                div()
-                    .text_size(px(SEARCH_CAPTION_FONT_SIZE))
-                    .line_height(px(SEARCH_CAPTION_LINE_HEIGHT))
-                    .text_color(muted)
-                    .child("↑↓ 选择 · ↩ 打开会话 · esc 关闭"),
+                h_flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(hint("↑↓", "选择"))
+                    .child(hint("↩", "打开会话"))
+                    .child(hint("esc", "关闭")),
             )
             .child(
                 div()
@@ -917,9 +951,11 @@ impl Render for SearchDialog {
         if self.presence.is_running(now) {
             window.request_animation_frame();
         }
-        let progress = self.presence.progress(now);
+        let progress = ease_standard(self.presence.progress(now));
         let overlay_opacity = presence_opacity(progress);
-        let panel_top = px(SEARCH_TOP.as_f32() + presence_offset(progress).as_f32());
+        // 对齐 Kettu `search.css`: 从上方 -6px 轻轻落下到 0px。
+        let panel_top = px(SEARCH_TOP.as_f32() - 6.0 * (1.0 - progress));
+        let shadow_scale = overlay_opacity * overlay_opacity * overlay_opacity;
 
         let theme = cx.theme().clone();
 
@@ -929,17 +965,40 @@ impl Render for SearchDialog {
             .top_0()
             .left_0()
             .size_full()
-            .bg(black().opacity(SCRIM_OPACITY));
+            .bg(black().opacity(SCRIM_OPACITY * overlay_opacity));
 
+        let panel_bg: Hsla = if theme.mode.is_dark() {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
+        let enter_cap = div()
+            .flex_shrink_0()
+            .px(px(5.))
+            .py(px(2.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(theme.border.alpha(0.55))
+            .bg(theme
+                .muted
+                .alpha(if theme.mode.is_dark() { 0.30 } else { 0.40 }))
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .text_color(theme.muted_foreground)
+            .child("↩");
         let panel = probe(
             v_flex()
                 .id("search-dialog-panel")
                 .w(SEARCH_DIALOG_WIDTH)
                 .rounded(SEARCH_DIALOG_RADIUS)
-                .bg(theme.background)
+                .bg(panel_bg)
                 .border_1()
-                .border_color(theme.border)
-                .shadow(vec![box_shadow(0., 18., 48., 0., black().opacity(0.22))])
+                .border_color(theme.border.alpha(0.65))
+                .shadow(vec![
+                    box_shadow(0., 18., 48., 0., black().opacity(0.22 * shadow_scale)),
+                    box_shadow(0., 3., 10., 0., black().opacity(0.08 * shadow_scale)),
+                ])
+                .opacity(overlay_opacity)
                 .overflow_hidden()
                 // 面板内部点击不关闭遮罩；只阻断冒泡，不影响行自己的点击。
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -952,12 +1011,12 @@ impl Render for SearchDialog {
                     h_flex()
                         .id("search-dialog-input")
                         .w_full()
+                        .h(px(48.))
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(12.))
                         .px(px(14.))
-                        .py(px(12.))
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border.alpha(0.5))
                         .child(
                             Icon::new(IconName::Search)
                                 .size_4()
@@ -971,7 +1030,8 @@ impl Render for SearchDialog {
                                     .text_size(px(SEARCH_INPUT_FONT_SIZE))
                                     .line_height(px(SEARCH_INPUT_LINE_HEIGHT)),
                             ),
-                        ),
+                        )
+                        .child(enter_cap),
                 )
                 .child(self.render_body(cx))
                 .child(self.render_footer(cx)),
@@ -988,7 +1048,6 @@ impl Render for SearchDialog {
             .flex_col()
             .items_center()
             .pt(panel_top)
-            .opacity(overlay_opacity)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_scrim_click))
             .child(scrim)
             .child(panel)

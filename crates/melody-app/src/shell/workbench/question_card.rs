@@ -9,7 +9,7 @@ use agents_acp::protocol::{question_answer_content, Question, QuestionAction, Qu
 use agents_acp::RpcId;
 use serde_json::{Map, Value};
 
-use crate::motion::{ease_out, DURATION_FAST, DURATION_STANDARD};
+use crate::motion::{ease_out, ease_standard, DURATION_OPEN, DURATION_STANDARD};
 
 /// 卡片入场位移（px）。
 const ENTER_RISE: f32 = 6.0;
@@ -285,11 +285,11 @@ impl QuestionDeck {
             return StepVisual::settled();
         };
         let elapsed = now.saturating_duration_since(started_at);
-        if elapsed >= DURATION_FAST {
+        if elapsed >= DURATION_OPEN {
             return StepVisual::settled();
         }
-        let linear = elapsed.as_secs_f32() / DURATION_FAST.as_secs_f32();
-        let eased = ease_out(linear);
+        let linear = elapsed.as_secs_f32() / DURATION_OPEN.as_secs_f32();
+        let eased = ease_standard(linear);
         StepVisual {
             progress: eased,
             offset: f32::from(direction) * STEP_SLIDE * (1.0 - eased),
@@ -647,7 +647,7 @@ mod tests {
         let midway = deck.step_visual(start + Duration::from_millis(40), false);
         assert!(midway.running && midway.progress > 0.0 && midway.progress < 1.0);
         assert!(midway.offset < 0.0, "后退从左侧回退");
-        let done = deck.step_visual(start + DURATION_FAST, false);
+        let done = deck.step_visual(start + DURATION_OPEN, false);
         assert_eq!(done, StepVisual::settled());
         assert!(!done.running, "有限时长播完即停");
 

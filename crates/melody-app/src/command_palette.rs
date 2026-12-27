@@ -31,7 +31,8 @@ use melody_core::config::COMMAND_PALETTE_RECENT_MAX;
 
 use crate::app_state::AppState;
 use crate::motion::{
-    animated_enter_flow, animated_fade_overlay, transition_id, GlideRect, GlideTransition,
+    animated_enter_flow, animated_fade_overlay, ease_standard, transition_id, GlideRect,
+    GlideTransition, InterruptibleTransition, DURATION_OPEN,
 };
 use crate::shortcuts::SHORTCUT_SPECS;
 use crate::theme_bridge::{
@@ -50,8 +51,60 @@ const PALETTE_TOP: Pixels = px(88.);
 const RESULTS_MAX_HEIGHT: Pixels = px(340.);
 /// 单行高度。
 const ROW_HEIGHT: Pixels = px(44.);
+/// 命令面板 Scope 分类页签（对齐 Kettu `command-menu.tsx`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaletteScope {
+    /// 全部命令。
+    #[default]
+    All,
+    /// 导航与页面。
+    Navigation,
+    /// 外观与视图。
+    Appearance,
+    /// 工具与系统。
+    Tools,
+}
+
+impl PaletteScope {
+    const ALL: [Self; 4] = [Self::All, Self::Navigation, Self::Appearance, Self::Tools];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Navigation => "导航",
+            Self::Appearance => "外观",
+            Self::Tools => "工具",
+        }
+    }
+
+    fn matches(self, category: CommandCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::Navigation => {
+                matches!(
+                    category,
+                    CommandCategory::Navigation | CommandCategory::Plugins
+                )
+            }
+            Self::Appearance => category == CommandCategory::AppearanceAndView,
+            Self::Tools => category == CommandCategory::ToolsAndSystem,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Navigation => 1,
+            Self::Appearance => 2,
+            Self::Tools => 3,
+        }
+    }
+}
+
 /// 分组标题行固定高度（供高亮滑行层推导纵向坐标）。
 const SECTION_HEADER_HEIGHT: Pixels = px(26.);
+/// 单个 Scope 页签固定宽度（供选中底块平滑滑行）。
+const SCOPE_TAB_WIDTH: f32 = 48.0;
 /// 遮罩不透明度（半透明暗色）。
 const SCRIM_OPACITY: f32 = 0.3;
 /// Kettu 命令面板输入框字号（与搜索弹窗一致）。
@@ -911,7 +964,15 @@ pub struct CommandPalette {
     query: Entity<InputState>,
     /// 当前高亮项在**命中列表**中的下标（不是命令目录下标）。
     highlighted: usize,
-    /// 高亮行滑行填充（对齐 Kettu `glide-fill`：180ms `ease_out_expo`）。
+    /// 当前 Scope 分类筛选（全部 / 导航 / 外观 / 工具）。
+    scope: PaletteScope,
+    /// Scope 选中底块滑行（140ms）。
+    scope_indicator: InterruptibleTransition,
+    /// Scope 切换代次（驱动列表内容淡入）。
+    scope_seq: u64,
+    /// 结果区外框高度过渡（320ms `DURATION_OPEN`）。
+    list_height: InterruptibleTransition,
+    /// 高亮行滑行填充（对齐 Kettu `glide-fill`：90ms ease-out）。
     selection_glide: GlideTransition,
     /// 上一次渲染的面板代次（打开时瞬移到首行，不从上次位置飞过来）。
     glide_generation: u64,
@@ -948,6 +1009,10 @@ impl CommandPalette {
             generation: 0,
             query,
             highlighted: 0,
+            scope: PaletteScope::All,
+            scope_indicator: InterruptibleTransition::new(0.0, Duration::from_millis(140)),
+            scope_seq: 0,
+            list_height: InterruptibleTransition::new(RESULTS_MAX_HEIGHT.as_f32(), DURATION_OPEN),
             selection_glide: GlideTransition::new(
                 GlideRect::new(0., 0., 0., 44.),
                 Duration::from_millis(90),
@@ -970,6 +1035,9 @@ impl CommandPalette {
         self.visible = true;
         self.generation = self.generation.wrapping_add(1);
         self.highlighted = 0;
+        self.scope = PaletteScope::All;
+        self.scope_indicator.set_immediate(0.0);
+        self.list_height.set_immediate(RESULTS_MAX_HEIGHT.as_f32());
         self.scroll.set_offset(point(px(0.), px(0.)));
         let query = self.query.clone();
         query.update(cx, |input, cx| input.clean(window, cx));
@@ -1016,10 +1084,96 @@ impl CommandPalette {
             .recent_command_ids
     }
 
-    /// 当前查询下结果区要显示的行（空查询含「最近使用」分组）。
+    /// 当前查询与 Scope 下结果区要显示的行（空查询含「最近使用」分组）。
     pub fn rows(&self, cx: &App) -> Vec<PaletteRow> {
         let catalog = self.catalog(cx);
-        build_rows(&self.query_text(cx), &self.recent_ids(cx), &catalog)
+        let scoped: Vec<CommandItem> = catalog
+            .into_iter()
+            .filter(|item| self.scope.matches(item.category))
+            .collect();
+        build_rows(&self.query_text(cx), &self.recent_ids(cx), &scoped)
+    }
+
+    fn render_scopes(
+        &mut self,
+        motion_enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = Instant::now();
+        self.scope_indicator
+            .retarget(self.scope.index() as f32, now, !motion_enabled);
+        if self.scope_indicator.is_running(now) {
+            window.request_animation_frame();
+        }
+        let pos = self.scope_indicator.value_at(now);
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let chip_bg = if is_dark {
+            gpui::white().alpha(0.10)
+        } else {
+            gpui::black().alpha(0.06)
+        };
+        let mut bar = h_flex().relative().items_center().child(
+            div()
+                .absolute()
+                .left(px(pos * SCOPE_TAB_WIDTH))
+                .top_0()
+                .w(px(SCOPE_TAB_WIDTH))
+                .h(px(26.))
+                .rounded(px(7.))
+                .bg(chip_bg),
+        );
+        for scope in PaletteScope::ALL {
+            let active = self.scope == scope;
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "command-palette-scope-{}",
+                        scope.index()
+                    )))
+                    .w(px(SCOPE_TAB_WIDTH))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight(if active {
+                        WEIGHT_MEDIUM
+                    } else {
+                        WEIGHT_NORMAL
+                    }))
+                    .text_color(if active {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .hover(|s| s.text_color(theme.foreground))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            if this.scope != scope {
+                                this.scope = scope;
+                                this.highlighted = 0;
+                                this.scope_seq = this.scope_seq.wrapping_add(1);
+                                this.scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(scope.label()),
+            );
+        }
+        h_flex()
+            .w_full()
+            .px(px(8.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(theme.border.alpha(0.5))
+            .child(bar)
+            .into_any_element()
     }
 
     /// 命中的命令（空查询时最近使用在前，其余保持 [`filter_commands`] 的顺序）。
@@ -1286,9 +1440,13 @@ impl CommandPalette {
         let rect = GlideRect::new(0.0, target_y.unwrap_or(0.0), 0.0, ROW_HEIGHT.as_f32());
         self.selection_glide
             .retarget(rect, target_y.is_some(), now, !motion_enabled || fresh_open);
-        if self.selection_glide.is_running(now) {
+        let target_h = (cursor_y + 12.0).clamp(44.0, RESULTS_MAX_HEIGHT.as_f32());
+        self.list_height
+            .retarget(target_h, now, !motion_enabled || fresh_open);
+        if self.selection_glide.is_running(now) || self.list_height.is_running(now) {
             window.request_animation_frame();
         }
+        let anim_list_h = self.list_height.value_at(now);
         let glide_rect = self.selection_glide.rect_at(now);
         let glide_opacity = self.selection_glide.opacity_at(now);
         let use_glide_layer = glide_opacity > 0.001 && target_y.is_some();
@@ -1332,15 +1490,28 @@ impl CommandPalette {
             })
             .children(elements);
 
+        let inner_el = if motion_enabled {
+            inner
+                .with_animation(
+                    transition_id("command-palette-scope-rows", "", self.scope_seq),
+                    Animation::new(Duration::from_millis(140)).with_easing(ease_standard),
+                    |this, delta| this.opacity(0.3 + 0.7 * delta),
+                )
+                .into_any_element()
+        } else {
+            inner.into_any_element()
+        };
+
         v_flex()
             .id("command-palette-results")
             .w_full()
+            .h(px(anim_list_h))
             .max_h(RESULTS_MAX_HEIGHT)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .px(px(6.))
             .py(px(6.))
-            .child(inner)
+            .child(inner_el)
             .into_any_element()
     }
 
@@ -1447,6 +1618,7 @@ impl Render for CommandPalette {
                         ),
                     ),
             )
+            .child(self.render_scopes(motion_enabled, window, cx))
             .child(self.render_results(&rows, count, motion_enabled, window, cx))
             .child(self.render_footer(count, cx));
 

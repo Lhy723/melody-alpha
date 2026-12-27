@@ -9799,12 +9799,17 @@ impl WorkbenchView {
             .px(px(14.))
             .py(px(12.))
             .gap(px(10.))
-            .opacity((entrance.progress * step_visual.progress).clamp(0.0, 1.0))
+            .opacity(entrance.progress.clamp(0.0, 1.0))
             .relative()
-            .left(px(step_visual.offset))
             .top(px(entrance.offset))
             .child(header)
-            .child(body);
+            .child(
+                div().w_full().overflow_hidden().child(
+                    body.opacity(step_visual.progress.clamp(0.0, 1.0))
+                        .relative()
+                        .left(px(step_visual.offset)),
+                ),
+            );
         if let Some(input) = text_input {
             let label = if question.options.is_empty() {
                 "你的回答"
