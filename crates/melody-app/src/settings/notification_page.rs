@@ -9,7 +9,6 @@
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    h_flex,
     switch::Switch,
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
 };
@@ -21,8 +20,8 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{
-    hint_line, setting_row, settings_group, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
-    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
+    hint_line, setting_row, settings_group, status_dot_badge, SETTINGS_ROW_FONT_SIZE,
+    SETTINGS_ROW_LINE_HEIGHT,
 };
 
 /// 「通知」设置页。
@@ -114,7 +113,6 @@ impl Render for NotificationPage {
         let status = self.status(cx);
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
         let success = theme.success;
         let warning = theme.warning;
 
@@ -186,17 +184,9 @@ impl Render for NotificationPage {
         };
 
         let bundle_value = if status.bundle_ready {
-            div()
-                .text_size(px(SETTINGS_ROW_FONT_SIZE))
-                .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
-                .text_color(success)
-                .child("已就绪（.app Bundle）")
+            status_dot_badge("已就绪（.app Bundle）", success, cx)
         } else {
-            div()
-                .text_size(px(SETTINGS_ROW_FONT_SIZE))
-                .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
-                .text_color(warning)
-                .child("未就绪（裸二进制）")
+            status_dot_badge("未就绪（裸二进制）", warning, cx)
         };
 
         let last_line = status
@@ -270,7 +260,7 @@ impl Render for NotificationPage {
                     setting_row(
                         "Bundle 就绪状态",
                         "UNUserNotificationCenter 强制要求 .app 打包并完成签名",
-                        bundle_value.into_any_element(),
+                        bundle_value,
                         cx,
                     ),
                     setting_row(
@@ -300,42 +290,19 @@ impl Render for NotificationPage {
                 ],
                 cx,
             ))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
-                                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
-                                    .child("发送测试通知"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                                    .text_color(muted)
-                                    .child(bundle_hint),
-                            )
-                            .when_some(bundle_path, |this, path| {
-                                this.child(
-                                    div()
-                                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                                        .text_color(muted)
-                                        .child(format!("Bundle 路径：{path}")),
-                                )
-                            }),
-                    )
-                    .child(test_button),
-            )
+            .child(settings_group(
+                "通知调试",
+                Some(bundle_hint),
+                vec![setting_row(
+                    "发送测试通知",
+                    bundle_path
+                        .map(|path| format!("Bundle 路径：{path}"))
+                        .unwrap_or_else(|| "发送一条带中文标题与副标题的测试通知".to_string()),
+                    test_button.into_any_element(),
+                    cx,
+                )],
+                cx,
+            ))
             .when_some(failure_detail, |this, detail| {
                 this.child(animated_fade(
                     transition_id("notification-failure-detail", &detail, 0),

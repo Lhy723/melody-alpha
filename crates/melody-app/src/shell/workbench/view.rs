@@ -12005,7 +12005,7 @@ impl WorkbenchView {
             let theme = cx.theme();
             (
                 theme.muted_foreground,
-                theme.accent,
+                theme.primary.alpha(0.12),
                 theme.primary,
                 theme.foreground,
                 theme.background,

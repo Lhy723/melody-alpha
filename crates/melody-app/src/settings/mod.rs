@@ -281,6 +281,33 @@ pub(crate) fn hint_line(message: impl Into<SharedString>, color: Hsla) -> AnyEle
         .into_any_element()
 }
 
+/// Kettu `.ui-ss-badge[data-tone='ok']` 圆点状态指示（无胶囊底，6px 语义色圆点 + 正文）。
+pub(crate) fn status_dot_badge(
+    label: impl Into<SharedString>,
+    dot_color: Hsla,
+    cx: &App,
+) -> AnyElement {
+    let text_color = cx.theme().foreground;
+    h_flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .size(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(dot_color),
+        )
+        .child(
+            div()
+                .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                .text_color(text_color)
+                .child(label.into()),
+        )
+        .into_any_element()
+}
+
 /// 设置侧栏的分组。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -436,7 +463,7 @@ impl SettingsEntry {
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
-            Self::Preview => "第 6 批临时预览：设置卡片、快捷键双栏与预览查找条".to_string(),
+            Self::Preview => "第 7 批临时预览：侧栏插件浮层、状态圆点与关于页图标".to_string(),
             Self::About => "版本信息、诊断与更新".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),
             Self::ConfigImportExport => "导入或导出当前配置".to_string(),

@@ -95,6 +95,7 @@ impl RailPluginMenu {
     /// 标题栏：标题 + 已启用插件数。
     fn render_header(&self, cx: &App) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         h_flex()
             .w_full()
             .items_center()
@@ -102,7 +103,9 @@ impl RailPluginMenu {
             .gap(px(8.))
             .px(px(12.))
             .pt(px(10.))
-            .pb(px(6.))
+            .pb(px(8.))
+            .border_b_1()
+            .border_color(theme.border.alpha(if is_dark { 0.42 } else { 0.48 }))
             .child(
                 div()
                     .text_size(px(MENU_ROW_FONT_SIZE))
@@ -124,6 +127,8 @@ impl RailPluginMenu {
     /// 一行插件：图标 + 名称 + 图钉按钮。
     fn render_row(&self, index: usize, row: &RailMenuRow, cx: &App) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let hover_bg = theme.muted.alpha(if is_dark { 0.34 } else { 0.46 });
         let hovered = self.hovered.as_deref() == Some(row.id.as_str());
 
         let on_open = self.on_open.clone();
@@ -155,7 +160,8 @@ impl RailPluginMenu {
             .gap(px(8.))
             .px(ROW_PADDING_X)
             .rounded(px(8.))
-            .hover(|style| style.bg(theme.list_hover))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
             .on_hover(move |entered, window, cx| {
                 on_hover(&hover_id, *entered, window, cx);
             })
@@ -211,12 +217,13 @@ impl RailPluginMenu {
     /// 底部提示：解释拖拽排序。
     fn render_footer(&self, cx: &App) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         div()
             .w_full()
             .px(px(12.))
             .py(px(8.))
             .border_t_1()
-            .border_color(theme.border)
+            .border_color(theme.border.alpha(if is_dark { 0.42 } else { 0.48 }))
             .text_size(px(SMALL_FONT_SIZE))
             .line_height(px(HINT_LINE_HEIGHT))
             .text_color(theme.muted_foreground)
@@ -228,6 +235,13 @@ impl RailPluginMenu {
 impl RenderOnce for RailPluginMenu {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let panel_bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
+        let panel_border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
         let rows: Vec<AnyElement> = self
             .rows
             .iter()
@@ -240,16 +254,25 @@ impl RenderOnce for RailPluginMenu {
             .w(RAIL_MENU_WIDTH)
             .max_h(RAIL_MENU_MAX_HEIGHT)
             .rounded(RAIL_MENU_RADIUS)
-            .bg(theme.popover)
+            .bg(panel_bg)
             .border_1()
-            .border_color(theme.border)
-            .shadow(vec![box_shadow(
-                0.,
-                12.,
-                32.,
-                0.,
-                theme.foreground.alpha(0.16),
-            )])
+            .border_color(panel_border)
+            .shadow(vec![
+                box_shadow(
+                    0.,
+                    16.,
+                    40.,
+                    0.,
+                    black().opacity(if is_dark { 0.42 } else { 0.14 }),
+                ),
+                box_shadow(
+                    0.,
+                    2.,
+                    8.,
+                    0.,
+                    black().opacity(if is_dark { 0.28 } else { 0.06 }),
+                ),
+            ])
             .overflow_hidden()
             // 菜单内部点击不冒泡到遮罩（遮罩负责「点外部关闭」）。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -260,8 +283,8 @@ impl RenderOnce for RailPluginMenu {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(6.))
-                    .pb(px(6.))
+                    .p(px(6.))
+                    .gap(px(2.))
                     .children(rows),
             )
             .child(self.render_footer(cx))

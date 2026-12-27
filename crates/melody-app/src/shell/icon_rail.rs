@@ -20,6 +20,7 @@ use std::{cell::Cell, rc::Rc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     avatar::Avatar,
+    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex, ActiveTheme as _, Icon, Selectable as _, Sizable as _,
 };
@@ -150,16 +151,38 @@ impl RailDragPreview {
 impl Render for RailDragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
         h_flex()
             .items_center()
             .gap(px(6.))
-            .px(px(8.))
-            .py(px(4.))
+            .px(px(9.))
+            .py(px(5.))
             .rounded(px(8.))
-            .bg(theme.popover)
+            .bg(bg)
             .border_1()
-            .border_color(theme.border)
-            .opacity(0.92)
+            .border_color(theme.border.alpha(if is_dark { 0.60 } else { 0.68 }))
+            .shadow(vec![
+                box_shadow(
+                    0.,
+                    10.,
+                    24.,
+                    0.,
+                    black().opacity(if is_dark { 0.38 } else { 0.14 }),
+                ),
+                box_shadow(
+                    0.,
+                    2.,
+                    6.,
+                    0.,
+                    black().opacity(if is_dark { 0.24 } else { 0.06 }),
+                ),
+            ])
+            .opacity(0.95)
             .child(render_plugin_icon(
                 &self.payload.icon_source,
                 px(14.),

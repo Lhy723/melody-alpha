@@ -260,14 +260,21 @@ impl AboutPage {
         });
     }
 
-    /// 应用图标块（暂无 .icns 资源，用主题色 + 图标合成）。
+    /// 应用图标块（暂无 .icns 资源，用主题色 + 图标合成，带 Kettu 双层柔影）。
     fn render_icon(&self, cx: &App) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
 
         div()
             .size(px(64.))
             .rounded(px(16.))
             .bg(theme.primary)
+            .border_1()
+            .border_color(gpui::white().opacity(if is_dark { 0.16 } else { 0.24 }))
+            .shadow(vec![
+                gpui_kit::component::box_shadow(0., 10., 24., 0., theme.primary.alpha(0.28)),
+                gpui_kit::component::box_shadow(0., 2., 6., 0., black().opacity(0.14)),
+            ])
             .flex()
             .items_center()
             .justify_center()
