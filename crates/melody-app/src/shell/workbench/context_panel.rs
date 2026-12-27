@@ -4065,11 +4065,8 @@ fn render_git_list(
     palette: &TokenPalette,
     git_root: Option<&str>,
 ) -> AnyElement {
-    let title = if staged {
-        format!("已暂存 ({})", files.len())
-    } else {
-        format!("更改 ({})", files.len())
-    };
+    let label = if staged { "已暂存" } else { "更改" };
+    let count = files.len();
     let rows = files.iter().map(|file| {
         let weak_row = weak.clone();
         let path = file.path.clone();
@@ -4137,15 +4134,16 @@ fn render_git_list(
         }
         let row = h_flex()
             .id(SharedString::from(format!("wb-git-row-{staged}:{path}")))
+            .group("wb-git-row")
             .h(px(ROW_HEIGHT))
             .w_full()
             .px(px(8.))
             .gap(px(6.))
             .items_center()
             .flex_shrink_0()
-            .rounded(px(6.))
+            .rounded(px(7.))
             .cursor_pointer()
-            .hover(|style| style.bg(palette.muted.alpha(0.22)))
+            .hover(|style| style.bg(palette.foreground.alpha(0.045)))
             .child(
                 div()
                     .flex_shrink_0()
@@ -4183,22 +4181,47 @@ fn render_git_list(
                         });
                     }),
             )
-            .child(actions);
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .opacity(0.0)
+                    .group_hover("wb-git-row", |style| style.opacity(1.0))
+                    .child(actions),
+            );
         row.into_any_element()
     });
     let _ = (root, git_root);
     v_flex()
         .w_full()
         .flex_shrink_0()
+        .px(px(4.))
+        .gap(px(1.))
         .child(
-            div()
-                .px(px(8.))
-                .py(px(3.))
-                .text_size(px(SMALL_FONT_SIZE))
-                .line_height(px(CONTROL_LINE_HEIGHT))
-                .font_weight(FontWeight(WEIGHT_MEDIUM))
-                .text_color(palette.muted.alpha(0.8))
-                .child(title),
+            h_flex()
+                .w_full()
+                .px(px(6.))
+                .py(px(4.))
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(CONTROL_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .text_color(palette.muted.alpha(0.85))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .px(px(5.))
+                        .rounded(px(999.))
+                        .bg(palette.muted.alpha(0.28))
+                        .font(mono_font())
+                        .text_size(px(10.5))
+                        .line_height(px(15.))
+                        .text_color(palette.muted)
+                        .child(count.to_string()),
+                ),
         )
         .children(rows.collect::<Vec<_>>())
         .into_any_element()

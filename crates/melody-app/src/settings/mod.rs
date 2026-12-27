@@ -463,7 +463,7 @@ impl SettingsEntry {
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
-            Self::Preview => "第 11 批临时预览：外观模式卡、会话提示条与侧栏会话行".to_string(),
+            Self::Preview => "第 12 批临时预览：工作区目录行与 Git 文件列表".to_string(),
             Self::About => "版本信息、诊断与更新".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),
             Self::ConfigImportExport => "导入或导出当前配置".to_string(),

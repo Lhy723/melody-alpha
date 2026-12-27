@@ -6268,13 +6268,35 @@ impl WorkbenchView {
         node: &WorkspaceNode,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().primary;
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let muted = theme.muted_foreground;
         let workspace_id = node.workspace.id.clone();
         let expanded = !self.collapsed.contains(&workspace_id);
         let selected = self.active_workspace.as_deref() == Some(workspace_id.as_str());
         let name = node.workspace.name.clone();
-        let hover = cx.theme().muted.alpha(0.55);
+        // 对齐 Kettu tokens.css:1101-1105 / 1845-1849（中性灰，与会话行完全一致）。
+        let row_fg = if is_dark {
+            gpui::white().alpha(0.80)
+        } else {
+            gpui::black().alpha(0.78)
+        };
+        let active_fg = if is_dark {
+            gpui::white().alpha(0.90)
+        } else {
+            gpui::black().alpha(0.88)
+        };
+        let hover_bg = if is_dark {
+            gpui::white().alpha(0.05)
+        } else {
+            gpui::black().alpha(0.03)
+        };
+        let active_bg = if is_dark {
+            gpui::white().alpha(0.08)
+        } else {
+            gpui::black().alpha(0.055)
+        };
+        let text_color = if selected { active_fg } else { row_fg };
 
         let select_id = workspace_id.clone();
         let select_weak = weak.clone();
@@ -6317,16 +6339,16 @@ impl WorkbenchView {
                 node.workspace.id
             )))
             .group("wb-workspace")
-            .h(px(30.))
+            .h(px(SESSION_ROW_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .px_2()
-            .gap_1()
+            .gap(px(6.))
             .items_center()
-            .rounded(px(6.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .when(selected, |element| element.bg(accent.alpha(0.10)))
-            .hover(move |style| style.bg(hover))
+            .when(selected, |element| element.bg(active_bg))
+            .hover(move |style| style.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 let select_id = select_id.clone();
                 let _ = select_weak.update(cx, |view, cx| view.select_workspace(select_id, cx));
@@ -6348,9 +6370,17 @@ impl WorkbenchView {
                 .text_color(muted),
             )
             .child(
-                Icon::new(gpui_kit::assets::IconName::Folder)
-                    .with_size(px(13.))
-                    .text_color(muted),
+                div()
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Folder)
+                            .with_size(px(15.))
+                            .text_color(if selected { active_fg } else { muted }),
+                    ),
             )
             .child(
                 div()
@@ -6359,6 +6389,7 @@ impl WorkbenchView {
                     .truncate()
                     .text_size(px(UI_FONT_SIZE))
                     .line_height(px(UI_ROW_LINE_HEIGHT))
+                    .text_color(text_color)
                     .font_weight(FontWeight(WEIGHT_MEDIUM))
                     .child(name),
             )
