@@ -16,17 +16,21 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState},
+    popover::Popover,
     sidebar::{Sidebar, SidebarCollapsible, SidebarItem, SidebarMenuItem},
     v_flex, ActiveTheme as _, Collapsible, Disableable as _, Icon, Selectable as _, Sizable as _,
+    Theme,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use melody_core::config::{BotGroup, SIDEBAR_NAV_IDS};
 
 use crate::motion::{
-    animated_fade, animated_fade_overlay, ease_out, enter_opacity, pulse_opacity, transition_id,
-    FoldGlide, GlideRect, GlideTransition, InterruptibleTransition, DURATION_FAST,
-    DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS,
+    animated_fade, animated_fade_overlay, ease_out, enter_opacity, presence_opacity, pulse_opacity,
+    transition_id, FoldGlide, GlideRect, GlideTransition, InterruptibleTransition,
+    PresenceTransition, DURATION_FAST, DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL,
+    DURATION_STANDARD, DURATION_XS,
 };
 use crate::plugins::pages::PluginSummary;
 use crate::settings::{SettingsEntry, SettingsSection};
@@ -458,6 +462,8 @@ pub enum SidebarAction {
     DismissUpdates,
     /// 打开更新详情（设置 → 关于）。
     OpenUpdates,
+    /// 打开快捷键设置（设置 → 快捷键）。
+    OpenShortcuts,
     /// 展开 / 折叠 Bot 分组。
     ToggleBots,
     /// 展开 / 折叠项目与会话分组。
@@ -535,6 +541,287 @@ const FOOTER_ROW_HEIGHT: f32 = 36.0;
 const FOOTER_FILL_HEIGHT: f32 = 30.0;
 /// 折叠分组数量（Bot / 项目）。
 const FOLD_COUNT: usize = 2;
+
+/// 侧栏账户弹出卡（对齐 Kettu `ProfileMenu` / `account-menu.tsx` / `sidebar-foot.css`）的输入属性。
+pub struct AccountMenuProps<'a> {
+    /// 控件 id 前缀，避免真实侧栏与预览页冲突。
+    pub id_prefix: &'static str,
+    /// 显示名称。
+    pub display_name: &'a str,
+    /// 名称下方的说明行（本地模式 / 主机系统 / 邮箱）。
+    pub subtitle: &'a str,
+    /// 头部名字后的套餐 / 模式微标签：`(文案, 是否付费强调色)`。
+    pub badge: Option<(&'static str, bool)>,
+    /// 「版本与更新」行右侧版本号。
+    pub version: &'a str,
+    /// 弹出动画进度（`0.0..=1.0`）。
+    pub progress: f32,
+    /// 点击「用量」回调。
+    pub on_usage: Option<ClickHandler>,
+    /// 点击「版本与更新」回调。
+    pub on_updates: Option<ClickHandler>,
+    /// 点击「快捷键」回调。
+    pub on_shortcuts: Option<ClickHandler>,
+    /// 点击「设置」回调。
+    pub on_settings: Option<ClickHandler>,
+}
+
+/// 侧栏账户行触发内容（对齐 Kettu `.ui-as-user`：22px 圆形头像 + 5px 间距 + 单行名称，
+/// 无边框、无行内徽标、无双箭头）。真实侧栏与组件预览页共用此函数。
+pub fn render_account_trigger_content(
+    display_name: &str,
+    avatar_bg: Hsla,
+    text_color: Hsla,
+) -> AnyElement {
+    let initial = display_name
+        .chars()
+        .next()
+        .map(String::from)
+        .unwrap_or_else(|| "星".to_string());
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(5.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(22.))
+                .rounded_full()
+                .bg(avatar_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(18.))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                .text_color(text_color)
+                .child(initial),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                .text_color(text_color)
+                .child(display_name.to_string()),
+        )
+        .into_any_element()
+}
+
+/// 侧栏账户弹出卡（对齐 Kettu `ProfileMenu` / `account-menu.tsx` / `sidebar-foot.css`）。
+/// 真实侧栏与组件预览页共用此函数。
+pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> AnyElement {
+    let is_dark = theme.mode.is_dark();
+    let op = presence_opacity(props.progress);
+    let sh = op * op * op;
+    let popover_bg: Hsla = if is_dark {
+        gpui::rgb(0x1c1c1f).into()
+    } else {
+        theme.background
+    };
+    let hover_bg = theme.muted.alpha(if is_dark { 0.36 } else { 0.42 });
+    let initial = props
+        .display_name
+        .chars()
+        .next()
+        .map(String::from)
+        .unwrap_or_else(|| "星".to_string());
+    let divider = || {
+        div()
+            .w_full()
+            .h(px(1.))
+            .my(px(4.))
+            .bg(theme.border.alpha(0.55))
+    };
+    let row_item = |suffix: &'static str,
+                    icon: IconName,
+                    label: &'static str,
+                    end: String,
+                    is_value: bool,
+                    on_click: Option<ClickHandler>| {
+        let mut row = h_flex()
+            .id(SharedString::from(format!("{}-{suffix}", props.id_prefix)))
+            .w_full()
+            .h(px(30.))
+            .px(px(8.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(ROW_RADIUS))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .child(
+                Icon::new(icon)
+                    .with_size(px(15.))
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                    .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                    .text_color(theme.foreground)
+                    .child(label),
+            )
+            .when(!end.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(if is_value { 12. } else { 11.5 }))
+                        .text_color(if is_value {
+                            theme.muted_foreground
+                        } else {
+                            theme.muted_foreground.alpha(0.7)
+                        })
+                        .child(end),
+                )
+            });
+        if let Some(cb) = on_click {
+            row = row.on_click(move |ev, window, cx| cb(ev, window, cx));
+        }
+        row
+    };
+
+    let head = h_flex()
+        .w_full()
+        .px(px(8.))
+        .py(px(8.))
+        .gap(px(10.))
+        .items_center()
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(32.))
+                .rounded_full()
+                .bg(theme.primary.alpha(0.14))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                .text_color(theme.primary)
+                .child(initial),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                .text_color(theme.foreground)
+                                .child(props.display_name.to_string()),
+                        )
+                        .when_some(props.badge, |el, (label, is_paid)| {
+                            let (bg, fg) = if is_paid {
+                                (theme.primary.alpha(0.12), theme.primary)
+                            } else {
+                                (theme.muted.alpha(0.55), theme.muted_foreground)
+                            };
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .h(px(17.))
+                                    .px(px(6.))
+                                    .rounded(px(5.))
+                                    .bg(bg)
+                                    .text_size(px(CAPTION_FONT_SIZE))
+                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                    .line_height(px(17.))
+                                    .text_color(fg)
+                                    .child(label),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(16.))
+                        .text_color(theme.muted_foreground)
+                        .child(props.subtitle.to_string()),
+                ),
+        );
+
+    v_flex()
+        .id(SharedString::from(format!("{}-panel", props.id_prefix)))
+        .w(px(260.))
+        .p(px(6.))
+        .rounded(px(12.))
+        .bg(popover_bg)
+        .border_1()
+        .border_color(theme.border.alpha(0.65))
+        .shadow(vec![
+            box_shadow(
+                px(0.),
+                px(8.),
+                px(24.),
+                px(0.),
+                gpui::black().alpha(0.14 * sh),
+            ),
+            box_shadow(
+                px(0.),
+                px(2.),
+                px(6.),
+                px(0.),
+                gpui::black().alpha(0.06 * sh),
+            ),
+        ])
+        .opacity(op)
+        .relative()
+        .top(px(6.0 * (1.0 - op)))
+        .child(head)
+        .child(divider())
+        .child(row_item(
+            "usage",
+            IconName::ChartPie,
+            "用量",
+            String::new(),
+            false,
+            props.on_usage,
+        ))
+        .child(row_item(
+            "updates",
+            IconName::RefreshCw,
+            "版本与更新",
+            props.version.to_string(),
+            true,
+            props.on_updates,
+        ))
+        .child(row_item(
+            "shortcuts",
+            IconName::Keyboard,
+            "快捷键",
+            "⌘/".to_string(),
+            false,
+            props.on_shortcuts,
+        ))
+        .child(divider())
+        .child(row_item(
+            "settings",
+            IconName::Settings,
+            "设置",
+            "⌘,".to_string(),
+            false,
+            props.on_settings,
+        ))
+        .into_any_element()
+}
 
 /// 第 `index` 行导航的填充几何。
 ///
@@ -773,6 +1060,10 @@ struct SidebarMotionState {
     fold_over: [bool; FOLD_COUNT],
     /// 上一帧各折叠分组的展开态（检测收起，清理悬停残留）。
     folds_open: [bool; FOLD_COUNT],
+    /// 账户弹出菜单是否打开。
+    account_menu_open: bool,
+    /// 账户弹出菜单的进出场过渡。
+    account_menu_presence: PresenceTransition,
     pulse: RevealPulse,
 }
 
@@ -796,6 +1087,8 @@ impl SidebarMotionState {
             folds: std::array::from_fn(|_| FoldState::new()),
             fold_over: [false; FOLD_COUNT],
             folds_open: [true; FOLD_COUNT],
+            account_menu_open: false,
+            account_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
             pulse: RevealPulse::default(),
         }
     }
@@ -947,7 +1240,15 @@ impl SidebarMotionState {
                 .folds
                 .iter()
                 .any(|fold| fold.hover.is_running(now) || fold.glide.is_running(now))
+            || self.account_menu_presence.is_running(now)
             || self.pulse.is_running(now)
+    }
+
+    /// 更新账户弹出菜单开关并推进进出场状态机。
+    fn set_account_menu_open(&mut self, open: bool, now: Instant, reduce_motion: bool) {
+        self.account_menu_open = open;
+        self.account_menu_presence
+            .set_open(open, now, reduce_motion);
     }
 
     /// 指针进入某一行导航：记录当前悬停行（A25 工具）与最后停留行（A18 几何）。
@@ -2151,56 +2452,105 @@ impl SidebarView {
             );
         }
 
-        let initial = wb
-            .display_name
-            .chars()
-            .next()
-            .map(String::from)
-            .unwrap_or_else(|| "星".to_string());
-        // 底栏只有一行：滑行填充退化成一次淡入淡出，几何固定。
+        // 侧栏底栏账户行与 AccountMenu 弹出卡（Kettu `account-row.tsx` + `account-menu.tsx` + `sidebar-foot.css`）。
+        // 触发行与预览页共用同一套纯渲染函数，保证应用与预览页零漂移。
+        let (account_open, account_mounted, account_progress, account_running) = {
+            let state = motion.read(cx);
+            (
+                state.account_menu_open,
+                state.account_menu_open || state.account_menu_presence.is_mounted(now),
+                state.account_menu_presence.progress(now),
+                state.account_menu_presence.is_running(now),
+            )
+        };
+        if account_running {
+            window.request_animation_frame();
+        }
+        let reduce_motion = !self.motion_enabled;
+        let account_trigger = Button::new("kettu-footer-account")
+            .ghost()
+            .flex_1()
+            .min_w_0()
+            .h(px(FOOTER_FILL_HEIGHT))
+            .px(px(6.))
+            .rounded(px(ROW_RADIUS))
+            .when(account_mounted, |el| el.bg(hover_fill))
+            .child(render_account_trigger_content(
+                &wb.display_name,
+                selection.alpha(0.9),
+                palette.text,
+            ));
+
+        let account_motion = motion.clone();
+        let mut account_popover = Popover::new("kettu-account-popover")
+            .anchor(Anchor::BottomLeft)
+            .offset(px(6.))
+            .appearance(false)
+            .overlay_closable(true)
+            .open(account_mounted)
+            .on_open_change(move |open, _, cx| {
+                let open = *open;
+                account_motion.update(cx, |state, cx| {
+                    state.set_account_menu_open(open, Instant::now(), reduce_motion);
+                    cx.notify();
+                });
+            })
+            .trigger(account_trigger);
+
+        if account_mounted {
+            let close_motion = motion.clone();
+            let wrap_close = move |action: ClickHandler| -> ClickHandler {
+                let close_motion = close_motion.clone();
+                Rc::new(move |ev, window, cx| {
+                    close_motion.update(cx, |state, cx| {
+                        state.set_account_menu_open(false, Instant::now(), reduce_motion);
+                        cx.notify();
+                    });
+                    action(ev, window, cx);
+                })
+            };
+            let version_label = format!("v{}", env!("CARGO_PKG_VERSION"));
+            let host_subtitle = if cfg!(target_os = "macos") {
+                "这台 Mac · 本地模式"
+            } else {
+                "这台电脑 · 本地模式"
+            };
+            let panel = render_account_menu_panel(
+                AccountMenuProps {
+                    id_prefix: "kettu-account-menu",
+                    display_name: &wb.display_name,
+                    subtitle: host_subtitle,
+                    badge: Some(("本地", false)),
+                    version: &version_label,
+                    progress: account_progress,
+                    on_usage: Some(wrap_close(self.handler(SidebarAction::OpenUsage))),
+                    on_updates: Some(wrap_close(self.handler(SidebarAction::OpenUpdates))),
+                    on_shortcuts: Some(wrap_close(self.handler(SidebarAction::OpenShortcuts))),
+                    on_settings: Some(wrap_close(self.handler(SidebarAction::OpenSettings))),
+                },
+                cx.theme(),
+            );
+            account_popover = account_popover.child(panel);
+        }
+
+        let _ = &frame.footer_fill;
+        let _ = account_open;
         let footer_motion = motion.clone();
-        let mut footer_row = h_flex()
+        let footer_row = h_flex()
             .id("kettu-sidebar-footer-row")
             .relative()
             .h_full()
             .w_full()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .on_hover(move |hovered, _window, cx| {
                 footer_motion.update(cx, |state, cx| {
                     if state.set_footer_over(*hovered) {
                         cx.notify();
                     }
                 });
-            });
-        if let Some(fill) = frame.footer_fill.into_element(hover_fill, ROW_RADIUS) {
-            footer_row = footer_row.child(fill);
-        }
-        footer_row = footer_row
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .size(px(22.))
-                    .rounded_full()
-                    .bg(selection.alpha(0.9))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(SMALL_FONT_SIZE))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                    .child(initial),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(SIDEBAR_ROW_FONT_SIZE))
-                    .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .child(wb.display_name.clone()),
-            )
+            })
+            .child(div().flex_1().min_w_0().child(account_popover))
             .child(
                 Button::new("kettu-footer-device")
                     .ghost()
@@ -2220,10 +2570,12 @@ impl SidebarView {
         column = column.child(
             div()
                 .id("kettu-sidebar-footer")
-                .h(px(FOOTER_ROW_HEIGHT))
+                .h(px(FOOTER_ROW_HEIGHT + 10.))
                 .w_full()
                 .flex_shrink_0()
-                .px(px(10.))
+                .px(px(7.))
+                .pt(px(2.))
+                .pb(px(10.))
                 .child(footer_row),
         );
 

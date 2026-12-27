@@ -17,6 +17,7 @@ mod home_starline;
 mod import;
 mod store;
 mod view;
+pub(crate) use view::outline;
 mod workflow;
 pub(crate) mod workspace_hover;
 

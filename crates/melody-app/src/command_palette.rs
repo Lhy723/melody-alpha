@@ -13,7 +13,12 @@
 //! （移动光标、提交、清空），因此这里用 `capture_action` 在**捕获阶段**截获，
 //! 只有面板打开时才吃掉这些键，输入框的文本编辑行为不受影响。
 
-use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::component::{
     box_shadow, h_flex,
@@ -25,7 +30,9 @@ use gpui_kit::*;
 use melody_core::config::COMMAND_PALETTE_RECENT_MAX;
 
 use crate::app_state::AppState;
-use crate::motion::{animated_enter_flow, animated_fade_overlay, transition_id};
+use crate::motion::{
+    animated_enter_flow, animated_fade_overlay, transition_id, GlideRect, GlideTransition,
+};
 use crate::shortcuts::SHORTCUT_SPECS;
 use crate::theme_bridge::{
     CAPTION_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL,
@@ -43,6 +50,8 @@ const PALETTE_TOP: Pixels = px(88.);
 const RESULTS_MAX_HEIGHT: Pixels = px(340.);
 /// 单行高度。
 const ROW_HEIGHT: Pixels = px(44.);
+/// 分组标题行固定高度（供高亮滑行层推导纵向坐标）。
+const SECTION_HEADER_HEIGHT: Pixels = px(26.);
 /// 遮罩不透明度（半透明暗色）。
 const SCRIM_OPACITY: f32 = 0.3;
 /// Kettu 命令面板输入框字号（与搜索弹窗一致）。
@@ -913,6 +922,10 @@ pub struct CommandPalette {
     query: Entity<InputState>,
     /// 当前高亮项在**命中列表**中的下标（不是命令目录下标）。
     highlighted: usize,
+    /// 高亮行滑行填充（对齐 Kettu `glide-fill`：180ms `ease_out_expo`）。
+    selection_glide: GlideTransition,
+    /// 上一次渲染的面板代次（打开时瞬移到首行，不从上次位置飞过来）。
+    glide_generation: u64,
     /// 结果区滚动句柄（键盘翻页时把高亮行滚进视野）。
     scroll: ScrollHandle,
     on_run: CommandRunner,
@@ -946,6 +959,11 @@ impl CommandPalette {
             generation: 0,
             query,
             highlighted: 0,
+            selection_glide: GlideTransition::new(
+                GlideRect::new(0., 0., 0., 44.),
+                Duration::from_millis(90),
+            ),
+            glide_generation: 0,
             scroll: ScrollHandle::new(),
             on_run,
             on_dismissed,
@@ -1090,15 +1108,19 @@ impl CommandPalette {
         &self,
         index: usize,
         selected: bool,
+        use_glide_layer: bool,
         command: &CommandItem,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         let title_color = theme.foreground;
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
         let shortcut = command.shortcut_hint();
         let category = command.category.title();
+        let selected_bg = theme.muted.alpha(if is_dark { 0.42 } else { 0.55 });
+        let hover_bg = theme.muted.alpha(if is_dark { 0.24 } else { 0.30 });
 
         h_flex()
             .id(("command-palette-row", index))
@@ -1107,9 +1129,11 @@ impl CommandPalette {
             .flex_shrink_0()
             .items_center()
             .gap(px(10.))
-            .px(px(14.))
+            .px(px(10.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .when(selected, |this| this.bg(theme.accent.alpha(0.14)))
+            .when(selected && !use_glide_layer, |this| this.bg(selected_bg))
+            .when(!selected, |this| this.hover(move |s| s.bg(hover_bg)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -1172,9 +1196,11 @@ impl CommandPalette {
         div()
             .id(id)
             .w_full()
+            .h(SECTION_HEADER_HEIGHT)
             .flex_shrink_0()
+            .flex()
+            .items_end()
             .px(px(14.))
-            .pt(px(8.))
             .pb(px(2.))
             .text_size(px(PALETTE_CAPTION_FONT_SIZE))
             .line_height(px(PALETTE_CAPTION_LINE_HEIGHT))
@@ -1202,14 +1228,18 @@ impl CommandPalette {
         )
     }
 
-    /// 结果区（分组标题 + 命令行；无结果时显示中文空状态）。
+    /// 结果区（分组标题 + 滑行高亮层 + 命令行；无结果时显示中文空状态）。
     fn render_results(
-        &self,
+        &mut self,
         rows: &[PaletteRow],
         command_count: usize,
+        motion_enabled: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let selected_bg = theme.muted.alpha(if is_dark { 0.42 } else { 0.55 });
 
         if command_count == 0 {
             let query = self.query_text(cx);
@@ -1244,6 +1274,36 @@ impl CommandPalette {
         }
 
         let highlighted = clamp_highlight(self.highlighted, command_count);
+        let mut target_y = None;
+        let mut cursor_y = 0.0f32;
+        let mut scan_idx = 0usize;
+        for row in rows {
+            match row {
+                PaletteRow::RecentHeader | PaletteRow::CategoryHeader(_) => {
+                    cursor_y += SECTION_HEADER_HEIGHT.as_f32();
+                }
+                PaletteRow::Command(_) => {
+                    if Some(scan_idx) == highlighted {
+                        target_y = Some(cursor_y);
+                    }
+                    cursor_y += ROW_HEIGHT.as_f32();
+                    scan_idx += 1;
+                }
+            }
+        }
+        let now = Instant::now();
+        let fresh_open = self.glide_generation != self.generation;
+        self.glide_generation = self.generation;
+        let rect = GlideRect::new(0.0, target_y.unwrap_or(0.0), 0.0, ROW_HEIGHT.as_f32());
+        self.selection_glide
+            .retarget(rect, target_y.is_some(), now, !motion_enabled || fresh_open);
+        if self.selection_glide.is_running(now) {
+            window.request_animation_frame();
+        }
+        let glide_rect = self.selection_glide.rect_at(now);
+        let glide_opacity = self.selection_glide.opacity_at(now);
+        let use_glide_layer = glide_opacity > 0.001 && target_y.is_some();
+
         let mut elements: Vec<AnyElement> = Vec::with_capacity(rows.len());
         let mut command_index = 0usize;
         for row in rows {
@@ -1256,6 +1316,7 @@ impl CommandPalette {
                     elements.push(self.render_row(
                         command_index,
                         Some(command_index) == highlighted,
+                        use_glide_layer,
                         command,
                         cx,
                     ));
@@ -1264,14 +1325,33 @@ impl CommandPalette {
             }
         }
 
+        let inner = v_flex()
+            .relative()
+            .w_full()
+            .when(use_glide_layer, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(glide_rect.y))
+                        .h(px(glide_rect.height))
+                        .rounded(px(8.))
+                        .bg(selected_bg)
+                        .opacity(glide_opacity),
+                )
+            })
+            .children(elements);
+
         v_flex()
             .id("command-palette-results")
             .w_full()
             .max_h(RESULTS_MAX_HEIGHT)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .py(px(4.))
-            .children(elements)
+            .px(px(6.))
+            .py(px(6.))
+            .child(inner)
             .into_any_element()
     }
 
@@ -1308,7 +1388,7 @@ impl CommandPalette {
 }
 
 impl Render for CommandPalette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let generation = self.generation;
         let theme = cx.theme();
@@ -1329,14 +1409,22 @@ impl Render for CommandPalette {
         );
 
         // ── 面板：宽 540 / 圆角 12 / 居上弹出，走 `motion::animated_enter_flow` ──
+        let panel_bg: Hsla = if theme.mode.is_dark() {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
         let panel = v_flex()
             .id("command-palette-panel")
             .w(PALETTE_WIDTH)
             .rounded(PALETTE_RADIUS)
-            .bg(theme.background)
+            .bg(panel_bg)
             .border_1()
-            .border_color(theme.border)
-            .shadow(vec![box_shadow(0., 18., 48., 0., black().opacity(0.22))])
+            .border_color(theme.border.alpha(0.65))
+            .shadow(vec![
+                box_shadow(0., 18., 48., 0., black().opacity(0.22)),
+                box_shadow(0., 3., 10., 0., black().opacity(0.08)),
+            ])
             .overflow_hidden()
             // 点击面板内部不关闭；只阻断冒泡，不影响行自己的点击。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1370,7 +1458,7 @@ impl Render for CommandPalette {
                         ),
                     ),
             )
-            .child(self.render_results(&rows, count, cx))
+            .child(self.render_results(&rows, count, motion_enabled, window, cx))
             .child(self.render_footer(count, cx));
 
         let panel = animated_enter_flow(

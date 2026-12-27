@@ -2619,7 +2619,10 @@ fn blueprint_step_card(
         .border_color(visual.card_border)
         .bg(visual.card_bg)
         .overflow_hidden()
-        .shadow(vec![box_shadow(0., 2., 6., 0., black().opacity(0.06))])
+        .shadow(vec![
+            box_shadow(0., 4., 12., 0., black().opacity(0.07)),
+            box_shadow(0., 1., 3., 0., black().opacity(0.04)),
+        ])
         .child(head)
         .child(spec);
     if visual.active && style.motion_enabled {

@@ -1,5 +1,5 @@
-//! 临时「组件预览」设置页：集中展示会话页各组件、不同状态与真实过渡动效，
-//! 方便逐项核对与 Kettu 参考实现的对齐度。
+//! 临时「组件预览」设置页（第 2 批）：集中展示侧栏账户菜单、上下文面板、
+//! 会话搜索与 Toast、工作流蓝图节点、会话大纲轨与命令面板的 Kettu 对齐效果。
 
 use std::time::Instant;
 
@@ -16,111 +16,114 @@ use gpui_kit::*;
 
 use crate::app_state::AppState;
 use crate::motion::{
-    ease_standard, presence_offset, presence_opacity, transition_id, PresenceTransition,
-    DURATION_OPEN, DURATION_STANDARD,
+    ease_standard, presence_offset, presence_opacity, transition_id, InterruptibleTransition,
+    PresenceTransition, DURATION_GLIDE, DURATION_OPEN, DURATION_STANDARD,
 };
+use crate::shell::sidebar::{
+    render_account_menu_panel, render_account_trigger_content, AccountMenuProps,
+};
+use crate::shell::workbench::outline;
 use crate::theme_bridge;
 
-/// 工具步骤演示状态。
+/// 上下文面板预览页签。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DemoToolStatus {
-    Running,
+enum DemoPaneTab {
+    Files,
+    Git,
+    Preview,
+}
+
+/// Toast 演示类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DemoToastKind {
     Success,
-    Failed,
+    Warning,
+    Error,
 }
 
-/// 权限审批演示决定。
+/// 命令面板范围过滤。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DemoPermissionDecision {
-    AllowedOnce,
-    AllowedAlways,
-    Denied,
+enum DemoCmdScope {
+    All,
+    Sessions,
+    Settings,
 }
 
-/// 输入框演示状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DemoComposerState {
-    Empty,
-    Ready,
-    Running,
-}
-
-/// 临时组件展示页实体。
+/// 临时组件展示页（第 2 批）。
 pub struct PreviewPage {
     app_state: Entity<AppState>,
-    // 1. 顶栏
-    header_has_branch: bool,
-    header_menu_open: bool,
-    header_menu_presence: PresenceTransition,
-    // 2. 思考块 & 消息
-    thinking_open: bool,
-    thinking_streaming: bool,
-    thinking_presence: PresenceTransition,
-    user_copied: bool,
-    reply_copied: bool,
-    // 3. 工具调用（独立步骤 + 展开白卡）
-    tool_status: DemoToolStatus,
-    tool_open: bool,
-    tool_group_open: bool,
-    tool_presence: PresenceTransition,
-    tool_group_presence: PresenceTransition,
-    // 4. 权限审批卡
-    permission_destructive: bool,
-    permission_decision: Option<DemoPermissionDecision>,
-    permission_seq: u64,
-    // 5. 结构化提问卡
-    question_step: usize,
-    question_choice: Option<usize>,
-    question_multi: [bool; 3],
-    question_submitted: bool,
-    // 6. 任务计划 & 子智能体栏
-    plan_open: bool,
-    subagent_open: bool,
-    // 7. 排队栈 & 跳到最新
-    queue_open: bool,
-    queue_count: usize,
-    jump_visible: bool,
-    jump_unseen: bool,
-    jump_presence: PresenceTransition,
-    // 8. 输入框
-    composer_state: DemoComposerState,
-    composer_full_access: bool,
+    // 1. 侧栏底栏账户行 & 菜单
+    account_menu_open: bool,
+    account_paid: bool,
+    account_menu_presence: PresenceTransition,
+    // 2. 上下文面板 Tab + Git + 文件树
+    pane_tab: DemoPaneTab,
+    pane_tab_indicator: InterruptibleTransition,
+    pane_tab_dir: f32,
+    pane_tab_seq: u64,
+    folder_open: bool,
+    folder_presence: PresenceTransition,
+    staged: [bool; 3],
+    // 3. 会话内搜索条 & 全局 Toast
+    find_index: usize,
+    find_case: bool,
+    find_regex: bool,
+    toast_kind: DemoToastKind,
+    toast_visible: bool,
+    toast_seq: u64,
+    toast_presence: PresenceTransition,
+    // 4. 工作流蓝图节点 & 人工拍板节点
+    wf_selected: usize,
+    // 5. 会话大纲轨（Kettu 鱼眼跟随指针）
+    outline_active: usize,
+    outline_hovered: Option<usize>,
+    outline_hover_progress: InterruptibleTransition,
+    outline_open: bool,
+    // 6. 命令面板（Scope 滑动 + 列表高度 320ms 伸缩 + 药丸 90ms 滑行）
+    cmd_scope: DemoCmdScope,
+    cmd_scope_indicator: InterruptibleTransition,
+    cmd_scope_seq: u64,
+    cmd_list_height: InterruptibleTransition,
+    cmd_selected: usize,
+    cmd_pill_y: InterruptibleTransition,
 }
 
 impl PreviewPage {
-    /// 创建组件预览页。
+    /// 创建第 2 批组件预览页。
     pub fn new(app_state: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
         Self {
             app_state,
-            header_has_branch: true,
-            header_menu_open: false,
-            header_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
-            thinking_open: false,
-            thinking_streaming: false,
-            thinking_presence: PresenceTransition::new(false, DURATION_OPEN),
-            user_copied: false,
-            reply_copied: false,
-            tool_status: DemoToolStatus::Success,
-            tool_open: true,
-            tool_group_open: false,
-            tool_presence: PresenceTransition::new(true, DURATION_OPEN),
-            tool_group_presence: PresenceTransition::new(false, DURATION_OPEN),
-            permission_destructive: false,
-            permission_decision: None,
-            permission_seq: 0,
-            question_step: 0,
-            question_choice: Some(0),
-            question_multi: [true, false, true],
-            question_submitted: false,
-            plan_open: true,
-            subagent_open: true,
-            queue_open: false,
-            queue_count: 3,
-            jump_visible: true,
-            jump_unseen: true,
-            jump_presence: PresenceTransition::new(true, DURATION_STANDARD),
-            composer_state: DemoComposerState::Ready,
-            composer_full_access: false,
+            account_menu_open: false,
+            account_paid: true,
+            account_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            pane_tab: DemoPaneTab::Git,
+            pane_tab_indicator: InterruptibleTransition::new(1.0, DURATION_GLIDE),
+            pane_tab_dir: 1.0,
+            pane_tab_seq: 0,
+            folder_open: true,
+            folder_presence: PresenceTransition::new(true, DURATION_OPEN),
+            staged: [true, false, false],
+            find_index: 2,
+            find_case: false,
+            find_regex: false,
+            toast_kind: DemoToastKind::Success,
+            toast_visible: true,
+            toast_seq: 0,
+            toast_presence: PresenceTransition::new(true, DURATION_STANDARD),
+            wf_selected: 1,
+            outline_active: 1,
+            outline_hovered: None,
+            outline_hover_progress: InterruptibleTransition::new(0.0, DURATION_STANDARD),
+            outline_open: true,
+            cmd_scope: DemoCmdScope::All,
+            cmd_scope_indicator: InterruptibleTransition::new(
+                0.0,
+                std::time::Duration::from_millis(140),
+            ),
+            cmd_scope_seq: 0,
+            cmd_list_height: InterruptibleTransition::new(152.0, DURATION_OPEN),
+            cmd_selected: 0,
+            cmd_pill_y: InterruptibleTransition::new(0.0, std::time::Duration::from_millis(90)),
         }
     }
 
@@ -238,1473 +241,331 @@ impl PreviewPage {
             .into_any_element()
     }
 
-    fn render_header_demo(
+    /// 1. 侧栏底栏账户行 & AccountMenu 弹出卡（直接复用 `shell/sidebar.rs` 的真实渲染函数）
+    fn render_account_demo(
         &mut self,
         now: Instant,
         reduce_motion: bool,
         window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.header_menu_presence
-            .set_open(self.header_menu_open, now, reduce_motion);
-        if self.header_menu_presence.is_running(now) {
+        self.account_menu_presence
+            .set_open(self.account_menu_open, now, reduce_motion);
+        if self.account_menu_presence.is_running(now) {
             window.request_animation_frame();
         }
-        let menu_visible = self.header_menu_open || self.header_menu_presence.is_mounted(now);
-        let menu_progress = self.header_menu_presence.progress(now);
+        let visible = self.account_menu_open || self.account_menu_presence.is_mounted(now);
+        let progress = self.account_menu_presence.progress(now);
 
         let theme = cx.theme();
-        let is_dark = theme.mode.is_dark();
-        let chip_hover = theme.muted.alpha(if is_dark { 0.35 } else { 0.45 });
         let weak_menu = cx.entity().downgrade();
-        let popover_bg = if is_dark {
-            theme.popover
+        let hover_fill = theme.muted.alpha(0.35);
+        let display_name = self
+            .app_state
+            .read(cx)
+            .config_snapshot()
+            .sidebar_nav
+            .display_name
+            .clone();
+        let display_name = if display_name.trim().is_empty() {
+            "星音".to_string()
         } else {
-            theme.background
-        };
-        let hover_bg = theme.muted.alpha(if is_dark { 0.36 } else { 0.42 });
-
-        let menu_row =
-            |icon: IconName, label: &'static str, shortcut: &'static str, danger: bool| {
-                let fg = if danger {
-                    theme.danger
-                } else {
-                    theme.foreground
-                };
-                let icon_fg = if danger {
-                    theme.danger
-                } else {
-                    theme.muted_foreground
-                };
-                h_flex()
-                    .w_full()
-                    .h(px(30.))
-                    .px(px(8.))
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .hover(move |s| {
-                        s.bg(if danger {
-                            theme.danger.alpha(0.10)
-                        } else {
-                            hover_bg
-                        })
-                    })
-                    .child(Icon::new(icon).with_size(px(14.)).text_color(icon_fg))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(13.))
-                            .text_color(fg)
-                            .child(label),
-                    )
-                    .when(!shortcut.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(theme.muted_foreground.alpha(0.75))
-                                .child(shortcut),
-                        )
-                    })
-            };
-        let divider = || {
-            div()
-                .w_full()
-                .h(px(1.))
-                .my(px(4.))
-                .bg(theme.border.alpha(0.55))
+            display_name
         };
 
-        let trigger = Button::new("pv-hdr-chevron").ghost().xsmall().icon(
-            Icon::new(IconName::ChevronDown)
-                .with_size(px(14.))
-                .text_color(if menu_visible {
-                    theme.foreground
-                } else {
-                    theme.muted_foreground
-                }),
-        );
+        let trigger = Button::new("pv-account-trigger")
+            .ghost()
+            .flex_1()
+            .min_w_0()
+            .h(px(30.))
+            .px(px(6.))
+            .rounded(px(7.))
+            .when(visible, |el| el.bg(hover_fill))
+            .child(render_account_trigger_content(
+                &display_name,
+                theme.muted.alpha(0.75),
+                theme.foreground,
+            ));
 
-        let mut menu_popover = Popover::new("pv-hdr-menu-popover")
-            .anchor(Anchor::TopLeft)
+        let mut popover = Popover::new("pv-account-popover")
+            .anchor(Anchor::BottomLeft)
             .offset(px(6.))
             .appearance(false)
             .overlay_closable(true)
-            .open(menu_visible)
+            .open(visible)
             .on_open_change(move |open, _, cx| {
                 let open = *open;
                 let _ = weak_menu.update(cx, |this, cx| {
-                    this.header_menu_open = open;
+                    this.account_menu_open = open;
                     let rm = this.app_state.read(cx).reduce_motion();
-                    this.header_menu_presence.set_open(open, Instant::now(), rm);
+                    this.account_menu_presence
+                        .set_open(open, Instant::now(), rm);
                     cx.notify();
                 });
             })
             .trigger(trigger);
 
-        if menu_visible {
-            let opacity = presence_opacity(menu_progress);
-            let sh = opacity * opacity * opacity;
-            let panel = v_flex()
-                .w(px(260.))
-                .p(px(6.))
-                .rounded(px(12.))
-                .bg(popover_bg)
-                .border_1()
-                .border_color(theme.border.alpha(0.65))
-                .shadow(vec![
-                    box_shadow(
-                        px(0.),
-                        px(8.),
-                        px(24.),
-                        px(0.),
-                        gpui::black().alpha(0.14 * sh),
-                    ),
-                    box_shadow(
-                        px(0.),
-                        px(2.),
-                        px(6.),
-                        px(0.),
-                        gpui::black().alpha(0.06 * sh),
-                    ),
-                ])
-                .opacity(opacity)
-                .relative()
-                .top(presence_offset(menu_progress) * -0.5)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .px(px(8.))
-                        .py(px(8.))
-                        .gap(px(10.))
-                        .items_center()
-                        .child(
-                            Icon::new(IconName::Bot)
-                                .with_size(px(24.))
-                                .text_color(theme.primary),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child("Google Antigravity"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.muted_foreground)
-                                        .child("Gemini Helium · 1.8亿 tokens"),
-                                ),
-                        ),
-                )
-                .child(divider())
-                .child(menu_row(IconName::Pencil, "重命名…", "R", false))
-                .child(menu_row(IconName::Split, "从这里另开会话", "F", false))
-                .child(menu_row(
-                    IconName::GitBranch,
-                    "在新 Worktree 中新建会话",
-                    "",
-                    false,
-                ))
-                .child(divider())
-                .child(menu_row(IconName::FileDown, "导出为 Markdown", "", false))
-                .child(menu_row(IconName::Import, "导入会话", "", false))
-                .child(divider())
-                .child(menu_row(IconName::Archive, "归档", "A", false))
-                .child(menu_row(IconName::Trash, "删除…", "⌫", true));
-            menu_popover = menu_popover.child(panel);
+        if visible {
+            let version_label = format!("v{}", env!("CARGO_PKG_VERSION"));
+            let badge = if self.account_paid {
+                Some(("Pro", true))
+            } else {
+                Some(("本地", false))
+            };
+            let host_subtitle = if cfg!(target_os = "macos") {
+                "这台 Mac · 本地模式"
+            } else {
+                "这台电脑 · 本地模式"
+            };
+            let panel = render_account_menu_panel(
+                AccountMenuProps {
+                    id_prefix: "pv-account-menu",
+                    display_name: &display_name,
+                    subtitle: host_subtitle,
+                    badge,
+                    version: &version_label,
+                    progress,
+                    on_usage: None,
+                    on_updates: None,
+                    on_shortcuts: None,
+                    on_settings: None,
+                },
+                theme,
+            );
+            popover = popover.child(panel);
         }
 
-        let header = h_flex()
-            .w_full()
-            .h(px(38.))
-            .px(px(12.))
-            .rounded(px(9.))
-            .border_1()
-            .border_color(theme.border.alpha(0.55))
-            .bg(if is_dark {
-                theme.muted.alpha(0.18)
-            } else {
-                theme.background
-            })
-            .gap(px(6.))
+        let footer_preview = h_flex()
+            .w(px(236.))
+            .h(px(46.))
+            .px(px(7.))
+            .pt(px(2.))
+            .pb(px(10.))
+            .gap(px(4.))
             .items_center()
+            .rounded(px(8.))
+            .bg(theme.sidebar)
+            .border_1()
+            .border_color(theme.border.alpha(0.45))
+            .child(div().flex_1().min_w_0().child(popover))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        Icon::new(IconName::Bot)
-                            .with_size(px(16.))
-                            .text_color(theme.primary),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("了解项目整体结构与背景"),
-                    )
-                    .child(menu_popover)
-                    .when(self.header_has_branch, |this| {
-                        this.child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .h(px(24.))
-                                .px(px(7.))
-                                .gap(px(4.))
-                                .items_center()
-                                .rounded(px(7.))
-                                .hover(move |style| style.bg(chip_hover))
-                                .child(
-                                    Icon::new(IconName::GitBranch)
-                                        .with_size(px(12.))
-                                        .text_color(theme.muted_foreground),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme.muted_foreground)
-                                        .child("main"),
-                                ),
-                        )
-                    }),
+                Button::new("pv-footer-device")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::MonitorSmartphone).size_4())
+                    .tooltip("本机信息与版本"),
             )
-            .when(self.header_has_branch, |this| {
-                this.child(
-                    div()
-                        .w(px(1.))
-                        .h(px(16.))
-                        .mx(px(4.))
-                        .bg(theme.border.alpha(0.75)),
-                )
-            })
             .child(
-                h_flex()
-                    .gap(px(2.))
-                    .items_center()
-                    .child(
-                        Button::new("pv-hdr-plus")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus),
-                    )
-                    .child(
-                        Button::new("pv-hdr-term")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Terminal),
-                    )
-                    .child(
-                        Button::new("pv-hdr-panel")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::PanelRight),
-                    ),
+                Button::new("pv-footer-settings")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::Settings).size_4())
+                    .tooltip("设置"),
             );
 
         let controls = h_flex().gap(px(4.)).child(Self::pill_toggle(
-            "pv-hdr-branch",
-            "分支芯片",
-            self.header_has_branch,
-            |this, _| this.header_has_branch = !this.header_has_branch,
+            "pv-acc-plan",
+            if self.account_paid {
+                "Pro 标签"
+            } else {
+                "本地标签"
+            },
+            self.account_paid,
+            |this, _| this.account_paid = !this.account_paid,
             cx,
         ));
 
         Self::section_card(
-            "1. 会话顶栏 SessionHeader（点击 ⌄ 查看展开菜单）",
-            "对齐 Kettu 截图：顶部 Agent 信息头 + token 统计 + 分组菜单项 + 快捷键 + 底部红字删除",
+            "1. 侧栏账户行与菜单 AccountMenu（与真实侧栏同源）",
+            "直接复用 sidebar.rs 的触发行与弹出卡：无边框透明触发行 + 独立工具按钮 + 260px 分组弹出卡",
             controls,
-            header,
+            h_flex().w_full().child(footer_preview),
             cx,
         )
     }
 
-    fn render_messages_demo(
+    /// 2. 上下文面板 Tab 栏、Git 变更行与文件树（`panes.css`）
+    fn render_context_panel_demo(
         &mut self,
         now: Instant,
         reduce_motion: bool,
         window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.thinking_presence
-            .set_open(self.thinking_open, now, reduce_motion);
-        if self.thinking_presence.is_running(now) {
+        self.folder_presence
+            .set_open(self.folder_open, now, reduce_motion);
+        if self.folder_presence.is_running(now) {
             window.request_animation_frame();
         }
-        let think_mounted = self.thinking_presence.is_mounted(now);
-        let think_progress = self.thinking_presence.progress(now);
+        let folder_mounted = self.folder_presence.is_mounted(now);
+        let folder_progress = self.folder_presence.progress(now);
 
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
-        let weak_think = cx.entity().downgrade();
-        let weak_ucopy = cx.entity().downgrade();
-        let weak_rcopy = cx.entity().downgrade();
-        let bubble_bg = theme.muted.alpha(if is_dark { 0.55 } else { 0.45 });
-        let card_bg = if is_dark {
-            theme.muted.alpha(0.22)
-        } else {
-            theme.background
+        let weak = cx.entity().downgrade();
+        let hover_bg = theme.muted.alpha(if is_dark { 0.30 } else { 0.38 });
+
+        let tab_idx = |t: DemoPaneTab| match t {
+            DemoPaneTab::Files => 0usize,
+            DemoPaneTab::Git => 1,
+            DemoPaneTab::Preview => 2,
         };
-        let think_hover = theme.muted.alpha(if is_dark { 0.30 } else { 0.36 });
-        let think_shadow = think_progress * think_progress * think_progress;
-        let show_think_card = think_mounted || self.thinking_open;
-
-        let user_row = h_flex()
-            .group("pv-user")
-            .relative()
-            .w_full()
-            .justify_end()
-            .pr(px(28.))
-            .child(
-                v_flex()
-                    .max_w(px(520.))
-                    .rounded(px(12.))
-                    .bg(bubble_bg)
-                    .px(px(14.))
-                    .py(px(8.))
-                    .text_size(px(14.))
-                    .line_height(px(22.))
-                    .text_color(theme.foreground)
-                    .child("请把工具调用、权限审批卡和排队消息栈都对齐 Kettu，顺便检查一下动效。"),
-            )
-            .child(
-                div()
-                    .id("pv-user-copy")
-                    .absolute()
-                    .right(px(2.))
-                    .bottom(px(4.))
-                    .size(px(20.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.muted.alpha(0.5)))
-                    .opacity(if self.user_copied { 1. } else { 0.55 })
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_ucopy.update(cx, |this, cx| {
-                            this.user_copied = !this.user_copied;
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        Icon::new(if self.user_copied {
-                            IconName::Check
-                        } else {
-                            IconName::Copy
-                        })
-                        .with_size(px(12.))
-                        .text_color(if self.user_copied {
-                            theme.success
-                        } else {
-                            theme.muted_foreground
-                        }),
-                    ),
-            );
-
-        let think_block = v_flex()
-            .mx(px(-10.))
-            .rounded(px(10.))
-            .when(show_think_card, |this| {
-                this.border_1()
-                    .border_color(theme.border.alpha(0.65 * think_progress))
-                    .bg(card_bg.alpha(think_progress))
-                    .shadow(vec![
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(3.),
-                            px(0.),
-                            gpui::black().alpha((if is_dark { 0.25 } else { 0.05 }) * think_shadow),
-                        ),
-                        box_shadow(
-                            px(0.),
-                            px(0.),
-                            px(1.),
-                            px(0.),
-                            gpui::black().alpha((if is_dark { 0.18 } else { 0.04 }) * think_shadow),
-                        ),
-                    ])
-            })
-            .child(
-                h_flex()
-                    .id("pv-think-head")
-                    .w_full()
-                    .min_h(px(30.))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .when(!show_think_card, |this| {
-                        this.hover(move |s| s.bg(think_hover))
-                    })
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_think.update(cx, |this, cx| {
-                            this.thinking_open = !this.thinking_open;
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .with_size(px(12.))
-                            .text_color(theme.muted_foreground)
-                            .rotate(percentage(0.25 * think_progress)),
-                    )
-                    .child(
-                        div()
-                            .size(px(18.))
-                            .flex_shrink_0()
-                            .rounded(px(5.))
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(theme.border.alpha(0.6))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(IconName::Brain)
-                                    .with_size(px(11.))
-                                    .text_color(theme.muted_foreground),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(theme.foreground)
-                            .child(if self.thinking_streaming {
-                                "思考中…"
-                            } else {
-                                "思考"
-                            }),
-                    )
-                    .when(!self.thinking_streaming, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.muted_foreground.alpha(0.75))
-                                .child("· 2.4s"),
-                        )
-                    }),
-            )
-            .when(think_mounted, |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .h(px(62.0 * think_progress))
-                        .opacity(presence_opacity(think_progress))
-                        .child(
-                            div()
-                                .w_full()
-                                .border_t_1()
-                                .border_color(theme.border.alpha(0.5))
-                                .px(px(12.))
-                                .py(px(10.))
-                                .text_size(px(12.5))
-                                .line_height(px(20.))
-                                .text_color(theme.muted_foreground)
-                                .child("先读取 Kettu 的 tool-calls.css 与 requests.css，核对独立步骤前导箭头、内联耗时和展开白卡的阴影参数，再同步到 Melody 的工作台组件。"),
-                        ),
-                )
-            });
-
-        let assistant = v_flex()
-            .w_full()
-            .gap(px(8.))
-            .child(think_block)
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(14.))
-                    .line_height(px(23.))
-                    .text_color(theme.foreground)
-                    .child("思考块对齐 Kettu ThoughtStep（无左侧竖线，点击旋转箭头并抬升白卡）；下方复制与分叉改为 28×28 纯图标幽灵方块。"),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_h(px(28.))
-                    .ml(px(-6.))
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .gap(px(2.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("pv-reply-copy")
-                                    .size(px(28.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.muted.alpha(0.14)))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak_rcopy.update(cx, |this, cx| {
-                                            this.reply_copied = !this.reply_copied;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(if self.reply_copied {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        })
-                                        .with_size(px(15.))
-                                        .text_color(if self.reply_copied {
-                                            theme.success
-                                        } else {
-                                            theme.muted_foreground
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .size(px(28.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.muted.alpha(0.14)))
-                                    .child(
-                                        Icon::new(IconName::Split)
-                                            .with_size(px(15.))
-                                            .text_color(theme.muted_foreground),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.muted_foreground.alpha(0.75))
-                            .child("输入 15,405 · 输出 347 · 2.4s"),
-                    ),
-            );
-
-        let controls = h_flex()
-            .gap(px(4.))
-            .child(Self::pill_toggle(
-                "pv-think-stream",
-                "思考中",
-                self.thinking_streaming,
-                |this, _| this.thinking_streaming = !this.thinking_streaming,
-                cx,
-            ))
-            .child(Self::pill_toggle(
-                "pv-think-toggle",
-                if self.thinking_open {
-                    "收起思考"
-                } else {
-                    "展开思考"
-                },
-                self.thinking_open,
-                |this, _| this.thinking_open = !this.thinking_open,
-                cx,
-            ));
-
-        Self::section_card(
-            "2. 用户气泡、思考块与回复页脚",
-            "思考块对齐 Kettu ThoughtStep（无左侧竖线）；复制/分叉对齐 message-actions.tsx（28×28 纯图标）",
-            controls,
-            v_flex().w_full().gap(px(14.)).child(user_row).child(assistant),
-            cx,
-        )
-    }
-
-    fn render_tools_demo(
-        &mut self,
-        now: Instant,
-        reduce_motion: bool,
-        window: &mut Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        self.tool_presence
-            .set_open(self.tool_open, now, reduce_motion);
-        self.tool_group_presence
-            .set_open(self.tool_group_open, now, reduce_motion);
-        if self.tool_presence.is_running(now) || self.tool_group_presence.is_running(now) {
+        let active_idx = tab_idx(self.pane_tab);
+        self.pane_tab_indicator
+            .retarget(active_idx as f32, now, reduce_motion);
+        if self.pane_tab_indicator.is_running(now) {
             window.request_animation_frame();
         }
-        let tool_mounted = self.tool_presence.is_mounted(now);
-        let tool_progress = self.tool_presence.progress(now);
-        let group_mounted = self.tool_group_presence.is_mounted(now);
-        let group_progress = self.tool_group_presence.progress(now);
+        let indicator_pos = self.pane_tab_indicator.value_at(now);
+        const PANE_TAB_W: f32 = 58.0;
+        let pane_tab_dir = self.pane_tab_dir;
+        let pane_tab_seq = self.pane_tab_seq;
 
-        let theme = cx.theme();
-        let is_dark = theme.mode.is_dark();
-        let weak_toggle = cx.entity().downgrade();
-        let weak_group = cx.entity().downgrade();
-        let card_bg = if is_dark {
-            theme.muted.alpha(0.22)
-        } else {
-            theme.background
-        };
-        let row_hover = theme.muted.alpha(if is_dark { 0.30 } else { 0.36 });
-        let tile_border = theme.border.alpha(0.65);
-
-        let stacked_tile = |icon: IconName, overlap: bool| {
+        let tab_btn = |id: &'static str, label: &'static str, tab: DemoPaneTab, _icon: IconName| {
+            let active = self.pane_tab == tab;
+            let weak_t = cx.entity().downgrade();
             div()
-                .size(px(20.))
-                .flex_shrink_0()
-                .when(overlap, |el| el.ml(px(-5.)))
-                .rounded(px(6.))
-                .bg(card_bg)
-                .border_1()
-                .border_color(tile_border)
+                .id(id)
+                .relative()
+                .w(px(PANE_TAB_W))
+                .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    Icon::new(icon)
-                        .with_size(px(11.))
-                        .text_color(theme.muted_foreground),
-                )
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground.alpha(0.82)
+                })
+                .hover(move |s| s.text_color(theme.foreground))
+                .on_click(move |_, _, cx| {
+                    let _ = weak_t.update(cx, |this, cx| {
+                        if this.pane_tab != tab {
+                            let old = match this.pane_tab {
+                                DemoPaneTab::Files => 0,
+                                DemoPaneTab::Git => 1,
+                                DemoPaneTab::Preview => 2,
+                            };
+                            let new = match tab {
+                                DemoPaneTab::Files => 0,
+                                DemoPaneTab::Git => 1,
+                                DemoPaneTab::Preview => 2,
+                            };
+                            this.pane_tab_dir = if new >= old { 1.0 } else { -1.0 };
+                            this.pane_tab = tab;
+                            this.pane_tab_seq = this.pane_tab_seq.wrapping_add(1);
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(label)
         };
-        let group = v_flex()
+
+        let tab_indicator = div()
+            .absolute()
+            .left(px(indicator_pos * PANE_TAB_W + 8.0))
+            .bottom(px(0.))
+            .w(px(PANE_TAB_W - 16.0))
+            .h(px(2.))
+            .rounded_t(px(2.))
+            .bg(theme.primary);
+
+        let header = h_flex()
             .w_full()
-            .gap(px(2.))
+            .h(px(36.))
+            .px(px(8.))
+            .border_b_1()
+            .border_color(theme.border.alpha(0.55))
+            .items_center()
+            .bg(theme.muted.alpha(if is_dark { 0.2 } else { 0.25 }))
             .child(
                 h_flex()
-                    .id("pv-tool-group")
-                    .min_h(px(30.))
-                    .px(px(10.))
-                    .mx(px(-10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(row_hover))
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_group.update(cx, |this, cx| {
-                            this.tool_group_open = !this.tool_group_open;
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .with_size(px(12.))
-                            .text_color(theme.muted_foreground)
-                            .rotate(percentage(0.25 * group_progress)),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .child(stacked_tile(IconName::Brain, false))
-                            .child(stacked_tile(IconName::FileText, true))
-                            .child(stacked_tile(IconName::Terminal, true)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .text_color(theme.muted_foreground)
-                            .child("读取了 command_palette.rs · 运行了 2 条命令 · 编辑了 preview_page.rs"),
-                    ),
+                    .relative()
+                    .h_full()
+                    .child(tab_btn(
+                        "pv-pane-files",
+                        "文件",
+                        DemoPaneTab::Files,
+                        IconName::Folder,
+                    ))
+                    .child(tab_btn(
+                        "pv-pane-git",
+                        "Git · 3",
+                        DemoPaneTab::Git,
+                        IconName::GitBranch,
+                    ))
+                    .child(tab_btn(
+                        "pv-pane-prev",
+                        "预览",
+                        DemoPaneTab::Preview,
+                        IconName::Eye,
+                    ))
+                    .child(tab_indicator),
             )
-            .when(group_mounted, |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .h(px(60.0 * group_progress))
-                        .opacity(presence_opacity(group_progress))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .pl(px(5.))
-                                .gap(px(12.))
-                                .items_stretch()
-                        .child(div().w(px(1.5)).flex_shrink_0().bg(theme.border.alpha(0.65)))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .gap(px(2.))
-                                .child(
-                                    h_flex()
-                                        .h(px(28.))
-                                        .gap(px(8.))
-                                        .items_center()
-                                        .child(Icon::new(IconName::FileText).with_size(px(12.)).text_color(theme.muted_foreground))
-                                        .child(div().text_size(px(13.)).text_color(theme.foreground).child("读取 command_palette.rs"))
-                                        .child(div().text_size(px(12.)).text_color(theme.muted_foreground.alpha(0.7)).child("· 0.4s")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .h(px(28.))
-                                        .gap(px(8.))
-                                        .items_center()
-                                        .child(Icon::new(IconName::Terminal).with_size(px(12.)).text_color(theme.muted_foreground))
-                                        .child(div().text_size(px(13.)).text_color(theme.foreground).child("cargo test -p melody-app"))
-                                        .child(div().text_size(px(12.)).text_color(theme.muted_foreground.alpha(0.7)).child("· 0.7s")),
-                                ),
-                        ),)
-                )
-            });
-
-        let is_failed = self.tool_status == DemoToolStatus::Failed;
-        let is_running = self.tool_status == DemoToolStatus::Running;
-        let show_tool_card = tool_mounted || self.tool_open;
-        let tool_shadow = tool_progress * tool_progress * tool_progress;
-        let tool_card = v_flex()
-            .mx(px(-10.))
-            .rounded(px(10.))
-            .when(show_tool_card, |this| {
-                this.border_1()
-                    .border_color(theme.border.alpha(0.65 * tool_progress))
-                    .bg(card_bg.alpha(tool_progress))
-                    .shadow(vec![
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(3.),
-                            px(0.),
-                            gpui::black().alpha((if is_dark { 0.25 } else { 0.06 }) * tool_shadow),
-                        ),
-                        box_shadow(
-                            px(0.),
-                            px(0.),
-                            px(1.),
-                            px(0.),
-                            gpui::black().alpha((if is_dark { 0.18 } else { 0.04 }) * tool_shadow),
-                        ),
-                    ])
-            })
+            .child(div().flex_1())
             .child(
-                h_flex()
-                    .id("pv-tool-toggle")
-                    .w_full()
-                    .min_h(px(30.))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .when(!show_tool_card, |this| this.hover(move |s| s.bg(row_hover)))
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_toggle.update(cx, |this, cx| {
-                            this.tool_open = !this.tool_open;
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .with_size(px(12.))
-                            .text_color(theme.muted_foreground)
-                            .rotate(percentage(0.25 * tool_progress)),
-                    )
-                    .child(
-                        div()
-                            .size(px(18.))
-                            .flex_shrink_0()
-                            .rounded(px(5.))
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(theme.border.alpha(0.6))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(IconName::Pencil)
-                                    .with_size(px(11.))
-                                    .text_color(theme.muted_foreground),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .text_color(theme.foreground)
-                            .child("edit_file · view.rs"),
-                    )
-                    .when(is_failed, |this| {
-                        this.child(
-                            div()
-                                .h(px(18.))
-                                .px(px(6.))
-                                .rounded(px(5.))
-                                .bg(theme.danger.alpha(0.10))
-                                .text_size(px(11.5))
-                                .line_height(px(18.))
-                                .text_color(theme.danger)
-                                .child("失败 · 0.9s"),
-                        )
-                    })
-                    .when(is_running, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.primary)
-                                .child("· 运行中…"),
-                        )
-                    })
-                    .when(!is_failed && !is_running, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.muted_foreground.alpha(0.75))
-                                .child("· 0.4s"),
-                        )
-                    }),
+                Button::new("pv-pane-max")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Maximize2),
             )
-            .when(tool_mounted, |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .h(px(96.0 * tool_progress))
-                        .opacity(presence_opacity(tool_progress))
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .border_t_1()
-                                .border_color(theme.border.alpha(0.5))
-                                .px(px(12.))
-                                .py(px(10.))
-                                .gap(px(6.))
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(px(12.))
-                                .child(
-                                    div()
-                                        .text_color(theme.primary)
-                                        .child("@@ -12311,4 +12311,6 @@"),
-                                )
-                                .child(
-                                    div()
-                                        .rounded(px(3.))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .bg(theme.danger.alpha(0.10))
-                                        .text_color(theme.danger)
-                                        .child("− .bg(theme.muted.alpha(0.18)).border_1()"),
-                                )
-                                .child(
-                                    div()
-                                        .rounded(px(3.))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .bg(theme.success.alpha(0.10))
-                                        .text_color(theme.success)
-                                        .child("+ .when(show_card, |t| t.bg(card_bg).shadow(...))"),
-                                ),
-                        ),
-                )
-            });
+            .child(
+                Button::new("pv-pane-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::X),
+            );
 
-        let controls = h_flex()
-            .gap(px(4.))
-            .child(Self::pill_toggle(
-                "pv-tool-run",
-                "运行中",
-                self.tool_status == DemoToolStatus::Running,
-                |this, _| this.tool_status = DemoToolStatus::Running,
-                cx,
-            ))
-            .child(Self::pill_toggle(
-                "pv-tool-ok",
-                "成功",
-                self.tool_status == DemoToolStatus::Success,
-                |this, _| this.tool_status = DemoToolStatus::Success,
-                cx,
-            ))
-            .child(Self::pill_toggle(
-                "pv-tool-fail",
-                "失败",
-                self.tool_status == DemoToolStatus::Failed,
-                |this, _| this.tool_status = DemoToolStatus::Failed,
-                cx,
-            ));
-
-        Self::section_card(
-            "3. 工具调用组与展开白卡 ToolCallCard",
-            "叠放图标块折叠行 + 展开/收起双向动画（旋转箭头 0°→90° + 描边阴影与内容淡入位移）",
-            controls,
-            v_flex().w_full().gap(px(10.)).child(group).child(tool_card),
-            cx,
-        )
-    }
-
-    fn render_permission_demo(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let is_dark = theme.mode.is_dark();
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
-        let weak_once = cx.entity().downgrade();
-        let weak_always = cx.entity().downgrade();
-        let weak_deny = cx.entity().downgrade();
-        let weak_revoke = cx.entity().downgrade();
-
-        let card_bg: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
-        let solid_bg: Hsla = if is_dark {
-            gpui::rgb(0xededed).into()
-        } else {
-            gpui::rgb(0x171717).into()
-        };
-        let solid_fg: Hsla = if is_dark {
-            gpui::rgb(0x111113).into()
-        } else {
-            gpui::white()
-        };
-
-        let content: AnyElement = match self.permission_decision {
-            Some(decision) => {
-                let (label, color) = match decision {
-                    DemoPermissionDecision::AllowedOnce => ("已允许一次", theme.success),
-                    DemoPermissionDecision::AllowedAlways => ("已始终允许", theme.success),
-                    DemoPermissionDecision::Denied => ("已拒绝", theme.danger),
-                };
-                h_flex()
-                    .w_full()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(theme.border.alpha(0.6))
-                    .bg(theme.muted.alpha(if is_dark { 0.25 } else { 0.32 }))
-                    .px(px(14.))
-                    .py(px(11.))
-                    .gap(px(10.))
-                    .items_center()
-                    .child(
-                        Icon::new(if decision == DemoPermissionDecision::Denied {
-                            IconName::X
-                        } else {
-                            IconName::Check
-                        })
-                        .with_size(px(15.))
-                        .text_color(color),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_color(theme.muted_foreground)
-                                    .child(if self.permission_destructive {
-                                        "git push --force origin main"
-                                    } else {
-                                        "cargo test -p melody-app"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        Button::new("pv-perm-revoke")
-                            .ghost()
-                            .xsmall()
-                            .label("撤销")
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_revoke.update(cx, |this, cx| {
-                                    this.permission_decision = None;
-                                    this.permission_seq = this.permission_seq.wrapping_add(1);
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .into_any_element()
-            }
-            None => v_flex()
-                .w_full()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(theme.border.alpha(0.65))
-                .bg(card_bg)
-                .shadow(vec![
-                    box_shadow(
-                        px(0.),
-                        px(1.),
-                        px(2.),
-                        px(0.),
-                        gpui::black().alpha(if is_dark { 0.35 } else { 0.05 }),
-                    ),
-                    box_shadow(
-                        px(0.),
-                        px(1.),
-                        px(1.),
-                        px(-1.),
-                        gpui::black().alpha(if is_dark { 0.22 } else { 0.08 }),
-                    ),
-                ])
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .px(px(16.))
-                        .pt(px(14.))
-                        .pb(px(12.))
-                        .gap(px(10.))
-                        .items_start()
-                        .child(
-                            div()
-                                .size(px(28.))
-                                .flex_shrink_0()
-                                .rounded(px(7.))
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(theme.border.alpha(0.65))
-                                .shadow(vec![box_shadow(
-                                    px(0.),
-                                    px(1.),
-                                    px(2.),
-                                    px(0.),
-                                    gpui::black().alpha(0.05),
-                                )])
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Bot)
-                                        .with_size(px(16.))
-                                        .text_color(theme.foreground),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    h_flex()
-                                        .gap(px(4.))
-                                        .items_baseline()
-                                        .text_size(px(13.))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .child("OpenCode"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(theme.muted_foreground)
-                                                .child("请求执行"),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .child("终端命令"),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(px(5.))
-                                        .items_center()
-                                        .child(
-                                            Icon::new(IconName::Terminal)
-                                                .with_size(px(12.))
-                                                .text_color(theme.muted_foreground),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_family(theme.mono_font_family.clone())
-                                                .text_size(px(12.))
-                                                .text_color(theme.muted_foreground)
-                                                .child("~/Project/Client/melody-alpha"),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .h(px(18.))
-                                .px(px(6.))
-                                .gap(px(3.))
-                                .items_center()
-                                .rounded(px(4.))
-                                .bg(if self.permission_destructive {
-                                    theme.danger.alpha(0.12)
-                                } else {
-                                    theme.warning.alpha(0.14)
-                                })
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if self.permission_destructive {
-                                    theme.danger
-                                } else {
-                                    theme.warning
-                                })
-                                .child(Icon::new(IconName::TriangleAlert).with_size(px(11.)))
-                                .child(if self.permission_destructive {
-                                    "破坏性"
-                                } else {
-                                    "有风险"
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .border_t_1()
-                        .border_color(theme.border.alpha(0.5))
-                        .px(px(16.))
-                        .py(px(10.))
-                        .child(
-                            div()
-                                .w_full()
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(theme.border.alpha(0.5))
-                                .bg(theme.muted.alpha(if is_dark { 0.35 } else { 0.42 }))
-                                .px(px(12.))
-                                .py(px(9.))
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(px(12.))
-                                .text_color(theme.foreground)
-                                .child(if self.permission_destructive {
-                                    "$ git push --force origin main"
-                                } else {
-                                    "$ cargo test -p melody-app"
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .border_t_1()
-                        .border_color(theme.border.alpha(0.5))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .gap(px(6.))
-                        .items_center()
-                        .justify_end()
-                        .when(self.permission_destructive, |this| {
-                            this.child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.muted_foreground)
-                                    .child("破坏性操作无法始终允许"),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .id("pv-perm-deny")
-                                .h(px(28.))
-                                .px(px(10.))
-                                .gap(px(6.))
-                                .items_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(theme.danger.alpha(0.08)))
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_deny.update(cx, |this, cx| {
-                                        this.permission_decision =
-                                            Some(DemoPermissionDecision::Denied);
-                                        this.permission_seq = this.permission_seq.wrapping_add(1);
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.danger)
-                                        .child("拒绝"),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(theme.muted.alpha(0.28))
-                                        .text_size(px(10.))
-                                        .text_color(theme.muted_foreground)
-                                        .child("Esc"),
-                                ),
-                        )
-                        .when(!self.permission_destructive, |this| {
-                            this.child(
-                                h_flex()
-                                    .id("pv-perm-always")
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .items_center()
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(theme.success.alpha(0.08)))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak_always.update(cx, |this, cx| {
-                                            this.permission_decision =
-                                                Some(DemoPermissionDecision::AllowedAlways);
-                                            this.permission_seq =
-                                                this.permission_seq.wrapping_add(1);
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.success)
-                                            .child("始终允许"),
-                                    ),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .id("pv-perm-once")
-                                .h(px(28.))
-                                .px(px(10.))
-                                .gap(px(6.))
-                                .items_center()
-                                .rounded(px(6.))
-                                .bg(if self.permission_destructive {
-                                    card_bg
-                                } else {
-                                    solid_bg
-                                })
-                                .when(self.permission_destructive, |this| {
-                                    this.border_1().border_color(theme.border.alpha(0.65))
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(if self.permission_destructive {
-                                        theme.danger.alpha(0.08)
-                                    } else {
-                                        solid_bg.opacity(0.88)
-                                    })
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_once.update(cx, |this, cx| {
-                                        this.permission_decision =
-                                            Some(DemoPermissionDecision::AllowedOnce);
-                                        this.permission_seq = this.permission_seq.wrapping_add(1);
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if self.permission_destructive {
-                                            theme.danger
-                                        } else {
-                                            solid_fg
-                                        })
-                                        .child("允许一次"),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(if self.permission_destructive {
-                                            theme.danger.alpha(0.10)
-                                        } else {
-                                            solid_fg.alpha(0.16)
-                                        })
-                                        .text_size(px(10.))
-                                        .text_color(if self.permission_destructive {
-                                            theme.danger
-                                        } else {
-                                            solid_fg.alpha(0.75)
-                                        })
-                                        .child(if self.permission_destructive {
-                                            "⌘↵"
-                                        } else {
-                                            "↵"
-                                        }),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        };
-
-        let animated = if motion_enabled {
-            div()
-                .w_full()
-                .child(content)
-                .with_animation(
-                    transition_id("pv-perm", "", self.permission_seq),
-                    Animation::new(DURATION_STANDARD).with_easing(ease_standard),
-                    |el, d| el.opacity(presence_opacity(d)),
-                )
-                .into_any_element()
-        } else {
-            content
-        };
-
-        let controls = h_flex().gap(px(4.)).child(Self::pill_toggle(
-            "pv-perm-dest",
-            "破坏性模式",
-            self.permission_destructive,
-            |this, _| {
-                this.permission_destructive = !this.permission_destructive;
-                this.permission_decision = None;
-                this.permission_seq = this.permission_seq.wrapping_add(1);
-            },
-            cx,
-        ));
-
-        Self::section_card(
-            "4. 权限审批卡 PermissionRequest",
-            "严格对齐 Kettu permission-request.tsx / requests.css：中性白底、28px 头像方块、顶部右侧风险标签、分隔线、深墨主按钮（破坏性改白底红字）",
-            controls,
-            animated,
-            cx,
-        )
-    }
-
-    fn render_question_demo(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let is_dark = theme.mode.is_dark();
-        let weak_step0 = cx.entity().downgrade();
-        let weak_step1 = cx.entity().downgrade();
-        let weak_next = cx.entity().downgrade();
-        let weak_reset = cx.entity().downgrade();
-        let card_bg = if is_dark {
-            theme.muted.alpha(0.22)
-        } else {
-            theme.background
-        };
-
-        let card: AnyElement = if self.question_submitted {
-            h_flex()
-                .w_full()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(theme.border.alpha(0.55))
-                .bg(theme.muted.alpha(0.25))
-                .px(px(12.))
-                .py(px(9.))
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    Icon::new(IconName::Check)
-                        .with_size(px(14.))
-                        .text_color(theme.success),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(13.))
-                        .text_color(theme.foreground)
-                        .child("已提交 2 个回答 · 方案：对齐 Kettu 默认"),
-                )
-                .child(
-                    Button::new("pv-q-reset")
-                        .ghost()
-                        .xsmall()
-                        .label("重置")
-                        .on_click(move |_, _, cx| {
-                            let _ = weak_reset.update(cx, |this, cx| {
-                                this.question_submitted = false;
-                                this.question_step = 0;
-                                cx.notify();
-                            });
-                        }),
-                )
-                .into_any_element()
-        } else {
-            let options = [
-                "对齐 Kettu 默认（推荐）",
-                "保留当前 Melody 布局",
-                "混合方案",
-            ];
-            let multi_labels = ["工具调用行", "权限审批卡", "排队消息栈"];
-            let mut body = v_flex().w_full().gap(px(6.));
-            if self.question_step == 0 {
-                for (idx, label) in options.iter().enumerate() {
-                    let selected = self.question_choice == Some(idx);
-                    let weak_opt = cx.entity().downgrade();
-                    body = body.child(
+        let git_rows = [
+            (
+                "M",
+                "view.rs",
+                "crates/melody-app/src/shell/workbench",
+                "+128 −42",
+                theme.warning,
+            ),
+            (
+                "A",
+                "preview_page.rs",
+                "crates/melody-app/src/settings",
+                "+640",
+                theme.success,
+            ),
+            (
+                "D",
+                "legacy_chip.rs",
+                "crates/melody-app/src/shell",
+                "−84",
+                theme.danger,
+            ),
+        ];
+        let body: AnyElement = match self.pane_tab {
+            DemoPaneTab::Git => {
+                let mut list = v_flex().w_full().p(px(8.)).gap(px(2.));
+                for (i, (code, name, dir, stat, tone)) in git_rows.iter().enumerate() {
+                    let is_staged = self.staged[i];
+                    let weak_s = cx.entity().downgrade();
+                    list = list.child(
                         h_flex()
-                            .id(SharedString::from(format!("pv-q-opt-{idx}")))
+                            .id(SharedString::from(format!("pv-git-{i}")))
                             .w_full()
-                            .h(px(36.))
-                            .px(px(10.))
+                            .h(px(32.))
+                            .px(px(8.))
                             .gap(px(8.))
                             .items_center()
-                            .rounded(px(8.))
+                            .rounded(px(7.))
                             .cursor_pointer()
-                            .bg(if selected {
-                                theme.primary.alpha(0.08)
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(move |s| s.bg(theme.muted.alpha(0.35)))
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(move |_, _, cx| {
-                                let _ = weak_opt.update(cx, |this, cx| {
-                                    this.question_choice = Some(idx);
-                                    cx.notify();
-                                });
-                            })
-                            .child(
-                                div()
-                                    .size(px(14.))
-                                    .rounded(px(999.))
-                                    .border_1()
-                                    .border_color(if selected {
-                                        theme.primary
-                                    } else {
-                                        theme.border
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(selected, |el| {
-                                        el.child(
-                                            div().size(px(7.)).rounded(px(999.)).bg(theme.primary),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(theme.foreground)
-                                    .child(*label),
-                            ),
-                    );
-                }
-            } else {
-                for (idx, label) in multi_labels.iter().enumerate() {
-                    let checked = self.question_multi[idx];
-                    let weak_m = cx.entity().downgrade();
-                    body = body.child(
-                        h_flex()
-                            .id(SharedString::from(format!("pv-q-multi-{idx}")))
-                            .w_full()
-                            .h(px(34.))
-                            .px(px(10.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.muted.alpha(0.35)))
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_m.update(cx, |this, cx| {
-                                    this.question_multi[idx] = !this.question_multi[idx];
+                                let _ = weak_s.update(cx, |this, cx| {
+                                    this.staged[i] = !this.staged[i];
                                     cx.notify();
                                 });
                             })
@@ -1713,12 +574,12 @@ impl PreviewPage {
                                     .size(px(14.))
                                     .rounded(px(4.))
                                     .border_1()
-                                    .border_color(if checked {
+                                    .border_color(if is_staged {
                                         theme.primary
                                     } else {
                                         theme.border
                                     })
-                                    .bg(if checked {
+                                    .bg(if is_staged {
                                         theme.primary
                                     } else {
                                         gpui::transparent_black()
@@ -1726,7 +587,7 @@ impl PreviewPage {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .when(checked, |el| {
+                                    .when(is_staged, |el| {
                                         el.child(
                                             Icon::new(IconName::Check)
                                                 .with_size(px(10.))
@@ -1736,754 +597,1079 @@ impl PreviewPage {
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .w(px(14.))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(*tone)
+                                    .child(*code),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child(*label),
+                                    .child(*name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted_foreground.alpha(0.75))
+                                    .child(*dir),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(*stat),
                             ),
                     );
                 }
+                list.into_any_element()
             }
-
-            v_flex()
+            DemoPaneTab::Files => v_flex()
                 .w_full()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(theme.border.alpha(0.65))
-                .bg(card_bg)
-                .shadow(vec![box_shadow(
-                    px(0.),
-                    px(2.),
-                    px(8.),
-                    px(0.),
-                    gpui::black().alpha(if is_dark { 0.25 } else { 0.05 }),
-                )])
-                .p(px(14.))
-                .gap(px(10.))
+                .p(px(8.))
+                .gap(px(1.))
                 .child(
                     h_flex()
-                        .gap(px(4.))
-                        .p(px(3.))
-                        .rounded(px(8.))
-                        .bg(theme.muted.alpha(0.35))
+                        .id("pv-tree-folder")
+                        .h(px(28.))
+                        .px(px(6.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.folder_open = !this.folder_open;
+                                cx.notify();
+                            });
+                        })
                         .child(
-                            div()
-                                .id("pv-q-s0")
-                                .h(px(24.))
-                                .px(px(10.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .bg(if self.question_step == 0 {
-                                    theme.background
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if self.question_step == 0 {
-                                    theme.foreground
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_step0.update(cx, |this, cx| {
-                                        this.question_step = 0;
-                                        cx.notify();
-                                    });
-                                })
-                                .child("1. 方案"),
+                            Icon::new(IconName::ChevronRight)
+                                .with_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .rotate(percentage(0.25 * folder_progress)),
+                        )
+                        .child(
+                            Icon::new(IconName::Folder)
+                                .with_size(px(13.))
+                                .text_color(theme.muted_foreground),
                         )
                         .child(
                             div()
-                                .id("pv-q-s1")
-                                .h(px(24.))
-                                .px(px(10.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .bg(if self.question_step == 1 {
-                                    theme.background
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if self.question_step == 1 {
-                                    theme.foreground
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_step1.update(cx, |this, cx| {
-                                        this.question_step = 1;
-                                        cx.notify();
-                                    });
-                                })
-                                .child("2. 范围"),
+                                .text_size(px(12.5))
+                                .text_color(theme.foreground)
+                                .child("workbench"),
                         ),
                 )
+                .when(folder_mounted, |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .h(px(84. * folder_progress))
+                            .opacity(presence_opacity(folder_progress))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .pl(px(22.))
+                                    .gap(px(1.))
+                                    .child(
+                                        h_flex()
+                                            .h(px(27.))
+                                            .px(px(6.))
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .rounded(px(6.))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .child(
+                                                Icon::new(IconName::FileText)
+                                                    .with_size(px(12.5))
+                                                    .text_color(theme.muted_foreground),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.foreground)
+                                                    .child("view.rs"),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .h(px(27.))
+                                            .px(px(6.))
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .rounded(px(6.))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .child(
+                                                Icon::new(IconName::FileText)
+                                                    .with_size(px(12.5))
+                                                    .text_color(theme.muted_foreground),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.foreground)
+                                                    .child("home_composer.rs"),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .h(px(27.))
+                                            .px(px(6.))
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .rounded(px(6.))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .child(
+                                                Icon::new(IconName::FileText)
+                                                    .with_size(px(12.5))
+                                                    .text_color(theme.muted_foreground),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.foreground)
+                                                    .child("workspace_hover.rs"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                })
+                .into_any_element(),
+            DemoPaneTab::Preview => div()
+                .w_full()
+                .p(px(18.))
+                .text_size(px(12.5))
+                .text_color(theme.muted_foreground)
+                .child("Markdown / HTML / 图片预览占位区域")
+                .into_any_element(),
+        };
+
+        let body_animated = if reduce_motion {
+            body
+        } else {
+            div()
+                .w_full()
                 .child(body)
-                .child(
-                    h_flex().w_full().justify_end().gap(px(6.)).child(
-                        Button::new("pv-q-next")
-                            .primary()
-                            .small()
-                            .label(if self.question_step == 0 {
-                                "下一步"
-                            } else {
-                                "提交回答"
-                            })
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_next.update(cx, |this, cx| {
-                                    if this.question_step == 0 {
-                                        this.question_step = 1;
-                                    } else {
-                                        this.question_submitted = true;
-                                    }
-                                    cx.notify();
-                                });
-                            }),
-                    ),
+                .with_animation(
+                    transition_id("pv-pane-body", "", pane_tab_seq),
+                    Animation::new(DURATION_STANDARD).with_easing(ease_standard),
+                    move |this, delta| {
+                        this.opacity(0.25 + 0.75 * delta)
+                            .relative()
+                            .left(px(12.0 * pane_tab_dir * (1.0 - delta)))
+                    },
                 )
                 .into_any_element()
         };
-
-        Self::section_card(
-            "5. 结构化提问卡 QuestionCard",
-            "顶部步骤分段切换 + 单选 / 多选行，提交后收起为单行摘要",
-            div(),
-            card,
-            cx,
-        )
-    }
-
-    fn render_plan_and_subagent_demo(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let is_dark = theme.mode.is_dark();
-        let weak_plan = cx.entity().downgrade();
-        let weak_sub = cx.entity().downgrade();
-        let surface = if is_dark {
-            theme.muted.alpha(0.22)
-        } else {
-            theme.background
-        };
-
-        let plan = v_flex()
+        let sheet = v_flex()
             .w_full()
             .rounded(px(10.))
             .border_1()
             .border_color(theme.border.alpha(0.6))
-            .bg(surface)
-            .px(px(12.))
-            .py(px(7.))
-            .gap(px(6.))
-            .child(
-                h_flex()
-                    .id("pv-plan-head")
-                    .w_full()
-                    .gap(px(6.))
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_plan.update(cx, |this, cx| {
-                            this.plan_open = !this.plan_open;
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        Icon::new(IconName::Check)
-                            .size_3()
-                            .text_color(theme.primary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child("任务计划"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme.muted_foreground)
-                            .child("1/3"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Icon::new(if self.plan_open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .with_size(px(12.))
-                        .text_color(theme.muted_foreground),
-                    ),
-            )
-            .when(self.plan_open, |this| {
-                this.child(
-                    v_flex()
-                        .gap(px(4.))
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(
-                                    Icon::new(IconName::Check)
-                                        .size_2()
-                                        .text_color(theme.success),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .line_through()
-                                        .text_color(theme.muted_foreground.alpha(0.7))
-                                        .child("读取 Kettu 参考实现 CSS"),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(div().size(px(6.)).rounded_full().bg(theme.primary))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(theme.foreground)
-                                        .child("搭建临时组件预览页"),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(theme.muted_foreground.alpha(0.6)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(theme.muted_foreground)
-                                        .child("逐项核对像素与动效"),
-                                ),
-                        ),
-                )
-            });
-
-        let subagent = v_flex()
-            .w_full()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(theme.border.alpha(0.6))
-            .bg(surface)
-            .px(px(12.))
-            .py(px(7.))
-            .gap(px(6.))
-            .child(
-                h_flex()
-                    .id("pv-sub-head")
-                    .w_full()
-                    .gap(px(6.))
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_sub.update(cx, |this, cx| {
-                            this.subagent_open = !this.subagent_open;
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        Icon::new(IconName::Split)
-                            .size_3()
-                            .text_color(theme.primary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("子智能体"),
-                    )
-                    .child(
-                        div()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(theme.primary.alpha(0.12))
-                            .text_size(px(11.))
-                            .text_color(theme.primary)
-                            .child("1 运行中 / 2"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Icon::new(if self.subagent_open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .with_size(px(12.))
-                        .text_color(theme.muted_foreground),
-                    ),
-            )
-            .when(self.subagent_open, |this| {
-                this.child(
-                    v_flex()
-                        .gap(px(4.))
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(div().size(px(6.)).rounded_full().bg(theme.primary))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(12.5))
-                                        .text_color(theme.foreground)
-                                        .child("UI 对齐核查 · 正在读取 requests.css"),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(div().size(px(6.)).rounded_full().bg(theme.success))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(12.5))
-                                        .text_color(theme.muted_foreground)
-                                        .child("单测校验 · 13 passed"),
-                                ),
-                        ),
-                )
-            });
+            .overflow_hidden()
+            .child(header)
+            .child(body_animated);
 
         Self::section_card(
-            "6. 任务计划与子智能体栏",
-            "统一 10px 圆角与主色进度圆点（不再使用半透明 accent）",
+            "2. 上下文面板 Tab 栏、Git 变更与文件树",
+            "切到「文件」可体验高度裁切折叠动画；Git 行点击切换暂存态",
             div(),
-            v_flex().w_full().gap(px(10.)).child(plan).child(subagent),
+            sheet,
             cx,
         )
     }
 
-    fn render_queue_and_jump_demo(
+    /// 3. 会话内搜索条 FindBar & 全局通知 Toaster
+    fn render_find_and_toast_demo(
         &mut self,
         now: Instant,
         reduce_motion: bool,
         window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.jump_presence
-            .set_open(self.jump_visible, now, reduce_motion);
-        if self.jump_presence.is_running(now) {
+        self.toast_presence
+            .set_open(self.toast_visible, now, reduce_motion);
+        if self.toast_presence.is_running(now) {
             window.request_animation_frame();
         }
-        let jump_mounted = self.jump_presence.is_mounted(now);
-        let jump_progress = self.jump_presence.progress(now);
+        let toast_mounted = self.toast_presence.is_mounted(now);
+        let toast_progress = self.toast_presence.progress(now);
 
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
-        let weak_q = cx.entity().downgrade();
-        let queue_bg = if is_dark {
-            theme.muted.alpha(0.32)
-        } else {
-            theme.muted.alpha(0.45)
-        };
-        let messages = [
-            "1. 检查暗色模式对比度",
-            "2. 对齐工具卡折叠动画",
-            "3. 运行 CI 检查清单",
-        ];
+        let weak_prev = cx.entity().downgrade();
+        let weak_next = cx.entity().downgrade();
+        let weak_case = cx.entity().downgrade();
+        let weak_regex = cx.entity().downgrade();
+        let weak_close_toast = cx.entity().downgrade();
 
-        let mut stack = v_flex().w_full().items_center().gap(px(4.));
-        if self.queue_count > 0 {
-            let shown = self.queue_count.min(3);
-            let mut inner = v_flex()
-                .id("pv-queue-stack")
-                .w_full()
-                .px(px(14.))
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    let _ = weak_q.update(cx, |this, cx| {
-                        this.queue_open = !this.queue_open;
-                        cx.notify();
-                    });
-                });
-            if self.queue_open {
-                for (i, msg) in messages.iter().take(shown).enumerate() {
-                    inner = inner.child(
-                        h_flex()
-                            .w_full()
-                            .h(px(34.))
-                            .px(px(12.))
-                            .mb(px(4.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(theme.border.alpha(0.6))
-                            .bg(theme.background)
-                            .shadow(vec![box_shadow(
-                                px(0.),
-                                px(2.),
-                                px(6.),
-                                px(0.),
-                                gpui::black().alpha(if is_dark { 0.25 } else { 0.05 }),
-                            )])
-                            .child(
-                                div()
-                                    .size(px(18.))
-                                    .rounded(px(5.))
-                                    .bg(queue_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{}", i + 1)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(12.5))
-                                    .text_color(theme.foreground)
-                                    .child(*msg),
-                            ),
-                    );
-                }
-            } else {
-                inner = inner.child(
-                    h_flex()
-                        .w_full()
-                        .h(px(34.))
-                        .px(px(12.))
-                        .gap(px(8.))
-                        .items_center()
-                        .rounded_t(px(14.))
-                        .border_t_1()
-                        .border_l_1()
-                        .border_r_1()
-                        .border_color(theme.border.alpha(0.6))
-                        .bg(queue_bg)
-                        .child(
-                            div()
-                                .size(px(18.))
-                                .rounded(px(5.))
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.border.alpha(0.65))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{}", self.queue_count)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(12.5))
-                                .text_color(theme.foreground)
-                                .child(messages[0]),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(theme.muted_foreground)
-                                .child("点击展开"),
-                        ),
-                );
-            }
-            stack = stack.child(inner);
-        }
-
-        let jump_opacity = presence_opacity(jump_progress);
-        let jump_btn = jump_mounted.then(|| {
-            let shadow_alpha = jump_opacity * jump_opacity * jump_opacity;
+        let toggle_chip = |id: &'static str, label: &'static str, on: bool| {
             div()
-                .h(px(34.))
-                .when(self.jump_unseen, |el| el.px(px(12.)))
-                .when(!self.jump_unseen, |el| el.w(px(34.)))
-                .rounded(px(999.))
-                .border_1()
-                .border_color(theme.border.alpha(0.65))
-                .bg(theme.background.alpha(0.96))
-                .shadow(vec![box_shadow(
-                    px(0.),
-                    px(4.),
-                    px(12.),
-                    px(0.),
-                    gpui::black().alpha(0.10 * shadow_alpha),
-                )])
-                .opacity(jump_opacity)
-                .relative()
-                .top(presence_offset(jump_progress))
+                .id(id)
+                .h(px(22.))
+                .px(px(6.))
+                .rounded(px(5.))
                 .flex()
                 .items_center()
-                .justify_center()
-                .gap(px(6.))
+                .cursor_pointer()
+                .bg(if on {
+                    theme.primary.alpha(0.14)
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_size(px(11.5))
+                .font_family(theme.mono_font_family.clone())
+                .text_color(if on {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                })
+                .child(label)
+        };
+
+        let find_bar = h_flex()
+            .w_full()
+            .max_w(px(420.))
+            .h(px(36.))
+            .px(px(10.))
+            .gap(px(6.))
+            .items_center()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme.border.alpha(0.65))
+            .bg(if is_dark {
+                gpui::rgb(0x1c1c1f).into()
+            } else {
+                theme.background
+            })
+            .shadow(vec![box_shadow(
+                px(0.),
+                px(4.),
+                px(14.),
+                px(0.),
+                gpui::black().alpha(if is_dark { 0.35 } else { 0.08 }),
+            )])
+            .child(
+                Icon::new(IconName::Search)
+                    .with_size(px(13.))
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .text_color(theme.foreground)
+                    .child("ToolCallCard"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{} / 5", self.find_index)),
+            )
+            .child(
+                toggle_chip("pv-find-case", "Aa", self.find_case).on_click(move |_, _, cx| {
+                    let _ = weak_case.update(cx, |this, cx| {
+                        this.find_case = !this.find_case;
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(
+                toggle_chip("pv-find-regex", ".*", self.find_regex).on_click(move |_, _, cx| {
+                    let _ = weak_regex.update(cx, |this, cx| {
+                        this.find_regex = !this.find_regex;
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(div().w(px(1.)).h(px(14.)).bg(theme.border.alpha(0.55)))
+            .child(
+                Button::new("pv-find-prev")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronUp)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_prev.update(cx, |this, cx| {
+                            this.find_index = if this.find_index <= 1 {
+                                5
+                            } else {
+                                this.find_index - 1
+                            };
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                Button::new("pv-find-next")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronDown)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_next.update(cx, |this, cx| {
+                            this.find_index = if this.find_index >= 5 {
+                                1
+                            } else {
+                                this.find_index + 1
+                            };
+                            cx.notify();
+                        });
+                    }),
+            );
+
+        let (t_icon, t_color, t_title, t_desc) = match self.toast_kind {
+            DemoToastKind::Success => (
+                IconName::CircleCheck,
+                theme.success,
+                "已保存配置",
+                "工作台偏好已同步写入本地 config.json",
+            ),
+            DemoToastKind::Warning => (
+                IconName::TriangleAlert,
+                theme.warning,
+                "检测到未提交改动",
+                "切换分支前建议先提交当前更改",
+            ),
+            DemoToastKind::Error => (
+                IconName::CircleX,
+                theme.danger,
+                "复制失败",
+                "剪贴板回读不一致，请重试",
+            ),
+        };
+
+        let toast_el = toast_mounted.then(|| {
+            let op = presence_opacity(toast_progress);
+            let sh = op * op * op;
+            h_flex()
+                .w(px(360.))
+                .px(px(12.))
+                .py(px(10.))
+                .gap(px(10.))
+                .items_start()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme.border.alpha(0.65))
+                .bg(if is_dark {
+                    gpui::rgb(0x1c1c1f).into()
+                } else {
+                    theme.background
+                })
+                .shadow(vec![
+                    box_shadow(
+                        px(0.),
+                        px(6.),
+                        px(18.),
+                        px(0.),
+                        gpui::black().alpha(0.10 * sh),
+                    ),
+                    box_shadow(
+                        px(0.),
+                        px(1.),
+                        px(3.),
+                        px(0.),
+                        gpui::black().alpha(0.06 * sh),
+                    ),
+                ])
+                .opacity(op)
+                .relative()
+                .top(presence_offset(toast_progress))
                 .child(
-                    Icon::new(IconName::ArrowDown)
-                        .with_size(px(15.))
-                        .text_color(if self.jump_unseen {
-                            theme.primary
-                        } else {
-                            theme.foreground
-                        }),
+                    Icon::new(t_icon)
+                        .with_size(px(16.))
+                        .text_color(t_color)
+                        .flex_shrink_0(),
                 )
-                .when(self.jump_unseen, |el| {
-                    el.child(div().size(px(6.)).rounded_full().bg(theme.primary))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(t_title),
+                        )
                         .child(
                             div()
                                 .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.primary)
-                                .child("新消息"),
-                        )
-                })
+                                .text_color(theme.muted_foreground)
+                                .child(t_desc),
+                        ),
+                )
+                .child(
+                    Button::new("pv-toast-undo")
+                        .ghost()
+                        .xsmall()
+                        .label("撤销")
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_close_toast.update(cx, |this, cx| {
+                                this.toast_visible = false;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .with_animation(
+                    transition_id("pv-toast-swap", "", self.toast_seq),
+                    Animation::new(DURATION_STANDARD).with_easing(ease_standard),
+                    move |el, d| el.opacity(op * (0.4 + 0.6 * d)),
+                )
         });
-
-        let composer_mock = self.render_composer_mock(cx);
 
         let controls = h_flex()
             .gap(px(4.))
             .child(Self::pill_toggle(
-                "pv-q-fan",
-                if self.queue_open {
-                    "收起队列"
-                } else {
-                    "扇出队列"
+                "pv-t-ok",
+                "成功",
+                self.toast_visible && self.toast_kind == DemoToastKind::Success,
+                |this, _| {
+                    this.toast_kind = DemoToastKind::Success;
+                    this.toast_visible = true;
+                    this.toast_seq = this.toast_seq.wrapping_add(1);
                 },
-                self.queue_open,
-                |this, _| this.queue_open = !this.queue_open,
                 cx,
             ))
             .child(Self::pill_toggle(
-                "pv-jump-vis",
-                "跳到最新",
-                self.jump_visible,
-                |this, _| this.jump_visible = !this.jump_visible,
+                "pv-t-warn",
+                "警告",
+                self.toast_visible && self.toast_kind == DemoToastKind::Warning,
+                |this, _| {
+                    this.toast_kind = DemoToastKind::Warning;
+                    this.toast_visible = true;
+                    this.toast_seq = this.toast_seq.wrapping_add(1);
+                },
                 cx,
             ))
             .child(Self::pill_toggle(
-                "pv-jump-new",
-                "未读圆点",
-                self.jump_unseen,
-                |this, _| this.jump_unseen = !this.jump_unseen,
+                "pv-t-err",
+                "错误",
+                self.toast_visible && self.toast_kind == DemoToastKind::Error,
+                |this, _| {
+                    this.toast_kind = DemoToastKind::Error;
+                    this.toast_visible = true;
+                    this.toast_seq = this.toast_seq.wrapping_add(1);
+                },
                 cx,
             ));
 
         Self::section_card(
-            "7. 排队消息栈、跳到最新浮钮与底栏输入卡",
-            "队列叠在输入框上沿，点击可展开；浮钮带 PresenceTransition 淡入上浮",
+            "3. 会话搜索条 FindBar 与通知 Toaster",
+            "搜索条支持前后跳转与正则/大小写开关；Toast 切换带淡入位移反馈",
             controls,
             v_flex()
                 .w_full()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(44.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .children(jump_btn),
-                )
-                .child(v_flex().w_full().child(stack).child(composer_mock)),
+                .gap(px(14.))
+                .child(find_bar)
+                .child(div().w_full().min_h(px(62.)).children(toast_el)),
             cx,
         )
     }
 
-    fn render_composer_mock(&self, cx: &Context<Self>) -> AnyElement {
+    /// 4. 工作流精工蓝图节点（Kettu `workflow-start.css`：P1 双段卡 + H1 人工拍板虚线框）
+    fn render_workflow_demo(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
-        let weak_mode = cx.entity().downgrade();
-        let weak_state = cx.entity().downgrade();
-
-        let (send_bg, send_fg) = match self.composer_state {
-            DemoComposerState::Empty => (theme.muted.alpha(0.85), theme.muted_foreground),
-            DemoComposerState::Ready => (theme.primary, theme.primary_foreground),
-            DemoComposerState::Running => (theme.foreground, theme.background),
-        };
-        let mode_bg = if self.composer_full_access {
-            theme.danger.alpha(0.13)
+        let card_bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
         } else {
-            theme.muted.alpha(0.35)
-        };
-        let mode_fg = if self.composer_full_access {
-            theme.danger
-        } else {
-            theme.muted_foreground
+            theme.background
         };
 
-        v_flex()
+        let step_card = |idx: usize,
+                         num: &'static str,
+                         title: &'static str,
+                         spec: &'static str,
+                         human: bool| {
+            let selected = self.wf_selected == idx;
+            let weak_s = cx.entity().downgrade();
+            v_flex()
+                .id(SharedString::from(format!("pv-wf-{idx}")))
+                .w(px(196.))
+                .rounded(px(12.))
+                .overflow_hidden()
+                .cursor_pointer()
+                .bg(card_bg)
+                .border_1()
+                .when(human, |el| el.border_dashed())
+                .border_color(if selected {
+                    theme.primary
+                } else if human {
+                    theme.foreground.alpha(0.28)
+                } else {
+                    theme.border.alpha(0.65)
+                })
+                .shadow(vec![box_shadow(
+                    px(0.),
+                    px(if selected { 4. } else { 1. }),
+                    px(if selected { 12. } else { 3. }),
+                    px(0.),
+                    if selected {
+                        theme.primary.alpha(0.18)
+                    } else {
+                        gpui::black().alpha(if is_dark { 0.3 } else { 0.06 })
+                    },
+                )])
+                .on_click(move |_, _, cx| {
+                    let _ = weak_s.update(cx, |this, cx| {
+                        this.wf_selected = idx;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    h_flex()
+                        .h(px(38.))
+                        .px(px(10.))
+                        .gap(px(7.))
+                        .items_center()
+                        .child(
+                            div()
+                                .size(px(19.))
+                                .flex_shrink_0()
+                                .rounded(px(999.))
+                                .bg(if human {
+                                    theme.foreground
+                                } else {
+                                    theme.muted.alpha(0.45)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if human {
+                                    theme.background
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(num),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .when(human, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(999.))
+                                    .bg(theme.foreground.alpha(0.07))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child("拍板"),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .items_center()
+                        .border_t_1()
+                        .when(human, |el| el.border_dashed())
+                        .border_color(theme.border.alpha(0.55))
+                        .bg(if human {
+                            gpui::transparent_black()
+                        } else {
+                            theme.muted.alpha(if is_dark { 0.25 } else { 0.22 })
+                        })
+                        .text_size(px(11.5))
+                        .text_color(theme.muted_foreground)
+                        .child(spec),
+                )
+        };
+
+        let arrow = || {
+            Icon::new(IconName::ArrowRight)
+                .with_size(px(14.))
+                .text_color(theme.muted_foreground.alpha(0.6))
+                .flex_shrink_0()
+        };
+
+        let canvas = h_flex()
             .w_full()
-            .gap(px(8.))
-            .child(
-                v_flex()
-                    .w_full()
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(if is_dark {
-                        theme.border.alpha(0.65)
-                    } else {
-                        gpui::black().alpha(0.08)
+            .p(px(18.))
+            .gap(px(10.))
+            .items_center()
+            .justify_center()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border.alpha(0.55))
+            .bg(theme.muted.alpha(if is_dark { 0.16 } else { 0.20 }))
+            .child(step_card(0, "1", "调研需求", "OpenCode · Flash", false))
+            .child(arrow())
+            .child(step_card(1, "2", "人工确认方案", "等待审批后继续", true))
+            .child(arrow())
+            .child(step_card(
+                2,
+                "3",
+                "实现与单测",
+                "Claude Code · Sonnet",
+                false,
+            ));
+
+        Self::section_card(
+            "4. 工作流蓝图节点 WorkflowNode（点击切换选中）",
+            "对齐 workflow-start.css：双段执行卡（标题 + 浅灰规格槽）与 H1 虚线人工拍板节点",
+            div(),
+            canvas,
+            cx,
+        )
+    }
+
+    /// 5. 会话大纲轨 Outline（Kettu 鱼眼跟随鼠标）& 命令面板 CommandMenu（Scope 滑动 + 列表高度伸缩 + 药丸滑行）
+    fn render_outline_and_command_demo(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let rail_open = self.outline_hovered.is_some();
+        self.outline_hover_progress
+            .retarget(if rail_open { 1.0 } else { 0.0 }, now, reduce_motion);
+        if self.outline_hover_progress.is_running(now) {
+            window.request_animation_frame();
+        }
+        let hover_t = self.outline_hover_progress.value_at(now);
+        let dash_pitch = outline::rail_dash_pitch(hover_t);
+
+        let scope_idx = |s: DemoCmdScope| match s {
+            DemoCmdScope::All => 0usize,
+            DemoCmdScope::Sessions => 1,
+            DemoCmdScope::Settings => 2,
+        };
+        let active_scope_idx = scope_idx(self.cmd_scope);
+        self.cmd_scope_indicator
+            .retarget(active_scope_idx as f32, now, reduce_motion);
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let weak_out_toggle = cx.entity().downgrade();
+        let weak_rail = cx.entity().downgrade();
+        let hover_bg = theme.muted.alpha(if is_dark { 0.36 } else { 0.42 });
+
+        let items = [
+            "请你了解这个项目",
+            "对齐模型选择器与权限胶囊",
+            "搭建组件预览页",
+            "逐项对齐会话页与动效",
+        ];
+        let mut rail = v_flex()
+            .id("pv-outline-rail")
+            .py(px(6.))
+            .w(px(28.))
+            .items_start()
+            .on_hover(move |hovered, _, cx| {
+                if !*hovered {
+                    let _ = weak_rail.update(cx, |this, cx| {
+                        if this.outline_hovered.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        let mut pop = v_flex()
+            .flex_1()
+            .p(px(5.))
+            .gap(px(2.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border.alpha(0.65))
+            .bg(if is_dark {
+                gpui::rgb(0x1c1c1f).into()
+            } else {
+                theme.background
+            })
+            .shadow(vec![
+                box_shadow(px(0.), px(8.), px(24.), px(0.), gpui::black().alpha(0.12)),
+                box_shadow(px(0.), px(2.), px(6.), px(0.), gpui::black().alpha(0.05)),
+            ]);
+        for (i, text) in items.iter().enumerate() {
+            let active = self.outline_active == i;
+            let distance = self.outline_hovered.map(|h| h.abs_diff(i));
+            let target_len = outline::rail_dash_length(rail_open, distance, active);
+            let rest_len = outline::rail_dash_length(false, None, active);
+            let dash_w = rest_len + (target_len - rest_len) * hover_t;
+            let pointed = distance == Some(0);
+            let near = distance.is_some_and(|d| d <= 2);
+            let weak_i = cx.entity().downgrade();
+            let weak_h = cx.entity().downgrade();
+            let weak_p = cx.entity().downgrade();
+            rail = rail.child(
+                div()
+                    .id(SharedString::from(format!("pv-tick-{i}")))
+                    .w(px(26.))
+                    .h(px(dash_pitch))
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .cursor_pointer()
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = weak_h.update(cx, |this, cx| {
+                            if *hovered {
+                                if this.outline_hovered != Some(i) {
+                                    this.outline_hovered = Some(i);
+                                    cx.notify();
+                                }
+                            } else if this.outline_hovered == Some(i) {
+                                this.outline_hovered = None;
+                                cx.notify();
+                            }
+                        });
                     })
-                    .bg(if is_dark {
-                        theme.muted.alpha(0.32)
-                    } else {
-                        theme.background
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_i.update(cx, |this, cx| {
+                            this.outline_active = i;
+                            cx.notify();
+                        });
                     })
-                    .shadow(vec![
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(2.),
-                            px(0.),
-                            gpui::black().alpha(if is_dark { 0.32 } else { 0.05 }),
-                        ),
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(1.),
-                            px(-1.),
-                            gpui::black().alpha(if is_dark { 0.20 } else { 0.08 }),
-                        ),
-                    ])
-                    .px(px(14.))
-                    .py(px(10.))
-                    .gap(px(10.))
                     .child(
                         div()
-                            .h(px(36.))
-                            .text_size(px(14.))
-                            .text_color(theme.muted_foreground.alpha(0.7))
-                            .child(match self.composer_state {
-                                DemoComposerState::Empty => "给 Agent 一条指令，Enter 发送…",
-                                DemoComposerState::Ready => "继续对齐权限审批卡和工具调用组",
-                                DemoComposerState::Running => "正在执行中，点击右侧墨色按钮停止…",
+                            .w(px(dash_w))
+                            .h(px(if active || pointed { 2.5 } else { 2. }))
+                            .rounded(px(2.))
+                            .bg(if pointed {
+                                theme.foreground
+                            } else if active {
+                                theme.primary
+                            } else if near {
+                                theme.muted_foreground
+                            } else {
+                                theme.border.alpha(0.85)
                             }),
+                    ),
+            );
+            pop = pop.child(
+                div()
+                    .id(SharedString::from(format!("pv-out-{i}")))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(if active || pointed {
+                        theme.primary.alpha(if active { 0.12 } else { 0.08 })
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(move |s| {
+                        s.bg(if active {
+                            theme.primary.alpha(0.16)
+                        } else {
+                            hover_bg
+                        })
+                    })
+                    .text_size(px(12.5))
+                    .text_color(if active || pointed {
+                        theme.primary
+                    } else {
+                        theme.foreground
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_p.update(cx, |this, cx| {
+                            this.outline_active = i;
+                            cx.notify();
+                        });
+                    })
+                    .child(*text),
+            );
+        }
+
+        const SCOPE_W: f32 = 48.0;
+        let scope_pos = self.cmd_scope_indicator.value_at(now);
+        let scope_tab = |id: &'static str, label: &'static str, scope: DemoCmdScope| {
+            let active = self.cmd_scope == scope;
+            let weak_c = cx.entity().downgrade();
+            div()
+                .id(id)
+                .w(px(SCOPE_W))
+                .h(px(26.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(12.))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .hover(move |s| s.text_color(theme.foreground))
+                .on_click(move |_, _, cx| {
+                    let _ = weak_c.update(cx, |this, cx| {
+                        if this.cmd_scope != scope {
+                            this.cmd_scope = scope;
+                            this.cmd_selected = 0;
+                            this.cmd_scope_seq = this.cmd_scope_seq.wrapping_add(1);
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(label)
+        };
+
+        let all_cmds: &[(IconName, &str, &str, &str, DemoCmdScope)] = &[
+            (
+                IconName::MessageCircle,
+                "新建会话",
+                "melody-alpha",
+                "⌘N",
+                DemoCmdScope::Sessions,
+            ),
+            (
+                IconName::Search,
+                "搜索消息",
+                "跨全部项目",
+                "⌘⇧F",
+                DemoCmdScope::Sessions,
+            ),
+            (
+                IconName::Settings,
+                "设置：组件预览",
+                "当前页面",
+                "",
+                DemoCmdScope::Settings,
+            ),
+            (
+                IconName::Terminal,
+                "切换终端抽屉",
+                "工作台",
+                "⌘J",
+                DemoCmdScope::Settings,
+            ),
+        ];
+        let filtered: Vec<_> = all_cmds
+            .iter()
+            .filter(|(_, _, _, _, s)| self.cmd_scope == DemoCmdScope::All || *s == self.cmd_scope)
+            .collect();
+        const CMD_ROW_H: f32 = 34.0;
+        const CMD_ROW_GAP: f32 = 1.0;
+        const CMD_PAD: f32 = 6.0;
+        let target_list_h = filtered.len() as f32 * CMD_ROW_H
+            + filtered.len().saturating_sub(1) as f32 * CMD_ROW_GAP
+            + CMD_PAD * 2.0;
+        let target_pill_y = self.cmd_selected as f32 * (CMD_ROW_H + CMD_ROW_GAP);
+        self.cmd_list_height
+            .retarget(target_list_h, now, reduce_motion);
+        self.cmd_pill_y.retarget(target_pill_y, now, reduce_motion);
+        if self.cmd_scope_indicator.is_running(now)
+            || self.cmd_list_height.is_running(now)
+            || self.cmd_pill_y.is_running(now)
+        {
+            window.request_animation_frame();
+        }
+        let anim_list_h = self.cmd_list_height.value_at(now);
+        let anim_pill_y = self.cmd_pill_y.value_at(now);
+
+        let mut cmd_rows = v_flex().relative().w_full().gap(px(CMD_ROW_GAP)).child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(anim_pill_y))
+                .h(px(CMD_ROW_H))
+                .rounded(px(7.))
+                .bg(hover_bg),
+        );
+        for (idx, (icon, title, sub, sc, _)) in filtered.iter().enumerate() {
+            let weak_row = cx.entity().downgrade();
+            cmd_rows = cmd_rows.child(
+                h_flex()
+                    .id(SharedString::from(format!("pv-cmd-{idx}")))
+                    .w_full()
+                    .h(px(CMD_ROW_H))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg.alpha(0.45)))
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_row.update(cx, |this, cx| {
+                            this.cmd_selected = idx;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        Icon::new(*icon)
+                            .with_size(px(14.))
+                            .text_color(theme.muted_foreground),
                     )
                     .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("pv-cmp-plus")
-                                    .ghost()
-                                    .xsmall()
-                                    .rounded(px(999.))
-                                    .icon(IconName::Plus),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("pv-cmp-mode")
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .gap(px(5.))
-                                    .items_center()
-                                    .rounded(px(999.))
-                                    .bg(mode_bg)
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak_mode.update(cx, |this, cx| {
-                                            this.composer_full_access = !this.composer_full_access;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(if self.composer_full_access {
-                                            IconName::TriangleAlert
-                                        } else {
-                                            IconName::Pencil
-                                        })
-                                        .with_size(px(13.))
-                                        .text_color(mode_fg),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(mode_fg)
-                                            .child(if self.composer_full_access {
-                                                "完全访问"
-                                            } else {
-                                                "Build"
-                                            }),
-                                    ),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                h_flex()
-                                    .gap(px(4.))
-                                    .items_center()
-                                    .text_size(px(12.5))
-                                    .child(div().text_color(theme.muted_foreground).child("magpie"))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.primary)
-                                            .child("DeepSeek V4.1 Flash"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme.muted_foreground.alpha(0.75))
-                                            .child("· OpenCode Go High"),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::ChevronDown)
-                                            .with_size(px(12.))
-                                            .text_color(theme.muted_foreground),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("pv-cmp-send")
-                                    .size(px(30.))
-                                    .rounded(px(999.))
-                                    .bg(send_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak_state.update(cx, |this, cx| {
-                                            this.composer_state = match this.composer_state {
-                                                DemoComposerState::Empty => {
-                                                    DemoComposerState::Ready
-                                                }
-                                                DemoComposerState::Ready => {
-                                                    DemoComposerState::Running
-                                                }
-                                                DemoComposerState::Running => {
-                                                    DemoComposerState::Empty
-                                                }
-                                            };
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(
-                                            if self.composer_state == DemoComposerState::Running {
-                                                IconName::Square
-                                            } else {
-                                                IconName::ArrowUp
-                                            },
-                                        )
-                                        .with_size(px(12.))
-                                        .text_color(send_fg),
-                                    ),
-                            ),
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme.foreground)
+                            .child(*title),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(theme.muted_foreground.alpha(0.75))
+                            .child(*sub),
+                    )
+                    .when(!sc.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(theme.muted.alpha(0.35))
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground)
+                                .child(*sc),
+                        )
+                    }),
+            );
+        }
+        let cmd_rows_el = if reduce_motion {
+            cmd_rows.into_any_element()
+        } else {
+            cmd_rows
+                .with_animation(
+                    transition_id("pv-cmd-scope-rows", "", self.cmd_scope_seq),
+                    Animation::new(std::time::Duration::from_millis(140))
+                        .with_easing(ease_standard),
+                    |this, delta| this.opacity(0.3 + 0.7 * delta),
+                )
+                .into_any_element()
+        };
+        let cmd_list = div()
+            .w_full()
+            .h(px(anim_list_h))
+            .overflow_hidden()
+            .p(px(CMD_PAD))
+            .child(cmd_rows_el);
+
+        let cmd_card = v_flex()
+            .w_full()
+            .max_w(px(540.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(theme.border.alpha(0.65))
+            .bg(if is_dark {
+                gpui::rgb(0x1c1c1f).into()
+            } else {
+                theme.background
+            })
+            .shadow(vec![
+                box_shadow(
+                    px(0.),
+                    px(18.),
+                    px(48.),
+                    px(0.),
+                    gpui::black().alpha(if is_dark { 0.42 } else { 0.16 }),
+                ),
+                box_shadow(
+                    px(0.),
+                    px(3.),
+                    px(10.),
+                    px(0.),
+                    gpui::black().alpha(if is_dark { 0.2 } else { 0.06 }),
+                ),
+            ])
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .px(px(12.))
+                    .gap(px(8.))
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border.alpha(0.5))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .with_size(px(14.))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.5))
+                            .text_color(theme.muted_foreground)
+                            .child("输入命令、会话或设置…"),
                     ),
             )
-            .into_any_element()
+            .child(
+                h_flex()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(theme.border.alpha(0.45))
+                    .child(
+                        h_flex()
+                            .relative()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(scope_pos * SCOPE_W))
+                                    .top_0()
+                                    .w(px(SCOPE_W))
+                                    .h(px(26.))
+                                    .rounded(px(6.))
+                                    .bg(theme.muted.alpha(0.55)),
+                            )
+                            .child(scope_tab("pv-cs-all", "全部", DemoCmdScope::All))
+                            .child(scope_tab("pv-cs-ses", "会话", DemoCmdScope::Sessions))
+                            .child(scope_tab("pv-cs-set", "设置", DemoCmdScope::Settings)),
+                    ),
+            )
+            .child(cmd_list);
+
+        let controls = h_flex().gap(px(4.)).child(Self::pill_toggle(
+            "pv-out-toggle",
+            if self.outline_open {
+                "收起大纲"
+            } else {
+                "展开大纲"
+            },
+            self.outline_open,
+            |this, _| this.outline_open = !this.outline_open,
+            cx,
+        ));
+        let _ = weak_out_toggle;
+
+        Self::section_card(
+            "5. 会话大纲轨 Outline 与命令面板 CommandMenu",
+            "左侧窄轨刻线（当前主色 16px）+ 展开浮层（primary 12% 淡底）+ 540px 命令面板",
+            controls,
+            v_flex()
+                .w_full()
+                .gap(px(14.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(10.))
+                        .items_start()
+                        .child(rail)
+                        .when(self.outline_open, |el| el.child(pop)),
+                )
+                .child(cmd_card),
+            cx,
+        )
     }
 }
 
@@ -2509,14 +1695,12 @@ impl Render for PreviewPage {
                     .border_color(cx.theme().primary.alpha(0.25))
                     .text_size(px(typography.small_size))
                     .text_color(cx.theme().foreground)
-                    .child("临时预览页：集中展示会话页各组件的状态、布局与动效。对齐确认后可整体移除。"),
+                    .child("临时预览页（第 2 批）：侧栏账户菜单、上下文面板、搜索条与 Toast、工作流蓝图节点、会话大纲轨与命令面板。"),
             )
-            .child(self.render_header_demo(now, reduce_motion, window, cx))
-            .child(self.render_messages_demo(now, reduce_motion, window, cx))
-            .child(self.render_tools_demo(now, reduce_motion, window, cx))
-            .child(self.render_permission_demo(cx))
-            .child(self.render_question_demo(cx))
-            .child(self.render_plan_and_subagent_demo(cx))
-            .child(self.render_queue_and_jump_demo(now, reduce_motion, window, cx))
+            .child(self.render_account_demo(now, reduce_motion, window, cx))
+            .child(self.render_context_panel_demo(now, reduce_motion, window, cx))
+            .child(self.render_find_and_toast_demo(now, reduce_motion, window, cx))
+            .child(self.render_workflow_demo(cx))
+            .child(self.render_outline_and_command_demo(now, reduce_motion, window, cx))
     }
 }

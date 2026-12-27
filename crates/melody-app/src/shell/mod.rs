@@ -2784,6 +2784,7 @@ impl ShellView {
                 self.update_sidebar_nav(cx, |nav| nav.update_card_dismissed = true);
             }
             SidebarAction::OpenUpdates => self.open_settings_entry(SettingsEntry::About, cx),
+            SidebarAction::OpenShortcuts => self.open_settings_entry(SettingsEntry::Shortcuts, cx),
             SidebarAction::ToggleBots => {
                 self.update_sidebar_nav(cx, |nav| nav.bots_expanded = !nav.bots_expanded);
             }

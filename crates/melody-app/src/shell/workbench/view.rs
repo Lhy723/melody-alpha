@@ -88,7 +88,7 @@ mod approval;
 #[path = "copy_action.rs"]
 pub(super) mod copy_action;
 #[path = "outline.rs"]
-mod outline;
+pub(crate) mod outline;
 #[path = "question_card.rs"]
 pub(super) mod question_card;
 #[path = "selection_quote.rs"]
@@ -516,6 +516,10 @@ pub(crate) struct WorkbenchView {
     outline_presence: crate::motion::PresenceTransition,
     /// 大纲当前激活条目下标（按方位滚动位置计算，点击跳转后即时更新）。
     pub(super) outline_active: usize,
+    /// 大纲窄轨鱼眼展开进度（悬停时 0 → 1，对齐 Kettu `rail.ts`）。
+    outline_hover_progress: crate::motion::InterruptibleTransition,
+    /// 大纲窄轨当前指针悬停的刻线下标。
+    outline_hovered: Option<usize>,
     /// 首帧布局尚未就绪时已请求过一帧，避免反复调度动画帧。
     outline_pending_layout: bool,
     /// 发送键长按状态机（450ms 打开「立即发送 / 排队」菜单）。
@@ -1111,7 +1115,6 @@ impl WorkbenchView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let surface = theme.muted;
         let danger = theme.danger;
         let count_text = if self.find_open {
             self.find_results.count_label(self.find_cursor)
@@ -1175,6 +1178,12 @@ impl WorkbenchView {
             .small()
             .w_full()
             .into_any_element();
+        let is_dark = theme.mode.is_dark();
+        let card_bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
         let bar = h_flex()
             .w_full()
             .flex_shrink_0()
@@ -1184,24 +1193,29 @@ impl WorkbenchView {
                 h_flex()
                     .id("wb-find-bar")
                     .w_full()
-                    .h(px(34.))
+                    .h(px(36.))
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.))
                     .px(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(10.))
                     .border_1()
-                    .border_color(border.alpha(0.8))
-                    .bg(surface.alpha(0.35))
+                    .border_color(border.alpha(0.65))
+                    .bg(card_bg)
+                    .shadow(vec![
+                        box_shadow(px(0.), px(4.), px(14.), px(0.), black().opacity(0.08)),
+                        box_shadow(px(0.), px(1.), px(3.), px(0.), black().opacity(0.04)),
+                    ])
                     .child(
                         Icon::new(IconName::Search)
-                            .with_size(px(12.))
+                            .with_size(px(13.))
                             .text_color(muted),
                     )
                     .child(div().flex_1().min_w_0().child(input))
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(11.))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(11.5))
                             .text_color(count_color)
                             .child(count_text),
                     )
@@ -1613,6 +1627,11 @@ impl WorkbenchView {
                 crate::motion::DURATION_STANDARD,
             ),
             outline_active: 0,
+            outline_hover_progress: crate::motion::InterruptibleTransition::new(
+                0.0,
+                crate::motion::DURATION_STANDARD,
+            ),
+            outline_hovered: None,
             outline_pending_layout: false,
             send_hold: HoldState::default(),
             send_hold_seq: 0,
@@ -4635,7 +4654,20 @@ impl WorkbenchView {
         } = palette;
         let expanded = self.outline_presence.is_mounted(now);
         if !expanded {
+            let reduce_motion = self.app_state.read(cx).reduce_motion();
+            let rail_open = self.outline_hovered.is_some();
+            self.outline_hover_progress.retarget(
+                if rail_open { 1.0 } else { 0.0 },
+                now,
+                reduce_motion,
+            );
+            if self.outline_hover_progress.is_running(now) {
+                cx.notify();
+            }
+            let hover_t = self.outline_hover_progress.value_at(now);
+            let dash_pitch = outline::rail_dash_pitch(hover_t);
             let weak_toggle = weak.clone();
+            let weak_rail = weak.clone();
             let mut rail = v_flex()
                 .id("wb-outline-rail")
                 .absolute()
@@ -4643,8 +4675,17 @@ impl WorkbenchView {
                 .left(px(outline::OUTLINE_PANEL_LEFT))
                 .occlude()
                 .w(px(outline::OUTLINE_RAIL_WIDTH))
-                .items_center()
-                .gap(px(1.))
+                .items_start()
+                .pl(px(4.))
+                .on_hover(move |hovered, _, cx| {
+                    if !*hovered {
+                        let _ = weak_rail.update(cx, |view, cx| {
+                            if view.outline_hovered.take().is_some() {
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
                 .child(probe(
                     Button::new("wb-outline-toggle")
                         .ghost()
@@ -4660,18 +4701,37 @@ impl WorkbenchView {
                 ));
             for (index, entry) in outline.entries.iter().enumerate() {
                 let active = index == self.outline_active;
+                let distance = self.outline_hovered.map(|h| h.abs_diff(index));
+                let target_len = outline::rail_dash_length(rail_open, distance, active);
+                let rest_len = outline::rail_dash_length(false, None, active);
+                let dash_width = rest_len + (target_len - rest_len) * hover_t;
+                let pointed = distance == Some(0);
+                let near = distance.is_some_and(|d| d <= 2);
                 let weak_entry = weak.clone();
+                let weak_hover = weak.clone();
                 let block = entry.block;
-                let dash_width = if active { 14. } else { 8. };
                 rail = rail.child(probe_dynamic(
                     div()
                         .id(SharedString::from(format!("wb-outline-dash-{index}")))
-                        .w(px(22.))
-                        .h(px(5.))
+                        .w(px(24.))
+                        .h(px(dash_pitch))
                         .flex()
                         .items_center()
-                        .justify_center()
+                        .justify_start()
                         .cursor_pointer()
+                        .on_hover(move |hovered, _, cx| {
+                            let _ = weak_hover.update(cx, |view, cx| {
+                                if *hovered {
+                                    if view.outline_hovered != Some(index) {
+                                        view.outline_hovered = Some(index);
+                                        cx.notify();
+                                    }
+                                } else if view.outline_hovered == Some(index) {
+                                    view.outline_hovered = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let _ = weak_entry
                                 .update(cx, |view, cx| view.jump_to_outline(index, block, cx));
@@ -4679,9 +4739,17 @@ impl WorkbenchView {
                         .child(
                             div()
                                 .w(px(dash_width))
-                                .h(px(2.))
-                                .rounded(px(1.))
-                                .bg(if active { primary } else { border }),
+                                .h(px(if active || pointed { 2.5 } else { 2. }))
+                                .rounded(px(2.))
+                                .bg(if pointed {
+                                    foreground
+                                } else if active {
+                                    primary
+                                } else if near {
+                                    muted
+                                } else {
+                                    border.alpha(0.85)
+                                }),
                         ),
                     move || format!("wb-outline-dash-{index}"),
                 ));
@@ -4714,16 +4782,25 @@ impl WorkbenchView {
                 }),
             "wb-outline-toggle",
         );
+        let card_bg: Hsla = if cx.theme().mode.is_dark() {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            panel
+        };
         let card = v_flex()
             .id("wb-outline-card")
             .w(px(outline::OUTLINE_PANEL_WIDTH))
             .flex_shrink_0()
-            .p(px(3.))
-            .gap(px(1.))
-            .rounded(px(10.))
+            .p(px(5.))
+            .gap(px(2.))
+            .rounded(px(12.))
             .border_1()
-            .border_color(border.alpha(0.6))
-            .bg(panel.alpha(0.94))
+            .border_color(border.alpha(0.65))
+            .bg(card_bg)
+            .shadow(vec![
+                box_shadow(px(0.), px(8.), px(24.), px(0.), black().opacity(0.12)),
+                box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.05)),
+            ])
             .child(toggle);
         let mut list = v_flex()
             .id("wb-outline-list")
@@ -4752,9 +4829,9 @@ impl WorkbenchView {
             let variant = ButtonCustomVariant::new(cx)
                 .foreground(if active { primary } else { foreground })
                 .hover(hover)
-                .active(primary.alpha(0.20));
+                .active(primary.alpha(0.16));
             let variant = if active {
-                variant.color(primary.alpha(0.75))
+                variant.color(primary.alpha(0.12))
             } else {
                 variant
             };
@@ -8238,9 +8315,14 @@ impl WorkbenchView {
             .iter()
             .max_by_key(|(_, pending)| pending.archived_at)?;
         let banner_key = format!("{}:{newest_id}", self.pending_archives.len());
+        let is_dark = cx.theme().mode.is_dark();
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let background = cx.theme().background;
+        let background: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            cx.theme().background
+        };
         let motion = !self.app_state.read(cx).reduce_motion();
         let message = if self.pending_archives.len() == 1 {
             format!("已归档会话「{}」", newest.title)
@@ -8254,21 +8336,36 @@ impl WorkbenchView {
                 .id("wb-undo-archive")
                 .occlude()
                 .items_center()
-                .gap_2()
-                .pl(px(12.))
+                .gap(px(10.))
+                .pl(px(10.))
                 .pr(px(8.))
                 .py(px(8.))
-                .rounded(px(10.))
+                .rounded(px(12.))
                 .border_1()
-                .border_color(border)
+                .border_color(border.alpha(0.65))
                 .bg(background)
-                .shadow(vec![box_shadow(0., 8., 24., 0., black().opacity(0.18))])
-                .child(Icon::new(IconName::Archive).size_3().text_color(muted))
+                .shadow(vec![
+                    box_shadow(px(0.), px(10.), px(28.), px(0.), black().opacity(0.16)),
+                    box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.06)),
+                ])
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(22.))
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted.alpha(0.45))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Archive).size_3().text_color(muted)),
+                )
                 .child(
                     div()
                         .max_w(px(260.))
                         .truncate()
                         .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
                         .child(message),
                 )
                 .child(probe(

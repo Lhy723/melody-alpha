@@ -6,11 +6,11 @@
 //! `melody-engine` 的 `spawn_blocking` 里跑。
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
-    time::UNIX_EPOCH,
+    time::{Instant, UNIX_EPOCH},
 };
 
 use agents_db::SessionStatus;
@@ -43,7 +43,10 @@ use crate::shell::pages::{
     format_bytes, scan_workspace_artifacts, session_status_label, ArtifactEntry,
     ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
 };
-use crate::theme_bridge::{CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, SMALL_FONT_SIZE, WEIGHT_MEDIUM};
+use crate::theme_bridge::{
+    CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL,
+    WEIGHT_SEMIBOLD,
+};
 
 /// Kettu 右栏行字号（`--text-row` / `--ui-size`）。
 const PANEL_ROW_FONT_SIZE: f32 = 13.0;
@@ -375,6 +378,12 @@ pub(super) struct ContextPanel {
     pub artifacts_truncated: bool,
     /// 产物扫描失败原因。
     pub artifacts_error: Option<PanelError>,
+    /// 目录展开 / 收起的双向过渡状态（路径 → `PresenceTransition`）。
+    pub dir_presence: BTreeMap<String, crate::motion::PresenceTransition>,
+    /// 分页下划线指示条滑行进度（目标为 `ContextTab` 下标）。
+    pub tab_indicator: crate::motion::InterruptibleTransition,
+    /// 分页切换方向：`+1` 向右、`-1` 向左（驱动内容区轻微方向滑入）。
+    pub tab_dir: i8,
     /// 分页切换代次：换页时给分页指示条与内容区换动画 id（有限入场，不重播）。
     pub tab_seq: u64,
     /// 输入实体订阅（保活，输入时触发重绘）。
@@ -514,6 +523,12 @@ impl ContextPanel {
             artifacts_loading: false,
             artifacts_truncated: false,
             artifacts_error: None,
+            dir_presence: BTreeMap::new(),
+            tab_indicator: crate::motion::InterruptibleTransition::new(
+                0.0,
+                crate::motion::DURATION_GLIDE,
+            ),
+            tab_dir: 1,
             tab_seq: 0,
             _subscriptions: subscriptions,
         }
@@ -699,7 +714,7 @@ fn file_type_badge(name: &str, palette: &TokenPalette) -> AnyElement {
 }
 
 /// 文件夹图标：与文件徽标保持同样的 16px 占位，名称列对齐。
-fn folder_icon(open: bool, palette: &TokenPalette) -> AnyElement {
+fn folder_icon(progress: f32, palette: &TokenPalette) -> AnyElement {
     div()
         .flex_shrink_0()
         .size(px(16.))
@@ -707,13 +722,10 @@ fn folder_icon(open: bool, palette: &TokenPalette) -> AnyElement {
         .items_center()
         .justify_center()
         .child(
-            Icon::new(if open {
-                IconName::FolderOpen
-            } else {
-                IconName::Folder
-            })
-            .with_size(px(12.))
-            .text_color(palette.muted),
+            Icon::new(IconName::ChevronRight)
+                .with_size(px(11.))
+                .text_color(palette.muted)
+                .rotate(percentage(0.25 * progress.clamp(0.0, 1.0))),
         )
         .into_any_element()
 }
@@ -1223,11 +1235,17 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    /// 记下当前分页；换页才推进动画代次，并让「产物」页按需扫描。
+    /// 记下当前分页；换页才推进动画代次与指示条滑行目标，并让「产物」页按需扫描。
     fn apply_context_tab(&mut self, tab: ContextTab) {
         if self.context_panel.tab != tab {
+            let old = self.context_panel.tab as usize;
+            let new = tab as usize;
+            self.context_panel.tab_dir = if new >= old { 1 } else { -1 };
             self.context_panel.tab = tab;
             self.context_panel.tab_seq = self.context_panel.tab_seq.wrapping_add(1);
+            self.context_panel
+                .tab_indicator
+                .retarget(new as f32, Instant::now(), false);
         }
     }
 
@@ -1749,7 +1767,9 @@ impl WorkbenchView {
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let tab_seq = self.context_panel.tab_seq;
         let body = match active_tab {
-            ContextTab::Files => self.render_files_tab(weak, &root, &palette, motion_enabled, cx),
+            ContextTab::Files => {
+                self.render_files_tab(weak, &root, &palette, motion_enabled, window, cx)
+            }
             ContextTab::Code => self.render_code_tab(weak, window, &root, &palette),
             ContextTab::Git => self.render_git_tab(weak, &root, window, &palette, cx),
             ContextTab::Artifacts => {
@@ -1758,16 +1778,27 @@ impl WorkbenchView {
             ContextTab::Board => self.render_board_tab(weak, &palette),
             ContextTab::Terminal => self.render_terminal_tab(weak, &palette, cx),
         };
+        let now = Instant::now();
+        let tab_dir = self.context_panel.tab_dir as f32;
+        self.context_panel
+            .tab_indicator
+            .retarget(active_tab as usize as f32, now, !motion_enabled);
+        if self.context_panel.tab_indicator.is_running(now) {
+            window.request_animation_frame();
+        }
+        let indicator_idx = self.context_panel.tab_indicator.value_at(now);
+        const PANEL_TAB_SLOT_W: f32 = 46.0;
         let body_box = div().flex_1().min_h_0().w_full().child(body);
         let body_box = if motion_enabled {
             body_box
                 .with_animation(
                     crate::motion::transition_id("wb-context-body", active_tab.key(), tab_seq),
                     Animation::new(crate::motion::DURATION_STANDARD)
-                        .with_easing(crate::motion::ease_out),
-                    |this, delta| {
+                        .with_easing(crate::motion::ease_standard),
+                    move |this, delta| {
                         this.opacity(crate::motion::enter_opacity(delta))
-                            .pt(crate::motion::enter_offset(delta))
+                            .relative()
+                            .left(px(10.0 * tab_dir * (1.0 - delta)))
                     },
                 )
                 .into_any_element()
@@ -1778,47 +1809,34 @@ impl WorkbenchView {
             let active = active_tab == tab;
             let weak = weak.clone();
             let key = tab.key();
-            let mut tab_el = probe_dynamic(
+            probe_dynamic(
                 div()
                     .id(("wb-context-tab", tab as usize))
                     .relative()
+                    .w(px(PANEL_TAB_SLOT_W))
                     .h_full()
                     .flex_shrink_0()
-                    .px(px(6.))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .text_size(px(PANEL_ROW_FONT_SIZE))
                     .line_height(px(PANEL_ROW_LINE_HEIGHT))
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                    .font_weight(FontWeight(if active {
+                        WEIGHT_MEDIUM
+                    } else {
+                        WEIGHT_NORMAL
+                    }))
                     .cursor_pointer()
                     .when(active, |el| el.text_color(palette.foreground))
-                    .when(!active, |el| el.text_color(palette.muted.alpha(0.8)))
-                    .hover(move |style| {
-                        style
-                            .text_color(palette.foreground)
-                            .bg(palette.muted.alpha(0.12))
-                    })
+                    .when(!active, |el| el.text_color(palette.muted.alpha(0.82)))
+                    .hover(move |style| style.text_color(palette.foreground))
                     .child(tab.label())
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = weak.update(cx, |view, cx| view.switch_context_tab(tab, cx));
                     }),
                 move || format!("wb-context-tab-{key}"),
-            );
-            if active {
-                tab_el = tab_el.child(crate::motion::animated_fade_overlay(
-                    crate::motion::transition_id("wb-context-tab-active", key, tab_seq),
-                    motion_enabled,
-                    div()
-                        .absolute()
-                        .left(px(4.))
-                        .right(px(4.))
-                        .bottom(px(0.))
-                        .h(px(1.5))
-                        .rounded(px(1.))
-                        .bg(palette.primary),
-                ));
-            }
-            tab_el.into_any_element()
+            )
+            .into_any_element()
         });
         let close = {
             let weak = weak.clone();
@@ -1829,13 +1847,21 @@ impl WorkbenchView {
                 },
             )
         };
+        let indicator = div()
+            .absolute()
+            .left(px(indicator_idx * PANEL_TAB_SLOT_W + 8.0))
+            .bottom(px(0.))
+            .w(px(PANEL_TAB_SLOT_W - 16.0))
+            .h(px(2.))
+            .rounded_t(px(2.))
+            .bg(palette.primary);
         let head = h_flex()
             .h(px(PANEL_TABS_HEIGHT))
             .w_full()
             .items_center()
             .border_b_1()
             .border_color(palette.border.alpha(0.4))
-            .child(h_flex().h_full().children(tabs))
+            .child(h_flex().relative().h_full().children(tabs).child(indicator))
             .child(div().flex_1())
             .child(close);
         let element = v_flex()
@@ -1912,6 +1938,7 @@ impl WorkbenchView {
         root: &Path,
         palette: &TokenPalette,
         motion_enabled: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let root_key = root.to_string_lossy().into_owned();
@@ -1934,13 +1961,31 @@ impl WorkbenchView {
             if nodes.contains_key(&root_key) && root_entries.is_empty() {
                 empty_hint = Some(centered_hint("工作区里还没有文件", palette));
             }
+            let now = Instant::now();
+            let mut any_running = false;
             let tree = TreeRows {
                 nodes: &nodes,
                 expanded: &expanded,
                 root,
             };
+            let mut dir_presence = std::mem::take(&mut self.context_panel.dir_presence);
             for entry in root_entries {
-                push_tree_row(&tree, entry, 0, weak, palette, &mut rows);
+                push_tree_row(
+                    &tree,
+                    entry,
+                    0,
+                    weak,
+                    palette,
+                    motion_enabled,
+                    now,
+                    &mut dir_presence,
+                    &mut any_running,
+                    &mut rows,
+                );
+            }
+            self.context_panel.dir_presence = dir_presence;
+            if any_running {
+                window.request_animation_frame();
             }
         } else {
             let mut meta = std::mem::take(&mut self.context_panel.entry_meta);
@@ -3551,17 +3596,53 @@ struct TreeRows<'a> {
 }
 
 /// 目录树一行（递归展开）。
+/// 估算子树在完全展开时的近似高度，用于 `overflow_hidden` 双向展开 / 收起高度裁切。
+fn estimate_subtree_height(
+    nodes: &HashMap<String, Vec<DirEntryView>>,
+    expanded: &BTreeSet<String>,
+    dir_path: &str,
+) -> f32 {
+    let Some(children) = nodes.get(dir_path) else {
+        return 0.0;
+    };
+    let mut h = 0.0f32;
+    for child in children {
+        h += ROW_HEIGHT;
+        if child.is_dir && expanded.contains(&child.path) {
+            h += estimate_subtree_height(nodes, expanded, &child.path);
+        }
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_tree_row(
     tree: &TreeRows<'_>,
     entry: &DirEntryView,
     depth: usize,
     weak: &WeakEntity<WorkbenchView>,
     palette: &TokenPalette,
+    motion_enabled: bool,
+    now: Instant,
+    dir_presence: &mut BTreeMap<String, crate::motion::PresenceTransition>,
+    any_running: &mut bool,
     rows: &mut Vec<AnyElement>,
 ) {
     let is_open = tree.expanded.contains(&entry.path);
+    let (mounted, progress) = if entry.is_dir {
+        let state = dir_presence.entry(entry.path.clone()).or_insert_with(|| {
+            crate::motion::PresenceTransition::new(is_open, crate::motion::DURATION_OPEN)
+        });
+        state.set_open(is_open, now, !motion_enabled);
+        if state.is_running(now) {
+            *any_running = true;
+        }
+        (is_open || state.is_mounted(now), state.progress(now))
+    } else {
+        (false, 0.0)
+    };
     let icon = if entry.is_dir {
-        folder_icon(is_open, palette)
+        folder_icon(progress, palette)
     } else {
         file_type_badge(&entry.name, palette)
     };
@@ -3626,7 +3707,8 @@ fn push_tree_row(
         row = row.child(row_actions(tree.root, &entry.path, weak, palette));
     }
     rows.push(row.into_any_element());
-    if entry.is_dir && is_open {
+    if entry.is_dir && mounted {
+        let mut children_rows: Vec<AnyElement> = Vec::new();
         for child in tree
             .nodes
             .get(&entry.path)
@@ -3634,7 +3716,36 @@ fn push_tree_row(
             .unwrap_or_default()
             .to_vec()
         {
-            push_tree_row(tree, &child, depth + 1, weak, palette, rows);
+            push_tree_row(
+                tree,
+                &child,
+                depth + 1,
+                weak,
+                palette,
+                motion_enabled,
+                now,
+                dir_presence,
+                any_running,
+                &mut children_rows,
+            );
+        }
+        if !children_rows.is_empty() {
+            if progress >= 0.999 {
+                rows.extend(children_rows);
+            } else {
+                let est_h =
+                    estimate_subtree_height(tree.nodes, tree.expanded, &entry.path).max(ROW_HEIGHT);
+                rows.push(
+                    v_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .max_h(px(est_h * progress))
+                        .opacity(crate::motion::presence_opacity(progress))
+                        .children(children_rows)
+                        .into_any_element(),
+                );
+            }
         }
     }
 }
@@ -3995,17 +4106,23 @@ fn render_git_list(
             .h(px(ROW_HEIGHT))
             .w_full()
             .px(px(8.))
-            .gap_1()
+            .gap(px(6.))
             .items_center()
             .flex_shrink_0()
-            .rounded(px(4.))
+            .rounded(px(6.))
             .cursor_pointer()
-            .hover(|style| style.bg(palette.muted.alpha(0.18)))
+            .hover(|style| style.bg(palette.muted.alpha(0.22)))
             .child(
                 div()
-                    .w(px(12.))
-                    .text_size(px(SMALL_FONT_SIZE))
-                    .line_height(px(CONTROL_LINE_HEIGHT))
+                    .flex_shrink_0()
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .bg(status_color.alpha(0.14))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                     .text_color(status_color)
                     .child(file.status.to_string()),
             )

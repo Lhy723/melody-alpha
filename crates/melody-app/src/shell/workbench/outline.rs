@@ -42,6 +42,46 @@ pub(super) fn outline_transcript_gutter(progress: f32) -> f32 {
     OUTLINE_RAIL_GUTTER + (OUTLINE_PANEL_GUTTER - OUTLINE_RAIL_GUTTER) * t
 }
 
+// ── Kettu 大纲窄轨鱼眼几何（对照 `features/session/outline/rail.ts` + `message-outline.tsx`）──
+
+/// 静止态刻线行高（px）。
+pub const RAIL_REST_PITCH: f32 = 5.0;
+/// 悬停展开态刻线行高（px）。
+pub const RAIL_OPEN_PITCH: f32 = 10.0;
+/// 静止态刻线长度（px）。
+pub const RAIL_REST_LENGTH: f32 = 8.0;
+/// 当前阅读项最小长度（px）。
+pub const RAIL_READING_LENGTH: f32 = 14.0;
+/// 悬停展开态刻线阶梯长度（距离指针 0 / 1 / 2 行的长度，其余取 [`RAIL_OPEN_LENGTH`]）。
+pub const RAIL_OPEN_LENGTHS: [f32; 3] = [20.0, 15.0, 12.0];
+/// 悬停展开态远离指针的刻线长度（px）。
+pub const RAIL_OPEN_LENGTH: f32 = 10.0;
+
+/// 计算刻线长度：与 Kettu `dashLength` 严格一致。
+pub fn rail_dash_length(open: bool, distance: Option<usize>, reading: bool) -> f32 {
+    let length = if !open {
+        RAIL_REST_LENGTH
+    } else if let Some(d) = distance {
+        RAIL_OPEN_LENGTHS
+            .get(d)
+            .copied()
+            .unwrap_or(RAIL_OPEN_LENGTH)
+    } else {
+        RAIL_OPEN_LENGTH
+    };
+    if reading {
+        length.max(RAIL_READING_LENGTH)
+    } else {
+        length
+    }
+}
+
+/// 根据展开进度（`0.0..=1.0`）插值刻线行高（`5px → 10px`）。
+pub fn rail_dash_pitch(progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    RAIL_REST_PITCH + (RAIL_OPEN_PITCH - RAIL_REST_PITCH) * t
+}
+
 /// 大纲条目的来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OutlineKind {
