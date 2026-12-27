@@ -29,12 +29,12 @@ use melody_core::{AgentSettings, CustomAgentConfig};
 use melody_engine::{AgentAcpState, AgentSummary, EngineCmd};
 
 use crate::app_state::{AgentInstallState, AppState};
-use crate::motion::{animated_enter_flow, animated_fade, transition_id};
+use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
-    hint_line, setting_row, settings_group, SETTINGS_CAPTION_FONT_SIZE,
-    SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_CODE_FONT_SIZE, SETTINGS_CODE_LINE_HEIGHT,
-    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
-    SETTINGS_ROW_LINE_HEIGHT,
+    hint_line, setting_row, settings_card_bg, settings_card_shadow, settings_group,
+    SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_CODE_FONT_SIZE,
+    SETTINGS_CODE_LINE_HEIGHT, SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE,
+    SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
 use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
 
@@ -344,6 +344,8 @@ pub struct AgentsPage {
     catalog: Vec<PresetCatalogEntry>,
     expanded: Option<String>,
     refresh_count: u64,
+    detecting: bool,
+    _detect_task: Option<Task<()>>,
     error: Option<String>,
     _app_state_observation: Subscription,
     _custom_input_subscription: Subscription,
@@ -378,6 +380,8 @@ impl AgentsPage {
             catalog: detect_builtin_agents(),
             expanded: None,
             refresh_count: 0,
+            detecting: false,
+            _detect_task: None,
             error: None,
             _app_state_observation: app_state_observation,
             _custom_input_subscription: custom_input_subscription,
@@ -399,11 +403,25 @@ impl AgentsPage {
         cx.notify();
     }
 
-    /// 重新做一次真实 PATH 检测（刷新按钮 / 重新进入设置页时调用）。
+    /// 重新做一次真实 PATH 检测（后台线程执行，避免阻塞打开设置页的首帧动画）。
     pub fn refresh_detection(&mut self, cx: &mut Context<Self>) {
-        self.catalog = detect_builtin_agents();
-        self.refresh_count = self.refresh_count.wrapping_add(1);
+        if self.detecting {
+            return;
+        }
+        self.detecting = true;
         cx.notify();
+        let bg = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            let catalog = bg.spawn(async move { detect_builtin_agents() }).await;
+            let _ = this.update(cx, |page, cx| {
+                page.catalog = catalog;
+                page.detecting = false;
+                page._detect_task = None;
+                page.refresh_count = page.refresh_count.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        self._detect_task = Some(task);
     }
 
     /// 展开 / 收起某个预设的启动详情。
@@ -867,6 +885,7 @@ impl AgentsPage {
         entry: &PresetCatalogEntry,
         agent: Option<&AgentSummary>,
         settings: &AgentSettings,
+        is_last: bool,
         motion_enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -879,12 +898,10 @@ impl AgentsPage {
         let mono = theme.mono_font_family.clone();
 
         let expanded = self.expanded.as_deref() == Some(entry.id.as_str());
-        let status_color = if entry.is_ready() { success } else { warning };
-        let status_label = if entry.is_ready() {
-            "已就绪"
-        } else {
-            "未找到"
-        };
+        let is_ready = entry.is_ready();
+        let status_color = if is_ready { success } else { muted };
+        let status_label = if is_ready { "已就绪" } else { "未找到" };
+        let is_dark = theme.mode.is_dark();
 
         let header_page = cx.entity().downgrade();
         let header_id = entry.id.clone();
@@ -892,7 +909,7 @@ impl AgentsPage {
             .flex_1()
             .min_w_0()
             .items_start()
-            .gap(px(8.))
+            .gap(px(10.))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -900,15 +917,6 @@ impl AgentsPage {
                     let id = header_id.clone();
                     let _ = header_page.update(cx, |page, cx| page.toggle_expanded(&id, cx));
                 },
-            )
-            .child(
-                div()
-                    .w(px(7.))
-                    .h(px(7.))
-                    .mt(px(6.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(status_color),
             )
             .child(
                 v_flex()
@@ -936,18 +944,30 @@ impl AgentsPage {
                                     .child(entry.id.clone()),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .flex_shrink_0()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(status_color.alpha(0.45))
-                                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
-                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                                    .text_color(status_color)
-                                    .child(status_label),
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .ml(px(2.))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(status_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                            .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                            .text_color(if is_ready {
+                                                theme.foreground
+                                            } else {
+                                                muted
+                                            })
+                                            .child(status_label),
+                                    ),
                             ),
                     )
                     .child(
@@ -1002,12 +1022,13 @@ impl AgentsPage {
 
         let mut body = v_flex()
             .w_full()
-            .gap(px(6.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(border)
-            .px(px(12.))
-            .py(px(8.))
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(12.))
+            .when(!is_last, |this| {
+                this.border_b_1()
+                    .border_color(border.alpha(if is_dark { 0.42 } else { 0.48 }))
+            })
             .child(header);
 
         if let Some(agent) = agent {
@@ -1272,9 +1293,15 @@ impl Render for AgentsPage {
         let refresh_button = {
             let page = cx.entity().downgrade();
             Button::new("agents-refresh-detection")
-                .label("重新检测")
+                .label(if self.detecting {
+                    "检测中…"
+                } else {
+                    "重新检测"
+                })
                 .outline()
                 .small()
+                .loading(self.detecting)
+                .disabled(self.detecting)
                 .icon(Icon::new(IconName::RefreshCw).size_4())
                 .tooltip("重新在 PATH 上解析所有内置预设的启动程序")
                 .on_click(move |_, _, cx| {
@@ -1317,16 +1344,25 @@ impl Render for AgentsPage {
             )
             .into_any_element();
 
+        let catalog_len = filtered.len();
         let catalog_rows: Vec<AnyElement> = filtered
             .iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(idx, entry)| {
                 let summary = agents.iter().find(|agent| agent.id == entry.id);
-                self.render_preset_row(entry, summary, &settings, motion_enabled, cx)
+                self.render_preset_row(
+                    entry,
+                    summary,
+                    &settings,
+                    idx + 1 == catalog_len,
+                    motion_enabled,
+                    cx,
+                )
             })
             .collect();
 
-        // 筛选结果变化（筛选胶囊 / 搜索词 / 重新检测）时用新 id 重播一次有限的
-        // 入场动画；`motion_enabled == false`（reduce_motion）时直接返回原元素。
+        let is_dark = cx.theme().mode.is_dark();
+        let border = cx.theme().border;
         let list_key = format!(
             "{}:{}:{}",
             self.filter.key(),
@@ -1345,11 +1381,17 @@ impl Render for AgentsPage {
                     .child("没有匹配的内置 Agent 预设。调整搜索词或筛选条件。"),
             )
         } else {
-            animated_enter_flow(
-                transition_id("agents-catalog-list", &list_key, 0),
-                motion_enabled,
-                v_flex().w_full().gap(px(8.)).children(catalog_rows),
-            )
+            // 全部 55 条预设放进同一张 Kettu 分组卡片（仅 2 层阴影而非 110 层，
+            // 且不再叠加 animated_enter_flow 的逐帧 pt() 重排）。
+            v_flex()
+                .w_full()
+                .rounded(SETTINGS_GROUP_RADIUS)
+                .border_1()
+                .border_color(border.alpha(if is_dark { 0.52 } else { 0.60 }))
+                .bg(settings_card_bg(cx))
+                .shadow(settings_card_shadow(is_dark))
+                .children(catalog_rows)
+                .into_any_element()
         };
 
         // 「其他 Agent」只显示不在内置预设里的探测结果（例如自定义 / 外部预设），

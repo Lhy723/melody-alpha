@@ -2733,11 +2733,13 @@ impl WorkbenchView {
                 .trim()
                 .is_empty();
         let weak_commit = weak.clone();
-        let commit_button = Button::new("wb-git-commit")
-            .xsmall()
-            .label("提交")
-            .disabled(!can_commit)
-            .on_click(move |_, window, cx| {
+        let commit_button = {
+            let button = Button::new("wb-git-commit")
+                .xsmall()
+                .label("提交")
+                .disabled(!can_commit);
+            let button = if can_commit { button.primary() } else { button };
+            button.on_click(move |_, window, cx| {
                 let weak = weak_commit.clone();
                 let _ = weak.update(cx, |view, cx| {
                     let message = view
@@ -2758,7 +2760,8 @@ impl WorkbenchView {
                         .update(cx, |state, cx| state.set_value(String::new(), window, cx));
                     cx.notify();
                 });
-            });
+            })
+        };
         let commit_row = h_flex()
             .w_full()
             .flex_shrink_0()
@@ -2796,19 +2799,21 @@ impl WorkbenchView {
                 .lines()
                 .take(MAX_PREVIEW_LINES)
                 .map(|line| {
-                    let color = if line.starts_with('+') && !line.starts_with("+++") {
-                        palette.success
+                    let (color, row_bg) = if line.starts_with('+') && !line.starts_with("+++") {
+                        (palette.success, Some(palette.success.alpha(0.11)))
                     } else if line.starts_with('-') && !line.starts_with("---") {
-                        palette.danger
+                        (palette.danger, Some(palette.danger.alpha(0.11)))
                     } else if line.starts_with("@@") {
-                        palette.primary
+                        (palette.primary, Some(palette.primary.alpha(0.08)))
                     } else if line.starts_with("diff ") || line.starts_with("index ") {
-                        palette.muted
+                        (palette.muted, None)
                     } else {
-                        palette.foreground
+                        (palette.foreground, None)
                     };
                     div()
-                        .px(px(8.))
+                        .w_full()
+                        .px(px(10.))
+                        .when_some(row_bg, |this, bg| this.bg(bg))
                         .font(mono_font())
                         .text_size(px(SMALL_FONT_SIZE))
                         .line_height(relative(CODE_LINE_HEIGHT))
@@ -2819,20 +2824,28 @@ impl WorkbenchView {
                 .collect::<Vec<_>>();
             v_flex()
                 .w_full()
-                .border_t_1()
-                .border_color(palette.border.alpha(0.3))
+                .mx(px(6.))
+                .mb(px(6.))
+                .overflow_hidden()
+                .rounded(px(10.))
+                .bg(palette.surface.alpha(0.45))
+                .border_1()
+                .border_color(palette.border.alpha(0.55))
                 .child(
                     h_flex()
                         .w_full()
+                        .h(px(30.))
                         .gap_1()
-                        .px(px(8.))
-                        .py(px(3.))
+                        .px(px(10.))
                         .items_center()
+                        .border_b_1()
+                        .border_color(palette.border.alpha(0.42))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
+                                .font(mono_font())
                                 .text_size(px(SMALL_FONT_SIZE))
                                 .line_height(px(CONTROL_LINE_HEIGHT))
                                 .text_color(palette.muted)
