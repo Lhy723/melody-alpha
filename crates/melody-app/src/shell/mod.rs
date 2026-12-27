@@ -1673,17 +1673,25 @@ impl ShellView {
                 on_action(SidebarAction::SubmitBotGroupDialog, event, window, cx)
             }
         };
+        let panel_bg: Hsla = if theme.mode.is_dark() {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
         let mut panel = v_flex()
             .id("bot-overlay-panel")
             .w(px(318.))
             .gap(px(10.))
             .p(px(14.))
             .rounded(px(12.))
-            .bg(theme.popover)
+            .bg(panel_bg)
             .text_color(theme.foreground)
             .border_1()
-            .border_color(theme.border)
-            .shadow(vec![box_shadow(0., 16., 40., 0., black().opacity(0.24))])
+            .border_color(theme.border.alpha(0.65))
+            .shadow(vec![
+                box_shadow(0., 16., 40., 0., black().opacity(0.20)),
+                box_shadow(0., 2., 8., 0., black().opacity(0.08)),
+            ])
             // 面板内部点击不关闭遮罩；只阻断冒泡，不影响输入框与按钮。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(Self::on_bot_group_enter))
@@ -3588,7 +3596,7 @@ impl Render for ShellView {
         // 布局宽度为 0，所以侧栏与主卡片的距离与折叠动画的计算完全无关；
         // 命中带够宽才拖得动，1px 细线则保证常态下依然「无硬分割线」。
         let divider = {
-            let accent = cx.theme().accent;
+            let accent = cx.theme().primary;
             let border = cx.theme().border;
             let dragging = cx.has_active_drag();
             // 拖拽中用强调色，悬停时用极淡的描边色，闲置时完全透明。

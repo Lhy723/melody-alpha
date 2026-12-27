@@ -913,7 +913,7 @@ impl WorkbenchView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let accent = theme.accent;
+        let accent = theme.primary;
         let danger = theme.danger;
         let hover = theme.muted.alpha(0.25);
         let foreground = theme.foreground;
@@ -1262,7 +1262,7 @@ impl WorkbenchView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let accent = theme.accent;
+        let accent = theme.primary;
         let success = theme.success;
         let warning = theme.warning;
         let foreground = theme.foreground;
@@ -1539,19 +1539,19 @@ impl WorkbenchView {
                     .id(SharedString::from(format!("wb-import-row-{index}")))
                     .w_full()
                     .flex_shrink_0()
-                    .gap(px(3.))
-                    .p(px(8.))
-                    .rounded(px(6.))
+                    .gap(px(4.))
+                    .p(px(10.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(if focused {
-                        accent.alpha(0.7)
+                        accent.alpha(0.55)
                     } else if picked {
-                        accent.alpha(0.35)
+                        accent.alpha(0.32)
                     } else {
-                        border.alpha(0.35)
+                        border.alpha(0.45)
                     })
-                    .when(focused, |element| element.bg(accent.alpha(0.08)))
-                    .when(!focused && picked, |element| element.bg(accent.alpha(0.04)))
+                    .when(focused, |element| element.bg(accent.alpha(0.10)))
+                    .when(!focused && picked, |element| element.bg(accent.alpha(0.05)))
                     .hover(move |style| style.bg(hover))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {

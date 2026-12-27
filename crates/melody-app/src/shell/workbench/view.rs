@@ -14907,7 +14907,7 @@ impl Palette {
             muted,
             foreground: theme.foreground,
             panel: theme.background,
-            accent: theme.accent,
+            accent: theme.primary,
             subtitle: muted.alpha(0.72),
             hover: surface.alpha(0.45),
             primary: theme.primary,

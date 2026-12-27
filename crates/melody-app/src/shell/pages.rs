@@ -15,6 +15,7 @@ use agents_db::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState, Textarea, TextareaState},
@@ -960,15 +961,28 @@ fn stat_card(
     palette: &ShellPalette,
     selection: Hsla,
 ) -> AnyElement {
+    let hover_bg = selection.alpha(0.9);
+    let hover_border = palette.muted_text.alpha(0.36);
     v_flex()
+        .id(SharedString::from(format!("stat-card-{title}")))
         .flex_1()
         .min_w(px(150.))
         .gap(px(6.))
         .p(px(14.))
-        .rounded(px(10.))
-        .bg(selection.alpha(0.55))
+        .rounded(px(12.))
+        .bg(selection.alpha(0.45))
         .border_1()
-        .border_color(palette.muted_text.alpha(0.14))
+        .border_color(palette.muted_text.alpha(0.18))
+        .shadow(vec![
+            box_shadow(px(0.), px(2.), px(8.), px(0.), black().opacity(0.04)),
+            box_shadow(px(0.), px(1.), px(2.), px(0.), black().opacity(0.03)),
+        ])
+        .hover(move |s| {
+            s.bg(hover_bg).border_color(hover_border).shadow(vec![
+                box_shadow(px(0.), px(4.), px(12.), px(0.), black().opacity(0.08)),
+                box_shadow(px(0.), px(1.), px(3.), px(0.), black().opacity(0.04)),
+            ])
+        })
         .child(
             div()
                 .text_size(px(PAGE_HINT_FONT_SIZE))
