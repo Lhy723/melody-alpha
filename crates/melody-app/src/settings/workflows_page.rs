@@ -744,13 +744,14 @@ impl WorkflowsPage {
         let danger = theme.danger;
         let success = theme.success;
 
-        let mut badges = h_flex().gap(px(6.)).items_center().child(
+        let mut badges = h_flex().gap(px(8.)).items_center().child(
             div()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(border)
+                .rounded(px(5.))
+                .bg(theme
+                    .muted
+                    .alpha(if theme.mode.is_dark() { 0.45 } else { 0.55 }))
                 .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
                 .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
                 .font_weight(FontWeight(WEIGHT_MEDIUM))
@@ -762,16 +763,20 @@ impl WorkflowsPage {
                 }),
         );
         if summary.selected {
+            // 对齐 Kettu `.ui-ss-badge[data-tone='ok']`：6px 绿点 + 文本。
             badges = badges.child(
-                div()
-                    .px(px(6.))
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .text_color(success)
-                    .child("当前"),
+                h_flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(div().size(px(6.)).rounded_full().bg(success))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                            .text_color(theme.foreground)
+                            .child("当前"),
+                    ),
             );
         }
 
@@ -878,15 +883,21 @@ impl WorkflowsPage {
                 .child(meta),
         );
 
+        // 已在 settings_group 卡片内：对齐 Kettu settings.css，去掉多余嵌套描边，补上 16px 前置图标。
+        let _ = border;
         h_flex()
             .w_full()
             .gap(px(12.))
             .items_center()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(border)
-            .px(px(12.))
-            .py(px(8.))
+            .child(
+                div()
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(IconName::Workflow).size_4().text_color(muted)),
+            )
             .child(info)
             .child(actions)
             .into_any_element()

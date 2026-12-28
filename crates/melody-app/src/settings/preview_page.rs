@@ -1,32 +1,36 @@
-//! 临时「组件预览」设置页（第 13 批 —— 核心高频组件）：
-//! 1. **排队消息卡片**（`shell/workbench/view.rs` `render_queued_prompts`）：对齐 Kettu
-//!    `affect/composer.css` 的 `.kettu-queue__n` `18×18` 编号徽标、`12px` 圆角实底卡与细描边；
-//! 2. **委派子智能体卡片**（`shell/workbench/view.rs` `render_delegation_card`）：
-//!    `12px` 白/深 `#1c1c1f` 卡片、双层柔影与 Kettu 6px 圆点状态指示。
+//! 临时「组件预览」设置页（第 14 批 —— 设置页核心大件）：
+//! 1. **MCP 服务器列表行**（`settings/mcp_page.rs`）：对齐 Kettu `.k-code` 无描边等宽协议徽标 +
+//!    `.ui-ss-badge[data-tone='ok']` 6px 状态圆点；
+//! 2. **工作流列表行**（`settings/workflows_page.rs`）：无描边来源标签 + 6px 绿色「当前」圆点。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _,
+    button::Button, h_flex, switch::Switch, v_flex, ActiveTheme as _, Icon, Sizable as _,
 };
 use gpui_kit::*;
 
 use crate::app_state::AppState;
-use crate::settings::{settings_card_bg, settings_card_shadow};
-use crate::theme_bridge;
+use crate::settings::{
+    settings_group, SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CAPTION_LINE_HEIGHT,
+    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
+    SETTINGS_ROW_LINE_HEIGHT,
+};
+use crate::theme_bridge::{self, WEIGHT_MEDIUM};
 
-/// 临时组件展示页（第 13 批）。
+/// 临时组件展示页（第 14 批）。
 pub struct PreviewPage {
     app_state: Entity<AppState>,
-    delegation_running: bool,
+    mcp_enabled: [bool; 2],
+    selected_workflow: usize,
 }
 
 impl PreviewPage {
-    /// 创建第 13 批组件预览页。
+    /// 创建第 14 批组件预览页。
     pub fn new(app_state: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
         Self {
             app_state,
-            delegation_running: true,
+            mcp_enabled: [true, false],
+            selected_workflow: 0,
         }
     }
 
@@ -51,178 +55,247 @@ impl PreviewPage {
             .into_any_element()
     }
 
-    /// 1. 排队消息卡片（`.kettu-queue__card` + `.kettu-queue__n`）
-    fn render_queue_demo(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_mcp_demo(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
-        let card_bg = settings_card_bg(cx);
-        let border = if is_dark {
-            gpui::white().alpha(0.08)
-        } else {
-            gpui::black().alpha(0.06)
-        };
-        let items = ["跑一下 clippy 并修复剩余警告", "把改动总结成简洁的提交说明"];
-        let cards = items.iter().enumerate().map(|(i, text)| {
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(border)
-                .bg(card_bg)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .min_w(px(18.))
-                        .h(px(18.))
-                        .px(px(5.))
-                        .rounded(px(6.))
-                        .bg(theme.muted.alpha(if is_dark { 0.45 } else { 0.55 }))
-                        .border_1()
-                        .border_color(if is_dark {
-                            gpui::white().alpha(0.10)
-                        } else {
-                            gpui::black().alpha(0.08)
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.))
-                        .line_height(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
-                        .child((i + 1).to_string()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .text_color(theme.foreground)
-                        .child(*text),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme.primary)
-                        .child("立即引导"),
-                )
-                .child(
-                    div()
-                        .size(px(20.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .child(
-                            Icon::new(IconName::X)
-                                .with_size(px(11.))
-                                .text_color(theme.muted_foreground),
-                        ),
-                )
-        });
-
-        v_flex()
-            .w_full()
-            .gap(px(10.))
-            .child(Self::section_header(
-                "1. 排队消息卡片（shell/workbench/view.rs）",
-                "对齐 Kettu .kettu-queue__n 18×18 编号徽标 + 12px 实底卡片与细描边",
-                cx,
-            ))
-            .child(v_flex().w_full().gap(px(6.)).children(cards))
-            .into_any_element()
-    }
-
-    /// 2. 委派子智能体卡片（`render_delegation_card`）
-    fn render_delegation_demo(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let is_dark = theme.mode.is_dark();
-        let weak = cx.entity().downgrade();
-        let dot_color = if self.delegation_running {
-            theme.primary
-        } else {
-            theme.success
-        };
-        let label = if self.delegation_running {
-            "运行中"
-        } else {
-            "已完成"
-        };
-
-        let card = v_flex()
-            .w_full()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(theme.border.alpha(if is_dark { 0.55 } else { 0.62 }))
-            .bg(settings_card_bg(cx))
-            .shadow(settings_card_shadow(is_dark))
-            .px(px(14.))
-            .py(px(12.))
-            .gap(px(6.))
-            .child(
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        let chip_bg = theme.muted.alpha(if is_dark { 0.45 } else { 0.55 });
+        let items = [
+            ("context7", "stdio", "npx -y @upstash/context7-mcp"),
+            ("remote-docs", "http", "https://mcp.example.com/v1"),
+        ];
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(i, (name, transport, detail))| {
+                let enabled = self.mcp_enabled[i];
+                let weak = cx.entity().downgrade();
+                let (dot, label, text_color) = if enabled {
+                    (theme.success, "已启用", theme.foreground)
+                } else {
+                    (muted, "已停用", muted)
+                };
                 h_flex()
                     .w_full()
-                    .gap(px(8.))
                     .items_center()
-                    .child(
-                        Icon::new(IconName::Split)
-                            .with_size(px(13.))
-                            .text_color(theme.muted_foreground),
-                    )
+                    .justify_between()
+                    .gap(px(12.))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("委派 · Codebase Researcher"),
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Wrench).size_4().text_color(muted)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                            .child(*name),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(chip_bg)
+                                            .font_family(mono.clone())
+                                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                            .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                            .text_color(muted)
+                                            .child(*transport),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(div().size(px(6.)).rounded_full().bg(dot))
+                                            .child(
+                                                div()
+                                                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                                    .text_color(text_color)
+                                                    .child(label),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child(*detail),
+                            ),
                     )
                     .child(
                         h_flex()
+                            .gap(px(8.))
                             .items_center()
-                            .gap(px(5.))
-                            .child(div().size(px(6.)).rounded_full().bg(dot_color))
                             .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.muted_foreground)
-                                    .child(label),
+                                Button::new(SharedString::from(format!("pv14-mcp-edit-{i}")))
+                                    .small()
+                                    .label("编辑"),
+                            )
+                            .child(
+                                Switch::new(SharedString::from(format!("pv14-mcp-sw-{i}")))
+                                    .checked(enabled)
+                                    .on_change(move |checked, _, cx| {
+                                        let checked = *checked;
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.mcp_enabled[i] = checked;
+                                            cx.notify();
+                                        });
+                                    }),
                             ),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("pv13-del-toggle")
-                            .ghost()
-                            .small()
-                            .label("切换状态")
-                            .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.delegation_running = !this.delegation_running;
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .line_height(relative(1.4))
-                    .text_color(theme.muted_foreground)
-                    .child("检索工作区里所有未对齐 Kettu 规范的核心组件与对应 CSS 行号。"),
-            );
+                    .into_any_element()
+            })
+            .collect();
 
         v_flex()
             .w_full()
             .gap(px(10.))
             .child(Self::section_header(
-                "2. 委派子智能体卡片（shell/workbench/view.rs）",
-                "12px 圆角白/深 #1c1c1f 卡片 + 双层柔影 + 6px 圆点状态指示",
+                "1. MCP 服务器列表行（settings/mcp_page.rs）",
+                "对齐 Kettu .k-code 无描边等宽协议徽标 + 6px 状态圆点",
                 cx,
             ))
-            .child(card)
+            .child(settings_group("全部服务器", None, rows, cx))
+            .into_any_element()
+    }
+
+    fn render_workflow_demo(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let muted = theme.muted_foreground;
+        let chip_bg = theme.muted.alpha(if is_dark { 0.45 } else { 0.55 });
+        let items = [
+            ("实现并验证", "内置模板", "4 步 · 1 个确认闸门"),
+            ("UI 对齐巡检", "自定义", "3 步 · 0 个确认闸门"),
+        ];
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(i, (name, source, meta))| {
+                let selected = self.selected_workflow == i;
+                let weak = cx.entity().downgrade();
+                let mut badges = h_flex().gap(px(8.)).items_center().child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .bg(chip_bg)
+                        .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                        .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .text_color(muted)
+                        .child(*source),
+                );
+                if selected {
+                    badges = badges.child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(div().size(px(6.)).rounded_full().bg(theme.success))
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                    .text_color(theme.foreground)
+                                    .child("当前"),
+                            ),
+                    );
+                }
+                let mut actions = h_flex().gap(px(6.)).items_center();
+                if !selected {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("pv14-wf-sel-{i}")))
+                            .small()
+                            .label("设为当前")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.selected_workflow = i;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("pv14-wf-edit-{i}")))
+                        .small()
+                        .label("编辑"),
+                );
+
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Workflow).size_4().text_color(muted)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                            .child(*name),
+                                    )
+                                    .child(badges),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child(*meta),
+                            ),
+                    )
+                    .child(actions)
+                    .into_any_element()
+            })
+            .collect();
+
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(Self::section_header(
+                "2. 工作流列表行（settings/workflows_page.rs）",
+                "无描边来源标签 + 6px 绿色「当前」圆点指示",
+                cx,
+            ))
+            .child(settings_group("全部工作流", None, rows, cx))
             .into_any_element()
     }
 }
@@ -248,10 +321,10 @@ impl Render for PreviewPage {
                     .text_size(px(typography.small_size))
                     .text_color(cx.theme().foreground)
                     .child(
-                        "临时预览页（第 13 批 · 核心高频组件）：排队消息卡片与委派子智能体卡片。",
+                        "临时预览页（第 14 批 · 设置页核心大件）：MCP 服务器列表行与工作流列表行。",
                     ),
             )
-            .child(self.render_queue_demo(cx))
-            .child(self.render_delegation_demo(cx))
+            .child(self.render_mcp_demo(cx))
+            .child(self.render_workflow_demo(cx))
     }
 }

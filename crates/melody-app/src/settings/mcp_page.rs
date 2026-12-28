@@ -10,13 +10,14 @@
 
 use std::collections::BTreeMap;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     switch::Switch,
     tab::{Tab, TabBar},
-    v_flex, ActiveTheme as _, Disableable as _, Sizable as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::*;
 use melody_core::config::{
@@ -813,44 +814,42 @@ impl McpPage {
                 })
         };
 
-        let mut badges = h_flex().gap(px(6.)).items_center().child(
+        let mono = theme.mono_font_family.clone();
+        let mut badges = h_flex().gap(px(8.)).items_center().child(
             div()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(border)
+                .rounded(px(5.))
+                .bg(theme
+                    .muted
+                    .alpha(if theme.mode.is_dark() { 0.45 } else { 0.55 }))
+                .font_family(mono)
                 .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
                 .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
                 .font_weight(FontWeight(WEIGHT_MEDIUM))
                 .text_color(muted)
                 .child(summary.transport.as_str()),
         );
-        if summary.enabled {
-            badges = badges.child(
-                div()
-                    .px(px(6.))
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .text_color(success)
-                    .child("已启用"),
-            );
+        // 对齐 Kettu `.ui-ss-badge[data-tone='ok']`：6px 圆点 + 文本，无多余描边胶囊。
+        let (dot_color, status_label, status_text_color) = if summary.enabled {
+            (success, "已启用", theme.foreground)
         } else {
-            badges = badges.child(
-                div()
-                    .px(px(6.))
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .text_color(muted)
-                    .child("已停用"),
-            );
-        }
+            (muted, "已停用", muted)
+        };
+        badges = badges.child(
+            h_flex()
+                .items_center()
+                .gap(px(5.))
+                .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                .child(
+                    div()
+                        .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                        .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                        .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .text_color(status_text_color)
+                        .child(status_label),
+                ),
+        );
 
         let info = v_flex()
             .flex_1()
@@ -881,20 +880,23 @@ impl McpPage {
             .w_full()
             .gap(px(12.))
             .items_center()
+            .child(
+                div()
+                    .size(px(20.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(IconName::Wrench).size_4().text_color(muted)),
+            )
             .child(info)
             .child(toggle)
             .child(test)
             .child(edit)
             .child(delete);
-        let mut card = v_flex()
-            .w_full()
-            .gap(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(border)
-            .px(px(12.))
-            .py(px(8.))
-            .child(top);
+        // 已在 settings_group 卡片内：对齐 Kettu bot-mcp-tools.tsx，去掉多余的嵌套卡片描边。
+        let _ = border;
+        let mut card = v_flex().w_full().gap(px(8.)).child(top);
         if let Some(state) = probe {
             card = card.child(self.render_probe_state(&summary.id, &state, motion_enabled, cx));
         }
