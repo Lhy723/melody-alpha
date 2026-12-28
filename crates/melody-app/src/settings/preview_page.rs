@@ -1,33 +1,32 @@
-//! 临时「组件预览」设置页（第 12 批 —— 核心高频组件）：
-//! 1. **侧栏项目行 + 会话行树**（`shell/workbench/view.rs`）：精确对齐 Kettu `tokens.css` 与
-//!    `affect/sidebar.css`：`30px` 行高、`8px` 圆角、中性灰悬停/选中底色、16px 图标轴对齐；
-//! 2. **Git 变更文件列表**（`shell/workbench/context_panel.rs`）：悬停显现行尾操作按钮、
-//!    等宽计数胶囊与 `16×16` 柔和状态徽标。
+//! 临时「组件预览」设置页（第 13 批 —— 核心高频组件）：
+//! 1. **排队消息卡片**（`shell/workbench/view.rs` `render_queued_prompts`）：对齐 Kettu
+//!    `affect/composer.css` 的 `.kettu-queue__n` `18×18` 编号徽标、`12px` 圆角实底卡与细描边；
+//! 2. **委派子智能体卡片**（`shell/workbench/view.rs` `render_delegation_card`）：
+//!    `12px` 白/深 `#1c1c1f` 卡片、双层柔影与 Kettu 6px 圆点状态指示。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _,
+};
 use gpui_kit::*;
 
 use crate::app_state::AppState;
 use crate::settings::{settings_card_bg, settings_card_shadow};
-use crate::shell::workbench::agent_icon::agent_icon_for_theme;
-use crate::theme_bridge::{self, WEIGHT_MEDIUM, WEIGHT_NORMAL, WEIGHT_SEMIBOLD};
+use crate::theme_bridge;
 
-/// 临时组件展示页（第 12 批）。
+/// 临时组件展示页（第 13 批）。
 pub struct PreviewPage {
     app_state: Entity<AppState>,
-    ws_expanded: bool,
-    selected_session: usize,
+    delegation_running: bool,
 }
 
 impl PreviewPage {
-    /// 创建第 12 批组件预览页。
+    /// 创建第 13 批组件预览页。
     pub fn new(app_state: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
         Self {
             app_state,
-            ws_expanded: true,
-            selected_session: 0,
+            delegation_running: true,
         }
     }
 
@@ -52,283 +51,175 @@ impl PreviewPage {
             .into_any_element()
     }
 
-    /// 1. 侧栏项目行 + 会话行树（精确对齐 Kettu `tokens.css:1101-1105 / 1845-1849`）
-    fn render_sidebar_tree_demo(&self, cx: &Context<Self>) -> AnyElement {
+    /// 1. 排队消息卡片（`.kettu-queue__card` + `.kettu-queue__n`）
+    fn render_queue_demo(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
-        let muted = theme.muted_foreground;
-        let row_fg = if is_dark {
-            gpui::white().alpha(0.80)
-        } else {
-            gpui::black().alpha(0.78)
-        };
-        let active_fg = if is_dark {
-            gpui::white().alpha(0.90)
-        } else {
-            gpui::black().alpha(0.88)
-        };
-        let hover_bg = if is_dark {
-            gpui::white().alpha(0.05)
-        } else {
-            gpui::black().alpha(0.03)
-        };
-        let active_bg = if is_dark {
+        let card_bg = settings_card_bg(cx);
+        let border = if is_dark {
             gpui::white().alpha(0.08)
         } else {
-            gpui::black().alpha(0.055)
+            gpui::black().alpha(0.06)
         };
-        let weak_ws = cx.entity().downgrade();
-        let ws_row = h_flex()
-            .id("pv12-ws")
-            .w_full()
-            .h(px(30.))
-            .px_2()
-            .gap(px(6.))
-            .items_center()
-            .rounded(px(8.))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, _, cx| {
-                let _ = weak_ws.update(cx, |this, cx| {
-                    this.ws_expanded = !this.ws_expanded;
-                    cx.notify();
-                });
-            })
-            .child(
-                Icon::new(if self.ws_expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .with_size(px(12.))
-                .text_color(muted),
-            )
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::Folder)
-                            .with_size(px(15.))
-                            .text_color(muted),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
-                    .text_color(row_fg)
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .child("melody-alpha"),
-            );
-
-        let sessions = [
-            ("claude-code", "对齐侧栏项目与会话行", Some(theme.primary)),
-            ("opencode", "Git 文件列表悬停按钮", None),
-            ("codex", "排查设置页切换卡顿", Some(theme.warning)),
-        ];
-
-        let mut tree = v_flex()
-            .w(px(280.))
-            .p(px(8.))
-            .gap(px(2.))
-            .rounded(px(12.))
-            .bg(settings_card_bg(cx))
-            .border_1()
-            .border_color(theme.border.alpha(if is_dark { 0.55 } else { 0.62 }))
-            .shadow(settings_card_shadow(is_dark))
-            .child(ws_row);
-
-        if self.ws_expanded {
-            for (i, (agent_id, title, dot)) in sessions.iter().enumerate() {
-                let selected = self.selected_session == i;
-                let text_color = if selected { active_fg } else { row_fg };
-                let weak = cx.entity().downgrade();
-                tree = tree.child(
-                    h_flex()
-                        .id(SharedString::from(format!("pv12-s-{i}")))
-                        .w_full()
-                        .h(px(30.))
-                        .pl(px(22.))
-                        .pr(px(8.))
-                        .gap(px(8.))
-                        .items_center()
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .when(selected, |el| el.bg(active_bg))
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_click(move |_, _, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.selected_session = i;
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            div()
-                                .size(px(16.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(agent_icon_for_theme(agent_id, px(14.), text_color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.))
-                                .text_color(text_color)
-                                .font_weight(FontWeight(if selected {
-                                    WEIGHT_MEDIUM
-                                } else {
-                                    WEIGHT_NORMAL
-                                }))
-                                .child(*title),
-                        )
-                        .when_some(*dot, |el, color| {
-                            el.child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(color))
-                        }),
-                );
-            }
-        }
-
-        v_flex()
-            .w_full()
-            .gap(px(10.))
-            .child(Self::section_header(
-                "1. 侧栏项目行 + 会话行树（shell/workbench/view.rs）",
-                "30px 行高、8px 圆角、中性灰悬停/选中底色、15px 文件夹与 16px 真实 Agent 图标",
-                cx,
-            ))
-            .child(tree)
-            .into_any_element()
-    }
-
-    /// 2. Git 变更文件列表（悬停显现行尾操作 + 等宽计数胶囊）
-    fn render_git_list_demo(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let is_dark = theme.mode.is_dark();
-        let files = [
-            (
-                "M",
-                theme.warning,
-                "crates/melody-app/src/shell/workbench/view.rs",
-            ),
-            (
-                "M",
-                theme.warning,
-                "crates/melody-app/src/shell/workbench/context_panel.rs",
-            ),
-            (
-                "A",
-                theme.success,
-                "crates/melody-app/src/settings/preview_page.rs",
-            ),
-        ];
-
-        let rows = files.iter().enumerate().map(|(i, (code, color, path))| {
+        let items = ["跑一下 clippy 并修复剩余警告", "把改动总结成简洁的提交说明"];
+        let cards = items.iter().enumerate().map(|(i, text)| {
             h_flex()
-                .id(SharedString::from(format!("pv12-git-{i}")))
-                .group("pv12-git")
-                .h(px(28.))
                 .w_full()
-                .px(px(8.))
-                .gap(px(6.))
                 .items_center()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.foreground.alpha(0.045)))
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(border)
+                .bg(card_bg)
                 .child(
                     div()
                         .flex_shrink_0()
-                        .size(px(16.))
-                        .rounded(px(4.))
-                        .bg(color.alpha(0.14))
+                        .min_w(px(18.))
+                        .h(px(18.))
+                        .px(px(5.))
+                        .rounded(px(6.))
+                        .bg(theme.muted.alpha(if is_dark { 0.45 } else { 0.55 }))
+                        .border_1()
+                        .border_color(if is_dark {
+                            gpui::white().alpha(0.10)
+                        } else {
+                            gpui::black().alpha(0.08)
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                        .text_color(*color)
-                        .child(*code),
+                        .text_size(px(11.))
+                        .line_height(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child((i + 1).to_string()),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.5))
+                        .text_size(px(13.))
                         .text_color(theme.foreground)
-                        .child(*path),
+                        .child(*text),
                 )
                 .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap(px(4.))
-                        .opacity(0.0)
-                        .group_hover("pv12-git", |s| s.opacity(1.0))
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.primary)
+                        .child("立即引导"),
+                )
+                .child(
+                    div()
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
                         .child(
-                            Icon::new(IconName::Plus)
-                                .with_size(px(12.))
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            Icon::new(IconName::Undo)
-                                .with_size(px(12.))
+                            Icon::new(IconName::X)
+                                .with_size(px(11.))
                                 .text_color(theme.muted_foreground),
                         ),
                 )
         });
 
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(Self::section_header(
+                "1. 排队消息卡片（shell/workbench/view.rs）",
+                "对齐 Kettu .kettu-queue__n 18×18 编号徽标 + 12px 实底卡片与细描边",
+                cx,
+            ))
+            .child(v_flex().w_full().gap(px(6.)).children(cards))
+            .into_any_element()
+    }
+
+    /// 2. 委派子智能体卡片（`render_delegation_card`）
+    fn render_delegation_demo(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let weak = cx.entity().downgrade();
+        let dot_color = if self.delegation_running {
+            theme.primary
+        } else {
+            theme.success
+        };
+        let label = if self.delegation_running {
+            "运行中"
+        } else {
+            "已完成"
+        };
+
         let card = v_flex()
             .w_full()
-            .p(px(8.))
-            .gap(px(2.))
             .rounded(px(12.))
-            .bg(settings_card_bg(cx))
             .border_1()
             .border_color(theme.border.alpha(if is_dark { 0.55 } else { 0.62 }))
+            .bg(settings_card_bg(cx))
             .shadow(settings_card_shadow(is_dark))
+            .px(px(14.))
+            .py(px(12.))
+            .gap(px(6.))
             .child(
                 h_flex()
                     .w_full()
-                    .px(px(6.))
-                    .py(px(4.))
+                    .gap(px(8.))
                     .items_center()
-                    .justify_between()
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight(WEIGHT_MEDIUM))
-                            .text_color(theme.muted_foreground)
-                            .child("更改"),
+                        Icon::new(IconName::Split)
+                            .with_size(px(13.))
+                            .text_color(theme.muted_foreground),
                     )
                     .child(
                         div()
-                            .px(px(5.))
-                            .rounded(px(999.))
-                            .bg(theme.muted.alpha(0.32))
-                            .font_family(theme.mono_font_family.clone())
-                            .text_size(px(10.5))
-                            .line_height(px(15.))
-                            .text_color(theme.muted_foreground)
-                            .child("3"),
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("委派 · Codebase Researcher"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(label),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("pv13-del-toggle")
+                            .ghost()
+                            .small()
+                            .label("切换状态")
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.delegation_running = !this.delegation_running;
+                                    cx.notify();
+                                });
+                            }),
                     ),
             )
-            .children(rows);
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(relative(1.4))
+                    .text_color(theme.muted_foreground)
+                    .child("检索工作区里所有未对齐 Kettu 规范的核心组件与对应 CSS 行号。"),
+            );
 
         v_flex()
             .w_full()
             .gap(px(10.))
             .child(Self::section_header(
-                "2. Git 变更文件列表（shell/workbench/context_panel.rs）",
-                "悬停到文件行上才显现 + / 撤销图标，顶部右侧显示等宽计数胶囊",
+                "2. 委派子智能体卡片（shell/workbench/view.rs）",
+                "12px 圆角白/深 #1c1c1f 卡片 + 双层柔影 + 6px 圆点状态指示",
                 cx,
             ))
             .child(card)
@@ -356,9 +247,11 @@ impl Render for PreviewPage {
                     .border_color(cx.theme().primary.alpha(0.25))
                     .text_size(px(typography.small_size))
                     .text_color(cx.theme().foreground)
-                    .child("临时预览页（第 12 批 · 核心高频组件）：侧栏项目+会话行树与 Git 变更文件列表。"),
+                    .child(
+                        "临时预览页（第 13 批 · 核心高频组件）：排队消息卡片与委派子智能体卡片。",
+                    ),
             )
-            .child(self.render_sidebar_tree_demo(cx))
-            .child(self.render_git_list_demo(cx))
+            .child(self.render_queue_demo(cx))
+            .child(self.render_delegation_demo(cx))
     }
 }

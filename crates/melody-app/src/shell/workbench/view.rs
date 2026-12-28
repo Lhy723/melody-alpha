@@ -11107,15 +11107,27 @@ impl WorkbenchView {
                     move || format!("wb-queue-steer-{id}"),
                 )
             });
+            let is_dark = cx.theme().mode.is_dark();
+            let queue_card_bg: Hsla = if is_dark {
+                gpui::rgb(0x1c1c1f).into()
+            } else {
+                cx.theme().background
+            };
+            let queue_border = if is_dark {
+                gpui::white().alpha(0.08)
+            } else {
+                gpui::black().alpha(0.06)
+            };
+            let _ = (border, surface);
             let remove = probe_dynamic(
                 div()
                     .id(SharedString::from(format!("wb-queue-remove-{id}")))
-                    .size(px(18.))
+                    .size(px(20.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
+                    .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|style| style.bg(hover))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -11127,23 +11139,40 @@ impl WorkbenchView {
                     .child(Icon::new(IconName::X).with_size(px(11.)).text_color(muted)),
                 move || format!("wb-queue-remove-{id}"),
             );
+            let num_badge = div()
+                .flex_shrink_0()
+                .min_w(px(18.))
+                .h(px(18.))
+                .px(px(5.))
+                .rounded(px(6.))
+                .bg(cx.theme().muted.alpha(if is_dark { 0.45 } else { 0.55 }))
+                .border_1()
+                .border_color(if is_dark {
+                    gpui::white().alpha(0.10)
+                } else {
+                    gpui::black().alpha(0.08)
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .line_height(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(muted)
+                .child((index + 1).to_string());
             let card = probe_dynamic(
                 h_flex()
                     .id(SharedString::from(format!("wb-queue-card-{id}")))
                     .w_full()
                     .items_center()
-                    .gap_2()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(10.))
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(border.alpha(0.5))
-                    .bg(surface.alpha(0.35))
-                    .child(
-                        Icon::new(IconName::Clock)
-                            .with_size(px(12.))
-                            .text_color(primary.alpha(0.8)),
-                    )
+                    .border_color(queue_border)
+                    .bg(queue_card_bg)
+                    .child(num_badge)
                     .child(
                         div()
                             .flex_1()
@@ -13995,23 +14024,41 @@ fn render_delegation_card(
             })
     });
 
+    let is_dark = theme.mode.is_dark();
+    let card_bg: Hsla = if is_dark {
+        gpui::rgb(0x1c1c1f).into()
+    } else {
+        theme.background
+    };
+    let card_border = theme.border.alpha(if is_dark { 0.55 } else { 0.62 });
     let mut body = v_flex()
         .w_full()
-        .rounded(px(9.))
+        .rounded(px(12.))
         .border_1()
-        .border_color(theme.border)
-        .bg(theme.muted.alpha(0.25))
-        .px_3()
-        .py_2()
-        .gap_1()
+        .border_color(card_border)
+        .bg(card_bg)
+        .shadow(if is_dark {
+            vec![
+                box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.28)),
+                box_shadow(px(0.), px(1.), px(2.), px(0.), black().opacity(0.20)),
+            ]
+        } else {
+            vec![
+                box_shadow(px(0.), px(2.), px(8.), px(0.), black().opacity(0.05)),
+                box_shadow(px(0.), px(1.), px(2.), px(0.), black().opacity(0.04)),
+            ]
+        })
+        .px(px(14.))
+        .py(px(12.))
+        .gap(px(6.))
         .child(
             h_flex()
                 .w_full()
-                .gap_2()
+                .gap(px(8.))
                 .items_center()
                 .child(
                     Icon::new(gpui_kit::assets::IconName::Split)
-                        .with_size(px(11.))
+                        .with_size(px(13.))
                         .text_color(muted),
                 )
                 .child(
@@ -14021,14 +14068,17 @@ fn render_delegation_card(
                         .child(format!("委派 · {agent_name}")),
                 )
                 .child(
-                    div()
-                        .rounded(px(4.))
-                        .bg(color.alpha(0.12))
-                        .px(px(5.))
-                        .py(px(1.))
-                        .text_size(px(typography.caption_size))
-                        .text_color(color)
-                        .child(label),
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().size(px(6.)).rounded_full().bg(color))
+                        .child(
+                            div()
+                                .text_size(px(typography.caption_size))
+                                .text_color(muted)
+                                .child(label),
+                        ),
                 )
                 .child(div().flex_1())
                 .child(open)
