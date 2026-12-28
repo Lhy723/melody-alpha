@@ -1576,7 +1576,6 @@ impl WorkbenchView {
             surface,
             foreground,
             subtitle,
-            primary,
             panel,
             ..
         } = palette;
@@ -1695,8 +1694,8 @@ impl WorkbenchView {
             .justify_between()
             .gap(px(8.))
             .border_b_1()
-            .border_color(border.alpha(0.5))
-            .bg(panel.alpha(0.55))
+            .border_color(border.alpha(0.6))
+            .bg(panel.alpha(0.84))
             .px(px(12.))
             .py(px(8.))
             .child(
@@ -1708,7 +1707,7 @@ impl WorkbenchView {
                     .child(
                         Icon::new(IconName::Sparkles)
                             .with_size(px(13.))
-                            .text_color(primary),
+                            .text_color(subtitle),
                     )
                     .child(
                         div()
@@ -1800,8 +1799,8 @@ impl WorkbenchView {
                 .w_full()
                 .rounded(px(16.))
                 .border_1()
-                .border_color(border.alpha(0.6))
-                .bg(surface.alpha(0.26))
+                .border_color(border.alpha(0.75))
+                .bg(surface.alpha(0.42))
                 .overflow_hidden()
                 .child(header)
                 .child(body)
@@ -1928,8 +1927,8 @@ fn render_workflow_progress(
         .justify_between()
         .gap(px(8.))
         .border_b_1()
-        .border_color(border.alpha(0.5))
-        .bg(panel.alpha(0.55))
+        .border_color(border.alpha(0.6))
+        .bg(panel.alpha(0.84))
         .px(px(12.))
         .py(px(8.))
         .child(
@@ -2007,8 +2006,8 @@ fn render_workflow_progress(
             .w_full()
             .rounded(px(16.))
             .border_1()
-            .border_color(border.alpha(0.6))
-            .bg(surface.alpha(0.26))
+            .border_color(border.alpha(0.75))
+            .bg(surface.alpha(0.42))
             .overflow_hidden()
             .child(header)
             .child(
@@ -2093,11 +2092,11 @@ fn step_visual(state: Option<WorkflowStepState>, style: &BlueprintStyle<'_>) -> 
         Some(WorkflowStepState::Running) => StepVisual {
             accent: primary,
             badge: Some(("运行中", primary)),
-            disc_bg: primary.alpha(0.16),
+            disc_bg: primary.alpha(0.12),
             disc_fg: primary,
-            disc_border: primary.alpha(0.5),
+            disc_border: primary.alpha(0.45),
             icon: Some(IconName::Clock),
-            card_border: primary.alpha(0.6),
+            card_border: primary.alpha(0.48),
             active: true,
             ..neutral
         },
@@ -2553,8 +2552,8 @@ fn blueprint_step_card(
         .items_center()
         .gap(px(6.))
         .border_t_1()
-        .border_color(border.alpha(0.5))
-        .bg(surface.alpha(0.55))
+        .border_color(border.alpha(0.55))
+        .bg(surface.alpha(0.64))
         .px(px(10.))
         .py(px(5.))
         .child(agent_preset_chip(
@@ -2632,7 +2631,7 @@ fn blueprint_step_card(
             motion::transition_id("wb-wf-active-step", &key, style.animation_generation),
             Animation::new(motion::DURATION_PULSE_ATTENTION).with_easing(motion::ease_standard),
             move |this, delta| {
-                this.border_color(accent.alpha(0.6 + 0.4 * motion::pulse_opacity(delta)))
+                this.border_color(accent.alpha(0.42 + 0.36 * motion::pulse_opacity(delta)))
             },
         )
         .into_any_element()
@@ -2730,7 +2729,7 @@ fn blueprint_gate_card(
             motion::transition_id("wb-wf-active-gate", &key, style.animation_generation),
             Animation::new(motion::DURATION_PULSE_ATTENTION).with_easing(motion::ease_standard),
             move |this, delta| {
-                this.border_color(accent.alpha(0.7 + 0.3 * motion::pulse_opacity(delta)))
+                this.border_color(accent.alpha(0.50 + 0.35 * motion::pulse_opacity(delta)))
             },
         )
         .into_any_element()
@@ -2832,7 +2831,7 @@ fn blueprint_end_row(phase: Option<&WorkflowRunPhase>, style: &BlueprintStyle<'_
         .justify_center()
         .bg(panel)
         .border_1()
-        .border_color(accent.alpha(0.45))
+        .border_color(accent.alpha(0.35))
         .child(content)
         .into_any_element();
     let row = h_flex()

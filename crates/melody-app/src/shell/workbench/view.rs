@@ -4832,12 +4832,13 @@ impl WorkbenchView {
                     )
                 }
             };
+            // 对齐 Kettu `session/outline.css:202-211` `.ks-outline__item`：当前项用中性墨色 + 中等字重，去主色蓝底。
             let variant = ButtonCustomVariant::new(cx)
-                .foreground(if active { primary } else { foreground })
+                .foreground(if active { foreground } else { muted })
                 .hover(hover)
-                .active(primary.alpha(0.16));
+                .active(foreground.alpha(0.08));
             let variant = if active {
-                variant.color(primary.alpha(0.12))
+                variant.color(foreground.alpha(0.075))
             } else {
                 variant
             };
@@ -4847,7 +4848,12 @@ impl WorkbenchView {
                     .small()
                     .w_full()
                     .accessibility_label(label.clone())
-                    .child(div().text_size(px(typography.small_size)).child(label))
+                    .child(
+                        div()
+                            .text_size(px(typography.small_size))
+                            .when(active, |el| el.font_weight(FontWeight(WEIGHT_MEDIUM)))
+                            .child(label),
+                    )
                     .on_click(move |_, _, cx| {
                         let _ = weak_entry
                             .update(cx, |view, cx| view.jump_to_outline(index, block, cx));
@@ -4916,7 +4922,6 @@ impl WorkbenchView {
             panel,
             foreground,
             hover,
-            primary,
             ..
         } = palette;
         let item = |weak: &WeakEntity<Self>,
@@ -4929,7 +4934,7 @@ impl WorkbenchView {
             let variant = ButtonCustomVariant::new(cx)
                 .foreground(foreground)
                 .hover(hover)
-                .active(primary.alpha(0.18));
+                .active(foreground.alpha(0.08));
             probe(
                 Button::new(selector)
                     .custom(variant)
@@ -9736,12 +9741,12 @@ impl WorkbenchView {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(if selected {
-                        primary.alpha(0.45)
+                        foreground.alpha(0.28)
                     } else {
                         border.alpha(0.55)
                     })
                     .bg(if selected {
-                        primary.alpha(0.10)
+                        foreground.alpha(0.065)
                     } else {
                         surface.alpha(0.10)
                     })
@@ -12117,7 +12122,8 @@ impl WorkbenchView {
             let theme = cx.theme();
             (
                 theme.muted_foreground,
-                theme.primary.alpha(0.12),
+                // 对齐 Kettu `affect/model-picker.css` 浮层选中行中性底色，保留主色勾选标。
+                theme.foreground.alpha(0.075),
                 theme.primary,
                 theme.foreground,
                 theme.background,
@@ -15028,7 +15034,7 @@ pub(super) fn model_row(
         .w_full()
         .gap_2()
         .items_center()
-        .rounded(px(5.))
+        .rounded(px(7.))
         .px(px(8.))
         .py(px(5.))
         .cursor_pointer()

@@ -16,7 +16,7 @@ use agents_db::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     box_shadow,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -893,7 +893,7 @@ fn page_frame(
     subtitle: &str,
     badge: Option<String>,
     palette: &ShellPalette,
-    selection: Hsla,
+    _selection: Hsla,
     motion_enabled: bool,
     body: AnyElement,
 ) -> AnyElement {
@@ -928,10 +928,11 @@ fn page_frame(
                                     .px(px(8.))
                                     .py(px(2.))
                                     .rounded_full()
-                                    .bg(selection.alpha(0.8))
+                                    .bg(palette.muted_text.alpha(0.12))
                                     .text_size(px(PAGE_CAPTION_FONT_SIZE))
                                     .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
                                     .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                    .text_color(palette.muted_text)
                                     .child(badge),
                             )
                         }),
@@ -953,16 +954,15 @@ fn page_frame(
     )
 }
 
-/// 带真实数据的概览卡片。
+/// 带真实数据的概览卡片（对齐 Kettu `overview.css` / `artifacts.css` `--card` + `--card-shadow`）。
 fn stat_card(
     title: &str,
     value: &str,
     hint: &str,
     palette: &ShellPalette,
-    selection: Hsla,
+    _selection: Hsla,
 ) -> AnyElement {
-    let hover_bg = selection.alpha(0.9);
-    let hover_border = palette.muted_text.alpha(0.36);
+    let hover_border = palette.muted_text.alpha(0.28);
     v_flex()
         .id(SharedString::from(format!("stat-card-{title}")))
         .flex_1()
@@ -970,16 +970,13 @@ fn stat_card(
         .gap(px(6.))
         .p(px(14.))
         .rounded(px(12.))
-        .bg(selection.alpha(0.45))
+        .bg(palette.card_bg)
         .border_1()
-        .border_color(palette.muted_text.alpha(0.18))
-        .shadow(vec![
-            box_shadow(px(0.), px(2.), px(8.), px(0.), black().opacity(0.04)),
-            box_shadow(px(0.), px(1.), px(2.), px(0.), black().opacity(0.03)),
-        ])
+        .border_color(palette.card_border)
+        .shadow(vec![palette.card_shadow.clone()])
         .hover(move |s| {
-            s.bg(hover_bg).border_color(hover_border).shadow(vec![
-                box_shadow(px(0.), px(4.), px(12.), px(0.), black().opacity(0.08)),
+            s.border_color(hover_border).shadow(vec![
+                box_shadow(px(0.), px(4.), px(12.), px(0.), black().opacity(0.07)),
                 box_shadow(px(0.), px(1.), px(3.), px(0.), black().opacity(0.04)),
             ])
         })
@@ -1250,7 +1247,7 @@ fn session_board_section(
     on_workspace: &BoardWorkspaceHandler,
     on_clear_filters: &ClickHandler,
     palette: &ShellPalette,
-    selection: Hsla,
+    _selection: Hsla,
     motion_enabled: bool,
     cx: &App,
 ) -> AnyElement {
@@ -1292,10 +1289,11 @@ fn session_board_section(
                         .px(px(8.))
                         .py(px(2.))
                         .rounded_full()
-                        .bg(selection.alpha(0.8))
+                        .bg(palette.muted_text.alpha(0.12))
                         .text_size(px(PAGE_CAPTION_FONT_SIZE))
                         .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
                         .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .text_color(palette.muted_text)
                         .child(badge),
                 )
             })
@@ -1477,16 +1475,40 @@ fn session_board_section(
     for filter in BoardStatusFilter::ALL {
         let on_select = on_status_filter.clone();
         let active = view.status == filter;
+        let variant = if active {
+            ButtonCustomVariant::new(cx)
+                .color(palette.text.alpha(0.075))
+                .foreground(palette.text)
+                .hover(palette.text.alpha(0.10))
+                .active(palette.text.alpha(0.12))
+        } else {
+            ButtonCustomVariant::new(cx)
+                .color(transparent_black())
+                .foreground(palette.muted_text)
+                .hover(palette.text.alpha(0.045))
+                .active(palette.text.alpha(0.075))
+        };
+        let chip_border = if active {
+            palette.text.alpha(0.20)
+        } else {
+            palette.muted_text.alpha(0.18)
+        };
         chips = chips.child(
-            Button::new(ElementId::Name(SharedString::from(format!(
-                "kettu-board-status-{}",
-                filter.key()
-            ))))
-            .small()
-            .when(active, |button| button.primary())
-            .when(!active, |button| button.ghost())
-            .label(format!("{} {}", filter.label(), counts.count(filter)))
-            .on_click(move |event, window, cx| on_select(event, window, cx, filter)),
+            div()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(chip_border)
+                .overflow_hidden()
+                .child(
+                    Button::new(ElementId::Name(SharedString::from(format!(
+                        "kettu-board-status-{}",
+                        filter.key()
+                    ))))
+                    .small()
+                    .custom(variant)
+                    .label(format!("{} {}", filter.label(), counts.count(filter)))
+                    .on_click(move |event, window, cx| on_select(event, window, cx, filter)),
+                ),
         );
     }
 
@@ -1541,13 +1563,18 @@ fn session_board_section(
         let primary = cx.theme().primary;
         let mut list = v_flex()
             .w_full()
-            .rounded(px(10.))
+            .rounded(px(12.))
+            .bg(palette.card_bg)
             .border_1()
-            .border_color(palette.muted_text.alpha(0.14));
-        for entry in &filtered {
+            .border_color(palette.card_border)
+            .shadow(vec![palette.card_shadow.clone()])
+            .overflow_hidden();
+        let row_hover = palette.text.alpha(0.04);
+        for (index, entry) in filtered.iter().enumerate() {
             let on_resume = on_resume.clone();
             let workspace_id = entry.workspace_id.clone();
             let session_id = entry.session_id.clone();
+            let is_last = index + 1 == filtered.len();
             let status_color = match entry.status {
                 SessionStatus::Running => primary,
                 SessionStatus::WaitingApproval => warning,
@@ -1570,14 +1597,15 @@ fn session_board_section(
                     .gap(px(10.))
                     .px(px(12.))
                     .py(px(8.))
-                    .border_b_1()
-                    .border_color(palette.muted_text.alpha(0.08))
+                    .when(!is_last, |el| {
+                        el.border_b_1().border_color(palette.muted_text.alpha(0.08))
+                    })
                     .cursor_pointer()
-                    .hover(|style| style.bg(selection.alpha(0.35)))
+                    .hover(move |style| style.bg(row_hover))
                     .on_click(move |event, window, cx| {
                         on_resume(event, window, cx, workspace_id.clone(), session_id.clone());
                     })
-                    .child(div().size(px(7.)).rounded(px(999.)).bg(status_color))
+                    .child(div().size(px(6.)).rounded(px(999.)).bg(status_color))
                     .child(
                         div()
                             .w(px(64.))
@@ -1987,12 +2015,17 @@ impl RenderOnce for ArtifactsPage {
             };
             let mut list = v_flex()
                 .w_full()
-                .rounded(px(10.))
+                .rounded(px(12.))
+                .bg(palette.card_bg)
                 .border_1()
-                .border_color(palette.muted_text.alpha(0.14));
-            for entry in &self.data.entries {
+                .border_color(palette.card_border)
+                .shadow(vec![palette.card_shadow.clone()])
+                .overflow_hidden();
+            let row_hover = palette.text.alpha(0.04);
+            for (index, entry) in self.data.entries.iter().enumerate() {
                 let on_open = self.on_open.clone();
                 let relative_path = entry.relative_path.clone();
+                let is_last = index + 1 == self.data.entries.len();
                 list = list.child(
                     h_flex()
                         .id(ElementId::Name(SharedString::from(format!(
@@ -2004,10 +2037,11 @@ impl RenderOnce for ArtifactsPage {
                         .gap(px(10.))
                         .px(px(12.))
                         .py(px(7.))
-                        .border_b_1()
-                        .border_color(palette.muted_text.alpha(0.08))
+                        .when(!is_last, |el| {
+                            el.border_b_1().border_color(palette.muted_text.alpha(0.08))
+                        })
                         .cursor_pointer()
-                        .hover(|style| style.bg(selection.alpha(0.35)))
+                        .hover(move |style| style.bg(row_hover))
                         .on_click(move |event, window, cx| {
                             on_open(event, window, cx, relative_path.clone());
                         })
@@ -2281,51 +2315,76 @@ impl RenderOnce for RoutinesPage {
             },
         };
 
+        let kind_variant = |active: bool| {
+            if active {
+                ButtonCustomVariant::new(cx)
+                    .color(palette.text.alpha(0.075))
+                    .foreground(palette.text)
+                    .hover(palette.text.alpha(0.10))
+                    .active(palette.text.alpha(0.12))
+            } else {
+                ButtonCustomVariant::new(cx)
+                    .color(transparent_black())
+                    .foreground(palette.muted_text)
+                    .hover(palette.text.alpha(0.045))
+                    .active(palette.text.alpha(0.075))
+            }
+        };
+        let kind_border = |active: bool| {
+            if active {
+                palette.text.alpha(0.20)
+            } else {
+                palette.muted_text.alpha(0.18)
+            }
+        };
         let on_kind = self.actions.on_select_schedule_kind.clone();
-        let every_button = Button::new("kettu-routine-schedule-every")
-            .small()
-            .when(
-                self.form_schedule_kind == RoutineScheduleKind::Every,
-                |button| button.primary(),
-            )
-            .when(
-                self.form_schedule_kind != RoutineScheduleKind::Every,
-                |button| button.ghost(),
-            )
-            .label("按间隔")
-            .on_click(move |event, window, cx| {
-                on_kind(event, window, cx, RoutineScheduleKind::Every);
-            });
+        let every_active = self.form_schedule_kind == RoutineScheduleKind::Every;
+        let every_button = div()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(kind_border(every_active))
+            .overflow_hidden()
+            .child(
+                Button::new("kettu-routine-schedule-every")
+                    .small()
+                    .custom(kind_variant(every_active))
+                    .label("按间隔")
+                    .on_click(move |event, window, cx| {
+                        on_kind(event, window, cx, RoutineScheduleKind::Every);
+                    }),
+            );
         let on_kind = self.actions.on_select_schedule_kind.clone();
-        let daily_button = Button::new("kettu-routine-schedule-daily")
-            .small()
-            .when(
-                self.form_schedule_kind == RoutineScheduleKind::Daily,
-                |button| button.primary(),
-            )
-            .when(
-                self.form_schedule_kind != RoutineScheduleKind::Daily,
-                |button| button.ghost(),
-            )
-            .label("每日时间")
-            .on_click(move |event, window, cx| {
-                on_kind(event, window, cx, RoutineScheduleKind::Daily);
-            });
+        let daily_active = self.form_schedule_kind == RoutineScheduleKind::Daily;
+        let daily_button = div()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(kind_border(daily_active))
+            .overflow_hidden()
+            .child(
+                Button::new("kettu-routine-schedule-daily")
+                    .small()
+                    .custom(kind_variant(daily_active))
+                    .label("每日时间")
+                    .on_click(move |event, window, cx| {
+                        on_kind(event, window, cx, RoutineScheduleKind::Daily);
+                    }),
+            );
         let on_kind = self.actions.on_select_schedule_kind.clone();
-        let at_button = Button::new("kettu-routine-schedule-at")
-            .small()
-            .when(
-                self.form_schedule_kind == RoutineScheduleKind::At,
-                |button| button.primary(),
-            )
-            .when(
-                self.form_schedule_kind != RoutineScheduleKind::At,
-                |button| button.ghost(),
-            )
-            .label("一次性")
-            .on_click(move |event, window, cx| {
-                on_kind(event, window, cx, RoutineScheduleKind::At);
-            });
+        let at_active = self.form_schedule_kind == RoutineScheduleKind::At;
+        let at_button = div()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(kind_border(at_active))
+            .overflow_hidden()
+            .child(
+                Button::new("kettu-routine-schedule-at")
+                    .small()
+                    .custom(kind_variant(at_active))
+                    .label("一次性")
+                    .on_click(move |event, window, cx| {
+                        on_kind(event, window, cx, RoutineScheduleKind::At);
+                    }),
+            );
 
         let schedule_input = match self.form_schedule_kind {
             RoutineScheduleKind::Every => {
@@ -2367,10 +2426,11 @@ impl RenderOnce for RoutinesPage {
             .w_full()
             .gap(px(10.))
             .p(px(14.))
-            .rounded(px(10.))
-            .bg(selection.alpha(0.45))
+            .rounded(px(12.))
+            .bg(palette.card_bg)
             .border_1()
-            .border_color(palette.muted_text.alpha(0.14))
+            .border_color(palette.card_border)
+            .shadow(vec![palette.card_shadow.clone()])
             .child(
                 div()
                     .text_size(px(PAGE_ROW_FONT_SIZE))
@@ -2621,7 +2681,7 @@ fn routine_row(
     now_ms: i64,
     actions: &RoutinesPageActions,
     palette: &ShellPalette,
-    selection: Hsla,
+    _selection: Hsla,
 ) -> AnyElement {
     let on_toggle = actions.on_toggle.clone();
     let toggle_id = routine.id.clone();
@@ -2779,7 +2839,7 @@ fn routine_row(
                             .px(px(6.))
                             .py(px(1.))
                             .rounded(px(5.))
-                            .bg(selection.alpha(0.65))
+                            .bg(palette.muted_text.alpha(0.12))
                             .text_size(px(PAGE_CAPTION_FONT_SIZE))
                             .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
                             .font_weight(FontWeight(WEIGHT_MEDIUM))
@@ -3046,9 +3106,9 @@ fn usage_bar_segment(height: f32, color: Hsla) -> Option<AnyElement> {
 ///
 /// 没有记录的日子保留零柱与真实日期，不跳过、不伪造；整段 7 天为零时给出明确提示。
 fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> AnyElement {
-    let selection = cx.theme().sidebar_accent;
+    let input_color = cx.theme().primary.alpha(0.82);
     let output_color = cx.theme().info;
-    let cache_color = palette.muted_text.alpha(0.55);
+    let cache_color = palette.muted_text.alpha(0.42);
     let max_total = days
         .iter()
         .map(|day| day.totals.total().max(0))
@@ -3074,7 +3134,7 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
     let legend = h_flex()
         .items_center()
         .gap(px(12.))
-        .child(legend_dot(selection, "输入"))
+        .child(legend_dot(input_color, "输入"))
         .child(legend_dot(output_color, "输出"))
         .child(legend_dot(cache_color, "缓存"));
 
@@ -3112,7 +3172,7 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
                 .rounded_t(px(4.))
                 .overflow_hidden()
                 .justify_end();
-            if let Some(segment) = usage_bar_segment(segment_height(totals.input), selection) {
+            if let Some(segment) = usage_bar_segment(segment_height(totals.input), input_color) {
                 bar = bar.child(segment);
             }
             if let Some(segment) = usage_bar_segment(segment_height(totals.output), output_color) {
@@ -3158,8 +3218,13 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
                         div()
                             .text_size(px(PAGE_CAPTION_FONT_SIZE))
                             .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
+                            .font_weight(FontWeight(if is_today {
+                                WEIGHT_MEDIUM
+                            } else {
+                                WEIGHT_NORMAL
+                            }))
                             .text_color(if is_today {
-                                selection
+                                palette.text
                             } else {
                                 palette.muted_text
                             })
@@ -3173,9 +3238,11 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
         .w_full()
         .gap(px(10.))
         .p(px(14.))
-        .rounded(px(10.))
+        .rounded(px(12.))
+        .bg(palette.card_bg)
         .border_1()
-        .border_color(palette.muted_text.alpha(0.14))
+        .border_color(palette.card_border)
+        .shadow(vec![palette.card_shadow.clone()])
         .child(
             h_flex()
                 .w_full()
@@ -3206,7 +3273,7 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
 
 /// 月度预算卡片：已配置时是真实进度环（本月合计 vs 预算）；未配置时是诚实的未设置提示。
 fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyElement {
-    let selection = cx.theme().sidebar_accent;
+    let primary = cx.theme().primary;
     let warning = cx.theme().warning;
     let danger = cx.theme().danger;
     let used = page.data.month_to_date.total().max(0);
@@ -3221,7 +3288,7 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
     let ring_color = match budget_level(used, budget) {
         Some(BudgetLevel::Over) => danger,
         Some(BudgetLevel::Warning) => warning,
-        _ if budget.is_some() => selection,
+        _ if budget.is_some() => primary,
         _ => palette.muted_text,
     };
     let ring = ProgressCircle::new("kettu-usage-budget-ring")
@@ -3296,10 +3363,11 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
         .w_full()
         .gap(px(10.))
         .p(px(14.))
-        .rounded(px(10.))
-        .bg(selection.alpha(0.35))
+        .rounded(px(12.))
+        .bg(palette.card_bg)
         .border_1()
-        .border_color(palette.muted_text.alpha(0.14))
+        .border_color(palette.card_border)
+        .shadow(vec![palette.card_shadow.clone()])
         .child(
             h_flex()
                 .w_full()
@@ -3317,10 +3385,11 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
                         .px(px(6.))
                         .py(px(1.))
                         .rounded_full()
-                        .bg(selection.alpha(0.8))
+                        .bg(palette.muted_text.alpha(0.12))
                         .text_size(px(PAGE_CAPTION_FONT_SIZE))
                         .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
                         .font_weight(FontWeight(WEIGHT_MEDIUM))
+                        .text_color(palette.muted_text)
                         .child("本机统计"),
                 ),
         )
@@ -3443,9 +3512,12 @@ fn usage_totals_table(data: &UsageData, palette: &ShellPalette) -> AnyElement {
     ];
     let mut table = v_flex()
         .w_full()
-        .rounded(px(10.))
+        .rounded(px(12.))
+        .bg(palette.card_bg)
         .border_1()
-        .border_color(palette.muted_text.alpha(0.14))
+        .border_color(palette.card_border)
+        .shadow(vec![palette.card_shadow.clone()])
+        .overflow_hidden()
         .child(usage_totals_row(
             "范围",
             [
@@ -3481,28 +3553,36 @@ fn usage_rank_section(
     entries: &[UsageEntry],
     empty_hint: &str,
     palette: &ShellPalette,
-    selection: Hsla,
+    _selection: Hsla,
 ) -> AnyElement {
-    let mut list = v_flex().w_full().gap(px(2.));
-    if entries.is_empty() {
-        list = list.child(
-            div()
-                .text_size(px(PAGE_HINT_FONT_SIZE))
-                .line_height(px(PAGE_HINT_LINE_HEIGHT))
-                .text_color(palette.muted_text)
-                .child(empty_hint.to_string()),
-        );
+    let list_body = if entries.is_empty() {
+        div()
+            .text_size(px(PAGE_HINT_FONT_SIZE))
+            .line_height(px(PAGE_HINT_LINE_HEIGHT))
+            .text_color(palette.muted_text)
+            .child(empty_hint.to_string())
+            .into_any_element()
     } else {
-        for entry in entries {
-            list = list.child(
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(12.))
+            .bg(palette.card_bg)
+            .border_1()
+            .border_color(palette.card_border)
+            .shadow(vec![palette.card_shadow.clone()])
+            .overflow_hidden();
+        for (index, entry) in entries.iter().enumerate() {
+            let is_last = index + 1 == entries.len();
+            card = card.child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .gap(px(8.))
                     .px(px(12.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .bg(selection.alpha(0.35))
+                    .py(px(7.))
+                    .when(!is_last, |el| {
+                        el.border_b_1().border_color(palette.muted_text.alpha(0.08))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -3537,7 +3617,8 @@ fn usage_rank_section(
                     ),
             );
         }
-    }
+        card.into_any_element()
+    };
     v_flex()
         .w_full()
         .gap(px(8.))
@@ -3548,7 +3629,7 @@ fn usage_rank_section(
                 .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                 .child(title.to_string()),
         )
-        .child(list)
+        .child(list_body)
         .into_any_element()
 }
 

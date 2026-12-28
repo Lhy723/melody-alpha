@@ -14,7 +14,7 @@ use agents_acp::{
 use agents_db::{Message, MessageRole, Session};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1089,30 +1089,51 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    /// 工具栏：说明文字 + 刷新按钮。
+    /// 工具栏：说明文字 + 刷新按钮（对齐 Kettu `session-import.css:52-61` `.kettu-imp__toolbar`）。
     fn render_import_toolbar(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let foreground = theme.foreground;
+        let hover = theme.muted.alpha(0.32);
+        let tray_bg = theme.muted.alpha(0.22);
+        let surface = theme.background;
         let scanning = self.import_state.scanning;
         let refresh = {
             let weak = weak.clone();
-            Button::new("wb-import-refresh")
-                .ghost()
-                .small()
-                .label(if scanning { "扫描中…" } else { "刷新" })
-                .icon(Icon::new(IconName::RefreshCw).size_4())
-                .disabled(scanning)
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| view.start_import_scan(cx));
-                })
+            let variant = ButtonCustomVariant::new(cx)
+                .color(surface)
+                .foreground(muted)
+                .hover(hover)
+                .active(foreground.alpha(0.08));
+            div()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border.alpha(0.85))
+                .overflow_hidden()
+                .child(
+                    Button::new("wb-import-refresh")
+                        .custom(variant)
+                        .small()
+                        .label(if scanning { "扫描中…" } else { "刷新" })
+                        .icon(Icon::new(IconName::RefreshCw).size_4())
+                        .disabled(scanning)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| view.start_import_scan(cx));
+                        }),
+                )
         };
         h_flex()
             .w_full()
             .flex_shrink_0()
             .gap_2()
             .items_center()
-            .px(px(12.))
-            .pt(px(8.))
-            .pb(px(6.))
+            .px(px(14.))
+            .py(px(10.))
+            .bg(tray_bg)
+            .border_t_1()
+            .border_b_1()
+            .border_color(border.alpha(0.45))
             .child(
                 div()
                     .flex_1()
@@ -1126,48 +1147,97 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    /// Agent 筛选芯片：全部 + 每个 Agent 的会话数。
-    fn render_import_chips(&self, weak: &WeakEntity<Self>, _cx: &mut Context<Self>) -> AnyElement {
+    /// Agent 筛选芯片：全部 + 每个 Agent 的会话数（对齐 `session-import.css:178-221` `.kettu-imp__chip`）。
+    fn render_import_chips(&self, weak: &WeakEntity<Self>, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.import_state;
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let surface = theme.background;
+        let hover_bg = theme.muted.alpha(0.28);
         let chips = agent_chips(&state.transcripts, &state.agent_names);
-        let all_active = state.agent_filter.is_none();
-        let all = {
+        let make_chip = |id: SharedString,
+                         label: String,
+                         count: usize,
+                         active: bool,
+                         target: Option<String>,
+                         weak: &WeakEntity<Self>| {
             let weak = weak.clone();
-            Button::new("wb-import-chip-all")
-                .ghost()
-                .small()
-                .selected(all_active)
-                .label(format!("全部 {}", state.transcripts.len()))
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| view.set_import_agent_filter(None, cx));
+            let active_border = fg.alpha(0.24);
+            let idle_border = border.alpha(0.85);
+            let active_bg = fg.alpha(0.075);
+            h_flex()
+                .id(id)
+                .h(px(26.))
+                .px(px(9.))
+                .gap(px(5.))
+                .items_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if active { active_border } else { idle_border })
+                .bg(if active { active_bg } else { surface })
+                .cursor_pointer()
+                .hover(move |style| {
+                    style
+                        .bg(if active { active_bg } else { hover_bg })
+                        .border_color(active_border)
                 })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let target = target.clone();
+                    let _ = weak.update(cx, |view, cx| view.set_import_agent_filter(target, cx));
+                })
+                .child(
+                    div()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(SMALL_LINE_HEIGHT))
+                        .font_weight(FontWeight(if active {
+                            WEIGHT_MEDIUM
+                        } else {
+                            crate::theme_bridge::WEIGHT_NORMAL
+                        }))
+                        .text_color(if active { fg } else { muted })
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(SMALL_LINE_HEIGHT))
+                        .text_color(if active {
+                            fg.alpha(0.72)
+                        } else {
+                            muted.alpha(0.85)
+                        })
+                        .child(count.to_string()),
+                )
         };
+        let all_active = state.agent_filter.is_none();
         let mut row = h_flex()
             .w_full()
             .flex_shrink_0()
             .flex_wrap()
-            .gap(px(4.))
-            .px(px(12.))
+            .gap(px(6.))
+            .px(px(14.))
+            .pt(px(10.))
             .pb(px(8.))
-            .child(all);
+            .child(make_chip(
+                SharedString::from("wb-import-chip-all"),
+                "全部".to_string(),
+                state.transcripts.len(),
+                all_active,
+                None,
+                weak,
+            ));
         for chip in chips {
             let active = state.agent_filter.as_deref() == Some(chip.agent_id.as_str());
-            let weak = weak.clone();
-            let id = chip.agent_id.clone();
-            row = row.child(
-                Button::new(SharedString::from(format!(
-                    "wb-import-chip-{}",
-                    chip.agent_id
-                )))
-                .ghost()
-                .small()
-                .selected(active)
-                .label(format!("{} {}", chip.label, chip.count))
-                .on_click(move |_, _, cx| {
-                    let id = id.clone();
-                    let _ = weak.update(cx, |view, cx| view.set_import_agent_filter(Some(id), cx));
-                }),
-            );
+            row = row.child(make_chip(
+                SharedString::from(format!("wb-import-chip-{}", chip.agent_id)),
+                chip.label.clone(),
+                chip.count,
+                active,
+                Some(chip.agent_id.clone()),
+                weak,
+            ));
         }
         row.into_any_element()
     }
@@ -1180,7 +1250,7 @@ impl WorkbenchView {
     ) -> AnyElement {
         let state = &self.import_state;
         let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
+        let fg = cx.theme().foreground;
         let picked = state.picked_count();
         let hidden = state.hide_imported;
         let select_all = {
@@ -1227,7 +1297,7 @@ impl WorkbenchView {
                 .flex_shrink_0()
                 .gap(px(4.))
                 .items_center()
-                .px(px(12.))
+                .px(px(14.))
                 .pb(px(6.))
                 .child(
                     div()
@@ -1236,7 +1306,12 @@ impl WorkbenchView {
                         .truncate()
                         .text_size(px(SMALL_FONT_SIZE))
                         .line_height(px(HINT_LINE_HEIGHT))
-                        .text_color(if picked > 0 { accent } else { muted })
+                        .font_weight(FontWeight(if picked > 0 {
+                            WEIGHT_MEDIUM
+                        } else {
+                            crate::theme_bridge::WEIGHT_NORMAL
+                        }))
+                        .text_color(if picked > 0 { fg } else { muted })
                         .child(if picked > 0 {
                             format!("已选 {picked} 个")
                         } else {
@@ -1284,10 +1359,12 @@ impl WorkbenchView {
         let imported_pill = imported.then(|| {
             div()
                 .flex_shrink_0()
-                .rounded(px(999.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
                 .px(px(6.))
-                .py(px(1.))
-                .bg(success.alpha(0.16))
+                .bg(success.alpha(0.14))
                 .text_size(px(CAPTION_FONT_SIZE))
                 .line_height(px(CAPTION_LINE_HEIGHT))
                 .font_weight(FontWeight(WEIGHT_MEDIUM))
@@ -1350,9 +1427,9 @@ impl WorkbenchView {
                             .w(px(36.))
                             .flex()
                             .justify_center()
-                            .rounded(px(4.))
+                            .rounded(px(5.))
                             .py(px(1.))
-                            .bg(role_color.alpha(0.14))
+                            .bg(role_color.alpha(0.12))
                             .text_size(px(CAPTION_FONT_SIZE))
                             .line_height(px(CAPTION_LINE_HEIGHT))
                             .font_weight(FontWeight(WEIGHT_MEDIUM))
@@ -1390,6 +1467,7 @@ impl WorkbenchView {
             .w_full()
             .overflow_y_scroll()
             .child(lines);
+        let preview_well_bg = theme.muted.alpha(0.16);
         let preview_el = probe_dynamic(
             v_flex()
                 .id("wb-import-preview")
@@ -1397,11 +1475,12 @@ impl WorkbenchView {
                 .flex_shrink_0()
                 .max_h(px(220.))
                 .gap(px(6.))
-                .px(px(12.))
-                .pt(px(8.))
-                .pb(px(8.))
+                .px(px(14.))
+                .pt(px(9.))
+                .pb(px(9.))
+                .bg(preview_well_bg)
                 .border_t_1()
-                .border_color(border.alpha(0.35))
+                .border_color(border.alpha(0.45))
                 .child(header)
                 .child(scroll),
             || "wb-import-preview".to_string(),
@@ -1480,8 +1559,8 @@ impl WorkbenchView {
                     .flex_shrink_0()
                     .w(px(14.))
                     .h(px(14.))
-                    .rounded(px(3.))
-                    .bg(success.alpha(0.18))
+                    .rounded(px(4.))
+                    .bg(success.alpha(0.16))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1491,7 +1570,7 @@ impl WorkbenchView {
                     .flex_shrink_0()
                     .w(px(14.))
                     .h(px(14.))
-                    .rounded(px(3.))
+                    .rounded(px(4.))
                     .bg(accent)
                     .flex()
                     .items_center()
@@ -1506,16 +1585,18 @@ impl WorkbenchView {
                     .flex_shrink_0()
                     .w(px(14.))
                     .h(px(14.))
-                    .rounded(px(3.))
+                    .rounded(px(4.))
                     .border_1()
-                    .border_color(muted.alpha(0.5))
+                    .border_color(border.alpha(0.85))
             };
             let agent_pill = div()
                 .flex_shrink_0()
-                .rounded(px(999.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
                 .px(px(6.))
-                .py(px(1.))
-                .bg(muted.alpha(0.16))
+                .bg(muted.alpha(0.12))
                 .text_size(px(CAPTION_FONT_SIZE))
                 .line_height(px(CAPTION_LINE_HEIGHT))
                 .font_weight(FontWeight(WEIGHT_MEDIUM))
@@ -1524,10 +1605,12 @@ impl WorkbenchView {
             let imported_pill = imported.then(|| {
                 div()
                     .flex_shrink_0()
-                    .rounded(px(999.))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
                     .px(px(6.))
-                    .py(px(1.))
-                    .bg(success.alpha(0.16))
+                    .bg(success.alpha(0.14))
                     .text_size(px(CAPTION_FONT_SIZE))
                     .line_height(px(CAPTION_LINE_HEIGHT))
                     .font_weight(FontWeight(WEIGHT_MEDIUM))
@@ -1652,10 +1735,11 @@ impl WorkbenchView {
             .w_full()
             .flex_shrink_0()
             .gap(px(6.))
-            .px(px(12.))
-            .py(px(8.))
+            .px(px(14.))
+            .py(px(10.))
+            .bg(theme.muted.alpha(0.22))
             .border_t_1()
-            .border_color(border.alpha(0.35));
+            .border_color(border.alpha(0.45));
         if picked > BATCH_IMPORT_LIMIT {
             footer = footer.child(
                 div()
