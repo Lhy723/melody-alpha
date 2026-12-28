@@ -59,8 +59,8 @@ const CAPTION_LINE_HEIGHT: f32 = 16.0;
 /// Kettu 代码行高（12px × 1.7）。
 const CODE_ROW_HEIGHT: f32 = SMALL_FONT_SIZE * CODE_LINE_HEIGHT;
 
-/// 右栏顶条高度。
-const PANEL_TABS_HEIGHT: f32 = 32.0;
+/// 右栏顶条高度（更接近 Kettu `.kp-head`）。
+const PANEL_TABS_HEIGHT: f32 = 36.0;
 /// 文件树行高（对齐 Kettu `affect/pane-files.css` `.kp-node`: 28px）。
 const ROW_HEIGHT: f32 = 28.0;
 /// 代码预览最多渲染的行数（更大的文件按行截断，避免一帧建上万行）。
@@ -382,6 +382,10 @@ pub(super) struct ContextPanel {
     pub dir_presence: BTreeMap<String, crate::motion::PresenceTransition>,
     /// 分页下划线指示条滑行进度（目标为 `ContextTab` 下标）。
     pub tab_indicator: crate::motion::InterruptibleTransition,
+    /// 文件列表排序胶囊滑行进度（0..=2）。
+    files_sort_glide: crate::motion::InterruptibleTransition,
+    /// 产物列表排序胶囊滑行进度（0..=2）。
+    artifacts_sort_glide: crate::motion::InterruptibleTransition,
     /// 分页切换方向：`+1` 向右、`-1` 向左（驱动内容区轻微方向滑入）。
     pub tab_dir: i8,
     /// 分页切换代次：换页时给分页指示条与内容区换动画 id（有限入场，不重播）。
@@ -526,6 +530,14 @@ impl ContextPanel {
             dir_presence: BTreeMap::new(),
             tab_indicator: crate::motion::InterruptibleTransition::new(
                 0.0,
+                crate::motion::DURATION_GLIDE,
+            ),
+            files_sort_glide: crate::motion::InterruptibleTransition::new(
+                0.0,
+                crate::motion::DURATION_GLIDE,
+            ),
+            artifacts_sort_glide: crate::motion::InterruptibleTransition::new(
+                2.0,
                 crate::motion::DURATION_GLIDE,
             ),
             tab_dir: 1,
@@ -1771,10 +1783,10 @@ impl WorkbenchView {
             ContextTab::Files => {
                 self.render_files_tab(weak, &root, &palette, motion_enabled, window, cx)
             }
-            ContextTab::Code => self.render_code_tab(weak, window, &root, &palette),
+            ContextTab::Code => self.render_code_tab(weak, window, &root, &palette, motion_enabled),
             ContextTab::Git => self.render_git_tab(weak, &root, window, &palette, cx),
             ContextTab::Artifacts => {
-                self.render_artifacts_tab(weak, &root, &palette, motion_enabled, cx)
+                self.render_artifacts_tab(weak, &root, &palette, motion_enabled, window, cx)
             }
             ContextTab::Board => self.render_board_tab(weak, &palette),
             ContextTab::Terminal => self.render_terminal_tab(weak, &palette, cx),
@@ -1787,7 +1799,10 @@ impl WorkbenchView {
         if self.context_panel.tab_indicator.is_running(now) {
             window.request_animation_frame();
         }
-        let indicator_idx = self.context_panel.tab_indicator.value_at(now);
+        let indicator_idx = self
+            .context_panel
+            .tab_indicator
+            .value_at_eased(now, crate::motion::ease_out_quint);
         const PANEL_TAB_SLOT_W: f32 = 46.0;
         let body_box = div().flex_1().min_h_0().w_full().child(body);
         let body_box = if motion_enabled {
@@ -1848,6 +1863,7 @@ impl WorkbenchView {
                 },
             )
         };
+        // 对齐 Kettu `tokens.css` `--tab-indicator`（中性深/浅条，而非主色蓝）。
         let indicator = div()
             .absolute()
             .left(px(indicator_idx * PANEL_TAB_SLOT_W + 8.0))
@@ -1855,7 +1871,7 @@ impl WorkbenchView {
             .w(px(PANEL_TAB_SLOT_W - 16.0))
             .h(px(2.))
             .rounded_t(px(2.))
-            .bg(palette.primary);
+            .bg(palette.foreground.alpha(0.88));
         let head = h_flex()
             .h(px(PANEL_TABS_HEIGHT))
             .w_full()
@@ -2073,11 +2089,32 @@ impl WorkbenchView {
             );
         }
 
+        let sort_now = Instant::now();
+        let sort_target = ListSortKey::ALL
+            .iter()
+            .position(|k| *k == sort.key)
+            .unwrap_or(0) as f32;
+        self.context_panel
+            .files_sort_glide
+            .retarget(sort_target, sort_now, !motion_enabled);
+        if self.context_panel.files_sort_glide.is_running(sort_now) {
+            window.request_animation_frame();
+        }
+        let sort_pos = self
+            .context_panel
+            .files_sort_glide
+            .value_at_eased(sort_now, crate::motion::ease_out_quint);
         let sort_row = h_flex()
             .w_full()
             .items_center()
             .gap_1()
-            .child(sort_controls(weak, ListTarget::Files, sort, palette))
+            .child(sort_controls(
+                weak,
+                ListTarget::Files,
+                sort,
+                sort_pos,
+                palette,
+            ))
             .child(div().flex_1())
             .when_some(matched_count, |el, count| {
                 el.child(
@@ -2383,6 +2420,7 @@ impl WorkbenchView {
         window: &mut Window,
         root: &Path,
         palette: &TokenPalette,
+        motion_enabled: bool,
     ) -> AnyElement {
         let tabs = self
             .context_panel
@@ -2399,20 +2437,35 @@ impl WorkbenchView {
                     tab.relative.clone()
                 };
                 let weak = weak.clone();
+                let active_bg = palette.surface;
+                let hover_bg = palette.foreground.alpha(0.045);
+                // 对齐 Kettu `affect/panes.css` `.kp-stab`：7px 圆角、中性卡片选中态 + 细描边。
                 h_flex()
                     .id(SharedString::from(format!("wb-code-tab-{index}")))
                     .h(px(26.))
                     .px(px(8.))
-                    .gap_1()
+                    .gap(px(5.))
                     .flex_shrink_0()
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded(px(7.))
                     .text_size(px(PANEL_ROW_FONT_SIZE))
                     .line_height(px(PANEL_ROW_LINE_HEIGHT))
+                    .font_weight(FontWeight(if active {
+                        WEIGHT_MEDIUM
+                    } else {
+                        WEIGHT_NORMAL
+                    }))
                     .cursor_pointer()
-                    .when(active, |el| el.bg(palette.primary.alpha(0.12)))
-                    .when(!active, |el| el.text_color(palette.muted))
-                    .hover(|style| style.text_color(palette.foreground))
+                    .when(active, |el| {
+                        el.bg(active_bg)
+                            .border_1()
+                            .border_color(palette.border.alpha(0.65))
+                            .text_color(palette.foreground)
+                    })
+                    .when(!active, |el| {
+                        el.text_color(palette.muted)
+                            .hover(move |style| style.bg(hover_bg).text_color(palette.foreground))
+                    })
                     .child(label)
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = weak.update(cx, |view, cx| {
@@ -2551,7 +2604,25 @@ impl WorkbenchView {
                 ))
                 .into_any_element()
         });
-        let _ = (window, path);
+        let doc_key = path.to_string_lossy().into_owned();
+        let code_body = div().flex_1().min_h_0().min_w_0().w_full().child(body);
+        let code_body = if motion_enabled {
+            code_body
+                .with_animation(
+                    SharedString::from(format!("wb-code-body-{doc_key}")),
+                    Animation::new(crate::motion::DURATION_STANDARD)
+                        .with_easing(crate::motion::ease_out_quint),
+                    |this, delta| {
+                        this.opacity(0.28 + 0.72 * delta)
+                            .relative()
+                            .left(px(6.0 * (1.0 - delta)))
+                    },
+                )
+                .into_any_element()
+        } else {
+            code_body.into_any_element()
+        };
+        let _ = window;
         v_flex()
             .h_full()
             .min_w_0()
@@ -2559,7 +2630,7 @@ impl WorkbenchView {
             .children(confirm)
             .child(toolbar)
             .children(note)
-            .child(div().flex_1().min_h_0().min_w_0().w_full().child(body))
+            .child(code_body)
             .into_any_element()
     }
 
@@ -2920,6 +2991,7 @@ impl WorkbenchView {
         root: &Path,
         palette: &TokenPalette,
         motion_enabled: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let all_rows = artifact_rows(&self.context_panel.artifacts);
@@ -2971,6 +3043,21 @@ impl WorkbenchView {
         } else {
             format!("最近修改 · {} 个文件", all_rows.len())
         };
+        let sort_now = Instant::now();
+        let sort_target = ListSortKey::ALL
+            .iter()
+            .position(|k| *k == sort.key)
+            .unwrap_or(0) as f32;
+        self.context_panel
+            .artifacts_sort_glide
+            .retarget(sort_target, sort_now, !motion_enabled);
+        if self.context_panel.artifacts_sort_glide.is_running(sort_now) {
+            window.request_animation_frame();
+        }
+        let sort_pos = self
+            .context_panel
+            .artifacts_sort_glide
+            .value_at_eased(sort_now, crate::motion::ease_out_quint);
         let head = v_flex()
             .w_full()
             .flex_shrink_0()
@@ -2993,7 +3080,13 @@ impl WorkbenchView {
                     .w_full()
                     .items_center()
                     .gap_1()
-                    .child(sort_controls(weak, ListTarget::Artifacts, sort, palette))
+                    .child(sort_controls(
+                        weak,
+                        ListTarget::Artifacts,
+                        sort,
+                        sort_pos,
+                        palette,
+                    ))
                     .child(div().flex_1())
                     .child(
                         div()
@@ -3990,53 +4083,89 @@ fn artifact_row_actions(
 }
 
 /// 列表排序控件：三个主键按钮，当前主键后带升降序箭头；点同一主键翻转方向。
+/// 排序胶囊各槽位 `(left, width)`，供滑行底板连续插值。
+fn sort_slot_rect(pos: f32) -> (f32, f32) {
+    const SLOTS: [(f32, f32); 3] = [(0.0, 52.0), (54.0, 52.0), (108.0, 76.0)];
+    let clamped = pos.clamp(0.0, 2.0);
+    let idx = clamped.floor() as usize;
+    if idx >= 2 {
+        return SLOTS[2];
+    }
+    let t = clamped - idx as f32;
+    let (l0, w0) = SLOTS[idx];
+    let (l1, w1) = SLOTS[idx + 1];
+    (l0 + (l1 - l0) * t, w0 + (w1 - w0) * t)
+}
+
 fn sort_controls(
     weak: &WeakEntity<WorkbenchView>,
     target: ListTarget,
     sort: ListSort,
+    glide_pos: f32,
     palette: &TokenPalette,
 ) -> AnyElement {
-    let mut row = h_flex().items_center().gap(px(2.));
-    for key in ListSortKey::ALL {
+    const WIDTHS: [f32; 3] = [52.0, 52.0, 76.0];
+    let (pill_left, pill_width) = sort_slot_rect(glide_pos);
+    let active_bg = palette.foreground.alpha(0.075);
+    let hover_bg = palette.foreground.alpha(0.045);
+    let mut row = h_flex().relative().items_center().gap(px(2.)).child(
+        div()
+            .absolute()
+            .top(px(0.))
+            .bottom(px(0.))
+            .left(px(pill_left))
+            .w(px(pill_width))
+            .rounded(px(6.))
+            .bg(active_bg),
+    );
+    for (idx, key) in ListSortKey::ALL.into_iter().enumerate() {
         let active = sort.key == key;
         let weak = weak.clone();
-        let mut button = div()
+        // 箭头槽位常驻（非激活时透明），切换选中项时文字零位移。
+        let button = div()
             .id(SharedString::from(format!(
                 "wb-context-sort-{}-{}",
                 target.key(),
                 key.key()
             )))
+            .relative()
+            .w(px(WIDTHS[idx]))
             .flex()
             .items_center()
-            .gap(px(2.))
-            .px(px(4.))
-            .py(px(1.))
-            .rounded(px(3.))
+            .justify_center()
+            .gap(px(3.))
+            .py(px(2.))
+            .rounded(px(6.))
             .text_size(px(CAPTION_FONT_SIZE))
             .line_height(px(CAPTION_LINE_HEIGHT))
             .cursor_pointer()
             .when(active, |el| {
-                el.bg(palette.muted.alpha(0.18))
+                el.font_weight(FontWeight(WEIGHT_MEDIUM))
                     .text_color(palette.foreground)
             })
             .when(!active, |el| {
-                el.text_color(palette.muted).hover(move |style| {
-                    style
-                        .bg(palette.muted.alpha(0.12))
-                        .text_color(palette.foreground)
-                })
+                el.text_color(palette.muted)
+                    .hover(move |style| style.bg(hover_bg).text_color(palette.foreground))
             })
             .child(key.label())
+            .child(
+                div()
+                    .w(px(10.))
+                    .h(px(10.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(if active { 1.0 } else { 0.0 })
+                    .child(
+                        Icon::new(sort.direction.icon())
+                            .with_size(px(10.))
+                            .text_color(palette.foreground),
+                    ),
+            )
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 let _ = weak.update(cx, |view, cx| view.toggle_list_sort(target, key, cx));
             });
-        if active {
-            button = button.child(
-                Icon::new(sort.direction.icon())
-                    .with_size(px(10.))
-                    .text_color(palette.foreground),
-            );
-        }
         row = row.child(button);
     }
     row.into_any_element()
@@ -4168,15 +4297,17 @@ fn render_git_list(
             .cursor_pointer()
             .hover(|style| style.bg(palette.foreground.alpha(0.045)))
             .child(
+                // 对齐 Kettu `affect/pane-files.css` `.kp-badge`：16×16、4px 圆角、10px 等宽粗体、12% 语义底色。
                 div()
                     .flex_shrink_0()
                     .size(px(16.))
                     .rounded(px(4.))
-                    .bg(status_color.alpha(0.14))
+                    .bg(status_color.alpha(0.12))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.5))
+                    .font(mono_font())
+                    .text_size(px(10.))
                     .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                     .text_color(status_color)
                     .child(file.status.to_string()),

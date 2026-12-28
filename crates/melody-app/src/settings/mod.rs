@@ -464,7 +464,7 @@ impl SettingsEntry {
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
             Self::Preview => {
-                "第 15 批临时预览：文件树、产物行、看板行、终端行、用户气泡操作条与顶栏分支徽章"
+                "第 16 批临时预览：账户头、代码标签条、排序胶囊、右栏顶栏、工具/风险徽章与子任务状态标签"
                     .to_string()
             }
             Self::About => "版本信息、诊断与更新".to_string(),

@@ -13532,21 +13532,22 @@ fn render_block(
                                 .child(view.title.clone()),
                         )
                         .when_some(view.plugin_name.clone(), |element, plugin| {
+                            // 对齐 Kettu 静默标签：无描边、中性灰底、弱化文字。
+                            let chip_bg = theme.muted.alpha(if is_dark { 0.45 } else { 0.55 });
                             element.child(
                                 h_flex()
                                     .flex_shrink_0()
                                     .gap_1()
                                     .items_center()
                                     .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(theme.primary.alpha(0.25))
-                                    .bg(theme.primary.alpha(0.08))
-                                    .px(px(5.))
+                                    .bg(chip_bg)
+                                    .px(px(6.))
                                     .py(px(1.))
                                     .child(
                                         div()
+                                            .font_family(mono.clone())
                                             .text_size(px(typography.caption_size))
-                                            .text_color(theme.primary)
+                                            .text_color(muted)
                                             .child(format!("via {plugin}")),
                                     ),
                             )
@@ -13936,7 +13937,7 @@ fn render_subagent_bar_row(
         })
         .child(
             div()
-                .size(px(7.))
+                .size(px(6.))
                 .rounded(px(999.))
                 .flex_shrink_0()
                 .bg(accent),
@@ -13966,9 +13967,9 @@ fn render_subagent_bar_row(
         .child(
             div()
                 .flex_shrink_0()
-                .rounded(px(4.))
+                .rounded(px(999.))
                 .bg(accent.alpha(0.12))
-                .px(px(5.))
+                .px(px(7.))
                 .py(px(1.))
                 .text_size(px(typography.caption_size))
                 .text_color(accent)
@@ -14394,12 +14395,12 @@ fn approval_badge(
     let label: SharedString = label.into();
     let mut badge = h_flex()
         .items_center()
-        .gap(px(3.))
-        .rounded(px(4.))
-        .bg(color.alpha(0.16))
+        .gap(px(4.))
+        .rounded(px(6.))
+        .bg(color.alpha(0.12))
         .border_1()
-        .border_color(color.alpha(0.35))
-        .px(px(5.))
+        .border_color(color.alpha(0.24))
+        .px(px(6.))
         .py(px(1.))
         .text_size(px(crate::theme_bridge::CAPTION_FONT_SIZE))
         .text_color(color);

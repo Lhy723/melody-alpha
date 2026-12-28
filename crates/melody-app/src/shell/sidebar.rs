@@ -697,13 +697,15 @@ pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> 
                 .flex_shrink_0()
                 .size(px(32.))
                 .rounded_full()
-                .bg(theme.primary.alpha(0.14))
+                .bg(theme.muted.alpha(0.65))
+                .border_1()
+                .border_color(theme.border.alpha(0.6))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(13.))
                 .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                .text_color(theme.primary)
+                .text_color(theme.foreground)
                 .child(initial),
         )
         .child(
@@ -727,7 +729,7 @@ pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> 
                         )
                         .when_some(props.badge, |el, (label, is_paid)| {
                             let (bg, fg) = if is_paid {
-                                (theme.primary.alpha(0.12), theme.primary)
+                                (theme.foreground.alpha(0.08), theme.foreground)
                             } else {
                                 (theme.muted.alpha(0.55), theme.muted_foreground)
                             };
