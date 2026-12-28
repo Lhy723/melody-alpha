@@ -463,7 +463,10 @@ impl SettingsEntry {
             Self::Notifications => "系统通知、免打扰时段与提示音".to_string(),
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
-            Self::Preview => "第 14 批临时预览：MCP 服务器与工作流列表行".to_string(),
+            Self::Preview => {
+                "第 15 批临时预览：文件树、产物行、看板行、终端行、用户气泡操作条与顶栏分支徽章"
+                    .to_string()
+            }
             Self::About => "版本信息、诊断与更新".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),
             Self::ConfigImportExport => "导入或导出当前配置".to_string(),

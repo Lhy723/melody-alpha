@@ -61,8 +61,8 @@ const CODE_ROW_HEIGHT: f32 = SMALL_FONT_SIZE * CODE_LINE_HEIGHT;
 
 /// 右栏顶条高度。
 const PANEL_TABS_HEIGHT: f32 = 32.0;
-/// 文件树行高。
-const ROW_HEIGHT: f32 = 24.0;
+/// 文件树行高（对齐 Kettu `affect/pane-files.css` `.kp-node`: 28px）。
+const ROW_HEIGHT: f32 = 28.0;
 /// 代码预览最多渲染的行数（更大的文件按行截断，避免一帧建上万行）。
 const MAX_PREVIEW_LINES: usize = 2000;
 
@@ -571,6 +571,7 @@ impl ContextPanel {
         self.entry_meta.clear();
         self.artifacts_sort = ListSort::ARTIFACTS_DEFAULT;
         self.artifacts_list_seq = self.artifacts_list_seq.wrapping_add(1);
+        self.dir_presence.clear();
         self.root = Some(root.to_path_buf());
     }
 }
@@ -3038,15 +3039,16 @@ impl WorkbenchView {
                         h_flex()
                             .id(("wb-context-artifact", index))
                             .group("wb-artifact-row")
-                            .h(px(ROW_HEIGHT + 6.))
+                            .h(px(40.))
                             .w_full()
                             .px(px(8.))
+                            .py(px(4.))
                             .gap(px(6.))
                             .items_center()
                             .flex_shrink_0()
-                            .rounded(px(4.))
+                            .rounded(px(7.))
                             .cursor_pointer()
-                            .hover(|style| style.bg(palette.muted.alpha(0.18)))
+                            .hover(|style| style.bg(palette.foreground.alpha(0.045)))
                             .child(file_type_badge(name, palette))
                             .child(
                                 h_flex()
@@ -3205,6 +3207,9 @@ impl WorkbenchView {
                 let click_workspace = workspace_id.clone();
                 let click_session = session_id.clone();
                 let status_color = session_status_color(status, palette);
+                // 对齐 Kettu 侧栏/列表行：中性灰选中与悬浮底（不用 primary 染行）。
+                let row_active_bg = palette.foreground.alpha(0.075);
+                let row_hover_bg = palette.foreground.alpha(0.045);
                 probe_dynamic(
                     h_flex()
                         .id(SharedString::from(format!(
@@ -3212,14 +3217,14 @@ impl WorkbenchView {
                         )))
                         .w_full()
                         .px(px(8.))
-                        .py(px(5.))
-                        .gap(px(6.))
+                        .py(px(6.))
+                        .gap(px(8.))
                         .items_center()
                         .flex_shrink_0()
-                        .rounded(px(4.))
+                        .rounded(px(8.))
                         .cursor_pointer()
-                        .when(active, |el| el.bg(palette.primary.alpha(0.12)))
-                        .hover(|style| style.bg(palette.muted.alpha(0.18)))
+                        .when(active, |el| el.bg(row_active_bg))
+                        .hover(move |style| style.bg(row_hover_bg))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -3385,19 +3390,21 @@ impl WorkbenchView {
                 } else {
                     palette.muted.alpha(0.5)
                 };
+                let row_active_bg = palette.foreground.alpha(0.075);
+                let row_hover_bg = palette.foreground.alpha(0.045);
                 probe_dynamic(
                     h_flex()
                         .id(("wb-context-terminal-row", index))
-                        .h(px(ROW_HEIGHT + 4.))
+                        .h(px(30.))
                         .w_full()
                         .px(px(8.))
                         .gap(px(6.))
                         .items_center()
                         .flex_shrink_0()
-                        .rounded(px(4.))
+                        .rounded(px(8.))
                         .cursor_pointer()
-                        .when(active, |el| el.bg(palette.primary.alpha(0.12)))
-                        .hover(|style| style.bg(palette.muted.alpha(0.18)))
+                        .when(active, |el| el.bg(row_active_bg))
+                        .hover(move |style| style.bg(row_hover_bg))
                         .child(
                             Icon::new(IconName::Terminal)
                                 .size_3()
@@ -3663,15 +3670,17 @@ fn push_tree_row(
     rows: &mut Vec<AnyElement>,
 ) {
     let is_open = tree.expanded.contains(&entry.path);
+    let loaded = !entry.is_dir || tree.nodes.contains_key(&entry.path);
+    let visual_open = is_open && loaded;
     let (mounted, progress) = if entry.is_dir {
         let state = dir_presence.entry(entry.path.clone()).or_insert_with(|| {
-            crate::motion::PresenceTransition::new(is_open, crate::motion::DURATION_OPEN)
+            crate::motion::PresenceTransition::new(visual_open, crate::motion::DURATION_RISE)
         });
-        state.set_open(is_open, now, !motion_enabled);
+        state.set_open(visual_open, now, !motion_enabled);
         if state.is_running(now) {
             *any_running = true;
         }
-        (is_open || state.is_mounted(now), state.progress(now))
+        (visual_open || state.is_mounted(now), state.progress(now))
     } else {
         (false, 0.0)
     };
@@ -3684,59 +3693,69 @@ fn push_tree_row(
     let is_dir = entry.is_dir;
     let name = entry.name.clone();
     let weak_row = weak.clone();
+    let row_text_color = if is_dir {
+        palette.muted.alpha(0.95)
+    } else {
+        palette.foreground
+    };
+    let row_hover_bg = palette.foreground.alpha(0.045);
+    let row_hover_fg = palette.foreground;
+    // 把点击热区包在图标 + 名称整段上（而非仅文字 div），点左侧箭头或行内空白都能展开/打开；
+    // 文件右侧 `row_actions` 保持独立，避免点 `...` 误触打开文件。
+    let hit = h_flex()
+        .flex_1()
+        .h_full()
+        .min_w_0()
+        .gap(px(6.))
+        .items_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let path = path.clone();
+            let _ = weak_row.update(cx, |view, cx| {
+                if is_dir {
+                    let key = path.to_string_lossy().into_owned();
+                    if view.context_panel.expanded.contains(&key) {
+                        view.context_panel.expanded.remove(&key);
+                    } else {
+                        view.context_panel.expanded.insert(key.clone());
+                        let loaded = view
+                            .context_panel
+                            .nodes
+                            .get(&key)
+                            .is_some_and(|entries| !entries.is_empty());
+                        if !loaded {
+                            if let Some(root) = panel_root(view) {
+                                view.send_panel_cmd(EngineCmd::Workspace(WorkspaceCmd::ListDir {
+                                    root,
+                                    path: key,
+                                }));
+                            }
+                        }
+                    }
+                } else {
+                    view.open_file_in_panel(path.clone(), cx);
+                }
+                cx.notify();
+            });
+        })
+        .child(icon)
+        .child(div().flex_1().min_w_0().truncate().child(name));
     let mut row = h_flex()
         .id(SharedString::from(format!("wb-file-row-{}", entry.path)))
         .group("wb-file-row")
         .h(px(ROW_HEIGHT))
         .w_full()
         .pl(px(8. + depth as f32 * 12.))
-        .pr(px(4.))
-        .gap_1()
+        .pr(px(6.))
+        .gap(px(6.))
         .items_center()
         .flex_shrink_0()
-        .rounded(px(4.))
+        .rounded(px(7.))
         .text_size(px(PANEL_ROW_FONT_SIZE))
         .line_height(px(PANEL_ROW_LINE_HEIGHT))
-        .text_color(palette.foreground)
-        .hover(|style| style.bg(palette.muted.alpha(0.18)))
-        .child(icon)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .cursor_pointer()
-                .child(name)
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let path = path.clone();
-                    let _ = weak_row.update(cx, |view, cx| {
-                        if is_dir {
-                            if is_open {
-                                let key = path.to_string_lossy().into_owned();
-                                view.context_panel.expanded.remove(&key);
-                            } else {
-                                let key = path.to_string_lossy().into_owned();
-                                view.context_panel.expanded.insert(key.clone());
-                                let loaded = view
-                                    .context_panel
-                                    .nodes
-                                    .get(&key)
-                                    .is_some_and(|entries| !entries.is_empty());
-                                if !loaded {
-                                    if let Some(root) = panel_root(view) {
-                                        view.send_panel_cmd(EngineCmd::Workspace(
-                                            WorkspaceCmd::ListDir { root, path: key },
-                                        ));
-                                    }
-                                }
-                            }
-                        } else {
-                            view.open_file_in_panel(path.clone(), cx);
-                        }
-                        cx.notify();
-                    });
-                }),
-        );
+        .text_color(row_text_color)
+        .hover(move |style| style.bg(row_hover_bg).text_color(row_hover_fg))
+        .child(hit);
     if !entry.is_dir {
         row = row.child(row_actions(tree.root, &entry.path, weak, palette));
     }
@@ -3774,7 +3793,7 @@ fn push_tree_row(
                         .w_full()
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .max_h(px(est_h * progress))
+                        .h(px(est_h * progress))
                         .opacity(crate::motion::presence_opacity(progress))
                         .children(children_rows)
                         .into_any_element(),
@@ -3797,35 +3816,39 @@ fn push_filter_row(
     let path_for_open = path.clone();
     let row_id = SharedString::from(format!("wb-file-filter-row-{}", row.relative));
     let label = row.relative.clone();
+    let row_hover_bg = palette.foreground.alpha(0.045);
     rows.push(
         h_flex()
             .id(row_id)
             .group("wb-file-row")
             .h(px(ROW_HEIGHT))
             .w_full()
-            .px(px(8.))
-            .gap_1()
+            .pl(px(8.))
+            .pr(px(6.))
+            .gap(px(6.))
             .items_center()
             .flex_shrink_0()
-            .rounded(px(4.))
+            .rounded(px(7.))
             .text_size(px(PANEL_ROW_FONT_SIZE))
             .line_height(px(PANEL_ROW_LINE_HEIGHT))
             .text_color(palette.foreground)
-            .hover(|style| style.bg(palette.muted.alpha(0.18)))
-            .child(file_type_badge(&row.name, palette))
+            .hover(move |style| style.bg(row_hover_bg))
             .child(
-                div()
+                h_flex()
                     .flex_1()
+                    .h_full()
                     .min_w_0()
-                    .truncate()
+                    .gap(px(6.))
+                    .items_center()
                     .cursor_pointer()
-                    .child(label)
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let path = path_for_open.clone();
                         let _ = weak_row.update(cx, |view, cx| {
                             view.open_file_in_panel(path.clone(), cx);
                         });
-                    }),
+                    })
+                    .child(file_type_badge(&row.name, palette))
+                    .child(div().flex_1().min_w_0().truncate().child(label)),
             )
             .child(row_actions(root, &path.to_string_lossy(), weak, palette))
             .into_any_element(),

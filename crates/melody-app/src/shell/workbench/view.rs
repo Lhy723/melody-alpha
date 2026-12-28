@@ -7326,30 +7326,23 @@ impl WorkbenchView {
             .and_then(|git| git.branch.clone())
             .filter(|branch| !branch.is_empty());
         let branch_badge = branch.map(|branch| {
-            let chip_bg = if is_dark {
-                cx.theme().muted.alpha(0.35)
+            // 对齐 Kettu `session/header.css` `.ks-chip`：26px 高、7px 圆角、静息态无底、悬浮淡灰。
+            let chip_hover_bg = if is_dark {
+                gpui::white().alpha(0.06)
             } else {
-                cx.theme().muted.alpha(0.45)
+                gpui::black().alpha(0.04)
             };
             h_flex()
                 .flex_shrink_0()
-                .h(px(24.))
-                .gap_1()
+                .h(px(26.))
+                .gap(px(5.))
                 .items_center()
                 .rounded(px(7.))
                 .px(px(7.))
-                .hover(move |style| style.bg(chip_bg))
-                .child(
-                    Icon::new(gpui_kit::assets::IconName::GitBranch)
-                        .with_size(px(12.))
-                        .text_color(muted),
-                )
-                .child(
-                    div()
-                        .text_size(px(typography.caption_size))
-                        .text_color(muted)
-                        .child(branch),
-                )
+                .text_color(muted)
+                .hover(move |style| style.bg(chip_hover_bg).text_color(foreground))
+                .child(Icon::new(gpui_kit::assets::IconName::GitBranch).with_size(px(12.)))
+                .child(div().text_size(px(typography.caption_size)).child(branch))
                 .into_any_element()
         });
         let new_session = {
@@ -12973,16 +12966,31 @@ fn render_block(
     let element: AnyElement = match block {
         Block::User { text, .. } => {
             let highlight = find.and_then(|overlay| overlay.highlight(index, FindField::UserText));
+            // 对齐 Kettu `session/messages.css` + `tokens.css`：
+            // 气泡右对齐贴边（无描边无阴影，`--message-user-fg`），悬浮操作条 `.ks-user__meta`
+            // 横排在气泡正下方右对齐（不挤占右侧 `pr(22)`）。
+            let is_dark = theme.mode.is_dark();
+            let user_fg = if is_dark {
+                gpui::white().alpha(0.90)
+            } else {
+                gpui::black().alpha(0.88)
+            };
+            let bubble_bg = if is_dark {
+                theme.muted.alpha(0.55)
+            } else {
+                theme.muted.alpha(0.45)
+            };
             let body = match highlight {
                 Some(highlight) => div()
                     .text_size(px(typography.thread_prose_size))
                     .line_height(relative(typography.prose_user_line_height))
                     .font_family(typography.prose_font_family.clone())
+                    .text_color(user_fg)
                     .child(highlighted_styled_text(
                         text,
                         &highlight,
                         typography.prose_font_family.clone(),
-                        theme.foreground,
+                        user_fg,
                         theme.warning.alpha(0.30),
                         theme.warning.alpha(0.75),
                     )),
@@ -12990,6 +12998,7 @@ fn render_block(
                     .text_size(px(typography.thread_prose_size))
                     .line_height(relative(typography.prose_user_line_height))
                     .font_family(typography.prose_font_family.clone())
+                    .text_color(user_fg)
                     .child(SelectableText::new(
                         SharedString::from(format!(
                             "wb-user-sel-{}-{session_id}-{index}",
@@ -12997,11 +13006,6 @@ fn render_block(
                         )),
                         text.clone(),
                     )),
-            };
-            let bubble_bg = if theme.mode.is_dark() {
-                theme.muted.alpha(0.55)
-            } else {
-                theme.muted.alpha(0.45)
             };
             let bubble = probe_dynamic(
                 v_flex()
@@ -13018,6 +13022,11 @@ fn render_block(
             let phase = copy_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
             let weak_copy = weak.clone();
             let session_copy = session_id.to_string();
+            let fork_hover = if is_dark {
+                gpui::white().alpha(0.06)
+            } else {
+                gpui::black().alpha(0.04)
+            };
             let copy_button = copy_action::copy_button(
                 CopyButtonSpec {
                     id: SharedString::from(format!("wb-copy-{index}")),
@@ -13027,7 +13036,7 @@ fn render_block(
                     show_idle_text: false,
                     enabled: copy_action::has_copyable_text(text),
                     compact: true,
-                    icon_size: px(12.),
+                    icon_size: px(13.),
                     palette,
                     reduce_motion,
                 },
@@ -13036,43 +13045,43 @@ fn render_block(
                         view.apply_copy_target(&session_copy, target, None, cx);
                     });
                 },
-            )
-            .absolute()
-            .right(px(0.))
-            .bottom(px(2.))
-            .opacity(if phase == CopyPhase::Idle { 0. } else { 1. })
-            .group_hover("wb-user-msg", |style| style.opacity(1.));
-            let mut row = h_flex()
-                .group("wb-user-msg")
-                .relative()
-                .w_full()
+            );
+            let meta = h_flex()
+                .items_center()
                 .justify_end()
-                // 右侧留一条窄槽给悬浮出现的复制 / 分叉图标：贴边、不压正文。
-                .pr(px(22.))
-                .child(bubble)
+                .gap(px(2.))
+                .min_h(px(22.))
+                .opacity(if phase == CopyPhase::Idle { 0. } else { 1. })
+                .group_hover("wb-user-msg", |style| style.opacity(1.))
+                .child(probe_dynamic(
+                    div()
+                        .id(SharedString::from(format!("wb-fork-{index}")))
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(fork_hover).text_color(theme.foreground))
+                        .on_click(move |_, _, cx: &mut App| {
+                            let _ = weak_fork.update(cx, |view, cx| {
+                                view.fork_session_at_block(index, cx);
+                            });
+                        })
+                        .child(Icon::new(gpui_kit::assets::IconName::Split).with_size(px(13.))),
+                    move || format!("wb-fork-{index}"),
+                ))
                 .child(probe_dynamic(copy_button, move || {
                     format!("wb-copy-{index}")
                 }));
-            row = row.child(probe_dynamic(
-                div()
-                    .id(SharedString::from(format!("wb-fork-{index}")))
-                    .absolute()
-                    .right(px(1.))
-                    .bottom(px(22.))
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .cursor_pointer()
-                    .opacity(0.)
-                    .group_hover("wb-user-msg", |style| style.opacity(1.))
-                    .hover(|style| style.text_color(theme.foreground))
-                    .on_click(move |_, _, cx: &mut App| {
-                        let _ = weak_fork.update(cx, |view, cx| {
-                            view.fork_session_at_block(index, cx);
-                        });
-                    })
-                    .child(gpui_kit::assets::IconName::Split),
-                move || format!("wb-fork-{index}"),
-            ));
+            let row = v_flex()
+                .group("wb-user-msg")
+                .w_full()
+                .items_end()
+                .gap(px(2.))
+                .child(bubble)
+                .child(meta);
             probe_dynamic(row, move || format!("wb-user-row-{index}")).into_any_element()
         }
         Block::Assistant(assistant) => {
@@ -16285,8 +16294,8 @@ mod layout_tests {
             "复制图标超出右边界：copy {copy:?} row {row:?}"
         );
         assert!(
-            copy.left() >= bubble.right(),
-            "复制图标压到消息内容：copy {copy:?} bubble {bubble:?}"
+            copy.top() >= bubble.bottom() - px(1.0),
+            "复制图标应位于气泡下方操作条且不压正文：copy {copy:?} bubble {bubble:?}"
         );
     }
 
@@ -16653,7 +16662,7 @@ mod layout_tests {
             let copy = cx.debug_bounds("wb-copy-0").expect("wb-copy-0");
             assert!(copy.size.width > px(0.) && copy.size.height > px(0.));
             assert!(
-                copy.left() >= bubble.right(),
+                copy.top() >= bubble.bottom() - px(1.0),
                 "reduce_motion={reduce_motion} 复制按钮压到消息：copy {copy:?} bubble {bubble:?}"
             );
             assert!(
@@ -16674,7 +16683,7 @@ mod layout_tests {
                 .expect("wb-user-bubble-0");
             let copied_copy = cx.debug_bounds("wb-copy-0").expect("wb-copy-0");
             assert!(
-                copied_copy.left() >= copied_bubble.right(),
+                copied_copy.top() >= copied_bubble.bottom() - px(1.0),
                 "reduce_motion={reduce_motion} 已复制状态压到消息：copy {copied_copy:?} bubble {copied_bubble:?}"
             );
             assert!(
