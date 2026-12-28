@@ -9,12 +9,15 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
-/// 代理所有资源读取：Agent 品牌图优先，其余回落到 kit 的 Lucide 资源。
+/// 代理所有资源读取：应用自有图标与 Agent 品牌图优先，其余回落到 kit 的 Lucide 资源。
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some(bytes) = agent_asset(path) {
+        if let Some(bytes) = ui_icon_asset(path)
+            .or_else(|| crate::hugeicons_map::hugeicon_asset(path))
+            .or_else(|| agent_asset(path))
+        {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         gpui_kit::assets::AllAssets.load(path)
@@ -23,6 +26,29 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         gpui_kit::assets::AllAssets.list(path)
     }
+}
+
+/// Hugeicons 界面图标清单（源自 `@hugeicons/core-free-icons`，与 Kettu 风格一致）。
+fn ui_icon_asset(path: &str) -> Option<&'static [u8]> {
+    Some(match path {
+        "icons/ui/message-multiple.svg" => {
+            include_bytes!("../assets/icons/ui/message-multiple.svg")
+        }
+        "icons/ui/plugin-hub.svg" => include_bytes!("../assets/icons/ui/plugin-hub.svg"),
+        "icons/ui/settings.svg" => include_bytes!("../assets/icons/ui/settings.svg"),
+        "icons/ui/more-horizontal.svg" => include_bytes!("../assets/icons/ui/more-horizontal.svg"),
+        "icons/ui/book-open.svg" => include_bytes!("../assets/icons/ui/book-open.svg"),
+        "icons/ui/sparkles.svg" => include_bytes!("../assets/icons/ui/sparkles.svg"),
+        "icons/ui/puzzle.svg" => include_bytes!("../assets/icons/ui/puzzle.svg"),
+        "icons/ui/new-session.svg" => include_bytes!("../assets/icons/ui/new-session.svg"),
+        "icons/ui/overview.svg" => include_bytes!("../assets/icons/ui/overview.svg"),
+        "icons/ui/artifacts.svg" => include_bytes!("../assets/icons/ui/artifacts.svg"),
+        "icons/ui/routines.svg" => include_bytes!("../assets/icons/ui/routines.svg"),
+        "icons/ui/marketplace.svg" => include_bytes!("../assets/icons/ui/marketplace.svg"),
+        "icons/ui/usage.svg" => include_bytes!("../assets/icons/ui/usage.svg"),
+        "icons/ui/bot.svg" => include_bytes!("../assets/icons/ui/bot.svg"),
+        _ => return None,
+    })
 }
 
 /// 品牌图清单。文件名就是 Agent id，新增 Agent 时成对加一行即可。

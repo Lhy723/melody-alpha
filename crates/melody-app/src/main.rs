@@ -28,6 +28,7 @@
 mod app_state;
 mod assets;
 mod command_palette;
+mod hugeicons_map;
 mod mcp_probe;
 mod menus;
 mod motion;

@@ -16,7 +16,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState},
-    popover::Popover,
     sidebar::{Sidebar, SidebarCollapsible, SidebarItem, SidebarMenuItem},
     v_flex, ActiveTheme as _, Collapsible, Disableable as _, Icon, Selectable as _, Sizable as _,
     Theme,
@@ -28,9 +27,8 @@ use melody_core::config::{BotGroup, SIDEBAR_NAV_IDS};
 
 use crate::motion::{
     animated_fade, animated_fade_overlay, ease_out, enter_opacity, presence_opacity, pulse_opacity,
-    transition_id, FoldGlide, GlideRect, GlideTransition, InterruptibleTransition,
-    PresenceTransition, DURATION_FAST, DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL,
-    DURATION_STANDARD, DURATION_XS,
+    transition_id, FoldGlide, GlideRect, GlideTransition, InterruptibleTransition, DURATION_FAST,
+    DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS,
 };
 use crate::plugins::pages::PluginSummary;
 use crate::settings::{SettingsEntry, SettingsSection};
@@ -566,52 +564,6 @@ pub struct AccountMenuProps<'a> {
     pub on_settings: Option<ClickHandler>,
 }
 
-/// 侧栏账户行触发内容（对齐 Kettu `.ui-as-user`：22px 圆形头像 + 5px 间距 + 单行名称，
-/// 无边框、无行内徽标、无双箭头）。
-pub fn render_account_trigger_content(
-    display_name: &str,
-    avatar_bg: Hsla,
-    text_color: Hsla,
-) -> AnyElement {
-    let initial = display_name
-        .chars()
-        .next()
-        .map(String::from)
-        .unwrap_or_else(|| "星".to_string());
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap(px(5.))
-        .child(
-            div()
-                .flex_shrink_0()
-                .size(px(22.))
-                .rounded_full()
-                .bg(avatar_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(SMALL_FONT_SIZE))
-                .line_height(px(18.))
-                .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                .text_color(text_color)
-                .child(initial),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(SIDEBAR_ROW_FONT_SIZE))
-                .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
-                .font_weight(FontWeight(WEIGHT_MEDIUM))
-                .text_color(text_color)
-                .child(display_name.to_string()),
-        )
-        .into_any_element()
-}
-
 /// 侧栏账户弹出卡（对齐 Kettu `ProfileMenu` / `account-menu.tsx` / `sidebar-foot.css`）。
 pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> AnyElement {
     let is_dark = theme.mode.is_dark();
@@ -784,8 +736,6 @@ pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> 
             ),
         ])
         .opacity(op)
-        .relative()
-        .top(px(6.0 * (1.0 - op)))
         .child(head)
         .child(divider())
         .child(row_item(
@@ -1061,10 +1011,6 @@ struct SidebarMotionState {
     fold_over: [bool; FOLD_COUNT],
     /// 上一帧各折叠分组的展开态（检测收起，清理悬停残留）。
     folds_open: [bool; FOLD_COUNT],
-    /// 账户弹出菜单是否打开。
-    account_menu_open: bool,
-    /// 账户弹出菜单的进出场过渡。
-    account_menu_presence: PresenceTransition,
     pulse: RevealPulse,
 }
 
@@ -1088,8 +1034,6 @@ impl SidebarMotionState {
             folds: std::array::from_fn(|_| FoldState::new()),
             fold_over: [false; FOLD_COUNT],
             folds_open: [true; FOLD_COUNT],
-            account_menu_open: false,
-            account_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
             pulse: RevealPulse::default(),
         }
     }
@@ -1241,15 +1185,7 @@ impl SidebarMotionState {
                 .folds
                 .iter()
                 .any(|fold| fold.hover.is_running(now) || fold.glide.is_running(now))
-            || self.account_menu_presence.is_running(now)
             || self.pulse.is_running(now)
-    }
-
-    /// 更新账户弹出菜单开关并推进进出场状态机。
-    fn set_account_menu_open(&mut self, open: bool, now: Instant, reduce_motion: bool) {
-        self.account_menu_open = open;
-        self.account_menu_presence
-            .set_open(open, now, reduce_motion);
     }
 
     /// 指针进入某一行导航：记录当前悬停行（A25 工具）与最后停留行（A18 几何）。
@@ -1317,6 +1253,7 @@ impl SidebarMotionState {
     }
 
     /// 记录指针是否在底栏上。
+    #[cfg(test)]
     fn set_footer_over(&mut self, over: bool) -> bool {
         std::mem::replace(&mut self.footer_over, over) != over
     }
@@ -2448,137 +2385,15 @@ impl SidebarView {
                     .w_full()
                     .flex_shrink_0()
                     .px(px(8.))
-                    .pb(px(6.))
+                    .pb(px(10.))
                     .child(card),
             );
         }
 
-        // 侧栏底栏账户行与 AccountMenu 弹出卡（Kettu `account-row.tsx` + `account-menu.tsx` + `sidebar-foot.css`）。
-        // 触发行与预览页共用同一套纯渲染函数，保证应用与预览页零漂移。
-        let (account_open, account_mounted, account_progress, account_running) = {
-            let state = motion.read(cx);
-            (
-                state.account_menu_open,
-                state.account_menu_open || state.account_menu_presence.is_mounted(now),
-                state.account_menu_presence.progress(now),
-                state.account_menu_presence.is_running(now),
-            )
-        };
-        if account_running {
-            window.request_animation_frame();
-        }
-        let reduce_motion = !self.motion_enabled;
-        let account_trigger = Button::new("kettu-footer-account")
-            .ghost()
-            .flex_1()
-            .min_w_0()
-            .h(px(FOOTER_FILL_HEIGHT))
-            .px(px(6.))
-            .rounded(px(ROW_RADIUS))
-            .when(account_mounted, |el| el.bg(hover_fill))
-            .child(render_account_trigger_content(
-                &wb.display_name,
-                selection.alpha(0.9),
-                palette.text,
-            ));
-
-        let account_motion = motion.clone();
-        let mut account_popover = Popover::new("kettu-account-popover")
-            .anchor(Anchor::BottomLeft)
-            .offset(px(6.))
-            .appearance(false)
-            .overlay_closable(true)
-            .open(account_mounted)
-            .on_open_change(move |open, _, cx| {
-                let open = *open;
-                account_motion.update(cx, |state, cx| {
-                    state.set_account_menu_open(open, Instant::now(), reduce_motion);
-                    cx.notify();
-                });
-            })
-            .trigger(account_trigger);
-
-        if account_mounted {
-            let close_motion = motion.clone();
-            let wrap_close = move |action: ClickHandler| -> ClickHandler {
-                let close_motion = close_motion.clone();
-                Rc::new(move |ev, window, cx| {
-                    close_motion.update(cx, |state, cx| {
-                        state.set_account_menu_open(false, Instant::now(), reduce_motion);
-                        cx.notify();
-                    });
-                    action(ev, window, cx);
-                })
-            };
-            let version_label = format!("v{}", env!("CARGO_PKG_VERSION"));
-            let host_subtitle = if cfg!(target_os = "macos") {
-                "这台 Mac · 本地模式"
-            } else {
-                "这台电脑 · 本地模式"
-            };
-            let panel = render_account_menu_panel(
-                AccountMenuProps {
-                    id_prefix: "kettu-account-menu",
-                    display_name: &wb.display_name,
-                    subtitle: host_subtitle,
-                    badge: Some(("本地", false)),
-                    version: &version_label,
-                    progress: account_progress,
-                    on_usage: Some(wrap_close(self.handler(SidebarAction::OpenUsage))),
-                    on_updates: Some(wrap_close(self.handler(SidebarAction::OpenUpdates))),
-                    on_shortcuts: Some(wrap_close(self.handler(SidebarAction::OpenShortcuts))),
-                    on_settings: Some(wrap_close(self.handler(SidebarAction::OpenSettings))),
-                },
-                cx.theme(),
-            );
-            account_popover = account_popover.child(panel);
-        }
-
+        // 账户头像与设置入口已统一收拢到最左侧 Icon Rail 底部，
+        // 弹出卡片自 Rail 向右侧展开（不再在中间侧栏底部重复渲染）。
         let _ = &frame.footer_fill;
-        let _ = account_open;
-        let footer_motion = motion.clone();
-        let footer_row = h_flex()
-            .id("kettu-sidebar-footer-row")
-            .relative()
-            .h_full()
-            .w_full()
-            .items_center()
-            .gap(px(4.))
-            .on_hover(move |hovered, _window, cx| {
-                footer_motion.update(cx, |state, cx| {
-                    if state.set_footer_over(*hovered) {
-                        cx.notify();
-                    }
-                });
-            })
-            .child(div().flex_1().min_w_0().child(account_popover))
-            .child(
-                Button::new("kettu-footer-device")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(IconName::MonitorSmartphone).size_4())
-                    .tooltip("本机信息与版本")
-                    .on_click(self.dispatch(SidebarAction::OpenUpdates)),
-            )
-            .child(
-                Button::new("kettu-footer-settings")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(IconName::Settings).size_4())
-                    .tooltip("设置")
-                    .on_click(self.dispatch(SidebarAction::OpenSettings)),
-            );
-        column = column.child(
-            div()
-                .id("kettu-sidebar-footer")
-                .h(px(FOOTER_ROW_HEIGHT + 10.))
-                .w_full()
-                .flex_shrink_0()
-                .px(px(7.))
-                .pt(px(2.))
-                .pb(px(10.))
-                .child(footer_row),
-        );
+        let _ = &wb.display_name;
 
         probe(column, "melody-kettu-sidebar").into_any_element()
     }
@@ -2754,11 +2569,21 @@ impl SidebarView {
                 );
             }
         }
+        let icon_path = match nav {
+            WorkbenchNav::NewSession => "icons/ui/new-session.svg",
+            WorkbenchNav::Overview => "icons/ui/overview.svg",
+            WorkbenchNav::Artifacts => "icons/ui/artifacts.svg",
+            WorkbenchNav::Routines => "icons/ui/routines.svg",
+            WorkbenchNav::Marketplace => "icons/ui/marketplace.svg",
+            WorkbenchNav::Usage => "icons/ui/usage.svg",
+            WorkbenchNav::Bot => "icons/ui/bot.svg",
+        };
+        let _ = icon;
         element = element
-            .child(Icon::new(icon).size_4().text_color(if active {
+            .child(svg().path(icon_path).size(px(16.)).text_color(if active {
                 self.palette.text
             } else {
-                self.palette.text.alpha(0.88)
+                self.palette.text.alpha(0.84)
             }))
             .child(
                 div()

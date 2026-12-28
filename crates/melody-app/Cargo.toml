@@ -33,6 +33,11 @@ melody-plugin-api = { workspace = true }
 melody-plugin-host = { path = "../melody-plugin-host" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# 云厂商配额只读拉取（对齐 Kettu vendor-usage/）；全部复用 Cargo.lock 里已有的 crate。
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+sha2 = "0.10"
+toml = { workspace = true }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 # 真实 GPUI 窗口/布局测试（TestAppContext / debug_bounds / 滚轮事件）需要

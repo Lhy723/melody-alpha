@@ -14,6 +14,7 @@ mod routines_scheduler;
 pub mod sidebar;
 pub(crate) mod split_pane;
 pub mod titlebar;
+pub mod vendor_quota;
 pub mod window_controls;
 pub mod workbench;
 mod workspace_shell;
@@ -25,7 +26,7 @@ use std::{
     path::Path,
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::assets::IconName;
@@ -71,7 +72,8 @@ use crate::shortcuts::{
     ToggleWorkbenchSplit, ToggleWorkbenchTerminal,
 };
 use crate::theme_bridge::{
-    ShellPalette, HEADING_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_SEMIBOLD,
+    ShellPalette, HEADING_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM,
+    WEIGHT_SEMIBOLD,
 };
 use melody_plugin_api::{UiEvent, ViewNode};
 
@@ -588,6 +590,25 @@ pub struct ShellView {
     rail_menu_presence: PresenceTransition,
     /// 菜单里当前悬停的插件行：未固定插件的图钉只在悬停行出现。
     rail_menu_hover: Option<String>,
+    /// Icon Rail 底部账户弹出卡是否展开（向 Rail 右侧展开）。
+    account_menu_open: bool,
+    /// 账户弹出卡的双向显隐动效状态机（渐出播完才卸载）。
+    account_menu_presence: PresenceTransition,
+    /// Icon Rail 底部额度环弹出卡是否展开（向 Rail 右侧展开）。
+    plan_ring_open: bool,
+    /// 额度环弹出卡的双向显隐动效状态机（渐出播完才卸载）。
+    plan_ring_presence: PresenceTransition,
+    /// 悬停 350ms 后的轻量预览卡开关与过渡。
+    plan_ring_hover_open: bool,
+    plan_ring_hover_presence: PresenceTransition,
+    /// 悬停防抖 / 关闭定时器任务。
+    plan_ring_hover_task: Option<Task<()>>,
+    /// 后台并行拉取的 Codex / Antigravity 实时云端配额快照。
+    vendor_quotas: vendor_quota::VendorQuotaSnapshot,
+    /// 是否正在后台拉取云端配额（避免并发重复请求）。
+    vendor_quota_fetching: bool,
+    /// 后台配额拉取任务（drop 即取消）。
+    _vendor_quota_task: Option<Task<()>>,
     /// 侧栏导航自定义菜单是否展开。
     nav_customize_open: bool,
     /// 导航自定义菜单的双向显隐动效状态机（渐出播完才卸载）。
@@ -872,10 +893,16 @@ impl ShellView {
         };
         let workspace_hover = workbench_view.read(cx).workspace_hover.clone();
         let workspace_hover_observation = cx.observe(&workspace_hover, |_, _, cx| cx.notify());
-        // 工作台视图已打开（或创建）工作台数据库，此时读累计用量才有意义。
-        let usage_badge = {
+        // 工作台视图已打开（或创建）工作台数据库，此时读累计用量快照与徽标。
+        let (usage, usage_badge) = {
             let config_root = app_state.read(cx).config_root();
-            read_usage_badge(&config_root)
+            let snapshot = read_usage_snapshot(&config_root);
+            let badge = if snapshot.error.is_none() {
+                format_usage_badge(snapshot.all_time.total())
+            } else {
+                None
+            };
+            (snapshot, badge)
         };
 
         // 命令面板只负责「显示 / 搜索 / 高亮」，执行与收尾都交回壳层：
@@ -976,6 +1003,16 @@ impl ShellView {
             rail_menu_open: false,
             rail_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
             rail_menu_hover: None,
+            account_menu_open: false,
+            account_menu_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            plan_ring_open: false,
+            plan_ring_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            plan_ring_hover_open: false,
+            plan_ring_hover_presence: PresenceTransition::new(false, DURATION_STANDARD),
+            plan_ring_hover_task: None,
+            vendor_quotas: vendor_quota::VendorQuotaSnapshot::default(),
+            vendor_quota_fetching: false,
+            _vendor_quota_task: None,
             nav_customize_open: false,
             nav_customize_presence: PresenceTransition::new(false, DURATION_STANDARD),
             bot_overlay: BotOverlay::None,
@@ -988,7 +1025,7 @@ impl ShellView {
             bots_presence,
             projects_presence,
             generations: MotionGenerations::default(),
-            usage: UsageData::default(),
+            usage,
             usage_badge,
             usage_budget_input,
             usage_budget_error: None,
@@ -1045,6 +1082,7 @@ impl ShellView {
             });
         }
         shell.refresh_overview_if_visible(cx);
+        shell.refresh_vendor_quotas(cx);
         shell
     }
 
@@ -1274,10 +1312,802 @@ impl ShellView {
     /// `...` 菜单：展开 / 收起。
     fn toggle_rail_menu(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.rail_menu_open = !self.rail_menu_open;
-        if !self.rail_menu_open {
+        if self.rail_menu_open {
+            self.account_menu_open = false;
+            self.plan_ring_open = false;
+        } else {
             self.rail_menu_hover = None;
         }
         cx.notify();
+    }
+
+    /// 账户弹出卡：展开 / 收起（向 Icon Rail 右侧展开）。
+    fn toggle_account_menu(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.account_menu_open = !self.account_menu_open;
+        if self.account_menu_open {
+            self.rail_menu_open = false;
+            self.rail_menu_hover = None;
+            self.plan_ring_open = false;
+        }
+        cx.notify();
+    }
+
+    /// 后台并行拉取全部 Kettu 对齐的云厂商实时配额（不阻塞 UI 线程）。
+    fn refresh_vendor_quotas(&mut self, cx: &mut Context<Self>) {
+        if self.vendor_quota_fetching {
+            return;
+        }
+        self.vendor_quota_fetching = true;
+        let bg = cx.background_executor().clone();
+        self._vendor_quota_task = Some(cx.spawn(async move |this, cx| {
+            let snapshot = bg
+                .spawn(async move { vendor_quota::fetch_all_vendor_quotas() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.vendor_quotas.merge_from(snapshot);
+                view.vendor_quota_fetching = false;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// 悬停进入 / 离开额度环：350ms 延迟展开预览卡，120ms 延迟收起（对齐 Kettu `plan-ring.tsx`）。
+    fn on_plan_ring_hover(&mut self, hovered: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.plan_ring_open {
+            self.plan_ring_hover_open = false;
+            self.plan_ring_hover_task = None;
+            return;
+        }
+        let delay = if hovered {
+            Duration::from_millis(350)
+        } else {
+            Duration::from_millis(120)
+        };
+        let target = hovered;
+        let bg = cx.background_executor().clone();
+        self.plan_ring_hover_task = Some(cx.spawn(async move |this, cx| {
+            bg.timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                if !view.plan_ring_open && view.plan_ring_hover_open != target {
+                    view.plan_ring_hover_open = target;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// 额度环弹出卡：展开 / 收起（展开时抑制悬停预览并刷新本地用量 + 触发云端配额拉取）。
+    fn toggle_plan_ring(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.plan_ring_open = !self.plan_ring_open;
+        if self.plan_ring_open {
+            self.rail_menu_open = false;
+            self.rail_menu_hover = None;
+            self.account_menu_open = false;
+            self.plan_ring_hover_open = false;
+            self.plan_ring_hover_task = None;
+            let config_root = self.app_state.read(cx).config_root();
+            self.usage = read_usage_snapshot(&config_root);
+            if self.usage.error.is_none() {
+                self.usage_badge = format_usage_badge(self.usage.all_time.total());
+            }
+            self.refresh_vendor_quotas(cx);
+        }
+        cx.notify();
+    }
+
+    /// 关闭额度环弹出卡。
+    fn close_plan_ring(&mut self, cx: &mut Context<Self>) {
+        if !self.plan_ring_open {
+            return;
+        }
+        self.plan_ring_open = false;
+        cx.notify();
+    }
+
+    /// 点外部遮罩关闭额度环弹出卡。
+    fn on_plan_ring_scrim(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_plan_ring(cx);
+    }
+
+    /// 计算同心双环参数：优先使用 Codex / Antigravity 真实云端配额，否则回落到本地 SQLite 用量与月度预算。
+    fn build_plan_ring_props(&self, cx: &App) -> icon_rail::PlanRingProps {
+        let is_dark = cx.theme().mode.is_dark();
+        if let Some((_card, windows)) = self.vendor_quotas.primary_ring_card() {
+            let outer_used = windows.first().map(|w| w.used_percent).unwrap_or(0.0);
+            let inner_used = windows.get(1).map(|w| w.used_percent).unwrap_or(0.0);
+            return icon_rail::PlanRingProps {
+                outer_share: (outer_used / 100.0).clamp(0.0, 1.0),
+                inner_share: (inner_used / 100.0).clamp(0.0, 1.0),
+                outer_color: vendor_quota::limit_color(outer_used, is_dark),
+                inner_color: vendor_quota::limit_color(inner_used, is_dark),
+            };
+        }
+        let budget = self
+            .app_state
+            .read(cx)
+            .config_snapshot()
+            .usage
+            .monthly_budget()
+            .filter(|v| *v > 0);
+        let month_total = self.usage.month_to_date.total().max(0);
+        let week_total = self.usage.last_7_days.total().max(0);
+        let today_total = self.usage.today.total().max(0);
+        match budget {
+            Some(limit) => {
+                let outer_pct = (month_total as f32 / limit as f32 * 100.0).clamp(0.0, 100.0);
+                let inner_pct = (week_total as f32 / limit as f32 * 100.0).clamp(0.0, 100.0);
+                icon_rail::PlanRingProps {
+                    outer_share: outer_pct / 100.0,
+                    inner_share: inner_pct / 100.0,
+                    outer_color: vendor_quota::limit_color(outer_pct, is_dark),
+                    inner_color: vendor_quota::limit_color(inner_pct, is_dark),
+                }
+            }
+            None => {
+                let outer = if month_total > 0 {
+                    (week_total as f32 / month_total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let inner = if week_total > 0 {
+                    (today_total as f32 / week_total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let ok_color = vendor_quota::limit_color(0.0, is_dark);
+                icon_rail::PlanRingProps {
+                    outer_share: outer,
+                    inner_share: inner,
+                    outer_color: ok_color,
+                    inner_color: ok_color,
+                }
+            }
+        }
+    }
+
+    /// 渲染单个厂商配额卡（对齐 Kettu `plan-limit-card.tsx`）。
+    fn render_vendor_quota_card(
+        card: &vendor_quota::VendorQuotaCard,
+        card_bg: Hsla,
+        track_color: Hsla,
+        is_dark: bool,
+        theme: &gpui_kit::component::Theme,
+    ) -> AnyElement {
+        let windows_for_ring: Vec<&vendor_quota::QuotaWindow> = if card.windows.len() <= 2 {
+            card.windows.iter().collect()
+        } else {
+            let scope = card
+                .windows
+                .iter()
+                .find(|w| w.used_percent > 0.5 && w.scope.is_some())
+                .or_else(|| card.windows.first())
+                .and_then(|w| w.scope.as_deref());
+            card.windows
+                .iter()
+                .filter(|w| w.scope.as_deref() == scope)
+                .take(2)
+                .collect()
+        };
+        let outer_used = windows_for_ring
+            .first()
+            .map(|w| w.used_percent)
+            .unwrap_or(0.0);
+        let inner_used = windows_for_ring
+            .get(1)
+            .map(|w| w.used_percent)
+            .unwrap_or(0.0);
+        let ring_props = icon_rail::PlanRingProps {
+            outer_share: (outer_used / 100.0).clamp(0.0, 1.0),
+            inner_share: (inner_used / 100.0).clamp(0.0, 1.0),
+            outer_color: vendor_quota::limit_color(outer_used, is_dark),
+            inner_color: vendor_quota::limit_color(inner_used, is_dark),
+        };
+        let mut el = v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme.border.alpha(0.45))
+            .p(px(10.))
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon_rail::render_plan_rings(
+                        &ring_props,
+                        32.0,
+                        3.0,
+                        1.8,
+                        track_color,
+                    ))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                    .text_color(theme.foreground)
+                                    .child(card.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(card.subtitle.clone()),
+                            ),
+                    ),
+            );
+        if let Some(err) = card.error.as_deref().filter(|_| !card.has_data()) {
+            el = el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.danger)
+                    .child(err.to_string()),
+            );
+        } else {
+            if !card.windows.is_empty() {
+                let mut rows = v_flex().w_full().gap(px(6.));
+                for win in &card.windows {
+                    let color = vendor_quota::limit_color(win.used_percent, is_dark);
+                    let title = match win.scope.as_deref() {
+                        Some(scope) if card.windows.len() > 2 => format!("{scope} · {}", win.label),
+                        _ => win.label.clone(),
+                    };
+                    let pct_text = format!("{:.0}% 已用", win.used_percent);
+                    let meta = match (win.amount_hint.as_deref(), win.reset_hint.as_deref()) {
+                        (Some(amt), Some(hint)) => Some(format!("{amt} · 重置：{hint}")),
+                        (Some(amt), None) => Some(amt.to_string()),
+                        (None, Some(hint)) => Some(format!("重置：{hint}")),
+                        (None, None) => None,
+                    };
+                    rows = rows.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(3.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.muted_foreground)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                            .text_color(if win.used_percent >= 95.0 {
+                                                theme.danger
+                                            } else if win.used_percent >= 80.0 {
+                                                theme.warning
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .child(pct_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(track_color)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative((win.used_percent / 100.0).clamp(0.0, 1.0)))
+                                            .rounded_full()
+                                            .bg(color),
+                                    ),
+                            )
+                            .when_some(meta, |el, text| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted_foreground.alpha(0.78))
+                                        .child(text),
+                                )
+                            }),
+                    );
+                }
+                el = el.child(rows);
+            }
+            if !card.balances.is_empty() {
+                let mut bal_rows = v_flex().w_full().gap(px(4.));
+                if !card.windows.is_empty() {
+                    bal_rows = bal_rows
+                        .pt(px(6.))
+                        .border_t_1()
+                        .border_color(theme.border.alpha(0.4));
+                }
+                for bal in &card.balances {
+                    let val_text = bal.formatted_value();
+                    let label_text = match bal.expires_hint.as_deref() {
+                        Some(exp) => format!("{}（{exp}过期）", bal.label),
+                        None => bal.label.clone(),
+                    };
+                    bal_rows = bal_rows.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(label_text),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                    .text_color(theme.foreground)
+                                    .child(val_text),
+                            ),
+                    );
+                }
+                el = el.child(bal_rows);
+            }
+        }
+        el.into_any_element()
+    }
+
+    /// 渲染 350ms 悬停预览卡（对齐 Kettu `plan-ring.tsx` `HoverCardContent`）。
+    fn render_plan_ring_hover_layer(
+        &self,
+        props: &icon_rail::PlanRingProps,
+        progress: f32,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let op = presence_opacity(progress);
+        let sh = op * op * op;
+        let card_bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
+        let track_color = theme.foreground.alpha(if is_dark { 0.14 } else { 0.09 });
+        let body = if let Some((card, _)) = self.vendor_quotas.primary_ring_card() {
+            Self::render_vendor_quota_card(card, card_bg, track_color, is_dark, theme)
+        } else {
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(10.))
+                .p(px(10.))
+                .child(icon_rail::render_plan_rings(
+                    props,
+                    28.0,
+                    2.6,
+                    1.6,
+                    track_color,
+                ))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .text_color(theme.foreground)
+                                .child("额度与本地用量"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.muted_foreground)
+                                .child(if self.vendor_quota_fetching {
+                                    "正在读取云厂商配额…"
+                                } else {
+                                    "点击查看详情或刷新"
+                                }),
+                        ),
+                )
+                .into_any_element()
+        };
+        div()
+            .id("rail-plan-ring-hover-panel")
+            .absolute()
+            .left(icon_rail::ICON_RAIL_WIDTH + px(8.) - presence_offset(progress))
+            .bottom(px(50.))
+            .w(px(268.))
+            .rounded(px(12.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme.border.alpha(0.65))
+            .shadow(vec![
+                gpui_kit::component::box_shadow(
+                    px(0.),
+                    px(8.),
+                    px(24.),
+                    px(0.),
+                    black().alpha(0.14 * sh),
+                ),
+                gpui_kit::component::box_shadow(
+                    px(0.),
+                    px(2.),
+                    px(6.),
+                    px(0.),
+                    black().alpha(0.06 * sh),
+                ),
+            ])
+            .opacity(op)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// 渲染 Icon Rail 底部向右展开的额度详情卡（对齐 Kettu `sidebar-foot.css` `.kettu-plan-pop`）。
+    fn render_plan_ring_layer(
+        &self,
+        props: &icon_rail::PlanRingProps,
+        progress: f32,
+        on_scrim: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+        dispatch: SidebarActionHandler,
+        shell: WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let op = presence_opacity(progress);
+        let sh = op * op * op;
+        let card_bg: Hsla = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            theme.background
+        };
+        let well_bg = theme.muted.alpha(if is_dark { 0.34 } else { 0.45 });
+        let track_color = theme.foreground.alpha(if is_dark { 0.14 } else { 0.09 });
+        let week_total = self.usage.last_7_days.total().max(0);
+        let today_total = self.usage.today.total().max(0);
+        let fmt_tok = |n: i64| -> String {
+            if n >= 1_000_000 {
+                format!("{:.1}M", n as f64 / 1_000_000.0)
+            } else if n >= 10_000 {
+                format!("{:.1}k", n as f64 / 1_000.0)
+            } else {
+                n.to_string()
+            }
+        };
+        let open_usage = {
+            let shell = shell.clone();
+            let dispatch = dispatch.clone();
+            Rc::new(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = shell.update(cx, |this, cx| this.close_plan_ring(cx));
+                dispatch(SidebarAction::OpenUsage, ev, window, cx);
+            })
+        };
+        let refresh_shell = shell.clone();
+        let fetching = self.vendor_quota_fetching;
+        let vendor_cards = self.vendor_quotas.cards();
+        let mut well = v_flex().w_full().gap(px(4.));
+        if vendor_cards.is_empty() {
+            well = well.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(8.))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(theme.border.alpha(0.45))
+                    .p(px(10.))
+                    .child(icon_rail::render_plan_rings(
+                        props,
+                        30.0,
+                        2.8,
+                        1.8,
+                        track_color,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(if fetching {
+                                "正在读取云厂商配额…"
+                            } else {
+                                "未检测到可用的登录态或余额接口"
+                            }),
+                    ),
+            );
+        } else {
+            for card in vendor_cards {
+                well = well.child(Self::render_vendor_quota_card(
+                    card,
+                    card_bg,
+                    track_color,
+                    is_dark,
+                    theme,
+                ));
+            }
+        }
+        // 附带本地 SQLite 真实统计摘要（零估算）。
+        well = well.child(
+            h_flex()
+                .w_full()
+                .rounded(px(8.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(theme.border.alpha(0.45))
+                .px(px(10.))
+                .py(px(8.))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .pr(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child("本地近 7 天"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .text_color(theme.foreground)
+                                .child(format!("{} Token", fmt_tok(week_total))),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .pl(px(8.))
+                        .border_l_1()
+                        .border_color(theme.border.alpha(0.45))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child("本地今日"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .text_color(theme.foreground)
+                                .child(format!("{} Token", fmt_tok(today_total))),
+                        ),
+                ),
+        );
+        let scrim = div()
+            .id("rail-plan-ring-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, on_scrim);
+        let card = v_flex()
+            .id("rail-plan-ring-card")
+            .w(px(296.))
+            .p(px(5.))
+            .gap(px(4.))
+            .rounded(px(12.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme.border.alpha(0.65))
+            .shadow(vec![
+                gpui_kit::component::box_shadow(
+                    px(0.),
+                    px(8.),
+                    px(24.),
+                    px(0.),
+                    black().alpha(0.14 * sh),
+                ),
+                gpui_kit::component::box_shadow(
+                    px(0.),
+                    px(2.),
+                    px(6.),
+                    px(0.),
+                    black().alpha(0.06 * sh),
+                ),
+            ])
+            .opacity(op)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.))
+                    .pt(px(5.))
+                    .pb(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                            .text_color(theme.muted_foreground)
+                            .child("配额与本地用量"),
+                    )
+                    .child(
+                        div()
+                            .id("rail-plan-ring-refresh")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(well_bg))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = refresh_shell
+                                    .update(cx, |this, cx| this.refresh_vendor_quotas(cx));
+                            })
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(if fetching { "刷新中…" } else { "刷新" }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("rail-plan-ring-well")
+                    .w_full()
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .rounded(px(9.))
+                    .bg(well_bg)
+                    .p(px(4.))
+                    .child(well),
+            )
+            .child(
+                h_flex()
+                    .id("rail-plan-ring-open-usage")
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(well_bg))
+                    .on_click(move |ev, window, cx| open_usage(ev, window, cx))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme.foreground)
+                            .child("打开用量页"),
+                    )
+                    .child(
+                        Icon::new(IconName::ArrowRight)
+                            .with_size(px(14.))
+                            .text_color(theme.muted_foreground),
+                    ),
+            );
+        let panel = div()
+            .id("rail-plan-ring-panel")
+            .absolute()
+            .left(icon_rail::ICON_RAIL_WIDTH + px(6.) - presence_offset(progress))
+            .bottom(px(50.))
+            .child(card);
+        div()
+            .id("rail-plan-ring-layer")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(scrim)
+            .child(panel)
+            .into_any_element()
+    }
+
+    /// 关闭账户弹出卡（点外部遮罩 / Esc / 点击菜单项后）。
+    fn close_account_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.account_menu_open {
+            return;
+        }
+        self.account_menu_open = false;
+        cx.notify();
+    }
+
+    /// 点外部遮罩关闭账户弹出卡。
+    fn on_account_menu_scrim(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_account_menu(cx);
+    }
+
+    /// 渲染 Icon Rail 底部向右展开的账户弹出卡（对齐 Kettu `activity-bar.css` `.kettu-ab-account-pop`）。
+    fn render_account_menu_layer(
+        &self,
+        display_name: &str,
+        progress: f32,
+        on_scrim: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+        dispatch: SidebarActionHandler,
+        shell: WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        let scrim = div()
+            .id("rail-account-menu-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, on_scrim);
+        let wrap_close = move |action: SidebarAction| -> ClickHandler {
+            let shell = shell.clone();
+            let dispatch = dispatch.clone();
+            Rc::new(move |ev, window, cx| {
+                let _ = shell.update(cx, |this, cx| this.close_account_menu(cx));
+                dispatch(action.clone(), ev, window, cx);
+            })
+        };
+        let version_label = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let host_subtitle = if cfg!(target_os = "macos") {
+            "这台 Mac · 本地模式"
+        } else {
+            "这台电脑 · 本地模式"
+        };
+        let card = sidebar::render_account_menu_panel(
+            sidebar::AccountMenuProps {
+                id_prefix: "kettu-account-menu",
+                display_name,
+                subtitle: host_subtitle,
+                badge: Some(("本地", false)),
+                version: &version_label,
+                progress,
+                on_usage: Some(wrap_close(SidebarAction::OpenUsage)),
+                on_updates: Some(wrap_close(SidebarAction::OpenUpdates)),
+                on_shortcuts: Some(wrap_close(SidebarAction::OpenShortcuts)),
+                on_settings: Some(wrap_close(SidebarAction::OpenSettings)),
+            },
+            cx.theme(),
+        );
+        let panel = div()
+            .id("rail-account-menu-panel")
+            .absolute()
+            .left(icon_rail::ICON_RAIL_WIDTH + px(6.) - presence_offset(progress))
+            .bottom(px(12.))
+            .child(card);
+        div()
+            .id("rail-account-menu-layer")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(scrim)
+            .child(panel)
+            .into_any_element()
     }
 
     /// 关闭 `...` 菜单（点外部遮罩 / Esc / 打开插件后）。
@@ -1842,6 +2672,14 @@ impl ShellView {
             self.close_rail_menu(cx);
             return;
         }
+        if self.account_menu_open {
+            self.close_account_menu(cx);
+            return;
+        }
+        if self.plan_ring_open {
+            self.close_plan_ring(cx);
+            return;
+        }
         if self.nav_customize_open {
             self.close_nav_customize(cx);
             return;
@@ -2259,10 +3097,14 @@ impl ShellView {
         cx.notify();
     }
 
-    /// 重新读取本地用量库的累计 token，只更新侧栏徽标。
+    /// 重新读取本地用量库的累计 token，同时刷新侧栏徽标与额度环快照。
     fn refresh_usage_badge(&mut self, cx: &mut Context<Self>) {
         let config_root = self.app_state.read(cx).config_root();
-        self.usage_badge = read_usage_badge(&config_root);
+        let snapshot = read_usage_snapshot(&config_root);
+        if snapshot.error.is_none() {
+            self.usage_badge = format_usage_badge(snapshot.all_time.total());
+        }
+        self.usage = snapshot;
         cx.notify();
     }
 
@@ -3945,10 +4787,80 @@ impl Render for ShellView {
             )
         });
 
+        self.account_menu_presence
+            .set_open(self.account_menu_open, now, !motion_enabled);
+        if self.account_menu_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let account_menu_scrim = cx.listener(Self::on_account_menu_scrim);
+        let account_menu_layer = self.account_menu_presence.is_mounted(now).then(|| {
+            self.render_account_menu_layer(
+                &nav_settings.display_name,
+                self.account_menu_presence.progress(now),
+                account_menu_scrim,
+                on_sidebar_action.clone(),
+                shell.clone(),
+                cx,
+            )
+        });
+
         let on_rail_toggle_menu: icon_rail::RailMenuHandler = {
             let shell = shell.clone();
             Rc::new(move |event, window, cx| {
                 let _ = shell.update(cx, |this, cx| this.toggle_rail_menu(event, window, cx));
+            })
+        };
+        self.plan_ring_presence
+            .set_open(self.plan_ring_open, now, !motion_enabled);
+        if self.plan_ring_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let plan_ring_props = self.build_plan_ring_props(cx);
+        let plan_ring_scrim = cx.listener(Self::on_plan_ring_scrim);
+        let plan_ring_layer = self.plan_ring_presence.is_mounted(now).then(|| {
+            self.render_plan_ring_layer(
+                &plan_ring_props,
+                self.plan_ring_presence.progress(now),
+                plan_ring_scrim,
+                on_sidebar_action.clone(),
+                shell.clone(),
+                cx,
+            )
+        });
+
+        self.plan_ring_hover_presence.set_open(
+            self.plan_ring_hover_open && !self.plan_ring_open,
+            now,
+            !motion_enabled,
+        );
+        if self.plan_ring_hover_presence.is_running(now) {
+            window.request_animation_frame();
+        }
+        let plan_ring_hover_layer =
+            (!self.plan_ring_open && self.plan_ring_hover_presence.is_mounted(now)).then(|| {
+                self.render_plan_ring_hover_layer(
+                    &plan_ring_props,
+                    self.plan_ring_hover_presence.progress(now),
+                    cx,
+                )
+            });
+
+        let on_rail_toggle_account_menu: icon_rail::RailMenuHandler = {
+            let shell = shell.clone();
+            Rc::new(move |event, window, cx| {
+                let _ = shell.update(cx, |this, cx| this.toggle_account_menu(event, window, cx));
+            })
+        };
+        let on_rail_toggle_plan_ring: icon_rail::RailMenuHandler = {
+            let shell = shell.clone();
+            Rc::new(move |event, window, cx| {
+                let _ = shell.update(cx, |this, cx| this.toggle_plan_ring(event, window, cx));
+            })
+        };
+        let on_rail_hover_plan_ring: icon_rail::RailHoverHandler = {
+            let shell = shell.clone();
+            Rc::new(move |hovered, window, cx| {
+                let _ = shell.update(cx, |this, cx| this.on_plan_ring_hover(hovered, window, cx));
             })
         };
         let on_rail_drag_over: icon_rail::RailDragOverHandler = {
@@ -4075,6 +4987,13 @@ impl Render for ShellView {
                     on_toggle_menu: on_rail_toggle_menu,
                     on_drag_over_slot: on_rail_drag_over,
                     on_drop_on_slot: on_rail_drop,
+                    display_name: nav_settings.display_name.clone(),
+                    account_menu_open: self.account_menu_open,
+                    on_toggle_account_menu: on_rail_toggle_account_menu,
+                    plan_ring: plan_ring_props,
+                    plan_ring_open: self.plan_ring_open,
+                    on_toggle_plan_ring: on_rail_toggle_plan_ring,
+                    on_hover_plan_ring: on_rail_hover_plan_ring,
                     drag_state: self.drag_state.clone(),
                 }
                 .into_any_element(),
@@ -4094,6 +5013,9 @@ impl Render for ShellView {
                 window_controls: window_controls::controls_for_platform(),
             })
             .when_some(rail_menu_layer, |this, layer| this.child(layer))
+            .when_some(account_menu_layer, |this, layer| this.child(layer))
+            .when_some(plan_ring_hover_layer, |this, layer| this.child(layer))
+            .when_some(plan_ring_layer, |this, layer| this.child(layer))
             .when_some(nav_customize_layer, |this, layer| this.child(layer))
             .when_some(bot_overlay_layer, |this, layer| this.child(layer))
             .when_some(workspace_hover_layer, |this, layer| this.child(layer))
@@ -4344,17 +5266,6 @@ fn make_bot_prompt_input(
         }
     });
     (input, subscription)
-}
-
-/// 读取本地 `token_usage` 表的累计 token，格式化成侧栏徽标。
-///
-/// 读取失败或零用量返回 `None`，不显示假徽标。
-fn read_usage_badge(config_root: &Path) -> Option<String> {
-    let repo = open_usage_repo(config_root).ok()?;
-    let summary = repo.summary().ok()?;
-    let total =
-        summary.input_tokens + summary.output_tokens + summary.cache_read + summary.cache_write;
-    format_usage_badge(total)
 }
 
 /// Bot 页可选的 Agent 预设：本地 Agent 目录；目录还没回来时至少给出默认预设。

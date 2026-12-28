@@ -13,13 +13,16 @@
 //!    - **临时激活区**：当前激活但未固定的插件，用 24px 细分割线与上面隔开，
 //!      切走后自动收起；
 //! 2. 底部系统区（贴底固定）：「插件中心」与「设置」，不参与插件排序；
-//! 3. 状态区：1px 细分割线 +「本地就绪」状态图标与用户头像。
+//! 3. 状态区：1px 细分割线 + 用户头像（点击向右展开账户卡）。
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    f32::consts::{FRAC_PI_2, TAU},
+    rc::Rc,
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    avatar::Avatar,
     box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex, ActiveTheme as _, Icon, Selectable as _, Sizable as _,
@@ -35,12 +38,14 @@ use crate::theme_bridge::{ShellPalette, CAPTION_FONT_SIZE, WEIGHT_MEDIUM};
 /// Kettu 说明行高（`--text-caption--line-height`）。
 const CAPTION_LINE_HEIGHT: f32 = 16.0;
 
-/// Icon Rail 上图标按钮的可视尺寸（与内置图标的 icon-only 按钮一致）。
-const RAIL_ICON_SIZE: Pixels = px(16.);
-/// 自定义图标按钮的边长：small 按钮的 icon-only 尺寸（24px）。
-const RAIL_ICON_BUTTON_SIZE: Pixels = px(24.);
+/// Icon Rail 上图标按钮的可视尺寸（对齐 Kettu `activity-bar.css` `.kettu-ab-btn`：20px）。
+const RAIL_ICON_SIZE: Pixels = px(20.);
+/// Icon Rail 图标按钮的边长（对齐 Kettu `activity-bar.css` `--ab-bar`：36px，两侧各留 8px = 52px）。
+const RAIL_ICON_BUTTON_SIZE: Pixels = px(36.);
+/// Icon Rail 图标按钮圆角（对齐 Kettu `.kettu-ab-btn`：10px）。
+const RAIL_BUTTON_RADIUS: Pixels = px(10.);
 /// 拖拽插入指示线宽度（槽位内水平居中）。
-const INSERTION_LINE_WIDTH: Pixels = px(20.);
+const INSERTION_LINE_WIDTH: Pixels = px(22.);
 /// 拖拽插入指示线厚度。
 const INSERTION_LINE_HEIGHT: Pixels = px(2.);
 
@@ -78,10 +83,10 @@ impl RailEntry {
     /// 内置入口之一（顺序由 `ShellRoute::BUILTIN` 决定）。
     pub fn builtin(route: &ShellRoute) -> Self {
         let (icon, name, label) = match route {
-            ShellRoute::PluginHub => (IconName::Puzzle, "puzzle", "插件中心"),
+            ShellRoute::PluginHub => (IconName::Grid2x2, "plugin-hub", "插件中心"),
             ShellRoute::Settings => (IconName::Settings, "settings", "设置"),
             ShellRoute::Plugin(_) => (IconName::Puzzle, "puzzle", "插件"),
-            ShellRoute::Workbench => (IconName::Bot, "bot", "工作台"),
+            ShellRoute::Workbench => (IconName::MessageCircle, "message-multiple", "工作台"),
             // Kettu 导航页不占 Icon Rail 入口（只由工作台侧栏进入），这里
             // 仅补齐穷尽匹配，保持 `RailEntry::builtin` 的契约。
             ShellRoute::Overview => (IconName::LayoutDashboard, "overview", "总览"),
@@ -132,6 +137,8 @@ pub struct RailDropTarget {
 
 /// 打开 / 收起 `...` 菜单的回调。
 pub type RailMenuHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+/// 悬停进入 / 离开额度环按钮的回调。
+pub type RailHoverHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 /// 拖拽掠过某个固定槽位的回调：`(目标插件 id, 是否插到下方)`。
 pub type RailDragOverHandler = Rc<dyn Fn(&str, bool, &mut Window, &mut App)>;
 /// 在某个固定槽位松手的回调：`(拖拽载荷, 目标插件 id)`。
@@ -233,34 +240,80 @@ pub struct IconRail {
     pub on_drag_over_slot: RailDragOverHandler,
     /// 在固定槽位松手。
     pub on_drop_on_slot: RailDropHandler,
+    /// 底部账户头像显示的用户名（取首字作为圆形头像）。
+    pub display_name: String,
+    /// 账户弹出菜单是否展开（选中高亮）。
+    pub account_menu_open: bool,
+    /// 点击底部头像切换账户弹出菜单。
+    pub on_toggle_account_menu: RailMenuHandler,
+    /// 底部额度环：`(外环进度 0..=1, 内环进度 0..=1, 外环颜色, 内环颜色, tooltip)`。
+    pub plan_ring: PlanRingProps,
+    /// 额度弹出卡是否展开（选中高亮）。
+    pub plan_ring_open: bool,
+    /// 点击额度环切换额度弹出卡。
+    pub on_toggle_plan_ring: RailMenuHandler,
+    /// 悬停进入 / 离开额度环（350ms 延迟展示预览卡）。
+    pub on_hover_plan_ring: RailHoverHandler,
     /// 跨帧复用的窗口拖动状态（由 `ShellView` 持有）。
     pub drag_state: Rc<Cell<bool>>,
 }
 
 impl IconRail {
-    /// 一颗导航按钮（顶部 / 底部共用同一套视觉）。
+    /// 将内置语义名映射为 Kettu 同款 Hugeicons 资源路径。
+    fn hugeicon_path(name: &str) -> Option<&'static str> {
+        Some(match name {
+            "message-multiple" | "message-circle" => "icons/ui/message-multiple.svg",
+            "plugin-hub" | "grid-2x2" => "icons/ui/plugin-hub.svg",
+            "settings" => "icons/ui/settings.svg",
+            "more-horizontal" | "ellipsis" => "icons/ui/more-horizontal.svg",
+            "book-open" | "book" => "icons/ui/book-open.svg",
+            "sparkles" => "icons/ui/sparkles.svg",
+            "puzzle" => "icons/ui/puzzle.svg",
+            "bot" => "icons/ui/bot.svg",
+            "overview" | "layout-dashboard" => "icons/ui/overview.svg",
+            "artifacts" | "package" => "icons/ui/artifacts.svg",
+            "routines" | "calendar-clock" => "icons/ui/routines.svg",
+            "marketplace" | "store" => "icons/ui/marketplace.svg",
+            "usage" | "chart-pie" => "icons/ui/usage.svg",
+            _ => return None,
+        })
+    }
+
+    /// 一颗导航按钮（对齐 Kettu `activity-bar.css` `.kettu-ab-btn`：36×36，r=10，20px Hugeicons）。
     fn nav_button(&self, scope: &'static str, index: usize, entry: &RailEntry) -> Button {
         let route = entry.route.clone();
         let on_select = self.on_select.clone();
         let selected = self.active == entry.route;
+        let icon_color = if selected {
+            self.palette.text
+        } else {
+            self.palette.text.alpha(0.76)
+        };
         let button = Button::new((scope, index))
             .ghost()
-            .small()
             .selected(selected)
+            .w(RAIL_ICON_BUTTON_SIZE)
+            .h(RAIL_ICON_BUTTON_SIZE)
+            .p_0()
+            .rounded(RAIL_BUTTON_RADIUS)
             .tooltip(entry.label.clone())
             .on_click(move |event, window, cx| on_select(route.clone(), event, window, cx));
         match &entry.icon_source {
-            // 内置图标保持 icon-only 按钮的既有视觉（图标跟随按钮文字色）。
-            PluginIconSource::Builtin(_) => button.icon(Icon::new(entry.icon).size_4()),
-            // 自定义图标作为按钮内容渲染，并锁定成 icon-only 按钮的 24px 宽，
-            // 避免 small 按钮的左右内边距把 Rail 撑宽。
-            source => button
-                .child(render_plugin_icon(
-                    source,
-                    RAIL_ICON_SIZE,
-                    self.palette.text,
-                ))
-                .w(RAIL_ICON_BUTTON_SIZE),
+            // 优先使用 Kettu 同款 Hugeicons SVG（通过 `AppAssets` 内嵌加载）；
+            // 必须走 `.child(...)` 而不是 `.icon(...)`，避免 Button::render 覆写成 16px。
+            PluginIconSource::Builtin(name) => {
+                if let Some(path) = Self::hugeicon_path(name) {
+                    button.child(svg().path(path).size(RAIL_ICON_SIZE).text_color(icon_color))
+                } else {
+                    button.child(
+                        Icon::new(entry.icon)
+                            .with_size(RAIL_ICON_SIZE)
+                            .text_color(icon_color),
+                    )
+                }
+            }
+            // 自定义图标居中渲染在 36×36 槽位内。
+            source => button.child(render_plugin_icon(source, RAIL_ICON_SIZE, icon_color)),
         }
     }
 
@@ -348,19 +401,164 @@ impl IconRail {
     }
 }
 
+/// Icon Rail 底部同心双环额度指示器的渲染参数（对齐 Kettu `plan-rings.tsx`）。
+#[derive(Clone, Debug)]
+pub struct PlanRingProps {
+    /// 外环进度（`0.0..=1.0`，例如本月用量 / 月度预算）。
+    pub outer_share: f32,
+    /// 内环进度（`0.0..=1.0`，例如近 7 天用量 / 月度预算或本月占比）。
+    pub inner_share: f32,
+    /// 外环描边颜色。
+    pub outer_color: Hsla,
+    /// 内环描边颜色。
+    pub inner_color: Hsla,
+}
+
+/// 在 `canvas` 上绘制一段顺时针圆环（从 12 点钟起）；`0 < share < 1` 时自动补圆形端点（`strokeLinecap="round"`）。
+fn paint_ring_band(
+    center: Point<Pixels>,
+    radius: f32,
+    stroke: f32,
+    share: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let share = share.clamp(0.0, 1.0);
+    if share <= 0.001 {
+        return;
+    }
+    let half = stroke * 0.5;
+    let r_out = (radius + half).max(0.5);
+    let r_in = (radius - half).max(0.1);
+    let full = share >= 0.999;
+    let sweep = if full { TAU } else { share * TAU };
+    let a0 = -FRAC_PI_2;
+    let a1 = a0 + sweep;
+    let segs = ((sweep / TAU) * 56.0).ceil().max(4.0) as usize;
+
+    let pt = |r: f32, a: f32| point(center.x + px(r * a.cos()), center.y + px(r * a.sin()));
+
+    if full {
+        let mut outer = PathBuilder::fill();
+        outer.move_to(pt(r_out, a0));
+        for i in 1..=segs {
+            let a = a0 + (i as f32 / segs as f32) * TAU;
+            outer.line_to(pt(r_out, a));
+        }
+        outer.close();
+        // 反向绕行内圈，奇偶/非零规则挖空中间。
+        outer.move_to(pt(r_in, a0));
+        for i in (0..segs).rev() {
+            let a = a0 + (i as f32 / segs as f32) * TAU;
+            outer.line_to(pt(r_in, a));
+        }
+        outer.close();
+        if let Ok(path) = outer.build() {
+            window.paint_path(path, color);
+        }
+        return;
+    }
+
+    let mut band = PathBuilder::fill();
+    band.move_to(pt(r_out, a0));
+    for i in 1..=segs {
+        let a = a0 + (i as f32 / segs as f32) * sweep;
+        band.line_to(pt(r_out, a));
+    }
+    for i in (0..=segs).rev() {
+        let a = a0 + (i as f32 / segs as f32) * sweep;
+        band.line_to(pt(r_in, a));
+    }
+    band.close();
+    if let Ok(path) = band.build() {
+        window.paint_path(path, color);
+    }
+
+    // 圆角端点（对齐 Kettu SVG `strokeLinecap="round"`）。
+    let cap_segs = 14usize;
+    for end_angle in [a0, a1] {
+        let cap_center = pt(radius, end_angle);
+        let mut cap = PathBuilder::fill();
+        cap.move_to(point(cap_center.x + px(half), cap_center.y));
+        for i in 1..=cap_segs {
+            let a = (i as f32 / cap_segs as f32) * TAU;
+            cap.line_to(point(
+                cap_center.x + px(half * a.cos()),
+                cap_center.y + px(half * a.sin()),
+            ));
+        }
+        cap.close();
+        if let Ok(path) = cap.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// 渲染对齐 Kettu `plan-rings.tsx` 的同心双环额度指示器（外环 + 内环，中性底轨，12 点钟起顺时针圆头弧）。
+pub fn render_plan_rings(
+    props: &PlanRingProps,
+    size: f32,
+    stroke: f32,
+    gap: f32,
+    track_color: Hsla,
+) -> AnyElement {
+    let center_r_outer = size * 0.5 - stroke * 0.5;
+    let center_r_inner = center_r_outer - (stroke + gap);
+    let outer_share = props.outer_share;
+    let inner_share = props.inner_share;
+    let outer_color = props.outer_color;
+    let inner_color = props.inner_color;
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                move |bounds, _, _| bounds,
+                move |_bounds, bounds, window, _| {
+                    let center = point(
+                        bounds.origin.x + bounds.size.width * 0.5,
+                        bounds.origin.y + bounds.size.height * 0.5,
+                    );
+                    // 中性灰色底轨（对齐 Kettu `track="neutral"` / `--bg-selected`）。
+                    paint_ring_band(center, center_r_outer, stroke, 1.0, track_color, window);
+                    paint_ring_band(center, center_r_inner, stroke, 1.0, track_color, window);
+                    // 前景弧（12 点钟起顺时针，圆头端点）。
+                    paint_ring_band(
+                        center,
+                        center_r_outer,
+                        stroke,
+                        outer_share,
+                        outer_color,
+                        window,
+                    );
+                    paint_ring_band(
+                        center,
+                        center_r_inner,
+                        stroke,
+                        inner_share,
+                        inner_color,
+                        window,
+                    );
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 /// 2px 主题色圆角插入指示线（绝对定位，不参与布局）。
 fn insertion_indicator(primary: Hsla, above: bool) -> Div {
     let line = div()
         .absolute()
-        .left(px(8.))
+        .left(px(7.))
         .w(INSERTION_LINE_WIDTH)
         .h(INSERTION_LINE_HEIGHT)
         .rounded_full()
         .bg(primary);
     if above {
-        line.top(px(-4.))
+        line.top(px(-3.))
     } else {
-        line.bottom(px(-4.))
+        line.bottom(px(-3.))
     }
 }
 
@@ -377,17 +575,95 @@ impl RenderOnce for IconRail {
         let on_toggle_menu = self.on_toggle_menu.clone();
         let menu_button = Button::new("rail-plugin-menu")
             .ghost()
-            .small()
-            .rounded_full()
             .selected(self.menu_open)
+            .w(RAIL_ICON_BUTTON_SIZE)
+            .h(RAIL_ICON_BUTTON_SIZE)
+            .p_0()
+            .rounded(RAIL_BUTTON_RADIUS)
             .tooltip("管理侧栏插件")
-            .icon(Icon::new(IconName::Ellipsis).size_4())
+            .child(
+                svg()
+                    .path("icons/ui/more-horizontal.svg")
+                    .size(RAIL_ICON_SIZE)
+                    .text_color(if self.menu_open {
+                        self.palette.text
+                    } else {
+                        self.palette.text.alpha(0.76)
+                    }),
+            )
             .on_click(move |event, window, cx| on_toggle_menu(event, window, cx));
 
         let temp_button = self
             .temp_entry
             .as_ref()
             .map(|entry| self.nav_button("rail-temp", 0, entry));
+
+        let theme = cx.theme();
+        let account_initial = self
+            .display_name
+            .chars()
+            .next()
+            .map(String::from)
+            .unwrap_or_else(|| "星".to_string());
+        let account_hover = theme.muted.alpha(0.45);
+        let account_open = self.account_menu_open;
+        let account_bg = if account_open {
+            theme.foreground.alpha(0.10)
+        } else {
+            theme.muted.alpha(0.65)
+        };
+        let account_border = if account_open {
+            theme.foreground.alpha(0.28)
+        } else {
+            theme.border.alpha(0.65)
+        };
+        let on_toggle_account_menu = self.on_toggle_account_menu.clone();
+        let account_button = Button::new("rail-account")
+            .ghost()
+            .selected(account_open)
+            .w(RAIL_ICON_BUTTON_SIZE)
+            .h(RAIL_ICON_BUTTON_SIZE)
+            .p_0()
+            .rounded(RAIL_BUTTON_RADIUS)
+            .tooltip(self.display_name.clone())
+            .on_click(move |event, window, cx| on_toggle_account_menu(event, window, cx))
+            .child(
+                // 对齐 Kettu `activity-bar.css` `.kettu-ab-avatar`：26×26 圆形头像居中于 36×36 槽位，点击向右展开账户卡。
+                div()
+                    .size(px(26.))
+                    .rounded_full()
+                    .bg(account_bg)
+                    .border_1()
+                    .border_color(account_border)
+                    .hover(move |s| s.bg(account_hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                    .text_color(theme.foreground)
+                    .child(account_initial),
+            );
+
+        let plan_track = theme
+            .foreground
+            .alpha(if theme.mode.is_dark() { 0.14 } else { 0.09 });
+        let plan_ring_open = self.plan_ring_open;
+        let on_toggle_plan_ring = self.on_toggle_plan_ring.clone();
+        let on_hover_plan_ring = self.on_hover_plan_ring.clone();
+        let plan_ring_button = Button::new("rail-plan-ring")
+            .ghost()
+            .selected(plan_ring_open)
+            .w(RAIL_ICON_BUTTON_SIZE)
+            .h(RAIL_ICON_BUTTON_SIZE)
+            .p_0()
+            .rounded(RAIL_BUTTON_RADIUS)
+            .on_hover(move |hovered, window, cx| on_hover_plan_ring(*hovered, window, cx))
+            .on_click(move |event, window, cx| on_toggle_plan_ring(event, window, cx))
+            .child(
+                // 对齐 Kettu `plan-ring.tsx`：size=20, stroke=2.2, gap=1.2，居中于 36×36 槽位。
+                render_plan_rings(&self.plan_ring, 20.0, 2.2, 1.2, plan_track),
+            );
 
         let system_buttons = self
             .bottom_entries
@@ -426,7 +702,7 @@ impl RenderOnce for IconRail {
                     .min_h_0()
                     .w_full()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .pt(px(4.))
                     .px(px(8.))
                     .when_some(
@@ -458,11 +734,11 @@ impl RenderOnce for IconRail {
                     .w_full()
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .px(px(8.))
-                    .pb(px(12.))
+                    .pb(px(10.))
                     .children(system_buttons)
-                    // 1px 细分割线：把「插件中心 / 设置」与状态图标、头像分开。
+                    // 1px 细分割线：把「插件中心 / 设置」与底部头像分开。
                     // 宽度收窄到按钮图标宽度，不横贯整条 Rail，避免看起来像
                     // 又一条页面级分割线。
                     .child(
@@ -472,14 +748,8 @@ impl RenderOnce for IconRail {
                             .my(px(2.))
                             .bg(self.palette.rail_border),
                     )
-                    .child(
-                        Button::new("rail-status")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::CircleCheck).size_4())
-                            .tooltip("本地优先 · 已就绪"),
-                    )
-                    .child(Avatar::new().small().name("Melody")),
+                    .child(plan_ring_button)
+                    .child(account_button),
             );
 
         if let Some(bg) = self.palette.rail_overlay_bg() {
@@ -518,7 +788,7 @@ mod tests {
         // 系统区两个入口的图标与文案是界面契约，单测直接钉死。
         let hub = RailEntry::builtin(&ShellRoute::PluginHub);
         assert_eq!(hub.label, "插件中心");
-        assert_eq!(hub.icon, gpui_kit::assets::IconName::Puzzle);
+        assert_eq!(hub.icon, gpui_kit::assets::IconName::Grid2x2);
         let settings = RailEntry::builtin(&ShellRoute::Settings);
         assert_eq!(settings.label, "设置");
         assert_eq!(settings.icon, gpui_kit::assets::IconName::Settings);
