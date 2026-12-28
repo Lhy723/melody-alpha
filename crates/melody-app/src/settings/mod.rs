@@ -464,8 +464,7 @@ impl SettingsEntry {
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
             Self::Preview => {
-                "第 16 批临时预览：账户头、代码标签条、排序胶囊、右栏顶栏、工具/风险徽章与子任务状态标签"
-                    .to_string()
+                "第 17 批临时预览：附件芯片、@/浮层、插件标签条、定时任务卡与 Bot 卡片".to_string()
             }
             Self::About => "版本信息、诊断与更新".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),

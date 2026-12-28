@@ -16,7 +16,7 @@ use gpui_kit::component::{h_flex, Icon, Sizable as _};
 use gpui_kit::*;
 use melody_plugin_api::{TabSpec, UiEvent};
 
-use super::renderer::{ViewRenderContext, CONTROL_RADIUS};
+use super::renderer::ViewRenderContext;
 use crate::theme_bridge::{CAPTION_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL};
 
 /// Kettu 插件标签字号（`--ui-size`）。
@@ -64,7 +64,7 @@ pub(crate) fn render_tabs(
             .gap(px(4.))
             .px(px(10.))
             .py(px(4.))
-            .rounded(CONTROL_RADIUS)
+            .rounded(px(7.))
             .cursor_pointer()
             .group(group.clone())
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -103,14 +103,14 @@ pub(crate) fn render_tabs(
             item = item.child(
                 div()
                     .flex_shrink_0()
-                    .px(px(5.))
+                    .px(px(6.))
                     .py(px(0.))
                     .rounded(px(999.))
-                    .bg(palette.primary.alpha(0.12))
+                    .bg(palette.foreground.alpha(0.075))
                     .text_size(px(CAPTION_FONT_SIZE))
                     .line_height(px(CAPTION_LINE_HEIGHT))
                     .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .text_color(palette.primary)
+                    .text_color(palette.foreground)
                     .child(badge.clone()),
             );
         }
@@ -121,7 +121,7 @@ pub(crate) fn render_tabs(
                     .flex_shrink_0()
                     .size(px(6.))
                     .rounded(px(999.))
-                    .bg(palette.primary),
+                    .bg(palette.warning),
             );
         }
 

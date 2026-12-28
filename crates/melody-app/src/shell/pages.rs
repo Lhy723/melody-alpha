@@ -2750,9 +2750,12 @@ fn routine_row(
     v_flex()
         .w_full()
         .gap(px(6.))
-        .p(px(12.))
-        .rounded(px(8.))
-        .bg(selection.alpha(0.55))
+        .p(px(14.))
+        .rounded(px(12.))
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.card_border)
+        .shadow(vec![palette.card_shadow.clone()])
         .child(
             h_flex()
                 .w_full()
@@ -2775,8 +2778,8 @@ fn routine_row(
                             .flex_none()
                             .px(px(6.))
                             .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(selection.alpha(0.9))
+                            .rounded(px(5.))
+                            .bg(selection.alpha(0.65))
                             .text_size(px(PAGE_CAPTION_FONT_SIZE))
                             .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
                             .font_weight(FontWeight(WEIGHT_MEDIUM))
@@ -2785,11 +2788,24 @@ fn routine_row(
                     )
                 })
                 .child(
-                    div()
-                        .text_size(px(PAGE_HINT_FONT_SIZE))
-                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
-                        .text_color(palette.muted_text)
-                        .child(state_label),
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().size(px(6.)).rounded_full().bg(
+                            if routine.enabled && !routine.paused {
+                                palette.text.alpha(0.75)
+                            } else {
+                                palette.muted_text.alpha(0.55)
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(PAGE_HINT_FONT_SIZE))
+                                .line_height(px(PAGE_HINT_LINE_HEIGHT))
+                                .text_color(palette.muted_text)
+                                .child(state_label),
+                        ),
                 )
                 .child(
                     div()
@@ -3581,7 +3597,7 @@ impl RenderOnce for BotPage {
                     &self.presets,
                     self.can_launch,
                     &self.actions,
-                    selection,
+                    &palette,
                 ));
             }
             if !self.can_launch {
@@ -3630,7 +3646,7 @@ fn bot_row(
     presets: &[AgentPresetChoice],
     can_launch: bool,
     actions: &BotPageActions,
-    selection: Hsla,
+    palette: &ShellPalette,
 ) -> AnyElement {
     let preset_label = presets
         .iter()
@@ -3696,10 +3712,13 @@ fn bot_row(
     let remove_name = bot.name.clone();
     let mut card = v_flex()
         .w_full()
-        .gap(px(6.))
-        .p(px(10.))
-        .rounded(px(8.))
-        .bg(selection.alpha(0.55))
+        .gap(px(8.))
+        .p(px(14.))
+        .rounded(px(12.))
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.card_border)
+        .shadow(vec![palette.card_shadow.clone()])
         .child(
             h_flex()
                 .w_full()

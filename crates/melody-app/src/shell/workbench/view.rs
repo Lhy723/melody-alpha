@@ -15096,79 +15096,100 @@ impl WorkbenchView {
         let mut chips = Vec::with_capacity(self.attached_files.len() + self.attached_images.len());
         for (index, file) in self.attached_files.iter().enumerate() {
             let weak = weak.clone();
-            chips.push(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(border.alpha(0.55))
-                    .bg(hover)
-                    .px(px(6.))
-                    .py(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(SMALL_FONT_SIZE))
-                            .line_height(px(SMALL_LINE_HEIGHT))
-                            .text_color(subtitle)
-                            .child(format!("@{}", file.relative)),
-                    )
-                    .child(
-                        Button::new(format!("wb-attach-remove-{index}"))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(gpui_kit::assets::IconName::X).size_2())
-                            .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |view, cx| {
-                                    view.attached_files.remove(index);
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .into_any_element(),
-            );
+            let key = file.relative.clone();
+            let chip = h_flex()
+                .gap(px(5.))
+                .h(px(24.))
+                .items_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(border.alpha(0.45))
+                .bg(hover)
+                .pl(px(7.))
+                .pr(px(3.))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::Paperclip)
+                        .with_size(px(11.))
+                        .text_color(subtitle),
+                )
+                .child(
+                    div()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(SMALL_LINE_HEIGHT))
+                        .text_color(subtitle)
+                        .child(format!("@{}", file.relative)),
+                )
+                .child(
+                    Button::new(format!("wb-attach-remove-{index}"))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(gpui_kit::assets::IconName::X).with_size(px(10.)))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.attached_files.remove(index);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .with_animation(
+                    SharedString::from(format!("wb-attach-file-enter-{key}")),
+                    Animation::new(crate::motion::DURATION_STANDARD)
+                        .with_easing(crate::motion::ease_out_quint),
+                    |this, delta| this.opacity(delta).relative().top(px(3.0 * (1.0 - delta))),
+                );
+            chips.push(chip.into_any_element());
         }
         for (index, image) in self.attached_images.iter().enumerate() {
             let weak = weak.clone();
-            chips.push(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(border.alpha(0.55))
-                    .bg(hover)
-                    .px(px(6.))
-                    .py(px(2.))
-                    .child(Icon::new(gpui_kit::assets::IconName::Image).size_2())
-                    .child(
-                        div()
-                            .text_size(px(SMALL_FONT_SIZE))
-                            .line_height(px(SMALL_LINE_HEIGHT))
-                            .text_color(subtitle)
-                            .child(image.name.clone()),
-                    )
-                    .child(
-                        Button::new(format!("wb-attach-image-remove-{index}"))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(gpui_kit::assets::IconName::X).size_2())
-                            .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |view, cx| {
-                                    view.attached_images.remove(index);
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .into_any_element(),
-            );
+            let key = image.name.clone();
+            let chip = h_flex()
+                .gap(px(5.))
+                .h(px(24.))
+                .items_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(border.alpha(0.45))
+                .bg(hover)
+                .pl(px(7.))
+                .pr(px(3.))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::Image)
+                        .with_size(px(12.))
+                        .text_color(subtitle),
+                )
+                .child(
+                    div()
+                        .text_size(px(SMALL_FONT_SIZE))
+                        .line_height(px(SMALL_LINE_HEIGHT))
+                        .text_color(subtitle)
+                        .child(image.name.clone()),
+                )
+                .child(
+                    Button::new(format!("wb-attach-image-remove-{index}"))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(gpui_kit::assets::IconName::X).with_size(px(10.)))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.attached_images.remove(index);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .with_animation(
+                    SharedString::from(format!("wb-attach-img-enter-{key}")),
+                    Animation::new(crate::motion::DURATION_STANDARD)
+                        .with_easing(crate::motion::ease_out_quint),
+                    |this, delta| this.opacity(delta).relative().top(px(3.0 * (1.0 - delta))),
+                );
+            chips.push(chip.into_any_element());
         }
         Some(
             probe(
                 h_flex()
                     .id("wb-attachment-chips")
                     .w_full()
-                    .gap_2()
+                    .gap(px(6.))
                     .flex_wrap()
                     .children(chips),
                 "wb-attachment-chips",
@@ -15191,10 +15212,11 @@ impl WorkbenchView {
             hover,
             panel: panel_bg,
             border,
-            accent,
             subtitle,
+            foreground,
             ..
         } = *palette;
+        let active_bg = foreground.alpha(0.075);
 
         let rows = candidates
             .iter()
@@ -15216,10 +15238,13 @@ impl WorkbenchView {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .rounded(px(5.))
+                    .rounded(px(7.))
                     .px(px(8.))
-                    .py(px(5.))
-                    .when(active, |this| this.bg(accent.alpha(0.10)))
+                    .py(px(6.))
+                    .cursor_pointer()
+                    .when(active, |this| {
+                        this.bg(active_bg).font_weight(FontWeight::MEDIUM)
+                    })
                     .hover(move |this| this.bg(hover))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         let _ = weak.update(cx, |view, cx| {
@@ -15231,29 +15256,35 @@ impl WorkbenchView {
                     .into_any_element()
             })
             .collect::<Vec<_>>();
-        Some(
-            deferred(
-                div()
-                    .id("wb-mention-popover")
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_full()
-                    .mb(px(6.))
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border.alpha(0.7))
-                    .bg(panel_bg)
-                    .p_1()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .children(rows),
-            )
-            .into_any_element(),
-        )
+        let popover = div()
+            .id("wb-mention-popover")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_full()
+            .mb(px(6.))
+            .max_h(px(232.))
+            .overflow_y_scroll()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(border.alpha(0.55))
+            .bg(panel_bg)
+            .shadow(vec![
+                box_shadow(px(0.), px(6.), px(20.), px(0.), gpui::black().alpha(0.18)),
+                box_shadow(px(0.), px(1.), px(3.), px(0.), gpui::black().alpha(0.10)),
+            ])
+            .p(px(5.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(rows)
+            .with_animation(
+                "wb-mention-popover-enter",
+                Animation::new(crate::motion::DURATION_STANDARD)
+                    .with_easing(crate::motion::ease_out_quint),
+                |this, delta| this.opacity(delta).pt(px(5.0 + 4.0 * (1.0 - delta))),
+            );
+        Some(deferred(popover).into_any_element())
     }
 
     /// `/` 斜杠命令浮层：首页与贴底 Composer 共用。
@@ -15270,10 +15301,11 @@ impl WorkbenchView {
             hover,
             panel: panel_bg,
             border,
-            accent,
             subtitle,
+            foreground,
             ..
         } = *palette;
+        let active_bg = foreground.alpha(0.075);
 
         let rows = candidates
             .iter()
@@ -15292,10 +15324,13 @@ impl WorkbenchView {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .rounded(px(5.))
+                    .rounded(px(7.))
                     .px(px(8.))
-                    .py(px(5.))
-                    .when(active, |this| this.bg(accent.alpha(0.10)))
+                    .py(px(6.))
+                    .cursor_pointer()
+                    .when(active, |this| {
+                        this.bg(active_bg).font_weight(FontWeight::MEDIUM)
+                    })
                     .hover(move |this| this.bg(hover))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         let _ = weak.update(cx, |view, cx| {
@@ -15330,27 +15365,39 @@ impl WorkbenchView {
             })
             .collect::<Vec<_>>();
         Some(
-            deferred(probe(
-                div()
-                    .id("wb-slash-popover")
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_full()
-                    .mb(px(6.))
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(border.alpha(0.7))
-                    .bg(panel_bg)
-                    .p_1()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .children(rows),
-                "wb-slash-popover",
-            ))
+            deferred(
+                probe(
+                    div()
+                        .id("wb-slash-popover")
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_full()
+                        .mb(px(6.))
+                        .max_h(px(232.))
+                        .overflow_y_scroll()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(border.alpha(0.55))
+                        .bg(panel_bg)
+                        .shadow(vec![
+                            box_shadow(px(0.), px(6.), px(20.), px(0.), gpui::black().alpha(0.18)),
+                            box_shadow(px(0.), px(1.), px(3.), px(0.), gpui::black().alpha(0.10)),
+                        ])
+                        .p(px(5.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(rows),
+                    "wb-slash-popover",
+                )
+                .with_animation(
+                    "wb-slash-popover-enter",
+                    Animation::new(crate::motion::DURATION_STANDARD)
+                        .with_easing(crate::motion::ease_out_quint),
+                    |this, delta| this.opacity(delta).pt(px(5.0 + 4.0 * (1.0 - delta))),
+                ),
+            )
             .into_any_element(),
         )
     }
