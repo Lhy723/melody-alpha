@@ -1,84 +1,58 @@
-//! 临时「组件预览」设置页（第 17 批 —— 全新未对齐高频组件 + 完整交互动效）：
-//! 1. **Composer 附件芯片条**（`view.rs`）：7px 圆角 + 图标 + 160ms `ease_out_quint` 淡入上浮；
-//! 2. **`@` 文件/工具补全浮层**（`view.rs`）：12px 双阴影浮层 + 中性灰滑行高亮行；
-//! 3. **`/` 斜杠命令浮层**（`view.rs`）：12px 双阴影浮层 + 中性灰滑行高亮行；
-//! 4. **插件自绘标签条**（`plugins/tabs_bar.rs`）：7px 圆角滑行底板 + 中性徽标 + 黄色未保存点；
-//! 5. **定时任务卡片**（`shell/pages.rs`）：12px 浮起卡片 + 6px 状态圆点 + 5px 静默 Bot 标签；
-//! 6. **Bot 列表卡片**（`shell/pages.rs`）：12px 浮起卡片 + 统一阴影描边。
+//! 临时「组件预览」设置页（第 18 批 —— 逐项拆成 10 个独立组件卡片，1:1 对照代码改动）：
+//! 1. 底部终端标签条（`view.rs`）
+//! 2. 提问卡「必答」标签（`view.rs`）
+//! 3. 导入会话弹窗行（`import.rs`）
+//! 4. 首页拖拽遮罩（`home_drop.rs`）
+//! 5. 搜索命中角色标签（`search_dialog.rs`）
+//! 6. 工作流并行组容器与徽标（`workflow.rs`）
+//! 7. 插件中心已安装卡片（`plugins/hub.rs`）
+//! 8. 插件市场卡片（`plugins/hub.rs`）
+//! 9. 插件市场详情头（`plugins/market_detail.rs`）
+//! 10. 安装队列状态胶囊 & 插件引用芯片（`plugins/install_queue.rs` / `mention_input.rs`）
 
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    box_shadow,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    switch::Switch,
-    v_flex, ActiveTheme as _, Icon, Sizable as _,
-};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_state::AppState;
-use crate::motion::{ease_out_quint, InterruptibleTransition, DURATION_GLIDE, DURATION_STANDARD};
+use crate::motion::{ease_out_quint, InterruptibleTransition, DURATION_GLIDE};
 use crate::settings::{
     settings_card_bg, settings_card_shadow, SETTINGS_CAPTION_FONT_SIZE,
     SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE,
-    SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
+    SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
 };
 use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_NORMAL, WEIGHT_SEMIBOLD};
 
-/// 临时组件展示页（第 17 批）。
+/// 临时组件展示页（第 18 批）。
 pub struct PreviewPage {
     app_state: Entity<AppState>,
-    attachments: Vec<(&'static str, bool)>,
-    mention_idx: usize,
-    mention_glide: InterruptibleTransition,
-    slash_idx: usize,
-    slash_glide: InterruptibleTransition,
-    plugin_tab_idx: usize,
-    plugin_tab_glide: InterruptibleTransition,
-    routine_enabled: bool,
+    active_term: usize,
+    term_glide: InterruptibleTransition,
+    picked_import: usize,
+    chips: Vec<&'static str>,
 }
 
 impl PreviewPage {
-    /// 创建第 17 批组件预览页。
+    /// 创建第 18 批组件预览页。
     pub fn new(app_state: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
         Self {
             app_state,
-            attachments: vec![("context_panel.rs", false), ("shot.png", true)],
-            mention_idx: 0,
-            mention_glide: InterruptibleTransition::new(0.0, DURATION_GLIDE),
-            slash_idx: 0,
-            slash_glide: InterruptibleTransition::new(0.0, DURATION_GLIDE),
-            plugin_tab_idx: 0,
-            plugin_tab_glide: InterruptibleTransition::new(0.0, DURATION_GLIDE),
-            routine_enabled: true,
+            active_term: 0,
+            term_glide: InterruptibleTransition::new(0.0, DURATION_GLIDE),
+            picked_import: 0,
+            chips: vec!["@context_panel.rs", "@workflow.rs"],
         }
     }
 
-    fn section_header(title: &'static str, note: &'static str, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        v_flex()
-            .w_full()
-            .gap(px(2.))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme.muted_foreground)
-                    .child(note),
-            )
-            .into_any_element()
-    }
-
-    fn card_shell(child: AnyElement, cx: &Context<Self>) -> AnyElement {
+    fn section(
+        title: &'static str,
+        note: &'static str,
+        body: AnyElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
         let card_border = if is_dark {
@@ -88,406 +62,587 @@ impl PreviewPage {
         };
         v_flex()
             .w_full()
-            .rounded(SETTINGS_GROUP_RADIUS)
-            .bg(settings_card_bg(cx))
-            .border_1()
-            .border_color(card_border)
-            .shadow(settings_card_shadow(is_dark))
-            .p(px(14.))
-            .child(child)
-            .into_any_element()
-    }
-
-    fn render_attachments_demo(&self, motion_enabled: bool, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let bg = theme
-            .muted
-            .alpha(if theme.mode.is_dark() { 0.42 } else { 0.50 });
-        let weak_add = cx.entity().downgrade();
-
-        let mut chips = Vec::new();
-        for (idx, (name, is_image)) in self.attachments.iter().enumerate() {
-            let weak_rm = cx.entity().downgrade();
-            let icon = if *is_image {
-                IconName::Image
-            } else {
-                IconName::Paperclip
-            };
-            let label = if *is_image {
-                (*name).to_string()
-            } else {
-                format!("@{name}")
-            };
-            let chip = h_flex()
-                .gap(px(5.))
-                .h(px(24.))
-                .items_center()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(theme.border.alpha(0.45))
-                .bg(bg)
-                .pl(px(7.))
-                .pr(px(3.))
-                .child(Icon::new(icon).with_size(px(11.)).text_color(muted))
-                .child(
-                    div()
-                        .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                        .text_color(muted)
-                        .child(label),
-                )
-                .child(
-                    Button::new(("preview-attach-rm", idx))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::X).with_size(px(10.)))
-                        .on_click(move |_, _, cx| {
-                            let _ = weak_rm.update(cx, |this, cx| {
-                                if idx < this.attachments.len() {
-                                    this.attachments.remove(idx);
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                );
-            let el = if motion_enabled {
-                chip.with_animation(
-                    SharedString::from(format!("preview-attach-{name}-{idx}")),
-                    Animation::new(DURATION_STANDARD).with_easing(ease_out_quint),
-                    |this, delta| this.opacity(delta).relative().top(px(3.0 * (1.0 - delta))),
-                )
-                .into_any_element()
-            } else {
-                chip.into_any_element()
-            };
-            chips.push(el);
-        }
-
-        let bar = h_flex()
-            .w_full()
-            .gap(px(6.))
-            .flex_wrap()
-            .items_center()
-            .children(chips)
-            .child(
-                Button::new("preview-attach-reset")
-                    .ghost()
-                    .xsmall()
-                    .label("添加示例")
-                    .on_click(move |_, _, cx| {
-                        let _ = weak_add.update(cx, |this, cx| {
-                            let next = match this.attachments.len() % 3 {
-                                0 => ("context_panel.rs", false),
-                                1 => ("shot.png", true),
-                                _ => ("tabs_bar.rs", false),
-                            };
-                            this.attachments.push(next);
-                            cx.notify();
-                        });
-                    }),
-            );
-        Self::card_shell(bar.into_any_element(), cx)
-    }
-
-    fn render_popover_demo(
-        &self,
-        id_prefix: &'static str,
-        items: &[(&'static str, &'static str)],
-        active_idx: usize,
-        glide_pos: f32,
-        on_select: impl Fn(&mut Self, usize) + 'static + Clone,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-        let is_dark = theme.mode.is_dark();
-        let active_bg = fg.alpha(0.075);
-        let hover_bg = fg.alpha(0.045);
-        const ROW_H: f32 = 30.0;
-        const ROW_GAP: f32 = 2.0;
-
-        div()
-            .w_full()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(theme.border.alpha(0.55))
-            .bg(settings_card_bg(cx))
-            .shadow(vec![
-                box_shadow(
-                    px(0.),
-                    px(6.),
-                    px(20.),
-                    px(0.),
-                    gpui::black().alpha(if is_dark { 0.36 } else { 0.12 }),
-                ),
-                box_shadow(
-                    px(0.),
-                    px(1.),
-                    px(3.),
-                    px(0.),
-                    gpui::black().alpha(if is_dark { 0.24 } else { 0.06 }),
-                ),
-            ])
-            .p(px(5.))
+            .gap(px(8.))
             .child(
                 v_flex()
-                    .relative()
                     .w_full()
-                    .gap(px(ROW_GAP))
+                    .gap(px(2.))
                     .child(
                         div()
-                            .absolute()
-                            .left(px(0.))
-                            .right(px(0.))
-                            .top(px(glide_pos * (ROW_H + ROW_GAP)))
-                            .h(px(ROW_H))
-                            .rounded(px(7.))
-                            .bg(active_bg),
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(title),
                     )
-                    .children(items.iter().enumerate().map(|(i, (title, meta))| {
-                        let active = i == active_idx;
-                        let weak = cx.entity().downgrade();
-                        let on_select = on_select.clone();
-                        h_flex()
-                            .id((id_prefix, i))
-                            .relative()
-                            .w_full()
-                            .h(px(ROW_H))
-                            .px(px(8.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(7.))
-                            .cursor_pointer()
-                            .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let on_select = on_select.clone();
-                                let _ = weak.update(cx, |this, cx| {
-                                    on_select(this, i);
-                                    cx.notify();
-                                });
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight(if active {
-                                        WEIGHT_MEDIUM
-                                    } else {
-                                        WEIGHT_NORMAL
-                                    }))
-                                    .text_color(fg)
-                                    .child(*title),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.))
-                                    .text_color(muted)
-                                    .child(*meta),
-                            )
-                    })),
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(note),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(SETTINGS_GROUP_RADIUS)
+                    .bg(settings_card_bg(cx))
+                    .border_1()
+                    .border_color(card_border)
+                    .shadow(settings_card_shadow(is_dark))
+                    .p(px(14.))
+                    .child(body),
             )
             .into_any_element()
     }
 
-    fn render_plugin_tabs_demo(&self, pos: f32, cx: &Context<Self>) -> AnyElement {
+    fn icon_tile(box_sz: f32, radius: f32, icon: IconName, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        div()
+            .flex_shrink_0()
+            .size(px(box_sz))
+            .rounded(px(radius))
+            .bg(theme.muted.alpha(0.28))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::new(icon)
+                    .with_size(px(box_sz * 0.5))
+                    .text_color(theme.muted_foreground),
+            )
+            .into_any_element()
+    }
+
+    fn render_terminal_tabs(&self, pos: f32, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
-        const SLOTS: [(f32, f32); 3] = [(0.0, 88.0), (92.0, 96.0), (192.0, 74.0)];
-        let clamped = pos.clamp(0.0, 2.0);
-        let idx = clamped.floor() as usize;
-        let (pill_left, pill_width) = if idx >= 2 {
-            SLOTS[2]
-        } else {
-            let t = clamped - idx as f32;
-            (
-                SLOTS[idx].0 + (SLOTS[idx + 1].0 - SLOTS[idx].0) * t,
-                SLOTS[idx].1 + (SLOTS[idx + 1].1 - SLOTS[idx].1) * t,
-            )
-        };
-        let items = [
-            ("概览", Some("3"), false),
-            ("改动草稿", None, true),
-            ("日志", None, false),
-        ];
-        let strip = h_flex()
+        const TAB_W: f32 = 88.0;
+        const GAP: f32 = 4.0;
+        let tabs = ["zsh · main", "cargo test", "logs"];
+        h_flex()
             .relative()
-            .w_full()
             .items_center()
-            .gap(px(4.))
-            .pb(px(6.))
-            .border_b_1()
-            .border_color(theme.border.alpha(0.5))
+            .gap(px(GAP))
             .child(
                 div()
                     .absolute()
                     .top(px(0.))
-                    .left(px(pill_left))
-                    .w(px(pill_width))
-                    .h(px(26.))
+                    .left(px(pos * (TAB_W + GAP)))
+                    .w(px(TAB_W))
+                    .h(px(24.))
                     .rounded(px(7.))
                     .bg(fg.alpha(0.08)),
             )
-            .children(
-                items
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (label, badge, dirty))| {
-                        let active = i == self.plugin_tab_idx;
-                        let weak = cx.entity().downgrade();
-                        h_flex()
-                            .id(("preview-plugin-tab", i))
-                            .relative()
-                            .w(px(SLOTS[i].1))
-                            .h(px(26.))
-                            .items_center()
-                            .justify_center()
-                            .gap(px(5.))
-                            .rounded(px(7.))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight(if active {
-                                WEIGHT_MEDIUM
-                            } else {
-                                WEIGHT_NORMAL
-                            }))
-                            .text_color(if active { fg } else { muted })
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.plugin_tab_idx = i;
-                                    cx.notify();
-                                });
-                            })
-                            .child(label)
-                            .when_some(badge, |el, b| {
-                                el.child(
-                                    div()
-                                        .px(px(6.))
-                                        .rounded_full()
-                                        .bg(fg.alpha(0.075))
-                                        .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                                        .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
-                                        .text_color(fg)
-                                        .child(b),
-                                )
-                            })
-                            .when(dirty, |el| {
-                                el.child(div().size(px(6.)).rounded_full().bg(theme.warning))
-                            })
-                    }),
-            );
-        Self::card_shell(strip.into_any_element(), cx)
+            .children(tabs.into_iter().enumerate().map(|(i, label)| {
+                let active = i == self.active_term;
+                let weak = cx.entity().downgrade();
+                div()
+                    .id(("preview-btm-term", i))
+                    .relative()
+                    .w(px(TAB_W))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight(if active {
+                        WEIGHT_MEDIUM
+                    } else {
+                        WEIGHT_NORMAL
+                    }))
+                    .text_color(if active { fg } else { muted })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.active_term = i;
+                            cx.notify();
+                        });
+                    })
+                    .child(label)
+            }))
+            .into_any_element()
     }
 
-    fn render_routine_bot_demo(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_required_badge(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-        let weak = cx.entity().downgrade();
-        let enabled = self.routine_enabled;
-
-        let routine = v_flex()
-            .w_full()
-            .gap(px(6.))
-            .p(px(14.))
-            .rounded(SETTINGS_GROUP_RADIUS)
-            .bg(settings_card_bg(cx))
-            .border_1()
-            .border_color(theme.border.alpha(0.55))
-            .shadow(settings_card_shadow(theme.mode.is_dark()))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Switch::new("preview-routine-switch")
-                            .checked(enabled)
-                            .on_change(move |checked, _, cx| {
-                                let v = *checked;
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.routine_enabled = v;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
-                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
-                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                            .text_color(fg)
-                            .child("每日变更摘要"),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(5.))
-                            .bg(fg.alpha(0.06))
-                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                            .text_color(muted)
-                            .child("Bot: 日报助手"),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(div().size(px(6.)).rounded_full().bg(if enabled {
-                                fg.alpha(0.75)
-                            } else {
-                                muted.alpha(0.5)
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                                    .text_color(muted)
-                                    .child(if enabled { "运行中" } else { "已暂停" }),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                    .text_color(muted)
-                    .child("每天 09:00 汇总仓库提交并生成中文简报"),
-            );
-
-        let bot = h_flex()
+        h_flex()
             .w_full()
             .gap(px(8.))
-            .p(px(14.))
-            .rounded(SETTINGS_GROUP_RADIUS)
-            .bg(settings_card_bg(cx))
-            .border_1()
-            .border_color(theme.border.alpha(0.55))
-            .shadow(settings_card_shadow(theme.mode.is_dark()))
             .items_center()
-            .child(Icon::new(IconName::Bot).size_4().text_color(muted))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .rounded(px(5.))
+                    .bg(theme.warning.alpha(0.12))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .text_color(theme.warning)
+                    .child("必答"),
+            )
             .child(
                 div()
                     .flex_1()
                     .text_size(px(SETTINGS_ROW_FONT_SIZE))
-                    .text_color(fg)
-                    .child("代码审查 Bot"),
+                    .text_color(theme.foreground)
+                    .child("是否同步提交本地改动到远程分支？"),
             )
-            .child(
-                Button::new("preview-bot-go")
-                    .primary()
-                    .xsmall()
-                    .label("开始会话"),
-            );
+            .into_any_element()
+    }
 
+    fn render_import_rows(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
         v_flex()
             .w_full()
+            .gap(px(6.))
+            .children(
+                [
+                    ("2026-12-28 · UI 对齐会话", "42 条消息"),
+                    ("2026-12-27 · 文件树排查", "18 条消息"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (title, meta))| {
+                    let active = self.picked_import == i;
+                    let weak = cx.entity().downgrade();
+                    h_flex()
+                        .id(("preview-import-row", i))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(9.))
+                        .gap(px(10.))
+                        .items_center()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if active {
+                            theme.border
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .when(active, |el| el.bg(fg.alpha(0.075)))
+                        .hover(move |s| s.bg(fg.alpha(0.045)))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.picked_import = i;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .text_color(fg)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                .text_color(muted)
+                                .child(meta),
+                        )
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_home_drop(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let primary = theme.primary;
+        let muted = theme.muted_foreground;
+        div()
+            .w_full()
+            .p(px(4.))
+            .child(
+                v_flex()
+                    .w_full()
+                    .py(px(22.))
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .rounded(px(14.))
+                    .border_2()
+                    .border_dashed()
+                    .border_color(primary)
+                    .bg(primary.alpha(0.06))
+                    .child(
+                        Icon::new(IconName::Download)
+                            .with_size(px(20.))
+                            .text_color(primary),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(primary)
+                            .child("松开以附加文件"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child("图片与文件会随本条消息一起发送"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_search_hit(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let is_dark = theme.mode.is_dark();
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .children(
+                [
+                    ("用户", true, "我希望每批对齐的组件是更大块的"),
+                    ("助手", false, "第 18 批一次性对齐全部剩余 10 处组件"),
+                ]
+                .into_iter()
+                .map(|(role, is_user, snippet)| {
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .items_center()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .bg(if is_user {
+                            fg.alpha(0.04)
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(if is_user {
+                                    fg.alpha(if is_dark { 0.10 } else { 0.07 })
+                                } else {
+                                    theme.muted.alpha(0.25)
+                                })
+                                .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                .text_color(if is_user { fg } else { muted })
+                                .child(role),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                .text_color(fg)
+                                .child(snippet),
+                        )
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn render_workflow_group(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .rounded(px(10.))
+            .border_l(px(2.5))
+            .border_color(theme.success.alpha(0.62))
+            .bg(theme.success.alpha(0.05))
+            .p(px(10.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::Network)
+                            .with_size(px(12.))
+                            .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                            .text_color(fg)
+                            .child("并行组「代码与文档审查」"),
+                    )
+                    .child(
+                        div()
+                            .rounded_full()
+                            .bg(theme.muted.alpha(0.55))
+                            .border_1()
+                            .border_color(theme.border.alpha(0.65))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .text_color(muted)
+                            .child("2 步同时执行"),
+                    ),
+            )
+            .children(
+                ["静态检查与 clippy", "文档与链接校对"]
+                    .into_iter()
+                    .map(|step| {
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(settings_card_bg(cx))
+                            .border_1()
+                            .border_color(theme.border.alpha(0.5))
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                    .text_color(fg)
+                                    .child(step),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .rounded_full()
+                                    .bg(theme.muted.alpha(0.5))
+                                    .border_1()
+                                    .border_color(theme.border.alpha(0.75))
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .child(
+                                        Icon::new(IconName::Bot)
+                                            .with_size(px(10.))
+                                            .text_color(muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                            .text_color(fg)
+                                            .child("独立会话"),
+                                    ),
+                            )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_installed_plugin_card(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .w_full()
             .gap(px(10.))
-            .child(routine)
-            .child(bot)
+            .items_center()
+            .child(Self::icon_tile(30.0, 8.0, IconName::Puzzle, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                            .text_color(theme.foreground)
+                            .child("Git Diff Enhancer"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .text_color(theme.muted_foreground)
+                            .child("v1.4.2 · 已启用"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_market_card(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .w_full()
+            .pt(px(14.))
+            .px(px(14.))
+            .pb(px(16.))
+            .gap(px(12.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(theme.border.alpha(0.55))
+            .shadow(vec![
+                gpui_kit::component::box_shadow(
+                    px(0.),
+                    px(1.),
+                    px(3.),
+                    px(0.),
+                    gpui::black().alpha(0.06),
+                ),
+                gpui_kit::component::box_shadow(
+                    px(0.),
+                    px(0.),
+                    px(1.),
+                    px(0.),
+                    gpui::black().alpha(0.04),
+                ),
+            ])
+            .hover(|s| {
+                s.shadow(vec![
+                    gpui_kit::component::box_shadow(
+                        px(0.),
+                        px(4.),
+                        px(12.),
+                        px(0.),
+                        gpui::black().alpha(0.10),
+                    ),
+                    gpui_kit::component::box_shadow(
+                        px(0.),
+                        px(1.),
+                        px(3.),
+                        px(0.),
+                        gpui::black().alpha(0.06),
+                    ),
+                ])
+            })
+            .items_center()
+            .child(Self::icon_tile(40.0, 11.0, IconName::Globe, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                            .text_color(theme.foreground)
+                            .child("Code Search Pro"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .text_color(theme.muted_foreground)
+                            .child("跨仓库语义搜索与跳转（悬停看中性描边提亮）"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_market_detail_head(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .w_full()
+            .gap(px(12.))
+            .items_center()
+            .child(Self::icon_tile(52.0, 14.0, IconName::Layers, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                            .text_color(theme.foreground)
+                            .child("Workspace Toolkit"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .text_color(theme.muted_foreground)
+                            .child("详情页 52×52 统一中性图标底托 + 细描边"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_queue_and_chips(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let weak_reset = cx.entity().downgrade();
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(fg.alpha(0.07))
+                    .text_size(px(11.))
+                    .text_color(fg)
+                    .child("安装中"),
+            )
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(fg.alpha(0.07))
+                    .text_size(px(11.))
+                    .text_color(fg)
+                    .child("更新中"),
+            )
+            .children(self.chips.iter().enumerate().map(|(i, label)| {
+                let weak_rm = cx.entity().downgrade();
+                h_flex()
+                    .id(("preview-mention-chip", i))
+                    .gap(px(4.))
+                    .pl(px(8.))
+                    .pr(px(5.))
+                    .py(px(2.))
+                    .rounded(px(7.))
+                    .bg(fg.alpha(0.06))
+                    .border_1()
+                    .border_color(theme.border.alpha(0.65))
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_rm.update(cx, |this, cx| {
+                            if i < this.chips.len() {
+                                this.chips.remove(i);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                            .text_color(fg)
+                            .child(*label),
+                    )
+                    .child(Icon::new(IconName::X).with_size(px(10.)).text_color(muted))
+            }))
+            .when(self.chips.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("preview-chip-restore")
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(7.))
+                        .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let _ = weak_reset.update(cx, |this, cx| {
+                                this.chips = vec!["@context_panel.rs", "@workflow.rs"];
+                                cx.notify();
+                            });
+                        })
+                        .child("恢复示例芯片"),
+                )
+            })
             .into_any_element()
     }
 }
@@ -495,112 +650,85 @@ impl PreviewPage {
 impl Render for PreviewPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduce_motion = self.app_state.read(cx).reduce_motion();
-        let motion_enabled = !reduce_motion;
         let now = Instant::now();
-        self.mention_glide
-            .retarget(self.mention_idx as f32, now, reduce_motion);
-        self.slash_glide
-            .retarget(self.slash_idx as f32, now, reduce_motion);
-        self.plugin_tab_glide
-            .retarget(self.plugin_tab_idx as f32, now, reduce_motion);
-        if self.mention_glide.is_running(now)
-            || self.slash_glide.is_running(now)
-            || self.plugin_tab_glide.is_running(now)
-        {
+        self.term_glide
+            .retarget(self.active_term as f32, now, reduce_motion);
+        if self.term_glide.is_running(now) {
             window.request_animation_frame();
         }
-        let mention_pos = self.mention_glide.value_at_eased(now, ease_out_quint);
-        let slash_pos = self.slash_glide.value_at_eased(now, ease_out_quint);
-        let plugin_pos = self.plugin_tab_glide.value_at_eased(now, ease_out_quint);
+        let term_pos = self.term_glide.value_at_eased(now, ease_out_quint);
         let muted = cx.theme().muted_foreground;
 
         v_flex()
             .id("preview-page")
             .w_full()
-            .gap(px(22.))
+            .gap(px(20.))
             .child(
                 div()
                     .text_size(px(SETTINGS_HINT_FONT_SIZE))
                     .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(muted)
-                    .child("临时预览页（第 17 批）：全部为此前未对齐过的新组件，一次收齐 token、状态色与交互动效。"),
+                    .child("临时预览页（第 18 批大收口）：逐项展开全部 10 个组件，与代码改动 1:1 对应。"),
             )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(Self::section_header(
-                        "1. Composer 附件芯片条（view.rs）",
-                        "7px 圆角 + 图标 + 淡入上浮入场（可点击添加/移除体验动效）。",
-                        cx,
-                    ))
-                    .child(self.render_attachments_demo(motion_enabled, cx)),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(Self::section_header(
-                        "2. @ 文件/工具补全浮层（view.rs）",
-                        "12px 双阴影浮层 + 去蓝底中性灰高亮滑行（点击行切换）。",
-                        cx,
-                    ))
-                    .child(self.render_popover_demo(
-                        "preview-mention",
-                        &[
-                            ("@context_panel.rs", "工作区文件"),
-                            ("@view.rs", "工作区文件"),
-                            ("context7 · query-docs", "MCP 工具"),
-                        ],
-                        self.mention_idx,
-                        mention_pos,
-                        |this, i| this.mention_idx = i,
-                        cx,
-                    )),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(Self::section_header(
-                        "3. / 斜杠命令浮层（view.rs）",
-                        "12px 双阴影浮层 + 去蓝底中性灰高亮滑行（点击行切换）。",
-                        cx,
-                    ))
-                    .child(self.render_popover_demo(
-                        "preview-slash",
-                        &[
-                            ("/compact", "压缩当前会话上下文"),
-                            ("/review", "审查当前分支改动"),
-                            ("/plan", "制定分步执行计划"),
-                        ],
-                        self.slash_idx,
-                        slash_pos,
-                        |this, i| this.slash_idx = i,
-                        cx,
-                    )),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(Self::section_header(
-                        "4. 插件自绘标签条（plugins/tabs_bar.rs）",
-                        "7px 圆角滑行底板 + 中性徽标 + warning 黄色未保存点（点击切换）。",
-                        cx,
-                    ))
-                    .child(self.render_plugin_tabs_demo(plugin_pos, cx)),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(Self::section_header(
-                        "5–6. 定时任务卡片 & Bot 列表卡片（shell/pages.rs）",
-                        "升级为 12px 浮起卡片 + 细描边 + 阴影 + 6px 状态圆点 + 5px 静默 Bot 标签。",
-                        cx,
-                    ))
-                    .child(self.render_routine_bot_demo(cx)),
-            )
+            .child(Self::section(
+                "1. 底部终端标签条（view.rs）",
+                "7px 中性选中态 + 180ms ease_out_quint 滑行底板（点击切换）。",
+                self.render_terminal_tabs(term_pos, cx),
+                cx,
+            ))
+            .child(Self::section(
+                "2. 提问卡「必答」标签（view.rs）",
+                "5px 圆角，语义 warning.alpha(0.12) + warning 文字。",
+                self.render_required_badge(cx),
+                cx,
+            ))
+            .child(Self::section(
+                "3. 导入会话弹窗行（import.rs）",
+                "对齐 session-import.css .kettu-imp__row：8px 圆角、9/10px 内边距、静息无边框、active 才有 --border-default。",
+                self.render_import_rows(cx),
+                cx,
+            ))
+            .child(Self::section(
+                "4. 首页拖拽遮罩（home_drop.rs）",
+                "对齐 attachments/drop-overlay.tsx：外层 bg-card p-18，内层 14px 虚线 --control-on + 6% 浅底 + Download 图标 + 居中标题/提示。",
+                self.render_home_drop(cx),
+                cx,
+            ))
+            .child(Self::section(
+                "5. 搜索命中角色标签（search_dialog.rs）",
+                "用户命中标签去主色蓝底，改中性灰胶囊。",
+                self.render_search_hit(cx),
+                cx,
+            ))
+            .child(Self::section(
+                "6. 工作流并行组容器与徽标（workflow.rs）",
+                "对齐 workflow-start.css .kettu-wf-parallel-group：2.5px 左侧 --thread-done (62%) 引导条 + 5% 极淡底。",
+                self.render_workflow_group(cx),
+                cx,
+            ))
+            .child(Self::section(
+                "7. 插件中心已安装卡片（plugins/hub.rs）",
+                "对齐 marketplace/redesign.css .mx-icon-tile--sm：30×30、8px 圆角、无描边 --bg-subtle 底托。",
+                self.render_installed_plugin_card(cx),
+                cx,
+            ))
+            .child(Self::section(
+                "8. 插件市场卡片（plugins/hub.rs）",
+                "对齐 marketplace/redesign.css .mx-card / .mx-icon-tile：14px 圆角、双阴影悬浮抬起、40×40/11px 无描边底托。",
+                self.render_market_card(cx),
+                cx,
+            ))
+            .child(Self::section(
+                "9. 插件市场详情头（plugins/market_detail.rs）",
+                "对齐 .mx-icon-tile：52×52、14px 圆角、无描边 --bg-subtle 底托。",
+                self.render_market_detail_head(cx),
+                cx,
+            ))
+            .child(Self::section(
+                "10. 安装队列状态胶囊 & 插件引用芯片（install_queue.rs / mention_input.rs）",
+                "中性状态胶囊 + 7px 细描边引用芯片（点击芯片可移除）。",
+                self.render_queue_and_chips(cx),
+                cx,
+            ))
     }
 }

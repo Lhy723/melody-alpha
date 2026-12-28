@@ -325,15 +325,15 @@ pub(crate) fn render_mention_input(
                     .pl(px(8.))
                     .pr(px(4.))
                     .py(px(2.))
-                    .rounded(px(999.))
-                    .bg(palette.primary.alpha(0.10))
+                    .rounded(px(7.))
+                    .bg(palette.foreground.alpha(0.06))
                     .border_1()
-                    .border_color(palette.primary.alpha(0.25))
+                    .border_color(palette.border.alpha(0.65))
                     .child(
                         div()
                             .text_size(px(SMALL_FONT_SIZE))
                             .line_height(px(SMALL_LINE_HEIGHT))
-                            .text_color(palette.primary)
+                            .text_color(palette.foreground)
                             .child(attachment.clone()),
                     )
                     .child(close),

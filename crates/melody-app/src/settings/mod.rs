@@ -464,7 +464,8 @@ impl SettingsEntry {
             Self::LayoutAndTabs => "侧栏宽度与折叠状态".to_string(),
             Self::Shortcuts => "查看全局快捷键与键位".to_string(),
             Self::Preview => {
-                "第 17 批临时预览：附件芯片、@/浮层、插件标签条、定时任务卡与 Bot 卡片".to_string()
+                "第 18 批临时预览：全仓最后 10 处残余组件大收口（终端标签、必答、导入、拖拽、工作流、搜索、插件中心）"
+                    .to_string()
             }
             Self::About => "版本信息、诊断与更新".to_string(),
             Self::PluginSettings { .. } => "由插件清单声明，改动即时落盘并推送给插件".to_string(),

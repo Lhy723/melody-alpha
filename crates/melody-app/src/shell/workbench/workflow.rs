@@ -2267,21 +2267,21 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
                 .id("wb-workflow-parallel-pill")
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(3.))
+                .gap(px(4.))
                 .rounded(px(999.))
-                .bg(primary.alpha(0.12))
+                .bg(palette.surface.alpha(0.85))
                 .border_1()
-                .border_color(primary.alpha(0.32))
+                .border_color(border.alpha(0.65))
                 .px(px(7.))
                 .py(px(1.))
                 .text_size(px(CAPTION_FONT_SIZE))
                 .line_height(px(CAPTION_LINE_HEIGHT))
                 .font_weight(FontWeight(WEIGHT_MEDIUM))
-                .text_color(primary)
+                .text_color(subtitle)
                 .child(
                     Icon::new(IconName::Network)
-                        .with_size(px(9.))
-                        .text_color(primary),
+                        .with_size(px(10.))
+                        .text_color(subtitle),
                 )
                 .child(format!("{parallel_groups} 个并行组")),
             || "wb-workflow-parallel-pill".to_string(),
@@ -2504,7 +2504,6 @@ fn blueprint_step_card(
         muted,
         foreground,
         subtitle,
-        primary,
         ..
     } = *style.palette;
     let session_badge = match plan {
@@ -2569,17 +2568,17 @@ fn blueprint_step_card(
                     .id(SharedString::from(format!("wb-workflow-switch-{index}")))
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(3.))
+                    .gap(px(4.))
                     .rounded(px(999.))
-                    .bg(primary.alpha(0.14))
+                    .bg(surface.alpha(0.9))
                     .border_1()
-                    .border_color(primary.alpha(0.4))
+                    .border_color(border.alpha(0.75))
                     .px(px(6.))
                     .py(px(1.))
                     .child(
                         Icon::new(IconName::Bot)
-                            .with_size(px(9.))
-                            .text_color(primary),
+                            .with_size(px(10.))
+                            .text_color(muted),
                     )
                     .child(
                         div()
@@ -2587,7 +2586,7 @@ fn blueprint_step_card(
                             .text_size(px(CAPTION_FONT_SIZE))
                             .line_height(px(CAPTION_LINE_HEIGHT))
                             .font_weight(FontWeight(WEIGHT_MEDIUM))
-                            .text_color(primary)
+                            .text_color(foreground)
                             .child(label),
                     ),
                 move || format!("wb-workflow-switch-{index}"),
@@ -2889,7 +2888,7 @@ fn blueprint_parallel_group(
     style: &BlueprintStyle<'_>,
 ) -> AnyElement {
     let Palette {
-        panel,
+        panel: _,
         foreground,
         muted,
         primary,
@@ -2937,15 +2936,15 @@ fn blueprint_parallel_group(
             div()
                 .flex_shrink_0()
                 .rounded(px(999.))
-                .bg(accent.alpha(0.12))
+                .bg(style.palette.surface.alpha(0.85))
                 .border_1()
-                .border_color(accent.alpha(0.35))
+                .border_color(style.palette.border.alpha(0.65))
                 .px(px(6.))
                 .py(px(1.))
                 .text_size(px(CAPTION_FONT_SIZE))
                 .line_height(px(CAPTION_LINE_HEIGHT))
                 .font_weight(FontWeight(WEIGHT_MEDIUM))
-                .text_color(accent)
+                .text_color(muted)
                 .child(group_pill),
         );
     let rows = batch.indices.iter().map(|&index| {
@@ -2960,17 +2959,19 @@ fn blueprint_parallel_group(
             style,
         )
     });
+    // 对齐 Kettu `affect/workflow-start.css:202-206` `.kettu-wf-parallel-group`：
+    // 2.5px 左侧语义完成色引导条（`--thread-done` 62%）+ 5% 极淡底色。
     let container = v_flex()
         .id(SharedString::from(format!(
             "wb-workflow-parallel-row-{first}"
         )))
         .w_full()
         .gap(px(6.))
-        .rounded(px(14.))
-        .border_1()
-        .border_color(accent.alpha(0.38))
-        .bg(panel.alpha(0.5))
-        .p(px(8.))
+        .rounded(px(10.))
+        .border_l(px(2.5))
+        .border_color(style.success.alpha(0.62))
+        .bg(style.success.alpha(0.05))
+        .p(px(10.))
         .child(header)
         .children(rows);
     probe_dynamic(container, move || format!("wb-workflow-parallel-{first}")).into_any_element()

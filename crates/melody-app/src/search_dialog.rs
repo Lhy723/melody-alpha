@@ -612,7 +612,10 @@ impl SearchDialog {
         let theme = cx.theme().clone();
         let is_dark = theme.mode.is_dark();
         let (role_fg, role_bg) = match hit.role {
-            HitRole::User => (theme.primary, theme.primary.alpha(0.12)),
+            HitRole::User => (
+                theme.foreground,
+                theme.foreground.alpha(if is_dark { 0.10 } else { 0.07 }),
+            ),
             _ => (theme.muted_foreground, theme.muted.alpha(0.20)),
         };
         let selected_bg = theme.muted.alpha(if is_dark { 0.42 } else { 0.55 });

@@ -62,40 +62,49 @@ impl WorkbenchView {
         let Palette {
             primary,
             surface,
-            foreground,
             muted,
             ..
         } = *palette;
+        // 对齐 Kettu `drop-overlay.tsx`：外层 `bg-card p-4.5`（18px），
+        // 内层 `rounded-[14px] border-[1.5px] border-dashed border-control-on bg-control-on/6`。
         let overlay = probe(
-            v_flex()
+            div()
                 .id("wb-home-drop")
                 .absolute()
                 .inset_0()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .rounded(px(14.))
-                .border_1()
-                .border_color(primary.alpha(0.7))
-                .bg(surface.opacity(0.88)),
+                .bg(surface.opacity(0.92))
+                .p(px(18.)),
             "wb-home-drop",
         )
         .child(
-            Icon::new(IconName::Upload)
-                .with_size(px(20.))
-                .text_color(primary),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(foreground)
-                .child("松开以附加文件"),
-        )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(muted)
-                .child("图片与文件会随本条消息一起发送"),
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .rounded(px(14.))
+                .border_2()
+                .border_dashed()
+                .border_color(primary)
+                .bg(primary.alpha(0.06))
+                .child(
+                    Icon::new(IconName::Download)
+                        .with_size(px(20.))
+                        .text_color(primary),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(primary)
+                        .child("松开以附加文件"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .child("图片与文件会随本条消息一起发送"),
+                ),
         );
         Some(if motion {
             crate::motion::animated_fade_overlay(

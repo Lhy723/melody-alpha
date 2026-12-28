@@ -1540,18 +1540,19 @@ impl WorkbenchView {
                     .w_full()
                     .flex_shrink_0()
                     .gap(px(4.))
-                    .p(px(10.))
+                    .px(px(10.))
+                    .py(px(9.))
                     .rounded(px(8.))
                     .border_1()
+                    // 对齐 Kettu `session-import.css:352-375` `.kettu-imp__row`：
+                    // 静息态无边框；`picked` 为 `--bg-hover`；`active` 为 `--bg-selected` + `--border-default`。
                     .border_color(if focused {
-                        accent.alpha(0.55)
-                    } else if picked {
-                        accent.alpha(0.32)
+                        border
                     } else {
-                        border.alpha(0.45)
+                        gpui::transparent_black()
                     })
-                    .when(focused, |element| element.bg(accent.alpha(0.10)))
-                    .when(!focused && picked, |element| element.bg(accent.alpha(0.05)))
+                    .when(focused, |element| element.bg(hover.alpha(1.2)))
+                    .when(!focused && picked, |element| element.bg(hover))
                     .hover(move |style| style.bg(hover))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {

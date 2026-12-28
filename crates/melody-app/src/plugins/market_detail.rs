@@ -610,21 +610,20 @@ pub fn render_market_detail(
                         .items_center()
                         .gap(px(12.))
                         .child(
-                            // 图标底托：和列表卡片同一套圆角 + 淡主色，跨页面认得出来。
+                            // 对齐 Kettu `features/marketplace/redesign.css:1320-1329` `.mx-icon-tile`：
+                            // 无描边 `--bg-subtle` 底托 + `--muted` 图标。
                             div()
                                 .flex_shrink_0()
                                 .size(px(52.))
-                                .rounded(px(12.))
-                                .bg(palette.primary.alpha(0.10))
-                                .border_1()
-                                .border_color(palette.primary.alpha(0.18))
+                                .rounded(px(14.))
+                                .bg(palette.muted.alpha(0.28))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .child(render_plugin_icon(
                                     &PluginIconSource::for_marketplace(entry),
                                     px(26.),
-                                    palette.primary,
+                                    palette.muted,
                                 )),
                         )
                         .child(

@@ -872,15 +872,13 @@ impl PluginHubView {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                // 图标底托：与市场卡片同一套圆角 + 淡主色，
-                                // 两个标签页的卡片在视觉上是同一族。
+                                // 对齐 Kettu `features/marketplace/redesign.css:1320-1334` `.mx-icon-tile--sm`：
+                                // 30×30、8px 圆角、无描边 `--bg-subtle` 底托 + `--muted` 图标。
                                 div()
                                     .flex_shrink_0()
-                                    .size(px(36.))
-                                    .rounded(px(10.))
-                                    .bg(palette.primary.alpha(0.10))
-                                    .border_1()
-                                    .border_color(palette.primary.alpha(0.18))
+                                    .size(px(30.))
+                                    .rounded(px(8.))
+                                    .bg(palette.muted.alpha(0.28))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -889,8 +887,8 @@ impl PluginHubView {
                                             &plugin.manifest.navigation.icon,
                                             plugin.custom_icon_path.as_deref(),
                                         ),
-                                        px(18.),
-                                        palette.primary,
+                                        px(16.),
+                                        palette.muted,
                                     )),
                             )
                             .child(
@@ -1517,13 +1515,48 @@ impl PluginHubView {
 
         let mut card = v_flex()
             .min_w_0()
-            .gap(px(12.))
-            .p(px(16.))
-            .rounded(px(12.))
+            .gap(px(10.))
+            .pt(px(14.))
+            .px(px(14.))
+            .pb(px(16.))
+            .rounded(px(14.))
             .bg(palette.surface)
             .border_1()
-            .border_color(palette.border)
-            .hover(|style| style.border_color(palette.primary.alpha(0.45)))
+            .border_color(palette.border.alpha(0.55))
+            .shadow(vec![
+                gpui_kit::component::box_shadow(
+                    px(0.),
+                    px(1.),
+                    px(3.),
+                    px(0.),
+                    gpui::black().alpha(0.06),
+                ),
+                gpui_kit::component::box_shadow(
+                    px(0.),
+                    px(0.),
+                    px(1.),
+                    px(0.),
+                    gpui::black().alpha(0.04),
+                ),
+            ])
+            .hover(|style| {
+                style.shadow(vec![
+                    gpui_kit::component::box_shadow(
+                        px(0.),
+                        px(4.),
+                        px(12.),
+                        px(0.),
+                        gpui::black().alpha(0.10),
+                    ),
+                    gpui_kit::component::box_shadow(
+                        px(0.),
+                        px(1.),
+                        px(3.),
+                        px(0.),
+                        gpui::black().alpha(0.06),
+                    ),
+                ])
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -1534,23 +1567,22 @@ impl PluginHubView {
                         h_flex()
                             .min_w_0()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(12.))
                             .child(
-                                // 图标底托：淡主色方块 + 20px 图标，比裸图标更稳。
+                                // 对齐 Kettu `features/marketplace/redesign.css:1320-1329` `.mx-icon-tile`：
+                                // 40×40、11px 圆角、无描边 `--bg-subtle` 底托 + `--muted` 图标。
                                 div()
                                     .flex_shrink_0()
                                     .size(px(40.))
-                                    .rounded(px(10.))
-                                    .bg(palette.primary.alpha(0.10))
-                                    .border_1()
-                                    .border_color(palette.primary.alpha(0.18))
+                                    .rounded(px(11.))
+                                    .bg(palette.muted.alpha(0.28))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(render_plugin_icon(
                                         &icon_source,
                                         px(20.),
-                                        palette.primary,
+                                        palette.muted,
                                     )),
                             )
                             .child(

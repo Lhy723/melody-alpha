@@ -253,6 +253,8 @@ pub(crate) struct WorkbenchView {
     pub(super) terminal_drag_origin: Option<(f32, f32)>,
     terminals: Vec<TerminalTab>,
     pub(super) active_terminal: usize,
+    /// 底部终端标签条滑行胶囊（对齐 `preview_page.rs` / Kettu `ease_out_quint`）。
+    terminal_tab_glide: crate::motion::InterruptibleTransition,
     pub(super) terminal_seq: usize,
     pub(super) pump: Option<Task<()>>,
     pub(super) renaming: Option<String>,
@@ -1478,6 +1480,10 @@ impl WorkbenchView {
             terminal_drag_origin: None,
             terminals: Vec::new(),
             active_terminal: 0,
+            terminal_tab_glide: crate::motion::InterruptibleTransition::new(
+                0.0,
+                crate::motion::DURATION_GLIDE,
+            ),
             terminal_seq: 0,
             pump: None,
             renaming: None,
@@ -9636,12 +9642,12 @@ impl WorkbenchView {
             heading = heading.child(
                 div()
                     .flex_shrink_0()
-                    .rounded(px(4.))
-                    .bg(primary.alpha(0.14))
-                    .px(px(5.))
+                    .rounded(px(5.))
+                    .bg(warning.alpha(0.12))
+                    .px(px(6.))
                     .py(px(1.))
                     .text_size(px(typography.caption_size))
-                    .text_color(primary)
+                    .text_color(warning)
                     .child("必答"),
             );
         }
@@ -12552,8 +12558,9 @@ impl WorkbenchView {
         popover.into_any_element()
     }
     fn render_terminal_drawer(
-        &self,
+        &mut self,
         weak: &WeakEntity<Self>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
@@ -12619,7 +12626,38 @@ impl WorkbenchView {
                 .on_drag(WorkbenchDrag::Terminal, |drag, _, _, cx| cx.new(|_| *drag))
         };
 
-        let mut tabs = h_flex().flex_1().min_w_0().h_full().items_center().gap_1();
+        const TERM_TAB_W: f32 = 108.0;
+        const TERM_TAB_GAP: f32 = 4.0;
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let glide_now = Instant::now();
+        self.terminal_tab_glide
+            .retarget(self.active_terminal as f32, glide_now, reduce_motion);
+        if self.terminal_tab_glide.is_running(glide_now) {
+            window.request_animation_frame();
+        }
+        let tab_pos = self
+            .terminal_tab_glide
+            .value_at_eased(glide_now, crate::motion::ease_out_quint);
+        let pill_bg = cx.theme().foreground.alpha(0.08);
+        let active_fg = cx.theme().foreground;
+        let mut tabs = h_flex()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .gap(px(TERM_TAB_GAP))
+            .when(!self.terminals.is_empty(), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(tab_pos * (TERM_TAB_W + TERM_TAB_GAP)))
+                        .w(px(TERM_TAB_W))
+                        .h(px(24.))
+                        .rounded(px(7.))
+                        .bg(pill_bg),
+                )
+            });
         for (index, tab) in self.terminals.iter().enumerate() {
             let selected = index == self.active_terminal;
             let id = tab.id;
@@ -12628,13 +12666,15 @@ impl WorkbenchView {
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("wb-terminal-tab-{id}")))
+                    .relative()
+                    .w(px(TERM_TAB_W))
                     .h(px(24.))
-                    .max_w(px(160.))
                     .flex_shrink_0()
                     .px(px(9.))
                     .flex()
                     .items_center()
-                    .rounded(px(6.))
+                    .justify_center()
+                    .rounded(px(7.))
                     .cursor_pointer()
                     .text_size(px(12.))
                     .font_weight(if selected {
@@ -12642,10 +12682,10 @@ impl WorkbenchView {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .when(selected, |element| {
-                        element.bg(accent.alpha(0.12)).text_color(accent)
+                    .text_color(if selected { active_fg } else { muted })
+                    .when(!selected, |element| {
+                        element.hover(move |style| style.bg(hover))
                     })
-                    .hover(move |style| style.bg(hover))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = weak.update(cx, |view, cx| {
                             view.active_terminal = index;
@@ -15499,7 +15539,7 @@ impl Render for WorkbenchView {
         // 对齐 Kettu 方案 B：保留底部停靠终端能力，但未打开时不在底部常驻折叠条，
         // 统一通过顶栏 `>_` 按钮或 `⌘J` 按需唤出。
         let drawer = (!home_active && self.terminal_open(cx))
-            .then(|| self.render_terminal_drawer(&weak, cx));
+            .then(|| self.render_terminal_drawer(&weak, window, cx));
         let undo_banner = self.render_undo_banner(cx);
         let link_confirm = self.render_link_confirm(&weak, cx);
 
