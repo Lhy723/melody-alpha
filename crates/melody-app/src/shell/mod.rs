@@ -3980,9 +3980,6 @@ impl ShellView {
             CommandId::OpenSettingsShortcuts => {
                 self.open_settings_entry(SettingsEntry::Shortcuts, cx);
             }
-            CommandId::OpenSettingsPreview => {
-                self.open_settings_entry(SettingsEntry::Preview, cx);
-            }
             CommandId::OpenSettingsAbout => self.open_settings_entry(SettingsEntry::About, cx),
             CommandId::OpenSettingsConfigIo => {
                 self.open_settings_entry(SettingsEntry::ConfigImportExport, cx);
