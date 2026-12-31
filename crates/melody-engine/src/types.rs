@@ -1049,6 +1049,79 @@ pub enum EngineCmd {
         /// 会话 id。
         session_id: String,
     },
+    /// 读取指定会话的 Swarm 消息板快照（磁盘只读观测 -> SQLite -> 委派桥接）。
+    LoadSwarm {
+        /// 会话 id。
+        session_id: String,
+        /// 底层外部会话 id（如 Antigravity conversation id，用于只读探测磁盘 Swarm）。
+        external_session_id: Option<String>,
+        /// 会话标题（兜底显示）。
+        title: String,
+    },
+    /// 向本地 Swarm 消息板发帖（自动解析 `@mention`、`#seq`、`[done]`/`[stall]`）。
+    PostSwarmMessage {
+        /// 协调者会话 id。
+        session_id: String,
+        /// 发帖成员名（缺省 `coordinator`）。
+        agent: String,
+        /// Markdown 正文。
+        text: String,
+        /// 频道名（缺省 `general`）。
+        channel: String,
+        /// 可选显式类型。
+        kind: Option<String>,
+    },
+    /// 加载指定会话的独立 Side Chat 历史与排队列表。
+    LoadSideChat {
+        /// 主会话 id。
+        session_id: String,
+    },
+    /// 发起一条独立 Side Chat 提问（若当前正在回答则自动入队）。
+    AskSideChat {
+        /// 主会话 id。
+        session_id: String,
+        /// 主会话工作目录。
+        workspace: PathBuf,
+        /// 回答 Agent 预设 id。
+        agent_id: String,
+        /// 可选模型覆盖。
+        model: Option<String>,
+        /// 可选思考强度覆盖。
+        effort: Option<String>,
+        /// 提问正文。
+        question: String,
+        /// 可选引用片段。
+        quote: Option<String>,
+    },
+    /// 停止指定会话当前正在运行的 Side Chat 回答（绝不影响主会话）。
+    StopSideChat {
+        /// 主会话 id。
+        session_id: String,
+    },
+    /// 保存指定会话默认回答 Side Chat 的 Agent id。
+    SetSideChatAgent {
+        /// 主会话 id。
+        session_id: String,
+        /// Agent id（`None` 清空覆盖）。
+        agent_id: Option<String>,
+    },
+    /// 从 Side Chat 队列移除某项。
+    RemoveSideChatQueueItem {
+        /// 主会话 id。
+        session_id: String,
+        /// 排队项 id。
+        item_id: String,
+    },
+    /// 清空指定会话的 Side Chat 排队项。
+    ClearSideChatQueue {
+        /// 主会话 id。
+        session_id: String,
+    },
+    /// 清空指定会话的 Side Chat 历史与排队项。
+    ClearSideChat {
+        /// 主会话 id。
+        session_id: String,
+    },
     /// 关闭全部子进程并退出引擎线程。
     Shutdown,
 }
@@ -1285,5 +1358,35 @@ pub enum EngineEvent {
         action: String,
         /// 原因。
         message: String,
+    },
+    /// Swarm 快照已更新（或确认当前会话无 Swarm）。
+    SwarmSnapshot {
+        /// 会话 id。
+        session_id: String,
+        /// 快照（`None` 表示该会话无 Swarm）。
+        snapshot: Option<melody_core::swarm::SwarmSnapshot>,
+    },
+    /// 独立 Side Chat 加载完成。
+    SideChatLoaded {
+        /// 主会话 id。
+        session_id: String,
+        /// 持久化状态（含已恢复中断的记录）。
+        side_chat: melody_core::side_chat::StoredSideChat,
+        /// 当前内存排队列表。
+        queue: Vec<melody_core::side_chat::SideChatQueuedItem>,
+    },
+    /// 单条 Side Chat 记录状态或增量更新。
+    SideChatEntryUpdated {
+        /// 主会话 id。
+        session_id: String,
+        /// 更新后的记录。
+        entry: melody_core::side_chat::SideChatEntry,
+    },
+    /// Side Chat 排队列表变化。
+    SideChatQueueChanged {
+        /// 主会话 id。
+        session_id: String,
+        /// 最新排队列表。
+        queue: Vec<melody_core::side_chat::SideChatQueuedItem>,
     },
 }

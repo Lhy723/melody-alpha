@@ -59,8 +59,8 @@ const CAPTION_LINE_HEIGHT: f32 = 16.0;
 /// Kettu 代码行高（12px × 1.7）。
 const CODE_ROW_HEIGHT: f32 = SMALL_FONT_SIZE * CODE_LINE_HEIGHT;
 
-/// 右栏顶条高度（更接近 Kettu `.kp-head`）。
-const PANEL_TABS_HEIGHT: f32 = 36.0;
+/// 右栏顶条高度（与主顶栏 `HEADER_HEIGHT = 38px` 和侧栏顶栏 `TITLEBAR_HEIGHT = 38px` 齐平）。
+const PANEL_TABS_HEIGHT: f32 = 38.0;
 /// 文件树行高（对齐 Kettu `affect/pane-files.css` `.kp-node`: 28px）。
 const ROW_HEIGHT: f32 = 28.0;
 /// 代码预览最多渲染的行数（更大的文件按行截断，避免一帧建上万行）。
@@ -79,6 +79,8 @@ pub(super) enum ContextTab {
     Artifacts,
     /// 会话看板：实时状态 + 快速切换。
     Board,
+    /// Swarm 多代理协作消息板。
+    Swarm,
     /// 终端列表：切换 / 新建 / 展开底部抽屉。
     Terminal,
 }
@@ -91,6 +93,7 @@ impl ContextTab {
             Self::Git => "Git",
             Self::Artifacts => "产物",
             Self::Board => "看板",
+            Self::Swarm => "协作",
             Self::Terminal => "终端",
         }
     }
@@ -103,16 +106,18 @@ impl ContextTab {
             Self::Git => "git",
             Self::Artifacts => "artifacts",
             Self::Board => "board",
+            Self::Swarm => "swarm",
             Self::Terminal => "terminal",
         }
     }
 
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Files,
         Self::Code,
         Self::Git,
         Self::Artifacts,
         Self::Board,
+        Self::Swarm,
         Self::Terminal,
     ];
 }
@@ -1227,6 +1232,15 @@ impl WorkbenchView {
         cx.notify();
     }
 
+    /// 顶栏快捷按钮（看板 / 文件）：若面板已打开且就在该页则收起，否则展开并切到该页。
+    pub(super) fn toggle_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
+        if self.context_panel_open && self.context_panel.tab == tab {
+            self.toggle_context_panel(cx);
+        } else {
+            self.open_context_tab(tab, cx);
+        }
+    }
+
     /// 打开某一页（文件树 / 代码 / Git / 产物 / 看板 / 终端），展开面板并按需加载。
     pub(super) fn open_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
         self.apply_context_tab(tab);
@@ -1789,6 +1803,7 @@ impl WorkbenchView {
                 self.render_artifacts_tab(weak, &root, &palette, motion_enabled, window, cx)
             }
             ContextTab::Board => self.render_board_tab(weak, &palette),
+            ContextTab::Swarm => self.render_swarm_tab(weak, cx),
             ContextTab::Terminal => self.render_terminal_tab(weak, &palette, cx),
         };
         let now = Instant::now();
@@ -1803,7 +1818,7 @@ impl WorkbenchView {
             .context_panel
             .tab_indicator
             .value_at_eased(now, crate::motion::ease_out_quint);
-        const PANEL_TAB_SLOT_W: f32 = 46.0;
+        const PANEL_TAB_SLOT_W: f32 = 40.0;
         let body_box = div().flex_1().min_h_0().w_full().child(body);
         let body_box = if motion_enabled {
             body_box
@@ -4604,11 +4619,15 @@ mod tests {
                 ContextTab::Git,
                 ContextTab::Artifacts,
                 ContextTab::Board,
+                ContextTab::Swarm,
                 ContextTab::Terminal,
             ]
         );
         let labels: Vec<&str> = ContextTab::ALL.iter().map(|tab| tab.label()).collect();
-        assert_eq!(labels, vec!["文件", "代码", "Git", "产物", "看板", "终端"]);
+        assert_eq!(
+            labels,
+            vec!["文件", "代码", "Git", "产物", "看板", "协作", "终端"]
+        );
         let keys: std::collections::BTreeSet<&str> =
             ContextTab::ALL.iter().map(|tab| tab.key()).collect();
         assert_eq!(keys.len(), ContextTab::ALL.len());

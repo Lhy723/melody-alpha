@@ -50,7 +50,7 @@ pub struct Migration {
 }
 
 /// 全部业务表（含 FTS5 虚拟表），顺序与 `docs/04` 的表格一致。
-pub const BUSINESS_TABLES: [&str; 17] = [
+pub const BUSINESS_TABLES: [&str; 22] = [
     "workspaces",
     "sessions",
     "messages",
@@ -68,6 +68,11 @@ pub const BUSINESS_TABLES: [&str; 17] = [
     "sync_configs",
     "delegations",
     "queued_prompts",
+    "swarm_boards",
+    "swarm_members",
+    "swarm_posts",
+    "side_chat_settings",
+    "side_chat_entries",
 ];
 
 /// 迁移 1：13 张关系表与全部索引。
@@ -447,6 +452,82 @@ CREATE INDEX IF NOT EXISTS idx_sessions_workspace_archived
     ON sessions (workspace_id, archived_at DESC);
 "#;
 
+/// 迁移 10：Swarm 共享消息板与独立 Side Chat 持久化表。
+const MIGRATION_V10: &str = r#"
+CREATE TABLE IF NOT EXISTS swarm_boards (
+    swarm_id               TEXT PRIMARY KEY NOT NULL,
+    coordinator_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    title                  TEXT NOT NULL,
+    status                 TEXT NOT NULL DEFAULT 'idle',
+    source                 TEXT NOT NULL DEFAULT 'local',
+    goal                   TEXT,
+    created_at             TEXT NOT NULL,
+    updated_at             INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_swarm_boards_coordinator
+    ON swarm_boards (coordinator_session_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS swarm_members (
+    swarm_id        TEXT NOT NULL REFERENCES swarm_boards(swarm_id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    session_id      TEXT,
+    role            TEXT NOT NULL DEFAULT 'worker',
+    state           TEXT NOT NULL DEFAULT 'waiting',
+    quota_paused    INTEGER NOT NULL DEFAULT 0,
+    model           TEXT,
+    workspace_mode  TEXT NOT NULL DEFAULT 'inherit',
+    channels_json   TEXT NOT NULL DEFAULT '["general"]',
+    last_read_seq   INTEGER NOT NULL DEFAULT 0,
+    last_post_seq   INTEGER NOT NULL DEFAULT 0,
+    summary         TEXT,
+    PRIMARY KEY (swarm_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS swarm_posts (
+    swarm_id      TEXT NOT NULL REFERENCES swarm_boards(swarm_id) ON DELETE CASCADE,
+    seq           INTEGER NOT NULL,
+    agent         TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    time          TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'normal',
+    channel       TEXT NOT NULL DEFAULT 'general',
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    refs_json     TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (swarm_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS side_chat_settings (
+    session_id   TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    answer_agent TEXT,
+    updated_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS side_chat_entries (
+    id             TEXT PRIMARY KEY NOT NULL,
+    session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    question       TEXT NOT NULL,
+    quote          TEXT,
+    agent_id       TEXT NOT NULL,
+    model          TEXT,
+    answered_model TEXT,
+    effort         TEXT,
+    route          TEXT NOT NULL DEFAULT 'hidden',
+    status         TEXT NOT NULL DEFAULT 'answering',
+    answer         TEXT NOT NULL DEFAULT '',
+    steps_json     TEXT NOT NULL DEFAULT '[]',
+    steers_json    TEXT NOT NULL DEFAULT '[]',
+    saw_json       TEXT,
+    error          TEXT,
+    asked_at       INTEGER NOT NULL,
+    answered_at    INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_side_chat_entries_session_time
+    ON side_chat_entries (session_id, asked_at ASC);
+"#;
+
 /// 全部迁移，按版本号升序。
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -485,10 +566,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 9,
         sql: MIGRATION_V9,
     },
+    Migration {
+        version: 10,
+        sql: MIGRATION_V10,
+    },
 ];
 
 /// 当前代码期望的 Schema 版本。
-pub const LATEST_VERSION: i64 = 9;
+pub const LATEST_VERSION: i64 = 10;
 
 /// 会话的置顶 / 归档时间戳（`None` 表示未置顶 / 未归档）。
 ///

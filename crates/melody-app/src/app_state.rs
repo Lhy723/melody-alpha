@@ -373,6 +373,7 @@ impl AppState {
             return;
         }
         self.config.workbench = settings;
+        cx.notify();
         self.schedule_save(cx);
     }
 

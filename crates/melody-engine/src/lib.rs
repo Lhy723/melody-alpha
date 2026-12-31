@@ -15,13 +15,24 @@
 mod engine;
 mod git;
 mod runtime;
+mod side_chat;
 mod store;
+mod swarm;
 mod workspace;
 
 pub mod types;
 
 pub use agents_acp::{AgentPreset, CustomAgentSpec, PromptPart, RpcId, StopReason};
 pub use agents_db::SessionStatus;
+pub use melody_core::side_chat::{
+    SideChatEntry, SideChatQueuedItem, SideChatRoute, SideChatStatus, SideChatStep,
+    SideChatStepKind, StoredSideChat,
+};
+pub use melody_core::swarm::{
+    SwarmBadgeSummary, SwarmMember, SwarmMemberColorKey, SwarmMemberRole, SwarmMemberState,
+    SwarmOverview, SwarmPost, SwarmPostKind, SwarmSnapshot, SwarmSource, SwarmStatus,
+    SwarmWorkspaceMode, SwarmWorkstream, DEFAULT_SWARM_CHANNEL,
+};
 pub use runtime::{EngineConfig, EngineHandle, EngineRuntime};
 pub use types::{
     AgentAcpState, AgentDistribution, AgentSummary, AgentUpdate, CommandView, DirEntryView,

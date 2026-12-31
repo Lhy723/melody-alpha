@@ -134,6 +134,10 @@ pub(crate) enum SlotEvent {
         session_id: String,
         outcome: Result<ForkResult, String>,
     },
+    /// 某会话的独立 Side Chat 回合结束（用于驱动队列继续出队）。
+    SideChatFinished {
+        session_id: String,
+    },
 }
 
 /// 一次 Agent 探测的结果（按 `agent_id` 缓存，下拉状态与模型列表复用）。
@@ -165,6 +169,14 @@ pub(crate) struct Engine {
     mcp_bridge_command: Option<PathBuf>,
     /// 用户启用的额外 MCP Server（stdio / http / sse），每次建会话时与桥一起注入。
     extra_mcp_servers: Vec<McpServerConfig>,
+    /// 独立 Side Chat 每会话 FIFO 排队器。
+    side_chat_queue: melody_core::side_chat::SideChatQueue,
+    /// 正在运行的 Side Chat 取消句柄（与主会话 `slots` 完全隔离）。
+    side_chat_cancels: HashMap<String, oneshot::Sender<()>>,
+    /// 正在运行或有排队项的 Side Chat 上下文（用于自动出队）。
+    side_chat_contexts: HashMap<String, (PathBuf, String)>,
+    /// 各会话的 Swarm 磁盘只读文件监听取消句柄。
+    swarm_watchers: HashMap<String, oneshot::Sender<()>>,
 }
 
 impl Engine {
@@ -183,6 +195,7 @@ impl Engine {
     ) {
         let (slot_tx, slot_rx) = mpsc::unbounded_channel();
         let (job_tx, job_rx) = mpsc::unbounded_channel();
+        let _ = agents_db::SideChatRepo::new(db.clone()).recover_interrupted();
         let engine = Self {
             db,
             config_dir,
@@ -197,6 +210,10 @@ impl Engine {
             mcp_bridge,
             mcp_bridge_command,
             extra_mcp_servers: sanitize_extra_mcp_servers(extra_mcp_servers),
+            side_chat_queue: melody_core::side_chat::SideChatQueue::default(),
+            side_chat_cancels: HashMap::new(),
+            side_chat_contexts: HashMap::new(),
+            swarm_watchers: HashMap::new(),
         };
         (engine, slot_rx, job_rx)
     }
@@ -281,6 +298,52 @@ impl Engine {
                 answers,
             } => self.respond_question(&session_id, request_id, action, answers),
             EngineCmd::LoadHistory { session_id } => self.load_history(session_id),
+            EngineCmd::LoadSwarm {
+                session_id,
+                external_session_id,
+                title,
+            } => self.load_swarm(session_id, external_session_id, title),
+            EngineCmd::PostSwarmMessage {
+                session_id,
+                agent,
+                text,
+                channel,
+                kind,
+            } => self.post_swarm_message(session_id, agent, text, channel, kind),
+            EngineCmd::LoadSideChat { session_id } => self.load_side_chat(session_id),
+            EngineCmd::AskSideChat {
+                session_id,
+                workspace,
+                agent_id,
+                model,
+                effort,
+                question,
+                quote,
+            } => self.ask_side_chat(
+                session_id, workspace, agent_id, model, effort, question, quote,
+            ),
+            EngineCmd::StopSideChat { session_id } => self.stop_side_chat(&session_id),
+            EngineCmd::SetSideChatAgent {
+                session_id,
+                agent_id,
+            } => self.set_side_chat_agent(session_id, agent_id),
+            EngineCmd::RemoveSideChatQueueItem {
+                session_id,
+                item_id,
+            } => {
+                let (_, queue) = self.side_chat_queue.remove(&session_id, &item_id);
+                let _ = self
+                    .events
+                    .send(EngineEvent::SideChatQueueChanged { session_id, queue });
+            }
+            EngineCmd::ClearSideChatQueue { session_id } => {
+                self.side_chat_queue.clear(&session_id);
+                let _ = self.events.send(EngineEvent::SideChatQueueChanged {
+                    session_id,
+                    queue: Vec::new(),
+                });
+            }
+            EngineCmd::ClearSideChat { session_id } => self.clear_side_chat(session_id),
             EngineCmd::Shutdown => {}
         }
     }
@@ -1227,6 +1290,323 @@ impl Engine {
         });
     }
 
+    fn load_swarm(
+        &mut self,
+        session_id: String,
+        external_session_id: Option<String>,
+        title: String,
+    ) {
+        if let Some(old) = self.swarm_watchers.remove(&session_id) {
+            let _ = old.send(());
+        }
+        let db = self.db.clone();
+        let events = self.events.clone();
+        if let Some((snap, (home, app_dir, ext))) =
+            crate::swarm::resolve_disk_swarm(&session_id, external_session_id.as_deref())
+        {
+            if let Some(cancel) = crate::swarm::spawn_swarm_watcher(
+                db.clone(),
+                session_id.clone(),
+                ext,
+                home,
+                app_dir,
+                Some(&snap),
+                events.clone(),
+            ) {
+                self.swarm_watchers.insert(session_id.clone(), cancel);
+            }
+            let db_bg = db.clone();
+            let sid_bg = session_id.clone();
+            let snap_bg = snap.clone();
+            tokio::spawn(async move {
+                let sid_ev = sid_bg.clone();
+                let snap_ev = snap_bg.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::swarm::persist_swarm_snapshot(&db_bg, &sid_bg, &snap_bg);
+                })
+                .await;
+                let _ = events.send(EngineEvent::SwarmSnapshot {
+                    session_id: sid_ev,
+                    snapshot: Some(snap_ev),
+                });
+            });
+            return;
+        }
+        tokio::spawn(async move {
+            let snapshot = tokio::task::spawn_blocking(move || {
+                crate::swarm::resolve_swarm_snapshot(
+                    &db,
+                    &session_id,
+                    external_session_id.as_deref(),
+                    &title,
+                )
+                .map(|s| (session_id, s))
+                .ok_or(())
+            })
+            .await;
+            if let Ok(Ok((sid, snap))) = snapshot {
+                let _ = events.send(EngineEvent::SwarmSnapshot {
+                    session_id: sid,
+                    snapshot: Some(snap),
+                });
+            }
+        });
+    }
+
+    fn post_swarm_message(
+        &self,
+        session_id: String,
+        agent: String,
+        text: String,
+        channel: String,
+        kind: Option<String>,
+    ) {
+        let db = self.db.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking({
+                let sid = session_id.clone();
+                move || {
+                    crate::swarm::append_local_swarm_post(
+                        &db,
+                        &sid,
+                        &agent,
+                        &text,
+                        &channel,
+                        kind.as_deref(),
+                    )
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(snap)) => {
+                    let _ = events.send(EngineEvent::SwarmSnapshot {
+                        session_id,
+                        snapshot: Some(snap),
+                    });
+                }
+                Ok(Err(message)) => {
+                    let _ = events.send(EngineEvent::Notice {
+                        session_id,
+                        message,
+                    });
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn load_side_chat(&self, session_id: String) {
+        let db = self.db.clone();
+        let events = self.events.clone();
+        let queue = self.side_chat_queue.list(&session_id);
+        tokio::spawn(async move {
+            let sid = session_id.clone();
+            if let Ok(side_chat) = tokio::task::spawn_blocking(move || {
+                crate::side_chat::load_stored_side_chat(&db, &sid)
+            })
+            .await
+            {
+                let _ = events.send(EngineEvent::SideChatLoaded {
+                    session_id,
+                    side_chat,
+                    queue,
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_side_chat(
+        &mut self,
+        session_id: String,
+        workspace: PathBuf,
+        agent_id: String,
+        model: Option<String>,
+        effort: Option<String>,
+        question: String,
+        quote: Option<String>,
+    ) {
+        let trimmed = question.trim();
+        if trimmed.is_empty() && quote.as_deref().is_none_or(|q| q.trim().is_empty()) {
+            return;
+        }
+        self.side_chat_contexts
+            .insert(session_id.clone(), (workspace.clone(), agent_id.clone()));
+
+        if self.side_chat_cancels.contains_key(&session_id) {
+            let item = melody_core::side_chat::SideChatQueuedItem {
+                id: format!("scq-{}", agents_db::now_ms()),
+                question: trimmed.to_string(),
+                quote,
+                agent_id: Some(agent_id),
+                model,
+                queued_at: agents_db::now_ms(),
+            };
+            match self.side_chat_queue.enqueue(&session_id, item) {
+                Ok(queue) => {
+                    let _ = self
+                        .events
+                        .send(EngineEvent::SideChatQueueChanged { session_id, queue });
+                }
+                Err(err) => {
+                    let _ = self.events.send(EngineEvent::Notice {
+                        session_id,
+                        message: err.to_string(),
+                    });
+                }
+            }
+            return;
+        }
+
+        self.start_side_chat_turn(
+            session_id,
+            workspace,
+            agent_id,
+            model,
+            effort,
+            trimmed.to_string(),
+            quote,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_side_chat_turn(
+        &mut self,
+        session_id: String,
+        workspace: PathBuf,
+        agent_id: String,
+        model: Option<String>,
+        effort: Option<String>,
+        question: String,
+        quote: Option<String>,
+    ) {
+        let Some(preset) = self.preset(&agent_id) else {
+            let _ = self.events.send(EngineEvent::Notice {
+                session_id,
+                message: format!("找不到侧聊 Agent「{agent_id}」"),
+            });
+            return;
+        };
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.side_chat_cancels.insert(session_id.clone(), cancel_tx);
+
+        let now = agents_db::now_ms();
+        let entry = melody_core::side_chat::SideChatEntry {
+            id: format!("sc-{now}-{}", session_id.len()),
+            session_id: session_id.clone(),
+            question,
+            quote,
+            agent_id,
+            model,
+            answered_model: None,
+            effort,
+            route: melody_core::side_chat::SideChatRoute::Hidden,
+            status: melody_core::side_chat::SideChatStatus::Answering,
+            answer: String::new(),
+            steps: Vec::new(),
+            steers: Vec::new(),
+            saw: None,
+            error: None,
+            asked_at: now,
+            answered_at: None,
+        };
+        let db = self.db.clone();
+        let config_dir = self.config_dir.clone();
+        let events = self.events.clone();
+        let slot_tx = self.slot_tx.clone();
+        let sid_done = session_id.clone();
+
+        tokio::spawn(async move {
+            let history_entries = tokio::task::spawn_blocking({
+                let db = db.clone();
+                let sid = entry.session_id.clone();
+                move || crate::side_chat::load_stored_side_chat(&db, &sid).entries
+            })
+            .await
+            .unwrap_or_default();
+
+            let _ = crate::side_chat::run_side_chat_turn(crate::side_chat::SideChatRunRequest {
+                db,
+                config_dir,
+                preset,
+                workspace,
+                entry,
+                history_entries,
+                events,
+                cancel_rx,
+            })
+            .await;
+
+            let _ = slot_tx.send(SlotEvent::SideChatFinished {
+                session_id: sid_done,
+            });
+        });
+    }
+
+    fn drain_side_chat_queue(&mut self, session_id: &str) {
+        if self.side_chat_cancels.contains_key(session_id) {
+            return;
+        }
+        let (next, queue) = self.side_chat_queue.shift(session_id);
+        let Some(item) = next else {
+            return;
+        };
+        let _ = self.events.send(EngineEvent::SideChatQueueChanged {
+            session_id: session_id.to_string(),
+            queue,
+        });
+        let Some((workspace, fallback_agent)) = self.side_chat_contexts.get(session_id).cloned()
+        else {
+            return;
+        };
+        let agent_id = item.agent_id.unwrap_or(fallback_agent);
+        self.start_side_chat_turn(
+            session_id.to_string(),
+            workspace,
+            agent_id,
+            item.model,
+            None,
+            item.question,
+            item.quote,
+        );
+    }
+
+    fn stop_side_chat(&mut self, session_id: &str) {
+        if let Some(cancel) = self.side_chat_cancels.remove(session_id) {
+            let _ = cancel.send(());
+        }
+    }
+
+    fn set_side_chat_agent(&self, session_id: String, agent_id: Option<String>) {
+        let db = self.db.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                agents_db::SideChatRepo::new(db).set_answer_agent(&session_id, agent_id.as_deref())
+            })
+            .await;
+        });
+    }
+
+    fn clear_side_chat(&mut self, session_id: String) {
+        self.stop_side_chat(&session_id);
+        self.side_chat_queue.clear(&session_id);
+        let db = self.db.clone();
+        let events = self.events.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                agents_db::SideChatRepo::new(db).clear_session(&sid)
+            })
+            .await;
+            let _ = events.send(EngineEvent::SideChatLoaded {
+                session_id,
+                side_chat: melody_core::side_chat::StoredSideChat::default(),
+                queue: Vec::new(),
+            });
+        });
+    }
+
     fn preset(&self, agent_id: &str) -> Option<AgentPreset> {
         if let Some(preset) = self
             .extra_agents
@@ -1799,6 +2179,10 @@ impl Engine {
                     error,
                 });
             }
+            SlotEvent::SideChatFinished { session_id } => {
+                self.side_chat_cancels.remove(&session_id);
+                self.drain_side_chat_queue(&session_id);
+            }
             SlotEvent::ForkDone {
                 session_id,
                 outcome,
@@ -1840,6 +2224,12 @@ impl Engine {
     // ── 退出 ──────────────────────────────────────────────────────────────
 
     async fn shutdown_all(&mut self) {
+        for (_, cancel) in std::mem::take(&mut self.swarm_watchers) {
+            let _ = cancel.send(());
+        }
+        for (_, cancel) in std::mem::take(&mut self.side_chat_cancels) {
+            let _ = cancel.send(());
+        }
         let slots = std::mem::take(&mut self.slots);
         for (session_id, mut slot) in slots {
             if let Some(bridge) = &self.mcp_bridge {

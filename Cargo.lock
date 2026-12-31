@@ -4606,6 +4606,7 @@ dependencies = [
  "agents-git",
  "melody-core",
  "melody-mcp-bridge",
+ "notify",
  "serde",
  "serde_json",
  "tempfile",

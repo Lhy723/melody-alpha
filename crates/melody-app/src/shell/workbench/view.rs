@@ -28,6 +28,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
+    tooltip::Tooltip,
     v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -74,6 +75,7 @@ use crate::plugins::renderer::{palette_from_app, TokenPalette};
 use crate::services::AppServices;
 use crate::settings::agents_page::AgentsPage;
 use crate::shell::split_pane::SplitToggleHandler;
+use crate::shell::workbench::context_panel::ContextTab;
 use crate::terminal_surface::{
     TerminalHooks, TerminalInputHook, TerminalPane, TerminalSelection, TerminalSelectionEndHook,
     TerminalSurface,
@@ -93,6 +95,10 @@ pub(crate) mod outline;
 pub(super) mod question_card;
 #[path = "selection_quote.rs"]
 mod selection_quote;
+#[path = "side_chat.rs"]
+mod side_chat;
+#[path = "swarm_pane.rs"]
+mod swarm_pane;
 
 use copy_action::{CopyButtonSpec, CopyOutcome, CopyPhase, CopyTarget};
 pub(super) use outline::SendOrigin;
@@ -104,7 +110,8 @@ use selection_quote::{
 };
 
 /// 顶部紧凑栏高度。
-const HEADER_HEIGHT: f32 = 36.0;
+/// 顶栏高度（与侧边栏顶栏 `TITLEBAR_HEIGHT = 38px` 齐平，对齐 Kettu `--title-row`）。
+const HEADER_HEIGHT: f32 = 38.0;
 /// 折叠态终端条高度。
 const TERMINAL_BAR_HEIGHT: f32 = 32.0;
 /// 内联审批队列的高度上限：再高就在中区内滚动，绝不推走 Composer。
@@ -195,6 +202,7 @@ pub(super) fn probe_dynamic<E>(el: E, _selector: impl Fn() -> String + 'static) 
 enum WorkbenchDrag {
     Terminal,
     Panel,
+    SideChat,
 }
 
 impl Render for WorkbenchDrag {
@@ -342,6 +350,9 @@ pub(crate) struct WorkbenchView {
     /// MCP 服务器配置（观察 AppState 后推给引擎，建会话时注入 ACP）。
     pub(super) mcp_servers: Vec<McpServerSettings>,
     _mcp_servers_subscription: Subscription,
+    /// 顶栏右侧已隐藏的可选按钮（观察 AppState 后即时刷新顶栏）。
+    header_tools_hidden: Vec<melody_core::WorkbenchHeaderTool>,
+    _header_tools_subscription: Subscription,
     /// 当前会话下的委派卡片（key 是委托 id）。
     delegations: HashMap<String, DelegationCard>,
     /// 子会话 id → 委托 id，用于把引擎事件归并到卡片。
@@ -499,6 +510,10 @@ pub(crate) struct WorkbenchView {
     split_toggle: Option<SplitToggleHandler>,
     /// 紧凑窗格顶栏的关闭分屏回调。
     split_close: Option<SplitToggleHandler>,
+    /// Swarm 协作消息板状态。
+    swarm_ui: swarm_pane::SwarmUiState,
+    /// 独立 Side Chat 浮窗状态。
+    side_chat_ui: side_chat::SideChatUiState,
     /// 对话流里刚选中的消息文本，等待用户点「引用到输入框」。
     pending_quote_selection: Option<PendingQuoteSelection>,
     /// 消息块左键按下时记录的位置与角色，供对话流容器确认起点。
@@ -1465,6 +1480,15 @@ impl WorkbenchView {
             this.apply_mcp_servers();
             cx.notify();
         });
+        let header_tools_hidden = settings.header_tools_hidden.clone();
+        let header_tools_subscription = cx.observe(&app_state, |this, state, cx| {
+            let next = &state.read(cx).workbench().header_tools_hidden;
+            if *next == this.header_tools_hidden {
+                return;
+            }
+            this.header_tools_hidden = next.clone();
+            cx.notify();
+        });
         let context_panel = ContextPanel::new(window, cx);
         let harness_page = cx.new(|cx| AgentsPage::new(app_state.clone(), window, cx));
         let workspace_hover = cx.new(|_| WorkspaceHoverCard::default());
@@ -1529,6 +1553,8 @@ impl WorkbenchView {
             _agents_subscription: agents_subscription,
             mcp_servers,
             _mcp_servers_subscription: mcp_servers_subscription,
+            header_tools_hidden,
+            _header_tools_subscription: header_tools_subscription,
             delegations: HashMap::new(),
             delegation_by_child: HashMap::new(),
             child_sessions: HashMap::new(),
@@ -1621,6 +1647,8 @@ impl WorkbenchView {
             split_open: false,
             split_toggle: None,
             split_close: None,
+            swarm_ui: swarm_pane::SwarmUiState::new(window, cx),
+            side_chat_ui: side_chat::SideChatUiState::new(window, cx),
             pending_quote_selection: None,
             selection_press: None,
             selection_drag: None,
@@ -2221,6 +2249,10 @@ impl WorkbenchView {
         self.persist(cx);
         // 每个会话各自的历史与流式状态：切过去时按需从库里恢复。
         self.load_active_history(cx);
+        self.request_swarm_load(session_id);
+        if self.side_chat_ui.open {
+            self.ensure_side_chat_loaded(session_id);
+        }
         cx.notify();
     }
 
@@ -3664,6 +3696,42 @@ impl WorkbenchView {
                         self.context_panel.pending_worktree_session = None;
                     }
                     self.apply_workspace_error(&action, &message);
+                }
+                EngineEvent::SwarmSnapshot {
+                    session_id,
+                    snapshot,
+                } => {
+                    if let Some(snap) = snapshot {
+                        self.swarm_ui.snapshots.insert(session_id, snap);
+                    } else {
+                        self.swarm_ui.snapshots.remove(&session_id);
+                    }
+                }
+                EngineEvent::SideChatLoaded {
+                    session_id,
+                    side_chat,
+                    queue,
+                } => {
+                    if let Some(agent) = side_chat.answer_agent {
+                        self.side_chat_ui
+                            .answer_agents
+                            .insert(session_id.clone(), agent);
+                    }
+                    self.side_chat_ui
+                        .entries
+                        .insert(session_id.clone(), side_chat.entries);
+                    self.side_chat_ui.queues.insert(session_id, queue);
+                }
+                EngineEvent::SideChatEntryUpdated { session_id, entry } => {
+                    let list = self.side_chat_ui.entries.entry(session_id).or_default();
+                    if let Some(existing) = list.iter_mut().find(|item| item.id == entry.id) {
+                        *existing = entry;
+                    } else {
+                        list.push(entry);
+                    }
+                }
+                EngineEvent::SideChatQueueChanged { session_id, queue } => {
+                    self.side_chat_ui.queues.insert(session_id, queue);
                 }
             }
         }
@@ -6247,6 +6315,7 @@ impl WorkbenchView {
         match event.drag(cx) {
             WorkbenchDrag::Terminal => self.apply_terminal_drag(event, window, cx),
             WorkbenchDrag::Panel => self.apply_panel_drag(event, cx),
+            WorkbenchDrag::SideChat => self.apply_side_chat_drag(event, window, cx),
         }
     }
 
@@ -7356,83 +7425,306 @@ impl WorkbenchView {
                 .child(div().text_size(px(typography.caption_size)).child(branch))
                 .into_any_element()
         });
-        let new_session = {
+        // 对齐 Kettu `header-tools.tsx` + `.kp-bar-tools` / `.kp-tool`：
+        // 无分隔线；按设置显隐「Swarm（条件）」「看板」「文件」「侧聊」，分屏时显示「关闭窗格」，
+        // 右栏收起时显示「显示侧边面板」（右栏展开后该开关移至右栏顶行最右）。
+        // 28×28px、r=8px、16px 图标、gap=2px，共享一张 GlideHighlight 圆角底块平滑滑行。
+        let panel_open = self.context_panel_open();
+        let active_tab = self.context_panel.tab;
+        let show_swarm = !self
+            .header_tools_hidden
+            .contains(&melody_core::WorkbenchHeaderTool::Swarm)
+            && self.active_swarm_snapshot().is_some();
+        let show_board = !self
+            .header_tools_hidden
+            .contains(&melody_core::WorkbenchHeaderTool::Board);
+        let show_files = !self
+            .header_tools_hidden
+            .contains(&melody_core::WorkbenchHeaderTool::Files);
+        let show_side_chat = !self
+            .header_tools_hidden
+            .contains(&melody_core::WorkbenchHeaderTool::SideChat);
+        let swarm_dot = self.active_swarm_snapshot().and_then(|snap| {
+            if snap
+                .posts
+                .iter()
+                .any(|p| p.kind == melody_core::swarm::SwarmPostKind::Stall)
+            {
+                Some(if is_dark {
+                    rgb(0xfbbf24).into()
+                } else {
+                    rgb(0xd97706).into()
+                })
+            } else if snap.status == melody_core::swarm::SwarmStatus::Active {
+                Some(cx.theme().primary)
+            } else {
+                None
+            }
+        });
+        let side_chat_dot = self
+            .active_session
+            .as_deref()
+            .filter(|sid| self.side_chat_ui.is_answering(sid))
+            .map(|_| cx.theme().primary);
+        let split_toggle = self.split_toggle.clone();
+        let split_close = self.split_close.clone();
+        let compact = self.compact;
+
+        type ToolClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+        type HeaderToolItem = (
+            &'static str,
+            IconName,
+            SharedString,
+            bool,
+            Option<Hsla>,
+            ToolClick,
+        );
+        let mut header_tools: Vec<HeaderToolItem> = Vec::with_capacity(6);
+        if show_swarm {
             let weak = weak.clone();
-            probe(
-                Button::new("wb-header-new-session")
-                    .ghost()
-                    .small()
-                    .disabled(self.active_workspace.is_none())
-                    .tooltip("新建会话")
-                    .icon(Icon::new(gpui_kit::assets::IconName::Plus).size(px(16.)))
-                    .on_click(move |_, _, cx| {
-                        let _ =
-                            weak.update(cx, |view, cx| view.new_session_in_active_workspace(cx));
-                    }),
-                "wb-header-new-session",
-            )
-        };
-        let terminal = {
+            header_tools.push((
+                "wb-header-swarm",
+                IconName::Network,
+                "Swarm 协作".into(),
+                panel_open && active_tab == ContextTab::Swarm,
+                swarm_dot,
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_context_tab(ContextTab::Swarm, cx)
+                    });
+                }),
+            ));
+        }
+        if show_board {
             let weak = weak.clone();
-            probe(
-                Button::new("wb-header-terminal")
-                    .ghost()
-                    .small()
-                    .tooltip("终端 ⌘J")
-                    .icon(Icon::new(gpui_kit::assets::IconName::Terminal).size_4())
-                    .on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |view, cx| view.toggle_terminal(window, cx));
-                    }),
-                "wb-header-terminal",
-            )
-        };
-        let context_toggle = {
+            header_tools.push((
+                "wb-header-board",
+                IconName::LayoutDashboard,
+                "看板".into(),
+                panel_open && active_tab == ContextTab::Board,
+                None,
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_context_tab(ContextTab::Board, cx)
+                    });
+                }),
+            ));
+        }
+        if show_files {
             let weak = weak.clone();
-            probe(
-                Button::new("wb-header-context-panel")
-                    .ghost()
-                    .small()
-                    .tooltip("上下文面板 ⌘⌥B")
-                    .icon(Icon::new(gpui_kit::assets::IconName::PanelRight).size_4())
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| view.toggle_context_panel(cx));
-                    }),
+            header_tools.push((
+                "wb-header-files",
+                IconName::Folder,
+                "文件".into(),
+                panel_open && active_tab == ContextTab::Files,
+                None,
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_context_tab(ContextTab::Files, cx)
+                    });
+                }),
+            ));
+        }
+        if show_side_chat {
+            let weak = weak.clone();
+            header_tools.push((
+                "wb-header-side-chat",
+                IconName::MessageCircle,
+                "侧聊".into(),
+                self.side_chat_ui.open,
+                side_chat_dot,
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| view.toggle_side_chat(cx));
+                }),
+            ));
+        }
+        if self.compact || self.split_open {
+            header_tools.push((
+                "wb-header-split-close",
+                IconName::X,
+                "关闭窗格".into(),
+                false,
+                None,
+                Rc::new(move |_, window, cx| {
+                    if compact {
+                        if let Some(handler) = split_close.clone() {
+                            handler(window, cx);
+                        }
+                    } else if let Some(handler) = split_toggle.clone() {
+                        handler(window, cx);
+                    }
+                }),
+            ));
+        }
+        if !panel_open {
+            let weak = weak.clone();
+            let hint = crate::shortcuts::shortcut_hint("toggle-workbench-context-panel");
+            let tooltip: SharedString = if hint.is_empty() {
+                "显示侧边面板".into()
+            } else {
+                format!("显示侧边面板 {hint}").into()
+            };
+            header_tools.push((
                 "wb-header-context-panel",
-            )
+                IconName::PanelRight,
+                tooltip,
+                false,
+                None,
+                Rc::new(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| view.toggle_context_panel(cx));
+                }),
+            ));
+        }
+
+        struct HeaderToolsGlideState {
+            hovered: Option<usize>,
+            over: bool,
+            glide: crate::motion::GlideTransition,
+        }
+        impl HeaderToolsGlideState {
+            fn new() -> Self {
+                Self {
+                    hovered: None,
+                    over: false,
+                    glide: crate::motion::GlideTransition::with_easing(
+                        crate::motion::GlideRect::new(0.0, 0.0, 28.0, 28.0),
+                        crate::motion::DURATION_FAST,
+                        crate::motion::ease_picker_glide,
+                    ),
+                }
+            }
+        }
+        let glide_key = if self.compact {
+            "wb-header-tools-glide-compact"
+        } else {
+            "wb-header-tools-glide-main"
         };
-        let refresh = {
-            let weak = weak.clone();
-            probe(
-                Button::new("wb-refresh")
-                    .ghost()
-                    .small()
-                    .tooltip("刷新")
-                    .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw).size_4())
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            view.reload(cx);
-                            cx.notify();
+        let glide_state = window.use_keyed_state(ElementId::Name(glide_key.into()), cx, |_, _| {
+            HeaderToolsGlideState::new()
+        });
+        const TOOL_SIZE: f32 = 28.0;
+        const TOOL_GAP: f32 = 2.0;
+        let tool_x = |idx: usize| -> f32 { idx as f32 * (TOOL_SIZE + TOOL_GAP) };
+        let now_tools = Instant::now();
+        let motion_on = crate::motion::motion_enabled(cx);
+        let (glide_rect, glide_opacity, glide_running, hovered_idx) =
+            glide_state.update(cx, |state, _| {
+                let target = state
+                    .hovered
+                    .filter(|idx| state.over && *idx < header_tools.len());
+                if let Some(idx) = target {
+                    let rect =
+                        crate::motion::GlideRect::new(tool_x(idx), 0.0, TOOL_SIZE, TOOL_SIZE);
+                    state.glide.retarget(rect, true, now_tools, !motion_on);
+                } else {
+                    let idle = state.glide.rect_at(now_tools);
+                    state.glide.retarget(idle, false, now_tools, !motion_on);
+                }
+                (
+                    state.glide.rect_at(now_tools),
+                    state.glide.opacity_at(now_tools),
+                    state.glide.is_running(now_tools),
+                    target,
+                )
+            });
+        if glide_running {
+            window.request_animation_frame();
+        }
+        let hover_fill = if is_dark {
+            gpui::white().alpha(0.06)
+        } else {
+            gpui::black().alpha(0.04)
+        };
+        let selected_fill = if is_dark {
+            gpui::white().alpha(0.08)
+        } else {
+            gpui::black().alpha(0.055)
+        };
+        let pane_muted_fg = foreground.alpha(0.52);
+
+        let host_leave = glide_state.clone();
+        let mut bar_tools = h_flex()
+            .id(if self.compact {
+                "wb-header-tools-compact"
+            } else {
+                "wb-header-tools-main"
+            })
+            .relative()
+            .flex_shrink_0()
+            .h(px(TOOL_SIZE))
+            .items_center()
+            .gap(px(TOOL_GAP))
+            .on_hover(move |over, _, cx| {
+                host_leave.update(cx, |state, cx| {
+                    if state.over != *over {
+                        state.over = *over;
+                        if !*over {
+                            state.hovered = None;
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+        if glide_opacity > 0.004 {
+            bar_tools = bar_tools.child(
+                div()
+                    .absolute()
+                    .left(px(glide_rect.x))
+                    .top(px(0.))
+                    .size(px(TOOL_SIZE))
+                    .rounded(px(8.))
+                    .bg(hover_fill)
+                    .opacity(glide_opacity),
+            );
+        }
+        for (idx, (id, icon, tooltip, pressed, dot_color, on_click)) in
+            header_tools.into_iter().enumerate()
+        {
+            let row_glide = glide_state.clone();
+            let fg = if pressed || hovered_idx == Some(idx) {
+                foreground
+            } else {
+                pane_muted_fg
+            };
+            let btn = div()
+                .id(id)
+                .relative()
+                .flex_shrink_0()
+                .size(px(TOOL_SIZE))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(fg)
+                .when(pressed, |el| el.bg(selected_fill))
+                .cursor_pointer()
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        row_glide.update(cx, |state, cx| {
+                            if state.hovered != Some(idx) || !state.over {
+                                state.over = true;
+                                state.hovered = Some(idx);
+                                cx.notify();
+                            }
                         });
-                    }),
-                "wb-refresh",
-            )
-        };
-        let harness = {
-            let weak = weak.clone();
-            probe(
-                Button::new("wb-harness-toggle")
-                    .ghost()
-                    .small()
-                    .selected(self.harness_open)
-                    .tooltip("Harness 管理")
-                    .icon(Icon::new(gpui_kit::assets::IconName::Wrench).size_4())
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| view.toggle_harness_panel(cx));
-                    }),
-                "wb-harness-toggle",
-            )
-        };
-        let split_control = self.render_split_control();
+                    }
+                })
+                .on_click(move |ev, window, cx| on_click(ev, window, cx))
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .child(Icon::new(icon).with_size(px(16.)))
+                .when_some(dot_color, |el, dot| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(5.))
+                            .right(px(5.))
+                            .size(px(6.))
+                            .rounded(px(999.))
+                            .bg(dot),
+                    )
+                });
+            bar_tools = bar_tools.child(probe(btn, id));
+        }
         let session_menu = {
             let now = Instant::now();
             let reduce_motion = self.app_state.read(cx).reduce_motion();
@@ -7876,6 +8168,37 @@ impl WorkbenchView {
                         "wb-header-handoff",
                     ));
                 }
+                list = list.child(divider());
+                list = list.child(menu_row(
+                    "wb-hdr-menu-refresh".into(),
+                    IconName::RefreshCw,
+                    "刷新".into(),
+                    None,
+                    true,
+                    false,
+                    weak.clone(),
+                    Box::new(|view, _, cx| {
+                        view.reload(cx);
+                        cx.notify();
+                    }),
+                ));
+                list = list.child(menu_row(
+                    "wb-hdr-menu-harness".into(),
+                    IconName::Wrench,
+                    if self.harness_open {
+                        "关闭 Harness 管理"
+                    } else {
+                        "Harness 管理"
+                    }
+                    .into(),
+                    None,
+                    true,
+                    false,
+                    weak.clone(),
+                    Box::new(|view, _, cx| {
+                        view.toggle_harness_panel(cx);
+                    }),
+                ));
                 if let Some(sid) = session_id.clone() {
                     let sid_archive = sid.clone();
                     let sid_delete = sid;
@@ -8030,60 +8353,8 @@ impl WorkbenchView {
                         .bg(border.alpha(0.75)),
                 )
             })
-            .child(new_session)
-            .child(refresh)
-            .child(harness)
-            .child(context_toggle)
-            .child(split_control)
-            .child(terminal)
+            .child(bar_tools)
             .into_any_element()
-    }
-
-    /// 顶栏分屏控制：主窗格是分屏开关，紧凑窗格是关闭分屏。
-    ///
-    /// 回调直接以 `&mut App` 调用，不再包一层 `weak.update`：壳层的处理器会
-    /// 更新同一个 `WorkbenchView`（同步分屏选中态 / 释放次窗格），嵌套租借会 panic。
-    fn render_split_control(&self) -> AnyElement {
-        if self.compact {
-            let close = self.split_close.clone();
-            return probe(
-                Button::new("wb-header-split-close")
-                    .ghost()
-                    .small()
-                    .tooltip("关闭分屏")
-                    .icon(Icon::new(IconName::X).size_4())
-                    .on_click(move |_, window, cx| {
-                        if let Some(handler) = close.clone() {
-                            handler(window, cx);
-                        }
-                    }),
-                "wb-header-split-close",
-            )
-            .into_any_element();
-        }
-        let open = self.split_open;
-        let toggle = self.split_toggle.clone();
-        let hint = crate::shortcuts::shortcut_hint("toggle-workbench-split");
-        let tooltip = if open {
-            format!("关闭分屏 {hint}")
-        } else {
-            format!("分屏 {hint}")
-        };
-        probe(
-            Button::new("wb-header-split")
-                .ghost()
-                .small()
-                .selected(open)
-                .tooltip(tooltip)
-                .icon(Icon::new(IconName::Split).size_4())
-                .on_click(move |_, window, cx| {
-                    if let Some(handler) = toggle.clone() {
-                        handler(window, cx);
-                    }
-                }),
-            "wb-header-split",
-        )
-        .into_any_element()
     }
 
     /// 顶栏 Harness 按钮：展开 / 收起右侧管理面板，并持久化。
@@ -8845,6 +9116,7 @@ impl WorkbenchView {
         // 只按内容测量，长对话会把整行顶出视口。
         let mut row = h_flex()
             .id("wb-main-row")
+            .relative()
             .size_full()
             .min_h_0()
             .items_stretch()
@@ -15532,6 +15804,7 @@ impl Render for WorkbenchView {
         if !cx.has_active_drag() {
             self.terminal_drag_origin = None;
             self.context_panel_drag_origin = None;
+            self.side_chat_ui.drag_origin = None;
         }
         self.drain_link_clicks();
 
@@ -15560,11 +15833,18 @@ impl Render for WorkbenchView {
             .when_some(header, |this, header| this.child(header))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(body),
+                    .child(body)
+                    .when(self.side_chat_ui.open, |this| {
+                        this.child(self.render_side_chat_window(&weak, cx))
+                    })
+                    .when(self.side_chat_ui.history_menu_open, |this| {
+                        this.child(self.render_side_chat_history_menu(&weak, cx))
+                    }),
             )
             .when_some(drawer, |this, drawer| this.child(drawer))
             .when_some(undo_banner, |this, banner| this.child(banner))
@@ -16108,20 +16388,24 @@ mod layout_tests {
         let chat_box = cx.debug_bounds("wb-chat").expect("wb-chat");
         let transcript = cx.debug_bounds("wb-transcript").expect("wb-transcript");
         for selector in [
-            "wb-header-new-session",
-            "wb-refresh",
-            "wb-harness-toggle",
+            "wb-header-board",
+            "wb-header-files",
+            "wb-header-side-chat",
             "wb-header-context-panel",
-            "wb-header-split",
-            "wb-header-terminal",
             "wb-header-session-menu",
         ] {
             assert!(
                 cx.debug_bounds(selector).is_some(),
-                "紧凑顶栏应保留可见按钮 {selector}"
+                "默认顶栏应保留 Kettu 对齐按钮 {selector}"
             );
         }
         for selector in [
+            "wb-header-new-session",
+            "wb-refresh",
+            "wb-harness-toggle",
+            "wb-header-split",
+            "wb-header-split-close",
+            "wb-header-terminal",
             "wb-header-delegate-slot",
             "wb-header-handoff",
             "wb-header-native-fork",
@@ -16130,7 +16414,7 @@ mod layout_tests {
         ] {
             assert!(
                 cx.debug_bounds(selector).is_none(),
-                "次要会话动作 {selector} 应收进「会话操作」菜单"
+                "多余或条件未满足的顶栏按钮 {selector} 不应默认出现在顶栏"
             );
         }
         open_session_menu(cx);
@@ -18211,41 +18495,250 @@ mod layout_tests {
         );
     }
 
-    /// 顶栏重新提供 Harness 开关与刷新按钮：移除侧栏工具条后仍能从顶栏打开面板。
+    /// 顶栏对齐 Kettu：移除多余按钮后，看板 / 文件可开关右侧面板分页，设置可实时控制显隐。
     #[gpui_kit::test]
-    fn header_exposes_harness_toggle_and_refresh(cx: &mut TestAppContext) {
+    fn header_tools_match_kettu_and_respect_settings(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().expect("临时目录");
         let app_state = cx.update(|cx| {
             cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
         });
-        let (view, cx) =
-            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        let (view, cx) = cx
+            .add_window_view(|window, cx| WorkbenchView::new(app_state.clone(), None, window, cx));
         cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
         cx.run_until_parked();
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
 
+        // 默认无多余按钮，仅显示 看板 / 文件 / 显示侧边面板。
+        for removed in [
+            "wb-header-new-session",
+            "wb-refresh",
+            "wb-harness-toggle",
+            "wb-header-split",
+            "wb-header-split-close",
+            "wb-header-terminal",
+        ] {
+            assert!(
+                cx.debug_bounds(removed).is_none(),
+                "多余顶栏按钮 {removed} 应已移除"
+            );
+        }
+        let board = cx
+            .debug_bounds("wb-header-board")
+            .expect("顶栏应显示看板按钮");
         assert!(
-            cx.debug_bounds("wb-refresh").is_some(),
-            "顶栏应有手动刷新按钮"
+            cx.debug_bounds("wb-header-files").is_some(),
+            "顶栏应显示文件按钮"
         );
-        let harness = cx
-            .debug_bounds("wb-harness-toggle")
-            .expect("顶栏应有 Harness 开关");
-        cx.simulate_click(harness.center(), Modifiers::default());
+        assert!(
+            cx.debug_bounds("wb-header-context-panel").is_some(),
+            "右栏收起时应显示侧边面板按钮"
+        );
+
+        // 点击看板展开右栏到 Board，并隐藏顶栏侧边面板开关。
+        cx.simulate_click(board.center(), Modifiers::default());
         cx.run_until_parked();
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
         assert!(
-            view.read_with(cx, |view, _| view.harness_open),
-            "点击顶栏 Harness 开关应打开面板"
+            view.read_with(cx, |view, _| view.context_panel_open()
+                && view.context_panel.tab == ContextTab::Board),
+            "点击看板应展开右栏并切到看板分页"
         );
         assert!(
-            cx.debug_bounds("wb-harness-panel").is_some(),
-            "点击顶栏 Harness 开关后应渲染面板"
+            cx.debug_bounds("wb-header-context-panel").is_none(),
+            "右栏展开后顶栏侧边面板开关应隐藏"
+        );
+
+        // 点击文件切换到 Files。
+        let files = cx
+            .debug_bounds("wb-header-files")
+            .expect("顶栏应显示文件按钮");
+        cx.simulate_click(files.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.context_panel_open()
+                && view.context_panel.tab == ContextTab::Files),
+            "点击文件应切到文件分页"
+        );
+
+        // 再次点击文件收起右栏，顶栏侧边面板开关恢复。
+        let files = cx
+            .debug_bounds("wb-header-files")
+            .expect("顶栏应显示文件按钮");
+        cx.simulate_click(files.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| !view.context_panel_open()),
+            "再次点击当前激活按钮应收起右栏"
+        );
+        assert!(
+            cx.debug_bounds("wb-header-context-panel").is_some(),
+            "右栏收起后应恢复侧边面板按钮"
+        );
+
+        // 在设置中关闭「看板」后，顶栏实时隐藏该按钮。
+        cx.update(|_, cx| {
+            app_state.update(cx, |state, cx| {
+                let mut next = state.workbench().clone();
+                next.set_header_tool_visible(melody_core::WorkbenchHeaderTool::Board, false);
+                state.set_workbench(next, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-header-board").is_none(),
+            "设置关闭看板后顶栏应隐藏看板按钮"
+        );
+        assert!(
+            cx.debug_bounds("wb-header-files").is_some(),
+            "未关闭的文件按钮仍应显示"
+        );
+
+        // 点击侧聊按钮打开右下角独立 Side Chat 浮窗。
+        let side_chat_btn = cx
+            .debug_bounds("wb-header-side-chat")
+            .expect("顶栏应显示侧聊按钮");
+        cx.simulate_click(side_chat_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-side-chat-window").is_some(),
+            "点击侧聊按钮应打开右下角浮窗"
+        );
+        // 没有 Swarm 快照时顶栏不显示 Swarm 按钮。
+        assert!(
+            cx.debug_bounds("wb-header-swarm").is_none(),
+            "无 Swarm 快照时不应显示 Swarm 按钮"
+        );
+        // 注入真实工作区、会话与快照后顶栏条件显示 Swarm，点击可展开到协作分页。
+        view.update(cx, |view, cx| {
+            let ws = agents_db::Workspace::new("swarm-ws", dir.path().to_string_lossy());
+            let session = agents_db::Session::new(ws.id.clone(), "claude-code", "协作测试");
+            let sid = session.id.clone();
+            view.nodes = vec![WorkspaceNode {
+                workspace: ws.clone(),
+                sessions: vec![session],
+            }];
+            view.active_workspace = Some(ws.id);
+            view.active_session = Some(sid.clone());
+            view.swarm_ui.snapshots.insert(
+                sid.clone(),
+                melody_core::swarm::SwarmSnapshot {
+                    swarm_id: sid,
+                    title: "协作测试".to_string(),
+                    status: melody_core::swarm::SwarmStatus::Active,
+                    created_at: None,
+                    source: melody_core::swarm::SwarmSource::Local,
+                    members: vec![melody_core::swarm::SwarmMember {
+                        name: "worker-1".to_string(),
+                        conversation_id: "c1".to_string(),
+                        session_id: None,
+                        role: melody_core::swarm::SwarmMemberRole::Worker,
+                        state: melody_core::swarm::SwarmMemberState::Working,
+                        quota_paused: false,
+                        model: None,
+                        workspace_mode: melody_core::swarm::SwarmWorkspaceMode::Inherit,
+                        channels: vec!["general".to_string()],
+                        last_read_seq: 0,
+                        last_post_seq: 1,
+                        summary: None,
+                    }],
+                    posts: vec![melody_core::swarm::SwarmPost {
+                        seq: 1,
+                        agent: "worker-1".to_string(),
+                        text: "hello **world** #1 @worker-1".to_string(),
+                        time: "01:00".to_string(),
+                        kind: melody_core::swarm::SwarmPostKind::Normal,
+                        channel: "general".to_string(),
+                        mentions: vec!["worker-1".to_string()],
+                        refs: vec![1],
+                    }],
+                    channels: vec!["general".to_string()],
+                    overview: melody_core::swarm::SwarmOverview::default(),
+                },
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let swarm_btn = cx
+            .debug_bounds("wb-header-swarm")
+            .expect("存在 Swarm 快照时顶栏应显示 Swarm 按钮");
+        cx.simulate_click(swarm_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            view.read_with(cx, |view, _| view.context_panel_open()
+                && view.context_panel.tab == ContextTab::Swarm),
+            "点击 Swarm 按钮应展开协作分页"
+        );
+        assert!(
+            cx.debug_bounds("wb-swarm-pane").is_some(),
+            "协作分页应渲染 Swarm 消息板"
+        );
+        // 已有侧聊历史时，点击顶栏侧聊按钮应弹出历史菜单。
+        view.update(cx, |view, cx| {
+            if let Some(sid) = view.active_session.clone() {
+                view.side_chat_ui.open = false;
+                view.side_chat_ui.entries.insert(
+                    sid.clone(),
+                    vec![melody_core::side_chat::SideChatEntry {
+                        id: "sc-h1".to_string(),
+                        session_id: sid,
+                        question: "历史侧聊问题".to_string(),
+                        quote: None,
+                        agent_id: "claude-code".to_string(),
+                        model: None,
+                        answered_model: None,
+                        effort: None,
+                        route: melody_core::side_chat::SideChatRoute::Hidden,
+                        status: melody_core::side_chat::SideChatStatus::Answered,
+                        answer: "已回答".to_string(),
+                        steps: Vec::new(),
+                        steers: Vec::new(),
+                        saw: None,
+                        error: None,
+                        asked_at: 1,
+                        answered_at: Some(2),
+                    }],
+                );
+                cx.notify();
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let side_chat_btn = cx
+            .debug_bounds("wb-header-side-chat")
+            .expect("顶栏应显示侧聊按钮");
+        cx.simulate_click(side_chat_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("wb-side-chat-menu").is_some(),
+            "已有侧聊历史时点击侧聊按钮应弹出历史菜单"
         );
     }
 
@@ -24119,7 +24612,7 @@ mod layout_tests {
     }
 
     #[gpui_kit::test]
-    fn primary_header_exposes_split_toggle_and_invokes_handler(cx: &mut TestAppContext) {
+    fn primary_header_shows_close_pane_only_when_split_open(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().expect("临时目录");
         let app_state = cx.update(|cx| {
@@ -24139,19 +24632,32 @@ mod layout_tests {
         });
         assert!(
             cx.debug_bounds("wb-header-split-close").is_none(),
-            "主窗格不应出现关闭分屏按钮"
+            "单窗格不应出现关闭窗格按钮"
         );
-        let toggle = cx
-            .debug_bounds("wb-header-split")
-            .expect("主窗格顶栏应有分屏开关");
-        cx.simulate_click(toggle.center(), Modifiers::default());
-        assert!(clicked.get(), "点击分屏开关应触发壳层回调");
+        assert!(
+            cx.debug_bounds("wb-header-split").is_none(),
+            "顶栏不应再出现独立分屏按钮"
+        );
+
+        view.update(cx, |view, cx| {
+            view.set_split_open(true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let close = cx
+            .debug_bounds("wb-header-split-close")
+            .expect("分屏打开后顶栏应出现关闭窗格按钮");
+        cx.simulate_click(close.center(), Modifiers::default());
+        assert!(clicked.get(), "点击关闭窗格应触发壳层回调");
     }
 
     /// 回归：壳层处理器会更新同一个 `WorkbenchView`（同步分屏选中态）。
     /// 按钮的 `on_click` 不能再包一层 `weak.update`，否则嵌套租借会 panic。
     #[gpui_kit::test]
-    fn primary_split_toggle_handler_can_update_the_same_view(cx: &mut TestAppContext) {
+    fn primary_split_close_handler_can_update_the_same_view(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().expect("临时目录");
         let app_state = cx.update(|cx| {
@@ -24162,9 +24668,10 @@ mod layout_tests {
         cx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
         let target = view.clone();
         view.update(cx, |view, _| {
+            view.set_split_open(true);
             view.set_split_toggle(Rc::new(move |_window, cx| {
                 target.update(cx, |view, cx| {
-                    view.set_split_open(true);
+                    view.set_split_open(false);
                     cx.notify();
                 });
             }));
@@ -24173,13 +24680,13 @@ mod layout_tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        let toggle = cx
-            .debug_bounds("wb-header-split")
-            .expect("主窗格顶栏应有分屏开关");
-        cx.simulate_click(toggle.center(), Modifiers::default());
+        let close = cx
+            .debug_bounds("wb-header-split-close")
+            .expect("分屏打开后顶栏应出现关闭窗格按钮");
+        cx.simulate_click(close.center(), Modifiers::default());
         assert!(
-            view.read_with(cx, |view, _| view.split_open),
-            "分屏开关回调应能更新同一个 WorkbenchView"
+            view.read_with(cx, |view, _| !view.split_open),
+            "关闭窗格回调应能更新同一个 WorkbenchView"
         );
     }
 

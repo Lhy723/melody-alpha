@@ -10,14 +10,15 @@ publish.workspace = true
 agents-acp = { workspace = true }
 agents-db = { workspace = true }
 agents-git = { workspace = true }
+melody-core = { path = "../melody-core" }
 melody-mcp-bridge = { path = "../melody-mcp-bridge" }
+notify = "8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-melody-core = { path = "../melody-core" }
 tempfile = "3"
 
 [lints]

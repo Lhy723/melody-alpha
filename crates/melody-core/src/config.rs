@@ -366,6 +366,35 @@ impl Default for TraySettings {
     }
 }
 
+/// 工作台顶栏右侧可开关的快捷按钮（对齐 Kettu `header-tools.tsx` 与 `toolbarHidden` 模式）。
+///
+/// 「关闭窗格」和「显示侧边面板」属于状态联动按钮：分屏时才出现关闭窗格，
+/// 右栏收起时才出现显示侧边面板（展开后移到右栏顶行最右侧），不在此枚举中隐藏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkbenchHeaderTool {
+    /// Swarm 多代理协作消息板按钮（会话存在 Swarm / 委派时条件显示）。
+    Swarm,
+    /// 看板快捷按钮（打开 / 切到右栏「看板」分页）。
+    Board,
+    /// 文件快捷按钮（打开 / 切到右栏「文件」分页）。
+    Files,
+    /// 侧聊快捷按钮（打开 / 切换独立 Side Chat 浮窗与历史菜单）。
+    SideChat,
+}
+
+impl WorkbenchHeaderTool {
+    /// 全部可开关的顶栏按钮（按顶栏展示顺序排列）。
+    pub const ALL: [Self; 4] = [Self::Swarm, Self::Board, Self::Files, Self::SideChat];
+}
+
+/// 默认隐藏的顶栏右侧按钮：空列表（全部按 Kettu 规则默认开启，其中 Swarm 按会话条件展示）。
+pub const DEFAULT_HEADER_TOOLS_HIDDEN: [WorkbenchHeaderTool; 0] = [];
+
+fn default_header_tools_hidden() -> Vec<WorkbenchHeaderTool> {
+    Vec::new()
+}
+
 /// 原生工作台的窗口形态设置（M1a）。
 ///
 /// 工作区 / 会话实体本身只存 SQLite（`<config_root>/workbench/workbench.db`），
@@ -403,6 +432,9 @@ pub struct WorkbenchSettings {
     /// 分屏主窗格占比，约束在
     /// [`WORKBENCH_SPLIT_RATIO_MIN`]..=[`WORKBENCH_SPLIT_RATIO_MAX`]。
     pub split_ratio: f32,
+    /// 工作台顶栏右侧已隐藏的可选按钮列表（缺省为空，显示看板与文件）。
+    #[serde(default = "default_header_tools_hidden")]
+    pub header_tools_hidden: Vec<WorkbenchHeaderTool>,
 }
 
 /// 终端抽屉高度下限。
@@ -449,6 +481,7 @@ impl Default for WorkbenchSettings {
             composer_effort: None,
             split_open: false,
             split_ratio: WORKBENCH_SPLIT_RATIO_DEFAULT,
+            header_tools_hidden: default_header_tools_hidden(),
         }
     }
 }
@@ -469,6 +502,39 @@ impl WorkbenchSettings {
             WORKBENCH_CONTEXT_WIDTH_DEFAULT,
         );
         self.split_ratio = clamp_split_ratio(self.split_ratio);
+        let mut deduped = Vec::with_capacity(self.header_tools_hidden.len());
+        for tool in self.header_tools_hidden.drain(..) {
+            if !deduped.contains(&tool) {
+                deduped.push(tool);
+            }
+        }
+        self.header_tools_hidden = deduped;
+    }
+
+    /// 顶栏右侧某个可选按钮当前是否显示。
+    pub fn header_tool_visible(&self, tool: WorkbenchHeaderTool) -> bool {
+        !self.header_tools_hidden.contains(&tool)
+    }
+
+    /// 设置顶栏右侧某个可选按钮的显隐状态。
+    pub fn set_header_tool_visible(&mut self, tool: WorkbenchHeaderTool, visible: bool) {
+        if visible {
+            self.header_tools_hidden.retain(|item| *item != tool);
+        } else if !self.header_tools_hidden.contains(&tool) {
+            self.header_tools_hidden.push(tool);
+        }
+    }
+
+    /// 重置顶栏右侧按钮显隐到默认集合（与 Kettu 一致）。
+    pub fn reset_header_tools(&mut self) {
+        self.header_tools_hidden = default_header_tools_hidden();
+    }
+
+    /// 当前顶栏右侧按钮显隐是否与默认集合一致（忽略顺序）。
+    pub fn header_tools_is_default(&self) -> bool {
+        WorkbenchHeaderTool::ALL.iter().all(|tool| {
+            self.header_tool_visible(*tool) == !DEFAULT_HEADER_TOOLS_HIDDEN.contains(tool)
+        })
     }
 
     /// 分屏开关与主窗格占比（已钳制）。
@@ -3439,6 +3505,48 @@ mod tests {
         assert!(!loaded.sidebar_nav.bot_groups[0].collapsed);
         assert_eq!(loaded.sidebar_nav.bot_group_of("Bot 2"), Some(id.as_str()));
         assert!(loaded.sidebar_nav.bot_group_of("Bot 1").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn workbench_header_tools_default_toggle_sanitize_and_roundtrip() -> TestResult {
+        let mut settings = WorkbenchSettings::default();
+        assert!(settings.header_tools_is_default());
+        assert!(settings.header_tool_visible(WorkbenchHeaderTool::Board));
+        assert!(settings.header_tool_visible(WorkbenchHeaderTool::Files));
+
+        settings.set_header_tool_visible(WorkbenchHeaderTool::Board, false);
+        settings.set_header_tool_visible(WorkbenchHeaderTool::Board, false);
+        assert!(!settings.header_tool_visible(WorkbenchHeaderTool::Board));
+        assert!(!settings.header_tools_is_default());
+
+        settings
+            .header_tools_hidden
+            .push(WorkbenchHeaderTool::Board);
+        settings.sanitize();
+        assert_eq!(
+            settings.header_tools_hidden,
+            vec![WorkbenchHeaderTool::Board]
+        );
+
+        let dir = TempDir::new()?;
+        let store = ConfigStore::new(dir.path());
+        let config = AppConfig {
+            workbench: settings,
+            ..AppConfig::default()
+        };
+        store.save(&config)?;
+        let loaded = store.read()?;
+        assert!(!loaded
+            .workbench
+            .header_tool_visible(WorkbenchHeaderTool::Board));
+        assert!(loaded
+            .workbench
+            .header_tool_visible(WorkbenchHeaderTool::Files));
+
+        let mut reset = loaded.workbench;
+        reset.reset_header_tools();
+        assert!(reset.header_tools_is_default());
         Ok(())
     }
 }

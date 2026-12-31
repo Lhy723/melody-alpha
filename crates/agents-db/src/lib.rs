@@ -78,7 +78,8 @@ pub use model::{
 };
 pub use repo::{
     AutomationRepo, AutomationRunRepo, CustomAgentRepo, DelegationRepo, McpServerRepo, MessageRepo,
-    RepoConnectionRepo, SessionRepo, SkillRepo, SyncConfigRepo, TagRepo, TodoRepo, TokenFilter,
+    RepoConnectionRepo, SessionRepo, SideChatEntryRow, SideChatRepo, SkillRepo, SwarmBoardRow,
+    SwarmMemberRow, SwarmPostRow, SwarmRepo, SyncConfigRepo, TagRepo, TodoRepo, TokenFilter,
     TokenUsageRepo, WorkspaceRepo,
 };
 pub use schema::{Migration, BUSINESS_TABLES, LATEST_VERSION, MIGRATIONS};
