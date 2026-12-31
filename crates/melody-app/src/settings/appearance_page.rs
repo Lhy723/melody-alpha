@@ -1308,7 +1308,11 @@ impl Render for AppearancePage {
                     ),
                     setting_row(
                         "减弱动态效果",
-                        "关闭页面切换与侧边栏伸缩的过渡动画，全部改为即时切换（无障碍 / 低功耗）",
+                        if self.app_state.read(cx).system_reduce_motion() {
+                            "系统已开启「减弱动态效果」，当前已自动生效；此开关仅保存应用内独立偏好"
+                        } else {
+                            "关闭页面切换与侧边栏伸缩的过渡动画，全部改为即时切换（自动跟随系统设置）"
+                        },
                         self.render_reduce_motion_switch(&appearance, cx),
                         cx,
                     ),

@@ -910,7 +910,7 @@ impl PluginHubView {
                                         palette,
                                     )),
                             )
-                            .child(status_badge(&status, palette))
+                            .child(status_badge(&status, palette, cx))
                             .child(
                                 div()
                                     .text_size(px(11.))

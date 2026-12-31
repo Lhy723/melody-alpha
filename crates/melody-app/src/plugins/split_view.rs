@@ -334,7 +334,7 @@ pub(crate) fn render_split(
             } else {
                 palette.border.alpha(0.55)
             })
-            .hover(move |style| style.bg(palette.primary.alpha(0.35)))
+            .hover(move |style| style.bg(palette.foreground.alpha(0.18)))
             .on_mouse_down(MouseButton::Left, move |event, window, _cx| {
                 if let Some(slot) = begin_drag.as_ref() {
                     let position = pointer_axis(event.position);

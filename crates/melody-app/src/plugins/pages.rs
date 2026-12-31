@@ -3059,7 +3059,7 @@ impl Render for PluginPageView {
                                 .text_color(palette.foreground)
                                 .child(name),
                         )
-                        .child(status_badge(&status, &palette))
+                        .child(status_badge(&status, &palette, cx))
                         .child(
                             div()
                                 .text_size(px(TextSize::Sm.value()))
@@ -3446,29 +3446,45 @@ impl Render for PluginSidebarView {
 // 运行态徽章（插件页面与插件中心共用）
 // ---------------------------------------------------------------------------
 
-pub(crate) fn status_badge(status: &PluginStatus, palette: &TokenPalette) -> AnyElement {
-    let color = match status {
-        PluginStatus::Disabled => palette.muted,
-        PluginStatus::Starting => palette.warning,
-        PluginStatus::Running => palette.success,
-        PluginStatus::Faulted { .. } => palette.danger,
+pub(crate) fn status_badge(status: &PluginStatus, palette: &TokenPalette, cx: &App) -> AnyElement {
+    let motion_enabled = crate::motion::motion_enabled(cx);
+    let (dot_color, text_color) = match status {
+        PluginStatus::Disabled => (palette.muted.alpha(0.65), palette.muted),
+        PluginStatus::Starting => (palette.warning, palette.warning),
+        PluginStatus::Running => (palette.success, palette.muted),
+        PluginStatus::Faulted { .. } => (palette.danger, palette.danger),
     };
-    div()
+    // 对齐 Kettu `plugin-state.css` `.k-plug-state`：6px 圆点 + 纯文字状态，不再画彩色边框胶囊。
+    let badge = h_flex()
         .id(SharedString::from(format!(
             "plugin-status-{}",
             status.key()
         )))
         .flex_shrink_0()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(999.))
-        .bg(color.alpha(0.12))
-        .border_1()
-        .border_color(color.alpha(0.35))
-        .text_size(px(11.))
-        .text_color(color)
-        .child(status.label())
-        .into_any_element()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .text_color(text_color)
+        .child(
+            div()
+                .size(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(dot_color),
+        )
+        .child(status.label());
+    if motion_enabled {
+        badge
+            .with_animation(
+                transition_id("plugin-status-fade", status.key(), 0),
+                Animation::new(crate::motion::DURATION_FAST)
+                    .with_easing(crate::motion::ease_standard),
+                |el, delta| el.opacity(0.45 + 0.55 * delta),
+            )
+            .into_any_element()
+    } else {
+        badge.into_any_element()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3975,14 +3991,30 @@ impl Render for PluginSettingsPage {
                 .map(|field| self.render_field(field, &values, &palette, window, cx))
                 .collect();
             let row_count = rows.len();
-            let border = palette.border;
+            let border = palette.border.alpha(0.65);
             content = content.child(
                 v_flex()
                     .w_full()
-                    .rounded(px(10.))
+                    .rounded(px(12.))
                     .bg(palette.surface)
                     .border_1()
-                    .border_color(palette.border)
+                    .border_color(border)
+                    .shadow(vec![
+                        gpui_kit::component::box_shadow(
+                            px(0.),
+                            px(1.),
+                            px(2.),
+                            px(0.),
+                            gpui::black().alpha(0.04),
+                        ),
+                        gpui_kit::component::box_shadow(
+                            px(0.),
+                            px(4.),
+                            px(12.),
+                            px(0.),
+                            gpui::black().alpha(0.03),
+                        ),
+                    ])
                     .px(px(14.))
                     .children(rows.into_iter().enumerate().map(move |(index, row)| {
                         // 行间分隔线与 `settings_group` 一致：最后一行不画。
@@ -3990,7 +4022,7 @@ impl Render for PluginSettingsPage {
                             .w_full()
                             .py(px(10.))
                             .when(index + 1 < row_count, |this| {
-                                this.border_b_1().border_color(border)
+                                this.border_b_1().border_color(border.alpha(0.75))
                             })
                             .child(row)
                     })),

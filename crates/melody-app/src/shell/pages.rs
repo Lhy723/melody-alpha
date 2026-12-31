@@ -1933,12 +1933,7 @@ impl RenderOnce for ArtifactsPage {
                 .gap(px(12.))
                 .child(header)
                 .child(artifacts_preview::render_preview(
-                    preview,
-                    &palette,
-                    selection,
-                    self.motion_enabled,
-                    window,
-                    cx,
+                    preview, &palette, selection, window, cx,
                 ))
                 .into_any_element();
             return page_frame(

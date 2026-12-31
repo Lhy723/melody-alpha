@@ -666,24 +666,43 @@ impl OnboardingView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
+            .hover({
+                let hover_border = theme.border.alpha(0.95);
+                move |style| {
+                    style.border_color(hover_border).shadow(vec![box_shadow(
+                        0.,
+                        2.,
+                        6.,
+                        0.,
+                        black().opacity(0.06),
+                    )])
+                }
+            })
             .child(
+                // 对齐 Kettu `onboarding.css` `.kob-agent__tile`：白底 + 细描边中性方块。
                 div()
                     .size(px(32.))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(px(9.))
                     .bg(if installed {
-                        theme.primary.alpha(0.14)
+                        theme.background
                     } else {
-                        theme.muted
+                        theme.muted.alpha(0.6)
+                    })
+                    .border_1()
+                    .border_color(if installed {
+                        theme.border
+                    } else {
+                        theme.border.alpha(0.6)
                     })
                     .text_size(px(ONBOARDING_BODY_FONT_SIZE))
                     .line_height(px(ONBOARDING_BODY_LINE_HEIGHT))
                     .font_weight(FontWeight(WEIGHT_SEMIBOLD))
                     .text_color(if installed {
-                        theme.primary
+                        theme.foreground
                     } else {
                         theme.muted_foreground
                     })
@@ -734,6 +753,7 @@ impl OnboardingView {
                 .w_full()
                 .gap(px(10.))
                 .child(
+                    // 对齐 Kettu `onboarding.css` `.kob-gt[data-size='lg']`：柔和中性底 + 细描边。
                     div()
                         .size(px(48.))
                         .mb(px(14.))
@@ -741,8 +761,10 @@ impl OnboardingView {
                         .items_center()
                         .justify_center()
                         .rounded(px(14.))
-                        .bg(theme.primary.alpha(0.14))
-                        .text_color(theme.primary)
+                        .bg(theme.muted.alpha(0.65))
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_color(theme.foreground)
                         .child(Icon::new(IconName::Sparkles).size_6()),
                 )
                 .child(
@@ -1224,8 +1246,15 @@ impl Render for OnboardingView {
         let footer = self.render_footer(stage, &theme, cx);
         let side = self.render_side_stage(stage, &theme);
 
+        let exit_shift = if !self.visible {
+            -24.0 * (1.0 - presence_opacity(progress))
+        } else {
+            0.0
+        };
         let left = v_flex()
             .id("onboarding-content")
+            .relative()
+            .left(px(exit_shift))
             .flex_1()
             .min_w_0()
             .h_full()

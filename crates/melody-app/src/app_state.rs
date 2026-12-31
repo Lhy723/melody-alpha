@@ -131,6 +131,8 @@ pub struct AppState {
     agent_installs: std::collections::HashMap<String, AgentInstallState>,
     /// registry 上可更新的版本（`agent_id` → `latest`，只在内存里）。
     agent_updates: std::collections::HashMap<String, String>,
+    /// 操作系统辅助功能「减弱动态效果」状态（只在内存里，不写入用户配置）。
+    system_reduce_motion: bool,
     save_generation: u64,
     pending_save: Option<Task<()>>,
 }
@@ -152,6 +154,7 @@ impl AppState {
             engine_commands: None,
             agent_installs: std::collections::HashMap::new(),
             agent_updates: std::collections::HashMap::new(),
+            system_reduce_motion: false,
             save_generation: 0,
             pending_save: None,
         }
@@ -188,6 +191,11 @@ impl AppState {
     pub fn replace_config(&mut self, mut config: AppConfig, cx: &mut Context<Self>) {
         config.normalize();
         self.config = config;
+        crate::motion::sync_reduce_motion(
+            cx,
+            self.config.appearance.reduce_motion,
+            self.system_reduce_motion,
+        );
         self.schedule_save(cx);
         cx.notify();
     }
@@ -216,14 +224,43 @@ impl AppState {
             return false;
         }
         self.config.appearance = appearance;
+        crate::motion::sync_reduce_motion(
+            cx,
+            self.config.appearance.reduce_motion,
+            self.system_reduce_motion,
+        );
         self.schedule_save(cx);
         cx.notify();
         true
     }
 
-    /// 是否减弱界面动态效果（关闭过渡动画，改为即时切换）。
-    pub fn reduce_motion(&self) -> bool {
+    /// 用户在应用内「外观 → 减弱动态效果」里保存的开关值。
+    pub fn user_reduce_motion(&self) -> bool {
         self.config.appearance.reduce_motion
+    }
+
+    /// 操作系统辅助功能「减弱动态效果」的当前探测值（不落盘）。
+    pub fn system_reduce_motion(&self) -> bool {
+        self.system_reduce_motion
+    }
+
+    /// 生效的「减弱动态效果」状态（应用内开关 ∥ 系统辅助功能）。
+    pub fn reduce_motion(&self) -> bool {
+        self.config.appearance.reduce_motion || self.system_reduce_motion
+    }
+
+    /// 同步操作系统「减弱动态效果」探测结果到内存与 GPUI 原生状态。
+    pub fn set_system_reduce_motion(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.system_reduce_motion == value {
+            return;
+        }
+        self.system_reduce_motion = value;
+        crate::motion::sync_reduce_motion(
+            cx,
+            self.config.appearance.reduce_motion,
+            self.system_reduce_motion,
+        );
+        cx.notify();
     }
 
     /// 记录窗口几何并安排防抖写盘。
@@ -266,6 +303,11 @@ impl AppState {
             return;
         }
         self.config.appearance.reduce_motion = value;
+        crate::motion::sync_reduce_motion(
+            cx,
+            self.config.appearance.reduce_motion,
+            self.system_reduce_motion,
+        );
         self.schedule_save(cx);
         cx.notify();
     }
@@ -755,5 +797,24 @@ mod tests {
                 maximized: false,
             })
         );
+    }
+
+    #[test]
+    fn system_reduce_motion_overrides_effective_flag_without_mutating_user_config() {
+        let mut state = AppState::new(temp_store("app-state-reduce-motion"), AppConfig::default());
+        assert!(!state.user_reduce_motion());
+        assert!(!state.system_reduce_motion());
+        assert!(!state.reduce_motion());
+
+        state.system_reduce_motion = true;
+        assert!(
+            state.reduce_motion(),
+            "系统开启减弱动态效果时，生效值必须为 true"
+        );
+        assert!(
+            !state.user_reduce_motion(),
+            "系统状态不得反向改写用户配置开关"
+        );
+        assert!(!state.config_snapshot().appearance.reduce_motion);
     }
 }

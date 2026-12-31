@@ -26,6 +26,64 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::animation::{cubic_bezier, ease_out_cubic};
 use gpui_kit::*;
 
+/// 全局动效查询入口（唯一真源）：直接读取 GPUI 原生的 `cx.reduce_motion()`。
+///
+/// 由 [`sync_reduce_motion`] 统一将「应用内开关 ∥ 系统辅助功能减弱动态效果」写入
+/// GPUI 原生状态，因此 `gpui-component` 内置组件与本应用所有叶子控件自动共享同一份
+/// 权威状态，不再需要逐层透传 `motion_enabled: bool`。
+pub fn is_reduced_motion(cx: &App) -> bool {
+    cx.reduce_motion()
+}
+
+/// 全局「是否播放动效」查询入口（`!cx.reduce_motion()`）。
+pub fn motion_enabled(cx: &App) -> bool {
+    !is_reduced_motion(cx)
+}
+
+/// 将「应用内开关」与「系统辅助功能状态」合并同步到 GPUI 原生 `cx.reduce_motion()`。
+///
+/// 仅在最终状态发生变化时写入并触发窗口重绘，避免无意义的重复刷新。
+pub fn sync_reduce_motion(cx: &mut App, user_reduce_motion: bool, system_reduce_motion: bool) {
+    let reduced = user_reduce_motion || system_reduce_motion;
+    if cx.reduce_motion() != reduced {
+        cx.set_reduce_motion(reduced);
+        cx.refresh_windows();
+    }
+}
+
+/// 只读探测操作系统「减弱动态效果」辅助功能状态（零 `unsafe`，供后台线程调用）。
+///
+/// macOS 通过 `defaults read com.apple.universalaccess reduceMotion` 读取系统偏好
+/// （`1` 为开启；键不存在或读取失败视为 `false`）。
+pub fn read_system_reduce_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_macos_reduce_motion(&text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// 解析 macOS `defaults read com.apple.universalaccess reduceMotion` 输出。
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_reduce_motion(raw: &str) -> bool {
+    matches!(raw.trim(), "1" | "true" | "YES" | "yes")
+}
+
 /// 控件微反馈时长（激活指示、反馈横幅、空状态浮现、轻量淡入）。
 pub const DURATION_MICRO: Duration = Duration::from_millis(100);
 /// Kettu `--duration-xs` = 120ms（行尾工具、菜单项淡出、按钮微反馈）。
@@ -2319,5 +2377,17 @@ mod tests {
         assert_eq!(DURATION_STAR_RING, Duration::from_millis(620));
         assert!(DURATION_STAR_POP < DURATION_STAR_FLY);
         assert!(DURATION_OPEN >= DURATION_LG);
+    }
+
+    #[test]
+    fn parses_macos_reduce_motion_flag() {
+        use super::parse_macos_reduce_motion;
+        assert!(parse_macos_reduce_motion("1\n"));
+        assert!(parse_macos_reduce_motion("true"));
+        assert!(parse_macos_reduce_motion("YES"));
+        assert!(!parse_macos_reduce_motion("0\n"));
+        assert!(!parse_macos_reduce_motion("false"));
+        assert!(!parse_macos_reduce_motion(""));
+        assert!(!parse_macos_reduce_motion("unknown"));
     }
 }

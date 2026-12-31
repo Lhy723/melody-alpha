@@ -4040,7 +4040,7 @@ impl ShellView {
                 crate::settings::apply_appearance(&self.app_state, appearance, Some(window), cx);
             }
             CommandId::ToggleReduceMotion => {
-                let next = !self.app_state.read(cx).reduce_motion();
+                let next = !self.app_state.read(cx).user_reduce_motion();
                 self.app_state
                     .update(cx, |state, cx| state.set_reduce_motion(next, cx));
             }

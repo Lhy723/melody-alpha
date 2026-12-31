@@ -2431,7 +2431,7 @@ pub(crate) fn render_view_at(
                 (true, Some(id)) => {
                     let on_event = ctx.on_event.clone();
                     let event_id = id.clone();
-                    let hover_border = palette.primary.alpha(0.45);
+                    let hover_border = palette.foreground.alpha(0.24);
                     container
                         .id(SharedString::from(format!("plugin-box-{id}")))
                         .cursor_pointer()

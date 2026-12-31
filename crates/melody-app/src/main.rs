@@ -232,6 +232,8 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
     // 先建实体再开窗：窗口就绪后需要它来接收 bounds 观察者回调。
     let app_state = cx.new(|_| AppState::new(store, config.clone()));
     let bounds_state = app_state.clone();
+    let motion_state = app_state.clone();
+    let motion_state_boot = app_state.clone();
 
     let options = WindowOptions {
         window_bounds: Some(window_bounds),
@@ -253,6 +255,8 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             // 重启后必须把配置里的完整外观（颜色模式、预设、强调色、前/背景色、
             // 字体与侧栏 alpha）重新应用到组件库主题上，否则只恢复窗口材质。
             theme_bridge::apply_component_theme(&appearance, cx);
+            // 首帧即把已保存的减弱动态效果同步到 GPUI 原生 `cx.reduce_motion()`。
+            motion::sync_reduce_motion(cx, appearance.reduce_motion, false);
 
             let updater = cx.new(|_| UpdateController::new(channel));
             let notification = cx.new(|_| NotificationController::new());
@@ -317,6 +321,20 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
         tracing::warn!(%error, "窗口激活失败");
     }
 
+    // 异步探测系统辅助功能「减弱动态效果」（零阻塞首帧）。
+    {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            let sys = bg
+                .spawn(async { motion::read_system_reduce_motion() })
+                .await;
+            cx.update(|cx| {
+                motion_state_boot.update(cx, |state, cx| state.set_system_reduce_motion(sys, cx));
+            });
+        })
+        .detach();
+    }
+
     // 窗口几何变化（拖动 / 缩放 / 最大化）→ `AppState` 防抖落盘。
     // 观察者挂在根视图的上下文中，并且 `detach` 到窗口生命周期上：
     // 主窗口一直在，写的又是同一份配置，关窗驻留后再唤起也不会漏记。
@@ -326,6 +344,22 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
                 return;
             };
             bounds_state.update(cx, |state, cx| state.set_window_bounds(bounds, cx));
+        })
+        .detach();
+        // 窗口重新激活时刷新系统「减弱动态效果」状态（切换系统设置后切回立即生效）。
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            let bg = cx.background_executor().clone();
+            let target = motion_state.clone();
+            cx.spawn(async move |_this, cx| {
+                let sys = bg
+                    .spawn(async { motion::read_system_reduce_motion() })
+                    .await;
+                target.update(cx, |state, cx| state.set_system_reduce_motion(sys, cx));
+            })
+            .detach();
         })
         .detach();
     }) {

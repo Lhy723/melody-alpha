@@ -2326,10 +2326,17 @@ impl SidebarView {
                         .flex_shrink_0()
                         .p(px(10.))
                         .gap(px(8.))
-                        .rounded(px(10.))
-                        .bg(selection.alpha(0.7))
+                        .rounded(px(12.))
+                        .bg(cx.theme().background)
                         .border_1()
                         .border_color(hairline)
+                        .shadow(vec![gpui_kit::component::box_shadow(
+                            px(0.),
+                            px(1.),
+                            px(3.),
+                            px(0.),
+                            black().alpha(0.05),
+                        )])
                         .child(
                             h_flex()
                                 .w_full()

@@ -26,8 +26,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::motion::{
-    ease_out, presence_offset, presence_opacity, PresenceTransition, DURATION_FAST,
-    DURATION_STANDARD,
+    ease_out, ease_picker_glide, ease_standard, presence_offset, presence_opacity, GlideRect,
+    GlideTransition, PresenceTransition, DURATION_FAST, DURATION_STANDARD,
 };
 use crate::plugins::renderer::{
     palette_from_app, render_markdown_readonly_highlighted, MarkdownFindHighlight,
@@ -1765,10 +1765,10 @@ pub fn render_preview(
     preview: &ArtifactPreview,
     palette: &ShellPalette,
     selection: Hsla,
-    motion_enabled: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let motion_enabled = crate::motion::motion_enabled(cx);
     let snapshot = preview_state(cx, &preview.relative_path, motion_enabled);
     if snapshot.find_running {
         window.request_animation_frame();
@@ -1788,6 +1788,7 @@ pub fn render_preview(
             &snapshot,
             palette,
             selection,
+            window,
             cx,
         ),
         PreviewContent::Image { kind, bytes } => render_image_preview(
@@ -1846,8 +1847,10 @@ fn render_text_preview(
     snapshot: &PreviewStateSnapshot,
     palette: &ShellPalette,
     selection: Hsla,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let motion_enabled = crate::motion::motion_enabled(cx);
     let findable = text_preview_supports_find(kind);
     let query = snapshot
         .find_input
@@ -1908,28 +1911,32 @@ fn render_text_preview(
     }
     let payload = build_copy_payload(kind, text, truncated, total_bytes);
     let copy_disabled = text.is_empty();
-    toolbar = toolbar.child(
-        Button::new(SharedString::from(format!(
-            "artifact-preview-copy-{relative_path}"
-        )))
-        .ghost()
-        .small()
-        .label("复制")
-        .icon(Icon::new(IconName::Copy).size_4())
-        .tooltip("复制当前预览的完整文本")
-        .disabled(copy_disabled)
-        .on_click(move |_, window, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(payload.text.clone()));
-            window.push_notification(
-                Notification::new()
-                    .with_type(NotificationType::Success)
-                    .title("已复制预览内容")
-                    .message(payload.notice.clone())
-                    .autohide(true),
-                cx,
-            );
-        }),
-    );
+    let uses_floating_copy = matches!(kind, TextPreviewKind::Code | TextPreviewKind::Plain);
+    if !uses_floating_copy {
+        let payload = payload.clone();
+        toolbar = toolbar.child(
+            Button::new(SharedString::from(format!(
+                "artifact-preview-copy-{relative_path}"
+            )))
+            .ghost()
+            .small()
+            .label("复制")
+            .icon(Icon::new(IconName::Copy).size_4())
+            .tooltip("复制当前预览的完整文本")
+            .disabled(copy_disabled)
+            .on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(payload.text.clone()));
+                window.push_notification(
+                    Notification::new()
+                        .with_type(NotificationType::Success)
+                        .title("已复制预览内容")
+                        .message(payload.notice.clone())
+                        .autohide(true),
+                    cx,
+                );
+            }),
+        );
+    }
 
     let mut body = v_flex().w_full().gap(px(8.)).child(toolbar);
     if truncated {
@@ -1990,6 +1997,8 @@ fn render_text_preview(
             snapshot,
             palette,
             selection,
+            motion_enabled,
+            window,
             cx,
         ),
         TextPreviewKind::Csv | TextPreviewKind::Tsv => {
@@ -2006,6 +2015,9 @@ fn render_text_preview(
                 snapshot,
                 palette,
                 selection,
+                Some(payload),
+                motion_enabled,
+                window,
                 cx,
             )
         }
@@ -2154,6 +2166,22 @@ fn render_find_bar(
 
 /// 代码 / 纯文本预览：带固定行号栏的等宽行、行内查找高亮；长行不换行，
 /// 纵横滚动并把当前命中行滚进视野。
+struct CodeCopyHoverState {
+    hovered: bool,
+    copied_until: Option<Instant>,
+    presence: PresenceTransition,
+}
+
+impl CodeCopyHoverState {
+    fn new() -> Self {
+        Self {
+            hovered: false,
+            copied_until: None,
+            presence: PresenceTransition::new(false, DURATION_FAST),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_numbered_text_preview(
     relative_path: &str,
@@ -2162,23 +2190,35 @@ fn render_numbered_text_preview(
     overlay: Option<&FindOverlay>,
     snapshot: &PreviewStateSnapshot,
     palette: &ShellPalette,
-    selection: Hsla,
+    _selection: Hsla,
+    copy_payload: Option<CopyPayload>,
+    motion_enabled: bool,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let lines = numbered_lines(text);
     let total_lines = lines.len();
     let active_line = overlay.and_then(|o| active_match_line(&lines, &o.results.matches, o.active));
-    let window = rendered_line_window(total_lines, active_line, PREVIEW_MAX_RENDERED_LINES);
+    let line_window = rendered_line_window(total_lines, active_line, PREVIEW_MAX_RENDERED_LINES);
     let scroll_to_active =
         take_find_scroll_toggle(cx, &current_find_scroll_key(relative_path, overlay));
     if scroll_to_active {
-        if let Some(row) = active_line.and_then(|line| line.checked_sub(window.start)) {
-            if row < window.len() {
+        if let Some(row) = active_line.and_then(|line| line.checked_sub(line_window.start)) {
+            if row < line_window.len() {
                 snapshot.text_scroll.scroll_to_item(row);
             }
         }
     }
-    let inactive_bg = selection.alpha(0.7);
+    let is_dark = cx.theme().mode.is_dark();
+    let inactive_bg = cx
+        .theme()
+        .foreground
+        .alpha(if is_dark { 0.18 } else { 0.10 });
+    let code_block_bg: Hsla = if is_dark {
+        rgb(0x1b1b1f).into()
+    } else {
+        rgb(0xf5f5f7).into()
+    };
     let active_bg = cx.theme().warning.alpha(0.55);
     let run_font = font(mono.clone());
     let mut table = v_flex()
@@ -2190,7 +2230,7 @@ fn render_numbered_text_preview(
         .overflow_scroll()
         .track_scroll(&snapshot.text_scroll)
         .items_start();
-    for line in &lines[window.clone()] {
+    for line in &lines[line_window.clone()] {
         let line_end = line.start + line.text.len();
         let highlights = overlay
             .map(|o| line_highlights(line.start, line_end, &o.results.matches, o.active))
@@ -2255,7 +2295,7 @@ fn render_numbered_text_preview(
         );
     }
     let mut column = v_flex().w_full().gap(px(6.));
-    if window.len() < total_lines {
+    if line_window.len() < total_lines {
         column = column.child(
             div()
                 .w_full()
@@ -2264,21 +2304,135 @@ fn render_numbered_text_preview(
                 .text_color(palette.muted_text)
                 .child(format!(
                     "共 {total_lines} 行，当前显示第 {}–{} 行（跟随当前命中）；查找仍覆盖已读取的全部内容。",
-                    window.start + 1,
-                    window.end
+                    line_window.start + 1,
+                    line_window.end
                 )),
         );
     }
+    // 对齐 Kettu `reader.css:382-420` `.kd-code-copy`：悬停代码块时右上角复制按钮 150ms 渐显，
+    // 复制成功后短暂保持可见并切换勾选图标；关闭动效时瞬切。
+    let copy_state = window.use_keyed_state(
+        ElementId::Name(SharedString::from(format!(
+            "artifact-code-copy-state-{relative_path}"
+        ))),
+        cx,
+        |_, _| CodeCopyHoverState::new(),
+    );
+    let now = Instant::now();
+    let (copy_opacity, copy_is_copied, copy_running) = copy_state.update(cx, |state, _| {
+        let copied = state.copied_until.is_some_and(|until| now < until);
+        if !copied && state.copied_until.is_some() {
+            state.copied_until = None;
+        }
+        let target_visible = state.hovered || copied;
+        state
+            .presence
+            .set_open(target_visible, now, !motion_enabled);
+        let prog = state.presence.progress(now);
+        let op = if motion_enabled {
+            ease_standard(prog)
+        } else if target_visible {
+            1.0
+        } else {
+            0.0
+        };
+        (op, copied, state.presence.is_running(now))
+    });
+    if copy_running {
+        window.request_animation_frame();
+    }
+    let hover_bg = if is_dark {
+        gpui::white().alpha(0.08)
+    } else {
+        gpui::black().alpha(0.06)
+    };
+    let floating_copy = copy_payload.map(|payload| {
+        let state_for_click = copy_state.clone();
+        let copy_id = SharedString::from(format!("artifact-preview-copy-{relative_path}"));
+        let icon = if copy_is_copied {
+            IconName::Check
+        } else {
+            IconName::Copy
+        };
+        div()
+            .id(copy_id)
+            .absolute()
+            .top(px(6.))
+            .right(px(8.))
+            .size(px(26.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .opacity(copy_opacity)
+            .bg(code_block_bg.alpha(0.88))
+            .hover(move |s| s.bg(hover_bg))
+            .text_color(if copy_is_copied {
+                palette.text
+            } else {
+                palette.muted_text
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(payload.text.clone()));
+                state_for_click.update(cx, |state, cx| {
+                    state.copied_until =
+                        Some(Instant::now() + std::time::Duration::from_millis(1400));
+                    cx.notify();
+                });
+                let clear_state = state_for_click.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1450))
+                            .await;
+                        clear_state.update(cx, |state, cx| {
+                            if state
+                                .copied_until
+                                .is_some_and(|until| Instant::now() >= until)
+                            {
+                                state.copied_until = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                window.push_notification(
+                    Notification::new()
+                        .with_type(NotificationType::Success)
+                        .title("已复制预览内容")
+                        .message(payload.notice.clone())
+                        .autohide(true),
+                    cx,
+                );
+            })
+            .child(Icon::new(icon).with_size(px(13.)))
+    });
+    let hover_state = copy_state;
     column
         .child(
             div()
+                .id(SharedString::from(format!(
+                    "artifact-code-block-{relative_path}"
+                )))
+                .relative()
                 .w_full()
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
-                .bg(selection.alpha(0.25))
+                .bg(code_block_bg)
                 .py(px(8.))
-                .child(table),
+                .on_hover(move |hovered, _, cx| {
+                    hover_state.update(cx, |state, cx| {
+                        if state.hovered != *hovered {
+                            state.hovered = *hovered;
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(table)
+                .when_some(floating_copy, |el, btn| el.child(btn)),
         )
         .into_any_element()
 }
@@ -2396,6 +2550,26 @@ pub fn localize_find_ranges(
     (ranges, local_active)
 }
 
+struct OutlineGlideState {
+    hovered: Option<usize>,
+    over: bool,
+    glide: GlideTransition,
+}
+
+impl OutlineGlideState {
+    fn new() -> Self {
+        Self {
+            hovered: None,
+            over: false,
+            glide: GlideTransition::with_easing(
+                GlideRect::new(0.0, 0.0, 212.0, 26.0),
+                DURATION_FAST,
+                ease_picker_glide,
+            ),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_markdown_preview(
     relative_path: &str,
@@ -2403,14 +2577,25 @@ fn render_markdown_preview(
     overlay: Option<&FindOverlay>,
     snapshot: &PreviewStateSnapshot,
     palette: &ShellPalette,
-    selection: Hsla,
+    _selection: Hsla,
+    motion_enabled: bool,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let headings = extract_markdown_headings(text);
     let token_palette = palette_from_app(cx);
     let chunks = split_markdown_chunks(text);
+    let is_dark = cx.theme().mode.is_dark();
+    let hover_bg = if is_dark {
+        gpui::white().alpha(0.06)
+    } else {
+        gpui::black().alpha(0.04)
+    };
     let highlight_style = MarkdownHighlightStyle {
-        inactive_bg: selection.alpha(0.7),
+        inactive_bg: cx
+            .theme()
+            .foreground
+            .alpha(if is_dark { 0.18 } else { 0.10 }),
         active_bg: cx.theme().warning.alpha(0.55),
     };
     let scroll_to_active =
@@ -2468,7 +2653,7 @@ fn render_markdown_preview(
             chunk_index_for_offset(&chunks, offset).unwrap_or(0)
         })
         .collect();
-    let mut outline = v_flex()
+    let outline = v_flex()
         .w(px(232.))
         .flex_shrink_0()
         .gap(px(2.))
@@ -2498,24 +2683,106 @@ fn render_markdown_preview(
                         .child(format!("{} 个标题", headings.len())),
                 ),
         );
+    // 共享滑行悬停填充（对齐 Kettu `GlideFill` / `sidebar.css`）：指针在大纲标题间移动时平滑滑行。
+    const OUTLINE_ROW_H: f32 = 26.0;
+    const OUTLINE_ROW_GAP: f32 = 2.0;
+    let glide_state = window.use_keyed_state(
+        ElementId::Name(SharedString::from(format!(
+            "artifact-markdown-outline-glide-{relative_path}"
+        ))),
+        cx,
+        |_, _| OutlineGlideState::new(),
+    );
+    let now = std::time::Instant::now();
+    let (glide_rect, glide_opacity, glide_running) = {
+        glide_state.update(cx, |state, _| {
+            let target = state
+                .hovered
+                .filter(|idx| state.over && *idx < headings.len());
+            if let Some(idx) = target {
+                let rect = GlideRect::new(
+                    0.0,
+                    idx as f32 * (OUTLINE_ROW_H + OUTLINE_ROW_GAP),
+                    212.0,
+                    OUTLINE_ROW_H,
+                );
+                state.glide.retarget(rect, true, now, !motion_enabled);
+            } else {
+                let idle = state.glide.rect_at(now);
+                state.glide.retarget(idle, false, now, !motion_enabled);
+            }
+            (
+                state.glide.rect_at(now),
+                state.glide.opacity_at(now),
+                state.glide.is_running(now),
+            )
+        })
+    };
+    if glide_running {
+        window.request_animation_frame();
+    }
+    let host_leave_state = glide_state.clone();
+    let mut rows_host = v_flex()
+        .id(SharedString::from(format!(
+            "artifact-markdown-outline-host-{relative_path}"
+        )))
+        .relative()
+        .w_full()
+        .gap(px(OUTLINE_ROW_GAP))
+        .on_hover(move |over, _, cx| {
+            host_leave_state.update(cx, |state, cx| {
+                if state.over != *over {
+                    state.over = *over;
+                    if !*over {
+                        state.hovered = None;
+                    }
+                    cx.notify();
+                }
+            });
+        });
+    if glide_opacity > 0.004 {
+        rows_host = rows_host.child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(glide_rect.y))
+                .h(px(glide_rect.height))
+                .rounded(px(6.))
+                .bg(hover_bg)
+                .opacity(glide_opacity),
+        );
+    }
     for (index, heading) in headings.iter().enumerate() {
         let scroll = scroll.clone();
         let chunk_index = heading_chunks.get(index).copied().unwrap_or(0);
         let outline_id =
             SharedString::from(format!("artifact-markdown-outline-{relative_path}-{index}"));
         let indent = (heading.level.saturating_sub(1) as f32) * 10.0;
-        outline = outline.child(
+        let row_state = glide_state.clone();
+        rows_host = rows_host.child(
             h_flex()
                 .id(outline_id)
+                .relative()
                 .w_full()
+                .h(px(OUTLINE_ROW_H))
                 .items_center()
                 .gap(px(6.))
                 .pl(px(6. + indent))
                 .pr(px(6.))
-                .py(px(4.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .hover(move |style| style.bg(selection.alpha(0.4)))
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        row_state.update(cx, |state, cx| {
+                            if state.hovered != Some(index) || !state.over {
+                                state.over = true;
+                                state.hovered = Some(index);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
                 .on_click(move |_, window, cx| {
                     scroll.scroll_to_top_of_item(chunk_index);
                     window.refresh();
@@ -2540,6 +2807,7 @@ fn render_markdown_preview(
                 ),
         );
     }
+    let outline = outline.child(rows_host);
     h_flex()
         .w_full()
         .items_start()
@@ -2621,12 +2889,23 @@ fn render_csv_preview(
         );
     }
 
+    let is_dark = selection.l < 0.5;
+    let subtle_bg: Hsla = if is_dark {
+        rgb(0x2a2a2d).into()
+    } else {
+        rgb(0xf4f4f5).into()
+    };
+    let hover_bg = if is_dark {
+        gpui::white().alpha(0.06)
+    } else {
+        gpui::black().alpha(0.04)
+    };
     let border = palette.muted_text.alpha(0.12);
     let total_width = TABLE_ROW_HEAD_WIDTH + TABLE_COLUMN_WIDTH * table.total_columns as f32;
     let mut header_row = h_flex()
         .w_full()
         .items_center()
-        .bg(selection.alpha(0.45))
+        .bg(subtle_bg)
         .border_b_1()
         .border_color(border)
         .child(
@@ -2675,7 +2954,7 @@ fn render_csv_preview(
             .items_center()
             .border_b_1()
             .border_color(palette.muted_text.alpha(0.08))
-            .hover(move |style| style.bg(selection.alpha(0.24)))
+            .hover(move |style| style.bg(hover_bg))
             .child(
                 h_flex()
                     .w(px(TABLE_ROW_HEAD_WIDTH))
@@ -2733,6 +3012,12 @@ fn render_html_source_preview(
 ) -> AnyElement {
     let sanitized = sanitize_html_source(text);
     let mono = cx.theme().mono_font_family.clone();
+    let code_block_bg: Hsla = if cx.theme().mode.is_dark() {
+        rgb(0x1b1b1f).into()
+    } else {
+        rgb(0xf5f5f7).into()
+    };
+    let _ = selection;
     v_flex()
         .w_full()
         .gap(px(6.))
@@ -2749,7 +3034,7 @@ fn render_html_source_preview(
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
-                .bg(selection.alpha(0.25))
+                .bg(code_block_bg)
                 .p(px(12.))
                 .overflow_x_hidden()
                 .child(
@@ -2868,6 +3153,11 @@ fn render_image_preview(
                 .child(dims_label),
         );
 
+    let subtle_bg: Hsla = if selection.l < 0.5 {
+        rgb(0x2a2a2d).into()
+    } else {
+        rgb(0xf4f4f5).into()
+    };
     let stage: AnyElement = match (zoom, dimensions) {
         (ImageZoom::Scale(scale), Some((width, height))) => {
             let scaled_width = (width as f32 * scale).max(1.0);
@@ -2905,7 +3195,7 @@ fn render_image_preview(
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
-                .bg(selection.alpha(0.25))
+                .bg(subtle_bg)
                 .child(framed)
                 .into_any_element()
         }
@@ -2944,7 +3234,7 @@ fn render_image_preview(
                 .rounded(px(10.))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
-                .bg(selection.alpha(0.25))
+                .bg(subtle_bg)
                 .child(framed)
                 .into_any_element()
         }
