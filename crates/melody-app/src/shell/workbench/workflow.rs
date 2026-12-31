@@ -1822,7 +1822,7 @@ impl WorkbenchView {
         let danger = cx.theme().danger;
         let success = cx.theme().success;
         let warning = cx.theme().warning;
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         Some(render_workflow_progress(
             run,
             weak,

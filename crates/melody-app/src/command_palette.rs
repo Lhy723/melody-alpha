@@ -1560,7 +1560,7 @@ impl CommandPalette {
 
 impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         let generation = self.generation;
         let theme = cx.theme();
         let rows = self.rows(cx);

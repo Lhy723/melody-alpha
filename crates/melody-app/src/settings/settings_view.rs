@@ -262,7 +262,7 @@ impl Render for SettingsView {
         let typography = theme_bridge::typography(self.app_state.read(cx).appearance());
         // 关于页自己居中排版，其余页左对齐。
         let centered = entry == SettingsEntry::About;
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         let now = Instant::now();
         if self.enter_dirty {
             self.enter_dirty = false;

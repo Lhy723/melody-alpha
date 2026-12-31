@@ -272,8 +272,8 @@ impl AboutPage {
             .border_1()
             .border_color(gpui::white().opacity(if is_dark { 0.16 } else { 0.24 }))
             .shadow(vec![
-                gpui_kit::component::box_shadow(0., 10., 24., 0., theme.primary.alpha(0.28)),
-                gpui_kit::component::box_shadow(0., 2., 6., 0., black().opacity(0.14)),
+                gpui_kit::component::box_shadow(0., 8., 20., 0., black().opacity(0.16)),
+                gpui_kit::component::box_shadow(0., 2., 6., 0., black().opacity(0.10)),
             ])
             .flex()
             .items_center()
@@ -469,7 +469,7 @@ impl Render for AboutPage {
         let icon = self.render_icon(cx);
         let repository = self.render_repository_link(cx);
         let update_actions = self.render_update_actions(&snapshot, cx);
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         let update_status = self.render_update_status(&snapshot, motion_enabled, cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;

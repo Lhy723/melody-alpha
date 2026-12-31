@@ -325,7 +325,7 @@ impl PluginHubView {
             return;
         }
         self.source_expanded = expanded;
-        let reduce_motion = self.center.read(cx).reduce_motion(cx);
+        let reduce_motion = crate::motion::is_reduced_motion(cx);
         self.source_presence
             .set_open(expanded, Instant::now(), reduce_motion);
         cx.notify();
@@ -2054,7 +2054,7 @@ impl PluginHubView {
 impl Render for PluginHubView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette_from_app(cx);
-        let motion_enabled = !self.center.read(cx).reduce_motion(cx);
+        let motion_enabled = crate::motion::motion_enabled(cx);
         // 「市场源配置」的显隐推进：每帧把真实开关同步给状态机（目标没变时
         // 内部直接返回）；渐出还没播完就继续请求下一帧，播完自动停止调度。
         let now = Instant::now();

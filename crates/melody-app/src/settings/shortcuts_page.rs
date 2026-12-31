@@ -40,7 +40,6 @@ const KEYCAP_RADIUS: Pixels = px(5.);
 
 /// 「设置 → 快捷键」页。
 pub struct ShortcutsPage {
-    app_state: Entity<AppState>,
     search: Entity<InputState>,
     _app_state_observation: Subscription,
     _search_observation: Subscription,
@@ -57,7 +56,6 @@ impl ShortcutsPage {
         let search_observation = cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify());
 
         Self {
-            app_state,
             search,
             _app_state_observation: app_state_observation,
             _search_observation: search_observation,
@@ -246,7 +244,7 @@ impl ShortcutsPage {
 
 impl Render for ShortcutsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         let query = self.query(cx);
         let matched = filter_shortcuts(&query);
         let mono = cx.theme().mono_font_family.clone();

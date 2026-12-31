@@ -422,7 +422,7 @@ impl Render for ConfigIoPage {
                 .unwrap_or_else(|error| format!("配置序列化失败：{error}")),
         );
         let version = snapshot.version;
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
 
         v_flex()
             .id("config-io-page")

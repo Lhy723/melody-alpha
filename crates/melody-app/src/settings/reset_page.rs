@@ -240,7 +240,7 @@ impl Render for ResetPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = self.app_state.read(cx).config_root();
         let backup = backup_size(&root);
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         let muted = cx.theme().muted_foreground;
         let success = cx.theme().success;
         let warning = cx.theme().warning;

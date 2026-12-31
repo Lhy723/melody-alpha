@@ -1071,7 +1071,7 @@ impl McpPage {
         let muted = theme.muted_foreground;
         let danger = theme.danger;
         let mono = theme.mono_font_family.clone();
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         let editor_key = editor_probe_key(&editor.id);
         let running = self
             .probe_hub
@@ -1313,7 +1313,7 @@ impl Render for McpPage {
         let _ = self.probe_hub(cx);
         let servers = self.settings(cx);
         let summaries = server_summaries(&servers);
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let danger = theme.danger;

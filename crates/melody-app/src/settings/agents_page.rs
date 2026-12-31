@@ -1268,7 +1268,7 @@ impl Render for AgentsPage {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let error_color = theme.danger;
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
 
         let counts = catalog_counts(&self.catalog);
         let query = self.query(cx);

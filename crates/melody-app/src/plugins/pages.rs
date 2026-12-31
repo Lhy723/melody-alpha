@@ -550,11 +550,6 @@ impl PluginCenter {
         self.last_error.as_deref()
     }
 
-    /// 是否减弱动态效果。
-    pub fn reduce_motion(&self, cx: &App) -> bool {
-        self.app_state.read(cx).reduce_motion()
-    }
-
     /// 全部插件的快照（按 `navigation.order` 排序，与 Icon Rail 顺序一致）。
     pub fn summaries(&self, cx: &App) -> Vec<PluginSummary> {
         let settings = self.app_state.read(cx).plugins_settings().clone();
@@ -2703,7 +2698,7 @@ impl Render for PluginWindowView {
                 .windows
                 .get(&self.plugin_id, &self.window_id)
                 .map(|window| window.view.clone());
-            (view, center.revision(), !center.reduce_motion(cx))
+            (view, center.revision(), crate::motion::motion_enabled(cx))
         };
         if revision != self.last_revision {
             self.cache.clear_view_cache();
@@ -2823,7 +2818,7 @@ impl PluginPageView {
         {
             return;
         }
-        let motion_enabled = !self.center.read(cx).reduce_motion(cx);
+        let motion_enabled = crate::motion::motion_enabled(cx);
         if !motion_enabled || !self.cache.view_state.any_terminal_focused(window) {
             return;
         }
@@ -2973,7 +2968,7 @@ impl Render for PluginPageView {
                 view,
                 view_warning,
                 center.revision(),
-                !center.reduce_motion(cx),
+                crate::motion::motion_enabled(cx),
             )
         };
         // 启停 / 重载 / 重扫 bump 代次 → 清空整份视图缓存；后端暂时给不出
@@ -3348,7 +3343,7 @@ impl Render for PluginSidebarView {
             (
                 center.host().view(&self.plugin_id).cloned(),
                 center.revision(),
-                !center.reduce_motion(cx),
+                crate::motion::motion_enabled(cx),
             )
         };
         let palette = palette_from_app(cx);

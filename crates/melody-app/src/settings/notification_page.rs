@@ -111,7 +111,7 @@ impl Render for NotificationPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.app_state.read(cx).notification_settings();
         let status = self.status(cx);
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
         let theme = cx.theme();
         let success = theme.success;
         let warning = theme.warning;

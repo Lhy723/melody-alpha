@@ -628,7 +628,15 @@ impl AppearancePage {
             .bg(card_bg)
             .shadow(shadow)
             .cursor_pointer()
-            .hover(|this| this.border_color(theme.primary.alpha(0.75)))
+            .hover({
+                let hover_border = theme.border.alpha(0.95);
+                move |this| {
+                    this.border_color(hover_border).shadow(vec![
+                        gpui_kit::component::box_shadow(0., 2., 6., 0., black().opacity(0.08)),
+                        gpui_kit::component::box_shadow(0., 1., 2., 0., black().opacity(0.05)),
+                    ])
+                }
+            })
             .on_click(move |_, window, cx| {
                 let _ = page.update(cx, |page, cx| page.set_mode(mode, window, cx));
             })
@@ -1182,7 +1190,7 @@ impl AppearancePage {
     fn render_import_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let motion_enabled = !self.app_state.read(cx).reduce_motion();
+        let motion_enabled = crate::motion::motion_enabled(cx);
 
         let apply_button = {
             let page = cx.entity().downgrade();
