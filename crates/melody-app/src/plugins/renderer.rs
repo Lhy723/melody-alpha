@@ -254,7 +254,7 @@ pub fn render_runtime_tier_chip(
         .flex_shrink_0()
         .px(px(6.))
         .py(px(1.))
-        .rounded(px(999.))
+        .rounded(px(5.))
         .bg(background)
         .text_size(px(11.))
         .text_color(tone)
@@ -2571,12 +2571,12 @@ pub(crate) fn render_view_at(
             let color = token_color(*tone, palette);
             div()
                 .flex_shrink_0()
-                .px(px(7.))
+                .px(px(6.))
                 .py(px(1.))
-                .rounded(px(999.))
-                .bg(color.alpha(0.12))
+                .rounded(px(5.))
+                .bg(color.alpha(0.10))
                 .border_1()
-                .border_color(color.alpha(0.35))
+                .border_color(color.alpha(0.22))
                 .text_size(px(11.))
                 .text_color(color)
                 .child(label.clone())
@@ -3381,12 +3381,14 @@ fn render_table(
         .gap(px(Spacing::Sm.value()))
         .px(px(Spacing::Sm.value()))
         .py(px(Spacing::Xs.value()))
+        .bg(palette.foreground.alpha(0.025))
         .border_b_1()
         .border_color(palette.border);
     for title in headers {
         header = header.child(cell_text(title, palette.muted, FontWeight::SEMIBOLD));
     }
 
+    let hover_bg = palette.foreground.alpha(0.04);
     let mut body = v_flex().w_full();
     for (index, row) in rows.iter().enumerate() {
         let mut line = h_flex()
@@ -3394,7 +3396,8 @@ fn render_table(
             .items_center()
             .gap(px(Spacing::Sm.value()))
             .px(px(Spacing::Sm.value()))
-            .py(px(Spacing::Xs.value()));
+            .py(px(Spacing::Xs.value()))
+            .hover(move |s| s.bg(hover_bg));
         if index > 0 {
             line = line.border_t_1().border_color(palette.border.alpha(0.6));
         }
@@ -3852,7 +3855,7 @@ fn push_tree_rows(
                 .flex_shrink_0()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(999.))
+                .rounded(px(5.))
                 .bg(palette.foreground.alpha(0.06))
                 .text_size(px(12.))
                 .text_color(palette.muted)

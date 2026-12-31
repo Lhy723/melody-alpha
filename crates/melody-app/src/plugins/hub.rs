@@ -1633,18 +1633,16 @@ impl PluginHubView {
                                     ),
                             ),
                     )
+                    // 对齐 Kettu `plugin-state.css` `.k-plug-state`：6px 圆点 + 纯文字。
                     .when_some(status_chip, |this, (color, label)| {
                         this.child(
-                            div()
+                            h_flex()
                                 .flex_shrink_0()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(999.))
-                                .bg(color.alpha(0.12))
-                                .border_1()
-                                .border_color(color.alpha(0.35))
+                                .items_center()
+                                .gap(px(5.))
                                 .text_size(px(11.))
                                 .text_color(color)
+                                .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(color))
                                 .child(label),
                         )
                     }),

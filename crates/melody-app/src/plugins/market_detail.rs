@@ -654,19 +654,23 @@ pub fn render_market_detail(
                                                 .text_color(palette.muted)
                                                 .child(format!("v{}", entry.version)),
                                         )
+                                        // 对齐 Kettu `plugin-state.css` `.k-plug-state`：6px 圆点 + 纯文字。
                                         .child(
-                                            div()
+                                            h_flex()
                                                 .flex_shrink_0()
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded(px(999.))
-                                                .bg(state_color.alpha(0.12))
-                                                .border_1()
-                                                .border_color(state_color.alpha(0.35))
+                                                .items_center()
+                                                .gap(px(5.))
                                                 .text_size(px(CAPTION_FONT_SIZE))
                                                 .line_height(px(CAPTION_LINE_HEIGHT))
                                                 .font_weight(FontWeight(WEIGHT_MEDIUM))
                                                 .text_color(state_color)
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(state_color),
+                                                )
                                                 .child(state.label()),
                                         )
                                         .when_some(version_change, |this, change| {
@@ -734,9 +738,8 @@ pub fn render_market_detail(
                     div()
                         .px(px(6.))
                         .py(px(1.))
-                        .rounded(px(999.))
-                        .border_1()
-                        .border_color(palette.border)
+                        .rounded(px(5.))
+                        .bg(palette.foreground.alpha(0.055))
                         .text_size(px(CAPTION_FONT_SIZE))
                         .line_height(px(CAPTION_LINE_HEIGHT))
                         .text_color(palette.muted)

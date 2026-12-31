@@ -621,15 +621,12 @@ impl OnboardingView {
             .next()
             .map(|ch| ch.to_uppercase().to_string())
             .unwrap_or_else(|| "?".to_string());
+        // 对齐 Kettu `onboarding.css:346-352` `.kob-agent__ready`：纯勾选图标 + 文字，不再画胶囊背景。
         let status = if installed {
             h_flex()
                 .flex_none()
                 .items_center()
-                .gap(px(4.))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(999.))
-                .bg(theme.success.alpha(0.14))
+                .gap(px(5.))
                 .text_color(theme.success)
                 .child(Icon::new(IconName::Check).size_3())
                 .child(
@@ -643,10 +640,6 @@ impl OnboardingView {
         } else {
             div()
                 .flex_none()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(999.))
-                .bg(theme.muted)
                 .text_size(px(ONBOARDING_CAPTION_FONT_SIZE))
                 .line_height(px(ONBOARDING_CAPTION_LINE_HEIGHT))
                 .font_weight(FontWeight(WEIGHT_MEDIUM))

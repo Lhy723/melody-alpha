@@ -26,9 +26,10 @@ use gpui_kit::*;
 use melody_core::config::{BotGroup, SIDEBAR_NAV_IDS};
 
 use crate::motion::{
-    animated_fade, animated_fade_overlay, ease_out, enter_opacity, presence_opacity, pulse_opacity,
-    transition_id, FoldGlide, GlideRect, GlideTransition, InterruptibleTransition, DURATION_FAST,
-    DURATION_FRAME_RISE, DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS,
+    animated_fade, animated_fade_overlay, ease_out, enter_opacity, presence_offset,
+    presence_opacity, pulse_opacity, transition_id, FoldGlide, GlideRect, GlideTransition,
+    InterruptibleTransition, PresenceTransition, DURATION_FAST, DURATION_FRAME_RISE,
+    DURATION_GLIDE, DURATION_PULSE_REVEAL, DURATION_XS,
 };
 use crate::plugins::pages::PluginSummary;
 use crate::settings::{SettingsEntry, SettingsSection};
@@ -2312,80 +2313,113 @@ impl SidebarView {
             .child(nav)
             .child(list);
 
-        // 底部更新卡：真实可用更新数驱动，关闭后由配置记住，不再反复打扰。
-        if !wb.update_card_dismissed && wb.update_count > 0 {
+        // 底部更新卡：真实可用更新数驱动，关闭时走 PresenceTransition 平滑淡出卸载。
+        struct UpdateCardState {
+            presence: PresenceTransition,
+            last_count: usize,
+            last_detail: SharedString,
+        }
+        let update_state = window.use_keyed_state(
+            ElementId::Name(SharedString::from("kettu-update-card-presence")),
+            cx,
+            |_, _| UpdateCardState {
+                presence: PresenceTransition::new(false, DURATION_FAST),
+                last_count: 0,
+                last_detail: SharedString::default(),
+            },
+        );
+        let show_update = !wb.update_card_dismissed && wb.update_count > 0;
+        let reduce_update_motion = !crate::motion::motion_enabled(cx);
+        let (update_mounted, update_progress, update_running, update_count, update_detail) =
+            update_state.update(cx, |state, _| {
+                if show_update {
+                    state.last_count = wb.update_count;
+                    state.last_detail = wb.update_detail.clone().into();
+                }
+                state
+                    .presence
+                    .set_open(show_update, now, reduce_update_motion);
+                (
+                    state.presence.is_mounted(now),
+                    state.presence.progress(now),
+                    state.presence.is_running(now),
+                    state.last_count,
+                    state.last_detail.clone(),
+                )
+            });
+        if update_running {
+            window.request_animation_frame();
+        }
+        if update_mounted && update_count > 0 {
             let dismiss = self.dispatch(SidebarAction::DismissUpdates);
             let open_updates = self.dispatch(SidebarAction::OpenUpdates);
-            let card = animated_fade(
-                transition_id("kettu-update-card", "shown", 0),
-                self.motion_enabled,
-                probe(
-                    v_flex()
-                        .id("kettu-update-card")
-                        .w_full()
-                        .flex_shrink_0()
-                        .p(px(10.))
-                        .gap(px(8.))
-                        .rounded(px(12.))
-                        .bg(cx.theme().background)
-                        .border_1()
-                        .border_color(hairline)
-                        .shadow(vec![gpui_kit::component::box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(3.),
-                            px(0.),
-                            black().alpha(0.05),
-                        )])
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    Icon::new(IconName::Sparkles)
-                                        .size_4()
-                                        .text_color(palette.muted_text),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(SIDEBAR_ROW_FONT_SIZE))
-                                        .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
-                                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                                        .child(format!("{} 个更新", wb.update_count)),
-                                )
-                                .child(
-                                    Button::new("kettu-update-dismiss")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::X).size_3())
-                                        .tooltip("关闭更新提示")
-                                        .on_click(move |event, window, cx| {
-                                            dismiss(event, window, cx)
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(px(SMALL_FONT_SIZE))
-                                .line_height(px(18.))
-                                .text_color(palette.muted_text)
-                                .child(wb.update_detail),
-                        )
-                        .child(probe(
-                            Button::new("kettu-update-all")
-                                .w_full()
-                                .small()
-                                .label("全部更新")
-                                .on_click(move |event, window, cx| open_updates(event, window, cx)),
-                            "kettu-update-all",
-                        )),
-                    "kettu-update-card",
-                ),
+            let card = probe(
+                v_flex()
+                    .id("kettu-update-card")
+                    .relative()
+                    .top(presence_offset(update_progress))
+                    .opacity(presence_opacity(update_progress))
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(12.))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(hairline)
+                    .shadow(vec![gpui_kit::component::box_shadow(
+                        px(0.),
+                        px(1.),
+                        px(3.),
+                        px(0.),
+                        black().alpha(0.05),
+                    )])
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(IconName::Sparkles)
+                                    .size_4()
+                                    .text_color(palette.muted_text),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                                    .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                    .child(format!("{update_count} 个更新")),
+                            )
+                            .child(
+                                Button::new("kettu-update-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X).size_3())
+                                    .tooltip("关闭更新提示")
+                                    .on_click(move |event, window, cx| dismiss(event, window, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(SMALL_FONT_SIZE))
+                            .line_height(px(18.))
+                            .text_color(palette.muted_text)
+                            .child(update_detail),
+                    )
+                    .child(probe(
+                        Button::new("kettu-update-all")
+                            .w_full()
+                            .small()
+                            .label("全部更新")
+                            .on_click(move |event, window, cx| open_updates(event, window, cx)),
+                        "kettu-update-all",
+                    )),
+                "kettu-update-card",
             );
             column = column.child(
                 div()

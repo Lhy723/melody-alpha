@@ -202,8 +202,8 @@ fn render_queue_row(index: usize, task: &ActiveInstallTask, palette: &TokenPalet
                                 .flex_shrink_0()
                                 .px(px(6.))
                                 .py(px(1.))
-                                .rounded(px(999.))
-                                .bg(palette.foreground.alpha(0.07))
+                                .rounded(px(5.))
+                                .bg(palette.foreground.alpha(0.06))
                                 .text_size(px(11.))
                                 .text_color(palette.foreground)
                                 .child(action),
