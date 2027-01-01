@@ -2761,6 +2761,9 @@ mod tests {
     const FAKE_QUESTION_AGENT: &str = r##"
 import json, os, sys
 
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+
 echo_path = os.environ["FAKE_QUESTION_ECHO"]
 session_id = "question-session"
 seq = 0
@@ -2878,7 +2881,7 @@ for raw in sys.stdin:
         let python = if std::process::Command::new("python3")
             .arg("--version")
             .output()
-            .is_ok()
+            .is_ok_and(|output| output.status.success())
         {
             "python3"
         } else {
@@ -2890,10 +2893,14 @@ for raw in sys.stdin:
             description: "测试用提问 Agent".to_string(),
             command: python.to_string(),
             args: vec![script_path.to_string_lossy().to_string()],
-            env: [(
-                "FAKE_QUESTION_ECHO".to_string(),
-                echo_path.to_string_lossy().to_string(),
-            )]
+            env: [
+                (
+                    "FAKE_QUESTION_ECHO".to_string(),
+                    echo_path.to_string_lossy().to_string(),
+                ),
+                ("PYTHONUTF8".to_string(), "1".to_string()),
+                ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+            ]
             .into_iter()
             .collect(),
             distribution: agents_acp::Distribution::binary(python),
