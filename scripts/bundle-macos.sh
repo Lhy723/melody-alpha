@@ -12,6 +12,7 @@
 #   ./scripts/bundle-macos.sh              # release 构建
 #   ./scripts/bundle-macos.sh --debug      # debug 构建（编译更快，体积更大）
 #   ./scripts/bundle-macos.sh --skip-build # 复用已有构建产物
+#   ./scripts/bundle-macos.sh --velopack   # 启用 Velopack 生产更新后端（发版使用）
 #
 set -euo pipefail
 
@@ -21,12 +22,13 @@ EXECUTABLE_NAME="melody-app"
 BRIDGE_EXECUTABLE_NAME="melody-mcp-bridge"
 BUNDLE_VERSION="1"
 MIN_MACOS_VERSION="13.0"
-# 更新服务占位键：真实发布时替换为线上 Appcast 地址与 EdDSA 公钥。
-SU_FEED_URL="https://updates.melody-alpha.dev/appcast.xml"
+# 更新服务元数据：Velopack 后端直接读 GitHub Releases；此处保留 Sparkle 兼容占位键。
+SU_FEED_URL="https://github.com/Lhy723/melody-alpha/releases/latest"
 SU_PUBLIC_ED_KEY="REPLACE_WITH_EDDSA_PUBLIC_KEY"
 
 PROFILE="release"
 SKIP_BUILD=0
+USE_VELOPACK=0
 
 for arg in "$@"; do
     case "${arg}" in
@@ -39,12 +41,15 @@ for arg in "$@"; do
         --skip-build)
             SKIP_BUILD=1
             ;;
+        --velopack)
+            USE_VELOPACK=1
+            ;;
         -h | --help)
-            sed -n '2,16p' "$0"
+            sed -n '2,17p' "$0"
             exit 0
             ;;
         *)
-            echo "未知参数：${arg}（可用：--debug / --release / --skip-build）" >&2
+            echo "未知参数：${arg}（可用：--debug / --release / --skip-build / --velopack）" >&2
             exit 2
             ;;
     esac
@@ -70,11 +75,17 @@ if [[ -z "${SHORT_VERSION}" ]]; then
 fi
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-    echo "==> 构建 melody-app 与 melody-mcp-bridge（${PROFILE}）"
-    if [[ "${PROFILE}" == "release" ]]; then
-        cargo build --release -p melody-app -p melody-mcp-bridge
+    BUILD_FEATURES=()
+    if [[ "${USE_VELOPACK}" -eq 1 ]]; then
+        BUILD_FEATURES=(--features melody-app/updater-velopack)
+        echo "==> 构建 melody-app 与 melody-mcp-bridge（${PROFILE}，启用 Velopack）"
     else
-        cargo build -p melody-app -p melody-mcp-bridge
+        echo "==> 构建 melody-app 与 melody-mcp-bridge（${PROFILE}）"
+    fi
+    if [[ "${PROFILE}" == "release" ]]; then
+        cargo build --release -p melody-app -p melody-mcp-bridge "${BUILD_FEATURES[@]}"
+    else
+        cargo build -p melody-app -p melody-mcp-bridge "${BUILD_FEATURES[@]}"
     fi
 fi
 

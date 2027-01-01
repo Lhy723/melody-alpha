@@ -155,8 +155,37 @@ jobs:
         with:
           key: macos-26-release
 
-      - name: Bundle .app
-        run: ./scripts/bundle-macos.sh
+      - name: Bundle .app (with Velopack updater)
+        run: ./scripts/bundle-macos.sh --velopack
+
+      - name: Setup .NET 8 and install Velopack CLI (vpk)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Pack Velopack update feed & nupkg (macOS arm64)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dotnet tool install -g vpk || dotnet tool update -g vpk
+          export PATH="$HOME/.dotnet/tools:$PATH"
+          mkdir -p target/velopack-macos
+          # 若历史 Release 已有 osx-arm64 feed，先拉下来供 vpk 自动生成增量 delta 包。
+          vpk osx download github \
+            --repoUrl "https://github.com/${{ github.repository }}" \
+            --token "${GH_TOKEN}" \
+            --channel osx-arm64 \
+            --outputDir target/velopack-macos || echo "No previous osx-arm64 Velopack feed yet; building full package only."
+          vpk osx pack \
+            --packId "dev.melody.alpha" \
+            --packVersion "${VERSION}" \
+            --packDir "target/bundle/Melody Alpha.app" \
+            --packTitle "Melody Alpha" \
+            --channel osx-arm64 \
+            --outputDir target/velopack-macos
+          ls -lh target/velopack-macos
 
       - name: Verify signature, Info.plist and size
         run: |
@@ -232,6 +261,18 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Upload macOS Velopack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: melody-alpha-velopack-macos-arm64
+          path: |
+            target/velopack-macos/releases.osx-arm64.json
+            target/velopack-macos/assets.osx-arm64.json
+            target/velopack-macos/*-full.nupkg
+            target/velopack-macos/*-delta.nupkg
+          if-no-files-found: warn
+          retention-days: 14
+
   package-windows:
     name: Package (Windows x86_64)
     needs: prepare
@@ -277,9 +318,47 @@ jobs:
           }
           Write-Host "OK: package-windows.ps1 parses under Windows PowerShell 5.1 (UTF-8 BOM + syntax)."
 
-      - name: Package Windows portable .zip
+      - name: Package Windows portable .zip (with Velopack updater)
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/package-windows.ps1 -Profile release
+        run: pwsh -NoProfile -File scripts/package-windows.ps1 -Profile release -Velopack
+
+      - name: Setup .NET 8 and install Velopack CLI (vpk)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Pack Velopack update feed & nupkg (Windows x64)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          dotnet tool install -g vpk
+          if ($LASTEXITCODE -ne 0) {
+            dotnet tool update -g vpk
+          }
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          New-Item -ItemType Directory -Force -Path "target/velopack-windows" | Out-Null
+          vpk win download github `
+            --repoUrl "https://github.com/${{ github.repository }}" `
+            --token "$env:GH_TOKEN" `
+            --channel win-x64 `
+            --outputDir target/velopack-windows
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No previous win-x64 Velopack feed yet; building full package only."
+          }
+          vpk win pack `
+            --packId "dev.melody.alpha" `
+            --packVersion "$env:VERSION" `
+            --packDir "target/bundle/melody-alpha-windows-x86_64" `
+            --mainExe "melody-app.exe" `
+            --packTitle "Melody Alpha" `
+            --channel win-x64 `
+            --outputDir target/velopack-windows
+          if ($LASTEXITCODE -ne 0) {
+            throw "vpk win pack failed with exit code $LASTEXITCODE"
+          }
+          Get-ChildItem target/velopack-windows
 
       - name: Install Inno Setup
         shell: pwsh
@@ -373,6 +452,18 @@ jobs:
             target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe
             target/bundle/melody-alpha-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe.sha256
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows Velopack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: melody-alpha-velopack-windows-x64
+          path: |
+            target/velopack-windows/releases.win-x64.json
+            target/velopack-windows/assets.win-x64.json
+            target/velopack-windows/*-full.nupkg
+            target/velopack-windows/*-delta.nupkg
+          if-no-files-found: warn
           retention-days: 14
 
   release-notes:
@@ -585,6 +676,12 @@ jobs:
             "dist/melody-alpha-${VERSION}-windows-x86_64.zip"
             "dist/melody-alpha-${VERSION}-windows-x86_64.zip.sha256"
           )
+          # 一并上传 Velopack 更新索引（releases.*.json / assets.*.json）与全量/增量 .nupkg。
+          shopt -s nullglob
+          for f in dist/releases.*.json dist/assets.*.json dist/*.nupkg; do
+            assets+=("$f")
+          done
+          shopt -u nullglob
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; updating notes and re-uploading assets"

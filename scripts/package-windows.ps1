@@ -36,7 +36,9 @@ param(
     [ValidateSet("release", "debug")]
     [string]$Profile = "release",
 
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+
+    [switch]$Velopack
 )
 
 Set-StrictMode -Version Latest
@@ -100,10 +102,15 @@ Write-Step "构建配置：$Profile（版本 $Version，目标三元组 $HostTri
 if ($SkipBuild) {
     Write-Step "跳过构建（-SkipBuild），复用 $ExePath"
 } else {
-    Write-Step "构建 melody-app 与 melody-mcp-bridge（$Profile）"
     $CargoArgs = @("build", "-p", "melody-app", "-p", "melody-mcp-bridge")
     if ($Profile -eq "release") {
         $CargoArgs += "--release"
+    }
+    if ($Velopack) {
+        $CargoArgs += @("--features", "melody-app/updater-velopack")
+        Write-Step "构建 melody-app 与 melody-mcp-bridge（$Profile，启用 Velopack）"
+    } else {
+        Write-Step "构建 melody-app 与 melody-mcp-bridge（$Profile）"
     }
     # 无论从哪个目录调用脚本，cargo 都必须以仓库根目录为工作目录。
     Push-Location -LiteralPath $RootDir

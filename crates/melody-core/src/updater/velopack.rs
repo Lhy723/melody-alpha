@@ -15,7 +15,10 @@
 
 use std::sync::mpsc;
 
-use velopack::{sources::HttpSource, UpdateCheck, UpdateManager, UpdateOptions};
+use velopack::{
+    sources::{GithubSource, HttpSource, UpdateSource},
+    UpdateCheck, UpdateManager, UpdateOptions,
+};
 
 use super::{
     ReleaseInfo, UpdateChannel, UpdateState, UpdaterService, CURRENT_VERSION, UPDATE_FEED_ENV,
@@ -27,8 +30,8 @@ pub fn bootstrap() {
     velopack::VelopackApp::build().run();
 }
 
-/// 默认更新源地址（可在 `Info.plist`/环境变量中覆盖）。
-pub const DEFAULT_FEED_BASE: &str = "https://updates.melody-alpha.dev";
+/// 默认 GitHub 仓库更新源（直接读取本仓库 GitHub Releases 下的 `releases.<channel>.json`）。
+pub const DEFAULT_GITHUB_REPO: &str = "https://github.com/Lhy723/melody-alpha";
 
 /// Velopack 生产后端。
 pub struct VelopackUpdater {
@@ -52,15 +55,46 @@ impl std::fmt::Debug for VelopackUpdater {
     }
 }
 
-/// 解析更新源地址：环境变量优先，其次 `<base>/<channel>`。
-pub fn feed_url_for(channel: UpdateChannel) -> String {
+/// 判断是否为 GitHub 仓库根 URL（如 `https://github.com/owner/repo`），而非直链文件/CDN。
+pub fn is_github_repo_url(url: &str) -> bool {
+    let trimmed = url.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some((host, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    parts.len() == 2
+}
+
+/// 根据更新源 URL 与通道构造 Velopack `UpdateSource`：
+/// - GitHub 仓库 URL 走 `GithubSource`（`Stable` 排除 prerelease，`Beta` 包含 prerelease）；
+/// - 其余 HTTP(S) URL 走 `HttpSource`（兼容自建 CDN / Cloudflare R2 / 本地测试源）。
+fn source_for(feed_url: &str, channel: UpdateChannel) -> Box<dyn UpdateSource> {
+    if is_github_repo_url(feed_url) {
+        let include_prerelease = matches!(channel, UpdateChannel::Beta);
+        Box::new(GithubSource::new(feed_url, None, include_prerelease))
+    } else {
+        Box::new(HttpSource::new(feed_url))
+    }
+}
+
+/// 解析更新源地址：`MELODY_UPDATE_FEED` 环境变量优先，其次使用默认 GitHub 仓库。
+pub fn feed_url_for(_channel: UpdateChannel) -> String {
     if let Ok(url) = std::env::var(UPDATE_FEED_ENV) {
         let url = url.trim();
         if !url.is_empty() {
             return url.to_string();
         }
     }
-    format!("{DEFAULT_FEED_BASE}/{}", channel.id())
+    DEFAULT_GITHUB_REPO.to_string()
 }
 
 impl VelopackUpdater {
@@ -86,12 +120,12 @@ impl VelopackUpdater {
             return Err(error.clone());
         }
 
-        let options = UpdateOptions {
-            ExplicitChannel: Some(self.channel.id().to_string()),
-            ..Default::default()
-        };
+        // 保持 `ExplicitChannel: None`，让 Velopack 自动读取安装包内由 `vpk pack --channel`
+        // 写入的平台通道（`osx-arm64` / `win-x64`），避免跨平台误下载对方资产。
+        let options = UpdateOptions::default();
+        let source = source_for(&self.feed_url, self.channel);
 
-        match UpdateManager::new(HttpSource::new(&self.feed_url), Some(options), None) {
+        match UpdateManager::new_boxed(source, Some(options), None) {
             Ok(manager) => {
                 self.manager = Some(manager.clone());
                 Ok(manager)
@@ -122,14 +156,14 @@ impl VelopackUpdater {
 }
 
 /// 把 Velopack 资产转换成 UI 用的 [`ReleaseInfo`]。
-fn release_from_asset(asset: &velopack::VelopackAsset) -> ReleaseInfo {
+fn release_from_asset(asset: &velopack::VelopackAsset, channel: UpdateChannel) -> ReleaseInfo {
     ReleaseInfo {
         version: asset.Version.clone(),
         notes: asset.NotesMarkdown.clone(),
         published_at: None,
         size_bytes: asset.Size,
         download_url: Some(asset.FileName.clone()),
-        channel: UpdateChannel::Stable.id().to_string(),
+        channel: channel.id().to_string(),
     }
 }
 
@@ -173,7 +207,7 @@ impl UpdaterService for VelopackUpdater {
 
         match manager.check_for_updates() {
             Ok(UpdateCheck::UpdateAvailable(info)) => {
-                let release = release_from_asset(&info.TargetFullRelease);
+                let release = release_from_asset(&info.TargetFullRelease, self.channel);
                 tracing::info!(
                     current = CURRENT_VERSION,
                     available = %release.version,
@@ -268,16 +302,31 @@ impl UpdaterService for VelopackUpdater {
 
 #[cfg(test)]
 mod tests {
-    use super::{feed_url_for, release_from_asset, VelopackUpdater};
+    use super::{
+        feed_url_for, is_github_repo_url, release_from_asset, VelopackUpdater, DEFAULT_GITHUB_REPO,
+    };
     use crate::updater::{UpdateChannel, UpdateState, UpdaterService, UPDATE_FEED_ENV};
 
     #[test]
-    fn feed_url_prefers_environment_override() {
+    fn feed_url_defaults_to_github_repo() {
         // 该测试不并发写环境变量，只用默认分支避免污染其他测试。
         if std::env::var(UPDATE_FEED_ENV).is_err() {
-            assert!(feed_url_for(UpdateChannel::Stable).ends_with("/stable"));
-            assert!(feed_url_for(UpdateChannel::Beta).ends_with("/beta"));
+            assert_eq!(feed_url_for(UpdateChannel::Stable), DEFAULT_GITHUB_REPO);
+            assert_eq!(feed_url_for(UpdateChannel::Beta), DEFAULT_GITHUB_REPO);
         }
+    }
+
+    #[test]
+    fn is_github_repo_url_distinguishes_repo_and_http_feed() {
+        assert!(is_github_repo_url("https://github.com/Lhy723/melody-alpha"));
+        assert!(is_github_repo_url(
+            "https://github.com/Lhy723/melody-alpha/"
+        ));
+        assert!(!is_github_repo_url(
+            "https://github.com/Lhy723/melody-alpha/releases/latest/download"
+        ));
+        assert!(!is_github_repo_url("https://updates.example.com/stable"));
+        assert!(!is_github_repo_url("not-a-url"));
     }
 
     #[test]
@@ -289,9 +338,10 @@ mod tests {
             FileName: "melody-1.2.3-full.nupkg".to_string(),
             ..Default::default()
         };
-        let release = release_from_asset(&asset);
+        let release = release_from_asset(&asset, UpdateChannel::Beta);
         assert_eq!(release.version, "1.2.3");
         assert_eq!(release.size_bytes, 2048);
+        assert_eq!(release.channel_kind(), UpdateChannel::Beta);
         assert_eq!(release.note_lines(), vec!["修复托盘"]);
     }
 
