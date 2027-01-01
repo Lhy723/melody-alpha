@@ -11357,6 +11357,16 @@ fn send_long_press_menu_plain_click_queue_and_steer(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| view.engine.borrow().is_some()),
         "真实配置目录应带引擎"
     );
+    // 本用例测试的是视图层长按菜单与发送命令派发（后续引擎事件均通过 `apply_engine_events` 手工注入）。
+    // 关闭后台引擎线程并停掉事件泵，保留 `view.engine` 句柄为 `Some`，避免不存在的假预设
+    // `"outline-send-test-agent"` 异步回传 `Status::Error`——一旦它在步骤 4/4c 按下发送键前后
+    // 落地，`wb-composer-stop` 消失会让 `wb-composer-send` 右移 36px，导致命中落空或悬停离开取消计时。
+    view.update(cx, |view, _| {
+        if let Some(handle) = view.engine.borrow().as_ref() {
+            handle.shutdown_all();
+        }
+        view.engine_pump = None;
+    });
 
     let user_count = |cx: &mut VisualTestContext, session_id: &str| -> usize {
         view.read_with(cx, |view, _| {
@@ -11407,14 +11417,6 @@ fn send_long_press_menu_plain_click_queue_and_steer(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| view.statuses.get(&session_id).copied()),
         Some(SessionStatus::Running)
     );
-
-    // 让引擎对首条消息的状态事件先落地，避免人工切回空闲后被迟到的状态重绘打断长按。
-    cx.executor()
-        .advance_clock(std::time::Duration::from_millis(300));
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
 
     // 2. 空闲时按住发送键：450ms 到点才弹菜单，松手不发送。
     view.update(cx, |view, cx| {
@@ -11538,6 +11540,7 @@ fn send_long_press_menu_plain_click_queue_and_steer(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(send.center(), None, Modifiers::default());
     cx.run_until_parked();
     cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
     cx.executor()
         .advance_clock(hold_ms + std::time::Duration::from_millis(60));
     cx.run_until_parked();
@@ -11619,6 +11622,7 @@ fn send_long_press_menu_plain_click_queue_and_steer(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(send.center(), None, Modifiers::default());
     cx.run_until_parked();
     cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
     cx.executor()
         .advance_clock(hold_ms + std::time::Duration::from_millis(20));
     cx.run_until_parked();
@@ -11823,6 +11827,7 @@ fn send_menu_dismisses_on_outside_press_and_cancels_hold_on_leave(cx: &mut TestA
     let send = cx.debug_bounds("wb-composer-send").expect("发送键");
     cx.simulate_mouse_move(send.center(), None, Modifiers::default());
     cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
     cx.executor()
         .advance_clock(hold_ms + std::time::Duration::from_millis(20));
     cx.run_until_parked();
@@ -11876,6 +11881,7 @@ fn send_menu_dismisses_on_outside_press_and_cancels_hold_on_leave(cx: &mut TestA
     cx.simulate_mouse_move(send.center(), None, Modifiers::default());
     cx.run_until_parked();
     cx.simulate_mouse_down(send.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
     cx.executor()
         .advance_clock(hold_ms + std::time::Duration::from_millis(20));
     cx.run_until_parked();
