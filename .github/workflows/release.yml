@@ -169,19 +169,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          dotnet tool install -g vpk || dotnet tool update -g vpk
+          dotnet tool install -g vpk --version 1.2.161 || dotnet tool update -g vpk --version 1.2.161
           export PATH="$HOME/.dotnet/tools:$PATH"
           mkdir -p target/velopack-macos
           # 若历史 Release 已有 osx-arm64 feed，先拉下来供 vpk 自动生成增量 delta 包。
-          vpk osx download github \
+          vpk download github \
             --repoUrl "https://github.com/${{ github.repository }}" \
             --token "${GH_TOKEN}" \
             --channel osx-arm64 \
             --outputDir target/velopack-macos || echo "No previous osx-arm64 Velopack feed yet; building full package only."
-          vpk osx pack \
+          vpk pack \
             --packId "dev.melody.alpha" \
             --packVersion "${VERSION}" \
             --packDir "target/bundle/Melody Alpha.app" \
+            --mainExe "melody-app" \
             --packTitle "Melody Alpha" \
             --channel osx-arm64 \
             --outputDir target/velopack-macos
@@ -333,13 +334,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          dotnet tool install -g vpk
+          dotnet tool install -g vpk --version 1.2.161
           if ($LASTEXITCODE -ne 0) {
-            dotnet tool update -g vpk
+            dotnet tool update -g vpk --version 1.2.161
           }
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
           New-Item -ItemType Directory -Force -Path "target/velopack-windows" | Out-Null
-          vpk win download github `
+          vpk download github `
             --repoUrl "https://github.com/${{ github.repository }}" `
             --token "$env:GH_TOKEN" `
             --channel win-x64 `
@@ -347,7 +348,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             Write-Host "No previous win-x64 Velopack feed yet; building full package only."
           }
-          vpk win pack `
+          vpk pack `
             --packId "dev.melody.alpha" `
             --packVersion "$env:VERSION" `
             --packDir "target/bundle/melody-alpha-windows-x86_64" `
@@ -356,7 +357,7 @@ jobs:
             --channel win-x64 `
             --outputDir target/velopack-windows
           if ($LASTEXITCODE -ne 0) {
-            throw "vpk win pack failed with exit code $LASTEXITCODE"
+            throw "vpk pack failed with exit code $LASTEXITCODE"
           }
           Get-ChildItem target/velopack-windows
 
