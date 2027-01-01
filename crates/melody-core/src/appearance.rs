@@ -452,6 +452,11 @@ pub struct AppearanceSettings {
     /// 补成 `false`，完全向后兼容；开启后侧边栏伸缩、页面切换等过渡全部
     /// 退化为 0ms 即时切换（无障碍 / 低功耗场景）。
     pub reduce_motion: bool,
+    /// 主窗口是否置顶（对齐 Kettu `appearance.alwaysOnTop`）。
+    ///
+    /// 默认 `false`。注意当前 `gpui-pre-0.3.14` 尚未提供运行时 `set_window_level`
+    /// 安全 API，且工作区禁止 `unsafe_code`，因此目前先完成配置与顶栏状态对齐。
+    pub always_on_top: bool,
 }
 
 impl Default for AppearanceSettings {
@@ -469,6 +474,7 @@ impl Default for AppearanceSettings {
             sidebar_vibrancy: true,
             sidebar_opacity: SIDEBAR_OPACITY_DEFAULT,
             reduce_motion: false,
+            always_on_top: false,
         }
     }
 }
@@ -1120,6 +1126,7 @@ mod tests {
             sidebar_vibrancy: false,
             sidebar_opacity: 0.6,
             reduce_motion: true,
+            always_on_top: true,
         };
         settings.reset();
 

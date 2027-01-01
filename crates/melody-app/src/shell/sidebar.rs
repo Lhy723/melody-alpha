@@ -369,7 +369,7 @@ pub fn bot_group_sections(
 pub struct WorkbenchSidebarData {
     /// 当前高亮导航项。
     pub active: WorkbenchNav,
-    /// 侧栏是否钉住。
+    /// 主窗口是否置顶（对齐 Kettu `appearance.alwaysOnTop`）。
     pub pinned: bool,
     /// 底栏用户名。
     pub display_name: String,
@@ -453,7 +453,7 @@ pub enum SidebarAction {
     OpenWorkbench,
     /// 打开设置页。
     OpenSettings,
-    /// 钉住 / 取消钉住侧栏。
+    /// 切换主窗口置顶状态（对齐 Kettu `toggleAlwaysOnTop`）。
     TogglePin,
     /// 打开全局搜索（命令面板）。
     OpenSearch,
@@ -1729,7 +1729,9 @@ impl SidebarView {
 
         let on_pin = Some(self.handler(SidebarAction::TogglePin));
         let on_search = Some(self.handler(SidebarAction::OpenSearch));
-        let on_new = Some(self.handler(SidebarAction::NewSession));
+        // 对齐 Kettu `DEFAULT_TOOLBAR_HIDDEN`：顶栏「新建会话」按钮默认隐藏，
+        // 侧栏导航第一行已常驻「新建会话」入口。
+        let on_new = None;
 
         // 跨帧动效状态每个窗口一份：`SidebarView` 是 `RenderOnce`，滑行几何与
         // 悬停行必须活在元素之外，否则每次重绘都会从起点重新起跑。

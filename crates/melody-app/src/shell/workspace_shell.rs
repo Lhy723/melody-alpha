@@ -192,7 +192,8 @@ impl WorkspaceShell {
                     Button::new("main-card-expand-sidebar")
                         .ghost()
                         .small()
-                        .icon(Icon::new(IconName::PanelLeftOpen).size_4())
+                        .size(px(28.))
+                        .icon(Icon::new(IconName::PanelLeft).size_4())
                         .tooltip(crate::shortcuts::sidebar_toggle_tooltip(true))
                         .on_click(move |event, window, cx| on_expand_sidebar(event, window, cx)),
                 );

@@ -7,8 +7,8 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
-    h_flex, Disableable as _, Icon, InteractiveElementExt as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    h_flex, ActiveTheme as _, Disableable as _, Icon, InteractiveElementExt as _, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -86,13 +86,17 @@ pub struct SidebarTitleBar {
     pub drag_state: Rc<Cell<bool>>,
 }
 
+/// 常规标题栏图标按钮尺寸（对齐 Kettu `TITLE_BUTTON` / `.ui-as-icon-btn`：28×28）。
+const TITLE_BUTTON_SIZE: Pixels = px(28.);
+/// 后退 / 前进 / 置顶按钮宽度（对齐 Kettu `shell.css` `[data-history]` / `[data-pin-window]`：24px）。
+const COMPACT_TITLE_BUTTON_WIDTH: Pixels = px(24.);
+/// 后退 / 前进尖括号图标尺寸（对齐 Kettu `back-forward.tsx`：19px，平衡 24×24 网格内 50% 高度）。
+const HISTORY_ICON_SIZE: Pixels = px(19.);
+
 impl RenderOnce for SidebarTitleBar {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let toggle_icon = if self.collapsed {
-            IconName::PanelLeftOpen
-        } else {
-            IconName::PanelLeftClose
-        };
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // 对齐 Kettu `SidebarToggle`：折叠与展开统一使用无箭头的 `SidebarLeftIcon`（`PanelLeft`）。
+        let toggle_icon = IconName::PanelLeft;
         // 键位按平台显示：macOS `(⌘B)`，Windows / Linux `(Ctrl+B)`；
         // 键位本身仍然只有 `shortcuts::SHORTCUT_SPECS` 一份。
         let toggle_tooltip = crate::shortcuts::sidebar_toggle_tooltip(self.collapsed);
@@ -113,15 +117,32 @@ impl RenderOnce for SidebarTitleBar {
         );
 
         let pin_button = self.on_pin.map(|handler| {
-            Button::new("sidebar-pin")
-                .ghost()
+            let accent = cx.theme().accent;
+            let button = if self.pinned {
+                // 对齐 Kettu `shell.css` `[data-pin-window][aria-pressed='true']`：
+                // 置顶激活态使用强调色浅底 + 强调色描边 + 强调色图标。
+                let variant = ButtonCustomVariant::new(cx)
+                    .color(accent.alpha(0.12))
+                    .foreground(accent)
+                    .hover(accent.alpha(0.16))
+                    .active(accent.alpha(0.20));
+                Button::new("sidebar-pin")
+                    .custom(variant)
+                    .border_1()
+                    .border_color(accent.alpha(0.30))
+            } else {
+                Button::new("sidebar-pin").ghost()
+            };
+            button
                 .small()
-                .selected(self.pinned)
+                .w(COMPACT_TITLE_BUTTON_WIDTH)
+                .h(TITLE_BUTTON_SIZE)
+                .ml(px(2.))
                 .icon(Icon::new(IconName::Pin).size_4())
                 .tooltip(if self.pinned {
-                    "取消钉住侧栏"
+                    "取消置顶窗口"
                 } else {
-                    "钉住侧栏"
+                    "置顶窗口"
                 })
                 .on_click(move |event, window, cx| handler(event, window, cx))
         });
@@ -129,6 +150,7 @@ impl RenderOnce for SidebarTitleBar {
             Button::new("sidebar-search")
                 .ghost()
                 .small()
+                .size(TITLE_BUTTON_SIZE)
                 .icon(Icon::new(IconName::Search).size_4())
                 .tooltip(shortcut_tooltip("搜索", "open-command-palette"))
                 .on_click(move |event, window, cx| handler(event, window, cx))
@@ -137,17 +159,30 @@ impl RenderOnce for SidebarTitleBar {
             Button::new("sidebar-new")
                 .ghost()
                 .small()
+                .size(TITLE_BUTTON_SIZE)
                 .icon(Icon::new(IconName::SquarePen).size_4())
                 .tooltip(shortcut_tooltip("新建会话", "new-workbench-session"))
                 .on_click(move |event, window, cx| handler(event, window, cx))
         });
 
+        let has_right_actions = search_button.is_some() || new_button.is_some();
+        let right_actions = has_right_actions.then(|| {
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(2.))
+                .when_some(search_button, |this, button| this.child(button))
+                .when_some(new_button, |this, button| this.child(button))
+        });
+
+        // 对齐 Kettu `DEFAULT_TOOLBAR_LEFT` / `DEFAULT_TOOLBAR_RIGHT`：
+        // 左组：[折叠, <, >, 置顶]；右组：[搜索（新建会话默认隐藏）]。
         h_flex()
             .id("sidebar-titlebar")
             .h(TITLEBAR_HEIGHT)
             .flex_shrink_0()
             .items_center()
-            .gap(px(2.))
+            .gap_0()
             .pl(TITLEBAR_LEADING_PADDING)
             .pr(px(8.))
             .text_color(self.text)
@@ -155,6 +190,8 @@ impl RenderOnce for SidebarTitleBar {
                 Button::new("sidebar-toggle")
                     .ghost()
                     .small()
+                    .size(TITLE_BUTTON_SIZE)
+                    .mr(px(2.))
                     .icon(Icon::new(toggle_icon).size_4())
                     .tooltip(toggle_tooltip)
                     .on_click(move |event, window, cx| (self.on_toggle)(event, window, cx)),
@@ -162,14 +199,13 @@ impl RenderOnce for SidebarTitleBar {
             .child(back_button)
             .child(forward_button)
             .when_some(pin_button, |this, button| this.child(button))
-            .when_some(search_button, |this, button| this.child(button))
             // 顶栏空白处：按住拖动整个窗口，双击执行系统标题栏双击行为。
             .child(
                 drag_area("sidebar-titlebar-drag", self.drag_state.clone())
                     .flex_1()
                     .h_full(),
             )
-            .when_some(new_button, |this, button| this.child(button))
+            .when_some(right_actions, |this, group| this.child(group))
     }
 }
 
@@ -198,7 +234,9 @@ fn history_button(
     let mut button = Button::new(id)
         .ghost()
         .small()
-        .icon(Icon::new(icon).size_4());
+        .w(COMPACT_TITLE_BUTTON_WIDTH)
+        .h(TITLE_BUTTON_SIZE)
+        .icon(Icon::new(icon).with_size(HISTORY_ICON_SIZE));
 
     match handler {
         Some(handler) => {

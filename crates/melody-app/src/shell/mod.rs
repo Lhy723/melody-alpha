@@ -2922,18 +2922,7 @@ impl ShellView {
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        // 钉住契约：已展开且钉住的侧栏不会被折叠按钮收起；要收起先取消钉住。
-        // 若历史配置留下了「钉住 + 折叠」，仍允许展开，避免卡死。
-        let (pinned, collapsed) = {
-            let state = self.app_state.read(cx);
-            (
-                state.config_snapshot().sidebar_nav.pinned,
-                state.sidebar_collapsed(),
-            )
-        };
-        if pinned && !collapsed {
-            return;
-        }
+        // 顶栏图钉按钮已对齐 Kettu 改为「窗口置顶」，不再锁定侧栏折叠。
         self.app_state
             .update(cx, |state, cx| state.toggle_sidebar(cx));
     }
@@ -3644,12 +3633,13 @@ impl ShellView {
             SidebarAction::OpenWorkbench => self.navigate_to(ShellRoute::Workbench, cx),
             SidebarAction::OpenSettings => self.navigate_to(ShellRoute::Settings, cx),
             SidebarAction::TogglePin => {
-                let next_pinned = !self.app_state.read(cx).config_snapshot().sidebar_nav.pinned;
-                self.update_sidebar_nav(cx, |nav| nav.pinned = next_pinned);
-                if next_pinned {
-                    self.app_state
-                        .update(cx, |state, cx| state.set_sidebar_collapsed(false, cx));
-                }
+                // 对齐 Kettu `toggleAlwaysOnTop`：切换并持久化 `appearance.always_on_top`。
+                // 注：`gpui-pre-0.3.14` 尚未提供运行时 `set_window_level` 安全 API，
+                // 且工作区禁止 `unsafe_code`，此处暂不强行改原生窗口层级。
+                let mut appearance = self.app_state.read(cx).appearance().clone();
+                appearance.always_on_top = !appearance.always_on_top;
+                self.app_state
+                    .update(cx, |state, cx| state.set_appearance(appearance, cx));
             }
             SidebarAction::OpenSearch => self.toggle_command_palette(window, cx),
             SidebarAction::DismissUpdates => {
@@ -4641,9 +4631,10 @@ impl Render for ShellView {
             }
             _ => (0, String::new()),
         };
+        let always_on_top = self.app_state.read(cx).appearance().always_on_top;
         let workbench = (mode == SidebarMode::Workbench).then(|| WorkbenchSidebarData {
             active: workbench_nav_for(&self.route),
-            pinned: nav_settings.pinned,
+            pinned: always_on_top,
             display_name: nav_settings.display_name.clone(),
             bot_sections: bot_group_sections(
                 &nav_settings.bots,
