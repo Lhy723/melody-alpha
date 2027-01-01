@@ -166,6 +166,7 @@ fn local_utc_offset_seconds() -> i64 {
 }
 
 /// 解析 `date +%z` 的 `+HHMM` / `-HHMM`（也接受 `+HH:MM`）。
+#[cfg(any(unix, test))]
 fn parse_utc_offset(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     let sign = match bytes.first()? {
