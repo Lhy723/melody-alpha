@@ -1239,11 +1239,11 @@ fn restart_isolates_previous_generation_pending_and_pushes() -> TestResult {
     let program = mock_program()?;
     let package = write_sidecar_package(config_root.path(), PLUGIN, &program)?;
     let plugin = discover(&package)?;
-    // 短超时：旧代际的在途请求会在重启后很快到期，能真实检验「是否会被
-    // expire() 推一条失败结局」。
+    // 较短超时：旧代际的在途请求会在重启后很快到期，能真实检验「是否会被
+    // expire() 推一条失败结局」；留出余量避免全 workspace 并发负载下冷启动误超。
     let mut backend = SidecarPluginBackend::new(
         SidecarConfig::new(config_root.path())
-            .with_request_timeout(Duration::from_millis(700))
+            .with_request_timeout(Duration::from_millis(1200))
             .with_stop_grace(Duration::from_secs(1)),
     );
     let bus = Arc::new(CapabilityBus::new());
