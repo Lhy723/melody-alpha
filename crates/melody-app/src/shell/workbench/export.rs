@@ -258,7 +258,9 @@ pub(super) fn conversation_markdown(
     let mut skip_history_tools = false;
     for block in blocks {
         match block {
-            Block::User { text, message_id } => {
+            Block::User {
+                text, message_id, ..
+            } => {
                 flush_turn(&mut body, &stored_items, &mut cursor, &mut turn);
                 skip_history_tools = false;
                 if let Some(id) = message_id.as_deref() {
@@ -727,7 +729,7 @@ fn utc_parts(ms: i64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 /// 公历日期（Howard Hinnant 的 civil_from_days 算法）。
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(super) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -805,6 +807,7 @@ mod tests {
         Block::User {
             text: text.to_string(),
             message_id: message_id.map(str::to_string),
+            created_at: None,
         }
     }
 
@@ -817,6 +820,7 @@ mod tests {
             usage: None,
             duration_ms: 0,
             message_id: message_id.map(str::to_string),
+            created_at: None,
         })
     }
 

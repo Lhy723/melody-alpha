@@ -234,6 +234,8 @@ pub(super) enum Block {
         text: String,
         /// 数据库消息 id（历史块才有；实时块落库前为 `None`）。
         message_id: Option<String>,
+        /// 创建时间戳（毫秒，UTC epoch；来自数据库或本地发送时刻）。
+        created_at: Option<i64>,
     },
     /// 一段助手回复（正文 + 思考 + 用量）。
     Assistant(AssistantBlock),
@@ -272,6 +274,15 @@ pub(super) struct AssistantBlock {
     pub duration_ms: u64,
     /// 数据库消息 id（历史块才有；实时块落库前为 `None`）。
     pub message_id: Option<String>,
+    /// 创建时间戳（毫秒，UTC epoch；来自数据库或本地流式起点）。
+    pub created_at: Option<i64>,
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl AssistantBlock {
@@ -284,6 +295,7 @@ impl AssistantBlock {
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: Some(now_epoch_ms()),
         }
     }
 }
@@ -400,6 +412,7 @@ impl ChatState {
         self.blocks.push(Block::User {
             text,
             message_id: None,
+            created_at: Some(now_epoch_ms()),
         });
         self.stick = true;
     }
@@ -610,6 +623,7 @@ impl ChatState {
                 self.blocks.push(Block::User {
                     text: message.content,
                     message_id: Some(message.id),
+                    created_at: Some(message.created_at),
                 });
                 continue;
             }
@@ -629,6 +643,7 @@ impl ChatState {
                 usage,
                 duration_ms: 0,
                 message_id: Some(message.id),
+                created_at: Some(message.created_at),
             }));
             for tool in message.tools {
                 self.blocks.push(Block::Tool {
@@ -751,6 +766,7 @@ mod tests {
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         })
     }
 
@@ -808,6 +824,7 @@ mod tests {
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         }));
         chat.blocks.push(Block::Assistant(AssistantBlock {
             text: "最终答案".to_string(),
@@ -817,6 +834,7 @@ mod tests {
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         }));
         chat.blocks.push(Block::Notice {
             text: "收尾".to_string(),

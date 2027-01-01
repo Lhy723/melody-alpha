@@ -1071,8 +1071,21 @@ impl ShellView {
         let split_toggle: SplitToggleHandler = Rc::new(move |window, cx| {
             let _ = weak_shell.update(cx, |shell, cx| shell.toggle_workbench_split(window, cx));
         });
+        let weak_shell_activate = cx.weak_entity();
+        let on_activate = Rc::new(move |cx: &mut App| {
+            let weak_shell = weak_shell_activate.clone();
+            // 延后到当前 update 栈帧退出后执行，避免壳层同步调 `select_session` 时重入更新 `ShellView`。
+            cx.defer(move |cx| {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    if shell.route != ShellRoute::Workbench {
+                        shell.navigate_to(ShellRoute::Workbench, cx);
+                    }
+                });
+            });
+        });
         shell.workbench_view.update(cx, |view, _| {
             view.set_split_toggle(split_toggle);
+            view.set_on_activate(on_activate);
         });
         if initial_split_open {
             shell.ensure_workbench_secondary(window, cx);

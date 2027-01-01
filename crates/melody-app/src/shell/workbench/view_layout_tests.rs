@@ -142,6 +142,7 @@ fn long_markdown_table_keeps_composer_visible_and_scrollable(cx: &mut TestAppCon
         usage: None,
         duration_ms: 0,
         message_id: None,
+        created_at: None,
     }));
     chat.loaded = true;
     view.update(cx, |view, cx| {
@@ -1883,6 +1884,7 @@ fn chat_width_modes_switch_between_fixed_and_full(cx: &mut TestAppContext) {
     chat.blocks.push(Block::User {
         text: "你好".to_string(),
         message_id: None,
+        created_at: None,
     });
     chat.loaded = true;
     view.update(cx, |view, cx| {
@@ -2311,7 +2313,7 @@ fn header_tools_match_kettu_and_respect_settings(cx: &mut TestAppContext) {
         "右栏收起时应显示侧边面板按钮"
     );
 
-    // 点击看板展开右栏到 Board，并隐藏顶栏侧边面板开关。
+    // 点击看板展开悬浮看板，无顶栏标签栏时仍保留侧边面板开关（对齐 Kettu `header-tools.tsx`）。
     cx.simulate_click(board.center(), Modifiers::default());
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -2323,11 +2325,11 @@ fn header_tools_match_kettu_and_respect_settings(cx: &mut TestAppContext) {
         "点击看板应展开右栏并切到看板分页"
     );
     assert!(
-        cx.debug_bounds("wb-header-context-panel").is_none(),
-        "右栏展开后顶栏侧边面板开关应隐藏"
+        cx.debug_bounds("wb-header-context-panel").is_some(),
+        "悬浮看板无自带关闭键，顶栏侧边面板开关应保留"
     );
 
-    // 点击文件切换到 Files。
+    // 点击文件切换到停靠 Files 侧栏，此时顶栏侧边面板开关移至标签栏最右而隐藏。
     let files = cx
         .debug_bounds("wb-header-files")
         .expect("顶栏应显示文件按钮");
@@ -2340,6 +2342,10 @@ fn header_tools_match_kettu_and_respect_settings(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| view.context_panel_open()
             && view.context_panel.tab == ContextTab::Files),
         "点击文件应切到文件分页"
+    );
+    assert!(
+        cx.debug_bounds("wb-header-context-panel").is_none(),
+        "停靠侧栏展开后顶栏侧边面板开关应隐藏"
     );
 
     // 再次点击文件收起右栏，顶栏侧边面板开关恢复。
@@ -3881,6 +3887,7 @@ fn workflow_switches_session_on_step_preset_with_handoff_and_keeps_gate(cx: &mut
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         }));
     });
 
@@ -4288,6 +4295,7 @@ fn workflow_handoff_ignores_earlier_assistant_text_when_previous_step_is_tool_on
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         }));
     });
     let sid = session_id.clone();
@@ -5127,6 +5135,7 @@ fn workflow_parallel_group_runs_separate_sessions_concurrently_with_handoff(
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         }));
     });
 
@@ -7703,6 +7712,7 @@ fn fork_session_at_message_copies_history_and_opens_new_session(cx: &mut TestApp
         chat.blocks.push(Block::User {
             text: "第一条".to_string(),
             message_id: Some(first.id.clone()),
+            created_at: None,
         });
         chat.blocks.push(Block::Assistant(AssistantBlock {
             text: "第二条".to_string(),
@@ -7712,10 +7722,12 @@ fn fork_session_at_message_copies_history_and_opens_new_session(cx: &mut TestApp
             usage: None,
             duration_ms: 0,
             message_id: Some(second.id.clone()),
+            created_at: None,
         }));
         chat.blocks.push(Block::User {
             text: "第三条".to_string(),
             message_id: Some(third_id),
+            created_at: None,
         });
         view.chats.insert(source_id.clone(), chat);
         view.fork_session_at_block(1, cx);
@@ -7797,6 +7809,7 @@ fn fork_session_reports_unpersisted_live_block(cx: &mut TestAppContext) {
         chat.blocks.push(Block::User {
             text: "第一条".to_string(),
             message_id: Some(first.id.clone()),
+            created_at: None,
         });
         chat.blocks.push(Block::Assistant(AssistantBlock {
             text: "第二条".to_string(),
@@ -7806,6 +7819,7 @@ fn fork_session_reports_unpersisted_live_block(cx: &mut TestAppContext) {
             usage: None,
             duration_ms: 0,
             message_id: Some(second.id.clone()),
+            created_at: None,
         }));
         chat.blocks.push(Block::Assistant(AssistantBlock {
             text: "流式中的回复".to_string(),
@@ -7815,6 +7829,7 @@ fn fork_session_reports_unpersisted_live_block(cx: &mut TestAppContext) {
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         }));
         view.chats.insert(source_id.clone(), chat);
         view.fork_session_at_block(2, cx);
@@ -7902,11 +7917,13 @@ fn fork_session_long_session_uses_recent_tail(cx: &mut TestAppContext) {
             chat.blocks.push(Block::User {
                 text: message.content_md.clone(),
                 message_id: Some(message.id.clone()),
+                created_at: None,
             });
         }
         chat.blocks.push(Block::User {
             text: "第 601 条".to_string(),
             message_id: None,
+            created_at: None,
         });
         view.chats.insert(source_id.clone(), chat);
         view.fork_session_at_block(500, cx);
@@ -8022,6 +8039,7 @@ fn handoff_to_agent_creates_session_with_context_prompt(cx: &mut TestAppContext)
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         }));
         view.chats.insert(source_id.clone(), chat);
     });
@@ -8140,7 +8158,7 @@ fn new_session_in_new_worktree_rejects_non_git_workspace(cx: &mut TestAppContext
         view.active_workspace = Some(plain.id.clone());
         view.active_session = None;
         view.draft_session = None;
-        view.ensure_draft_session();
+        view.ensure_draft_session(cx);
         assert!(!view.new_session_in_new_worktree(cx));
         assert!(view.pending_worktree.is_none());
     });
@@ -8243,7 +8261,7 @@ fn new_session_in_new_worktree_creates_worktree_and_session(cx: &mut TestAppCont
         view.active_workspace = Some(repo.id.clone());
         view.active_session = None;
         view.draft_session = None;
-        view.ensure_draft_session();
+        view.ensure_draft_session(cx);
         assert!(view.new_session_in_new_worktree(cx));
     });
     let target = view
@@ -10180,20 +10198,27 @@ fn context_panel_artifacts_board_and_terminal_tabs_work(cx: &mut TestAppContext)
         let _ = window.draw(cx);
     });
     assert!(view.read_with(cx, |view, _| view.context_panel.tab == ContextTab::Board));
-    let other_row = cx
-        .debug_bounds("wb-context-board-row-1")
-        .expect("看板应列出其他会话");
-    cx.simulate_click(other_row.center(), Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        view.read_with(cx, |view, _| view.active_session.clone()),
-        Some(other_id.clone()),
-        "点击看板行应快速切换会话"
+    assert!(
+        cx.debug_bounds("wb-context-tab-board").is_none(),
+        "看板悬浮卡模式不渲染顶部 7-tab 栏"
     );
-    assert_eq!(
-        view.read_with(cx, |view, _| view.active_workspace.clone()),
-        Some(workspace_id.clone())
+    assert!(
+        cx.debug_bounds("wb-board-project-card").is_some(),
+        "看板应渲染顶部项目卡"
     );
+    assert!(
+        cx.debug_bounds("wb-board-git").is_some(),
+        "看板应渲染 Git 卡片"
+    );
+    assert!(
+        cx.debug_bounds("wb-board-terminal").is_some(),
+        "看板应渲染终端卡片"
+    );
+    assert!(
+        cx.debug_bounds("wb-board-sessions").is_none(),
+        "对齐 Kettu FloatingBoardRail：不再显示第 4 张会话列表卡片"
+    );
+    let _ = other_id;
 
     // 3) 「终端」页：列出已有终端，点击行切换激活终端并展开底部抽屉。
     view.update(cx, |view, cx| {
@@ -10210,6 +10235,14 @@ fn context_panel_artifacts_board_and_terminal_tabs_work(cx: &mut TestAppContext)
         }
         view.active_terminal = 0;
         cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    // 从看板悬浮轨切回常规多分页侧栏，验证终端分页仍正常。
+    view.update(cx, |view, cx| {
+        view.open_context_tab(ContextTab::Files, cx);
     });
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -10359,6 +10392,7 @@ fn cmd_f_opens_find_bar_and_steps_matches_without_motion(cx: &mut TestAppContext
     chat.blocks.push(Block::User {
         text: "Apple pie".to_string(),
         message_id: None,
+        created_at: None,
     });
     chat.blocks.push(Block::Assistant(AssistantBlock {
         text: "Another apple here".to_string(),
@@ -10368,6 +10402,7 @@ fn cmd_f_opens_find_bar_and_steps_matches_without_motion(cx: &mut TestAppContext
         usage: None,
         duration_ms: 0,
         message_id: None,
+        created_at: None,
     }));
     chat.loaded = true;
     view.update(cx, |view, cx| {
@@ -10514,6 +10549,7 @@ fn jump_to_latest_floats_when_scrolled_away_and_returns_to_bottom(cx: &mut TestA
         chat.blocks.push(Block::User {
             text: format!("第 {index} 条消息"),
             message_id: None,
+            created_at: None,
         });
     }
     chat.loaded = true;
@@ -10595,6 +10631,7 @@ fn selection_quote_pill_adds_chip_and_esc_removes_it(cx: &mut TestAppContext) {
         usage: None,
         duration_ms: 0,
         message_id: None,
+        created_at: None,
     }));
     chat.loaded = true;
     let (view, cx, session_id) = static_session_view(cx, &dir, "引用测试", chat);
@@ -10689,6 +10726,7 @@ fn find_escape_keeps_quote_chip_open(cx: &mut TestAppContext) {
         usage: None,
         duration_ms: 0,
         message_id: None,
+        created_at: None,
     }));
     chat.loaded = true;
     let (view, cx, session_id) = static_session_view(cx, &dir, "查找与引用", chat);
@@ -10776,6 +10814,7 @@ fn rendered_selection_quotes_from_anchor_and_focuses_composer(cx: &mut TestAppCo
         usage: None,
         duration_ms: 0,
         message_id: None,
+        created_at: None,
     }));
     chat.loaded = true;
     view.update(cx, |view, cx| {
@@ -10974,6 +11013,7 @@ fn link_click_opens_confirm_dialog_and_esc_cancels(cx: &mut TestAppContext) {
         usage: None,
         duration_ms: 0,
         message_id: None,
+        created_at: None,
     }));
     chat.loaded = true;
     let (view, cx, session_id) = static_session_view(cx, &dir, "链接测试", chat);
@@ -11039,6 +11079,7 @@ fn session_outline_lists_prompts_and_headings_collapses_and_jumps(cx: &mut TestA
         chat.blocks.push(Block::User {
             text: format!("用户提示 {index}\n第二行不进标题"),
             message_id: None,
+            created_at: None,
         });
         chat.blocks.push(Block::Assistant(AssistantBlock {
             text: format!(
@@ -11051,6 +11092,7 @@ fn session_outline_lists_prompts_and_headings_collapses_and_jumps(cx: &mut TestA
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         }));
     }
     chat.loaded = true;
@@ -11062,15 +11104,19 @@ fn session_outline_lists_prompts_and_headings_collapses_and_jumps(cx: &mut TestA
     let panel = cx
         .debug_bounds("wb-outline")
         .expect("有消息时应渲染大纲窄轨");
-    let transcript = cx.debug_bounds("wb-transcript").expect("对话流");
+    let chat_bounds = cx.debug_bounds("wb-chat").expect("对话区容器");
     let collapsed_row0 = cx.debug_bounds("wb-user-row-0").expect("首条消息行");
     assert!(
-        panel.left() >= transcript.left() && panel.top() >= transcript.top(),
-        "大纲面板应在对话区内"
+        (panel.left() - chat_bounds.left()).abs() <= px(1.0),
+        "收起的大纲窄轨应贴合对话区最左边缘：panel {panel:?} chat {chat_bounds:?}"
     );
     assert!(
-        panel.right() <= transcript.left() + px(40.),
-        "收起的窄轨应停在左侧留白里，不压住正文"
+        (panel.center().y - chat_bounds.center().y).abs() <= px(2.0),
+        "收起的大纲窄轨应在对话区垂直居中：panel {panel:?} chat {chat_bounds:?}"
+    );
+    assert!(
+        cx.debug_bounds("wb-outline-toggle").is_none(),
+        "收起的窄轨不带多余的展开箭头按钮"
     );
     assert!(
         panel.right() <= collapsed_row0.left(),
@@ -11090,9 +11136,8 @@ fn session_outline_lists_prompts_and_headings_collapses_and_jumps(cx: &mut TestA
         "贴底时激活最后一段"
     );
 
-    // 展开：列表列出用户提示与助手 Markdown 标题。
-    let toggle = cx.debug_bounds("wb-outline-toggle").expect("展开按钮");
-    cx.simulate_click(toggle.center(), Modifiers::default());
+    // 展开：右键点击窄轨（或触发 toggle_outline），列表列出用户提示与助手 Markdown 标题。
+    cx.simulate_mouse_down(panel.center(), MouseButton::Right, Modifiers::default());
     cx.run_until_parked();
     cx.update(|window, cx| {
         let _ = window.draw(cx);
@@ -11143,8 +11188,8 @@ fn session_outline_lists_prompts_and_headings_collapses_and_jumps(cx: &mut TestA
         "折叠后条目应收起"
     );
     assert!(
-        cx.debug_bounds("wb-outline-toggle").is_some(),
-        "折叠后仍保留展开按钮"
+        cx.debug_bounds("wb-outline-toggle").is_none(),
+        "折叠后窄轨不再保留箭头按钮"
     );
     assert!(
         cx.debug_bounds("wb-outline-dash-0").is_some(),
@@ -11166,8 +11211,11 @@ fn session_outline_lists_prompts_and_headings_collapses_and_jumps(cx: &mut TestA
     );
 
     // 再次展开并点击首条：滚到顶部并高亮首条。
-    let toggle = cx.debug_bounds("wb-outline-toggle").expect("展开按钮");
-    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.simulate_mouse_down(
+        folded_panel.center(),
+        MouseButton::Right,
+        Modifiers::default(),
+    );
     cx.run_until_parked();
     cx.update(|window, cx| {
         let _ = window.draw(cx);
@@ -11226,6 +11274,7 @@ fn outline_expansion_has_finite_width_transition(cx: &mut TestAppContext) {
     chat.blocks.push(Block::User {
         text: "第一条消息".to_string(),
         message_id: None,
+        created_at: None,
     });
     chat.blocks.push(Block::Assistant(AssistantBlock {
         text: "## 小节\n这是一段用来撑高对话流的说明文字。".repeat(3),
@@ -11235,6 +11284,7 @@ fn outline_expansion_has_finite_width_transition(cx: &mut TestAppContext) {
         usage: None,
         duration_ms: 0,
         message_id: None,
+        created_at: None,
     }));
     chat.loaded = true;
     view.update(cx, |view, cx| {
@@ -11252,11 +11302,11 @@ fn outline_expansion_has_finite_width_transition(cx: &mut TestAppContext) {
         let _ = window.draw(cx);
     });
 
-    let toggle = cx.debug_bounds("wb-outline-toggle").expect("展开按钮");
+    let rail = cx.debug_bounds("wb-outline").expect("收起的大纲窄轨");
     // 以点击时刻采样：并行测试负载下 `run_until_parked` 可能晚于 160ms 过渡结束，
     // 用点击前的时间戳仍能验证「默认动效启动了有限过渡」而非瞬切。
     let clicked_at = Instant::now();
-    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.simulate_mouse_down(rail.center(), MouseButton::Right, Modifiers::default());
     cx.run_until_parked();
     assert!(view.read_with(cx, |view, _| view.outline_open));
     assert!(
@@ -12184,4 +12234,87 @@ fn subagent_bar_lists_real_delegations_updates_and_reveals_child(cx: &mut TestAp
         cx.debug_bounds("wb-subagent-bar").is_none(),
         "子会话没有子委托时不渲染子智能体栏"
     );
+}
+
+/// 侧栏工作区行的 `+` 按钮：清掉悬停卡、展开工作区、切到新建草稿并通知壳层切回工作台路由。
+#[gpui_kit::test]
+fn workspace_add_button_creates_draft_clears_hover_and_activates_workbench(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().expect("临时目录");
+    let config = ConfigStore::new(dir.path().join("config"));
+    let app_state = cx.update(|cx| cx.new(|_| AppState::new(config, AppConfig::default())));
+    let ws_a = dir.path().join("cicada");
+    let ws_b = dir.path().join("tst");
+    std::fs::create_dir_all(&ws_a).expect("cicada");
+    std::fs::create_dir_all(&ws_b).expect("tst");
+    let activated = Rc::new(Cell::new(false));
+    let activated_flag = activated.clone();
+    let (view, a_id, b_id) = {
+        let (view, view_cx) =
+            cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+        let (a_id, b_id) = view.update(view_cx, |view, cx| {
+            view.set_on_activate(Rc::new(move |_| activated_flag.set(true)));
+            let store = view.store.as_ref().expect("store");
+            let a = store.add_workspace(&ws_a).expect("添加 cicada");
+            let b = store.add_workspace(&ws_b).expect("添加 tst");
+            view.reload(cx);
+            view.collapsed.insert(a.id.clone());
+            view.active_workspace = Some(b.id.clone());
+            view.workspace_hover
+                .update(cx, |state, _| state.hovered = Some(a.id.clone()));
+            cx.notify();
+            (a.id, b.id)
+        });
+        (view, a_id, b_id)
+    };
+    assert_ne!(a_id, b_id);
+
+    let (_sidebar, sidebar_cx) =
+        cx.add_window_view(|_, cx| WorkbenchSidebar::new(view.clone(), cx));
+    sidebar_cx.simulate_resize(size(px(260.0), px(720.0)));
+    sidebar_cx.run_until_parked();
+    sidebar_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let row_key = leak_selector(format!("wb-workspace-{a_id}"));
+    let add_key = leak_selector(format!("wb-ws-add-{a_id}"));
+    let row = sidebar_cx.debug_bounds(row_key).expect("cicada 工作区行");
+    sidebar_cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+    sidebar_cx.run_until_parked();
+    sidebar_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let add = sidebar_cx.debug_bounds(add_key).expect("工作区 + 按钮");
+    sidebar_cx.simulate_mouse_down(add.center(), MouseButton::Left, Modifiers::default());
+    sidebar_cx.run_until_parked();
+    sidebar_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    assert!(activated.get(), "点 + 必须通知壳层切回工作台路由");
+    view.read_with(sidebar_cx, |view, cx| {
+        assert_eq!(view.active_workspace.as_deref(), Some(a_id.as_str()));
+        assert!(
+            view.draft_session
+                .as_ref()
+                .is_some_and(|draft| draft.workspace_id == a_id),
+            "应为 cicada 创建未落库草稿会话"
+        );
+        assert!(
+            !view.collapsed.contains(&a_id),
+            "点 + 应顺手展开折叠的工作区"
+        );
+        assert!(
+            view.workspace_hover.read(cx).hovered.is_none(),
+            "点 + 应立即收起工作区悬停卡"
+        );
+        let nodes = view.store.as_ref().expect("store").list().expect("list");
+        let a_node = nodes
+            .iter()
+            .find(|node| node.workspace.id == a_id)
+            .expect("cicada");
+        assert!(a_node.sessions.is_empty(), "草稿会话仍不落库");
+    });
 }

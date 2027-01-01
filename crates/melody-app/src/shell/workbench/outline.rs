@@ -104,6 +104,42 @@ pub(super) struct OutlineEntry {
     pub(super) level: u8,
     /// 展示文案（用户提示为首行完整文本，标题为标题文本）。
     pub(super) label: String,
+    /// 真实创建时间戳（毫秒，UTC epoch；没有则不渲染时间）。
+    pub(super) created_at: Option<i64>,
+}
+
+/// 对齐 Kettu `filter.ts` `rowTime`：当天显示 `HH:MM`，更早显示 `M月D日`。
+pub(super) fn format_outline_time(at_ms: i64, now_ms: i64, offset_secs: i64) -> String {
+    let local_at = at_ms.div_euclid(1000) + offset_secs;
+    let local_now = now_ms.div_euclid(1000) + offset_secs;
+    let at_day = local_at.div_euclid(86_400);
+    let now_day = local_now.div_euclid(86_400);
+    if at_day == now_day {
+        let secs_in_day = local_at.rem_euclid(86_400);
+        let hour = secs_in_day / 3600;
+        let minute = (secs_in_day % 3600) / 60;
+        format!("{hour:02}:{minute:02}")
+    } else {
+        let (_, month, day) = super::export::civil_from_days(at_day);
+        format!("{month}月{day}日")
+    }
+}
+
+/// 对齐 Kettu `alignOutlineList`：把目标行尽量居中对齐到悬停列表视口内，夹紧到 `[0, max_scroll]`。
+pub(super) fn outline_hover_target_scroll(
+    index: usize,
+    row_count: usize,
+    row_h: f32,
+    list_pad: f32,
+    visible_h: f32,
+) -> f32 {
+    if row_count == 0 || visible_h <= 0.0 {
+        return 0.0;
+    }
+    let total_h = 2.0 * list_pad + row_count as f32 * row_h;
+    let max_scroll = (total_h - visible_h).max(0.0);
+    let center = list_pad + index.min(row_count - 1) as f32 * row_h + row_h * 0.5;
+    (center - visible_h * 0.5).clamp(0.0, max_scroll)
 }
 
 /// 会话大纲：真实条目 + 截断前的真实总数。
@@ -295,7 +331,9 @@ pub(super) fn build_outline(blocks: &[Block]) -> Outline {
     let mut all: Vec<OutlineEntry> = Vec::new();
     for (block_index, block) in blocks.iter().enumerate() {
         match block {
-            Block::User { text, .. } => {
+            Block::User {
+                text, created_at, ..
+            } => {
                 let label = first_line(text);
                 if !label.is_empty() {
                     all.push(OutlineEntry {
@@ -303,6 +341,7 @@ pub(super) fn build_outline(blocks: &[Block]) -> Outline {
                         kind: OutlineKind::Prompt,
                         level: 0,
                         label,
+                        created_at: *created_at,
                     });
                 }
             }
@@ -315,6 +354,7 @@ pub(super) fn build_outline(blocks: &[Block]) -> Outline {
                             kind: OutlineKind::KeyBlock,
                             level: 0,
                             label,
+                            created_at: assistant.created_at,
                         });
                     }
                 } else {
@@ -324,6 +364,7 @@ pub(super) fn build_outline(blocks: &[Block]) -> Outline {
                             kind: OutlineKind::Heading,
                             level,
                             label,
+                            created_at: assistant.created_at,
                         });
                     }
                 }
@@ -490,6 +531,7 @@ mod tests {
         Block::User {
             text: text.to_string(),
             message_id: None,
+            created_at: None,
         }
     }
 
@@ -502,6 +544,7 @@ mod tests {
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         })
     }
 
@@ -717,5 +760,32 @@ mod tests {
         hold.cancel();
         assert_eq!(hold.phase(), HoldPhase::Idle);
         assert!(!hold.is_menu_open());
+    }
+
+    #[test]
+    fn format_outline_time_matches_kettu_today_and_earlier_days() {
+        // UTC+8 2027-01-02 03:11:00 = UTC 2027-01-01 19:11:00
+        let offset = 8 * 3600;
+        let now_ms = 1_798_830_660_000_i64;
+        // 同一天 UTC+8 01:05:00
+        let same_day_ms = now_ms - (2 * 3600 + 6 * 60) * 1000;
+        assert_eq!(format_outline_time(same_day_ms, now_ms, offset), "01:05");
+        // 前一天 UTC+8 2027-01-01 23:50:00
+        let prev_day_ms = now_ms - (3 * 3600 + 21 * 60) * 1000;
+        assert_eq!(format_outline_time(prev_day_ms, now_ms, offset), "1月1日");
+        // 2026-12-28 UTC+8
+        let dec28_ms = now_ms - 5 * 86_400 * 1000;
+        assert_eq!(format_outline_time(dec28_ms, now_ms, offset), "12月28日");
+    }
+
+    #[test]
+    fn outline_hover_target_scroll_centers_and_clamps() {
+        // 20 行 × 33px + 2*5px = 670px，视口 320px → max_scroll = 350px
+        assert_eq!(outline_hover_target_scroll(0, 20, 33.0, 5.0, 320.0), 0.0);
+        let mid = outline_hover_target_scroll(10, 20, 33.0, 5.0, 320.0);
+        assert!((mid - 191.5).abs() < 1e-3, "mid={mid}");
+        assert_eq!(outline_hover_target_scroll(19, 20, 33.0, 5.0, 320.0), 350.0);
+        // 短列表不滚动
+        assert_eq!(outline_hover_target_scroll(2, 5, 33.0, 5.0, 320.0), 0.0);
     }
 }

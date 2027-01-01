@@ -125,7 +125,7 @@ pub(super) fn last_started_at(nodes: &[WorkspaceNode]) -> Option<i64> {
 }
 
 /// 本地时区相对 UTC 的秒数（含夏令时），进程内只取一次。
-fn local_utc_offset_seconds() -> i64 {
+pub(super) fn local_utc_offset_seconds() -> i64 {
     static OFFSET: OnceLock<i64> = OnceLock::new();
     *OFFSET.get_or_init(|| {
         #[cfg(unix)]

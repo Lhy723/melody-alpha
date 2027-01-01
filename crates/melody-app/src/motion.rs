@@ -1455,6 +1455,212 @@ impl FoldGlide {
     }
 }
 
+/// Kettu `floating-board-glide.ts`: 悬浮看板开合滑移动效总时长（420ms）。
+pub const FLOATING_BOARD_GLIDE_MS: Duration = Duration::from_millis(420);
+/// Kettu `floating-board-glide.ts`: 单张悬浮卡片滑行时长（300ms = `--duration-morph`）。
+pub const FLOATING_CARD_GLIDE_MS: Duration = Duration::from_millis(300);
+/// Kettu `board.css` `kb-board-rail-fade-in`: 单张卡片入场淡入时长（220ms = `--duration-slow`）。
+pub const FLOATING_CARD_FADE_IN_MS: Duration = Duration::from_millis(220);
+/// Kettu `floating-board-glide.ts`: 卡片间最大交错步长（35ms）。
+pub const FLOATING_CARD_STAGGER_MS: Duration = Duration::from_millis(35);
+/// 悬浮看板卡片数量（项目 / Git / 终端）。
+pub const FLOATING_BOARD_CARD_COUNT: usize = 3;
+
+/// Kettu `FLOATING_BOARD_CLOSE_EASING`: `cubic-bezier(0.32, 0, 0.24, 1)`。
+pub fn ease_board_close(delta: f32) -> f32 {
+    cubic_bezier(0.32, 0.0, 0.24, 1.0)(delta)
+}
+
+/// Kettu `kb-board-rail-fade-in` 关键帧映射：`0% → 0`, `30% → 0.35`, `100% → 1`（`--ease-standard`）。
+pub fn board_card_fade_in(progress: f32) -> f32 {
+    let e = ease_standard(progress.clamp(0.0, 1.0));
+    if e <= 0.3 {
+        (e / 0.3) * 0.35
+    } else {
+        0.35 + ((e - 0.3) / 0.7) * 0.65
+    }
+}
+
+/// Kettu `kb-board-rail-fade-out` 关键帧映射：`0% → 1`, `28% → 0.88`, `100% → 0`（`ease_board_close`）。
+pub fn board_card_fade_out(progress: f32) -> f32 {
+    let e = ease_board_close(progress.clamp(0.0, 1.0));
+    if e <= 0.28 {
+        1.0 - (e / 0.28) * 0.12
+    } else {
+        0.88 * (1.0 - (e - 0.28) / 0.72)
+    }
+}
+
+/// Kettu `cardStaggerStepMs`: 按总时长预算限制卡片交错步长。
+pub fn floating_card_stagger_ms(card_count: usize) -> f32 {
+    if card_count <= 1 {
+        return 0.0;
+    }
+    let total = FLOATING_BOARD_GLIDE_MS.as_secs_f32() * 1000.0;
+    let card = FLOATING_CARD_GLIDE_MS.as_secs_f32() * 1000.0;
+    let max_step = FLOATING_CARD_STAGGER_MS.as_secs_f32() * 1000.0;
+    ((total - card).max(0.0) / (card_count - 1) as f32).min(max_step)
+}
+
+/// 悬浮看板单帧采样结果：外框宽度比例 + 三张卡片独立位移与不透明度。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatingBoardSample {
+    /// 语义打开状态。
+    pub open: bool,
+    /// 各卡片位置（`0.0` = 右侧收起，`1.0` = 落位展开）。
+    pub card_pos: [f32; FLOATING_BOARD_CARD_COUNT],
+    /// 各卡片不透明度（`0.0..=1.0`）。
+    pub card_opacity: [f32; FLOATING_BOARD_CARD_COUNT],
+    /// 外层裁切容器宽度比例（取三卡最大值，保证领先卡不被左裁、退场卡不早断）。
+    pub wrapper_open: f32,
+    /// 是否仍在播动画（需要下一帧 `request_animation_frame`）。
+    pub running: bool,
+    /// 是否保持挂载（关闭滑出结束前为 `true`）。
+    pub mounted: bool,
+}
+
+/// Kettu `FloatingBoardRail` 纯函数可打断滑移状态机（无 `Window`/`App` 依赖）。
+#[derive(Debug, Clone)]
+pub struct FloatingBoardGlide {
+    open: bool,
+    session_key: Option<String>,
+    started_at: Option<Instant>,
+    from_pos: [f32; FLOATING_BOARD_CARD_COUNT],
+    from_op: [f32; FLOATING_BOARD_CARD_COUNT],
+    /// 关闭时记录每张卡实际使用的延迟（已淡出的卡不再占位延迟）。
+    close_delays_ms: [f32; FLOATING_BOARD_CARD_COUNT],
+}
+
+impl FloatingBoardGlide {
+    /// 与首帧状态对齐初始化（避免启动时无端播放展开动画）。
+    pub fn new(initial_open: bool) -> Self {
+        let v = if initial_open { 1.0 } else { 0.0 };
+        Self {
+            open: initial_open,
+            session_key: None,
+            started_at: None,
+            from_pos: [v; FLOATING_BOARD_CARD_COUNT],
+            from_op: [v; FLOATING_BOARD_CARD_COUNT],
+            close_delays_ms: [0.0; FLOATING_BOARD_CARD_COUNT],
+        }
+    }
+
+    fn snap(&mut self, open: bool, session_key: Option<&str>) {
+        let v = if open { 1.0 } else { 0.0 };
+        self.open = open;
+        self.session_key = session_key.map(str::to_string);
+        self.started_at = None;
+        self.from_pos = [v; FLOATING_BOARD_CARD_COUNT];
+        self.from_op = [v; FLOATING_BOARD_CARD_COUNT];
+        self.close_delays_ms = [0.0; FLOATING_BOARD_CARD_COUNT];
+    }
+
+    /// 同步语义打开状态与当前会话：
+    /// - 首次绑定或切换会话时直接落位（对齐 Kettu `nextFloatingBoardGlideState`）；
+    /// - `reduce_motion == true` 时瞬切；
+    /// - 途中切换时采样当前三卡位置/透明度无缝反向折返。
+    pub fn sync(
+        &mut self,
+        open: bool,
+        session_key: Option<&str>,
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        if self.session_key.is_none() && self.started_at.is_none() && open == self.open {
+            self.session_key = session_key.map(str::to_string);
+            return;
+        }
+        if self.session_key.as_deref() != session_key {
+            self.snap(open, session_key);
+            return;
+        }
+        if open == self.open {
+            return;
+        }
+        if reduce_motion {
+            self.snap(open, session_key);
+            return;
+        }
+        let current = self.sample(now);
+        self.from_pos = current.card_pos;
+        self.from_op = current.card_opacity;
+        if !open {
+            let step_ms = floating_card_stagger_ms(FLOATING_BOARD_CARD_COUNT);
+            let mut visible_following = 0usize;
+            for i in (0..FLOATING_BOARD_CARD_COUNT).rev() {
+                if self.from_op[i] > 0.02 {
+                    self.close_delays_ms[i] = visible_following as f32 * step_ms;
+                    visible_following += 1;
+                } else {
+                    self.close_delays_ms[i] = 0.0;
+                }
+            }
+        }
+        self.open = open;
+        self.started_at = Some(now);
+    }
+
+    /// 采样 `now` 时刻的外框与三张卡片插值状态。
+    pub fn sample(&self, now: Instant) -> FloatingBoardSample {
+        let Some(started_at) = self.started_at else {
+            let v = if self.open { 1.0 } else { 0.0 };
+            return FloatingBoardSample {
+                open: self.open,
+                card_pos: [v; FLOATING_BOARD_CARD_COUNT],
+                card_opacity: [v; FLOATING_BOARD_CARD_COUNT],
+                wrapper_open: v,
+                running: false,
+                mounted: self.open,
+            };
+        };
+        let elapsed_ms = now.saturating_duration_since(started_at).as_secs_f32() * 1000.0;
+        let step_ms = floating_card_stagger_ms(FLOATING_BOARD_CARD_COUNT);
+        let card_ms = FLOATING_CARD_GLIDE_MS.as_secs_f32() * 1000.0;
+        let fade_in_ms = FLOATING_CARD_FADE_IN_MS.as_secs_f32() * 1000.0;
+        let mut card_pos = [0.0; FLOATING_BOARD_CARD_COUNT];
+        let mut card_opacity = [0.0; FLOATING_BOARD_CARD_COUNT];
+        let mut max_end_ms = 0.0_f32;
+        for i in 0..FLOATING_BOARD_CARD_COUNT {
+            let delay_ms = if self.open {
+                i as f32 * step_ms
+            } else {
+                self.close_delays_ms[i]
+            };
+            max_end_ms = max_end_ms.max(delay_ms + card_ms);
+            let local_ms = (elapsed_ms - delay_ms).max(0.0);
+            let u = (local_ms / card_ms).clamp(0.0, 1.0);
+            if self.open {
+                let e_pos = ease_out_quint(u);
+                card_pos[i] = self.from_pos[i] + (1.0 - self.from_pos[i]) * e_pos;
+                let u_op = (local_ms / fade_in_ms).clamp(0.0, 1.0);
+                let k = board_card_fade_in(u_op);
+                card_opacity[i] = self.from_op[i] + (1.0 - self.from_op[i]) * k;
+            } else {
+                let e_pos = ease_board_close(u);
+                card_pos[i] = self.from_pos[i] * (1.0 - e_pos);
+                let k = board_card_fade_out(u);
+                card_opacity[i] = self.from_op[i] * k;
+            }
+        }
+        let running = elapsed_ms < max_end_ms;
+        if !running {
+            let v = if self.open { 1.0 } else { 0.0 };
+            card_pos = [v; FLOATING_BOARD_CARD_COUNT];
+            card_opacity = [v; FLOATING_BOARD_CARD_COUNT];
+        }
+        let wrapper_open = card_pos.into_iter().fold(0.0_f32, f32::max);
+        let mounted = self.open || running || wrapper_open > PRESENCE_EPSILON;
+        FloatingBoardSample {
+            open: self.open,
+            card_pos,
+            card_opacity,
+            wrapper_open,
+            running,
+            mounted,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // 说明：这里逐个导入，避免 `use super::*` 把 gpui 的 `test` 属性宏带进来，
@@ -2389,5 +2595,74 @@ mod tests {
         assert!(!parse_macos_reduce_motion("false"));
         assert!(!parse_macos_reduce_motion(""));
         assert!(!parse_macos_reduce_motion("unknown"));
+    }
+
+    #[test]
+    fn floating_board_glide_staggers_open_close_and_reverses_smoothly() {
+        use super::{
+            FloatingBoardGlide, FLOATING_BOARD_GLIDE_MS, FLOATING_CARD_GLIDE_MS,
+            FLOATING_CARD_STAGGER_MS,
+        };
+        assert_eq!(FLOATING_BOARD_GLIDE_MS, Duration::from_millis(420));
+        assert_eq!(FLOATING_CARD_GLIDE_MS, Duration::from_millis(300));
+        assert_eq!(FLOATING_CARD_STAGGER_MS, Duration::from_millis(35));
+
+        let t0 = Instant::now();
+        let mut glide = FloatingBoardGlide::new(false);
+        glide.sync(false, Some("s1"), t0, false);
+        assert!(!glide.sample(t0).mounted);
+
+        // 打开：自上而下交错（0 / 35 / 70ms）。
+        glide.sync(true, Some("s1"), t0, false);
+        let mid_open = glide.sample(t0 + Duration::from_millis(100));
+        assert!(mid_open.running && mid_open.mounted);
+        assert!(mid_open.card_pos[0] > mid_open.card_pos[1]);
+        assert!(mid_open.card_pos[1] > mid_open.card_pos[2]);
+        assert!((mid_open.wrapper_open - mid_open.card_pos[0]).abs() < 1e-5);
+
+        // 途中反向关闭：从当前采样值无缝折返，自下而上退场（终端先动、项目最后）。
+        let t_rev = t0 + Duration::from_millis(120);
+        let before_rev = glide.sample(t_rev);
+        glide.sync(false, Some("s1"), t_rev, false);
+        let after_rev = glide.sample(t_rev);
+        for i in 0..3 {
+            assert!((after_rev.card_pos[i] - before_rev.card_pos[i]).abs() < 1e-4);
+            assert!((after_rev.card_opacity[i] - before_rev.card_opacity[i]).abs() < 1e-4);
+        }
+        let end_close = glide.sample(t_rev + FLOATING_BOARD_GLIDE_MS);
+        assert!(!end_close.running && !end_close.mounted);
+        assert_eq!(end_close.card_pos, [0.0, 0.0, 0.0]);
+
+        // 完全展开后关闭：自下而上交错退场。
+        let t2 = t_rev + FLOATING_BOARD_GLIDE_MS;
+        glide.sync(true, Some("s1"), t2, false);
+        let t_open_done = t2 + FLOATING_BOARD_GLIDE_MS;
+        assert!(!glide.sample(t_open_done).running);
+        glide.sync(false, Some("s1"), t_open_done, false);
+        let mid_close = glide.sample(t_open_done + Duration::from_millis(100));
+        assert!(mid_close.running && mid_close.mounted);
+        assert!(mid_close.card_pos[0] > mid_close.card_pos[1]);
+        assert!(mid_close.card_pos[1] > mid_close.card_pos[2]);
+
+        // 切换会话跳过滑移，直接落位。
+        glide.sync(
+            false,
+            Some("s2"),
+            t_open_done + Duration::from_millis(100),
+            false,
+        );
+        let switched = glide.sample(t_open_done + Duration::from_millis(100));
+        assert!(!switched.running && !switched.mounted);
+
+        // reduce_motion 下瞬切，不调度动画帧。
+        glide.sync(
+            true,
+            Some("s2"),
+            t_open_done + Duration::from_millis(200),
+            true,
+        );
+        let reduced = glide.sample(t_open_done + Duration::from_millis(200));
+        assert!(!reduced.running && reduced.mounted);
+        assert_eq!(reduced.card_pos, [1.0, 1.0, 1.0]);
     }
 }

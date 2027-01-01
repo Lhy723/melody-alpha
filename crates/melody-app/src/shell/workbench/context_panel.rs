@@ -10,9 +10,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
-    time::{Instant, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
+#[cfg(test)]
 use agents_db::SessionStatus;
 use gpui::{StyledText, TextRun};
 use gpui_kit::assets::IconName;
@@ -31,8 +32,9 @@ use melody_engine::{
     GitStatusView, GitWorktreeView, WorkspaceCmd,
 };
 
+#[cfg(test)]
 use super::store::WorkspaceNode;
-use super::view::{icon_action, probe_dynamic, WorkbenchView};
+use super::view::{icon_action, probe, probe_dynamic, WorkbenchView};
 use crate::plugins::renderer::{palette_from_app, TokenPalette};
 use crate::plugins::widgets::code_view::{
     highlight_line, keyword_set, token_color, HighlightState,
@@ -40,8 +42,7 @@ use crate::plugins::widgets::code_view::{
 use crate::plugins::widgets::mono_font;
 use crate::settings::config_io_page::{explorer_select_arg, REVEAL_LABEL};
 use crate::shell::pages::{
-    format_bytes, scan_workspace_artifacts, session_status_label, ArtifactEntry,
-    ARTIFACTS_MAX_ENTRIES, SESSION_BOARD_MAX_ENTRIES,
+    format_bytes, scan_workspace_artifacts, ArtifactEntry, ARTIFACTS_MAX_ENTRIES,
 };
 use crate::theme_bridge::{
     CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL,
@@ -395,8 +396,198 @@ pub(super) struct ContextPanel {
     pub tab_dir: i8,
     /// 分页切换代次：换页时给分页指示条与内容区换动画 id（有限入场，不重播）。
     pub tab_seq: u64,
+    /// 「看板」仪表盘折叠卡片与箭头旋转状态（对齐 Kettu `features/board/`）。
+    board_ui: BoardUiState,
     /// 输入实体订阅（保活，输入时触发重绘）。
     pub _subscriptions: Vec<Subscription>,
+}
+
+/// 看板各区块的折叠 / 箭头动画状态（均使用 `window.request_animation_frame()`，禁止渲染内 `cx.notify()`）。
+struct BoardUiState {
+    project_open: bool,
+    project_fold: crate::motion::FoldGlide,
+    project_chevron: crate::motion::InterruptibleTransition,
+    project_path_copied_at: Option<Instant>,
+    git_open: bool,
+    git_fold: crate::motion::FoldGlide,
+    git_chevron: crate::motion::InterruptibleTransition,
+    terminal_open: bool,
+    terminal_fold: crate::motion::FoldGlide,
+    terminal_chevron: crate::motion::InterruptibleTransition,
+    terminal_ended_open: bool,
+    terminal_ended_fold: crate::motion::FoldGlide,
+    terminal_ended_chevron: crate::motion::InterruptibleTransition,
+}
+
+impl BoardUiState {
+    fn new() -> Self {
+        let dur = crate::motion::DURATION_LG;
+        Self {
+            project_open: false,
+            project_fold: crate::motion::FoldGlide::new(),
+            project_chevron: crate::motion::InterruptibleTransition::new(0.0, dur),
+            project_path_copied_at: None,
+            git_open: true,
+            git_fold: crate::motion::FoldGlide::new(),
+            git_chevron: crate::motion::InterruptibleTransition::new(1.0, dur),
+            terminal_open: true,
+            terminal_fold: crate::motion::FoldGlide::new(),
+            terminal_chevron: crate::motion::InterruptibleTransition::new(1.0, dur),
+            terminal_ended_open: false,
+            terminal_ended_fold: crate::motion::FoldGlide::new(),
+            terminal_ended_chevron: crate::motion::InterruptibleTransition::new(0.0, dur),
+        }
+    }
+
+    fn fold_mut(&mut self, key: BoardSectionKey) -> &mut crate::motion::FoldGlide {
+        match key {
+            BoardSectionKey::Project => &mut self.project_fold,
+            BoardSectionKey::Git => &mut self.git_fold,
+            BoardSectionKey::Terminal => &mut self.terminal_fold,
+            BoardSectionKey::TerminalEnded => &mut self.terminal_ended_fold,
+        }
+    }
+
+    fn sync_section(
+        &mut self,
+        key: BoardSectionKey,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (bool, f32, f32, f32) {
+        let (open, fold, chevron) = match key {
+            BoardSectionKey::Project => (
+                self.project_open,
+                &mut self.project_fold,
+                &mut self.project_chevron,
+            ),
+            BoardSectionKey::Git => (self.git_open, &mut self.git_fold, &mut self.git_chevron),
+            BoardSectionKey::Terminal => (
+                self.terminal_open,
+                &mut self.terminal_fold,
+                &mut self.terminal_chevron,
+            ),
+            BoardSectionKey::TerminalEnded => (
+                self.terminal_ended_open,
+                &mut self.terminal_ended_fold,
+                &mut self.terminal_ended_chevron,
+            ),
+        };
+        fold.sync(open, now, reduce_motion);
+        chevron.retarget(if open { 1.0 } else { 0.0 }, now, reduce_motion);
+        let running = fold.is_running(now) || chevron.is_running(now);
+        let height = fold.height_at(now);
+        let opacity = fold.content_opacity(now);
+        let chev = chevron.value_at_eased(now, crate::motion::ease_out_quint);
+        (running, height, opacity, chev)
+    }
+
+    fn toggle(&mut self, key: BoardSectionKey) {
+        match key {
+            BoardSectionKey::Project => self.project_open = !self.project_open,
+            BoardSectionKey::Git => self.git_open = !self.git_open,
+            BoardSectionKey::Terminal => self.terminal_open = !self.terminal_open,
+            BoardSectionKey::TerminalEnded => self.terminal_ended_open = !self.terminal_ended_open,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BoardSectionKey {
+    Project,
+    Git,
+    Terminal,
+    TerminalEnded,
+}
+
+/// 看板卡片头部：标题 + 旋转箭头 + 右侧辅助动作。
+fn board_section_header(
+    id: &'static str,
+    title: &str,
+    chevron_progress: f32,
+    action: AnyElement,
+    palette: &TokenPalette,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let title = title.to_string();
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .h(px(34.))
+        .px(px(12.))
+        .gap(px(6.))
+        .items_center()
+        .child(probe(
+            h_flex()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .gap(px(5.))
+                .items_center()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_toggle(window, cx))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.muted)
+                        .child(title),
+                )
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .with_size(px(12.))
+                        .text_color(palette.muted)
+                        .rotate(gpui::radians(
+                            chevron_progress * std::f32::consts::FRAC_PI_2,
+                        )),
+                ),
+            id,
+        ))
+        .child(action)
+        .into_any_element()
+}
+
+/// 看板折叠内容体：复用 `FoldGlide` 量自然高度并平滑滑行展开/收起。
+fn board_fold_body(
+    weak: &WeakEntity<WorkbenchView>,
+    key: BoardSectionKey,
+    open: bool,
+    running: bool,
+    height: f32,
+    opacity: f32,
+    content: AnyElement,
+) -> AnyElement {
+    if !open && !running {
+        return div().into_any_element();
+    }
+    let weak = weak.clone();
+    let slide_y = -5.0 * (1.0 - opacity);
+    let container = div()
+        .w_full()
+        .overflow_hidden()
+        .opacity(opacity)
+        .on_children_prepainted(move |bounds, _, cx| {
+            let Some(child) = bounds.first() else {
+                return;
+            };
+            let measured = child.size.height.as_f32();
+            let _ = weak.update(cx, |view, cx| {
+                if view
+                    .context_panel
+                    .board_ui
+                    .fold_mut(key)
+                    .set_measured(measured)
+                {
+                    cx.notify();
+                }
+            });
+        });
+    let shifted = div().w_full().relative().top(px(slide_y)).child(content);
+    if open && !running {
+        container.child(shifted).into_any_element()
+    } else {
+        container.h(px(height)).child(shifted).into_any_element()
+    }
 }
 
 /// 行内输入的用途。
@@ -547,6 +738,7 @@ impl ContextPanel {
             ),
             tab_dir: 1,
             tab_seq: 0,
+            board_ui: BoardUiState::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -1139,6 +1331,7 @@ fn notify_reveal_failed(window: &mut Window, cx: &mut App, message: &str) {
 }
 
 /// 「看板」页的一行：跨工作区的真实会话 + 实时状态。
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BoardRow {
     workspace_id: String,
@@ -1150,6 +1343,7 @@ struct BoardRow {
 }
 
 /// 把工作区树与实时状态拍平成看板行：按最后活动倒序，排除委托子会话，截断到 `cap`。
+#[cfg(test)]
 fn collect_board_rows(
     nodes: &[WorkspaceNode],
     statuses: &HashMap<String, SessionStatus>,
@@ -1190,16 +1384,6 @@ fn collect_board_rows(
     });
     rows.truncate(cap);
     rows.into_iter().map(|(_, row)| row).collect()
-}
-
-/// 会话状态色（与侧栏圆点同一套语义色）。
-fn session_status_color(status: SessionStatus, palette: &TokenPalette) -> Hsla {
-    match status {
-        SessionStatus::Idle => palette.muted,
-        SessionStatus::Running => palette.accent,
-        SessionStatus::WaitingApproval => palette.warning,
-        SessionStatus::Error => palette.danger,
-    }
 }
 
 /// 终端运行态文案。
@@ -1764,6 +1948,7 @@ impl WorkbenchView {
         &mut self,
         weak: &WeakEntity<Self>,
         window: &mut Window,
+        board_sample: crate::motion::FloatingBoardSample,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = palette_from_app(cx);
@@ -1802,7 +1987,9 @@ impl WorkbenchView {
             ContextTab::Artifacts => {
                 self.render_artifacts_tab(weak, &root, &palette, motion_enabled, window, cx)
             }
-            ContextTab::Board => self.render_board_tab(weak, &palette),
+            ContextTab::Board => {
+                self.render_board_tab(weak, &root, window, &palette, board_sample, cx)
+            }
             ContextTab::Swarm => self.render_swarm_tab(weak, cx),
             ContextTab::Terminal => self.render_terminal_tab(weak, &palette, cx),
         };
@@ -1820,7 +2007,10 @@ impl WorkbenchView {
             .value_at_eased(now, crate::motion::ease_out_quint);
         const PANEL_TAB_SLOT_W: f32 = 40.0;
         let body_box = div().flex_1().min_h_0().w_full().child(body);
-        let body_box = if motion_enabled {
+        // 悬浮看板的开合动画完全由 `FloatingBoardGlide` 驱动；若在 `running` 结束后再
+        // 挂载 `wb-context-body` 的 `with_animation`，会导致落位瞬间重置到 opacity 0 再播一遍。
+        let skip_tab_fade = active_tab == ContextTab::Board;
+        let body_box = if motion_enabled && !skip_tab_fade {
             body_box
                 .with_animation(
                     crate::motion::transition_id("wb-context-body", active_tab.key(), tab_seq),
@@ -1896,18 +2086,30 @@ impl WorkbenchView {
             .child(h_flex().relative().h_full().children(tabs).child(indicator))
             .child(div().flex_1())
             .child(close);
-        let element = v_flex()
-            .id("wb-context-panel")
-            .h_full()
-            .w(px(width))
-            .flex_shrink_0()
-            .min_w_0()
-            .bg(cx.theme().background)
-            .border_l_1()
-            .border_color(palette.border.alpha(0.35))
-            .child(head)
-            .child(body_box)
-            .into_any_element();
+        // 对齐 Kettu `FloatingBoardRail`：看板模式是不带左分割线、不带 7-tab 顶栏的悬浮卡片轨。
+        let element = if active_tab == ContextTab::Board {
+            v_flex()
+                .id("wb-context-panel")
+                .h_full()
+                .w(px(width))
+                .flex_shrink_0()
+                .min_w_0()
+                .child(body_box)
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("wb-context-panel")
+                .h_full()
+                .w(px(width))
+                .flex_shrink_0()
+                .min_w_0()
+                .bg(cx.theme().background)
+                .border_l_1()
+                .border_color(palette.border.alpha(0.35))
+                .child(head)
+                .child(body_box)
+                .into_any_element()
+        };
         self.drain_panel_commands();
         element
     }
@@ -3236,156 +3438,907 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    /// 「看板」页：跨工作区会话 + 实时状态，点击快速切换。
-    fn render_board_tab(&self, weak: &WeakEntity<Self>, palette: &TokenPalette) -> AnyElement {
-        let rows = collect_board_rows(
-            &self.nodes,
-            &self.statuses,
-            self.active_session.as_deref(),
-            SESSION_BOARD_MAX_ENTRIES,
-        );
-        let running = rows
-            .iter()
-            .filter(|row| row.status == SessionStatus::Running)
-            .count();
-        let waiting = rows
-            .iter()
-            .filter(|row| row.status == SessionStatus::WaitingApproval)
-            .count();
-        let summary = if rows.is_empty() {
-            "还没有会话".to_string()
-        } else if running == 0 && waiting == 0 {
-            format!("{} 个会话", rows.len())
+    /// 「看板」页（对齐 Kettu `features/board/`）：
+    /// 顶部固定可展开项目卡 + Git 卡片 + 终端卡片（运行中 / 已结束折叠区）+ 默认收起的会话切换区。
+    /// 全部折叠区与箭头旋转均走 `FoldGlide` / `InterruptibleTransition` + `request_animation_frame()`。
+    fn render_board_tab(
+        &mut self,
+        weak: &WeakEntity<Self>,
+        root: &Path,
+        window: &mut Window,
+        palette: &TokenPalette,
+        board_sample: crate::motion::FloatingBoardSample,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = Instant::now();
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let mut any_running = false;
+        let is_dark = cx.theme().mode.is_dark();
+        let card_bg = if is_dark {
+            gpui::white().alpha(0.03)
         } else {
-            format!(
-                "{} 个会话 · {} 运行中 · {} 等待审批",
-                rows.len(),
-                running,
-                waiting
-            )
+            gpui::black().alpha(0.025)
         };
-        let head = h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(8.))
-            .py(px(4.))
-            .items_center()
-            .border_b_1()
-            .border_color(palette.border.alpha(0.3))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(CAPTION_FONT_SIZE))
-                    .line_height(px(CAPTION_LINE_HEIGHT))
-                    .text_color(palette.muted)
-                    .child(summary),
-            );
-        if rows.is_empty() {
-            return v_flex()
-                .h_full()
-                .min_w_0()
-                .child(head)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(centered_hint("还没有会话", palette)),
-                )
-                .into_any_element();
+        let card_border = palette.border.alpha(if is_dark { 0.35 } else { 0.45 });
+        let chip_bg = if is_dark {
+            gpui::white().alpha(0.06)
+        } else {
+            gpui::black().alpha(0.05)
+        };
+        let btn_bg = if is_dark {
+            gpui::white().alpha(0.045)
+        } else {
+            gpui::black().alpha(0.035)
+        };
+        let btn_hover = if is_dark {
+            gpui::white().alpha(0.09)
+        } else {
+            gpui::black().alpha(0.07)
+        };
+        let info_tint = cx.theme().info.alpha(0.14);
+        let info_fg = cx.theme().info;
+        let ok_fg = cx.theme().success;
+        let ok_tint = ok_fg.alpha(0.14);
+        let danger_fg = cx.theme().danger;
+        let danger_tint = danger_fg.alpha(0.12);
+        let danger_border = danger_fg.alpha(0.45);
+        let ws_name = self
+            .active_node()
+            .map(|node| node.workspace.name.clone())
+            .or_else(|| {
+                root.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "工作区".to_string());
+        let ws_path_raw = root.to_string_lossy().to_string();
+        let ws_path_short = super::workspace_hover::compact_display_path(&ws_path_raw);
+        let ws_sessions = self
+            .active_node()
+            .map(|node| node.sessions.len())
+            .unwrap_or(0);
+        let is_repo = root.join(".git").exists();
+        let git = self.context_panel.git.clone().unwrap_or_default();
+        let branch = if is_repo {
+            Some(git.branch.clone().unwrap_or_else(|| {
+                if git.detached {
+                    "HEAD (detached)".to_string()
+                } else {
+                    "HEAD".to_string()
+                }
+            }))
+        } else {
+            None
+        };
+        let mut changed_paths: BTreeSet<&str> = BTreeSet::new();
+        for file in git.staged.iter().chain(git.unstaged.iter()) {
+            changed_paths.insert(file.path.as_str());
         }
-        let list = div()
-            .id("wb-context-board")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .children(rows.into_iter().enumerate().map(|(index, row)| {
-                let BoardRow {
-                    workspace_id,
-                    workspace_name,
-                    session_id,
-                    title,
-                    status,
-                    active,
-                } = row;
-                let weak_row = weak.clone();
-                let click_workspace = workspace_id.clone();
-                let click_session = session_id.clone();
-                let status_color = session_status_color(status, palette);
-                // 对齐 Kettu 侧栏/列表行：中性灰选中与悬浮底（不用 primary 染行）。
-                let row_active_bg = palette.foreground.alpha(0.075);
-                let row_hover_bg = palette.foreground.alpha(0.045);
-                probe_dynamic(
+        let dirty_count = changed_paths.len();
+        let staged_count = git.staged.len();
+
+        let copied_recently = self
+            .context_panel
+            .board_ui
+            .project_path_copied_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1500));
+        if copied_recently {
+            window.request_animation_frame();
+        }
+
+        // 1. 项目卡（顶部固定，可折叠展开详情抽屉）。
+        let (proj_running, proj_h, proj_op, proj_chev) =
+            self.context_panel
+                .board_ui
+                .sync_section(BoardSectionKey::Project, now, reduce_motion);
+        any_running |= proj_running;
+        let proj_open = self.context_panel.board_ui.project_open;
+        let weak_proj_toggle = weak.clone();
+        let mut proj_tags = h_flex().flex_wrap().items_center().gap(px(5.)).child(
+            div()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(5.))
+                .bg(chip_bg)
+                .text_size(px(10.5))
+                .text_color(palette.muted)
+                .child("本机 · 主工作区"),
+        );
+        if let Some(branch_name) = branch.as_ref() {
+            proj_tags = proj_tags.child(
+                h_flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .bg(chip_bg)
+                    .text_size(px(11.))
+                    .text_color(palette.foreground.alpha(0.85))
+                    .child(
+                        Icon::new(IconName::GitBranch)
+                            .with_size(px(11.))
+                            .text_color(palette.muted),
+                    )
+                    .child(branch_name.clone()),
+            );
+        }
+        let proj_trigger = probe(
+            v_flex()
+                .id("wb-board-project-trigger")
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
+                .gap(px(6.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(btn_hover))
+                .on_click(move |_, _, cx| {
+                    let _ = weak_proj_toggle.update(cx, |view, cx| {
+                        view.context_panel.board_ui.toggle(BoardSectionKey::Project);
+                        cx.notify();
+                    });
+                })
+                .child(
                     h_flex()
-                        .id(SharedString::from(format!(
-                            "wb-context-board-row-{session_id}"
-                        )))
                         .w_full()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .gap(px(8.))
                         .items_center()
-                        .flex_shrink_0()
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .when(active, |el| el.bg(row_active_bg))
-                        .hover(move |style| style.bg(row_hover_bg))
+                        .gap(px(7.))
                         .child(
                             div()
+                                .size(px(22.))
                                 .flex_shrink_0()
-                                .size(px(6.))
-                                .rounded(px(999.))
-                                .bg(status_color),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
+                                .rounded(px(6.))
+                                .bg(info_tint)
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .child(
-                                    div()
-                                        .text_size(px(PANEL_ROW_FONT_SIZE))
-                                        .line_height(px(PANEL_ROW_LINE_HEIGHT))
-                                        .truncate()
-                                        .text_color(palette.foreground)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(CAPTION_FONT_SIZE))
-                                        .line_height(px(CAPTION_LINE_HEIGHT))
-                                        .truncate()
-                                        .text_color(palette.muted.alpha(0.8))
-                                        .child(workspace_name),
+                                    Icon::new(IconName::Folder)
+                                        .with_size(px(13.))
+                                        .text_color(info_fg),
                                 ),
                         )
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .text_size(px(CAPTION_FONT_SIZE))
-                                .line_height(px(CAPTION_LINE_HEIGHT))
-                                .text_color(status_color)
-                                .child(session_status_label(status)),
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.5))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.foreground)
+                                .child(ws_name),
                         )
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let workspace_id = click_workspace.clone();
-                            let session_id = click_session.clone();
-                            let _ = weak_row.update(cx, |view, cx| {
-                                view.select_session(&workspace_id, &session_id, cx);
-                            });
-                        }),
-                    move || format!("wb-context-board-row-{index}"),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(999.))
+                                .bg(chip_bg)
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child(format!("{ws_sessions} 会话")),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .with_size(px(13.))
+                                .text_color(if proj_open {
+                                    palette.foreground
+                                } else {
+                                    palette.muted
+                                })
+                                .rotate(gpui::radians(proj_chev * std::f32::consts::PI)),
+                        ),
+                )
+                .child(proj_tags)
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(palette.muted)
+                        .child(ws_path_short),
+                ),
+            "wb-board-project-trigger",
+        );
+        let weak_copy = weak.clone();
+        let copy_path_val = ws_path_raw.clone();
+        let weak_go_files = weak.clone();
+        let weak_go_git = weak.clone();
+        let weak_go_term = weak.clone();
+        let proj_drawer_content = v_flex()
+            .w_full()
+            .px(px(12.))
+            .pb(px(10.))
+            .pt(px(2.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(palette.border.alpha(0.25))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(palette.muted)
+                            .child(ws_path_raw),
+                    )
+                    .child(
+                        Button::new("wb-board-copy-path")
+                            .ghost()
+                            .xsmall()
+                            .label(if copied_recently {
+                                "已复制"
+                            } else {
+                                "复制"
+                            })
+                            .icon(
+                                Icon::new(if copied_recently {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                })
+                                .with_size(px(12.)),
+                            )
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_path_val.clone(),
+                                ));
+                                let _ = weak_copy.update(cx, |view, cx| {
+                                    view.context_panel.board_ui.project_path_copied_at =
+                                        Some(Instant::now());
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("wb-board-open-files")
+                            .ghost()
+                            .xsmall()
+                            .flex_1()
+                            .label("文件")
+                            .icon(Icon::new(IconName::Folder).with_size(px(12.)))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_go_files.update(cx, |view, cx| {
+                                    view.switch_context_tab(ContextTab::Files, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("wb-board-open-git")
+                            .ghost()
+                            .xsmall()
+                            .flex_1()
+                            .label("Git")
+                            .icon(Icon::new(IconName::GitBranch).with_size(px(12.)))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_go_git.update(cx, |view, cx| {
+                                    view.switch_context_tab(ContextTab::Git, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("wb-board-open-term")
+                            .ghost()
+                            .xsmall()
+                            .flex_1()
+                            .label("终端")
+                            .icon(Icon::new(IconName::Terminal).with_size(px(12.)))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_go_term.update(cx, |view, cx| {
+                                    view.switch_context_tab(ContextTab::Terminal, cx);
+                                });
+                            }),
+                    ),
+            );
+        let project_card = probe(
+            v_flex()
+                .id("wb-board-project-card")
+                .w_full()
+                .flex_shrink_0()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(card_border)
+                .bg(card_bg)
+                .overflow_hidden()
+                .child(proj_trigger)
+                .child(board_fold_body(
+                    weak,
+                    BoardSectionKey::Project,
+                    proj_open,
+                    proj_running,
+                    proj_h,
+                    proj_op,
+                    proj_drawer_content.into_any_element(),
+                )),
+            "wb-board-project-card",
+        );
+
+        // 2. Git 卡片（对齐 Kettu `git-section.tsx`）。
+        let (git_running, git_h, git_op, git_chev) =
+            self.context_panel
+                .board_ui
+                .sync_section(BoardSectionKey::Git, now, reduce_motion);
+        any_running |= git_running;
+        let git_open = self.context_panel.board_ui.git_open;
+        let weak_git_refresh = weak.clone();
+        let weak_git_detail = weak.clone();
+        let git_actions = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                probe_dynamic(
+                    icon_action("wb-board-git-refresh", IconName::RefreshCw, palette.muted),
+                    || "wb-board-git-refresh".to_string(),
+                )
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = weak_git_refresh.update(cx, |view, cx| {
+                        if let Some(root) = panel_root(view) {
+                            view.send_panel_cmd(EngineCmd::Git(GitCmd::Status {
+                                root: root.clone(),
+                            }));
+                            view.send_panel_cmd(EngineCmd::Git(GitCmd::ListBranches { root }));
+                        }
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(
+                Button::new("wb-board-git-detail")
+                    .ghost()
+                    .xsmall()
+                    .label("详情")
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_git_detail.update(cx, |view, cx| {
+                            view.switch_context_tab(ContextTab::Git, cx);
+                        });
+                    }),
+            );
+        let git_summary = if !is_repo {
+            "当前不是 Git 仓库".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if dirty_count > 0 {
+                parts.push(format!("{dirty_count} 处改动"));
+            } else {
+                parts.push("工作区干净".to_string());
+            }
+            if git.ahead > 0 {
+                parts.push(format!("↑{}", git.ahead));
+            }
+            if git.behind > 0 {
+                parts.push(format!("↓{}", git.behind));
+            }
+            parts.join(" · ")
+        };
+        type GridClick = Box<dyn Fn(&mut Window, &mut App)>;
+        let git_grid_btn = |id: &'static str,
+                            icon: IconName,
+                            label: String,
+                            enabled: bool,
+                            on_click: GridClick| {
+            let mut el = h_flex()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(5.))
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(card_border)
+                .bg(btn_bg)
+                .text_size(px(12.))
+                .text_color(if enabled {
+                    palette.foreground
+                } else {
+                    palette.muted.alpha(0.6)
+                })
+                .child(Icon::new(icon).with_size(px(12.)).text_color(if enabled {
+                    palette.muted
+                } else {
+                    palette.muted.alpha(0.5)
+                }))
+                .child(div().truncate().child(label));
+            if enabled {
+                el = el
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(btn_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        on_click(window, cx);
+                    });
+            }
+            el
+        };
+        let weak_stage = weak.clone();
+        let weak_unstage = weak.clone();
+        let weak_refresh2 = weak.clone();
+        let weak_diff = weak.clone();
+        let git_body = if !is_repo {
+            div()
+                .px(px(12.))
+                .pb(px(10.))
+                .text_size(px(12.))
+                .text_color(palette.muted)
+                .child("当前工作区不是 Git 仓库")
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .px(px(12.))
+                .pb(px(10.))
+                .gap(px(8.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Icon::new(IconName::GitBranch)
+                                        .with_size(px(13.))
+                                        .text_color(info_fg),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.foreground)
+                                        .child(branch.unwrap_or_else(|| "HEAD".to_string())),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(chip_bg)
+                                        .text_size(px(10.5))
+                                        .text_color(palette.muted)
+                                        .child("主工作区"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(19.))
+                                .text_size(px(11.5))
+                                .text_color(palette.muted)
+                                .child(git_summary),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(6.))
+                                .child(git_grid_btn(
+                                    "wb-board-git-stage",
+                                    IconName::Plus,
+                                    "暂存全部".to_string(),
+                                    dirty_count > 0,
+                                    Box::new(move |_, cx| {
+                                        let _ = weak_stage.update(cx, |view, cx| {
+                                            if let Some(root) = panel_root(view) {
+                                                view.send_panel_cmd(EngineCmd::Git(
+                                                    GitCmd::StageAll { root },
+                                                ));
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                                ))
+                                .child(git_grid_btn(
+                                    "wb-board-git-unstage",
+                                    IconName::Minus,
+                                    "取消暂存".to_string(),
+                                    staged_count > 0,
+                                    Box::new(move |_, cx| {
+                                        let _ = weak_unstage.update(cx, |view, cx| {
+                                            if let Some(root) = panel_root(view) {
+                                                view.send_panel_cmd(EngineCmd::Git(
+                                                    GitCmd::UnstageAll { root },
+                                                ));
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(6.))
+                                .child(git_grid_btn(
+                                    "wb-board-git-sync",
+                                    IconName::RefreshCw,
+                                    "刷新状态".to_string(),
+                                    true,
+                                    Box::new(move |_, cx| {
+                                        let _ = weak_refresh2.update(cx, |view, cx| {
+                                            if let Some(root) = panel_root(view) {
+                                                view.send_panel_cmd(EngineCmd::Git(
+                                                    GitCmd::Status { root: root.clone() },
+                                                ));
+                                                view.send_panel_cmd(EngineCmd::Git(
+                                                    GitCmd::ListBranches { root },
+                                                ));
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                                ))
+                                .child(git_grid_btn(
+                                    "wb-board-git-diff",
+                                    IconName::FileDiff,
+                                    if dirty_count > 0 {
+                                        format!("Diff · {dirty_count}")
+                                    } else {
+                                        "Diff".to_string()
+                                    },
+                                    true,
+                                    Box::new(move |_, cx| {
+                                        let _ = weak_diff.update(cx, |view, cx| {
+                                            view.switch_context_tab(ContextTab::Git, cx);
+                                        });
+                                    }),
+                                )),
+                        ),
                 )
                 .into_any_element()
-            }));
-        v_flex()
+        };
+        let git_card = probe(
+            v_flex()
+                .id("wb-board-git")
+                .w_full()
+                .flex_shrink_0()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(card_border)
+                .bg(card_bg)
+                .overflow_hidden()
+                .child(board_section_header(
+                    "wb-board-git-toggle",
+                    "Git",
+                    git_chev,
+                    git_actions.into_any_element(),
+                    palette,
+                    {
+                        let weak = weak.clone();
+                        move |_, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.context_panel.board_ui.toggle(BoardSectionKey::Git);
+                                cx.notify();
+                            });
+                        }
+                    },
+                ))
+                .child(board_fold_body(
+                    weak,
+                    BoardSectionKey::Git,
+                    git_open,
+                    git_running,
+                    git_h,
+                    git_op,
+                    git_body,
+                )),
+            "wb-board-git",
+        );
+
+        // 3. 终端卡片（运行中 + 可折叠「已结束 · N」）。
+        let terminals = self.panel_terminals();
+        let running_terms: Vec<_> = terminals.iter().filter(|term| term.running).collect();
+        let ended_terms: Vec<_> = terminals.iter().filter(|term| !term.running).collect();
+        let (term_running, term_h, term_op, term_chev) =
+            self.context_panel
+                .board_ui
+                .sync_section(BoardSectionKey::Terminal, now, reduce_motion);
+        any_running |= term_running;
+        let term_open = self.context_panel.board_ui.terminal_open;
+        let (ended_running, ended_h, ended_op, ended_chev) = self
+            .context_panel
+            .board_ui
+            .sync_section(BoardSectionKey::TerminalEnded, now, reduce_motion);
+        any_running |= ended_running;
+        let ended_open = self.context_panel.board_ui.terminal_ended_open;
+
+        let weak_new_term = weak.clone();
+        let term_header_action = Button::new("wb-board-term-new")
+            .ghost()
+            .xsmall()
+            .label("新建")
+            .icon(Icon::new(IconName::Plus).with_size(px(12.)))
+            .on_click(move |_, window, cx| {
+                let _ = weak_new_term.update(cx, |view, cx| view.panel_new_terminal(window, cx));
+            });
+
+        let mut term_body = v_flex().w_full().px(px(8.)).pb(px(8.)).gap(px(4.));
+        if running_terms.is_empty() && ended_terms.is_empty() {
+            term_body = term_body.child(
+                div()
+                    .px(px(4.))
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .text_color(palette.muted)
+                    .child("暂无运行中的终端"),
+            );
+        } else {
+            for term in running_terms {
+                let idx = term.index;
+                let stop_idx = term.index;
+                let weak_open = weak.clone();
+                let weak_stop = weak.clone();
+                term_body = term_body.child(
+                    h_flex()
+                        .id(SharedString::from(format!("wb-board-term-run-{idx}")))
+                        .w_full()
+                        .px(px(6.))
+                        .py(px(6.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(btn_hover))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = weak_open.update(cx, |view, cx| {
+                                view.panel_activate_terminal(idx, window, cx);
+                            });
+                        })
+                        .child(
+                            Icon::new(IconName::Terminal)
+                                .with_size(px(14.))
+                                .text_color(ok_fg),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.foreground)
+                                .child(term.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(ok_tint)
+                                .text_size(px(10.5))
+                                .text_color(ok_fg)
+                                .child("运行"),
+                        )
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(format!("wb-board-term-stop-{stop_idx}")))
+                                .flex_shrink_0()
+                                .h(px(20.))
+                                .px(px(6.5))
+                                .gap(px(4.))
+                                .items_center()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(danger_border)
+                                .bg(danger_tint)
+                                .text_size(px(11.))
+                                .text_color(danger_fg)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(danger_fg.alpha(0.20)))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = weak_stop.update(cx, |view, cx| {
+                                        view.close_terminal(stop_idx, window, cx);
+                                    });
+                                })
+                                .child(
+                                    Icon::new(IconName::Square)
+                                        .with_size(px(9.))
+                                        .text_color(danger_fg),
+                                )
+                                .child("停止"),
+                        ),
+                );
+            }
+            if !ended_terms.is_empty() {
+                let ended_count = ended_terms.len();
+                let mut ended_rows = v_flex().w_full().gap(px(2.)).pt(px(2.));
+                for term in ended_terms {
+                    let idx = term.index;
+                    let weak_open = weak.clone();
+                    ended_rows = ended_rows.child(
+                        h_flex()
+                            .id(SharedString::from(format!("wb-board-term-end-{idx}")))
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(btn_hover))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                let _ = weak_open.update(cx, |view, cx| {
+                                    view.panel_activate_terminal(idx, window, cx);
+                                });
+                            })
+                            .child(
+                                Icon::new(IconName::Terminal)
+                                    .with_size(px(13.))
+                                    .text_color(palette.muted),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(palette.muted)
+                                    .child(term.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted.alpha(0.75))
+                                    .child("已结束"),
+                            ),
+                    );
+                }
+                let weak_ended = weak.clone();
+                term_body = term_body
+                    .child(
+                        h_flex()
+                            .id("wb-board-term-ended-toggle")
+                            .w_full()
+                            .px(px(6.))
+                            .py(px(5.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(btn_hover))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_ended.update(cx, |view, cx| {
+                                    view.context_panel
+                                        .board_ui
+                                        .toggle(BoardSectionKey::TerminalEnded);
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded(px(999.))
+                                    .bg(palette.muted.alpha(0.6)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(palette.muted)
+                                    .child(format!("已结束 · {ended_count}")),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .with_size(px(12.))
+                                    .text_color(palette.muted)
+                                    .rotate(gpui::radians(
+                                        ended_chev * std::f32::consts::FRAC_PI_2,
+                                    )),
+                            ),
+                    )
+                    .child(board_fold_body(
+                        weak,
+                        BoardSectionKey::TerminalEnded,
+                        ended_open,
+                        ended_running,
+                        ended_h,
+                        ended_op,
+                        ended_rows.into_any_element(),
+                    ));
+            }
+        }
+        let terminal_card = probe(
+            v_flex()
+                .id("wb-board-terminal")
+                .w_full()
+                .flex_shrink_0()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(card_border)
+                .bg(card_bg)
+                .overflow_hidden()
+                .child(board_section_header(
+                    "wb-board-terminal-toggle",
+                    "终端",
+                    term_chev,
+                    term_header_action.into_any_element(),
+                    palette,
+                    {
+                        let weak = weak.clone();
+                        move |_, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.context_panel
+                                    .board_ui
+                                    .toggle(BoardSectionKey::Terminal);
+                                cx.notify();
+                            });
+                        }
+                    },
+                ))
+                .child(board_fold_body(
+                    weak,
+                    BoardSectionKey::Terminal,
+                    term_open,
+                    term_running,
+                    term_h,
+                    term_op,
+                    term_body.into_any_element(),
+                )),
+            "wb-board-terminal",
+        );
+
+        if any_running {
+            window.request_animation_frame();
+        }
+
+        // 对齐 Kettu `FloatingBoardRail`：三张独立悬浮卡片（项目 / Git / 终端），无第 4 张会话卡。
+        // 开合期间按自上而下展开（0/35/70ms）、自下而上收起（70/35/0ms）交错滑行与淡入淡出。
+        let target_width = self.context_panel_width(cx);
+        let wrapper_open = board_sample.wrapper_open;
+        let glide_card = |index: usize, card: AnyElement| -> AnyElement {
+            let (offset_x, opacity) = if !board_sample.running && board_sample.open {
+                (0.0, 1.0)
+            } else {
+                (
+                    target_width * (wrapper_open - board_sample.card_pos[index]).max(0.0),
+                    board_sample.card_opacity[index],
+                )
+            };
+            div()
+                .relative()
+                .left(px(offset_x))
+                .w_full()
+                .flex_shrink_0()
+                .opacity(opacity)
+                .child(card)
+                .into_any_element()
+        };
+        div()
+            .id("wb-board-scroll")
             .h_full()
             .min_w_0()
-            .child(head)
-            .child(list)
+            .w_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(12.))
+                    .gap(px(10.))
+                    .child(glide_card(0, project_card.into_any_element()))
+                    .child(glide_card(1, git_card.into_any_element()))
+                    .child(glide_card(2, terminal_card.into_any_element())),
+            )
             .into_any_element()
     }
 

@@ -3563,10 +3563,12 @@ mod tests {
                     usage: None,
                     duration_ms: 0,
                     message_id: None,
+                    created_at: None,
                 }),
                 Block::User {
                     text: "执行 b".to_string(),
                     message_id: None,
+                    created_at: None,
                 },
                 Block::Tool {
                     view: ToolCallView {

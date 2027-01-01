@@ -245,7 +245,30 @@ pub(super) struct PanelTerminal {
     pub active: bool,
 }
 
+/// 侧栏新建 / 切换会话时通知壳层切回工作台路由的回调。
+pub type ActivateHandler = Rc<dyn Fn(&mut App)>;
+
 /// 原生工作台根视图。
+/// 对话流点击大纲后的平滑滚动状态（对齐 Kettu `use-jump.ts`）。
+struct SmoothScrollAnim {
+    session_id: String,
+    target_block: usize,
+    from_y: f32,
+    to_y: f32,
+    last_set_y: f32,
+    started_at: Instant,
+    duration: Duration,
+}
+
+/// 大纲悬停列表的平滑跟随滚动状态（对齐 Kettu `outline-hover-follow.ts`）。
+struct HoverScrollAnim {
+    from_y: f32,
+    to_y: f32,
+    last_set_y: f32,
+    started_at: Instant,
+    duration: Duration,
+}
+
 pub(crate) struct WorkbenchView {
     pub(super) app_state: Entity<AppState>,
     pub(super) store: Option<WorkbenchStore>,
@@ -449,6 +472,8 @@ pub(crate) struct WorkbenchView {
     pub(super) context_panel: ContextPanel,
     /// 右栏是否展开（持久化在 `WorkbenchSettings`）。
     pub(super) context_panel_open: bool,
+    /// 右栏悬浮看板开合滑移动效状态机（对齐 Kettu `floating-board-glide.ts`）。
+    pub(super) context_panel_glide: crate::motion::FloatingBoardGlide,
     /// 右栏宽度拖拽起点（指针横坐标，起始宽度）。
     pub(super) context_panel_drag_origin: Option<(f32, f32)>,
     /// 排队消息：会话运行中按 Enter 不再丢弃，队首在本轮结束后自动发送。
@@ -510,6 +535,8 @@ pub(crate) struct WorkbenchView {
     split_toggle: Option<SplitToggleHandler>,
     /// 紧凑窗格顶栏的关闭分屏回调。
     split_close: Option<SplitToggleHandler>,
+    /// 侧栏新建/切换会话时通知壳层切回工作台路由。
+    on_activate: Option<ActivateHandler>,
     /// Swarm 协作消息板状态。
     swarm_ui: swarm_pane::SwarmUiState,
     /// 独立 Side Chat 浮窗状态。
@@ -533,10 +560,34 @@ pub(crate) struct WorkbenchView {
     outline_presence: crate::motion::PresenceTransition,
     /// 大纲当前激活条目下标（按方位滚动位置计算，点击跳转后即时更新）。
     pub(super) outline_active: usize,
-    /// 大纲窄轨鱼眼展开进度（悬停时 0 → 1，对齐 Kettu `rail.ts`）。
+    /// 大纲窄轨鱼眼展开进度（悬停时 0 → 1，对齐 Kettu `outline.css` `--duration-lg`）。
     outline_hover_progress: crate::motion::InterruptibleTransition,
+    /// 每条大纲刻线的独立宽度插值（对齐 Kettu `outline.css` `--duration-base` `ease-out-quint`）。
+    outline_dash_widths: Vec<crate::motion::InterruptibleTransition>,
     /// 大纲窄轨当前指针悬停的刻线下标。
     outline_hovered: Option<usize>,
+    /// 大纲悬停浮层卡是否已展开（对齐 Kettu `message-outline.tsx`：停留 150ms 自动弹出，离开 220ms 收起）。
+    outline_hover_card_open: bool,
+    /// 大纲悬停浮层卡显隐过渡（150ms 淡入/淡出，reduce_motion 瞬切）。
+    outline_hover_card_presence: crate::motion::PresenceTransition,
+    /// 大纲悬停列表滚动句柄（跟随窄轨刻线自动滚动）。
+    outline_hover_scroll: ScrollHandle,
+    /// 大纲悬停列表当前平滑跟随滚动动画。
+    outline_hover_scroll_anim: Option<HoverScrollAnim>,
+    /// 大纲悬停列表上次对齐的目标下标（区分初次打开与连续跟移）。
+    outline_hover_last_synced: Option<usize>,
+    /// 大纲悬停列表滑行高亮条的纵向位置（对齐 Kettu `GlideHighlight`）。
+    outline_hover_hl_y: crate::motion::InterruptibleTransition,
+    /// 大纲悬停列表当前是否由指针在列表行内直接悬停（列表内悬停不抢滚动条）。
+    outline_hover_from_list: bool,
+    /// 指针是否位于大纲窄轨上。
+    outline_on_rail: bool,
+    /// 指针是否位于大纲悬停浮层卡上。
+    outline_on_card: bool,
+    /// 大纲悬停延时开/关计时器代次（新事件立即作废旧计时器）。
+    outline_hover_timer_seq: u64,
+    /// 点击大纲条目后的主对话区平滑滚动动画。
+    jump_scroll: Option<SmoothScrollAnim>,
     /// 首帧布局尚未就绪时已请求过一帧，避免反复调度动画帧。
     outline_pending_layout: bool,
     /// 发送键长按状态机（450ms 打开「立即发送 / 排队」菜单）。
@@ -1610,6 +1661,9 @@ impl WorkbenchView {
             find_signature: None,
             context_panel,
             context_panel_open: settings.context_panel_open,
+            context_panel_glide: crate::motion::FloatingBoardGlide::new(
+                settings.context_panel_open,
+            ),
             context_panel_drag_origin: None,
             queued: HashMap::new(),
             queue_seq: 0,
@@ -1647,6 +1701,7 @@ impl WorkbenchView {
             split_open: false,
             split_toggle: None,
             split_close: None,
+            on_activate: None,
             swarm_ui: swarm_pane::SwarmUiState::new(window, cx),
             side_chat_ui: side_chat::SideChatUiState::new(window, cx),
             pending_quote_selection: None,
@@ -1663,9 +1718,27 @@ impl WorkbenchView {
             outline_active: 0,
             outline_hover_progress: crate::motion::InterruptibleTransition::new(
                 0.0,
-                crate::motion::DURATION_STANDARD,
+                crate::motion::DURATION_LG,
             ),
+            outline_dash_widths: Vec::new(),
             outline_hovered: None,
+            outline_hover_card_open: false,
+            outline_hover_card_presence: crate::motion::PresenceTransition::new(
+                false,
+                crate::motion::DURATION_FAST,
+            ),
+            outline_hover_scroll: ScrollHandle::new(),
+            outline_hover_scroll_anim: None,
+            outline_hover_last_synced: None,
+            outline_hover_hl_y: crate::motion::InterruptibleTransition::new(
+                0.0,
+                crate::motion::DURATION_FRAME_RISE,
+            ),
+            outline_hover_from_list: false,
+            outline_on_rail: false,
+            outline_on_card: false,
+            outline_hover_timer_seq: 0,
+            jump_scroll: None,
             outline_pending_layout: false,
             send_hold: HoldState::default(),
             send_hold_seq: 0,
@@ -1716,6 +1789,17 @@ impl WorkbenchView {
     /// 同步主窗格分屏按钮的选中态。
     pub fn set_split_open(&mut self, open: bool) {
         self.split_open = open;
+    }
+
+    /// 注入「切回工作台路由」回调：侧栏在任意页面点 `+` 或会话行时都能立刻进入工作台。
+    pub fn set_on_activate(&mut self, handler: ActivateHandler) {
+        self.on_activate = Some(handler);
+    }
+
+    fn notify_activate(&self, cx: &mut Context<Self>) {
+        if let Some(handler) = self.on_activate.clone() {
+            handler(cx);
+        }
     }
 
     /// 环境变量 / 启动参数里的仓库：`MELODY_WORKSPACE`、`--workspace <dir>`。
@@ -1869,7 +1953,8 @@ impl WorkbenchView {
             // 让「新建对话」这一页跨重启留在原地，而不是退回「还没有会话」。
             Some(id) => match self.active_workspace.clone() {
                 Some(workspace_id) => {
-                    let mut draft = Session::new(&workspace_id, "workbench", "新会话");
+                    let agent_id = self.composer_agent_id(cx);
+                    let mut draft = Session::new(&workspace_id, agent_id, "新会话");
                     draft.id = id;
                     self.activate_draft(draft);
                 }
@@ -1879,13 +1964,13 @@ impl WorkbenchView {
             },
             None => {}
         }
-        self.ensure_draft_session();
+        self.ensure_draft_session(cx);
         self.persist(cx);
     }
 
     /// 当前工作区还没有会话时直接开一个草稿：工作区一旦选中，主区就是
     /// 「新建对话」，不再有中间那张「还没有会话」的空页。
-    fn ensure_draft_session(&mut self) {
+    fn ensure_draft_session(&mut self, cx: &App) {
         if self.active_session.is_some() || self.store.is_none() {
             return;
         }
@@ -1899,7 +1984,8 @@ impl WorkbenchView {
         {
             return;
         }
-        self.activate_draft(Session::new(&workspace_id, "workbench", "新会话"));
+        let agent_id = self.composer_agent_id(cx);
+        self.activate_draft(Session::new(&workspace_id, agent_id, "新会话"));
     }
 
     /// 把草稿设为当前会话，并标记成已加载的空对话（首帧直接走新建对话页）。
@@ -1939,7 +2025,7 @@ impl WorkbenchView {
         self.app_state.read(cx).workbench().terminal_height
     }
 
-    fn active_node(&self) -> Option<&WorkspaceNode> {
+    pub(super) fn active_node(&self) -> Option<&WorkspaceNode> {
         let id = self.active_workspace.as_ref()?;
         self.nodes.iter().find(|node| &node.workspace.id == id)
     }
@@ -1986,7 +2072,7 @@ impl WorkbenchView {
             self.active_workspace = Some(workspace_id);
             self.active_session = None;
             self.draft_session = None;
-            self.ensure_draft_session();
+            self.ensure_draft_session(cx);
         }
         self.persist(cx);
     }
@@ -2247,6 +2333,7 @@ impl WorkbenchView {
         self.active_session = Some(session_id.to_string());
         self.draft_session = None;
         self.persist(cx);
+        self.notify_activate(cx);
         // 每个会话各自的历史与流式状态：切过去时按需从库里恢复。
         self.load_active_history(cx);
         self.request_swarm_load(session_id);
@@ -2392,9 +2479,11 @@ impl WorkbenchView {
     pub(super) fn create_session(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
         // 先不落库：用户在这个会话里发出第一条消息时才写 SQLite。
         // 否则每点一次「新会话」左栏就多一行永远为空的会话。
+        self.clear_workspace_hover(cx);
         self.reset_find_state(cx);
         self.reset_send_hold(cx);
-        let session = Session::new(workspace_id, "workbench", "新会话");
+        let agent_id = self.composer_agent_id(cx);
+        let session = Session::new(workspace_id, agent_id, "新会话");
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session.id.clone());
         self.collapsed.remove(workspace_id);
@@ -2405,17 +2494,22 @@ impl WorkbenchView {
         chat.loaded = true;
         chat.blocks.clear();
         self.persist(cx);
+        self.notify_activate(cx);
         cx.notify();
     }
 
     /// 把草稿会话落库；失败就留着草稿，下次发送再试。
     pub(super) fn flush_draft_session(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.draft_session.clone() else {
+        let Some(mut session) = self.draft_session.clone() else {
             return;
         };
         let Some(store) = self.store.as_ref() else {
             return;
         };
+        let agent_id = self.composer_agent_id(cx);
+        if !agent_id.is_empty() && agent_id != "workbench" {
+            session.agent_id = agent_id;
+        }
         match store.insert_session(&session) {
             Ok(()) => {
                 self.draft_session = None;
@@ -4675,17 +4769,84 @@ impl WorkbenchView {
     /// 展开 / 收起大纲面板：驱动有限显隐过渡，reduce_motion 下瞬切。
     fn toggle_outline(&mut self, cx: &mut Context<Self>) {
         self.outline_open = !self.outline_open;
+        self.outline_hover_card_open = false;
+        self.outline_hover_scroll_anim = None;
+        self.outline_hover_last_synced = None;
+        self.outline_hover_from_list = false;
+        self.outline_on_rail = false;
+        self.outline_on_card = false;
+        self.outline_hover_timer_seq = self.outline_hover_timer_seq.wrapping_add(1);
         let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let now = Instant::now();
+        self.outline_hover_card_presence
+            .set_open(false, now, reduce_motion);
         self.outline_presence
-            .set_open(self.outline_open, Instant::now(), reduce_motion);
+            .set_open(self.outline_open, now, reduce_motion);
         cx.notify();
     }
 
-    /// 点击大纲条目：暂停自动贴底并把目标块滚到顶部，同时即时高亮该条目。
+    /// 指针停在大纲窄轨上 150ms 后自动弹出悬浮目录卡（对齐 Kettu `LIST_AFTER_MS = 150`）。
+    fn schedule_outline_hover_open(&mut self, cx: &mut Context<Self>) {
+        self.outline_on_rail = true;
+        self.outline_hover_timer_seq = self.outline_hover_timer_seq.wrapping_add(1);
+        if self.outline_hover_card_open {
+            return;
+        }
+        let seq = self.outline_hover_timer_seq;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.outline_hover_timer_seq == seq
+                    && !view.outline_open
+                    && (view.outline_on_rail || view.outline_on_card)
+                {
+                    view.outline_hover_card_open = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 指针同时离开窄轨与浮层卡 220ms 后收起（对齐 Kettu `LIST_CLOSE_MS = 220`）。
+    fn schedule_outline_hover_close(&mut self, cx: &mut Context<Self>) {
+        self.outline_hover_timer_seq = self.outline_hover_timer_seq.wrapping_add(1);
+        let seq = self.outline_hover_timer_seq;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.outline_hover_timer_seq == seq
+                    && !view.outline_on_rail
+                    && !view.outline_on_card
+                {
+                    let changed =
+                        view.outline_hover_card_open || view.outline_hovered.take().is_some();
+                    view.outline_hover_card_open = false;
+                    view.outline_hover_scroll_anim = None;
+                    view.outline_hover_last_synced = None;
+                    view.outline_hover_from_list = false;
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 点击大纲条目：暂停自动贴底并平滑滚动到目标块（对齐 Kettu `use-jump.ts`），
+    /// `reduce_motion` 或首帧未量到位置时瞬跳；用户手动滚轮可立即打断。
     fn jump_to_outline(&mut self, index: usize, block: usize, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session.clone() else {
             return;
         };
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
         let Some(chat) = self.chats.get_mut(&session_id) else {
             return;
         };
@@ -4694,12 +4855,44 @@ impl WorkbenchView {
         }
         chat.stick = false;
         chat.unseen = false;
-        chat.scroll.scroll_to_top_of_item(block);
+        let from_down = -f32::from(chat.scroll.offset().y);
+        let max_down = f32::from(chat.scroll.max_offset().y).max(0.0);
+        let viewport_top = f32::from(chat.scroll.bounds().top());
+        let smooth_target = if !reduce_motion {
+            chat.scroll.bounds_for_item(block).map(|bounds| {
+                let delta = (f32::from(bounds.top()) - viewport_top) - 14.0;
+                (from_down + delta).clamp(0.0, max_down)
+            })
+        } else {
+            None
+        };
+        if let Some(to_down) = smooth_target.filter(|to| (to - from_down).abs() >= 1.0) {
+            let dist = (to_down - from_down).abs();
+            let ms = (260.0 + (dist / 12.0).min(260.0)) as u64;
+            self.jump_scroll = Some(SmoothScrollAnim {
+                session_id,
+                target_block: block,
+                from_y: from_down,
+                to_y: to_down,
+                last_set_y: from_down,
+                started_at: Instant::now(),
+                duration: Duration::from_millis(ms),
+            });
+        } else {
+            self.jump_scroll = None;
+            chat.scroll.scroll_to_top_of_item(block);
+        }
         self.outline_active = index;
+        self.outline_hover_card_open = false;
+        self.outline_hover_scroll_anim = None;
+        self.outline_hover_last_synced = None;
+        self.outline_hover_from_list = false;
+        self.outline_on_rail = false;
+        self.outline_on_card = false;
+        self.outline_hover_timer_seq = self.outline_hover_timer_seq.wrapping_add(1);
         // 跳转后收起到窄轨，避免展开的浮层卡继续盖住跳到的正文。
         if self.outline_open {
             self.outline_open = false;
-            let reduce_motion = self.app_state.read(cx).reduce_motion();
             self.outline_presence
                 .set_open(false, Instant::now(), reduce_motion);
         }
@@ -4713,6 +4906,7 @@ impl WorkbenchView {
         weak: &WeakEntity<Self>,
         outline: &Outline,
         now: Instant,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::from_app(cx);
@@ -4727,58 +4921,89 @@ impl WorkbenchView {
             ..
         } = palette;
         let expanded = self.outline_presence.is_mounted(now);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let tz_offset = super::home::local_utc_offset_seconds();
+        let turn_count = outline
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == outline::OutlineKind::Prompt)
+            .count();
+        let head_label = if turn_count > 0 {
+            format!("共 {turn_count} 轮")
+        } else {
+            format!("共 {} 项", outline.count_label())
+        };
         if !expanded {
             let reduce_motion = self.app_state.read(cx).reduce_motion();
-            let rail_open = self.outline_hovered.is_some();
+            let rail_open = self.outline_hovered.is_some() || self.outline_hover_card_open;
             self.outline_hover_progress.retarget(
                 if rail_open { 1.0 } else { 0.0 },
                 now,
                 reduce_motion,
             );
-            if self.outline_hover_progress.is_running(now) {
-                cx.notify();
-            }
-            let hover_t = self.outline_hover_progress.value_at(now);
+            self.outline_hover_card_presence.set_open(
+                self.outline_hover_card_open,
+                now,
+                reduce_motion,
+            );
+            let mut any_running = self.outline_hover_progress.is_running(now)
+                || self.outline_hover_card_presence.is_running(now);
+            let hover_t = self
+                .outline_hover_progress
+                .value_at_eased(now, crate::motion::ease_out_quint);
             let dash_pitch = outline::rail_dash_pitch(hover_t);
-            let weak_toggle = weak.clone();
+            if self.outline_dash_widths.len() != outline.entries.len() {
+                self.outline_dash_widths = outline
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| {
+                        let active = index == self.outline_active;
+                        let distance = self.outline_hovered.map(|h| h.abs_diff(index));
+                        let len = outline::rail_dash_length(rail_open, distance, active);
+                        crate::motion::InterruptibleTransition::new(
+                            len,
+                            crate::motion::DURATION_BASE,
+                        )
+                    })
+                    .collect();
+            }
             let weak_rail = weak.clone();
+            let weak_open = weak.clone();
             let mut rail = v_flex()
                 .id("wb-outline-rail")
-                .absolute()
-                .top(px(12.))
-                .left(px(outline::OUTLINE_PANEL_LEFT))
                 .occlude()
-                .w(px(outline::OUTLINE_RAIL_WIDTH))
+                .w(px(36.))
                 .items_start()
-                .pl(px(4.))
+                .pl(px(14.))
                 .on_hover(move |hovered, _, cx| {
-                    if !*hovered {
-                        let _ = weak_rail.update(cx, |view, cx| {
-                            if view.outline_hovered.take().is_some() {
-                                cx.notify();
-                            }
-                        });
-                    }
+                    let _ = weak_rail.update(cx, |view, cx| {
+                        if *hovered {
+                            view.schedule_outline_hover_open(cx);
+                        } else {
+                            view.outline_on_rail = false;
+                            view.schedule_outline_hover_close(cx);
+                        }
+                    });
                 })
-                .child(probe(
-                    Button::new("wb-outline-toggle")
-                        .ghost()
-                        .compact()
-                        .small()
-                        .accessibility_label("展开大纲")
-                        .tooltip("展开大纲")
-                        .icon(Icon::new(IconName::ChevronRight).with_size(px(11.)))
-                        .on_click(move |_, _, cx| {
-                            let _ = weak_toggle.update(cx, |view, cx| view.toggle_outline(cx));
-                        }),
-                    "wb-outline-toggle",
-                ));
+                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                    let _ = weak_open.update(cx, |view, cx| view.toggle_outline(cx));
+                });
             for (index, entry) in outline.entries.iter().enumerate() {
                 let active = index == self.outline_active;
                 let distance = self.outline_hovered.map(|h| h.abs_diff(index));
                 let target_len = outline::rail_dash_length(rail_open, distance, active);
-                let rest_len = outline::rail_dash_length(false, None, active);
-                let dash_width = rest_len + (target_len - rest_len) * hover_t;
+                let dash_width = match self.outline_dash_widths.get_mut(index) {
+                    Some(transition) => {
+                        transition.retarget(target_len, now, reduce_motion);
+                        any_running |= transition.is_running(now);
+                        transition.value_at_eased(now, crate::motion::ease_out_quint)
+                    }
+                    None => target_len,
+                };
                 let pointed = distance == Some(0);
                 let near = distance.is_some_and(|d| d <= 2);
                 let weak_entry = weak.clone();
@@ -4794,17 +5019,18 @@ impl WorkbenchView {
                         .justify_start()
                         .cursor_pointer()
                         .on_hover(move |hovered, _, cx| {
-                            let _ = weak_hover.update(cx, |view, cx| {
-                                if *hovered {
+                            // 只在移入新刻度时更新高亮；离开整条窄轨时再由外层容器延时收起，
+                            // 避免指针在相邻刻线间移动时整条轨反复塌缩弹开。
+                            if *hovered {
+                                let _ = weak_hover.update(cx, |view, cx| {
+                                    view.outline_hover_from_list = false;
+                                    view.schedule_outline_hover_open(cx);
                                     if view.outline_hovered != Some(index) {
                                         view.outline_hovered = Some(index);
                                         cx.notify();
                                     }
-                                } else if view.outline_hovered == Some(index) {
-                                    view.outline_hovered = None;
-                                    cx.notify();
-                                }
-                            });
+                                });
+                            }
                         })
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let _ = weak_entry
@@ -4828,7 +5054,241 @@ impl WorkbenchView {
                     move || format!("wb-outline-dash-{index}"),
                 ));
             }
-            return probe(rail, "wb-outline").into_any_element();
+            let hover_card = self.outline_hover_card_presence.is_mounted(now).then(|| {
+                const ROW_H: f32 = 32.0;
+                const LIST_PAD: f32 = 5.0;
+                const LIST_MAX_H: f32 = 320.0;
+                const ROW_GAP: f32 = 1.0;
+                let row_step = ROW_H + ROW_GAP;
+                let card_progress = self.outline_hover_card_presence.progress(now);
+                let card_opacity = crate::motion::presence_opacity(card_progress);
+                let card_bg: Hsla = if cx.theme().mode.is_dark() {
+                    gpui::rgb(0x1c1c1f).into()
+                } else {
+                    panel
+                };
+                let target_idx = self
+                    .outline_hovered
+                    .unwrap_or(self.outline_active)
+                    .min(outline.entries.len().saturating_sub(1));
+                let target_scroll = outline::outline_hover_target_scroll(
+                    target_idx,
+                    outline.entries.len(),
+                    row_step,
+                    LIST_PAD,
+                    LIST_MAX_H,
+                );
+                let first_open = self.outline_hover_last_synced.is_none();
+                if !self.outline_hover_from_list
+                    && self.outline_hover_last_synced != Some(target_idx)
+                {
+                    if first_open || reduce_motion {
+                        self.outline_hover_scroll_anim = None;
+                        self.outline_hover_scroll
+                            .set_offset(point(px(0.), px(-target_scroll)));
+                        self.outline_hover_hl_y
+                            .set_immediate(target_idx as f32 * row_step);
+                    } else {
+                        let cur_down = -f32::from(self.outline_hover_scroll.offset().y);
+                        self.outline_hover_scroll_anim = Some(HoverScrollAnim {
+                            from_y: cur_down,
+                            to_y: target_scroll,
+                            last_set_y: cur_down,
+                            started_at: now,
+                            duration: crate::motion::DURATION_BASE,
+                        });
+                    }
+                    self.outline_hover_last_synced = Some(target_idx);
+                }
+                if let Some(mut anim) = self.outline_hover_scroll_anim.take() {
+                    let cur_down = -f32::from(self.outline_hover_scroll.offset().y);
+                    let user_scrolled = (cur_down - anim.last_set_y).abs() > 2.5;
+                    if !user_scrolled && !self.outline_hover_from_list {
+                        let elapsed = now.saturating_duration_since(anim.started_at);
+                        if elapsed >= anim.duration || reduce_motion {
+                            self.outline_hover_scroll
+                                .set_offset(point(px(0.), px(-anim.to_y)));
+                        } else {
+                            let t = elapsed.as_secs_f32() / anim.duration.as_secs_f32();
+                            let next_down = anim.from_y
+                                + (anim.to_y - anim.from_y) * crate::motion::ease_out_quint(t);
+                            self.outline_hover_scroll
+                                .set_offset(point(px(0.), px(-next_down)));
+                            anim.last_set_y = next_down;
+                            self.outline_hover_scroll_anim = Some(anim);
+                            any_running = true;
+                        }
+                    }
+                }
+                self.outline_hover_hl_y
+                    .retarget(target_idx as f32 * row_step, now, reduce_motion);
+                if self.outline_hover_hl_y.is_running(now) {
+                    any_running = true;
+                }
+                let hl_y = self
+                    .outline_hover_hl_y
+                    .value_at_eased(now, crate::motion::ease_out_quart);
+                let hl_pill = div()
+                    .absolute()
+                    .top(px(LIST_PAD + hl_y))
+                    .left(px(LIST_PAD))
+                    .right(px(LIST_PAD))
+                    .h(px(ROW_H))
+                    .rounded(px(8.))
+                    .bg(hover);
+                let mut list = v_flex()
+                    .id("wb-outline-hover-list")
+                    .relative()
+                    .w_full()
+                    .max_h(px(LIST_MAX_H))
+                    .p(px(LIST_PAD))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outline_hover_scroll)
+                    .gap(px(ROW_GAP))
+                    .child(hl_pill);
+                for (index, entry) in outline.entries.iter().enumerate() {
+                    let active = index == self.outline_active;
+                    let pointed = index == target_idx;
+                    let weak_entry = weak.clone();
+                    let weak_row_hover = weak.clone();
+                    let block = entry.block;
+                    let (label, indent) = match entry.kind {
+                        outline::OutlineKind::Prompt | outline::OutlineKind::KeyBlock => {
+                            (entry.label.replace('`', ""), 0.0)
+                        }
+                        outline::OutlineKind::Heading => (
+                            entry.label.replace('`', ""),
+                            (entry.level.saturating_sub(1).min(2) as f32) * 10.0,
+                        ),
+                    };
+                    let time_label = entry
+                        .created_at
+                        .filter(|&at| at > 0)
+                        .map(|at| outline::format_outline_time(at, now_ms, tz_offset));
+                    list = list.child(probe_dynamic(
+                        h_flex()
+                            .id(SharedString::from(format!("wb-outline-hover-row-{index}")))
+                            .relative()
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .h(px(ROW_H))
+                            .pl(px(8.0 + indent))
+                            .pr(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .justify_start()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .text_color(if active || pointed { foreground } else { muted })
+                            .on_hover(move |hovered, _, cx| {
+                                if *hovered {
+                                    let _ = weak_row_hover.update(cx, |view, cx| {
+                                        view.outline_hover_from_list = true;
+                                        view.outline_hover_scroll_anim = None;
+                                        if view.outline_hovered != Some(index) {
+                                            view.outline_hovered = Some(index);
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _ = weak_entry
+                                    .update(cx, |view, cx| view.jump_to_outline(index, block, cx));
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .when(active, |el| el.font_weight(FontWeight(WEIGHT_MEDIUM)))
+                                    .child(label),
+                            )
+                            .when_some(time_label, |el, ts| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .text_color(muted.alpha(0.72))
+                                        .child(ts),
+                                )
+                            }),
+                        move || format!("wb-outline-hover-entry-{index}"),
+                    ));
+                }
+                let weak_card_hover = weak.clone();
+                let slide_x = -6.0 * (1.0 - card_progress);
+                div()
+                    .id("wb-outline-hover-bridge")
+                    .pl(px(4.))
+                    .flex_shrink_0()
+                    .occlude()
+                    .on_hover(move |hovered, _, cx| {
+                        let _ = weak_card_hover.update(cx, |view, cx| {
+                            view.outline_on_card = *hovered;
+                            if *hovered {
+                                view.outline_hover_timer_seq =
+                                    view.outline_hover_timer_seq.wrapping_add(1);
+                            } else {
+                                view.outline_hover_from_list = false;
+                                view.schedule_outline_hover_close(cx);
+                            }
+                        });
+                    })
+                    .child(probe(
+                        v_flex()
+                            .id("wb-outline-hover-card")
+                            .relative()
+                            .left(px(slide_x))
+                            .w(px(280.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(border.alpha(0.65))
+                            .bg(card_bg)
+                            .overflow_hidden()
+                            .opacity(card_opacity)
+                            .shadow(vec![
+                                box_shadow(px(0.), px(8.), px(24.), px(0.), black().opacity(0.18)),
+                                box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.08)),
+                            ])
+                            .child(
+                                // 对齐 Kettu `.ks-outline__head`：28px 顶栏 + 细底线（共 N 轮）。
+                                h_flex()
+                                    .w_full()
+                                    .h(px(28.))
+                                    .px(px(13.))
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(border.alpha(0.35))
+                                    .child(
+                                        div()
+                                            .text_size(px(typography.caption_size))
+                                            .text_color(muted)
+                                            .child(head_label),
+                                    ),
+                            )
+                            .child(list),
+                        "wb-outline-hover-card",
+                    ))
+            });
+            // 使用 vsync 动画帧调度（严禁在 render 内调 `cx.notify()` 导致死循环重绘）。
+            if any_running {
+                window.request_animation_frame();
+            }
+            // 对齐 Kettu `.ks-outline`：绝对定位于对话区最左侧垂直居中，不带多余展开箭头；
+            // 悬停 150ms 后在右侧弹出悬浮目录卡，不挤压正文布局。
+            return h_flex()
+                .id("wb-outline-rail-anchor")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .items_center()
+                .child(probe(rail, "wb-outline"))
+                .when_some(hover_card, |this, card| this.child(card))
+                .into_any_element();
         }
         let progress = self.outline_presence.progress(now);
         let opacity = crate::motion::presence_opacity(progress);
@@ -4888,44 +5348,60 @@ impl WorkbenchView {
             let active = index == self.outline_active;
             let weak_entry = weak.clone();
             let block = entry.block;
-            let label = match entry.kind {
+            let (label, indent) = match entry.kind {
                 outline::OutlineKind::Prompt | outline::OutlineKind::KeyBlock => {
-                    entry.label.clone()
+                    (entry.label.replace('`', ""), 0.0)
                 }
-                outline::OutlineKind::Heading => {
-                    format!(
-                        "{} {}",
-                        "#".repeat(entry.level.min(3) as usize),
-                        entry.label
-                    )
-                }
+                outline::OutlineKind::Heading => (
+                    entry.label.replace('`', ""),
+                    (entry.level.saturating_sub(1).min(2) as f32) * 10.0,
+                ),
             };
-            // 对齐 Kettu `session/outline.css:202-211` `.ks-outline__item`：当前项用中性墨色 + 中等字重，去主色蓝底。
-            let variant = ButtonCustomVariant::new(cx)
-                .foreground(if active { foreground } else { muted })
-                .hover(hover)
-                .active(foreground.alpha(0.08));
-            let variant = if active {
-                variant.color(foreground.alpha(0.075))
-            } else {
-                variant
-            };
+            // 对齐 Kettu `session/outline.css:195-206` `.ks-outline__item`：左对齐省略、当前项墨色中字重。
             let row = probe_dynamic(
-                Button::new(SharedString::from(format!("wb-outline-entry-{index}")))
-                    .custom(variant)
-                    .small()
+                h_flex()
+                    .id(SharedString::from(format!("wb-outline-entry-{index}")))
                     .w_full()
-                    .accessibility_label(label.clone())
-                    .child(
-                        div()
-                            .text_size(px(typography.small_size))
-                            .when(active, |el| el.font_weight(FontWeight(WEIGHT_MEDIUM)))
-                            .child(label),
-                    )
+                    .min_w_0()
+                    .h(px(30.))
+                    .pl(px(8.0 + indent))
+                    .pr(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_start()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(foreground.alpha(0.075)))
+                    .hover(move |style| style.bg(hover).text_color(foreground))
+                    .text_color(if active { foreground } else { muted })
                     .on_click(move |_, _, cx| {
                         let _ = weak_entry
                             .update(cx, |view, cx| view.jump_to_outline(index, block, cx));
-                    }),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .when(active, |el| el.font_weight(FontWeight(WEIGHT_MEDIUM)))
+                            .child(label),
+                    )
+                    .when_some(
+                        entry
+                            .created_at
+                            .filter(|&at| at > 0)
+                            .map(|at| outline::format_outline_time(at, now_ms, tz_offset)),
+                        |el, ts| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .text_color(muted.alpha(0.72))
+                                    .child(ts),
+                            )
+                        },
+                    ),
                 move || format!("wb-outline-entry-{index}"),
             );
             list = list.child(row);
@@ -6166,7 +6642,12 @@ impl WorkbenchView {
         }
     }
 
-    fn close_terminal(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_terminal(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.terminals.len() {
             return;
         }
@@ -6385,16 +6866,24 @@ impl WorkbenchView {
         let add_session = {
             let weak = weak.clone();
             let workspace_id = workspace_id.clone();
-            icon_action(
-                SharedString::from(format!("wb-ws-add-{}", node.workspace.id)),
-                gpui_kit::assets::IconName::Plus,
-                muted,
+            let probe_id = workspace_id.clone();
+            probe_dynamic(
+                icon_action(
+                    SharedString::from(format!("wb-ws-add-{}", node.workspace.id)),
+                    gpui_kit::assets::IconName::Plus,
+                    muted,
+                )
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    let workspace_id = workspace_id.clone();
+                    let _ = weak.update(cx, |view, cx| {
+                        view.create_session(&workspace_id, cx);
+                        let handle = view.home_composer.read(cx).focus_handle(cx);
+                        handle.focus(window, cx);
+                    });
+                }),
+                move || format!("wb-ws-add-{probe_id}"),
             )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
-                let workspace_id = workspace_id.clone();
-                let _ = weak.update(cx, |view, cx| view.create_session(&workspace_id, cx));
-            })
             .into_any_element()
         };
         let remove = {
@@ -6486,6 +6975,7 @@ impl WorkbenchView {
             );
         let bounds_workspace = workspace_id.clone();
         let bounds_weak = weak.clone();
+        let row_probe_id = workspace_id.clone();
         div()
             .w_full()
             .flex_shrink_0()
@@ -6497,7 +6987,9 @@ impl WorkbenchView {
                     view.workspace_row_bounds(&bounds_workspace, row_bounds, cx)
                 });
             })
-            .child(row)
+            .child(probe_dynamic(row, move || {
+                format!("wb-workspace-{row_probe_id}")
+            }))
             .into_any_element()
     }
 
@@ -6615,7 +7107,8 @@ impl WorkbenchView {
                         Button::new(SharedString::from(format!("wb-session-more-{}", more_id)))
                             .ghost()
                             .xsmall()
-                            .icon(Icon::new(IconName::Ellipsis).size_3())
+                            .size(px(24.))
+                            .icon(Icon::new(IconName::Ellipsis).with_size(px(15.)))
                             .tooltip("会话操作"),
                         {
                             let selector_id = session.id.clone();
@@ -6677,13 +7170,14 @@ impl WorkbenchView {
                         )))
                         .ghost()
                         .xsmall()
+                        .size(px(24.))
                         .icon(
                             Icon::new(if pinned {
                                 IconName::PinOff
                             } else {
                                 IconName::Pin
                             })
-                            .size_3(),
+                            .with_size(px(14.)),
                         )
                         .tooltip(if pinned {
                             "取消置顶"
@@ -6723,7 +7217,8 @@ impl WorkbenchView {
                         )))
                         .ghost()
                         .xsmall()
-                        .icon(Icon::new(IconName::Archive).size_3())
+                        .size(px(24.))
+                        .icon(Icon::new(IconName::Archive).with_size(px(14.)))
                         .tooltip("归档"),
                         {
                             let selector_id = session.id.clone();
@@ -6773,17 +7268,27 @@ impl WorkbenchView {
             }
         };
 
+        let resolved_agent_id = if session.agent_id.is_empty() || session.agent_id == "workbench" {
+            self.composer_agent_id(cx)
+        } else {
+            session.agent_id.clone()
+        };
         let logo = div()
             .size(px(16.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .child(agent_icon::agent_icon_for_theme(
-                &session.agent_id,
-                px(14.),
-                text_color,
-            ));
+            .child(
+                if resolved_agent_id.is_empty() || resolved_agent_id == "workbench" {
+                    Icon::new(IconName::MessageCircle)
+                        .with_size(px(14.))
+                        .text_color(muted)
+                        .into_any_element()
+                } else {
+                    agent_icon::agent_icon_for_theme(&resolved_agent_id, px(14.), text_color)
+                },
+            );
 
         let mut row = h_flex()
             .id(SharedString::from(format!("wb-session-{}", session.id)))
@@ -7134,7 +7639,11 @@ impl WorkbenchView {
                             .items_center()
                             .gap_1()
                             .text_color(muted)
-                            .child(Icon::new(IconName::Import).size_3().text_color(muted))
+                            .child(
+                                Icon::new(IconName::Import)
+                                    .with_size(px(14.))
+                                    .text_color(muted),
+                            )
                             .child(
                                 div()
                                     .text_size(px(CAPTION_FONT_SIZE))
@@ -7372,7 +7881,13 @@ impl WorkbenchView {
         let session_title = self.active_session().map(|session| session.title.clone());
         let session_agent_id = self
             .active_session()
-            .map(|session| session.agent_id.clone())
+            .map(|session| {
+                if session.agent_id.is_empty() || session.agent_id == "workbench" {
+                    self.composer_agent_id(cx)
+                } else {
+                    session.agent_id.clone()
+                }
+            })
             .unwrap_or_default();
         // Kettu 顶栏：普通会话不叠状态点、不带 `workspace /` 前缀，
         // 仅保留 `[Agent 图标] [标题] [⌄ 更多菜单]`。
@@ -7556,7 +8071,9 @@ impl WorkbenchView {
                 }),
             ));
         }
-        if !panel_open {
+        // 对齐 Kettu `header-tools.tsx`：悬浮看板无顶栏关闭键，仅在停靠侧栏展开时隐藏此按钮
+        // （停靠侧栏的标签栏最右自带同坐标的关闭键）。
+        if !panel_open || active_tab == ContextTab::Board {
             let weak = weak.clone();
             let hint = crate::shortcuts::shortcut_hint("toggle-workbench-context-panel");
             let tooltip: SharedString = if hint.is_empty() {
@@ -7571,7 +8088,14 @@ impl WorkbenchView {
                 false,
                 None,
                 Rc::new(move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| view.toggle_context_panel(cx));
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.context_panel_open() && view.context_panel.tab == ContextTab::Board
+                        {
+                            view.open_context_tab(ContextTab::Files, cx);
+                        } else {
+                            view.toggle_context_panel(cx);
+                        }
+                    });
                 }),
             ));
         }
@@ -9060,6 +9584,35 @@ impl WorkbenchView {
             // 离开过渡按真实时间推进：每帧重绘一次，180ms 后切到对话流。
             window.request_animation_frame();
         }
+        let board_now = Instant::now();
+        let reduce_motion = self.app_state.read(cx).reduce_motion();
+        let active_sid = self.active_session().map(|session| session.id.clone());
+        let panel_open = self.context_panel_open();
+        self.context_panel_glide
+            .sync(panel_open, active_sid.as_deref(), board_now, reduce_motion);
+        let board_sample = self.context_panel_glide.sample(board_now);
+        if board_sample.running {
+            window.request_animation_frame();
+        }
+        let is_floating_board = self.context_panel.tab == ContextTab::Board;
+        let target_panel_width = self.context_panel_width(cx);
+        let board_reserve_w = if is_floating_board && board_sample.mounted {
+            target_panel_width * board_sample.wrapper_open
+        } else {
+            0.0
+        };
+        let max_width = self.chat_max_width(cx);
+        let center_slot = |el: AnyElement| -> AnyElement {
+            let inner = v_flex()
+                .w_full()
+                .when_some(max_width, |this, max| this.max_w(max).mx_auto())
+                .child(el);
+            div()
+                .w_full()
+                .when(board_reserve_w > 0.0, |this| this.pr(px(board_reserve_w)))
+                .child(inner)
+                .into_any_element()
+        };
         let chat = if show_home {
             probe(v_flex().id("wb-chat-new"), "wb-chat-new")
                 .flex_1()
@@ -9076,7 +9629,14 @@ impl WorkbenchView {
                 ))
         } else {
             self.sync_find_results(cx);
-            let transcript = self.render_transcript(weak, &session_id, &workspace_path, window, cx);
+            let (transcript, outline_panel) = self.render_transcript(
+                weak,
+                &session_id,
+                &workspace_path,
+                board_reserve_w,
+                window,
+                cx,
+            );
             let questions = self.render_questions(weak, &session_id, window, cx);
             let approvals = self.render_approvals(weak, &session_id, cx);
             let plan = self.render_plan(&session_id, cx);
@@ -9088,28 +9648,30 @@ impl WorkbenchView {
             // （宽度），交叉轴高度会退化成内容高度。100 行 Markdown 表格因此把
             // `wb-chat` 撑到约 2000px，Composer 被推到视口下方裁掉，transcript 的
             // 滚动视口也等于内容高度（`max_offset == 0`，滚轮无效）。
+            //
+            // `transcript` 保持全宽让唯一滚动条贴在窗口最右侧（悬浮看板卡片右侧），
+            // 正文与输入区仅在内层按 `max_width` 居中并预留 `board_reserve_w`。
             let column = v_flex()
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .when_some(workflow_progress, |this, bar| this.child(bar))
-                .when_some(subagent_bar, |this, bar| this.child(bar))
+                .when_some(workflow_progress, |this, bar| this.child(center_slot(bar)))
+                .when_some(subagent_bar, |this, bar| this.child(center_slot(bar)))
                 .child(transcript)
-                .child(questions)
-                .child(approvals)
-                .when_some(plan, |this, plan| this.child(plan))
-                .when_some(find_bar, |this, bar| this.child(bar))
-                .child(composer);
-            let column = match self.chat_max_width(cx) {
-                Some(max_width) => column.max_w(max_width).mx_auto(),
-                None => column,
-            };
+                .child(center_slot(questions))
+                .child(center_slot(approvals))
+                .when_some(plan, |this, plan| this.child(center_slot(plan)))
+                .when_some(find_bar, |this, bar| this.child(center_slot(bar)))
+                .child(center_slot(composer));
+            // 大纲轨道挂在全宽 `wb-chat` 最左侧垂直居中，脱离居中 `max_w` 正文列。
             probe(v_flex().id("wb-chat"), "wb-chat")
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
                 .child(column)
+                .when_some(outline_panel, |this, panel| this.child(panel))
         }
         .into_any_element();
         // 交叉轴必须拉伸：`h_flex()` 默认 `items_center`，子项没有显式高度时
@@ -9130,9 +9692,50 @@ impl WorkbenchView {
             } else {
                 chat
             });
-        if self.context_panel_open() {
-            row = row.child(self.render_context_panel_handle(weak, cx));
-            row = row.child(self.render_context_panel(weak, window, cx));
+        if board_sample.mounted {
+            let gliding = board_sample.running || !panel_open;
+            let panel = self.render_context_panel(weak, window, board_sample, cx);
+            if is_floating_board {
+                // 对齐 Kettu `board.css`: 悬浮看板绝对定位在右侧滚动条内侧，不切分对话滚动视口。
+                // 保持外层容器结构恒定，避免动画结束瞬间卸载/重挂子树引起闪烁。
+                const BOARD_SCROLLBAR_GUTTER: f32 = 8.0;
+                let outer_w = if gliding {
+                    target_panel_width * board_sample.wrapper_open
+                } else {
+                    target_panel_width
+                };
+                let floating = div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(BOARD_SCROLLBAR_GUTTER))
+                    .w(px(outer_w))
+                    .when(gliding, |this| this.overflow_hidden())
+                    .child(panel)
+                    .when(!gliding, |this| {
+                        this.child(self.render_context_panel_handle(true, cx))
+                    })
+                    .into_any_element();
+                row = row.child(floating);
+            } else {
+                let outer_w = if gliding {
+                    target_panel_width * board_sample.wrapper_open
+                } else {
+                    target_panel_width
+                };
+                row = row.child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .w(px(outer_w))
+                        .flex_shrink_0()
+                        .when(gliding, |this| this.overflow_hidden())
+                        .child(panel)
+                        .when(!gliding, |this| {
+                            this.child(self.render_context_panel_handle(false, cx))
+                        }),
+                );
+            }
         }
         if self.harness_open {
             row = row.child(self.render_harness_panel(weak, cx));
@@ -9241,18 +9844,48 @@ impl WorkbenchView {
         })
     }
 
-    /// 右栏左侧 4px 拖拽把手。
+    /// 右栏左侧拖拽把手：
+    /// - 悬浮看板模式对齐 Kettu `.kb-rail-resizer`：顶部短把手（84px），悬停才淡显 3×40px 细条；
+    /// - 常规停靠模式：全高 4px 拖拽缘，绝对定位不推挤对话列。
     fn render_context_panel_handle(
         &self,
-        _weak: &WeakEntity<Self>,
+        floating_board: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if floating_board {
+            let grip = cx.theme().muted_foreground;
+            return div()
+                .id("wb-context-handle")
+                .group("wb-board-grip")
+                .absolute()
+                .top(px(12.))
+                .left_0()
+                .w(px(12.))
+                .h(px(84.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_panel_drag))
+                .on_drag(WorkbenchDrag::Panel, |drag, _, _, cx| cx.new(|_| *drag))
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(40.))
+                        .rounded(px(2.))
+                        .bg(grip.alpha(0.0))
+                        .group_hover("wb-board-grip", move |style| style.bg(grip.alpha(0.45))),
+                )
+                .into_any_element();
+        }
         let accent = cx.theme().primary;
         div()
             .id("wb-context-handle")
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
             .w(px(4.))
-            .h_full()
-            .flex_shrink_0()
             .cursor_col_resize()
             .hover(|style| style.bg(accent.alpha(0.45)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_panel_drag))
@@ -9267,9 +9900,10 @@ impl WorkbenchView {
         weak: &WeakEntity<Self>,
         session_id: &str,
         workspace_path: &str,
+        board_reserve_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, Option<AnyElement>) {
         let palette = palette_from_app(cx);
         let typography = self.typography(cx);
         // 历史还没到（`chats` 里没有这条会话）与历史为空走同一个空态：
@@ -9280,35 +9914,38 @@ impl WorkbenchView {
             .is_some_and(|chat| !chat.blocks.is_empty())
         {
             let muted = cx.theme().muted_foreground;
-            return v_flex()
-                .id("wb-chat-empty")
-                .flex_1()
-                .min_h_0()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .px(px(24.))
-                .child(
-                    div()
-                        .text_size(px(typography.ui_size))
-                        .child("正在载入对话…"),
-                )
-                .child(
-                    div()
-                        .max_w(px(560.))
-                        .truncate()
-                        .text_size(px(typography.caption_size))
-                        .text_color(muted)
-                        .child(workspace_path.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(typography.caption_size))
-                        .text_color(muted)
-                        .child("输入一条指令，Agent 会在当前工作区里执行。"),
-                )
-                .into_any_element();
+            return (
+                v_flex()
+                    .id("wb-chat-empty")
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px(px(24.))
+                    .child(
+                        div()
+                            .text_size(px(typography.ui_size))
+                            .child("正在载入对话…"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(560.))
+                            .truncate()
+                            .text_size(px(typography.caption_size))
+                            .text_color(muted)
+                            .child(workspace_path.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(typography.caption_size))
+                            .text_color(muted)
+                            .child("输入一条指令，Agent 会在当前工作区里执行。"),
+                    )
+                    .into_any_element(),
+                None,
+            );
         }
 
         let find_overlay = self.find_open.then_some(FindOverlay {
@@ -9323,13 +9960,37 @@ impl WorkbenchView {
                 .flatten()
         });
         let Some(chat) = self.chats.get_mut(session_id) else {
-            return div().flex_1().min_h_0().into_any_element();
+            return (div().flex_1().min_h_0().into_any_element(), None);
         };
         // 贴底策略：内容变高不算用户上滚（max 变了、offset 没变），只有偏移
         // 真的被用户改动超过 1px 才重新判定。向上滚离底部必须暂停贴底，否则
         // 下一帧又被 `scroll_to_bottom` 拉回去，滚轮看起来「纹丝不动」。
-        let offset = f32::from(chat.scroll.offset().y);
+        let mut offset = f32::from(chat.scroll.offset().y);
         let max = f32::from(chat.scroll.max_offset().y);
+        if let Some(mut anim) = self.jump_scroll.take() {
+            let same_session = anim.session_id == session_id;
+            let current_down = -offset;
+            let user_scrolled = (current_down - anim.last_set_y).abs() > 2.5;
+            if same_session && !chat.stick && !user_scrolled {
+                let elapsed = now.saturating_duration_since(anim.started_at);
+                if elapsed >= anim.duration || reduce_motion {
+                    chat.scroll.scroll_to_top_of_item(anim.target_block);
+                    offset = f32::from(chat.scroll.offset().y);
+                    chat.last_offset = offset;
+                } else {
+                    let t = elapsed.as_secs_f32() / anim.duration.as_secs_f32();
+                    let eased = crate::motion::ease_out_quint(t);
+                    let next_down =
+                        (anim.from_y + (anim.to_y - anim.from_y) * eased).clamp(0.0, max.max(0.0));
+                    chat.scroll.set_offset(point(px(0.), px(-next_down)));
+                    offset = -next_down;
+                    chat.last_offset = offset;
+                    anim.last_set_y = next_down;
+                    self.jump_scroll = Some(anim);
+                    window.request_animation_frame();
+                }
+            }
+        }
         let at_bottom = max > 0.0 && (max + offset).abs() <= 4.0;
         if (offset - chat.last_offset).abs() > 1.0 {
             chat.stick = at_bottom;
@@ -9464,7 +10125,7 @@ impl WorkbenchView {
         let outline_progress = self.outline_presence.progress(now);
         let outline_gutter = outline::outline_transcript_gutter(outline_progress);
         let outline_panel =
-            outline_visible.then(|| self.render_outline_panel(weak, &outline, now, cx));
+            outline_visible.then(|| self.render_outline_panel(weak, &outline, now, window, cx));
         let theme = cx.theme();
         let theme_border = theme.border;
         let theme_background = theme.background;
@@ -9552,7 +10213,7 @@ impl WorkbenchView {
                 .absolute()
                 .bottom(px(12.) - rise)
                 .left_0()
-                .right_0()
+                .right(px(board_reserve_w))
                 .flex()
                 .justify_center()
                 .child(button)
@@ -9569,7 +10230,7 @@ impl WorkbenchView {
                     .absolute()
                     .top(px(10.))
                     .left_0()
-                    .right_0()
+                    .right(px(board_reserve_w))
                     .flex()
                     .justify_center()
                     .child(
@@ -9656,11 +10317,28 @@ impl WorkbenchView {
         let weak_up = weak.clone();
         let session_up = session_id.to_string();
 
+        let max_width = self.chat_max_width(cx);
+        // 必须保持每个消息块都是 `wb-transcript` 的直接子项，否则大纲
+        // `chat.scroll.bounds_for_item(entry.block)` 只能量到外层包装 div。
+        let rows: Vec<AnyElement> = match max_width {
+            Some(max) => rows
+                .into_iter()
+                .map(|row| {
+                    div()
+                        .w_full()
+                        .max_w(max)
+                        .mx_auto()
+                        .child(row)
+                        .into_any_element()
+                })
+                .collect(),
+            None => rows,
+        };
         // 双层结构：外层是硬边界（固定剩余高度、裁切一切溢出、挂滚动条），
         // 内层才是滚动流。`relative` + 外层 `overflow_hidden`/`min_h_0` 是硬
         // 约束；内层 `absolute().inset_0()` 让它只跟随视口、不再参与父级内容
         // 测量，`overflow_y_scroll` 才有真实的滚动行程。
-        probe(
+        let transcript_element = probe(
             v_flex().id(SharedString::from(format!(
                 "wb-transcript-shell-{session_id}"
             ))),
@@ -9683,10 +10361,13 @@ impl WorkbenchView {
             .absolute()
             .inset_0()
             .min_h_0()
-            .px(px(18.))
-            // 大纲轨道 / 展开侧栏占左侧一条固定车道：正文左内边距按同一进度预留，
-            // 展开时消息右移让位，收起后回到窄轨留白，始终不压住正文与选区拖动。
-            .when(outline_visible, |this| this.pl(px(outline_gutter)))
+            .pl(px(18.))
+            .pr(px(18. + board_reserve_w))
+            // 大纲展开时按进度预留左内边距让位；收起且窄屏无居中留白时也让出窄轨宽度。
+            .when(
+                outline_visible && (outline_progress > 0.001 || max_width.is_none()),
+                |this| this.pl(px(outline_gutter)),
+            )
             .py(px(14.))
             .gap(px(10.))
             .overflow_y_scroll()
@@ -9725,9 +10406,9 @@ impl WorkbenchView {
             .children(rows),
         )
         .when_some(jump_button, |this, button| this.child(button))
-        .when_some(outline_panel, |this, panel| this.child(panel))
         .when_some(selection_pill, |this, pill| this.child(pill))
-        .into_any_element()
+        .into_any_element();
+        (transcript_element, outline_panel)
     }
 
     /// 结构化提问卡片：一次显示一题，带步进指示、选项 / 其他输入与

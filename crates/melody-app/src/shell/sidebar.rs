@@ -1916,8 +1916,9 @@ impl SidebarView {
                         Button::new("kettu-nav-customize")
                             .ghost()
                             .xsmall()
+                            .size(px(24.))
                             .selected(wb.nav_customize_open)
-                            .icon(Icon::new(IconName::SlidersHorizontal).size_3())
+                            .icon(Icon::new(IconName::SlidersHorizontal).with_size(px(14.)))
                             .tooltip("自定义导航")
                             .on_click(self.dispatch(SidebarAction::ToggleNavCustomize)),
                     ),

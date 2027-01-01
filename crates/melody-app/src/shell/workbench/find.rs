@@ -332,6 +332,7 @@ mod tests {
         Block::User {
             text: text.to_string(),
             message_id: None,
+            created_at: None,
         }
     }
 
@@ -344,6 +345,7 @@ mod tests {
             usage: None,
             duration_ms: 0,
             message_id: None,
+            created_at: None,
         })
     }
 
