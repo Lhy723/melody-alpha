@@ -19978,9 +19978,21 @@ mod layout_tests {
 
     /// 步骤预设与当前会话不同：推进到该步时在同一工作区新开会话，并把上一步
     /// 构造带自定义 Agent 预设的测试配置，避免异步 `Engine::list_agents` 竞态
-    /// 导致假预设名在 CI 慢时序下被 `preset_launch_error` 拒绝。
+    /// 导致假预设名在 CI 慢时序下被 `preset_launch_error` 拒绝，或抢占默认预设。
     fn app_config_with_custom_agents(ids: &[&str]) -> AppConfig {
         let mut config = AppConfig::default();
+        config.agents.default_agent = Some("claude-code".to_string());
+        config
+            .agents
+            .custom
+            .push(melody_core::config::CustomAgentConfig {
+                id: "claude-code".to_string(),
+                name: "Claude Code".to_string(),
+                description: "workflow test default agent".to_string(),
+                command: "echo".to_string(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+            });
         for id in ids {
             config
                 .agents
@@ -19989,7 +20001,7 @@ mod layout_tests {
                     id: (*id).to_string(),
                     name: (*id).to_string(),
                     description: "workflow test agent".to_string(),
-                    command: "echo".to_string(),
+                    command: "melody-nonexistent-test-bin".to_string(),
                     args: Vec::new(),
                     env: std::collections::BTreeMap::new(),
                 });

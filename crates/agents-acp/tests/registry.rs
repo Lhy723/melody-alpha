@@ -222,7 +222,11 @@ fn managed_launch_rewrites_command_only_when_bin_exists() -> TestResult {
     let bin = dir
         .join("node_modules")
         .join(".bin")
-        .join("claude-agent-acp");
+        .join(if cfg!(windows) {
+            "claude-agent-acp.cmd"
+        } else {
+            "claude-agent-acp"
+        });
     std::fs::create_dir_all(bin.parent().ok_or("bin 目录缺失")?)?;
     std::fs::write(&bin, b"#!/bin/sh\n")?;
 
@@ -259,7 +263,11 @@ fn managed_versions_resolve_highest_numeric_version() -> TestResult {
         let bin = dir
             .join("node_modules")
             .join(".bin")
-            .join("claude-agent-acp");
+            .join(if cfg!(windows) {
+                "claude-agent-acp.cmd"
+            } else {
+                "claude-agent-acp"
+            });
         std::fs::create_dir_all(bin.parent().ok_or("bin 目录缺失")?)?;
         std::fs::write(&bin, b"#!/bin/sh\n")?;
     }
@@ -269,9 +277,17 @@ fn managed_versions_resolve_highest_numeric_version() -> TestResult {
     assert_eq!(preset.managed_versions(&root), vec!["0.9.0", "0.10.0"]);
     assert_eq!(preset.managed_version(&root), Some("0.10.0".to_string()));
     let launched = preset.clone().with_managed_launch(&root);
-    assert!(launched
-        .command
-        .ends_with("claude-code/0.10.0/node_modules/.bin/claude-agent-acp"));
+    let expected = root
+        .join("claude-code")
+        .join("0.10.0")
+        .join("node_modules")
+        .join(".bin")
+        .join(if cfg!(windows) {
+            "claude-agent-acp.cmd"
+        } else {
+            "claude-agent-acp"
+        });
+    assert_eq!(launched.command, expected.to_string_lossy());
 
     std::fs::remove_dir_all(&root)?;
     Ok(())
