@@ -15,7 +15,6 @@ use agents_db::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState, Textarea, TextareaState},
@@ -38,9 +37,11 @@ use crate::motion::{animated_enter, animated_enter_flow, transition_id};
 use crate::shell::artifacts_preview::{self, ArtifactPreview, PreviewContent};
 use crate::shell::ClickHandler;
 use crate::theme_bridge::{
-    ShellPalette, CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE,
-    UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+    semantic_palette, surface_elevated, ShellPalette, CAPTION_FONT_SIZE, HEADING_FONT_SIZE,
+    SMALL_FONT_SIZE, TITLE_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL,
+    WEIGHT_SEMIBOLD,
 };
+use crate::ui::{elevation_card, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS};
 
 /// Kettu 页面行标签字号（`--text-row` / `--ui-size`）。
 const PAGE_ROW_FONT_SIZE: f32 = 13.0;
@@ -961,6 +962,7 @@ fn stat_card(
     value: &str,
     hint: &str,
     palette: &ShellPalette,
+    is_dark: bool,
     _selection: Hsla,
 ) -> AnyElement {
     let hover_border = palette.muted_text.alpha(0.28);
@@ -970,17 +972,12 @@ fn stat_card(
         .min_w(px(150.))
         .gap(px(6.))
         .p(px(14.))
-        .rounded(px(12.))
+        .rounded(px(RADIUS_LG))
         .bg(palette.card_bg)
         .border_1()
         .border_color(palette.card_border)
         .shadow(vec![palette.card_shadow.clone()])
-        .hover(move |s| {
-            s.border_color(hover_border).shadow(vec![
-                box_shadow(px(0.), px(4.), px(12.), px(0.), black().opacity(0.07)),
-                box_shadow(px(0.), px(1.), px(3.), px(0.), black().opacity(0.04)),
-            ])
-        })
+        .hover(move |s| s.border_color(hover_border).shadow(elevation_card(is_dark)))
         .child(
             div()
                 .text_size(px(PAGE_HINT_FONT_SIZE))
@@ -1110,6 +1107,7 @@ pub struct OverviewPage {
 impl RenderOnce for OverviewPage {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = self.palette.clone();
+        let is_dark = cx.theme().mode.is_dark();
         let selection = cx.theme().sidebar_accent;
         let workspace_value = self
             .data
@@ -1146,6 +1144,7 @@ impl RenderOnce for OverviewPage {
                         &workspace_value,
                         &workspace_hint,
                         &palette,
+                        is_dark,
                         selection,
                     ))
                     .child(stat_card(
@@ -1153,6 +1152,7 @@ impl RenderOnce for OverviewPage {
                         &session_value,
                         &session_hint,
                         &palette,
+                        is_dark,
                         selection,
                     )),
             )
@@ -1165,6 +1165,7 @@ impl RenderOnce for OverviewPage {
                         &self.data.enabled_plugins.to_string(),
                         "来自插件中心",
                         &palette,
+                        is_dark,
                         selection,
                     ))
                     .child(stat_card(
@@ -1172,6 +1173,7 @@ impl RenderOnce for OverviewPage {
                         &self.data.agents.to_string(),
                         "内置与自定义 ACP Agent",
                         &palette,
+                        is_dark,
                         selection,
                     )),
             );
@@ -1308,7 +1310,7 @@ fn session_board_section(
                 .w_full()
                 .gap(px(6.))
                 .p(px(14.))
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .child(
@@ -1337,7 +1339,7 @@ fn session_board_section(
                 .items_center()
                 .gap(px(8.))
                 .p(px(22.))
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .child(
@@ -1496,7 +1498,7 @@ fn session_board_section(
         };
         chips = chips.child(
             div()
-                .rounded(px(7.))
+                .rounded(px(RADIUS_SM))
                 .border_1()
                 .border_color(chip_border)
                 .overflow_hidden()
@@ -1523,7 +1525,7 @@ fn session_board_section(
                 .items_center()
                 .gap(px(8.))
                 .p(px(22.))
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .child(
@@ -1564,7 +1566,7 @@ fn session_board_section(
         let primary = cx.theme().primary;
         let mut list = v_flex()
             .w_full()
-            .rounded(px(12.))
+            .rounded(px(RADIUS_LG))
             .bg(palette.card_bg)
             .border_1()
             .border_color(palette.card_border)
@@ -1606,7 +1608,7 @@ fn session_board_section(
                     .on_click(move |event, window, cx| {
                         on_resume(event, window, cx, workspace_id.clone(), session_id.clone());
                     })
-                    .child(div().size(px(6.)).rounded(px(999.)).bg(status_color))
+                    .child(div().size(px(6.)).rounded_full().bg(status_color))
                     .child(
                         div()
                             .w(px(64.))
@@ -2011,7 +2013,7 @@ impl RenderOnce for ArtifactsPage {
             };
             let mut list = v_flex()
                 .w_full()
-                .rounded(px(12.))
+                .rounded(px(RADIUS_LG))
                 .bg(palette.card_bg)
                 .border_1()
                 .border_color(palette.card_border)
@@ -2336,7 +2338,7 @@ impl RenderOnce for RoutinesPage {
         let on_kind = self.actions.on_select_schedule_kind.clone();
         let every_active = self.form_schedule_kind == RoutineScheduleKind::Every;
         let every_button = div()
-            .rounded(px(7.))
+            .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(kind_border(every_active))
             .overflow_hidden()
@@ -2352,7 +2354,7 @@ impl RenderOnce for RoutinesPage {
         let on_kind = self.actions.on_select_schedule_kind.clone();
         let daily_active = self.form_schedule_kind == RoutineScheduleKind::Daily;
         let daily_button = div()
-            .rounded(px(7.))
+            .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(kind_border(daily_active))
             .overflow_hidden()
@@ -2368,7 +2370,7 @@ impl RenderOnce for RoutinesPage {
         let on_kind = self.actions.on_select_schedule_kind.clone();
         let at_active = self.form_schedule_kind == RoutineScheduleKind::At;
         let at_button = div()
-            .rounded(px(7.))
+            .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(kind_border(at_active))
             .overflow_hidden()
@@ -2422,7 +2424,7 @@ impl RenderOnce for RoutinesPage {
             .w_full()
             .gap(px(10.))
             .p(px(14.))
-            .rounded(px(12.))
+            .rounded(px(RADIUS_LG))
             .bg(palette.card_bg)
             .border_1()
             .border_color(palette.card_border)
@@ -2807,7 +2809,7 @@ fn routine_row(
         .w_full()
         .gap(px(6.))
         .p(px(14.))
-        .rounded(px(12.))
+        .rounded(px(RADIUS_LG))
         .bg(palette.card_bg)
         .border_1()
         .border_color(palette.card_border)
@@ -2834,7 +2836,7 @@ fn routine_row(
                             .flex_none()
                             .px(px(6.))
                             .py(px(1.))
-                            .rounded(px(5.))
+                            .rounded(px(RADIUS_SM))
                             .bg(palette.muted_text.alpha(0.12))
                             .text_size(px(PAGE_CAPTION_FONT_SIZE))
                             .line_height(px(PAGE_CAPTION_LINE_HEIGHT))
@@ -3073,14 +3075,12 @@ impl RenderOnce for UsagePage {
 
 /// 顶部双列 Hero：左「用量统计 + 迷你 7 日柱」，右「套餐额度 + 迷你圆环」。
 fn usage_hero_row(page: &UsagePage, palette: &ShellPalette, is_dark: bool, cx: &App) -> AnyElement {
-    let card_bg = if is_dark {
-        gpui::rgb(0x1c1c1f).into()
-    } else {
-        cx.theme().background
-    };
+    let theme = cx.theme();
+    let sem = semantic_palette(theme);
+    let card_bg = surface_elevated(theme);
     let border_col = palette.card_border.alpha(if is_dark { 0.52 } else { 0.62 });
-    let fg = cx.theme().foreground;
-    let primary_blue: Hsla = gpui::rgb(0x2563eb).into();
+    let fg = theme.foreground;
+    let primary_blue: Hsla = sem.info;
 
     // 左卡：用量统计 + 7 日迷你柱状图
     let max_day = page
@@ -3107,7 +3107,7 @@ fn usage_hero_row(page: &UsagePage, palette: &ShellPalette, is_dark: bool, cx: &
             div()
                 .w(px(6.))
                 .h(px(h))
-                .rounded(px(3.))
+                .rounded(px(RADIUS_XS))
                 .bg(if is_last && total > 0 {
                     primary_blue
                 } else {
@@ -3122,7 +3122,7 @@ fn usage_hero_row(page: &UsagePage, palette: &ShellPalette, is_dark: bool, cx: &
         .min_w_0()
         .p(px(16.))
         .gap(px(10.))
-        .rounded(px(14.))
+        .rounded(px(RADIUS_CARD))
         .border_1()
         .border_color(border_col)
         .bg(card_bg)
@@ -3289,7 +3289,7 @@ fn usage_hero_row(page: &UsagePage, palette: &ShellPalette, is_dark: bool, cx: &
         .min_w_0()
         .p(px(16.))
         .gap(px(10.))
-        .rounded(px(14.))
+        .rounded(px(RADIUS_CARD))
         .border_1()
         .border_color(border_col)
         .bg(card_bg)
@@ -3321,11 +3321,7 @@ fn usage_hero_row(page: &UsagePage, palette: &ShellPalette, is_dark: bool, cx: &
                                         .text_size(px(26.))
                                         .line_height(px(30.))
                                         .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                                        .text_color(if warn_windows > 0 {
-                                            gpui::rgb(0xd4a017).into()
-                                        } else {
-                                            fg
-                                        })
+                                        .text_color(if warn_windows > 0 { sem.warning } else { fg })
                                         .child(hero_number.to_string()),
                                 )
                                 .child(
@@ -3384,11 +3380,7 @@ fn usage_vendor_quota_grid(
         );
     }
 
-    let card_bg = if is_dark {
-        gpui::rgb(0x1c1c1f).into()
-    } else {
-        cx.theme().background
-    };
+    let card_bg = surface_elevated(cx.theme());
     let border_col = palette.card_border.alpha(if is_dark { 0.52 } else { 0.62 });
     let fg = cx.theme().foreground;
     let track_bg = palette.muted_text.alpha(if is_dark { 0.22 } else { 0.14 });
@@ -3404,7 +3396,7 @@ fn usage_vendor_quota_grid(
             .min_w_0()
             .p(px(14.))
             .gap(px(10.))
-            .rounded(px(14.))
+            .rounded(px(RADIUS_CARD))
             .border_1()
             .border_color(border_col)
             .bg(card_bg)
@@ -3432,9 +3424,9 @@ fn usage_vendor_quota_grid(
                                 .flex_shrink_0()
                                 .px(px(6.))
                                 .py(px(1.))
-                                .rounded(px(5.))
+                                .rounded(px(RADIUS_SM))
                                 .bg(err_bg)
-                                .text_size(px(11.))
+                                .text_size(px(CAPTION_FONT_SIZE))
                                 .text_color(err_fg)
                                 .child("读取失败"),
                         )
@@ -3445,9 +3437,9 @@ fn usage_vendor_quota_grid(
                                 .flex_shrink_0()
                                 .px(px(6.))
                                 .py(px(1.))
-                                .rounded(px(5.))
+                                .rounded(px(RADIUS_SM))
                                 .bg(palette.muted_text.alpha(0.12))
-                                .text_size(px(11.))
+                                .text_size(px(CAPTION_FONT_SIZE))
                                 .text_color(palette.muted_text)
                                 .child(card.subtitle.clone()),
                         )
@@ -3525,14 +3517,14 @@ fn usage_vendor_quota_grid(
                             div()
                                 .flex_1()
                                 .h(px(6.))
-                                .rounded(px(3.))
+                                .rounded(px(RADIUS_XS))
                                 .bg(track_bg)
                                 .overflow_hidden()
                                 .child(
                                     div()
                                         .h_full()
                                         .w(relative((disp / 100.0).clamp(0.0, 1.0)))
-                                        .rounded(px(3.))
+                                        .rounded(px(RADIUS_XS))
                                         .bg(bar_color),
                                 ),
                         )
@@ -3730,7 +3722,7 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
                             .w_full()
                             .items_center()
                             .justify_end()
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_SM))
                             .bg(palette.muted_text.alpha(0.07))
                             .child(bar),
                     )
@@ -3758,7 +3750,7 @@ fn usage_daily_chart(days: &[UsageDay], palette: &ShellPalette, cx: &App) -> Any
         .w_full()
         .gap(px(10.))
         .p(px(14.))
-        .rounded(px(12.))
+        .rounded(px(RADIUS_LG))
         .bg(palette.card_bg)
         .border_1()
         .border_color(palette.card_border)
@@ -3883,7 +3875,7 @@ fn usage_budget_card(page: &UsagePage, palette: &ShellPalette, cx: &App) -> AnyE
         .w_full()
         .gap(px(10.))
         .p(px(14.))
-        .rounded(px(12.))
+        .rounded(px(RADIUS_LG))
         .bg(palette.card_bg)
         .border_1()
         .border_color(palette.card_border)
@@ -4032,7 +4024,7 @@ fn usage_totals_table(data: &UsageData, palette: &ShellPalette) -> AnyElement {
     ];
     let mut table = v_flex()
         .w_full()
-        .rounded(px(12.))
+        .rounded(px(RADIUS_LG))
         .bg(palette.card_bg)
         .border_1()
         .border_color(palette.card_border)
@@ -4085,7 +4077,7 @@ fn usage_rank_section(
     } else {
         let mut card = v_flex()
             .w_full()
-            .rounded(px(12.))
+            .rounded(px(RADIUS_LG))
             .bg(palette.card_bg)
             .border_1()
             .border_color(palette.card_border)
@@ -4315,7 +4307,7 @@ fn bot_row(
         .w_full()
         .gap(px(8.))
         .p(px(14.))
-        .rounded(px(12.))
+        .rounded(px(RADIUS_LG))
         .bg(palette.card_bg)
         .border_1()
         .border_color(palette.card_border)

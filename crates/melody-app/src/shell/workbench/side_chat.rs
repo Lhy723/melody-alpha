@@ -7,7 +7,6 @@ use std::collections::HashMap;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -18,7 +17,11 @@ use gpui_kit::*;
 use melody_core::side_chat::{SideChatEntry, SideChatQueuedItem, SideChatStatus};
 
 use super::{probe, WorkbenchDrag, WorkbenchView};
-use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+use crate::theme_bridge::{
+    semantic_palette, SemanticPalette, CAPTION_FONT_SIZE, SMALL_FONT_SIZE, WEIGHT_MEDIUM,
+    WEIGHT_SEMIBOLD,
+};
+use crate::ui::{elevation_modal, floating_panel, RADIUS_CARD, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 
 /// 工作台持有的 Side Chat UI 状态。
 pub(super) struct SideChatUiState {
@@ -75,40 +78,12 @@ impl SideChatUiState {
     }
 }
 
-fn status_meta(status: SideChatStatus, is_dark: bool) -> (&'static str, Hsla) {
+fn status_meta(status: SideChatStatus, palette: &SemanticPalette) -> (&'static str, Hsla) {
     match status {
-        SideChatStatus::Answering => (
-            "回答中",
-            if is_dark {
-                rgb(0x5ea2ff).into()
-            } else {
-                rgb(0x2563eb).into()
-            },
-        ),
-        SideChatStatus::Answered => (
-            "已完成",
-            if is_dark {
-                rgb(0x4ade80).into()
-            } else {
-                rgb(0x16a34a).into()
-            },
-        ),
-        SideChatStatus::Failed => (
-            "失败",
-            if is_dark {
-                rgb(0xf87171).into()
-            } else {
-                rgb(0xdc2626).into()
-            },
-        ),
-        SideChatStatus::Stopped => (
-            "已停止",
-            if is_dark {
-                rgb(0xa1a1aa).into()
-            } else {
-                rgb(0x71717a).into()
-            },
-        ),
+        SideChatStatus::Answering => ("回答中", palette.info),
+        SideChatStatus::Answered => ("已完成", palette.success),
+        SideChatStatus::Failed => ("失败", palette.danger),
+        SideChatStatus::Stopped => ("已停止", palette.neutral),
     }
 }
 
@@ -183,19 +158,11 @@ impl WorkbenchView {
     ) -> AnyElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
+        let sem = semantic_palette(theme);
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let bg = if is_dark {
-            theme.popover
-        } else {
-            theme.background
-        };
-        let hover_bg = if is_dark {
-            gpui::white().alpha(0.07)
-        } else {
-            gpui::black().alpha(0.045)
-        };
+        let hover_bg = theme.muted.alpha(if is_dark { 0.55 } else { 0.7 });
         let sid = self.active_session.clone();
         let entries = sid
             .as_deref()
@@ -217,7 +184,7 @@ impl WorkbenchView {
                     .px(px(8.))
                     .gap(px(8.))
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(RADIUS_SM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_, _, cx| {
@@ -244,7 +211,7 @@ impl WorkbenchView {
             .child(div().w_full().h(px(1.)).my(px(3.)).bg(border.alpha(0.45)));
 
         for (idx, entry) in entries.iter().rev().take(8).enumerate() {
-            let (_, st_color) = status_meta(entry.status, is_dark);
+            let (_, st_color) = status_meta(entry.status, &sem);
             let entry_id = entry.id.clone();
             let weak_item = weak.clone();
             list = list.child(
@@ -255,7 +222,7 @@ impl WorkbenchView {
                     .px(px(8.))
                     .gap(px(7.))
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(RADIUS_SM))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_, _, cx| {
@@ -267,7 +234,7 @@ impl WorkbenchView {
                             cx.notify();
                         });
                     })
-                    .child(div().size(px(6.)).rounded(px(999.)).bg(st_color))
+                    .child(div().size(px(6.)).rounded_full().bg(st_color))
                     .child(
                         div()
                             .flex_1()
@@ -291,7 +258,7 @@ impl WorkbenchView {
                         .px(px(8.))
                         .gap(px(8.))
                         .items_center()
-                        .rounded(px(7.))
+                        .rounded(px(RADIUS_SM))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(move |_, _, cx| {
@@ -324,33 +291,14 @@ impl WorkbenchView {
         }
 
         probe(
-            v_flex()
-                .id("wb-side-chat-menu")
+            floating_panel("wb-side-chat-menu", theme)
+                .flex()
+                .flex_col()
                 .absolute()
                 .top(px(8.))
                 .right(px(16.))
                 .w(px(260.))
                 .p(px(6.))
-                .rounded(px(12.))
-                .bg(bg)
-                .border_1()
-                .border_color(border.alpha(0.65))
-                .shadow(vec![
-                    box_shadow(
-                        px(0.),
-                        px(10.),
-                        px(28.),
-                        px(0.),
-                        gpui::black().alpha(if is_dark { 0.42 } else { 0.14 }),
-                    ),
-                    box_shadow(
-                        px(0.),
-                        px(2.),
-                        px(6.),
-                        px(0.),
-                        gpui::black().alpha(if is_dark { 0.24 } else { 0.06 }),
-                    ),
-                ])
                 .child(list),
             "wb-side-chat-menu",
         )
@@ -453,24 +401,12 @@ impl WorkbenchView {
     pub(super) fn render_side_chat_window(&self, weak: &WeakEntity<Self>, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
+        let sem = semantic_palette(theme);
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let bg = if is_dark {
-            theme.popover
-        } else {
-            theme.background
-        };
-        let bubble_bg = if is_dark {
-            gpui::white().alpha(0.06)
-        } else {
-            gpui::black().alpha(0.045)
-        };
-        let subtle_bg = if is_dark {
-            gpui::white().alpha(0.03)
-        } else {
-            gpui::black().alpha(0.025)
-        };
+        let bubble_bg = theme.muted.alpha(if is_dark { 0.65 } else { 0.78 });
+        let subtle_bg = theme.muted.alpha(if is_dark { 0.35 } else { 0.45 });
 
         let session_id = self.active_session.clone();
         let entries = session_id
@@ -545,11 +481,11 @@ impl WorkbenchView {
                 div()
                     .px(px(6.))
                     .h(px(18.))
-                    .rounded(px(5.))
+                    .rounded(px(RADIUS_SM))
                     .flex()
                     .items_center()
                     .bg(subtle_bg)
-                    .text_size(px(10.5))
+                    .text_size(px(CAPTION_FONT_SIZE))
                     .text_color(muted)
                     .child("隔离只读"),
             )
@@ -637,7 +573,7 @@ impl WorkbenchView {
             );
         } else {
             for (idx, entry) in entries.iter().enumerate() {
-                let (st_label, st_color) = status_meta(entry.status, is_dark);
+                let (st_label, st_color) = status_meta(entry.status, &sem);
                 let mut item = v_flex()
                     .id(("wb-side-chat-entry", idx))
                     .w_full()
@@ -649,7 +585,7 @@ impl WorkbenchView {
                     .px(px(10.))
                     .py(px(7.))
                     .gap(px(4.))
-                    .rounded(px(12.))
+                    .rounded(px(RADIUS_LG))
                     .bg(bubble_bg);
                 if let Some(quote) = entry.quote.as_deref().filter(|s| !s.trim().is_empty()) {
                     q_box = q_box.child(
@@ -681,7 +617,7 @@ impl WorkbenchView {
                     .px(px(10.))
                     .py(px(8.))
                     .gap(px(4.))
-                    .rounded(px(10.))
+                    .rounded(px(RADIUS_MD))
                     .bg(if is_focused {
                         theme.primary.alpha(if is_dark { 0.14 } else { 0.08 })
                     } else {
@@ -698,7 +634,7 @@ impl WorkbenchView {
                             .w_full()
                             .items_center()
                             .gap(px(6.))
-                            .child(div().size(px(6.)).rounded(px(999.)).bg(st_color))
+                            .child(div().size(px(6.)).rounded_full().bg(st_color))
                             .child(
                                 div()
                                     .text_size(px(CAPTION_FONT_SIZE))
@@ -708,7 +644,7 @@ impl WorkbenchView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(CAPTION_FONT_SIZE))
                                     .text_color(muted.alpha(0.8))
                                     .child(entry.agent_id.clone()),
                             )
@@ -717,7 +653,7 @@ impl WorkbenchView {
                                 |el, copy| {
                                     el.child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(CAPTION_FONT_SIZE))
                                             .text_color(muted.alpha(0.65))
                                             .child(format!("· 参考 {} 条", copy.turns)),
                                     )
@@ -731,8 +667,12 @@ impl WorkbenchView {
                         .map(|s| format!("• {}", s.title))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    a_box =
-                        a_box.child(div().text_size(px(11.)).text_color(muted).child(steps_text));
+                    a_box = a_box.child(
+                        div()
+                            .text_size(px(CAPTION_FONT_SIZE))
+                            .text_color(muted)
+                            .child(steps_text),
+                    );
                 }
                 if !entry.answer.is_empty() {
                     a_box = a_box.child(
@@ -870,34 +810,17 @@ impl WorkbenchView {
 
         let (off_x, off_y) = self.side_chat_ui.offset;
         probe(
-            v_flex()
-                .id("wb-side-chat-window")
+            floating_panel("wb-side-chat-window", theme)
+                .flex()
+                .flex_col()
                 .absolute()
                 .right(px(16. + off_x))
                 .bottom(px(16. + off_y))
                 .w(px(380.))
                 .max_h(px(480.))
                 .min_h(px(260.))
-                .rounded(px(16.))
-                .bg(bg)
-                .border_1()
-                .border_color(border.alpha(0.75))
-                .shadow(vec![
-                    box_shadow(
-                        px(0.),
-                        px(16.),
-                        px(40.),
-                        px(0.),
-                        gpui::black().alpha(if is_dark { 0.45 } else { 0.16 }),
-                    ),
-                    box_shadow(
-                        px(0.),
-                        px(4.),
-                        px(12.),
-                        px(0.),
-                        gpui::black().alpha(if is_dark { 0.3 } else { 0.08 }),
-                    ),
-                ])
+                .rounded(px(RADIUS_CARD))
+                .shadow(elevation_modal(is_dark))
                 .overflow_hidden()
                 .child(head)
                 .child(thread)

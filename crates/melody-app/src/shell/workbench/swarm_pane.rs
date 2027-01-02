@@ -22,7 +22,11 @@ use melody_core::swarm::{
 };
 
 use super::{probe, WorkbenchView};
-use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+use crate::theme_bridge::{
+    semantic_palette, surface_elevated, SemanticPalette, CAPTION_FONT_SIZE, SMALL_FONT_SIZE,
+    WEIGHT_MEDIUM, WEIGHT_SEMIBOLD,
+};
+use crate::ui::{pill_badge, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 
 /// 工作台持有的 Swarm 视图状态。
 pub(super) struct SwarmUiState {
@@ -60,18 +64,13 @@ impl SwarmUiState {
     }
 }
 
-fn color_for_key(key: SwarmMemberColorKey, is_dark: bool) -> Hsla {
-    match (key, is_dark) {
-        (SwarmMemberColorKey::Blue, true) => rgb(0x5ea2ff).into(),
-        (SwarmMemberColorKey::Blue, false) => rgb(0x2563eb).into(),
-        (SwarmMemberColorKey::Purple, true) => rgb(0xb794ff).into(),
-        (SwarmMemberColorKey::Purple, false) => rgb(0x7c3aed).into(),
-        (SwarmMemberColorKey::Green, true) => rgb(0x4ade80).into(),
-        (SwarmMemberColorKey::Green, false) => rgb(0x16a34a).into(),
-        (SwarmMemberColorKey::Cyan, true) => rgb(0x38bdf8).into(),
-        (SwarmMemberColorKey::Cyan, false) => rgb(0x0284c7).into(),
-        (SwarmMemberColorKey::Pink, true) => rgb(0xf472b6).into(),
-        (SwarmMemberColorKey::Pink, false) => rgb(0xdb2777).into(),
+fn color_for_key(key: SwarmMemberColorKey, palette: &SemanticPalette) -> Hsla {
+    match key {
+        SwarmMemberColorKey::Blue => palette.member_colors[0],
+        SwarmMemberColorKey::Purple => palette.member_colors[1],
+        SwarmMemberColorKey::Green => palette.member_colors[2],
+        SwarmMemberColorKey::Cyan => palette.member_colors[3],
+        SwarmMemberColorKey::Pink => palette.member_colors[4],
     }
 }
 
@@ -100,32 +99,14 @@ fn member_state_label(state: SwarmMemberState) -> &'static str {
     }
 }
 
-fn post_kind_meta(kind: SwarmPostKind, is_dark: bool) -> Option<(&'static str, Hsla)> {
+fn post_kind_meta(
+    kind: SwarmPostKind,
+    palette: &SemanticPalette,
+) -> Option<(&'static str, Hsla, Hsla)> {
     match kind {
-        SwarmPostKind::Brief => Some((
-            "brief",
-            if is_dark {
-                rgb(0x5ea2ff).into()
-            } else {
-                rgb(0x2563eb).into()
-            },
-        )),
-        SwarmPostKind::Done => Some((
-            "done",
-            if is_dark {
-                rgb(0x4ade80).into()
-            } else {
-                rgb(0x16a34a).into()
-            },
-        )),
-        SwarmPostKind::Stall => Some((
-            "stall",
-            if is_dark {
-                rgb(0xfbbf24).into()
-            } else {
-                rgb(0xd97706).into()
-            },
-        )),
+        SwarmPostKind::Brief => Some(("brief", palette.info, palette.info_bg)),
+        SwarmPostKind::Done => Some(("done", palette.success, palette.success_bg)),
+        SwarmPostKind::Stall => Some(("stall", palette.warning, palette.warning_bg)),
         SwarmPostKind::Normal => None,
     }
 }
@@ -196,19 +177,13 @@ impl WorkbenchView {
     ) -> AnyElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
+        let sem = semantic_palette(theme);
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let border = theme.border;
-        let surface = if is_dark {
-            gpui::white().alpha(0.03)
-        } else {
-            gpui::black().alpha(0.025)
-        };
-        let hover_bg = if is_dark {
-            gpui::white().alpha(0.06)
-        } else {
-            gpui::black().alpha(0.04)
-        };
+        let surface = surface_elevated(theme);
+        let hover_bg = theme.muted.alpha(if is_dark { 0.55 } else { 0.7 });
+        let composer_bg = theme.muted.alpha(if is_dark { 0.35 } else { 0.45 });
 
         let Some(snap) = self.active_swarm_snapshot().cloned() else {
             return v_flex()
@@ -229,7 +204,7 @@ impl WorkbenchView {
                         .text_color(muted)
                         .child("当前会话暂无 Swarm 协作或子代理委派"),
                 )
-                .child(self.render_swarm_composer(weak, border, is_dark))
+                .child(self.render_swarm_composer(weak, border, composer_bg))
                 .into_any_element();
         };
 
@@ -241,32 +216,20 @@ impl WorkbenchView {
             if m.role != SwarmMemberRole::Coordinator {
                 worker_idx += 1;
             }
-            color_map.insert(m.name.clone(), color_for_key(key, is_dark));
+            color_map.insert(m.name.clone(), color_for_key(key, &sem));
         }
 
-        let status_color = match snap.status {
-            SwarmStatus::Active => {
-                if is_dark {
-                    rgb(0x5ea2ff).into()
-                } else {
-                    rgb(0x2563eb).into()
-                }
-            }
-            SwarmStatus::Done => {
-                if is_dark {
-                    rgb(0x4ade80).into()
-                } else {
-                    rgb(0x16a34a).into()
-                }
-            }
-            SwarmStatus::Idle => muted,
+        let (status_color, status_bg) = match snap.status {
+            SwarmStatus::Active => (sem.info, sem.info_bg),
+            SwarmStatus::Done => (sem.success, sem.success_bg),
+            SwarmStatus::Idle => (sem.neutral, sem.neutral_bg),
         };
 
         let header = v_flex()
             .w_full()
             .p(px(10.))
             .gap(px(4.))
-            .rounded(px(10.))
+            .rounded(px(RADIUS_LG))
             .bg(surface)
             .border_1()
             .border_color(border.alpha(0.45))
@@ -293,9 +256,9 @@ impl WorkbenchView {
                             .gap(px(5.))
                             .px(px(7.))
                             .h(px(20.))
-                            .rounded(px(999.))
-                            .bg(status_color.alpha(0.14))
-                            .child(div().size(px(6.)).rounded(px(999.)).bg(status_color))
+                            .rounded_full()
+                            .bg(status_bg)
+                            .child(div().size(px(6.)).rounded_full().bg(status_color))
                             .child(
                                 div()
                                     .text_size(px(CAPTION_FONT_SIZE))
@@ -350,7 +313,7 @@ impl WorkbenchView {
             .px(px(8.))
             .gap(px(6.))
             .items_center()
-            .rounded(px(7.))
+            .rounded(px(RADIUS_SM))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(move |_, _, cx| {
@@ -407,7 +370,7 @@ impl WorkbenchView {
                     .py(px(6.))
                     .gap(px(8.))
                     .items_start()
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_MD))
                     .bg(if is_highlighted_member {
                         dot.alpha(if is_dark { 0.16 } else { 0.10 })
                     } else {
@@ -433,7 +396,7 @@ impl WorkbenchView {
                             },
                         )
                     })
-                    .child(div().mt(px(5.)).size(px(7.)).rounded(px(999.)).bg(dot))
+                    .child(div().mt(px(5.)).size(px(7.)).rounded_full().bg(dot))
                     .child(
                         v_flex()
                             .flex_1()
@@ -477,9 +440,9 @@ impl WorkbenchView {
                             .flex_shrink_0()
                             .px(px(5.))
                             .py(px(1.))
-                            .rounded(px(5.))
+                            .rounded(px(RADIUS_SM))
                             .bg(hover_bg)
-                            .text_size(px(10.5))
+                            .text_size(px(CAPTION_FONT_SIZE))
                             .text_color(muted)
                             .child(member.workspace_mode.as_str()),
                     );
@@ -498,7 +461,7 @@ impl WorkbenchView {
             .px(px(8.))
             .gap(px(6.))
             .items_center()
-            .rounded(px(7.))
+            .rounded(px(RADIUS_SM))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(move |_, _, cx| {
@@ -542,7 +505,7 @@ impl WorkbenchView {
                         .id("wb-swarm-ch-all")
                         .px(px(8.))
                         .h(px(22.))
-                        .rounded(px(6.))
+                        .rounded(px(RADIUS_SM))
                         .flex()
                         .items_center()
                         .cursor_pointer()
@@ -570,7 +533,7 @@ impl WorkbenchView {
                             .id(("wb-swarm-ch", i))
                             .px(px(8.))
                             .h(px(22.))
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_SM))
                             .flex()
                             .items_center()
                             .cursor_pointer()
@@ -615,7 +578,7 @@ impl WorkbenchView {
             } else {
                 for post in filtered {
                     let dot = color_map.get(&post.agent).copied().unwrap_or(muted);
-                    let kind_meta = post_kind_meta(post.kind, is_dark);
+                    let kind_meta = post_kind_meta(post.kind, &sem);
                     let post_highlighted = self.swarm_ui.highlighted_seq == Some(post.seq);
                     let accent = theme.primary;
                     let mut refs_row = h_flex().w_full().gap(px(5.)).flex_wrap().pt(px(2.));
@@ -639,12 +602,12 @@ impl WorkbenchView {
                                 ))
                                 .px(px(6.))
                                 .h(px(18.))
-                                .rounded(px(5.))
+                                .rounded(px(RADIUS_SM))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
                                 .bg(m_color.alpha(0.12))
-                                .text_size(px(10.5))
+                                .text_size(px(CAPTION_FONT_SIZE))
                                 .text_color(m_color)
                                 .hover(move |s| s.bg(m_color.alpha(0.22)))
                                 .on_click(move |_, _, cx| {
@@ -678,12 +641,12 @@ impl WorkbenchView {
                                 ))
                                 .px(px(6.))
                                 .h(px(18.))
-                                .rounded(px(5.))
+                                .rounded(px(RADIUS_SM))
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
                                 .bg(hover_bg)
-                                .text_size(px(10.5))
+                                .text_size(px(CAPTION_FONT_SIZE))
                                 .text_color(fg.alpha(0.82))
                                 .hover(move |s| s.bg(accent.alpha(0.16)).text_color(accent))
                                 .on_click(move |_, _, cx| {
@@ -706,7 +669,7 @@ impl WorkbenchView {
                         .w_full()
                         .p(px(9.))
                         .gap(px(4.))
-                        .rounded(px(9.))
+                        .rounded(px(RADIUS_MD))
                         .bg(if post_highlighted {
                             accent.alpha(if is_dark { 0.14 } else { 0.08 })
                         } else {
@@ -723,7 +686,7 @@ impl WorkbenchView {
                                 .w_full()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().size(px(6.)).rounded(px(999.)).bg(dot))
+                                .child(div().size(px(6.)).rounded_full().bg(dot))
                                 .child(
                                     div()
                                         .text_size(px(CAPTION_FONT_SIZE))
@@ -737,25 +700,14 @@ impl WorkbenchView {
                                         .text_color(muted)
                                         .child(format!("#{}", post.seq)),
                                 )
-                                .when_some(kind_meta, |el, (label, c)| {
-                                    el.child(
-                                        div()
-                                            .px(px(5.))
-                                            .h(px(16.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .bg(c.alpha(0.14))
-                                            .text_size(px(10.))
-                                            .text_color(c)
-                                            .child(label),
-                                    )
+                                .when_some(kind_meta, |el, (label, fg_c, bg_c)| {
+                                    el.child(pill_badge(label, fg_c, bg_c))
                                 })
                                 .child(div().flex_1())
                                 .when(!post.time.is_empty(), |el| {
                                     el.child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(CAPTION_FONT_SIZE))
                                             .text_color(muted.alpha(0.75))
                                             .child(post.time.clone()),
                                     )
@@ -803,7 +755,7 @@ impl WorkbenchView {
                         .child(lanes_section)
                         .child(board_section),
                 )
-                .child(self.render_swarm_composer(weak, border, is_dark)),
+                .child(self.render_swarm_composer(weak, border, composer_bg)),
             "wb-swarm-pane",
         )
         .into_any_element()
@@ -813,7 +765,7 @@ impl WorkbenchView {
         &self,
         weak: &WeakEntity<Self>,
         border: Hsla,
-        is_dark: bool,
+        composer_bg: Hsla,
     ) -> AnyElement {
         let weak_send = weak.clone();
         h_flex()
@@ -825,11 +777,7 @@ impl WorkbenchView {
             .items_center()
             .border_t_1()
             .border_color(border.alpha(0.4))
-            .bg(if is_dark {
-                gpui::black().alpha(0.12)
-            } else {
-                gpui::black().alpha(0.02)
-            })
+            .bg(composer_bg)
             .child(
                 div()
                     .flex_1()

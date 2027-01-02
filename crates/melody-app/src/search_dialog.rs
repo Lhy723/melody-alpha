@@ -22,7 +22,7 @@ use std::{
 
 use gpui::{StyledText, TextRun};
 use gpui_kit::component::{
-    box_shadow, h_flex,
+    h_flex,
     input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
     v_flex, ActiveTheme as _, Icon, IconName,
 };
@@ -35,11 +35,12 @@ use crate::motion::{ease_standard, presence_opacity, PresenceTransition};
 use crate::theme_bridge::{
     CAPTION_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL,
 };
+use crate::ui::{elevation_modal, floating_panel, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS};
 
 /// 面板宽度（对标 Kettu 搜索弹窗 600px）。
 pub const SEARCH_DIALOG_WIDTH: Pixels = px(600.);
 /// 面板圆角。
-pub const SEARCH_DIALOG_RADIUS: Pixels = px(12.);
+pub const SEARCH_DIALOG_RADIUS: Pixels = px(RADIUS_LG);
 /// 面板距窗口顶部的距离（居上弹出）。
 const SEARCH_TOP: Pixels = px(88.);
 /// 结果区最大高度。
@@ -636,7 +637,7 @@ impl SearchDialog {
             .gap(px(4.))
             .px(px(10.))
             .py(px(8.))
-            .rounded(px(8.))
+            .rounded(px(RADIUS_MD))
             .cursor_pointer()
             .when(selected, |this| this.bg(selected_bg))
             .when(!selected, |this| this.hover(move |s| s.bg(hover_bg)))
@@ -652,7 +653,7 @@ impl SearchDialog {
                         .flex_shrink_0()
                         .px(px(6.))
                         .py(px(1.))
-                        .rounded(px(5.))
+                        .rounded(px(RADIUS_SM))
                         .bg(role_bg)
                         .text_size(px(SEARCH_CAPTION_FONT_SIZE))
                         .line_height(px(SEARCH_CAPTION_LINE_HEIGHT))
@@ -796,7 +797,7 @@ impl SearchDialog {
                     .mt(px(6.))
                     .px(px(10.))
                     .py(px(4.))
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS_SM))
                     .border_1()
                     .border_color(theme.border)
                     .cursor_pointer()
@@ -895,11 +896,11 @@ impl SearchDialog {
                 .flex_shrink_0()
                 .px(px(5.))
                 .py(px(1.))
-                .rounded(px(4.))
+                .rounded(px(RADIUS_XS))
                 .bg(theme
                     .muted
                     .alpha(if theme.mode.is_dark() { 0.42 } else { 0.55 }))
-                .text_size(px(10.5))
+                .text_size(px(CAPTION_FONT_SIZE))
                 .line_height(px(14.))
                 .text_color(muted)
                 .child(text)
@@ -970,37 +971,34 @@ impl Render for SearchDialog {
             .size_full()
             .bg(black().opacity(SCRIM_OPACITY * overlay_opacity));
 
-        let panel_bg: Hsla = if theme.mode.is_dark() {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
+        let modal_shadows = elevation_modal(theme.mode.is_dark())
+            .into_iter()
+            .map(|mut s| {
+                s.color = s.color.alpha(s.color.a * shadow_scale);
+                s
+            })
+            .collect::<Vec<_>>();
         let enter_cap = div()
             .flex_shrink_0()
             .px(px(5.))
             .py(px(2.))
-            .rounded(px(5.))
+            .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(theme.border.alpha(0.55))
             .bg(theme
                 .muted
                 .alpha(if theme.mode.is_dark() { 0.30 } else { 0.40 }))
-            .text_size(px(11.))
+            .text_size(px(CAPTION_FONT_SIZE))
             .line_height(px(14.))
             .text_color(theme.muted_foreground)
             .child("↩");
         let panel = probe(
-            v_flex()
-                .id("search-dialog-panel")
+            floating_panel("search-dialog-panel", &theme)
+                .flex()
+                .flex_col()
                 .w(SEARCH_DIALOG_WIDTH)
                 .rounded(SEARCH_DIALOG_RADIUS)
-                .bg(panel_bg)
-                .border_1()
-                .border_color(theme.border.alpha(0.65))
-                .shadow(vec![
-                    box_shadow(0., 18., 48., 0., black().opacity(0.22 * shadow_scale)),
-                    box_shadow(0., 3., 10., 0., black().opacity(0.08 * shadow_scale)),
-                ])
+                .shadow(modal_shadows)
                 .opacity(overlay_opacity)
                 .overflow_hidden()
                 // 面板内部点击不关闭遮罩；只阻断冒泡，不影响行自己的点击。

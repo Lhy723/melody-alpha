@@ -63,6 +63,7 @@ use crate::motion::{
 use crate::plugins::mention_input::{MentionEntry, MentionSeed};
 use crate::plugins::split_view::{clamp_split_ratio, SplitDrag, SplitRatioEntry};
 use crate::plugins::virtual_list::VirtualScrollCache;
+use crate::ui::{RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS};
 
 /// 画布点击的命中容差（逻辑像素）：细线也要点得中。
 pub const CANVAS_HIT_TOLERANCE: f32 = 4.0;
@@ -73,9 +74,9 @@ pub const MAX_MARKDOWN_CODE_LINES: usize = 256;
 /// 代码块最多渲染的行数（超出部分提示截断）。
 pub const MAX_CODE_BLOCK_LINES: usize = 512;
 /// 卡片圆角。
-pub(crate) const CARD_RADIUS: Pixels = px(10.);
+pub(crate) const CARD_RADIUS: Pixels = px(RADIUS_LG);
 /// 控件圆角。
-pub(crate) const CONTROL_RADIUS: Pixels = px(7.);
+pub(crate) const CONTROL_RADIUS: Pixels = px(RADIUS_SM);
 /// `ViewNode::Page` 兜底渲染时侧栏的固定宽度（真正的插件侧栏由壳层托管）。
 const PAGE_SIDEBAR_WIDTH: Pixels = px(240.);
 /// Markdown 正文的最大阅读宽度：可读性优先于铺满整块内容区。
@@ -209,8 +210,6 @@ pub fn token_color(token: ColorToken, palette: &TokenPalette) -> Hsla {
 // 权限微胶囊（已安装卡片 / 市场列表卡片 / 插件详情页共用）
 // ---------------------------------------------------------------------------
 
-/// 权限微胶囊的圆角（完全圆头）。
-const PERMISSION_CHIP_RADIUS: Pixels = px(999.);
 /// 高风险权限（写入 / 执行 / 联网）的底色透明度。
 const PERMISSION_CHIP_RISKY_ALPHA: f32 = 0.10;
 /// 高风险权限的描边透明度。
@@ -254,7 +253,7 @@ pub fn render_runtime_tier_chip(
         .flex_shrink_0()
         .px(px(6.))
         .py(px(1.))
-        .rounded(px(5.))
+        .rounded(px(RADIUS_SM))
         .bg(background)
         .text_size(px(11.))
         .text_color(tone)
@@ -280,7 +279,7 @@ pub fn render_runtime_tier_notice(
         .items_start()
         .gap(px(6.))
         .p(px(8.))
-        .rounded(px(8.))
+        .rounded(px(RADIUS_MD))
         .bg(tone.alpha(0.08))
         .border_1()
         .border_color(tone.alpha(0.28))
@@ -334,7 +333,7 @@ pub fn render_permission_chip(
     div()
         .px(px(6.))
         .py(px(1.))
-        .rounded(PERMISSION_CHIP_RADIUS)
+        .rounded_full()
         .bg(background)
         .border_1()
         .border_color(border)
@@ -2573,7 +2572,7 @@ pub(crate) fn render_view_at(
                 .flex_shrink_0()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .bg(color.alpha(0.10))
                 .border_1()
                 .border_color(color.alpha(0.22))
@@ -3855,7 +3854,7 @@ fn push_tree_rows(
                 .flex_shrink_0()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .bg(palette.foreground.alpha(0.06))
                 .text_size(px(12.))
                 .text_color(palette.muted)
@@ -3878,7 +3877,7 @@ fn push_tree_rows(
             .justify_center()
             .w(px(16.))
             .h(px(16.))
-            .rounded(px(4.))
+            .rounded(px(RADIUS_XS))
             .cursor_pointer()
             .hover(move |style| style.bg(palette.foreground.alpha(0.10)))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -4671,7 +4670,7 @@ fn render_markdown_blocks(
                             .gap(px(2.))
                             .px(px(10.))
                             .py(px(6.))
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_SM))
                             .bg(palette.foreground.alpha(0.04))
                             .children(
                                 lines
@@ -4802,7 +4801,7 @@ fn render_markdown_table(
     v_flex()
         .w_full()
         .overflow_hidden()
-        .rounded(px(10.))
+        .rounded(px(RADIUS_MD))
         .border_1()
         .border_color(palette.border.alpha(0.58))
         .child(header_row)
@@ -4842,7 +4841,7 @@ fn inline_line_aligned(
         if span.code {
             element = element
                 .px(px(3.))
-                .rounded(px(4.))
+                .rounded(px(RADIUS_XS))
                 .bg(palette.surface)
                 .font_family(mono)
                 .text_size(px(size * MARKDOWN_INLINE_CODE_SCALE));
@@ -4978,7 +4977,7 @@ fn render_code_block(
     );
 
     body.overflow_hidden()
-        .rounded(px(10.))
+        .rounded(px(RADIUS_MD))
         .bg(palette.surface.alpha(0.55))
         .border_1()
         .border_color(palette.border.alpha(0.55))
@@ -5025,7 +5024,7 @@ fn render_code_body(
             .child(highlighted_plain_text(code, highlight)),
     )
     .overflow_hidden()
-    .rounded(px(10.))
+    .rounded(px(RADIUS_MD))
     .bg(palette.surface.alpha(0.55))
     .border_1()
     .border_color(palette.border.alpha(0.55))
@@ -5065,7 +5064,7 @@ fn render_canvas(
         .relative()
         .w(px(width))
         .h(px(height))
-        .rounded(px(6.))
+        .rounded(px(RADIUS_SM))
         .overflow_hidden()
         .child(drawing)
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {

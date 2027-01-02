@@ -21,7 +21,7 @@ use std::{
 };
 
 use gpui_kit::component::{
-    box_shadow, h_flex,
+    h_flex,
     input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
     v_flex, ActiveTheme as _, Icon, IconName,
 };
@@ -36,13 +36,15 @@ use crate::motion::{
 };
 use crate::shortcuts::SHORTCUT_SPECS;
 use crate::theme_bridge::{
-    CAPTION_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL,
+    surface_raised, CAPTION_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM,
+    WEIGHT_NORMAL,
 };
+use crate::ui::{elevation_modal, floating_panel, RADIUS_LG, RADIUS_MD, RADIUS_SM};
 
 /// 面板宽度（规范固定 540px）。
 pub const PALETTE_WIDTH: Pixels = px(540.);
 /// 面板圆角（与规范一致）。
-pub const PALETTE_RADIUS: Pixels = px(12.);
+pub const PALETTE_RADIUS: Pixels = px(RADIUS_LG);
 /// 空查询时最近使用分组的标题。
 pub const RECENT_SECTION_TITLE: &str = "最近使用";
 /// 面板距窗口顶部的距离：居上弹出，视线不用来回跳。
@@ -1110,9 +1112,9 @@ impl CommandPalette {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
         let chip_bg = if is_dark {
-            gpui::white().alpha(0.10)
+            surface_raised(theme)
         } else {
-            gpui::black().alpha(0.06)
+            theme.muted.alpha(0.75)
         };
         let mut bar = h_flex().relative().items_center().child(
             div()
@@ -1121,7 +1123,7 @@ impl CommandPalette {
                 .top_0()
                 .w(px(SCOPE_TAB_WIDTH))
                 .h(px(26.))
-                .rounded(px(7.))
+                .rounded(px(RADIUS_SM))
                 .bg(chip_bg),
         );
         for scope in PaletteScope::ALL {
@@ -1137,9 +1139,9 @@ impl CommandPalette {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(7.))
+                    .rounded(px(RADIUS_SM))
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(px(SMALL_FONT_SIZE))
                     .font_weight(FontWeight(if active {
                         WEIGHT_MEDIUM
                     } else {
@@ -1273,7 +1275,7 @@ impl CommandPalette {
             .items_center()
             .gap(px(10.))
             .px(px(10.))
-            .rounded(px(8.))
+            .rounded(px(RADIUS_MD))
             .cursor_pointer()
             .when(selected && !use_glide_layer, |this| this.bg(selected_bg))
             .when(!selected, |this| this.hover(move |s| s.bg(hover_bg)))
@@ -1320,7 +1322,7 @@ impl CommandPalette {
                         .flex_shrink_0()
                         .px(px(6.))
                         .py(px(1.))
-                        .rounded(px(5.))
+                        .rounded(px(RADIUS_SM))
                         .border_1()
                         .border_color(theme.border)
                         .font_family(mono.clone())
@@ -1483,7 +1485,7 @@ impl CommandPalette {
                         .right_0()
                         .top(px(glide_rect.y))
                         .h(px(glide_rect.height))
-                        .rounded(px(8.))
+                        .rounded(px(RADIUS_MD))
                         .bg(selected_bg)
                         .opacity(glide_opacity),
                 )
@@ -1569,22 +1571,12 @@ impl Render for CommandPalette {
         );
 
         // ── 面板：宽 540 / 圆角 12 / 居上弹出，走 `motion::animated_enter_flow` ──
-        let panel_bg: Hsla = if theme.mode.is_dark() {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
-        let panel = v_flex()
-            .id("command-palette-panel")
+        let panel = floating_panel("command-palette-panel", theme)
+            .flex()
+            .flex_col()
             .w(PALETTE_WIDTH)
             .rounded(PALETTE_RADIUS)
-            .bg(panel_bg)
-            .border_1()
-            .border_color(theme.border.alpha(0.65))
-            .shadow(vec![
-                box_shadow(0., 18., 48., 0., black().opacity(0.22)),
-                box_shadow(0., 3., 10., 0., black().opacity(0.08)),
-            ])
+            .shadow(elevation_modal(theme.mode.is_dark()))
             .overflow_hidden()
             // 点击面板内部不关闭；只阻断冒泡，不影响行自己的点击。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
