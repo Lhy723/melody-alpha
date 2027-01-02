@@ -16,6 +16,8 @@ updater-velopack = ["melody-core/updater-velopack"]
 alacritty_terminal = { version = "=0.26.0", default-features = false }
 # 品牌字标把文字栅格化成字符覆盖率网格（与 gpui 内部同版本，不新增下载）。
 cosmic-text = "0.19"
+# 系统级全局热键（纯安全 Rust API）。
+global-hotkey = "0.11"
 gpui-kit = { workspace = true }
 gpui-tray = { version = "0.3", default-features = false, features = [
     "gpui-kit",

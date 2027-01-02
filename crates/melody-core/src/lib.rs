@@ -12,6 +12,7 @@ pub mod plugin;
 pub mod routines;
 pub mod side_chat;
 pub mod swarm;
+pub mod system;
 pub mod updater;
 
 pub use appearance::{
@@ -23,9 +24,11 @@ pub use appearance::{
 };
 pub use config::{
     apply_sidebar_width, AgentSettings, AppConfig, ChatSettings, ConfigError, ConfigStore,
-    CustomAgentConfig, NotificationSettings, TraySettings, UpdaterSettings, WorkbenchHeaderTool,
-    WorkbenchSettings, CHAT_WIDTH_DEFAULT, CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME,
-    CONFIG_VERSION, DEFAULT_HEADER_TOOLS_HIDDEN, WORKBENCH_CONTEXT_WIDTH_DEFAULT,
+    CustomAgentConfig, ModelLinePart, NotificationSettings, ReplyCardsMode, RunningSendMode,
+    SendKey, ToolExpandMode, TraySettings, UpdaterSettings, WorkbenchHeaderTool, WorkbenchSettings,
+    CHAT_WIDTH_DEFAULT, CONFIG_BACKUP_FILE_NAME, CONFIG_FILE_NAME, CONFIG_VERSION,
+    DEFAULT_HEADER_TOOLS_HIDDEN, SESSION_TITLE_CONSTRAINTS_MAX_CHARS,
+    THINKING_TRANSLATION_MODEL_MAX_CHARS, WORKBENCH_CONTEXT_WIDTH_DEFAULT,
     WORKBENCH_CONTEXT_WIDTH_MAX, WORKBENCH_CONTEXT_WIDTH_MIN, WORKBENCH_TERMINAL_HEIGHT_DEFAULT,
     WORKBENCH_TERMINAL_HEIGHT_MAX, WORKBENCH_TERMINAL_HEIGHT_MIN,
 };
@@ -82,6 +85,12 @@ pub use swarm::{
     SwarmExplicitOverview, SwarmMember, SwarmMemberColorKey, SwarmMemberRole, SwarmMemberState,
     SwarmOverview, SwarmPost, SwarmPostKind, SwarmSnapshot, SwarmSource, SwarmStatus,
     SwarmWorkspaceMode, SwarmWorkstream, DEFAULT_SWARM_CHANNEL, SWARM_WORKER_COLOR_KEYS,
+};
+pub use system::{
+    check_accessibility_interactive, check_full_disk_access, check_system_permissions_non_invasive,
+    is_open_at_login_enabled, launch_agent_plist, open_at_login_supported,
+    open_system_permission_settings, set_open_at_login, PermissionState, SystemPermissionKind,
+    SystemPermissionStatus, SystemSettings, GLOBAL_TOGGLE_PRESETS, LAUNCH_AGENT_LABEL,
 };
 pub use updater::{
     bootstrap_velopack, create_updater, is_newer_version, PlaceholderUpdater, ReleaseInfo,

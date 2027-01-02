@@ -56,6 +56,7 @@ pub struct SettingsView {
     appearance: Entity<AppearancePage>,
     chat: Entity<ChatPage>,
     agents: Entity<AgentsPage>,
+    _agents_observation: Subscription,
     mcp: Entity<McpPage>,
     notifications: Entity<NotificationPage>,
     layout: Entity<LayoutPage>,
@@ -94,6 +95,7 @@ impl SettingsView {
             let app_state = app_state.clone();
             cx.new(|cx| AgentsPage::new(app_state, window, cx))
         };
+        let _agents_observation = cx.observe(&agents, |_, _, cx| cx.notify());
         let mcp = {
             let app_state = app_state.clone();
             cx.new(|cx| McpPage::new(app_state, cx))
@@ -138,6 +140,7 @@ impl SettingsView {
             appearance,
             chat,
             agents,
+            _agents_observation,
             mcp,
             notifications,
             layout,
@@ -272,6 +275,7 @@ impl Render for SettingsView {
         };
         let opacity = 0.22 + 0.78 * progress;
         let offset_y = 8.0 * self.entry_dir * (1.0 - progress);
+        let hide_header = entry == SettingsEntry::Agents && self.agents.read(cx).in_detail_view();
         let body = self.render_body(cx);
 
         // 对齐 Kettu `.kettu-settings__body`：全部页面统一 `max-width: 640px`
@@ -286,27 +290,29 @@ impl Render for SettingsView {
             .when(motion_enabled && self.enter_t.is_running(now), |this| {
                 this.opacity(opacity).relative().top(px(offset_y))
             })
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .gap(px(4.))
-                    .pb(SETTINGS_SECTION_HEADER_BOTTOM)
-                    .child(
-                        div()
-                            .text_size(px(typography.title_size))
-                            .line_height(px(typography.title_size * 1.2))
-                            .font_weight(FontWeight(typography.weight_semibold))
-                            .child(entry.title()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(typography.small_size))
-                            .line_height(px(18.))
-                            .text_color(muted)
-                            .child(entry.page_description()),
-                    ),
-            )
+            .when(!hide_header, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .gap(px(4.))
+                        .pb(SETTINGS_SECTION_HEADER_BOTTOM)
+                        .child(
+                            div()
+                                .text_size(px(typography.title_size))
+                                .line_height(px(typography.title_size * 1.2))
+                                .font_weight(FontWeight(typography.weight_semibold))
+                                .child(entry.title()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(typography.small_size))
+                                .line_height(px(18.))
+                                .text_color(muted)
+                                .child(entry.page_description()),
+                        ),
+                )
+            })
             .child(body);
 
         v_flex().id("settings-view").size_full().min_h_0().child(

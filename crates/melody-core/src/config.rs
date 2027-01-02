@@ -32,6 +32,16 @@ pub struct NotificationSettings {
     pub enabled: bool,
     /// 任务/更新完成时是否提示。
     pub notify_on_complete: bool,
+    /// 等待权限审批时是否提示。
+    pub notify_on_permission: bool,
+    /// 等待提问回答时是否提示。
+    pub notify_on_question: bool,
+    /// 会话或回合出错时是否提示。
+    pub notify_on_error: bool,
+    /// 子会话（委派）完成或出错时是否提示。
+    pub notify_on_sub_sessions: bool,
+    /// 是否允许插件发送系统通知。
+    pub notify_on_plugins: bool,
     /// 静默模式：不播放提示音。
     pub silent: bool,
     /// 点击通知时是否唤起主窗口。
@@ -43,6 +53,11 @@ impl Default for NotificationSettings {
         Self {
             enabled: true,
             notify_on_complete: true,
+            notify_on_permission: true,
+            notify_on_question: true,
+            notify_on_error: true,
+            notify_on_sub_sessions: false,
+            notify_on_plugins: true,
             silent: false,
             activate_on_click: true,
         }
@@ -52,8 +67,150 @@ impl Default for NotificationSettings {
 /// 对话列默认宽度（「默认」档）：与新建对话页原固定宽度一致。
 pub const CHAT_WIDTH_DEFAULT: f32 = 880.0;
 
-/// 对话偏好（宽度档位、折叠默认值）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 对话输入框的发送快捷键。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendKey {
+    /// `Enter` 发送，`Shift+Enter` 换行。
+    #[default]
+    Enter,
+    /// `⌘Enter` / `Ctrl+Enter` 发送，`Enter` 换行。
+    ModEnter,
+}
+
+impl SendKey {
+    /// 全部可选项（顺序即设置页胶囊顺序）。
+    pub const ALL: [Self; 2] = [Self::Enter, Self::ModEnter];
+
+    /// 中文标签。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Enter => "Enter 发送",
+            Self::ModEnter => "⌘Enter 发送",
+        }
+    }
+}
+
+/// 回合运行中按发送键的默认行为。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunningSendMode {
+    /// 加入队列，等当前回合结束后自动发送。
+    #[default]
+    Queue,
+    /// 立即插话发送（带附件 / 工作流时仍自动回退排队）。
+    Steer,
+}
+
+impl RunningSendMode {
+    /// 全部可选项（顺序即设置页胶囊顺序）。
+    pub const ALL: [Self; 2] = [Self::Queue, Self::Steer];
+
+    /// 中文标签。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Queue => "加入队列",
+            Self::Steer => "立即插话",
+        }
+    }
+}
+
+/// 模型显示行的可排序片段（对齐 Kettu `model-line.ts`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLinePart {
+    Model,
+    Effort,
+    Source,
+}
+
+impl ModelLinePart {
+    /// 默认顺序：模型 → 强度 → 来源。
+    pub const ALL: [Self; 3] = [Self::Model, Self::Effort, Self::Source];
+
+    /// 中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Model => "模型",
+            Self::Effort => "强度",
+            Self::Source => "来源",
+        }
+    }
+}
+
+fn default_model_line_order() -> Vec<ModelLinePart> {
+    ModelLinePart::ALL.to_vec()
+}
+
+/// 对话中工具调用卡片的默认展开策略（对齐 Kettu `autoExpandTools`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExpandMode {
+    /// 默认全部折叠。
+    #[default]
+    None,
+    /// 仅展开失败的工具调用卡片。
+    Failed,
+    /// 默认全部展开。
+    All,
+}
+
+impl ToolExpandMode {
+    /// 全部可选项（顺序即设置页分段控件顺序）。
+    pub const ALL: [Self; 3] = [Self::None, Self::Failed, Self::All];
+
+    /// 中文标签。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::None => "无",
+            Self::Failed => "失败项",
+            Self::All => "全部",
+        }
+    }
+
+    /// 按当前策略判断指定工具卡片是否应默认展开。
+    pub fn should_expand(self, failed: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::Failed => failed,
+            Self::All => true,
+        }
+    }
+}
+
+/// 对话中内联卡片（`ui` / `ui chart` / `ui stats` / `ui points` 围栏块）的显示策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyCardsMode {
+    /// 自动将助手回复中的 `ui` 围栏块渲染为内联卡片。
+    #[default]
+    Auto,
+    /// 仅在块首显式包含 `show` / `request` 标记或用户请求时渲染为卡片，否则保留源码块。
+    OnRequest,
+    /// 关闭内联卡片，按普通代码块展示。
+    Off,
+}
+
+impl ReplyCardsMode {
+    /// 全部可选项（顺序即设置页分段控件顺序）。
+    pub const ALL: [Self; 3] = [Self::Auto, Self::OnRequest, Self::Off];
+
+    /// 中文标签。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::OnRequest => "要求时",
+            Self::Off => "关闭",
+        }
+    }
+}
+
+/// 思考翻译模型与会话标题命名约束的最大字符数。
+pub const THINKING_TRANSLATION_MODEL_MAX_CHARS: usize = 128;
+pub const SESSION_TITLE_CONSTRAINTS_MAX_CHARS: usize = 240;
+
+/// 对话偏好（宽度档位、发送快捷键、折叠默认值、指示器、卡片、链接预览、轻量任务与看板联动）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatSettings {
     /// 对话列是否占满主区。
@@ -62,8 +219,145 @@ pub struct ChatSettings {
     pub full_width: bool,
     /// 从历史恢复时思维链是否默认展开。
     pub thinking_expanded: bool,
-    /// 工具卡片是否默认展开。
+    /// 工具卡片是否默认展开（旧版布尔字段，保留向后兼容；新代码优先读写 `tool_expand`）。
     pub tool_expanded: bool,
+    /// 工具卡片默认展开策略（`无 / 失败项 / 全部`；`None` 时按 `tool_expanded` 回退）。
+    #[serde(default)]
+    pub tool_expand: Option<ToolExpandMode>,
+    /// 发送快捷键（`Enter` 或 `⌘Enter`）。
+    pub send_key: SendKey,
+    /// 运行中再次按发送键的默认行为（排队 / 立即插话）。
+    pub running_send: RunningSendMode,
+    /// 回合结束后是否自动折叠思考与工具卡片（默认展开偏好开启时保留展开）。
+    pub auto_collapse_after_turn: bool,
+    /// 新建会话时是否默认展开看板。
+    pub new_session_board: bool,
+    /// 代码块是否自动换行（关闭时保持横向滚动）。
+    pub code_block_wrap: bool,
+    /// 超过 20 行的代码块是否默认展开。
+    pub code_block_expand: bool,
+    /// 打断输出后是否把上一条提示词回填到空输入框。
+    pub restore_prompt_on_cancel: bool,
+    /// 多题问答卡片中单选后是否自动跳到下一题。
+    pub guided_questions: bool,
+    /// 底栏是否显示上下文用量指示器。
+    pub indicator_context: bool,
+    /// 底栏是否显示模型配额指示器。
+    pub indicator_quota: bool,
+    /// 底栏是否显示缓存命中率指示器。
+    pub indicator_cache: bool,
+    /// 模型显示行是否包含模型名。
+    pub model_line_show_model: bool,
+    /// 模型显示行是否包含思考强度。
+    pub model_line_show_effort: bool,
+    /// 模型显示行是否包含来源/网关。
+    pub model_line_show_source: bool,
+    /// 来源写法：`false` = 最近一家；`true` = 写全（网关 · 上游）。
+    pub model_line_full_source: bool,
+    /// 模型显示行的字段顺序（默认 `[Model, Effort, Source]`，支持设置页拖动重排）。
+    #[serde(default = "default_model_line_order")]
+    pub model_line_order: Vec<ModelLinePart>,
+    /// 回合结束后是否在空输入框提示下一条建议消息（按 `Tab` 填入）。
+    pub prompt_suggestions: bool,
+    /// 用于翻译思考摘要的模型 id（空串表示跟随轻量任务模型 / 环境变量）。
+    pub thinking_translation_model: String,
+    /// 非当前界面语言的思考完成后是否自动翻译。
+    pub auto_translate_thoughts: bool,
+    /// 打开大纲时是否对消息生成精简摘要。
+    pub outline_summaries: bool,
+    /// 对话内 `ui` 围栏卡片显示策略。
+    pub reply_cards: ReplyCardsMode,
+    /// 回复中的公开网页链接是否自动加载标题与摘要预览卡片。
+    pub web_link_previews: bool,
+    /// 是否为新会话自动生成标题。
+    pub session_titles: bool,
+    /// 会话标题命名约束（支持 `{{YYYY}}`、`{{MM}}`、`{{DD}}` 等日期占位符）。
+    pub session_title_constraints: String,
+    /// 中文界面下是否将上游推送的英文标题自动本地化（不覆盖手动重命名）。
+    pub localize_upstream_titles: bool,
+}
+
+impl Default for ChatSettings {
+    fn default() -> Self {
+        Self {
+            full_width: false,
+            thinking_expanded: false,
+            tool_expanded: false,
+            tool_expand: None,
+            send_key: SendKey::Enter,
+            running_send: RunningSendMode::Queue,
+            auto_collapse_after_turn: true,
+            new_session_board: false,
+            code_block_wrap: false,
+            code_block_expand: false,
+            restore_prompt_on_cancel: false,
+            guided_questions: false,
+            indicator_context: true,
+            indicator_quota: true,
+            indicator_cache: false,
+            model_line_show_model: true,
+            model_line_show_effort: true,
+            model_line_show_source: true,
+            model_line_full_source: false,
+            model_line_order: default_model_line_order(),
+            prompt_suggestions: true,
+            thinking_translation_model: String::new(),
+            auto_translate_thoughts: false,
+            outline_summaries: true,
+            reply_cards: ReplyCardsMode::Auto,
+            web_link_previews: true,
+            session_titles: true,
+            session_title_constraints: String::new(),
+            localize_upstream_titles: true,
+        }
+    }
+}
+
+impl ChatSettings {
+    /// 当前生效的工具调用默认展开策略（兼容旧配置 `tool_expanded` 布尔值）。
+    pub fn effective_tool_expand(&self) -> ToolExpandMode {
+        self.tool_expand.unwrap_or(if self.tool_expanded {
+            ToolExpandMode::All
+        } else {
+            ToolExpandMode::None
+        })
+    }
+
+    /// 设置工具调用默认展开策略，并同步旧布尔字段。
+    pub fn set_tool_expand(&mut self, mode: ToolExpandMode) {
+        self.tool_expand = Some(mode);
+        self.tool_expanded = mode == ToolExpandMode::All;
+    }
+
+    /// 裁剪超长文本字段并确保模型显示行至少保留一项。
+    pub fn sanitize(&mut self) {
+        self.thinking_translation_model = truncate_chars(
+            self.thinking_translation_model.trim(),
+            THINKING_TRANSLATION_MODEL_MAX_CHARS,
+        );
+        self.session_title_constraints = truncate_chars(
+            self.session_title_constraints.trim(),
+            SESSION_TITLE_CONSTRAINTS_MAX_CHARS,
+        );
+        if !self.model_line_show_model
+            && !self.model_line_show_effort
+            && !self.model_line_show_source
+        {
+            self.model_line_show_model = true;
+        }
+        let mut deduped = Vec::with_capacity(ModelLinePart::ALL.len());
+        for part in self.model_line_order.drain(..) {
+            if !deduped.contains(&part) {
+                deduped.push(part);
+            }
+        }
+        for part in ModelLinePart::ALL {
+            if !deduped.contains(&part) {
+                deduped.push(part);
+            }
+        }
+        self.model_line_order = deduped;
+    }
 }
 
 /// 一个用户添加的自定义 ACP Agent（设置页「Agent」）。
@@ -655,6 +949,31 @@ pub struct SidebarNavSettings {
     /// 被隐藏的内置导航项 id；隐藏项优先于 `nav_order`（同 id 不渲染）。
     #[serde(default)]
     pub nav_hidden: Vec<String>,
+    /// 侧栏顶栏是否显示后退与前进按钮（默认显示）。
+    #[serde(default = "default_true")]
+    pub toolbar_show_history: bool,
+    /// 侧栏顶栏是否显示窗口置顶按钮（默认显示）。
+    #[serde(default = "default_true")]
+    pub toolbar_show_pin: bool,
+    /// 侧栏顶栏右侧是否显示搜索按钮（默认显示）。
+    #[serde(default = "default_true")]
+    pub toolbar_show_search: bool,
+    /// 侧栏顶栏右侧是否显示新建会话按钮（对齐 Kettu 默认隐藏）。
+    #[serde(default)]
+    pub toolbar_show_new_session: bool,
+    /// 侧栏收起时，悬停展开按钮是否临时浮出显示侧边栏（对齐 Kettu `sidebarHover`）。
+    #[serde(default = "default_true")]
+    pub sidebar_hover: bool,
+    /// 切换会话时是否自动展开所属工作区以跟随当前会话（对齐 Kettu `sidebarAutoFollow`）。
+    #[serde(default = "default_true")]
+    pub sidebar_auto_follow: bool,
+    /// 空闲会话行尾是否显示最近活动时间（对齐 Kettu `sidebarActivityTime`）。
+    #[serde(default = "default_true")]
+    pub sidebar_activity_time: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for SidebarNavSettings {
@@ -672,11 +991,33 @@ impl Default for SidebarNavSettings {
             bot_group_members: BTreeMap::new(),
             nav_order: default_sidebar_nav_order(),
             nav_hidden: Vec::new(),
+            toolbar_show_history: true,
+            toolbar_show_pin: true,
+            toolbar_show_search: true,
+            toolbar_show_new_session: false,
+            sidebar_hover: true,
+            sidebar_auto_follow: true,
+            sidebar_activity_time: true,
         }
     }
 }
 
 impl SidebarNavSettings {
+    /// 侧栏顶栏工具条是否处于默认显示状态。
+    pub fn toolbar_is_default(&self) -> bool {
+        self.toolbar_show_history
+            && self.toolbar_show_pin
+            && self.toolbar_show_search
+            && !self.toolbar_show_new_session
+    }
+
+    /// 恢复侧栏顶栏工具条默认显隐。
+    pub fn reset_toolbar(&mut self) {
+        self.toolbar_show_history = true;
+        self.toolbar_show_pin = true;
+        self.toolbar_show_search = true;
+        self.toolbar_show_new_session = false;
+    }
     /// 修正空白与重复项，保证展示名、Bot 列表与 Agent 预设始终可读。
     pub fn sanitize(&mut self) {
         self.display_name = self.display_name.trim().to_string();
@@ -1678,6 +2019,9 @@ pub struct AppConfig {
     /// 用量页的本机偏好（可选的月度 token 预算）。
     #[serde(default)]
     pub usage: UsageSettings,
+    /// 系统级偏好（开机自启、防休眠、全局热键与 Computer Use 预备开关）。
+    #[serde(default)]
+    pub system: crate::system::SystemSettings,
     /// 命令面板设置（最近使用过的命令 id）。
     #[serde(default)]
     pub command_palette: CommandPaletteSettings,
@@ -1706,6 +2050,7 @@ impl Default for AppConfig {
             usage: UsageSettings::default(),
             command_palette: CommandPaletteSettings::default(),
             onboarding: OnboardingSettings::default(),
+            system: crate::system::SystemSettings::default(),
         }
     }
 }
@@ -1718,6 +2063,7 @@ impl AppConfig {
         }
         self.appearance.sanitize();
         self.layout.sanitize();
+        self.chat.sanitize();
         self.plugins.normalize();
         self.agents.sanitize();
         self.workbench.sanitize();
@@ -1726,6 +2072,7 @@ impl AppConfig {
         self.usage.sanitize();
         self.command_palette.sanitize();
         self.onboarding.sanitize();
+        self.system.sanitize();
         self.mcp_disabled_plugins
             .retain(|plugin_id| !plugin_id.trim().is_empty());
         self.mcp_disabled_plugins.sort();
@@ -1975,6 +2322,42 @@ mod tests {
         assert!(loaded.chat.full_width);
         assert!(loaded.chat.thinking_expanded);
         assert!(!loaded.chat.tool_expanded);
+        assert!(loaded.chat.indicator_context);
+        assert!(loaded.chat.indicator_quota);
+        assert!(!loaded.chat.indicator_cache);
+        assert!(loaded.chat.model_line_show_model);
+        assert!(loaded.chat.model_line_show_effort);
+        assert!(loaded.chat.model_line_show_source);
+        assert!(!loaded.chat.model_line_full_source);
+        assert!(loaded.chat.prompt_suggestions);
+        assert!(loaded.chat.thinking_translation_model.is_empty());
+        assert!(!loaded.chat.auto_translate_thoughts);
+        assert!(loaded.chat.outline_summaries);
+        assert_eq!(loaded.chat.reply_cards, ReplyCardsMode::Auto);
+        assert!(loaded.chat.web_link_previews);
+        assert!(!loaded.chat.code_block_expand);
+        assert!(loaded.chat.session_titles);
+        assert!(loaded.chat.session_title_constraints.is_empty());
+        assert!(loaded.chat.localize_upstream_titles);
+
+        let mut dirty = ChatSettings {
+            model_line_show_model: false,
+            model_line_show_effort: false,
+            model_line_show_source: false,
+            thinking_translation_model: format!("  {}  ", "m".repeat(200)),
+            session_title_constraints: format!("  {}  ", "约".repeat(300)),
+            ..ChatSettings::default()
+        };
+        dirty.sanitize();
+        assert!(dirty.model_line_show_model, "模型行至少保留模型名");
+        assert_eq!(
+            dirty.thinking_translation_model.chars().count(),
+            THINKING_TRANSLATION_MODEL_MAX_CHARS
+        );
+        assert_eq!(
+            dirty.session_title_constraints.chars().count(),
+            SESSION_TITLE_CONSTRAINTS_MAX_CHARS
+        );
         Ok(())
     }
 

@@ -479,6 +479,8 @@ pub struct ShellView {
     /// 这里存的只是动画中的瞬时值，**不会**回写到 `AppState`：动画期间
     /// 禁写配置，连按 `Cmd+B` 才能从当前进度无缝反向并准确收敛。
     sidebar_motion: InterruptibleTransition,
+    /// 「悬停显示侧边栏」开启且侧栏收起时，指针悬停展开按钮触发的临时展开态。
+    sidebar_peek_open: bool,
     /// Bot / 项目分组的折叠显隐状态机（Kettu 的 fold/glide 手感）。
     bots_presence: PresenceTransition,
     projects_presence: PresenceTransition,
@@ -1022,6 +1024,7 @@ impl ShellView {
             _bot_group_input_subscription: bot_group_input_subscription,
             rail_drop_target: None,
             sidebar_motion,
+            sidebar_peek_open: false,
             bots_presence,
             projects_presence,
             generations: MotionGenerations::default(),
@@ -1364,6 +1367,23 @@ impl ShellView {
             let _ = this.update(cx, |view, cx| {
                 view.vendor_quotas.merge_from(snapshot);
                 view.vendor_quota_fetching = false;
+                let summaries: Vec<workbench::light_model::QuotaChipSummary> = view
+                    .vendor_quotas
+                    .cards()
+                    .iter()
+                    .filter_map(|card| {
+                        let w = card.windows.first()?;
+                        Some(workbench::light_model::QuotaChipSummary {
+                            card_id: card.id.clone(),
+                            card_title: card.title.clone(),
+                            window_label: w.label.clone(),
+                            used_percent: w.used_percent,
+                        })
+                    })
+                    .collect();
+                view.workbench_view.update(cx, |wb, _| {
+                    wb.set_vendor_quota_summaries(summaries);
+                });
                 cx.notify();
             });
         }));
@@ -2936,6 +2956,7 @@ impl ShellView {
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         // 顶栏图钉按钮已对齐 Kettu 改为「窗口置顶」，不再锁定侧栏折叠。
+        self.sidebar_peek_open = false;
         self.app_state
             .update(cx, |state, cx| state.toggle_sidebar(cx));
     }
@@ -4382,7 +4403,17 @@ impl Render for ShellView {
             .resolve(&self.route, declared_width)
             .unwrap_or(configured_width);
         // 有效折叠态：只影响本次渲染，**不写回** `AppState`（用户偏好原样保留）。
-        let collapsed = effective_collapsed(stored_collapsed, has_sidebar);
+        let nav_peek_enabled = self
+            .app_state
+            .read(cx)
+            .config_snapshot()
+            .sidebar_nav
+            .sidebar_hover;
+        if !stored_collapsed || !has_sidebar || !nav_peek_enabled {
+            self.sidebar_peek_open = false;
+        }
+        let collapsed =
+            effective_collapsed(stored_collapsed && !self.sidebar_peek_open, has_sidebar);
 
         // 侧栏宽度插值：每帧重试目标（目标未变则内部直接返回），正在途中就
         // 请求下一帧。动画中间值只活在这个状态机里，绝不回写 `AppState`。
@@ -4667,6 +4698,10 @@ impl Render for ShellView {
             nav_order: nav_settings.nav_order.clone(),
             nav_hidden: nav_settings.nav_hidden.clone(),
             nav_customize_open: self.nav_customize_open,
+            toolbar_show_history: nav_settings.toolbar_show_history,
+            toolbar_show_pin: nav_settings.toolbar_show_pin,
+            toolbar_show_search: nav_settings.toolbar_show_search,
+            toolbar_show_new_session: nav_settings.toolbar_show_new_session,
             // 项目 / 会话列表复用工作台原生树（含它自己的真实空状态）。
             workbench_tree: self.workbench_sidebar.clone().into_any_element(),
         });
@@ -5007,6 +5042,33 @@ impl Render for ShellView {
                 // “展开侧栏”按钮。
                 can_expand_sidebar: has_sidebar,
                 on_expand_sidebar: on_toggle_sidebar,
+                on_hover_expand_sidebar: (stored_collapsed && has_sidebar && nav_peek_enabled)
+                    .then(|| {
+                        let shell = shell.clone();
+                        Rc::new(move |hovered: bool, _window: &mut Window, cx: &mut App| {
+                            if hovered {
+                                let _ = shell.update(cx, |this, cx| {
+                                    if !this.sidebar_peek_open {
+                                        this.sidebar_peek_open = true;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        }) as Rc<dyn Fn(bool, &mut Window, &mut App)>
+                    }),
+                on_hover_sidebar: (stored_collapsed && self.sidebar_peek_open).then(|| {
+                    let shell = shell.clone();
+                    Rc::new(move |hovered: bool, _window: &mut Window, cx: &mut App| {
+                        if !hovered {
+                            let _ = shell.update(cx, |this, cx| {
+                                if this.sidebar_peek_open {
+                                    this.sidebar_peek_open = false;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }) as Rc<dyn Fn(bool, &mut Window, &mut App)>
+                }),
                 palette,
                 motion_enabled,
                 drag_state: self.drag_state.clone(),

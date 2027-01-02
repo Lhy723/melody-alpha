@@ -410,6 +410,14 @@ pub struct WorkbenchSidebarData {
     pub nav_hidden: Vec<String>,
     /// 导航自定义菜单是否展开（决定滑杆按钮的选中态）。
     pub nav_customize_open: bool,
+    /// 顶栏是否显示后退与前进按钮。
+    pub toolbar_show_history: bool,
+    /// 顶栏是否显示窗口置顶按钮。
+    pub toolbar_show_pin: bool,
+    /// 顶栏右侧是否显示搜索按钮。
+    pub toolbar_show_search: bool,
+    /// 顶栏右侧是否显示新建会话按钮。
+    pub toolbar_show_new_session: bool,
     /// 工作台原生的项目 / 会话树（由 `WorkbenchSidebar` 提供）。
     pub workbench_tree: AnyElement,
 }
@@ -1531,6 +1539,7 @@ impl RenderOnce for SidebarView {
                 on_toggle: Rc::new(self.dispatch(SidebarAction::Toggle)),
                 on_back: self.on_back.clone(),
                 on_forward: self.on_forward.clone(),
+                show_history: true,
                 // 设置 / 插件侧栏不承载 Kettu 工具条：图钉 / 搜索 / 新建都不出现。
                 pinned: false,
                 on_pin: None,
@@ -1936,11 +1945,15 @@ impl SidebarView {
         let hairline = palette.muted_text.alpha(0.14);
         let reduce_motion = !self.motion_enabled;
 
-        let on_pin = Some(self.handler(SidebarAction::TogglePin));
-        let on_search = Some(self.handler(SidebarAction::OpenSearch));
-        // 对齐 Kettu `DEFAULT_TOOLBAR_HIDDEN`：顶栏「新建会话」按钮默认隐藏，
-        // 侧栏导航第一行已常驻「新建会话」入口。
-        let on_new = None;
+        let on_pin = wb
+            .toolbar_show_pin
+            .then(|| self.handler(SidebarAction::TogglePin));
+        let on_search = wb
+            .toolbar_show_search
+            .then(|| self.handler(SidebarAction::OpenSearch));
+        let on_new = wb
+            .toolbar_show_new_session
+            .then(|| self.handler(SidebarAction::NewSession));
 
         // 跨帧动效状态每个窗口一份：`SidebarView` 是 `RenderOnce`，滑行几何与
         // 悬停行必须活在元素之外，否则每次重绘都会从起点重新起跑。
@@ -2516,6 +2529,7 @@ impl SidebarView {
                 on_toggle: Rc::new(self.dispatch(SidebarAction::Toggle)),
                 on_back: self.on_back.clone(),
                 on_forward: self.on_forward.clone(),
+                show_history: wb.toolbar_show_history,
                 pinned: wb.pinned,
                 on_pin,
                 on_search,
@@ -4168,6 +4182,10 @@ mod render_tests {
                     nav_order: self.nav_order.clone(),
                     nav_hidden: self.nav_hidden.clone(),
                     nav_customize_open: false,
+                    toolbar_show_history: true,
+                    toolbar_show_pin: true,
+                    toolbar_show_search: true,
+                    toolbar_show_new_session: false,
                     workbench_tree: div().into_any_element(),
                 }),
                 motion_enabled: true,

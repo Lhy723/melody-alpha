@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use agents_db::{Delegation, SessionStatus};
 use gpui_kit::ScrollHandle;
+use melody_core::ToolExpandMode;
 use melody_engine::{
     CommandView, PermissionView, PlanEntryView, RpcId, StoredMessage, ToolCallView, TurnUsage,
 };
@@ -218,12 +219,24 @@ pub(super) fn scrolled_away_from_bottom(offset: f32, max: f32) -> bool {
 }
 
 /// 折叠默认值：来自设置页「对话」，只影响新建块，不改已展开的块。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ChatDefaults {
     /// 历史里的思考块是否默认展开。
     pub thinking_expanded: bool,
-    /// 工具卡片是否默认展开。
-    pub tool_expanded: bool,
+    /// 工具卡片默认展开策略（无 / 失败项 / 全部）。
+    pub tool_expand: ToolExpandMode,
+    /// 回合结束后是否自动折叠思考与工具卡片。
+    pub auto_collapse_after_turn: bool,
+}
+
+impl Default for ChatDefaults {
+    fn default() -> Self {
+        Self {
+            thinking_expanded: false,
+            tool_expand: ToolExpandMode::None,
+            auto_collapse_after_turn: true,
+        }
+    }
 }
 
 /// 对话流里的一块。
@@ -495,17 +508,26 @@ impl ChatState {
     /// 工具卡片新增或更新（同一个 id 只保留一张卡）。
     pub fn tool(&mut self, view: ToolCallView, defaults: ChatDefaults) {
         for block in self.blocks.iter_mut() {
-            if let Block::Tool { view: known, .. } = block {
+            if let Block::Tool {
+                view: known,
+                expanded,
+            } = block
+            {
                 if known.id == view.id {
+                    let failed = view.status == "failed";
+                    if defaults.tool_expand == ToolExpandMode::Failed && failed {
+                        *expanded = true;
+                    }
                     *known = view;
                     return;
                 }
             }
         }
         self.mark_new_content();
+        let failed = view.status == "failed";
         self.blocks.push(Block::Tool {
             view,
-            expanded: defaults.tool_expanded,
+            expanded: defaults.tool_expand.should_expand(failed),
         });
     }
 
@@ -593,13 +615,30 @@ impl ChatState {
         self.commands = commands;
     }
 
-    /// 回合结束：收尾正文、记用量、按默认值折叠 / 保留思考。
+    /// 回合结束：收尾正文、记用量、按默认值折叠 / 保留思考与工具卡片。
     pub fn finished(&mut self, usage: TurnUsage, duration_ms: u64, defaults: ChatDefaults) {
         self.status = SessionStatus::Idle;
         self.mark_new_content();
+        if defaults.auto_collapse_after_turn {
+            for block in &mut self.blocks {
+                match block {
+                    Block::Assistant(assistant) if !defaults.thinking_expanded => {
+                        assistant.thinking_open = false;
+                    }
+                    Block::Tool { view, expanded }
+                        if !defaults.tool_expand.should_expand(view.status == "failed") =>
+                    {
+                        *expanded = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(Block::Assistant(assistant)) = self.blocks.last_mut() {
             assistant.streaming = false;
-            assistant.thinking_open = defaults.thinking_expanded;
+            if defaults.thinking_expanded {
+                assistant.thinking_open = true;
+            }
             assistant.usage = (!usage.is_empty()).then_some(usage);
             assistant.duration_ms = duration_ms;
         }
@@ -646,9 +685,10 @@ impl ChatState {
                 created_at: Some(message.created_at),
             }));
             for tool in message.tools {
+                let failed = tool.status == "failed";
                 self.blocks.push(Block::Tool {
                     view: tool,
-                    expanded: defaults.tool_expanded,
+                    expanded: defaults.tool_expand.should_expand(failed),
                 });
             }
         }
@@ -787,13 +827,71 @@ mod tests {
             12,
             ChatDefaults {
                 thinking_expanded: true,
-                tool_expanded: false,
+                tool_expand: ToolExpandMode::None,
+                auto_collapse_after_turn: true,
             },
         );
         let Block::Assistant(assistant) = &chat.blocks[0] else {
             panic!("块类型被改写");
         };
         assert!(assistant.thinking_open, "默认展开时回合结束不收起");
+    }
+
+    #[test]
+    fn tool_expand_failed_mode_expands_and_keeps_only_failed_tools_open() {
+        let mut chat = ChatState::new();
+        let defaults = ChatDefaults {
+            thinking_expanded: false,
+            tool_expand: ToolExpandMode::Failed,
+            auto_collapse_after_turn: true,
+        };
+        let ok_tool = ToolCallView {
+            id: "t-ok".to_string(),
+            status: "completed".to_string(),
+            ..ToolCallView::default()
+        };
+        let bad_tool = ToolCallView {
+            id: "t-bad".to_string(),
+            status: "running".to_string(),
+            ..ToolCallView::default()
+        };
+        chat.tool(ok_tool, defaults);
+        chat.tool(bad_tool, defaults);
+        let Block::Tool {
+            expanded: ok_exp, ..
+        } = &chat.blocks[0]
+        else {
+            panic!("expected tool block");
+        };
+        assert!(!ok_exp, "成功工具在失败项模式下保持折叠");
+
+        // 工具从 running 更新为 failed 时自动展开
+        chat.tool(
+            ToolCallView {
+                id: "t-bad".to_string(),
+                status: "failed".to_string(),
+                ..ToolCallView::default()
+            },
+            defaults,
+        );
+        let Block::Tool {
+            expanded: bad_exp, ..
+        } = &chat.blocks[1]
+        else {
+            panic!("expected tool block");
+        };
+        assert!(*bad_exp, "失败工具在失败项模式下自动展开");
+
+        // 回合结束后依然保留失败项展开
+        chat.finished(TurnUsage::default(), 10, defaults);
+        let Block::Tool {
+            expanded: bad_after,
+            ..
+        } = &chat.blocks[1]
+        else {
+            panic!("expected tool block");
+        };
+        assert!(*bad_after, "回合结束后失败项仍保持展开");
     }
 
     #[test]

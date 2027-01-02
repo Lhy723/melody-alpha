@@ -28,6 +28,7 @@ use melody_core::{
 };
 
 use crate::shell::ShellView;
+use crate::system_ops::{GlobalHotkeyService, SleepGuard};
 
 /// 后台任务结果轮询间隔（不阻塞渲染线程，只是轻量定时器）。
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
@@ -535,6 +536,10 @@ pub struct AppServices {
     pub update_status: RefCell<SharedString>,
     /// 壳层视图弱引用（托盘菜单需要它来跳转设置页）。
     pub shell: RefCell<Option<WeakEntity<ShellView>>>,
+    /// 防休眠守卫（`caffeinate -i -w <pid>` / `systemd-inhibit`）。
+    pub sleep_guard: RefCell<SleepGuard>,
+    /// 全局热键服务（`global-hotkey`）。
+    pub global_hotkey: std::rc::Rc<RefCell<GlobalHotkeyService>>,
 }
 
 impl Global for AppServices {}

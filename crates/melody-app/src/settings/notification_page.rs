@@ -8,9 +8,8 @@
 //!   裸 `cargo run` 时优雅降级为应用内 Toast（同时在状态行写明原因）。
 
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
-    switch::Switch,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+    button::Button, h_flex, switch::Switch, v_flex, ActiveTheme as _, Disableable as _, Icon,
+    IconName, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,9 +19,12 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{
-    hint_line, setting_row, settings_group, status_dot_badge, SETTINGS_PAGE_GAP,
+    hint_line, setting_row, settings_card_bg, settings_card_shadow, settings_group,
+    status_dot_badge, SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CAPTION_LINE_HEIGHT,
+    SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP,
     SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
+use crate::theme_bridge::WEIGHT_SEMIBOLD;
 
 /// 「通知」设置页。
 pub struct NotificationPage {
@@ -168,10 +170,75 @@ impl Render for NotificationPage {
                 })
         };
 
+        let on_permission_switch = {
+            let page = cx.entity().downgrade();
+            Switch::new("notifications-on-permission")
+                .checked(settings.notify_on_permission)
+                .tooltip("窗口在后台且 Agent 请求权限审批时发一条通知")
+                .on_change(move |checked, _, cx| {
+                    let checked = *checked;
+                    let _ = page.update(cx, |page, cx| {
+                        page.update_settings(|s| s.notify_on_permission = checked, cx)
+                    });
+                })
+        };
+
+        let on_question_switch = {
+            let page = cx.entity().downgrade();
+            Switch::new("notifications-on-question")
+                .checked(settings.notify_on_question)
+                .tooltip("窗口在后台且 Agent 发起提问时发一条通知")
+                .on_change(move |checked, _, cx| {
+                    let checked = *checked;
+                    let _ = page.update(cx, |page, cx| {
+                        page.update_settings(|s| s.notify_on_question = checked, cx)
+                    });
+                })
+        };
+
+        let on_error_switch = {
+            let page = cx.entity().downgrade();
+            Switch::new("notifications-on-error")
+                .checked(settings.notify_on_error)
+                .tooltip("窗口在后台且会话出错时发一条通知")
+                .on_change(move |checked, _, cx| {
+                    let checked = *checked;
+                    let _ = page.update(cx, |page, cx| {
+                        page.update_settings(|s| s.notify_on_error = checked, cx)
+                    });
+                })
+        };
+
+        let on_sub_sessions_switch = {
+            let page = cx.entity().downgrade();
+            Switch::new("notifications-on-sub-sessions")
+                .checked(settings.notify_on_sub_sessions)
+                .tooltip("子会话完成或出错时发一条通知")
+                .on_change(move |checked, _, cx| {
+                    let checked = *checked;
+                    let _ = page.update(cx, |page, cx| {
+                        page.update_settings(|s| s.notify_on_sub_sessions = checked, cx)
+                    });
+                })
+        };
+
+        let on_plugins_switch = {
+            let page = cx.entity().downgrade();
+            Switch::new("notifications-on-plugins")
+                .checked(settings.notify_on_plugins)
+                .tooltip("允许已安装插件发送系统通知")
+                .on_change(move |checked, _, cx| {
+                    let checked = *checked;
+                    let _ = page.update(cx, |page, cx| {
+                        page.update_settings(|s| s.notify_on_plugins = checked, cx)
+                    });
+                })
+        };
+
         let test_button = {
             let page = cx.entity().downgrade();
             Button::new("notifications-send-test")
-                .primary()
+                .outline()
                 .small()
                 .label("发送测试通知")
                 .icon(Icon::new(IconName::Bell).size_4())
@@ -208,10 +275,154 @@ impl Render for NotificationPage {
         let platform = status.platform.clone();
         let permission = status.permission;
 
+        let is_dark = theme.mode.is_dark();
+        let card_bg = settings_card_bg(cx);
+        let card_border = theme.border.alpha(if is_dark { 0.55 } else { 0.62 });
+        let muted = theme.muted_foreground;
+        let preview_note = bundle_path
+            .as_deref()
+            .map(|path| format!("仅在 Melody Alpha 不在前台时发系统通知；Bundle：{path}"))
+            .unwrap_or_else(|| {
+                format!(
+                    "仅在 Melody Alpha 不在前台时发系统通知；在前台时于窗口内提示。{bundle_hint}"
+                )
+            });
+        let preview_card = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .p(px(14.))
+                    .gap(px(16.))
+                    .items_center()
+                    .justify_between()
+                    .rounded(SETTINGS_GROUP_RADIUS)
+                    .bg(if is_dark {
+                        gpui::rgb(0x161618).into()
+                    } else {
+                        theme.muted.alpha(0.32)
+                    })
+                    .border_1()
+                    .border_color(card_border)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(px(400.))
+                            .p(px(10.))
+                            .gap(px(10.))
+                            .items_center()
+                            .rounded(px(10.))
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(card_border)
+                            .shadow(settings_card_shadow(is_dark))
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.))
+                                    .overflow_hidden()
+                                    .child(img("icons/brand/melody-alpha-logo.svg").size_full()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                                                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                                    .child("Melody Alpha 需要授权"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
+                                                    .text_color(muted)
+                                                    .child("现在"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                            .text_color(muted)
+                                            .child("melody-alpha · 运行 cargo test"),
+                                    ),
+                            ),
+                    )
+                    .child(div().flex_shrink_0().child(test_button)),
+            )
+            .child(
+                div()
+                    .px(px(2.))
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child(preview_note),
+            );
+
         v_flex()
             .id("notification-page")
             .w_full()
             .gap(SETTINGS_PAGE_GAP)
+            .child(preview_card)
+            .child(settings_group(
+                "提醒我",
+                Some("窗口不在前台时按事件发送通知；总开关关闭时全部静音"),
+                vec![
+                    setting_row(
+                        "需要授权",
+                        "Agent 正在等你允许某项操作",
+                        on_permission_switch.into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "本轮对话已完成",
+                        "Agent 已完成，正在等你的下一条消息",
+                        on_complete_switch.into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "需要回答提问",
+                        "Agent 弹出问题卡片等待你回复",
+                        on_question_switch.into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "错误",
+                        "会话出错或流连接中断",
+                        on_error_switch.into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "子会话",
+                        "派出的子会话完成或出错时提醒",
+                        on_sub_sessions_switch.into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "插件",
+                        "插件发出的通知，标题会注明来源插件",
+                        on_plugins_switch.into_any_element(),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
             .child(settings_group(
                 "系统通知",
                 Some("macOS 打包签名后走 UNUserNotificationCenter；裸二进制自动降级为应用内提示"),
@@ -232,12 +443,6 @@ impl Render for NotificationPage {
                         "点击通知时唤起主窗口",
                         "点击通知横幅后把 Melody Alpha 带到最前",
                         activate_switch.into_any_element(),
-                        cx,
-                    ),
-                    setting_row(
-                        "任务与更新完成时提示",
-                        "下载完成、更新就绪等后台任务结束时发通知",
-                        on_complete_switch.into_any_element(),
                         cx,
                     ),
                 ],
@@ -288,19 +493,6 @@ impl Render for NotificationPage {
                         cx,
                     ),
                 ],
-                cx,
-            ))
-            .child(settings_group(
-                "通知调试",
-                Some(bundle_hint),
-                vec![setting_row(
-                    "发送测试通知",
-                    bundle_path
-                        .map(|path| format!("Bundle 路径：{path}"))
-                        .unwrap_or_else(|| "发送一条带中文标题与副标题的测试通知".to_string()),
-                    test_button.into_any_element(),
-                    cx,
-                )],
                 cx,
             ))
             .when_some(failure_detail, |this, detail| {

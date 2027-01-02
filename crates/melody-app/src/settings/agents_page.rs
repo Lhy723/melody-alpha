@@ -20,7 +20,6 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
-    tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,11 +31,12 @@ use crate::app_state::{AgentInstallState, AppState};
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     hint_line, setting_row, settings_card_bg, settings_card_shadow, settings_group,
-    SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_CODE_FONT_SIZE,
-    SETTINGS_CODE_LINE_HEIGHT, SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE,
+    settings_segmented, SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CAPTION_LINE_HEIGHT,
+    SETTINGS_CODE_FONT_SIZE, SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE,
     SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP, SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
-use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+use crate::shell::workbench::agent_icon;
+use crate::theme_bridge::{HEADING_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
 
 /// 内置预设目录的筛选条件（对应安装状态筛选胶囊）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +64,7 @@ impl CatalogFilter {
     }
 
     /// 稳定 key（动画 id 与测试用）。
+    #[cfg(test)]
     pub fn key(self) -> &'static str {
         match self {
             Self::All => "all",
@@ -343,6 +344,8 @@ pub struct AgentsPage {
     filter: CatalogFilter,
     catalog: Vec<PresetCatalogEntry>,
     expanded: Option<String>,
+    show_all_presets: bool,
+    add_custom_open: bool,
     refresh_count: u64,
     detecting: bool,
     _detect_task: Option<Task<()>>,
@@ -379,6 +382,8 @@ impl AgentsPage {
             filter: CatalogFilter::All,
             catalog: detect_builtin_agents(),
             expanded: None,
+            show_all_presets: false,
+            add_custom_open: false,
             refresh_count: 0,
             detecting: false,
             _detect_task: None,
@@ -387,6 +392,11 @@ impl AgentsPage {
             _custom_input_subscription: custom_input_subscription,
             _search_subscription: search_subscription,
         }
+    }
+
+    /// 当前是否处于某个智能体的详情子页（供外层 `SettingsView` 隐藏顶层标题）。
+    pub fn in_detail_view(&self) -> bool {
+        self.expanded.is_some()
     }
 
     /// 当前搜索串。
@@ -422,16 +432,6 @@ impl AgentsPage {
             });
         });
         self._detect_task = Some(task);
-    }
-
-    /// 展开 / 收起某个预设的启动详情。
-    fn toggle_expanded(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.expanded.as_deref() == Some(id) {
-            self.expanded = None;
-        } else {
-            self.expanded = Some(id.to_string());
-        }
-        cx.notify();
     }
 
     fn settings(&self, cx: &App) -> AgentSettings {
@@ -878,295 +878,463 @@ impl AgentsPage {
             .into_any_element()
     }
 
-    /// 一条可检测预设的展示行：状态、名称/id、描述、分发摘要、解析结果、官网/文档
-    /// 复制按钮，以及（引擎已回报时）安装按钮与启用开关；展开后显示启动命令详情。
-    fn render_preset_row(
+    /// Kettu 风格紧凑列表行：品牌图标 + 名称 + 单行摘要 + 右侧状态与 `>`。
+    fn render_compact_preset_row(
         &self,
         entry: &PresetCatalogEntry,
         agent: Option<&AgentSummary>,
         settings: &AgentSettings,
         is_last: bool,
-        motion_enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let success = theme.success;
-        let warning = theme.warning;
-        let danger = theme.danger;
         let border = theme.border;
-        let mono = theme.mono_font_family.clone();
+        let hover_bg = theme.muted.alpha(if is_dark { 0.30 } else { 0.42 });
 
-        let expanded = self.expanded.as_deref() == Some(entry.id.as_str());
         let is_ready = entry.is_ready();
-        let status_color = if is_ready { success } else { muted };
-        let status_label = if is_ready { "已就绪" } else { "未找到" };
-        let is_dark = theme.mode.is_dark();
+        let is_enabled = !settings.disabled.contains(&entry.id);
+        let is_default = settings.default_agent.as_deref() == Some(entry.id.as_str());
 
-        let header_page = cx.entity().downgrade();
-        let header_id = entry.id.clone();
-        let header_left = h_flex()
-            .flex_1()
-            .min_w_0()
-            .items_start()
-            .gap(px(10.))
+        let subtitle = if !is_ready {
+            "未安装".to_string()
+        } else if !is_enabled {
+            "已禁用".to_string()
+        } else if let Some(agent) = agent {
+            let mut parts = Vec::new();
+            if let Some(ver) = version_label(agent) {
+                parts.push(ver);
+            }
+            match agent.acp {
+                AgentAcpState::Ready => parts.push("ACP 就绪".to_string()),
+                AgentAcpState::Unavailable => parts.push("ACP 不可用".to_string()),
+                AgentAcpState::Unknown => {}
+            }
+            if is_default {
+                parts.push("默认".to_string());
+            }
+            if parts.is_empty() {
+                "已就绪".to_string()
+            } else {
+                parts.join(" · ")
+            }
+        } else if is_default {
+            "已就绪 · 默认".to_string()
+        } else {
+            "已就绪".to_string()
+        };
+
+        let page_click = cx.entity().downgrade();
+        let click_id = entry.id.clone();
+        h_flex()
+            .id(SharedString::from(format!("agents-row-{}", entry.id)))
+            .w_full()
+            .min_h(px(58.))
+            .px(px(16.))
+            .py(px(10.))
+            .gap(px(12.))
+            .items_center()
             .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                    let id = header_id.clone();
-                    let _ = header_page.update(cx, |page, cx| page.toggle_expanded(&id, cx));
-                },
+            .hover(move |s| s.bg(hover_bg))
+            .when(!is_last, |this| {
+                this.border_b_1()
+                    .border_color(border.alpha(if is_dark { 0.42 } else { 0.48 }))
+            })
+            .on_click(move |_, _, cx| {
+                let id = click_id.clone();
+                let _ = page_click.update(cx, |page, cx| {
+                    page.expanded = Some(id);
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(agent_icon::agent_icon_for_theme(&entry.id, px(26.), fg)),
             )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                            .text_color(fg)
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                            .text_color(muted)
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(if is_ready && is_enabled {
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(6.)).rounded_full().bg(success))
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                    .text_color(muted)
+                                    .child("已就绪"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .text_color(muted.alpha(0.75))
+                            .child("—")
+                            .into_any_element()
+                    })
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .with_size(px(14.))
+                            .text_color(muted.alpha(0.65)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 选中某个智能体后的详情子页（对齐 Kettu `agent-page.tsx` + `agent-page-groups.tsx` 多卡结构，仅展示真实数据）。
+    fn render_preset_detail_page(
+        &self,
+        entry: &PresetCatalogEntry,
+        agent: Option<&AgentSummary>,
+        settings: &AgentSettings,
+        motion_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let success = theme.success;
+        let warning = theme.warning;
+        let danger = theme.danger;
+        let mono = theme.mono_font_family.clone();
+
+        let is_ready = entry.is_ready();
+        let is_enabled = !settings.disabled.contains(&entry.id);
+        let is_default = settings.default_agent.as_deref() == Some(entry.id.as_str());
+        let status_color = if is_ready { success } else { muted };
+        let status_label = if is_ready { "就绪" } else { "未找到" };
+
+        let page_back = cx.entity().downgrade();
+        let back_link = h_flex()
+            .id("agents-detail-back")
+            .gap(px(4.))
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(SETTINGS_ROW_FONT_SIZE))
+            .text_color(muted)
+            .hover(move |s| s.text_color(fg))
+            .on_click(move |_, _, cx| {
+                let _ = page_back.update(cx, |page, cx| {
+                    page.expanded = None;
+                    cx.notify();
+                });
+            })
+            .child(Icon::new(IconName::ChevronLeft).with_size(px(14.)))
+            .child("智能体");
+
+        // 顶部状态副行：绿点 + 就绪 · 运行于 {分发/版本}
+        let mut meta_parts = vec![status_label.to_string()];
+        if let Some(agent) = agent {
+            if let Some(ver) = version_label(agent) {
+                meta_parts.push(format!("运行于 {} {}", entry.name, ver));
+            }
+        }
+        if !entry.distribution_summary.is_empty() {
+            meta_parts.push(entry.distribution_summary.clone());
+        }
+        let hero_meta = meta_parts.join(" · ");
+
+        // 无外框 Hero 头：42px 品牌图标 + 22px 粗体标题 + 状态行（与 Kettu 一致）
+        let hero = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(14.))
+            .pt(px(2.))
+            .pb(px(4.))
+            .child(
+                div()
+                    .w(px(42.))
+                    .h(px(42.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(agent_icon::agent_icon_for_theme(&entry.id, px(40.), fg)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
                     .child(
                         h_flex()
-                            .gap(px(8.))
                             .items_center()
-                            .flex_wrap()
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(SETTINGS_ROW_FONT_SIZE))
-                                    .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
+                                    .text_size(px(22.))
+                                    .line_height(px(26.))
                                     .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                    .text_color(fg)
                                     .child(entry.name.clone()),
                             )
+                            .when(is_default, |this| {
+                                this.child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(1.))
+                                        .rounded(px(6.))
+                                        .bg(theme.muted.alpha(if is_dark { 0.45 } else { 0.65 }))
+                                        .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                                        .text_color(muted)
+                                        .child("默认"),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
                             .child(
                                 div()
-                                    .font_family(mono.clone())
-                                    .text_size(px(SETTINGS_CODE_FONT_SIZE))
-                                    .line_height(px(SETTINGS_CODE_LINE_HEIGHT))
-                                    .text_color(muted)
-                                    .child(entry.id.clone()),
+                                    .size(px(7.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(status_color),
                             )
                             .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .ml(px(2.))
-                                    .child(
-                                        div()
-                                            .size(px(6.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(status_color),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                                            .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
-                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
-                                            .text_color(if is_ready {
-                                                theme.foreground
-                                            } else {
-                                                muted
-                                            })
-                                            .child(status_label),
-                                    ),
+                                div()
+                                    .truncate()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .text_color(muted)
+                                    .child(hero_meta),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                            .text_color(muted)
-                            .child(entry.description.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                            .text_color(muted)
-                            .child(format!("分发：{}", entry.distribution_summary)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                            .text_color(if entry.is_ready() { muted } else { warning })
-                            .child(preset_program_line(entry)),
                     ),
             );
 
-        let detail_page = cx.entity().downgrade();
-        let detail_id = entry.id.clone();
-        let detail_button = Button::new(SharedString::from(format!("agents-detail-{}", entry.id)))
-            .label(if expanded { "收起" } else { "详情" })
-            .small()
-            .ghost()
-            .on_click(move |_, _, cx| {
-                let id = detail_id.clone();
-                let _ = detail_page.update(cx, |page, cx| page.toggle_expanded(&id, cx));
-            });
-
-        let mut actions = h_flex().flex_shrink_0().items_center().gap(px(8.));
-        if let Some(agent) = agent {
-            actions = actions
-                .child(self.render_install_button(agent, cx))
-                .child(self.render_switch(agent, settings, cx));
-        }
-        actions = actions.child(detail_button);
-
-        let header = h_flex()
+        // 卡片 1：启用开关（对齐 Kettu `EnableGroup`）
+        let enable_control: AnyElement = if let Some(agent) = agent {
+            self.render_switch(agent, settings, cx)
+        } else {
+            let page_sw = cx.entity().downgrade();
+            let sw_id = entry.id.clone();
+            Switch::new(SharedString::from(format!(
+                "agents-detail-enable-{}",
+                entry.id
+            )))
+            .checked(is_enabled)
+            .on_change(move |checked, _, cx| {
+                let checked = *checked;
+                let id = sw_id.clone();
+                let _ = page_sw.update(cx, |page, cx| page.toggle_agent(&id, checked, cx));
+            })
+            .into_any_element()
+        };
+        let enable_card = v_flex()
             .w_full()
-            .items_start()
-            .justify_between()
-            .gap(px(12.))
-            .child(header_left)
-            .child(actions);
-
-        let mut body = v_flex()
-            .w_full()
-            .gap(px(8.))
+            .rounded(SETTINGS_GROUP_RADIUS)
+            .bg(settings_card_bg(cx))
+            .border_1()
+            .border_color(border.alpha(if is_dark { 0.55 } else { 0.62 }))
+            .shadow(settings_card_shadow(is_dark))
             .px(px(16.))
             .py(px(12.))
-            .when(!is_last, |this| {
-                this.border_b_1()
-                    .border_color(border.alpha(if is_dark { 0.42 } else { 0.48 }))
+            .child(setting_row(
+                "启用",
+                if is_enabled {
+                    "可以在新会话和定时任务里选它。"
+                } else {
+                    "已禁用，新会话里不会列出它。"
+                },
+                enable_control,
+                cx,
+            ));
+
+        // 卡片 2：运行与适配器（对齐 Kettu `RunGroup`）
+        let page_def = cx.entity().downgrade();
+        let def_id = entry.id.clone();
+        let default_btn = Button::new("agents-detail-default")
+            .outline()
+            .small()
+            .label(if is_default {
+                "取消默认"
+            } else {
+                "设为默认"
             })
-            .child(header);
+            .on_click(move |_, _, cx| {
+                let next = (!is_default).then(|| def_id.clone());
+                let _ = page_def.update(cx, |page, cx| page.set_default_agent(next, cx));
+            });
+
+        let mut run_rows: Vec<AnyElement> = vec![setting_row(
+            "默认智能体",
+            "新建会话时优先选用这个智能体",
+            default_btn.into_any_element(),
+            cx,
+        )];
 
         if let Some(agent) = agent {
-            if let AgentInstallState::Failed(message) =
-                self.app_state.read(cx).agent_install_state(&agent.id)
-            {
-                body = body.child(
-                    div()
-                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                        .text_color(danger)
-                        .child(format!("安装失败：{}", truncate_text(&message, 160))),
-                );
-            }
-            if let Some(note) = &agent.acp_note {
-                body = body.child(
-                    div()
-                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                        .text_color(danger)
-                        .child(truncate_text(note, 160)),
-                );
-            }
-            if !agent.installed {
-                if let Some(hint) = &agent.install_hint {
-                    body = body.child(
-                        div()
-                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                            .text_color(warning)
-                            .child(format!("安装：{}", truncate_text(hint, 160))),
-                    );
-                }
-            }
-            let (acp_label, acp_color) = match agent.acp {
-                AgentAcpState::Ready => ("ACP 就绪", success),
-                AgentAcpState::Unavailable => ("ACP 不可用", danger),
-                AgentAcpState::Unknown => ("ACP 未探测", muted),
+            let adapter_desc = match self.app_state.read(cx).agent_install_state(&agent.id) {
+                AgentInstallState::Failed(msg) => format!("安装失败：{}", truncate_text(&msg, 120)),
+                _ => version_label(agent)
+                    .or_else(|| agent.install_hint.as_deref().map(|s| truncate_text(s, 120)))
+                    .unwrap_or_else(|| entry.distribution_summary.clone()),
             };
-            let mut status = h_flex().w_full().gap(px(8.)).items_center().flex_wrap();
-            if let Some(label) = version_label(agent) {
-                status = status.child(
-                    div()
-                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                        .text_color(muted)
-                        .child(label),
-                );
-            }
-            status = status.child(
-                div()
-                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                    .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .text_color(acp_color)
-                    .child(acp_label),
-            );
-            if !agent.installed {
-                status = status.child(
-                    div()
-                        .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
-                        .line_height(px(SETTINGS_CAPTION_LINE_HEIGHT))
-                        .font_weight(FontWeight(WEIGHT_MEDIUM))
-                        .text_color(warning)
-                        .child("未安装"),
-                );
-            }
-            body = body.child(status);
+            run_rows.push(setting_row(
+                "受管适配器",
+                adapter_desc,
+                self.render_install_button(agent, cx),
+                cx,
+            ));
+
+            let (acp_label, acp_color) = match agent.acp {
+                AgentAcpState::Ready => ("已就绪", success),
+                AgentAcpState::Unavailable => ("不可用", danger),
+                AgentAcpState::Unknown => ("未探测", muted),
+            };
+            let acp_desc = agent
+                .acp_note
+                .as_deref()
+                .map(|s| truncate_text(s, 120))
+                .unwrap_or_else(|| "通过 ACP 协议握手与建立会话的状态".to_string());
+            run_rows.push(setting_row(
+                "ACP 状态",
+                acp_desc,
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(6.)).rounded_full().bg(acp_color))
+                    .child(
+                        div()
+                            .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                            .text_color(if agent.acp == AgentAcpState::Ready {
+                                fg
+                            } else {
+                                acp_color
+                            })
+                            .child(acp_label),
+                    )
+                    .into_any_element(),
+                cx,
+            ));
         }
 
-        body = body
-            .child(Self::render_link_line(
+        if let Some(path) = entry.resolved_path() {
+            run_rows.push(setting_row(
+                "启动程序",
+                entry.readiness.detail.clone(),
+                div()
+                    .max_w(px(280.))
+                    .truncate()
+                    .font_family(mono.clone())
+                    .text_size(px(SETTINGS_CODE_FONT_SIZE))
+                    .text_color(muted)
+                    .child(path.to_string())
+                    .into_any_element(),
+                cx,
+            ));
+        } else {
+            run_rows.push(setting_row(
+                "启动程序",
+                entry.readiness.detail.clone(),
+                div()
+                    .text_size(px(SETTINGS_CAPTION_FONT_SIZE))
+                    .text_color(warning)
+                    .child("未检测到")
+                    .into_any_element(),
+                cx,
+            ));
+        }
+
+        // 卡片 3：启动与连接（对齐 Kettu `FilesAndServersGroup`）
+        let mono_val = |val: String| {
+            div()
+                .max_w(px(320.))
+                .truncate()
+                .font_family(mono.clone())
+                .text_size(px(SETTINGS_CODE_FONT_SIZE))
+                .text_color(muted)
+                .child(val)
+                .into_any_element()
+        };
+        let connect_rows: Vec<AnyElement> = vec![
+            setting_row(
+                "标识 ID",
+                entry.description.clone(),
+                mono_val(entry.id.clone()),
+                cx,
+            ),
+            setting_row(
+                "启动命令",
+                "按预设在会话工作区里执行",
+                mono_val(entry.launch_command.clone()),
+                cx,
+            ),
+            setting_row(
+                "启动参数",
+                "传递给启动程序的默认参数",
+                mono_val(entry.args_summary()),
+                cx,
+            ),
+            setting_row(
+                "环境变量",
+                "额外注入的环境变量",
+                mono_val(entry.env_summary()),
+                cx,
+            ),
+            Self::render_link_line(
                 "官网",
                 &entry.website,
                 SharedString::from(format!("agents-website-{}", entry.id)),
                 muted,
-            ))
-            .child(Self::render_link_line(
+            ),
+            Self::render_link_line(
                 "文档",
                 &entry.docs_url,
                 SharedString::from(format!("agents-docs-{}", entry.id)),
                 muted,
-            ));
+            ),
+        ];
 
-        if expanded {
-            let details = Self::render_preset_details(entry, cx);
-            body = body.child(animated_fade(
-                transition_id("agents-preset-details", &entry.id, self.refresh_count),
-                motion_enabled,
-                details,
-            ));
-        }
-
-        body.into_any_element()
-    }
-
-    /// 展开后的启动详情：启动命令、参数、环境变量与检测说明。
-    fn render_preset_details(entry: &PresetCatalogEntry, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let border = theme.border;
-        let mono = theme.mono_font_family.clone();
-        let line = |label: &'static str, value: String, mono: SharedString| -> AnyElement {
-            h_flex()
+        animated_fade(
+            transition_id("agents-detail-view", &entry.id, self.refresh_count),
+            motion_enabled,
+            v_flex()
                 .w_full()
-                .items_start()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .w(px(64.))
-                        .flex_shrink_0()
-                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                        .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                        .text_color(muted)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono)
-                        .text_size(px(SETTINGS_CODE_FONT_SIZE))
-                        .line_height(px(SETTINGS_CODE_LINE_HEIGHT))
-                        .child(value),
-                )
-                .into_any_element()
-        };
-        v_flex()
-            .w_full()
-            .gap(px(4.))
-            .pt(px(6.))
-            .border_t_1()
-            .border_color(border)
-            .child(line("启动命令", entry.launch_command.clone(), mono.clone()))
-            .child(line("启动参数", entry.args_summary(), mono.clone()))
-            .child(line("环境变量", entry.env_summary(), mono.clone()))
-            .child(line("检测说明", entry.readiness.detail.clone(), mono))
-            .into_any_element()
+                .gap(SETTINGS_PAGE_GAP)
+                .child(h_flex().w_full().child(back_link))
+                .child(hero)
+                .child(enable_card)
+                .child(settings_group("运行与适配器", None, run_rows, cx))
+                .child(settings_group("启动与连接", None, connect_rows, cx)),
+        )
     }
 
     /// 一行链接文案 + 复制按钮（地址为空时如实显示「未提供」）。
@@ -1265,30 +1433,144 @@ impl Render for AgentsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.settings(cx);
         let agents = self.app_state.read(cx).agent_catalog().to_vec();
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let error_color = theme.danger;
+        let (is_dark, border, muted, error_color, accent_color) = {
+            let theme = cx.theme();
+            (
+                theme.mode.is_dark(),
+                theme.border,
+                theme.muted_foreground,
+                theme.danger,
+                theme.accent,
+            )
+        };
         let motion_enabled = crate::motion::motion_enabled(cx);
+
+        // 若用户点进了某个智能体的详情，直接展示简洁详情页（无多余列表干扰）。
+        if let Some(selected_id) = self.expanded.clone() {
+            if let Some(entry) = self.catalog.iter().find(|e| e.id == selected_id) {
+                let summary = agents.iter().find(|agent| agent.id == entry.id);
+                let detail =
+                    self.render_preset_detail_page(entry, summary, &settings, motion_enabled, cx);
+                let page = v_flex().id("agents-page").w_full().child(detail);
+                #[cfg(test)]
+                let page = page.debug_selector(|| "agents-page".to_string());
+                return page;
+            }
+            self.expanded = None;
+        }
 
         let counts = catalog_counts(&self.catalog);
         let query = self.query(cx);
-        let filtered = filter_catalog(&self.catalog, &query, self.filter);
 
-        let filter_tabs = TabBar::new("agents-catalog-filter")
-            .pill()
-            .small()
-            .selected_index(self.filter.index())
-            .children(
-                CatalogFilter::ALL
-                    .iter()
-                    .map(|filter| Tab::new().label(filter_chip_label(*filter, counts))),
+        // 主卡片：Kettu 风格干净的「这台电脑上的 · N」已就绪列表。
+        let ready_entries: Vec<&PresetCatalogEntry> =
+            self.catalog.iter().filter(|e| e.is_ready()).collect();
+        let ready_len = ready_entries.len();
+        let ready_rows: Vec<AnyElement> = ready_entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let summary = agents.iter().find(|agent| agent.id == entry.id);
+                self.render_compact_preset_row(entry, summary, &settings, idx + 1 == ready_len, cx)
+            })
+            .collect();
+
+        let add_toggle_page = cx.entity().downgrade();
+        let add_pill = div()
+            .id("agents-open-add")
+            .h(px(30.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(8.))
+            .bg(accent_color.alpha(if is_dark { 0.18 } else { 0.10 }))
+            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+            .font_weight(FontWeight(WEIGHT_MEDIUM))
+            .text_color(accent_color)
+            .cursor_pointer()
+            .hover(move |s| s.bg(accent_color.alpha(if is_dark { 0.26 } else { 0.16 })))
+            .on_click(move |_, _, cx| {
+                let _ = add_toggle_page.update(cx, |page, cx| {
+                    page.add_custom_open = !page.add_custom_open;
+                    cx.notify();
+                });
+            })
+            .child(Icon::new(IconName::Plus).with_size(px(13.)))
+            .child("添加智能体");
+
+        let main_card = if ready_rows.is_empty() {
+            v_flex()
+                .w_full()
+                .rounded(SETTINGS_GROUP_RADIUS)
+                .border_1()
+                .border_color(border.alpha(if is_dark { 0.52 } else { 0.60 }))
+                .bg(settings_card_bg(cx))
+                .shadow(settings_card_shadow(is_dark))
+                .p(px(18.))
+                .child(
+                    div()
+                        .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                        .text_color(muted)
+                        .child("暂未在 PATH 上检测到已安装的内置 Agent，可展开下方全部预设或添加自定义智能体。"),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .rounded(SETTINGS_GROUP_RADIUS)
+                .border_1()
+                .border_color(border.alpha(if is_dark { 0.52 } else { 0.60 }))
+                .bg(settings_card_bg(cx))
+                .shadow(settings_card_shadow(is_dark))
+                .overflow_hidden()
+                .children(ready_rows)
+                .into_any_element()
+        };
+
+        let main_section = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_end()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(2.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(HEADING_FONT_SIZE))
+                                    .line_height(px(HEADING_FONT_SIZE * UI_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                    .child(format!("这台电脑上的 · {}", counts.ready)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child("点一个智能体，管理它的状态、版本和配置。"),
+                            ),
+                    )
+                    .child(add_pill),
             )
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                if let Some(filter) = CatalogFilter::ALL.get(*index).copied() {
-                    this.set_filter(filter, cx);
-                }
-            }))
-            .into_any_element();
+            .child(main_card);
+
+        let default_menu = self.render_default_menu(&settings, cx);
+        let add_button = {
+            let page = cx.entity().downgrade();
+            Button::new("agents-add")
+                .label("添加")
+                .primary()
+                .small()
+                .on_click(move |_, window, cx| {
+                    let _ = page.update(cx, |page, cx| page.add_custom(window, cx));
+                })
+        };
 
         let refresh_button = {
             let page = cx.entity().downgrade();
@@ -1310,166 +1592,54 @@ impl Render for AgentsPage {
                 .into_any_element()
         };
 
-        let toolbar = v_flex()
+        let mut page = v_flex()
+            .id("agents-page")
             .w_full()
-            .gap(px(8.))
-            .child(
+            .gap(SETTINGS_PAGE_GAP)
+            .child(main_section);
+
+        if self.add_custom_open || !settings.custom.is_empty() {
+            let mut custom_rows: Vec<AnyElement> = vec![
                 h_flex()
                     .w_full()
-                    .items_center()
                     .gap(px(8.))
+                    .items_center()
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search)
-                                .small()
-                                .cleanable(true)
-                                .prefix(Icon::new(IconName::Search).size_4()),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.custom_input).small().cleanable(true)),
                     )
-                    .child(refresh_button),
-            )
-            .child(filter_tabs)
-            .child(
-                div()
-                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                    .text_color(muted)
-                    .child(format!(
-                        "共 {} 个内置预设 · 已就绪 {} · 未找到 {}；当前显示 {} 个",
-                        counts.total,
-                        counts.ready,
-                        counts.missing,
-                        filtered.len()
-                    )),
-            )
-            .into_any_element();
+                    .child(add_button)
+                    .into_any_element(),
+                match &self.error {
+                    Some(error) => hint_line(error.clone(), error_color),
+                    None => hint_line("示例：my-agent | 我的 Agent | my-agent --acp", muted),
+                },
+            ];
+            for agent in &settings.custom {
+                custom_rows.push(self.render_custom_card(agent, cx));
+            }
+            page = page.child(settings_group(
+                "自定义智能体",
+                Some("按「id | 显示名 | 命令 参数…」添加；命令在会话工作区里执行"),
+                custom_rows,
+                cx,
+            ));
+        }
 
-        let catalog_len = filtered.len();
-        let catalog_rows: Vec<AnyElement> = filtered
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| {
-                let summary = agents.iter().find(|agent| agent.id == entry.id);
-                self.render_preset_row(
-                    entry,
-                    summary,
-                    &settings,
-                    idx + 1 == catalog_len,
-                    motion_enabled,
-                    cx,
-                )
-            })
-            .collect();
-
-        let is_dark = cx.theme().mode.is_dark();
-        let border = cx.theme().border;
-        let list_key = format!(
-            "{}:{}:{}",
-            self.filter.key(),
-            query.trim().to_lowercase(),
-            self.refresh_count
-        );
-        let list_element = if catalog_rows.is_empty() {
-            animated_fade(
-                transition_id("agents-catalog-empty", &list_key, 0),
-                motion_enabled,
-                div()
-                    .w_full()
-                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                    .text_color(muted)
-                    .child("没有匹配的内置 Agent 预设。调整搜索词或筛选条件。"),
-            )
-        } else {
-            // 全部 55 条预设放进同一张 Kettu 分组卡片（仅 2 层阴影而非 110 层，
-            // 且不再叠加 animated_enter_flow 的逐帧 pt() 重排）。
-            v_flex()
-                .w_full()
-                .rounded(SETTINGS_GROUP_RADIUS)
-                .border_1()
-                .border_color(border.alpha(if is_dark { 0.52 } else { 0.60 }))
-                .bg(settings_card_bg(cx))
-                .shadow(settings_card_shadow(is_dark))
-                .children(catalog_rows)
-                .into_any_element()
-        };
-
-        // 「其他 Agent」只显示不在内置预设里的探测结果（例如自定义 / 外部预设），
-        // 避免与 55 条内置预设重复；内置预设的安装按钮与启用开关已并入对应行。
+        // 「其他 Agent」只显示不在内置预设里的探测结果。
         let catalog_ids: Vec<String> = self.catalog.iter().map(|entry| entry.id.clone()).collect();
         let other_agents: Vec<AgentSummary> = agents
             .iter()
             .filter(|agent| !catalog_ids.contains(&agent.id))
             .cloned()
             .collect();
-        let mut other_rows: Vec<AnyElement> = Vec::new();
-        for agent in &other_agents {
-            other_rows.push(self.render_agent_row(agent, &settings, cx));
-        }
-
-        let default_menu = self.render_default_menu(&settings, cx);
-
-        let mut custom_cards: Vec<AnyElement> = Vec::new();
-        for agent in &settings.custom {
-            custom_cards.push(self.render_custom_card(agent, cx));
-        }
-        if custom_cards.is_empty() {
-            custom_cards.push(
-                div()
-                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                    .text_color(muted)
-                    .child("没有自定义 Agent。")
-                    .into_any_element(),
-            );
-        }
-
-        let add_button = {
-            let page = cx.entity().downgrade();
-            Button::new("agents-add")
-                .label("添加")
-                .primary()
-                .small()
-                .on_click(move |_, window, cx| {
-                    let _ = page.update(cx, |page, cx| page.add_custom(window, cx));
-                })
-        };
-
-        let mut page = v_flex()
-            .id("agents-page")
-            .w_full()
-            .gap(SETTINGS_PAGE_GAP)
-            .child(settings_group(
-                "Agent",
-                Some("默认选择与启用开关；ACP 探测对所有已安装 Agent 生效"),
-                vec![
-                    setting_row(
-                        "默认 Agent",
-                        "自动选择会优先用上次使用的 Agent，其次用第一个可用项",
-                        default_menu,
-                        cx,
-                    ),
-                    setting_row(
-                        "本机 Agent",
-                        "关闭开关后不能在会话里选用；探测与状态始终展示",
-                        div()
-                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                            .text_color(muted)
-                            .child(format!("{} 项", agents.len()))
-                            .into_any_element(),
-                        cx,
-                    ),
-                ],
-                cx,
-            ))
-            .child(settings_group(
-                "内置预设",
-                Some("来自 agents-acp 内置注册表的 55 个 Agent；按本机 PATH 实时检测，可搜索、筛选与展开启动详情"),
-                vec![toolbar, list_element],
-                cx,
-            ));
-        if !other_rows.is_empty() {
+        if !other_agents.is_empty() {
+            let other_rows: Vec<AnyElement> = other_agents
+                .iter()
+                .map(|agent| self.render_agent_row(agent, &settings, cx))
+                .collect();
             page = page.child(settings_group(
                 "其他 Agent",
                 Some("不在内置预设中的探测结果（自定义或外部预设）"),
@@ -1477,54 +1647,131 @@ impl Render for AgentsPage {
                 cx,
             ));
         }
-        let page = page
-            .child(settings_group(
-                "自定义 Agent",
-                Some("按「id | 显示名 | 命令 参数…」添加；命令在会话工作区里执行"),
-                vec![
-                    h_flex()
-                        .w_full()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.custom_input).small().cleanable(true)),
-                        )
-                        .child(add_button)
-                        .into_any_element(),
-                    match &self.error {
-                        Some(error) => hint_line(error.clone(), error_color),
-                        None => hint_line("示例：my-agent | 我的 Agent | my-agent --acp", muted),
-                    },
-                ],
+
+        // 底部安静入口：默认 Agent + 重新检测 + 展开全部内置预设（55）
+        let toggle_all_page = cx.entity().downgrade();
+        let show_all = self.show_all_presets;
+        let footer_controls = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("agents-toggle-all")
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(8.))
+                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(border.alpha(0.35)))
+                            .on_click(move |_, _, cx| {
+                                let _ = toggle_all_page.update(cx, |page, cx| {
+                                    page.show_all_presets = !page.show_all_presets;
+                                    cx.notify();
+                                });
+                            })
+                            .child(if show_all {
+                                format!("收起全部内置预设（{}）", counts.total)
+                            } else {
+                                format!(
+                                    "查看全部内置预设（{} · 未找到 {}）",
+                                    counts.total, counts.missing
+                                )
+                            }),
+                    )
+                    .child(refresh_button),
+            )
+            .child(default_menu);
+
+        page = page.child(footer_controls);
+
+        if show_all {
+            let filtered = filter_catalog(&self.catalog, &query, self.filter);
+            let filter_options = CatalogFilter::ALL
+                .iter()
+                .map(|filter| SharedString::from(filter_chip_label(*filter, counts)))
+                .collect();
+            let page_f = cx.entity().downgrade();
+            let filter_tabs = settings_segmented(
+                "agents-catalog-filter",
+                filter_options,
+                self.filter.index(),
+                move |index, _, cx| {
+                    if let Some(filter) = CatalogFilter::ALL.get(index).copied() {
+                        let _ = page_f.update(cx, |this, cx| this.set_filter(filter, cx));
+                    }
+                },
                 cx,
-            ))
-            .child(settings_group("已添加", None, custom_cards, cx));
-        // 布局测试用：仅在 test 构建记录边界（与工作台探针同一做法）。
+            );
+            let catalog_len = filtered.len();
+            let all_rows: Vec<AnyElement> = filtered
+                .iter()
+                .enumerate()
+                .map(|(idx, entry)| {
+                    let summary = agents.iter().find(|agent| agent.id == entry.id);
+                    self.render_compact_preset_row(
+                        entry,
+                        summary,
+                        &settings,
+                        idx + 1 == catalog_len,
+                        cx,
+                    )
+                })
+                .collect();
+            let all_card = if all_rows.is_empty() {
+                div()
+                    .w_full()
+                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                    .text_color(muted)
+                    .child("没有匹配的内置 Agent 预设。")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w_full()
+                    .rounded(SETTINGS_GROUP_RADIUS)
+                    .border_1()
+                    .border_color(border.alpha(if is_dark { 0.52 } else { 0.60 }))
+                    .bg(settings_card_bg(cx))
+                    .shadow(settings_card_shadow(is_dark))
+                    .overflow_hidden()
+                    .children(all_rows)
+                    .into_any_element()
+            };
+            page = page.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.search)
+                                        .small()
+                                        .cleanable(true)
+                                        .prefix(Icon::new(IconName::Search).size_4()),
+                                ),
+                            )
+                            .child(filter_tabs),
+                    )
+                    .child(all_card),
+            );
+        }
+
         #[cfg(test)]
         let page = page.debug_selector(|| "agents-page".to_string());
         page
     }
 }
 
-/// 行内展示的解析结果：就绪显示真实路径（npx/uvx 附带启动器说明），缺失显示原因。
-fn preset_program_line(entry: &PresetCatalogEntry) -> String {
-    match entry.resolved_path() {
-        Some(path) => {
-            let detail = entry.readiness.detail.as_str();
-            if detail == path || detail.is_empty() {
-                format!("程序：{path}")
-            } else {
-                format!("程序：{path}（{detail}）")
-            }
-        }
-        None => format!("缺失：{}", entry.readiness.detail),
-    }
-}
-
-/// 版本展示文案（受管适配器 / 适配器 / 启动器 / 普通版本）。
 fn version_label(agent: &AgentSummary) -> Option<String> {
     let adapter = agent
         .distribution

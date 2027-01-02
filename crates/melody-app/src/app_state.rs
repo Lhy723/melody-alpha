@@ -678,6 +678,26 @@ impl AppState {
         cx.notify();
     }
 
+    /// 系统级偏好快照（开机自启、防休眠、全局热键与 Computer Use 预备开关）。
+    pub fn system_settings(&self) -> melody_core::SystemSettings {
+        self.config.system.clone()
+    }
+
+    /// 更新系统级偏好并防抖写盘。
+    pub fn set_system_settings(
+        &mut self,
+        mut system: melody_core::SystemSettings,
+        cx: &mut Context<Self>,
+    ) {
+        system.sanitize();
+        if self.config.system == system {
+            return;
+        }
+        self.config.system = system;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     /// 安排一次防抖写盘：新一轮操作会取消上一轮尚未触发的任务。
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.save_generation = self.save_generation.wrapping_add(1);

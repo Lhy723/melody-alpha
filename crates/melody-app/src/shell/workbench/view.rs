@@ -35,9 +35,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::config::{McpServerSettings, McpServerTransport};
 use melody_core::{
-    AgentSettings, NotificationRequest, WorkbenchSettings, CHAT_WIDTH_DEFAULT,
-    WORKBENCH_CONTEXT_WIDTH_MAX, WORKBENCH_CONTEXT_WIDTH_MIN, WORKBENCH_TERMINAL_HEIGHT_MAX,
-    WORKBENCH_TERMINAL_HEIGHT_MIN,
+    AgentSettings, NotificationRequest, RunningSendMode, SendKey, WorkbenchSettings,
+    CHAT_WIDTH_DEFAULT, WORKBENCH_CONTEXT_WIDTH_MAX, WORKBENCH_CONTEXT_WIDTH_MIN,
+    WORKBENCH_TERMINAL_HEIGHT_MAX, WORKBENCH_TERMINAL_HEIGHT_MIN,
 };
 use melody_engine::types::{McpServerConfig, McpTransport, QuestionAction};
 use melody_engine::{
@@ -60,6 +60,9 @@ use super::find::{self, FindDirection, FindField, FindOverlay, FindResults};
 use super::handoff::{self, ForkPoint, HandoffLine};
 use super::home::{HomeState, OptionChip};
 use super::import::ImportState;
+use super::light_model;
+use super::link_preview;
+use super::markdown_blocks::{self, MarkdownSegment, ReplyCardSpec};
 use super::store::{
     workbench_db_path, ArchivedSession, StoredQueuedPrompt, WorkbenchStore, WorkspaceNode,
 };
@@ -388,8 +391,10 @@ pub(crate) struct WorkbenchView {
     pub(super) composer: Entity<TextareaState>,
     /// Composer 是否聚焦（聚焦时描边提亮）。
     pub(super) composer_focused: bool,
+    composer_submit_on_enter: bool,
     /// `Enter` 在事件回调里拿不到窗口，先排队到下一次渲染再发送。
     pub(super) pending_send: bool,
+    pending_restore_prompt: Option<String>,
     /// MCP 桥：Composer 工具胶囊与工具卡反查共用。
     pub(super) mcp_bridge: Option<Arc<McpBridge>>,
     /// 右侧 Harness 管理面板是否展开。
@@ -606,6 +611,22 @@ pub(crate) struct WorkbenchView {
     send_button_hovered: bool,
     /// 项目行悬停卡状态（由壳层根覆盖层渲染）。
     pub(crate) workspace_hover: Entity<WorkspaceHoverCard>,
+    /// 长代码块（>20 行）的逐块展开/折叠覆写（key = (session, block, hash)）。
+    expanded_long_codes: HashSet<(String, usize, u64)>,
+    /// 公开网页链接预览缓存（`None` 表示已尝试抓取但失败/被安全策略拦截）。
+    link_previews: HashMap<String, Option<link_preview::LinkPreview>>,
+    /// 正在后台抓取的网页链接集合（避免重复请求）。
+    link_preview_inflight: HashSet<String>,
+    /// 回合结束后由轻量模型生成的「下一条消息建议」（按会话 id 缓存）。
+    prompt_suggestion: HashMap<String, String>,
+    /// 正在请求「下一条消息建议」的会话集合。
+    prompt_suggestion_inflight: HashSet<String>,
+    /// 思考过程自动译文缓存（key = (session, block)）。
+    thinking_translations: HashMap<(String, usize), String>,
+    /// 正在翻译思考过程的 `(session, block)` 集合。
+    thinking_translation_inflight: HashSet<(String, usize)>,
+    /// 由壳层 `vendor_quotas` 同步的全部配额摘要（按当前会话 Agent/模型匹配后显示）。
+    vendor_quota_summaries: Vec<light_model::QuotaChipSummary>,
 }
 
 /// 提问输入框的键：会话 + 请求 id + 题号。
@@ -859,19 +880,29 @@ pub(super) enum MentionCandidate {
 }
 
 impl WorkbenchView {
-    /// 首页草稿与对话区共用一套输入、@、斜杠、Enter 发送逻辑。
+    /// 首页草稿与对话区共用一套输入、@、斜杠、Enter / ⌘Enter 发送逻辑。
     pub(super) fn on_composer_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
         match event {
-            InputEvent::PressEnter { shift: false, .. } => {
+            InputEvent::PressEnter { secondary, shift } => {
                 // `@` / `/` 浮层打开时 Enter 先选中候选项，不发送。
-                if self.slash_open {
+                if !*shift && !*secondary && self.slash_open {
                     self.pending_slash_accept = true;
-                } else if self.mention_open {
-                    self.pending_mention_accept = true;
-                } else {
-                    self.pending_send = true;
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
+                if !*shift && !*secondary && self.mention_open {
+                    self.pending_mention_accept = true;
+                    cx.notify();
+                    return;
+                }
+                let should_send = match self.app_state.read(cx).chat_settings().send_key {
+                    SendKey::Enter => !*shift,
+                    SendKey::ModEnter => *secondary,
+                };
+                if should_send {
+                    self.pending_send = true;
+                    cx.notify();
+                }
             }
             InputEvent::Change => {
                 self.refresh_mention_state(cx);
@@ -886,7 +917,6 @@ impl WorkbenchView {
                 self.composer_focused = false;
                 cx.notify();
             }
-            _ => {}
         }
     }
 
@@ -1440,15 +1470,21 @@ impl WorkbenchView {
                 this.commit_rename(cx);
             }
         });
+        let submit_on_enter = app_state.read(cx).chat_settings().send_key == SendKey::Enter;
+        let composer_placeholder = if submit_on_enter {
+            "给 Agent 一条指令，Enter 发送，Shift+Enter 换行"
+        } else {
+            "给 Agent 一条指令，⌘Enter 发送，Enter 换行"
+        };
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("给 Agent 一条指令，Enter 发送，Shift+Enter 换行")
-                .submit_on_enter(true)
+                .placeholder(composer_placeholder)
+                .submit_on_enter(submit_on_enter)
         });
         let home_composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("描述一个任务...")
-                .submit_on_enter(true)
+                .submit_on_enter(submit_on_enter)
         });
         let composer_subscription = cx.subscribe(&composer, |this, _, event: &InputEvent, cx| {
             this.on_composer_event(event, cx);
@@ -1612,7 +1648,9 @@ impl WorkbenchView {
             delegations_loaded: HashSet::new(),
             composer,
             composer_focused: false,
+            composer_submit_on_enter: submit_on_enter,
             pending_send: false,
+            pending_restore_prompt: None,
             mcp_bridge,
             harness_open: settings.harness_panel_open,
             import_open: false,
@@ -1750,6 +1788,14 @@ impl WorkbenchView {
             ),
             send_click_suppressed: false,
             send_button_hovered: false,
+            expanded_long_codes: HashSet::new(),
+            link_previews: HashMap::new(),
+            link_preview_inflight: HashSet::new(),
+            prompt_suggestion: HashMap::new(),
+            prompt_suggestion_inflight: HashSet::new(),
+            thinking_translations: HashMap::new(),
+            thinking_translation_inflight: HashSet::new(),
+            vendor_quota_summaries: Vec::new(),
         };
         view.adopt_startup_workspaces();
         if let Some(store) = view.store.as_ref() {
@@ -2331,6 +2377,15 @@ impl WorkbenchView {
         self.link_confirm = None;
         self.active_workspace = Some(workspace_id.to_string());
         self.active_session = Some(session_id.to_string());
+        if self
+            .app_state
+            .read(cx)
+            .config_snapshot()
+            .sidebar_nav
+            .sidebar_auto_follow
+        {
+            self.collapsed.remove(workspace_id);
+        }
         self.draft_session = None;
         self.persist(cx);
         self.notify_activate(cx);
@@ -2493,6 +2548,9 @@ impl WorkbenchView {
         let chat = self.chats.entry(session.id).or_default();
         chat.loaded = true;
         chat.blocks.clear();
+        if self.app_state.read(cx).chat_settings().new_session_board {
+            self.open_context_tab(ContextTab::Board, cx);
+        }
         self.persist(cx);
         self.notify_activate(cx);
         cx.notify();
@@ -3518,12 +3576,18 @@ impl WorkbenchView {
                     let child = self.delegation_by_child.get(&session_id).cloned();
                     self.statuses
                         .insert(session_id.clone(), SessionStatus::WaitingApproval);
-                    let chat = self.chats.entry(session_id).or_default();
+                    let chat = self.chats.entry(session_id.clone()).or_default();
                     chat.status = SessionStatus::WaitingApproval;
                     chat.permission(permission);
                     if let Some(delegation_id) = child {
                         self.set_delegation_message(&delegation_id, "等待审批");
                     }
+                    self.notify_session_event(
+                        &session_id,
+                        "等待权限审批".to_string(),
+                        |s| s.notify_on_permission,
+                        cx,
+                    );
                     reload = true;
                 }
                 EngineEvent::PermissionResolved {
@@ -3545,7 +3609,7 @@ impl WorkbenchView {
                     let child = self.delegation_by_child.get(&session_id).cloned();
                     self.statuses
                         .insert(session_id.clone(), SessionStatus::WaitingApproval);
-                    let chat = self.chats.entry(session_id).or_default();
+                    let chat = self.chats.entry(session_id.clone()).or_default();
                     chat.status = SessionStatus::WaitingApproval;
                     chat.question(QuestionCard {
                         request_id,
@@ -3556,6 +3620,12 @@ impl WorkbenchView {
                     if let Some(delegation_id) = child {
                         self.set_delegation_message(&delegation_id, "等待回答");
                     }
+                    self.notify_session_event(
+                        &session_id,
+                        "等待回答提问".to_string(),
+                        |s| s.notify_on_question,
+                        cx,
+                    );
                     self.question_focus_pending = true;
                     reload = true;
                 }
@@ -3588,7 +3658,12 @@ impl WorkbenchView {
                     }
                     self.notify_turn_finished(&session_id, duration_ms, cx);
                     self.on_workflow_turn_finished(&session_id, &stop_reason, cx);
+                    self.maybe_spawn_turn_light_tasks(&session_id, cx);
                     if let Some(delegation_id) = child {
+                        let parent_sid = self
+                            .delegations
+                            .get(&delegation_id)
+                            .and_then(|c| c.delegation.parent_session_id.clone());
                         let summary = self
                             .chats
                             .get(&session_id)
@@ -3600,6 +3675,14 @@ impl WorkbenchView {
                             summary.as_deref(),
                             None,
                         );
+                        if let Some(parent_sid) = parent_sid {
+                            self.notify_session_event(
+                                &parent_sid,
+                                "子会话已完成".to_string(),
+                                |s| s.notify_on_sub_sessions,
+                                cx,
+                            );
+                        }
                     }
                 }
                 EngineEvent::History {
@@ -3729,6 +3812,12 @@ impl WorkbenchView {
                         if let Some(chat) = self.chats.get_mut(&session_id) {
                             chat.notice(message.clone());
                         }
+                        self.notify_session_event(
+                            &session_id,
+                            format!("会话出错：{message}"),
+                            |s| s.notify_on_error,
+                            cx,
+                        );
                         // 失败回合 / 流关闭：队列暂停，不往坏掉的会话里自动灌消息。
                         if self
                             .queued
@@ -3739,6 +3828,10 @@ impl WorkbenchView {
                             self.persist_queued(&session_id);
                         }
                         if let Some(delegation_id) = child {
+                            let parent_sid = self
+                                .delegations
+                                .get(&delegation_id)
+                                .and_then(|c| c.delegation.parent_session_id.clone());
                             self.finish_delegation(
                                 &delegation_id,
                                 "failed",
@@ -3746,6 +3839,14 @@ impl WorkbenchView {
                                 None,
                                 Some(message.as_str()),
                             );
+                            if let Some(parent_sid) = parent_sid {
+                                self.notify_session_event(
+                                    &parent_sid,
+                                    format!("子会话失败：{message}"),
+                                    |s| s.notify_on_sub_sessions,
+                                    cx,
+                                );
+                            }
                         }
                     }
                 }
@@ -4443,25 +4544,29 @@ impl WorkbenchView {
         else {
             return;
         };
+        // 运行中按 Enter 不再丢弃：按「设置 → 对话 → 运行中发送方式」排队或插话。
+        // 工作流运行期间同样入队，避免用户消息插进步骤之间。
+        let workflow_active = self
+            .workflow_run
+            .as_ref()
+            .is_some_and(|runner| runner.owns_session(&session.id) && runner.is_active());
+        let running = workflow_active
+            || matches!(
+                self.statuses.get(&session.id),
+                Some(SessionStatus::Running | SessionStatus::WaitingApproval)
+            );
+        if running && self.app_state.read(cx).chat_settings().running_send == RunningSendMode::Steer
+        {
+            self.send_prompt_now(window, cx);
+            return;
+        }
         // 引用芯片随本条消息一起发送：作为带来源的 Markdown 引用块拼进提示词。
         let pending_quote = take_quote_for_session(&mut self.composer_quote, &session.id);
         let text = match &pending_quote {
             Some(chip) => chip.prompt_text(&raw_text),
             None => raw_text,
         };
-        // 运行中按 Enter 不再丢弃：与 Kettu 一样入队（排队卡片扇出，本轮结束后
-        // 自动发送），附件芯片跟着这条消息一起排队，不会被下一条消息串走。
-        // 工作流运行期间同样入队，避免用户消息插进步骤之间。
-        let workflow_active = self
-            .workflow_run
-            .as_ref()
-            .is_some_and(|runner| runner.owns_session(&session.id) && runner.is_active());
-        if workflow_active
-            || matches!(
-                self.statuses.get(&session.id),
-                Some(SessionStatus::Running | SessionStatus::WaitingApproval)
-            )
-        {
+        if running {
             let id = self.next_queue_id();
             let files = std::mem::take(&mut self.attached_files);
             let images = std::mem::take(&mut self.attached_images);
@@ -5662,6 +5767,8 @@ impl WorkbenchView {
             }
         };
         self.send_engine(command);
+        self.prompt_suggestion.remove(&session.id);
+        self.maybe_auto_title_session(session, &text, cx);
         let chat = self.chats.entry(session.id.clone()).or_default();
         chat.push_user(text);
         chat.error = None;
@@ -6015,9 +6122,26 @@ impl WorkbenchView {
             self.queued_paused.insert(session_id.clone());
             self.persist_queued(&session_id);
         }
-        self.send_engine(EngineCmd::CancelTurn { session_id });
+        self.send_engine(EngineCmd::CancelTurn {
+            session_id: session_id.clone(),
+        });
         for target in sibling_cancels {
             self.send_engine(EngineCmd::CancelTurn { session_id: target });
+        }
+        if self
+            .app_state
+            .read(cx)
+            .chat_settings()
+            .restore_prompt_on_cancel
+        {
+            if let Some(last_prompt) = self.chats.get(&session_id).and_then(|chat| {
+                chat.blocks.iter().rev().find_map(|block| match block {
+                    Block::User { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+            }) {
+                self.pending_restore_prompt = Some(last_prompt);
+            }
         }
         cx.notify();
     }
@@ -6091,6 +6215,8 @@ impl WorkbenchView {
             return;
         };
         let mut clear_input = None;
+        let mut advance_after_single = false;
+        let guided = self.app_state.read(cx).chat_settings().guided_questions;
         if let Some(chat) = self.chats.get_mut(&session_id) {
             if let Some(deck) = chat.question_deck_mut() {
                 deck.select(option);
@@ -6100,12 +6226,24 @@ impl WorkbenchView {
                 if single_other {
                     clear_input =
                         Some((session_id.clone(), deck.card.request_id.clone(), deck.step));
+                } else if guided && question.is_some_and(|q| !q.multi_select) {
+                    advance_after_single = true;
                 }
             }
         }
         if let Some(key) = clear_input {
             if let Some(input) = self.question_inputs.get(&key) {
                 input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            }
+        }
+        if advance_after_single {
+            let reduce_motion = self.app_state.read(cx).reduce_motion();
+            if let Some(deck) = self
+                .chats
+                .get_mut(&session_id)
+                .and_then(|chat| chat.question_deck_mut())
+            {
+                let _ = deck.next(Instant::now(), reduce_motion);
             }
         }
         cx.notify();
@@ -6807,13 +6945,23 @@ impl WorkbenchView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 注意：不能在此调用 `cx.stop_propagation()`，否则同元素 `.on_drag(...)`
+        // 注册的 Bubble 阶段 `MouseDownEvent` 监听器收不到事件，拖拽无法启动。
         self.context_panel_drag_origin =
             Some((event.position.x.as_f32(), self.context_panel_width(cx)));
     }
 
     fn apply_panel_drag(&mut self, event: &DragMoveEvent<WorkbenchDrag>, cx: &mut Context<Self>) {
-        let Some((start_x, start_width)) = self.context_panel_drag_origin else {
-            return;
+        let (start_x, start_width) = match self.context_panel_drag_origin {
+            Some(origin) => origin,
+            None => {
+                let origin = (
+                    event.event.position.x.as_f32(),
+                    self.context_panel_width(cx),
+                );
+                self.context_panel_drag_origin = Some(origin);
+                origin
+            }
         };
         let width = (start_width - (event.event.position.x.as_f32() - start_x))
             .clamp(WORKBENCH_CONTEXT_WIDTH_MIN, WORKBENCH_CONTEXT_WIDTH_MAX);
@@ -6821,6 +6969,17 @@ impl WorkbenchView {
             return;
         }
         self.set_composer_pref(cx, |settings| settings.context_panel_width = width);
+    }
+
+    fn end_workbench_drag(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.terminal_drag_origin = None;
+        self.context_panel_drag_origin = None;
+        self.side_chat_ui.drag_origin = None;
     }
 
     fn render_workspace_row(
@@ -7357,6 +7516,12 @@ impl WorkbenchView {
                 move || format!("wb-session-pin-{pin_selector_id}"),
             ));
         }
+        let show_activity_time = self
+            .app_state
+            .read(cx)
+            .config_snapshot()
+            .sidebar_nav
+            .sidebar_activity_time;
         row = row.child(body);
         if let Some(dot_color) = status_dot {
             if !tools_visible {
@@ -7366,6 +7531,21 @@ impl WorkbenchView {
                         .size(px(6.))
                         .rounded(px(999.))
                         .bg(dot_color),
+                );
+            }
+        } else if show_activity_time && !tools_visible && !renaming && session.updated_at > 0 {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if let Some(label) = compact_relative_time(session.updated_at, now_ms) {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(muted.alpha(0.75))
+                        .child(label),
                 );
             }
         }
@@ -9507,11 +9687,40 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // 把「设置 → 对话 → 发送快捷键」实时同步给两个输入框（无变更时跳过）。
+        let submit_on_enter = self.app_state.read(cx).chat_settings().send_key == SendKey::Enter;
+        let expected_placeholder = if submit_on_enter {
+            "给 Agent 一条指令，Enter 发送，Shift+Enter 换行"
+        } else {
+            "给 Agent 一条指令，⌘Enter 发送，Enter 换行"
+        };
+        let composer = self.composer.clone();
+        let home_composer = self.home_composer.clone();
+        if self.composer_submit_on_enter != submit_on_enter {
+            self.composer_submit_on_enter = submit_on_enter;
+            cx.defer_in(window, move |_this, window, cx| {
+                composer.update(cx, |state, cx| {
+                    state.set_submit_on_enter(submit_on_enter, cx);
+                    state.set_placeholder(expected_placeholder, window, cx);
+                });
+                home_composer.update(cx, |state, cx| {
+                    state.set_submit_on_enter(submit_on_enter, cx);
+                });
+            });
+        }
         // `Enter` 的发送事件在输入框回调里拿不到窗口：这里补一次。
         // 放到渲染之后再发，避免在渲染中改另一个实体（输入框）的值。
         if self.pending_send {
             self.pending_send = false;
             cx.defer_in(window, |this, window, cx| this.send_prompt(window, cx));
+        }
+        if let Some(text) = self.pending_restore_prompt.take() {
+            let composer = self.composer_state(cx);
+            if composer.read(cx).value().trim().is_empty() {
+                cx.defer_in(window, move |_this, window, cx| {
+                    composer.update(cx, |state, cx| state.set_value(text, window, cx));
+                });
+            }
         }
         let Some(node) = self.active_node() else {
             let weak = weak.clone();
@@ -9767,17 +9976,21 @@ impl WorkbenchView {
         let settings = self.app_state.read(cx).chat_settings();
         ChatDefaults {
             thinking_expanded: settings.thinking_expanded,
-            tool_expanded: settings.tool_expanded,
+            tool_expand: settings.effective_tool_expand(),
+            auto_collapse_after_turn: settings.auto_collapse_after_turn,
         }
     }
 
-    /// 回合结束且窗口不在前台时发一条系统通知。
-    ///
-    /// 只负责「通知设置」里已有的开关：前台不打扰、总开关、完成提示、静默。
-    /// 会话标题取不到（例如已删除的工作区）时静默跳过，不补占位文案。
-    fn notify_turn_finished(&self, session_id: &str, duration_ms: u64, cx: &mut Context<Self>) {
+    /// 窗口不在前台时发送一条会话级系统通知（复用总开关、事件开关与静默）。
+    fn notify_session_event(
+        &self,
+        session_id: &str,
+        body: String,
+        event_enabled: impl FnOnce(&melody_core::NotificationSettings) -> bool,
+        cx: &mut Context<Self>,
+    ) {
         let settings = self.app_state.read(cx).notification_settings();
-        if !should_notify_turn_finished(&settings, self.window_active) {
+        if !settings.enabled || !event_enabled(&settings) || self.window_active {
             return;
         }
         let controller = match cx.try_global::<AppServices>() {
@@ -9794,14 +10007,9 @@ impl WorkbenchView {
         }) else {
             return;
         };
-        let request = NotificationRequest::new(
-            title,
-            format!("回合已完成 · {:.1}s", duration_ms as f64 / 1000.0),
-        )
-        .with_subtitle(workspace)
-        .with_silent(settings.silent);
-        // 「点击通知唤起主窗口」：平台点击回调在后台线程，只投递信号，
-        // 唤起窗口回到渲染线程做（与插件通知同一套降级思路）。
+        let request = NotificationRequest::new(title, body)
+            .with_subtitle(workspace)
+            .with_silent(settings.silent);
         let on_click = settings.activate_on_click.then(|| {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             cx.spawn(async move |_, cx| {
@@ -9827,6 +10035,20 @@ impl WorkbenchView {
         controller.update(cx, |controller, cx| {
             controller.send_with_click(settings, request, false, on_click, cx);
         });
+    }
+
+    /// 回合结束且窗口不在前台时发一条系统通知。
+    fn notify_turn_finished(&self, session_id: &str, duration_ms: u64, cx: &mut Context<Self>) {
+        let settings = self.app_state.read(cx).notification_settings();
+        if !should_notify_turn_finished(&settings, self.window_active) {
+            return;
+        }
+        self.notify_session_event(
+            session_id,
+            format!("回合已完成 · {:.1}s", duration_ms as f64 / 1000.0),
+            |s| s.notify_on_complete,
+            cx,
+        );
     }
 
     /// 首页（Kettu 起始页）是否正在主区显示：空草稿会话才算。
@@ -9890,18 +10112,31 @@ impl WorkbenchView {
                 .into_any_element();
         }
         let accent = cx.theme().primary;
-        div()
-            .id("wb-context-handle")
-            .absolute()
-            .left_0()
-            .top_0()
-            .bottom_0()
-            .w(px(4.))
-            .cursor_col_resize()
-            .hover(|style| style.bg(accent.alpha(0.45)))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_panel_drag))
-            .on_drag(WorkbenchDrag::Panel, |drag, _, _, cx| cx.new(|_| *drag))
-            .into_any_element()
+        probe(
+            div()
+                .id("wb-context-handle")
+                .group("wb-docked-grip")
+                .absolute()
+                .left(px(-4.))
+                .top_0()
+                .bottom_0()
+                .w(px(9.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_panel_drag))
+                .on_drag(WorkbenchDrag::Panel, |drag, _, _, cx| cx.new(|_| *drag))
+                .child(
+                    div()
+                        .w(px(2.))
+                        .h_full()
+                        .bg(accent.alpha(0.0))
+                        .group_hover("wb-docked-grip", move |style| style.bg(accent.alpha(0.55))),
+                ),
+            "wb-context-handle",
+        )
+        .into_any_element()
     }
 
     /// 对话流：贴底滚动 + 用户消息 / 助手正文 / 工具卡 / 提示。
@@ -10029,6 +10264,9 @@ impl WorkbenchView {
         // 当前时刻的复制反馈快照：过期目标不进入快照，渲染只读这一份。
         let copy_phases = chat.copy_phases(now);
 
+        let chat_settings = self.app_state.read(cx).chat_settings();
+        let code_block_wrap = chat_settings.code_block_wrap;
+        let mut pending_preview_urls: Vec<String> = Vec::new();
         let mut rows: Vec<AnyElement> = Vec::with_capacity(chat.blocks.len());
         let mut any_disclosure_animating = false;
         for (index, block) in chat.blocks.iter().enumerate() {
@@ -10064,6 +10302,27 @@ impl WorkbenchView {
                 }
                 _ => (false, 0.0),
             };
+            if chat_settings.web_link_previews {
+                if let Block::Assistant(assistant) = block {
+                    if !assistant.streaming && !assistant.text.is_empty() {
+                        for url in link_preview::extract_public_urls(
+                            &assistant.text,
+                            link_preview::LINK_PREVIEW_MAX_PER_MESSAGE,
+                        ) {
+                            if !self.link_previews.contains_key(&url)
+                                && !self.link_preview_inflight.contains(&url)
+                                && !pending_preview_urls.contains(&url)
+                            {
+                                pending_preview_urls.push(url);
+                            }
+                        }
+                    }
+                }
+            }
+            let thinking_translation = self
+                .thinking_translations
+                .get(&(session_id.to_string(), index))
+                .map(String::as_str);
             rows.push(render_block(
                 weak,
                 session_id,
@@ -10079,16 +10338,43 @@ impl WorkbenchView {
                 find_overlay.as_ref(),
                 &copy_phases,
                 reduce_motion,
+                code_block_wrap,
+                &chat_settings,
+                &self.expanded_long_codes,
+                &self.link_previews,
+                thinking_translation,
                 &typography,
                 cx,
             ));
+        }
+        if !pending_preview_urls.is_empty() {
+            let weak_fetch = weak.clone();
+            let bg = cx.background_executor().clone();
+            for url in pending_preview_urls {
+                self.link_preview_inflight.insert(url.clone());
+                let weak_one = weak_fetch.clone();
+                let bg_one = bg.clone();
+                let url_bg = url.clone();
+                cx.spawn(async move |_this, cx| {
+                    let fetched = bg_one
+                        .spawn(async move { link_preview::fetch_link_preview(&url_bg) })
+                        .await;
+                    let _ = weak_one.update(cx, |view, cx| {
+                        view.link_preview_inflight.remove(&url);
+                        view.link_previews.insert(url, fetched);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
         if any_disclosure_animating {
             window.request_animation_frame();
         }
         let scroll = chat.scroll.clone();
         // 会话大纲：从已加载的对话块提炼用户提示与助手标题 / 关键块；没有条目时如实隐藏。
-        let outline = outline::build_outline(&chat.blocks);
+        let outline =
+            outline::build_outline_with_summaries(&chat.blocks, chat_settings.outline_summaries);
         let outline_visible = !outline.is_empty();
         let mut outline_layout_ready = !outline_visible;
         if outline_visible {
@@ -12257,7 +12543,8 @@ impl WorkbenchView {
         } else {
             session_choices.efforts.clone()
         };
-        let model_label = choice_label(&models, settings.composer_model.as_deref(), "默认模型");
+        let chat_settings = self.app_state.read(cx).chat_settings();
+        let raw_model_label = choice_label(&models, settings.composer_model.as_deref(), "默认模型");
         // 用户没显式选过时，显示 Agent 真正在用的那份，而不是一句「默认模式」：
         // 会话自报的当前值最可信，未建会话时用探测结果兜底。
         let current_mode = choice_current(
@@ -12274,6 +12561,57 @@ impl WorkbenchView {
                 .as_ref()
                 .and_then(|options| options.current_effort.as_deref()),
         );
+        let effort_label_opt = chat_settings
+            .model_line_show_effort
+            .then(|| current_effort.map(|id| choice_label(&efforts, Some(id), id)))
+            .flatten();
+        let source_agent_name = self
+            .agents
+            .iter()
+            .find(|agent| agent.id == selected)
+            .map(|agent| agent.name.as_str());
+        // 不在这里拼 effort：`render_model_menu` 会统一在触发器末尾追加 effort，避免出现两次 `Thinking: high`。
+        let model_label = light_model::format_model_line(
+            &raw_model_label,
+            None,
+            source_agent_name,
+            None,
+            &chat_settings,
+        );
+        let _ = effort_label_opt;
+        let last_usage = self.chats.get(session_id).and_then(|chat| {
+            chat.blocks.iter().rev().find_map(|block| match block {
+                Block::Assistant(a) => a.usage.as_ref(),
+                _ => None,
+            })
+        });
+        let indicator_context = chat_settings
+            .indicator_context
+            .then(|| last_usage.and_then(light_model::format_context_indicator))
+            .flatten();
+        let indicator_cache = chat_settings
+            .indicator_cache
+            .then(|| last_usage.and_then(light_model::format_cache_hit_indicator))
+            .flatten();
+        let indicator_quota = chat_settings
+            .indicator_quota
+            .then(|| {
+                light_model::match_quota_for_session(
+                    &self.vendor_quota_summaries,
+                    &selected,
+                    settings.composer_model.as_deref(),
+                    &raw_model_label,
+                )
+            })
+            .flatten();
+        let suggestion_chip_text = if chat_settings.prompt_suggestions
+            && !running
+            && self.composer_state(cx).read(cx).value().trim().is_empty()
+        {
+            self.prompt_suggestion.get(session_id).cloned()
+        } else {
+            None
+        };
         let mode_label = mode_choice_label(&modes, current_mode, "默认模式");
         let mode_alert = current_mode.is_some_and(is_full_access_look);
 
@@ -12505,7 +12843,9 @@ impl WorkbenchView {
                 let modifiers = event.keystroke.modifiers;
                 let shift_tab =
                     key == "tab" && modifiers.shift && modifiers.number_of_modifiers() == 1;
+                let plain_tab = key == "tab" && modifiers.number_of_modifiers() == 0;
                 if !shift_tab
+                    && !plain_tab
                     && (!matches!(key, "escape" | "up" | "down" | "enter")
                         || modifiers.number_of_modifiers() != 0)
                 {
@@ -12515,6 +12855,8 @@ impl WorkbenchView {
                     .update(cx, |view, cx| {
                         if shift_tab {
                             view.cycle_composer_mode(cx)
+                        } else if plain_tab {
+                            view.accept_active_prompt_suggestion(window, cx)
                         } else {
                             view.handle_composer_key(key, cx)
                         }
@@ -12590,6 +12932,52 @@ impl WorkbenchView {
                     .gap(px(6.))
                     .when_some(attachment_chips, |this, chips| this.child(chips))
                     .when_some(quote_chip, |this, chip| this.child(chip))
+                    .when_some(suggestion_chip_text, |this, text| {
+                        let weak_suggest = weak.clone();
+                        let sid = session_id.to_string();
+                        this.child(
+                            h_flex()
+                                .id("wb-composer-suggestion")
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(surface.alpha(0.55))
+                                .border_1()
+                                .border_color(border.alpha(0.6))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(hover))
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak_suggest.update(cx, |view, cx| {
+                                        view.fill_prompt_suggestion(&sid, window, cx);
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(CAPTION_FONT_SIZE))
+                                        .text_color(subtitle)
+                                        .child(format!("建议：{text}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(card_bg)
+                                        .border_1()
+                                        .border_color(border.alpha(0.7))
+                                        .text_size(px(11.))
+                                        .text_color(subtitle)
+                                        .child("Tab 填入"),
+                                ),
+                        )
+                    })
                     .child(input)
                     .child({
                         let effort_spec = (!efforts.is_empty()).then(|| ModelEffortSpec {
@@ -12628,6 +13016,17 @@ impl WorkbenchView {
                             window,
                             cx,
                         );
+                        let indicator_chip = |label: String, color: Hsla| {
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(surface.alpha(0.45))
+                                .text_size(px(11.))
+                                .text_color(color)
+                                .child(label)
+                        };
                         h_flex()
                             .w_full()
                             .gap_1()
@@ -12635,6 +13034,16 @@ impl WorkbenchView {
                             .child(attach)
                             .child(mode_menu)
                             .child(div().flex_1())
+                            .when_some(indicator_context, |this, text| {
+                                this.child(indicator_chip(text, subtitle))
+                            })
+                            .when_some(indicator_cache, |this, text| {
+                                this.child(indicator_chip(text, subtitle))
+                            })
+                            .when_some(indicator_quota, |this, (label, pct)| {
+                                let color = crate::shell::vendor_quota::limit_color(pct, is_dark);
+                                this.child(indicator_chip(format!("{label} {pct:.0}%"), color))
+                            })
                             .child(model_menu)
                             .child(probe(
                                 div()
@@ -13100,7 +13509,12 @@ impl WorkbenchView {
                 theme.radius_lg,
             )
         };
-        let effort_trigger_label = effort.as_ref().and_then(|spec| {
+        let show_effort = self
+            .app_state
+            .read(cx)
+            .chat_settings()
+            .model_line_show_effort;
+        let effort_trigger_label = effort.as_ref().filter(|_| show_effort).and_then(|spec| {
             let current = spec.current.as_deref()?;
             if current.eq_ignore_ascii_case("default") {
                 return None;
@@ -13880,6 +14294,24 @@ impl WorkbenchView {
     }
 }
 
+/// 会话行尾的紧凑相对时间（对齐 Kettu `5m` / `2h` / `3d`）。
+fn compact_relative_time(updated_at_ms: i64, now_ms: i64) -> Option<String> {
+    if updated_at_ms <= 0 || now_ms <= 0 {
+        return None;
+    }
+    let elapsed_secs = ((now_ms - updated_at_ms).max(0)) / 1000;
+    let label = if elapsed_secs < 60 {
+        "<1m".to_string()
+    } else if elapsed_secs < 3600 {
+        format!("{}m", elapsed_secs / 60)
+    } else if elapsed_secs < 86_400 {
+        format!("{}h", elapsed_secs / 3600)
+    } else {
+        format!("{}d", elapsed_secs / 86_400)
+    };
+    Some(label)
+}
+
 /// 回合结束是否该发系统通知：总开关、完成提示都开，且窗口不在前台。
 ///
 /// `silent` 只决定提示音，不参与是否发送，所以刻意不在这里。
@@ -13901,6 +14333,7 @@ fn assistant_markdown_style(
     palette: &TokenPalette,
     is_dark: bool,
     typography: &Typography,
+    code_block_wrap: bool,
 ) -> TextViewStyle {
     let body = typography.thread_prose_size;
     let heading = move |level: u8| match level {
@@ -13936,12 +14369,16 @@ fn assistant_markdown_style(
         )
         .with_heading(heading)
         // 对齐 Kettu `--code-block-header-height: 32px`，给右上角语言标签与复制图标留足呼吸空间。
-        .with_code_block(
-            StyleRefinement::default()
+        .with_code_block({
+            let mut style = StyleRefinement::default()
                 .pt(px(32.))
                 .text_size(px(typography.code_size))
-                .line_height(relative(typography.code_line_height)),
-        )
+                .line_height(relative(typography.code_line_height));
+            if code_block_wrap {
+                style = style.whitespace_normal();
+            }
+            style
+        })
         .with_table_cell(StyleRefinement::default().text_size(px(13.)))
         .with_table_head(
             StyleRefinement::default()
@@ -13970,6 +14407,11 @@ fn render_block(
     find: Option<&FindOverlay<'_>>,
     copy_phases: &HashMap<CopyTarget, CopyPhase>,
     reduce_motion: bool,
+    code_block_wrap: bool,
+    chat_settings: &melody_core::ChatSettings,
+    expanded_long_codes: &HashSet<(String, usize, u64)>,
+    link_previews: &HashMap<String, Option<link_preview::LinkPreview>>,
+    thinking_translation: Option<&str>,
     typography: &Typography,
     cx: &mut Context<WorkbenchView>,
 ) -> AnyElement {
@@ -14223,6 +14665,27 @@ fn render_block(
                                 .text_size(px(typography.small_size))
                                 .line_height(relative(typography.prose_line_height))
                                 .text_color(muted)
+                                .when_some(thinking_translation, |this, translated| {
+                                    this.child(
+                                        v_flex()
+                                            .gap(px(4.))
+                                            .pb(px(8.))
+                                            .mb(px(8.))
+                                            .border_b_1()
+                                            .border_color(theme.border.alpha(0.35))
+                                            .child(
+                                                div()
+                                                    .text_size(px(typography.caption_size))
+                                                    .text_color(theme.accent)
+                                                    .child("译文"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.foreground.alpha(0.9))
+                                                    .child(translated.to_string()),
+                                            ),
+                                    )
+                                })
                                 .child(assistant.thinking.clone()),
                         );
                     thinking = thinking.child(clip);
@@ -14261,111 +14724,193 @@ fn render_block(
                     .bg(theme.warning.alpha(tint));
             }
             if !assistant.text.is_empty() {
-                // 助手正文走 GPUI 的 TextView：Markdown 链接真实可点（经
-                // `on_link_click` 进确认框，绝不直接打开），正文与用户消息一样
-                // 参与窗口级文本选区，供「引用到输入框」读取真实选中文本。
-                let markdown_style =
-                    assistant_markdown_style(palette, theme.mode.is_dark(), typography);
-                let code_caption_size = typography.caption_size;
-                let code_mono = typography.code_font_family.clone();
-                let clicks = link_clicks.clone();
-                let session = session_id.to_string();
-                let weak_code = weak.clone();
-                let code_phases = copy_phases.clone();
-                let code_session = session_id.to_string();
-                let code_palette = *palette;
-                column = column.child(
-                    div()
-                        .w_full()
-                        .text_size(px(typography.thread_prose_size))
-                        .line_height(relative(typography.prose_line_height))
-                        .font_family(typography.prose_font_family.clone())
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!(
-                                    "wb-md-{}-{session_id}-{index}",
-                                    weak.entity_id().as_u64()
-                                )),
-                                assistant.text.clone(),
-                            )
-                            .w_full()
-                            .style(markdown_style)
-                            .selectable(true)
-                            .code_block_actions(move |code_block, _window, _cx| {
-                                let code = code_block.code();
-                                let key = code_block
-                                    .span
-                                    .map(|span| span.start as u64)
-                                    .unwrap_or_else(|| copy_action::stable_text_key(&code));
-                                let target = CopyTarget::CodeBlock { block: index, key };
-                                let phase =
-                                    code_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
-                                let weak_click = weak_code.clone();
-                                let session_click = code_session.clone();
-                                let code_click = code.clone();
-                                let button = copy_action::copy_button(
-                                    CopyButtonSpec {
-                                        id: SharedString::from(format!(
-                                            "wb-code-copy-{index}-{key}"
-                                        )),
-                                        idle_label: "复制代码",
-                                        phase,
-                                        show_text: true,
-                                        show_idle_text: false,
-                                        enabled: copy_action::has_copyable_text(&code),
-                                        compact: true,
-                                        icon_size: px(13.),
-                                        palette: &code_palette,
-                                        reduce_motion,
-                                    },
-                                    move |_window, cx| {
-                                        let _ = weak_click.update(cx, |view, cx| {
-                                            view.apply_copy_target(
-                                                &session_click,
-                                                target,
-                                                Some(code_click.clone()),
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                );
-                                let mut actions =
-                                    h_flex().items_center().gap(px(6.)).flex_shrink_0();
-                                if let Some(lang) =
-                                    code_block.lang().filter(|lang| !lang.is_empty())
-                                {
-                                    actions = actions.child(
-                                        div()
-                                            .font_family(code_mono.clone())
-                                            .text_size(px(code_caption_size))
-                                            .text_color(code_palette.muted)
-                                            .child(lang),
-                                    );
-                                }
-                                actions.child(probe_dynamic(button, move || {
-                                    format!("wb-code-copy-{index}")
-                                }))
-                            })
-                            .on_link_click(move |url, event, _, cx| {
-                                let primary = match event {
-                                    ClickEvent::Mouse(click) => {
-                                        click.up.button == MouseButton::Left
-                                    }
-                                    ClickEvent::Keyboard(_) => true,
-                                    ClickEvent::Touch(click) => !click.long_press,
-                                };
-                                if !primary {
-                                    return;
-                                }
-                                let url = url.to_string();
-                                let mut queue = clicks
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                queue.push((session.clone(), url));
-                                cx.refresh_windows();
-                            }),
-                        ),
+                let segments = markdown_blocks::split_markdown_segments(
+                    &assistant.text,
+                    chat_settings.reply_cards,
                 );
+                let is_dark = theme.mode.is_dark();
+                for (seg_idx, seg) in segments.into_iter().enumerate() {
+                    match seg {
+                        MarkdownSegment::Markdown(md_chunk) => {
+                            let markdown_style = assistant_markdown_style(
+                                palette,
+                                is_dark,
+                                typography,
+                                code_block_wrap,
+                            );
+                            let code_caption_size = typography.caption_size;
+                            let code_mono = typography.code_font_family.clone();
+                            let clicks = link_clicks.clone();
+                            let session = session_id.to_string();
+                            let weak_code = weak.clone();
+                            let code_phases = copy_phases.clone();
+                            let code_session = session_id.to_string();
+                            let code_palette = *palette;
+                            column = column.child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(typography.thread_prose_size))
+                                    .line_height(relative(typography.prose_line_height))
+                                    .font_family(typography.prose_font_family.clone())
+                                    .child(
+                                        TextView::markdown(
+                                            SharedString::from(format!(
+                                                "wb-md-{}-{session_id}-{index}-{seg_idx}",
+                                                weak.entity_id().as_u64()
+                                            )),
+                                            md_chunk,
+                                        )
+                                        .w_full()
+                                        .style(markdown_style)
+                                        .selectable(true)
+                                        .code_block_actions(move |code_block, _window, _cx| {
+                                            let code = code_block.code();
+                                            let key = code_block
+                                                .span
+                                                .map(|span| span.start as u64)
+                                                .unwrap_or_else(|| {
+                                                    copy_action::stable_text_key(&code)
+                                                });
+                                            let target =
+                                                CopyTarget::CodeBlock { block: index, key };
+                                            let phase = code_phases
+                                                .get(&target)
+                                                .copied()
+                                                .unwrap_or(CopyPhase::Idle);
+                                            let weak_click = weak_code.clone();
+                                            let session_click = code_session.clone();
+                                            let code_click = code.clone();
+                                            let button = copy_action::copy_button(
+                                                CopyButtonSpec {
+                                                    id: SharedString::from(format!(
+                                                        "wb-code-copy-{index}-{seg_idx}-{key}"
+                                                    )),
+                                                    idle_label: "复制代码",
+                                                    phase,
+                                                    show_text: true,
+                                                    show_idle_text: false,
+                                                    enabled: copy_action::has_copyable_text(&code),
+                                                    compact: true,
+                                                    icon_size: px(13.),
+                                                    palette: &code_palette,
+                                                    reduce_motion,
+                                                },
+                                                move |_window, cx| {
+                                                    let _ = weak_click.update(cx, |view, cx| {
+                                                        view.apply_copy_target(
+                                                            &session_click,
+                                                            target,
+                                                            Some(code_click.clone()),
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                            let mut actions =
+                                                h_flex().items_center().gap(px(6.)).flex_shrink_0();
+                                            if let Some(lang) =
+                                                code_block.lang().filter(|lang| !lang.is_empty())
+                                            {
+                                                actions = actions.child(
+                                                    div()
+                                                        .font_family(code_mono.clone())
+                                                        .text_size(px(code_caption_size))
+                                                        .text_color(code_palette.muted)
+                                                        .child(lang),
+                                                );
+                                            }
+                                            actions.child(probe_dynamic(button, move || {
+                                                format!("wb-code-copy-{index}")
+                                            }))
+                                        })
+                                        .on_link_click(
+                                            move |url, event, _, cx| {
+                                                let primary = match event {
+                                                    ClickEvent::Mouse(click) => {
+                                                        click.up.button == MouseButton::Left
+                                                    }
+                                                    ClickEvent::Keyboard(_) => true,
+                                                    ClickEvent::Touch(click) => !click.long_press,
+                                                };
+                                                if !primary {
+                                                    return;
+                                                }
+                                                let url = url.to_string();
+                                                let mut queue =
+                                                    clicks.lock().unwrap_or_else(|poisoned| {
+                                                        poisoned.into_inner()
+                                                    });
+                                                queue.push((session.clone(), url));
+                                                cx.refresh_windows();
+                                            },
+                                        ),
+                                    ),
+                            );
+                        }
+                        MarkdownSegment::LongCode {
+                            lang,
+                            code,
+                            line_count,
+                            key,
+                        } => {
+                            let override_key = (session_id.to_string(), index, key);
+                            let toggled = expanded_long_codes.contains(&override_key);
+                            let expanded = chat_settings.code_block_expand ^ toggled;
+                            let target = CopyTarget::CodeBlock { block: index, key };
+                            let phase =
+                                copy_phases.get(&target).copied().unwrap_or(CopyPhase::Idle);
+                            column = column.child(render_long_code_card(
+                                weak,
+                                session_id,
+                                index,
+                                seg_idx,
+                                key,
+                                lang.as_deref(),
+                                &code,
+                                line_count,
+                                expanded,
+                                code_block_wrap,
+                                phase,
+                                palette,
+                                reduce_motion,
+                                typography,
+                                theme,
+                            ));
+                        }
+                        MarkdownSegment::ReplyCard(spec) => {
+                            column =
+                                column.child(render_reply_card(spec, typography, theme, is_dark));
+                        }
+                    }
+                }
+                if chat_settings.web_link_previews && !assistant.streaming {
+                    let preview_cards: Vec<AnyElement> = link_preview::extract_public_urls(
+                        &assistant.text,
+                        link_preview::LINK_PREVIEW_MAX_PER_MESSAGE,
+                    )
+                    .into_iter()
+                    .filter_map(|url| {
+                        let preview = link_previews.get(&url)?.as_ref()?;
+                        Some(render_link_preview_card(
+                            preview,
+                            session_id,
+                            link_clicks,
+                            typography,
+                            theme,
+                            is_dark,
+                        ))
+                    })
+                    .collect();
+                    if !preview_cards.is_empty() {
+                        column = column.child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(6.))
+                                .pt(px(2.))
+                                .children(preview_cards),
+                        );
+                    }
+                }
             }
             let usage_text = assistant.usage.as_ref().map(|usage| {
                 let mut parts = vec![
@@ -16480,6 +17025,635 @@ impl WorkbenchView {
             _ => false,
         }
     }
+
+    /// 同步壳层 `vendor_quotas` 全部配额摘要，供底栏「模型配额」指示器按当前会话匹配。
+    pub(crate) fn set_vendor_quota_summaries(
+        &mut self,
+        summaries: Vec<light_model::QuotaChipSummary>,
+    ) {
+        self.vendor_quota_summaries = summaries;
+    }
+
+    /// 切换指定长代码块（>20 行）的展开/折叠覆写。
+    fn toggle_long_code(
+        &mut self,
+        session_id: String,
+        block: usize,
+        key: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let map_key = (session_id, block, key);
+        if !self.expanded_long_codes.remove(&map_key) {
+            self.expanded_long_codes.insert(map_key);
+        }
+        cx.notify();
+    }
+
+    /// 空输入框下按 `Tab` 填入下一条建议消息。
+    fn accept_active_prompt_suggestion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session_id) = self.active_session.clone() else {
+            return false;
+        };
+        if !self.app_state.read(cx).chat_settings().prompt_suggestions {
+            return false;
+        }
+        if !self.composer_state(cx).read(cx).value().trim().is_empty() {
+            return false;
+        }
+        self.fill_prompt_suggestion(&session_id, window, cx)
+    }
+
+    fn fill_prompt_suggestion(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(suggestion) = self.prompt_suggestion.remove(session_id) else {
+            return false;
+        };
+        let composer = self.composer_state(cx);
+        composer.update(cx, |input, cx| {
+            input.set_value(suggestion, window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    /// 首条消息发出时，若会话仍为默认占位标题且启用了自动命名，写入确定性标题。
+    fn maybe_auto_title_session(
+        &mut self,
+        session: &Session,
+        prompt: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.app_state.read(cx).chat_settings();
+        if !settings.session_titles || !light_model::is_placeholder_session_title(&session.title) {
+            return;
+        }
+        let now_days = export::now_ms().div_euclid(86_400_000);
+        let ymd = export::civil_from_days(now_days);
+        let Some(title) = light_model::derive_session_title(
+            prompt,
+            &settings.session_title_constraints,
+            settings.localize_upstream_titles,
+            (ymd.0 as i32, ymd.1, ymd.2),
+        ) else {
+            return;
+        };
+        if let Some(store) = self.store.as_ref() {
+            if let Ok(true) = store.rename_session(&session.id, &title) {
+                self.reload(cx);
+            }
+        }
+    }
+
+    /// 回合结束后按设置派发可选的轻量模型后台任务（建议下一条、思考翻译、上游标题本地化）。
+    fn maybe_spawn_turn_light_tasks(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let settings = self.app_state.read(cx).chat_settings();
+        // 1) 上游英文标题自动本地化（仅对英文标题且非空有效）。
+        if settings.localize_upstream_titles {
+            if let Some(session) = self.session_by_id(session_id).cloned() {
+                if light_model::looks_mostly_ascii_english(&session.title) {
+                    let localized = light_model::localize_english_title(&session.title);
+                    if localized != session.title {
+                        if let Some(store) = self.store.as_ref() {
+                            if let Ok(true) = store.rename_session(&session.id, &localized) {
+                                self.reload(cx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(cfg) =
+            light_model::LightModelConfig::from_env(&settings.thinking_translation_model)
+        else {
+            return;
+        };
+        let Some(chat) = self.chats.get(session_id) else {
+            return;
+        };
+        let last_user = chat
+            .blocks
+            .iter()
+            .rev()
+            .find_map(|block| match block {
+                Block::User { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let last_assistant = chat
+            .blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, block)| match block {
+                Block::Assistant(a) => Some((idx, a.text.clone(), a.thinking.clone())),
+                _ => None,
+            });
+        let Some((asst_idx, asst_text, asst_thinking)) = last_assistant else {
+            return;
+        };
+        let bg = cx.background_executor().clone();
+        if settings.prompt_suggestions && !self.prompt_suggestion_inflight.contains(session_id) {
+            self.prompt_suggestion_inflight
+                .insert(session_id.to_string());
+            let sid = session_id.to_string();
+            let cfg_s = cfg.clone();
+            let bg_s = bg.clone();
+            cx.spawn(async move |this, cx| {
+                let suggested = bg_s
+                    .spawn(async move {
+                        light_model::suggest_next_prompt(&cfg_s, &last_user, &asst_text)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.prompt_suggestion_inflight.remove(&sid);
+                    if let Some(text) = suggested {
+                        view.prompt_suggestion.insert(sid, text);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        let think_key = (session_id.to_string(), asst_idx);
+        if settings.auto_translate_thoughts
+            && !asst_thinking.trim().is_empty()
+            && !self.thinking_translations.contains_key(&think_key)
+            && !self.thinking_translation_inflight.contains(&think_key)
+        {
+            self.thinking_translation_inflight.insert(think_key.clone());
+            cx.spawn(async move |this, cx| {
+                let translated = bg
+                    .spawn(async move { light_model::translate_thinking(&cfg, &asst_thinking) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.thinking_translation_inflight.remove(&think_key);
+                    if let Some(text) = translated {
+                        view.thinking_translations.insert(think_key, text);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+/// 超过 20 行的围栏代码块可折叠卡片（默认预览前 8 行，支持展开全部 / 收起 / 复制）。
+#[allow(clippy::too_many_arguments)]
+fn render_long_code_card(
+    weak: &WeakEntity<WorkbenchView>,
+    session_id: &str,
+    block_index: usize,
+    seg_idx: usize,
+    key: u64,
+    lang: Option<&str>,
+    code: &str,
+    line_count: usize,
+    expanded: bool,
+    wrap: bool,
+    copy_phase: CopyPhase,
+    palette: &TokenPalette,
+    reduce_motion: bool,
+    typography: &Typography,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    let is_dark = theme.mode.is_dark();
+    let card_bg = if is_dark {
+        theme.muted.alpha(0.24)
+    } else {
+        theme.muted.alpha(0.42)
+    };
+    let weak_toggle = weak.clone();
+    let sid_toggle = session_id.to_string();
+    let weak_copy = weak.clone();
+    let sid_copy = session_id.to_string();
+    let code_copy = code.to_string();
+    let target = CopyTarget::CodeBlock {
+        block: block_index,
+        key,
+    };
+    let display = if expanded {
+        code.to_string()
+    } else {
+        markdown_blocks::preview_code_lines(code, markdown_blocks::LONG_CODE_PREVIEW_LINES)
+    };
+    let copy_btn = copy_action::copy_button(
+        CopyButtonSpec {
+            id: SharedString::from(format!("wb-long-copy-{block_index}-{seg_idx}-{key}")),
+            idle_label: "复制代码",
+            phase: copy_phase,
+            show_text: true,
+            show_idle_text: false,
+            enabled: copy_action::has_copyable_text(code),
+            compact: true,
+            icon_size: px(13.),
+            palette,
+            reduce_motion,
+        },
+        move |_window, cx| {
+            let _ = weak_copy.update(cx, |view, cx| {
+                view.apply_copy_target(
+                    &sid_copy,
+                    target,
+                    Some(SharedString::from(code_copy.clone())),
+                    cx,
+                );
+            });
+        },
+    );
+    let mut body = div()
+        .w_full()
+        .px(px(12.))
+        .py(px(10.))
+        .font_family(typography.code_font_family.clone())
+        .text_size(px(typography.code_size))
+        .line_height(relative(typography.code_line_height))
+        .text_color(theme.foreground)
+        .child(display);
+    body = if wrap {
+        body.whitespace_normal()
+    } else {
+        body.overflow_x_hidden()
+    };
+    v_flex()
+        .w_full()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(theme.border.alpha(0.65))
+        .bg(card_bg)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .px(px(12.))
+                .py(px(6.))
+                .gap(px(8.))
+                .items_center()
+                .border_b_1()
+                .border_color(theme.border.alpha(0.45))
+                .child(
+                    div()
+                        .font_family(typography.code_font_family.clone())
+                        .text_size(px(typography.caption_size))
+                        .text_color(theme.muted_foreground)
+                        .child(lang.unwrap_or("text").to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(typography.caption_size))
+                        .text_color(theme.muted_foreground.alpha(0.8))
+                        .child(format!("{line_count} 行")),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "wb-long-toggle-{block_index}-{seg_idx}-{key}"
+                        )))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .text_size(px(typography.caption_size))
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.muted.alpha(0.5)))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_toggle.update(cx, |view, cx| {
+                                view.toggle_long_code(sid_toggle.clone(), block_index, key, cx);
+                            });
+                        })
+                        .child(if expanded { "收起" } else { "展开全部" }),
+                )
+                .child(copy_btn),
+        )
+        .child(body)
+        .when(!expanded, |this| {
+            let weak_more = weak.clone();
+            let sid_more = session_id.to_string();
+            this.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "wb-long-more-{block_index}-{seg_idx}-{key}"
+                    )))
+                    .w_full()
+                    .py(px(5.))
+                    .border_t_1()
+                    .border_color(theme.border.alpha(0.35))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.muted.alpha(0.3)))
+                    .text_size(px(typography.caption_size))
+                    .text_color(theme.muted_foreground)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_more.update(cx, |view, cx| {
+                            view.toggle_long_code(sid_more.clone(), block_index, key, cx);
+                        });
+                    })
+                    .child(format!(
+                        "展开其余 {} 行",
+                        line_count.saturating_sub(markdown_blocks::LONG_CODE_PREVIEW_LINES)
+                    )),
+            )
+        })
+        .into_any_element()
+}
+
+/// 对话内 `ui` 围栏卡片渲染器（chart / stats / points / table）。
+fn render_reply_card(
+    spec: ReplyCardSpec,
+    typography: &Typography,
+    theme: &gpui_kit::component::Theme,
+    is_dark: bool,
+) -> AnyElement {
+    let card_bg = if is_dark {
+        gpui::rgb(0x1c1c1f).into()
+    } else {
+        theme.background
+    };
+    let mut card = v_flex()
+        .w_full()
+        .p(px(14.))
+        .gap(px(10.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(theme.border.alpha(if is_dark { 0.6 } else { 0.72 }))
+        .bg(card_bg)
+        .shadow(vec![box_shadow(
+            px(0.),
+            px(1.),
+            px(3.),
+            px(0.),
+            gpui::black().alpha(if is_dark { 0.28 } else { 0.05 }),
+        )]);
+
+    let add_title = |mut el: Div, title: Option<String>| -> Div {
+        if let Some(t) = title {
+            el = el.child(
+                div()
+                    .text_size(px(typography.ui_size))
+                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                    .text_color(theme.foreground)
+                    .child(t),
+            );
+        }
+        el
+    };
+
+    match spec {
+        ReplyCardSpec::Chart { title, unit, rows } => {
+            card = add_title(card, title);
+            let max_val = rows
+                .iter()
+                .map(|(_, v)| v.abs())
+                .fold(0.0_f64, f64::max)
+                .max(1e-9);
+            let unit_suffix = unit.unwrap_or_default();
+            for (label, val) in rows {
+                let ratio = (val.abs() / max_val).clamp(0.02, 1.0) as f32;
+                let value_text = if unit_suffix.is_empty() {
+                    format!("{val}")
+                } else {
+                    format!("{val} {unit_suffix}")
+                };
+                card = card.child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(10.))
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .flex_shrink_0()
+                                .truncate()
+                                .text_size(px(typography.small_size))
+                                .text_color(theme.foreground)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(10.))
+                                .rounded(px(5.))
+                                .bg(theme.muted.alpha(0.45))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .rounded(px(5.))
+                                        .bg(theme.accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(typography.caption_size))
+                                .text_color(theme.muted_foreground)
+                                .child(value_text),
+                        ),
+                );
+            }
+        }
+        ReplyCardSpec::Stats { title, items } => {
+            card = add_title(card, title);
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .gap(px(10.))
+                    .children(items.into_iter().map(|(name, val, delta)| {
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(10.))
+                            .gap(px(2.))
+                            .rounded(px(8.))
+                            .bg(theme.muted.alpha(if is_dark { 0.25 } else { 0.35 }))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(typography.caption_size))
+                                    .text_color(theme.muted_foreground)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(typography.ui_size + 3.0))
+                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                    .text_color(theme.foreground)
+                                    .child(val),
+                            )
+                            .when_some(delta, |el, d| {
+                                el.child(
+                                    div()
+                                        .text_size(px(typography.caption_size))
+                                        .text_color(theme.accent)
+                                        .child(d),
+                                )
+                            })
+                    })),
+            );
+        }
+        ReplyCardSpec::Points { title, items } => {
+            card = add_title(card, title);
+            let total = items.len();
+            for (idx, (point, why, fig)) in items.into_iter().enumerate() {
+                card = card.child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(10.))
+                        .items_start()
+                        .py(px(4.))
+                        .when(idx + 1 < total, |el| {
+                            el.border_b_1().border_color(theme.border.alpha(0.35))
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(typography.small_size))
+                                        .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                        .text_color(theme.foreground)
+                                        .child(point),
+                                )
+                                .when(!why.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(typography.caption_size))
+                                            .text_color(theme.muted_foreground)
+                                            .child(why),
+                                    )
+                                }),
+                        )
+                        .when_some(fig, |el, f| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(typography.caption_size))
+                                    .text_color(theme.accent)
+                                    .child(f),
+                            )
+                        }),
+                );
+            }
+        }
+        ReplyCardSpec::Table {
+            title,
+            headers,
+            rows,
+        } => {
+            card = add_title(card, title);
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .pb(px(4.))
+                    .border_b_1()
+                    .border_color(theme.border.alpha(0.6))
+                    .children(headers.into_iter().map(|h| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(typography.caption_size))
+                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                            .text_color(theme.muted_foreground)
+                            .child(h)
+                    })),
+            );
+            for row in rows {
+                card = card.child(h_flex().w_full().py(px(3.)).children(row.into_iter().map(
+                    |cell| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(typography.small_size))
+                            .text_color(theme.foreground)
+                            .child(cell)
+                    },
+                )));
+            }
+        }
+    }
+    card.into_any_element()
+}
+
+/// 公开网页链接预览卡片（点击经既有 `link_clicks` 确认框打开）。
+fn render_link_preview_card(
+    preview: &link_preview::LinkPreview,
+    session_id: &str,
+    link_clicks: &Arc<Mutex<Vec<(String, String)>>>,
+    typography: &Typography,
+    theme: &gpui_kit::component::Theme,
+    is_dark: bool,
+) -> AnyElement {
+    let clicks = link_clicks.clone();
+    let session = session_id.to_string();
+    let url = preview.url.clone();
+    let card_bg = if is_dark {
+        gpui::rgb(0x1c1c1f).into()
+    } else {
+        theme.background
+    };
+    v_flex()
+        .id(SharedString::from(format!(
+            "wb-link-preview-{}",
+            preview.url
+        )))
+        .w_full()
+        .px(px(12.))
+        .py(px(9.))
+        .gap(px(2.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(theme.border.alpha(if is_dark { 0.55 } else { 0.65 }))
+        .bg(card_bg)
+        .cursor_pointer()
+        .hover(|s| s.border_color(theme.accent.alpha(0.6)))
+        .on_click(move |_, _, cx| {
+            let mut queue = clicks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.push((session.clone(), url.clone()));
+            cx.refresh_windows();
+        })
+        .child(
+            div()
+                .truncate()
+                .text_size(px(typography.caption_size))
+                .text_color(theme.muted_foreground)
+                .child(preview.host.clone()),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(typography.small_size))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                .text_color(theme.foreground)
+                .child(preview.title.clone()),
+        )
+        .when_some(preview.description.clone(), |el, desc| {
+            el.child(
+                div()
+                    .truncate()
+                    .text_size(px(typography.caption_size))
+                    .text_color(theme.muted_foreground)
+                    .child(desc),
+            )
+        })
+        .into_any_element()
 }
 
 impl Drop for WorkbenchView {
@@ -16496,11 +17670,6 @@ impl Render for WorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
 
-        if !cx.has_active_drag() {
-            self.terminal_drag_origin = None;
-            self.context_panel_drag_origin = None;
-            self.side_chat_ui.drag_origin = None;
-        }
         self.drain_link_clicks();
 
         // 首页（空会话草稿）不显示会话顶栏与终端条：Kettu 的起始页是一整块主区。
@@ -16525,6 +17694,8 @@ impl Render for WorkbenchView {
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_workbench_key_down))
             .on_drag_move(cx.listener(Self::on_drag_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_workbench_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_workbench_drag))
             .when_some(header, |this, header| this.child(header))
             .child(
                 div()

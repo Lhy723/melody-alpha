@@ -36,7 +36,11 @@ pub mod workflows_page;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{box_shadow, h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{
+    box_shadow, h_flex,
+    tab::{Tab, TabBar},
+    v_flex, ActiveTheme as _, Sizable as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::AppearanceSettings;
@@ -293,6 +297,29 @@ pub(crate) fn hint_line(message: impl Into<SharedString>, color: Hsla) -> AnyEle
         .into_any_element()
 }
 
+/// Kettu / macOS 风格中性分段控制器（浅灰凹槽 + 抬起白底滑块 + 柔影）。
+///
+/// 直接复用 `gpui-component` 的 `TabBar::segmented()`：
+/// - 保留中性灰凹槽 + 白底抬起滑块的 Kettu/macOS 外观（不再用亮蓝胶囊）；
+/// - 恢复内置的弹簧滑块平移动画（`spring_move`，中途再点会从当前位置和速度平滑转向）；
+/// - 文字保持同一字重避免切换抖动，并原生遵循 `cx.reduce_motion()`。
+pub(crate) fn settings_segmented(
+    id: &'static str,
+    options: Vec<SharedString>,
+    selected: usize,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+    _cx: &App,
+) -> AnyElement {
+    let callback = Rc::new(on_select);
+    TabBar::new(id)
+        .segmented()
+        .small()
+        .selected_index(selected)
+        .children(options.into_iter().map(|label| Tab::new().label(label)))
+        .on_click(move |index: &usize, window, cx| callback(*index, window, cx))
+        .into_any_element()
+}
+
 /// Kettu `.ui-ss-badge[data-tone='ok']` 圆点状态指示（无胶囊底，6px 语义色圆点 + 正文）。
 pub(crate) fn status_dot_badge(
     label: impl Into<SharedString>,
@@ -489,9 +516,9 @@ impl SettingsEntry {
     /// 卡片顶部的副标题说明。
     pub fn page_description(&self) -> String {
         match self {
-            Self::General => "窗口置顶与关闭驻留行为".to_string(),
+            Self::General => "启动自启、防休眠、全局热键、窗口与系统权限".to_string(),
             Self::Appearance => "颜色、动态效果、字体与菜单栏图标".to_string(),
-            Self::Chat => "对话宽度与思考 / 工具默认展开".to_string(),
+            Self::Chat => "发送快捷键、对话宽度、看板联动与消息显示".to_string(),
             Self::Agents => "浏览内置 Agent 预设、检测本机安装、默认选择与自定义 Agent".to_string(),
             Self::McpServers => "配置注入会话的 stdio / http / sse MCP 服务器".to_string(),
             Self::Workflows => "内置模板、自定义步骤与当前工作流".to_string(),
@@ -508,7 +535,30 @@ impl SettingsEntry {
     /// 搜索关键词（含该页设置项的标题与常见叫法）。
     pub fn keywords(&self) -> &'static [&'static str] {
         match self {
-            Self::General => &["常规", "窗口", "置顶", "关闭窗口", "最小化", "驻留", "托盘"],
+            Self::General => &[
+                "常规",
+                "开机自启",
+                "自启",
+                "启动",
+                "防休眠",
+                "休眠",
+                "电源",
+                "全局热键",
+                "热键",
+                "快捷键",
+                "唤醒",
+                "窗口",
+                "置顶",
+                "关闭窗口",
+                "最小化",
+                "驻留",
+                "托盘",
+                "权限",
+                "辅助功能",
+                "屏幕录制",
+                "完全磁盘访问",
+                "Computer Use",
+            ],
             Self::Appearance => &[
                 "颜色",
                 "模式",
@@ -535,13 +585,37 @@ impl SettingsEntry {
             ],
             Self::Chat => &[
                 "对话",
+                "发送",
+                "发送键",
+                "enter",
+                "换行",
+                "排队",
+                "插话",
                 "宽度",
+                "看板",
                 "会话",
                 "思维链",
                 "思考",
                 "工具",
                 "展开",
                 "折叠",
+                "自动折叠",
+                "指示器",
+                "配额",
+                "上下文",
+                "缓存命中率",
+                "模型显示",
+                "来源写法",
+                "建议",
+                "翻译",
+                "大纲",
+                "卡片",
+                "图表",
+                "链接预览",
+                "长代码",
+                "标题",
+                "命名",
+                "代码块",
                 "transcript",
                 "composer",
             ],
@@ -595,6 +669,11 @@ impl SettingsEntry {
                 "免打扰",
                 "提示音",
                 "权限",
+                "审批",
+                "提问",
+                "出错",
+                "错误",
+                "插件通知",
                 "测试通知",
                 "横幅",
                 "打包",

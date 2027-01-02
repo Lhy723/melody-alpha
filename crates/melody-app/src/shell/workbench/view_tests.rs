@@ -32,6 +32,7 @@ fn completion_notification_gates_on_settings_and_focus() {
         notify_on_complete: false,
         silent: false,
         activate_on_click: true,
+        ..Default::default()
     };
     // 完成提示关着：后台也不发。
     assert!(!super::should_notify_turn_finished(&settings, false));

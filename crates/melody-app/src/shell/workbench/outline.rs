@@ -323,11 +323,11 @@ fn clean_inline_prefix(line: &str) -> String {
     collapse_space(rest.trim_matches(|c| c == '*' || c == '_'))
 }
 
-/// 从当前已加载的对话块构建大纲。
+/// 从当前已加载的对话块构建大纲（支持可选精简摘要）。
 ///
-/// 用户块取完整首行；助手块取围栏外所有 Markdown 标题，没有标题时退回首个关键块；
-/// 工具 / 通知 / 委派块不生成条目。候选超过上限时保留前 N 项并如实记录总数。
-pub(super) fn build_outline(blocks: &[Block]) -> Outline {
+/// 用户块取完整首行；助手块取围栏外所有 Markdown 标题，没有标题时按 `summaries`
+/// 使用 `light_model::derive_outline_summary` 或首个关键块；工具 / 通知 / 委派块不生成条目。
+pub(super) fn build_outline_with_summaries(blocks: &[Block], summaries: bool) -> Outline {
     let mut all: Vec<OutlineEntry> = Vec::new();
     for (block_index, block) in blocks.iter().enumerate() {
         match block {
@@ -348,7 +348,12 @@ pub(super) fn build_outline(blocks: &[Block]) -> Outline {
             Block::Assistant(assistant) => {
                 let headings = markdown_headings(&assistant.text);
                 if headings.is_empty() {
-                    if let Some(label) = key_block_label(&assistant.text) {
+                    let label = if summaries {
+                        super::light_model::derive_outline_summary(&assistant.text)
+                    } else {
+                        key_block_label(&assistant.text)
+                    };
+                    if let Some(label) = label {
                         all.push(OutlineEntry {
                             block: block_index,
                             kind: OutlineKind::KeyBlock,
@@ -378,6 +383,12 @@ pub(super) fn build_outline(blocks: &[Block]) -> Outline {
         entries: all,
         total,
     }
+}
+
+/// 从当前已加载的对话块构建大纲（保留完整首行回退行为）。
+#[cfg(test)]
+pub(super) fn build_outline(blocks: &[Block]) -> Outline {
+    build_outline_with_summaries(blocks, false)
 }
 
 /// 根据各条目所在块的可见顶部（视口坐标）与阅读线求当前激活条目。

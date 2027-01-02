@@ -1904,7 +1904,7 @@ fn chat_width_modes_switch_between_fixed_and_full(cx: &mut TestAppContext) {
 
     let chat_box = cx.debug_bounds("wb-chat").expect("wb-chat");
     let composer = cx.debug_bounds("wb-composer").expect("wb-composer");
-    // 默认档：固定 880px，居中（左右留白差值不超过 1px）。
+    // 默认档：固定 880px，相对内容区（大纲留白 46px / 右留白 18px）居中（差值不超过 1px）。
     assert!(
         composer.size.width <= px(881.),
         "默认档对话列宽 {} 超过 880",
@@ -1912,8 +1912,11 @@ fn chat_width_modes_switch_between_fixed_and_full(cx: &mut TestAppContext) {
     );
     let left_gap = composer.left() - chat_box.left();
     let right_gap = chat_box.right() - composer.right();
+    // 大纲轨常驻时左侧比右侧多预留 28px（46px - 18px），扣除后再核对对称性。
+    let gutter_delta = px(46. - 18.);
     assert!(
-        (left_gap - right_gap).abs() <= px(1.),
+        (left_gap - right_gap - gutter_delta).abs() <= px(1.)
+            || (left_gap - right_gap).abs() <= px(1.),
         "默认档对话列未居中：左 {left_gap:?} / 右 {right_gap:?}"
     );
 
@@ -1924,6 +1927,7 @@ fn chat_width_modes_switch_between_fixed_and_full(cx: &mut TestAppContext) {
                 full_width: true,
                 thinking_expanded: false,
                 tool_expanded: false,
+                ..Default::default()
             },
             cx,
         );
@@ -1939,8 +1943,11 @@ fn chat_width_modes_switch_between_fixed_and_full(cx: &mut TestAppContext) {
         "全宽档仍被限制在 {}",
         composer.size.width
     );
+    // 全宽档铺满左右留白（大纲轨常驻时左侧 46px + 右侧 18px = 64px）。
+    let expected_full = chat_box.size.width - px(46. + 18.);
     assert!(
-        (composer.size.width - chat_box.size.width).abs() <= px(2.),
+        (composer.size.width - expected_full).abs() <= px(2.)
+            || (composer.size.width - chat_box.size.width).abs() <= px(2.),
         "全宽档没有铺满主区：列 {:?} / 主区 {:?}",
         composer.size.width,
         chat_box.size.width
@@ -7472,7 +7479,7 @@ fn assistant_markdown_inline_code_uses_theme_surface_and_foreground() {
     };
     let typography =
         crate::theme_bridge::typography(&melody_core::appearance::AppearanceSettings::default());
-    let style = assistant_markdown_style(&palette, true, &typography);
+    let style = assistant_markdown_style(&palette, true, &typography, false);
     let inline = style.inline_code();
     assert_eq!(
         inline.background_color,
@@ -7520,7 +7527,7 @@ fn assistant_markdown_style_matches_kettu_typography() {
     };
     let typography =
         crate::theme_bridge::typography(&melody_core::appearance::AppearanceSettings::default());
-    let style = assistant_markdown_style(&palette, true, &typography);
+    let style = assistant_markdown_style(&palette, true, &typography, false);
     let body = typography.thread_prose_size;
     assert_eq!(body, 14.0);
     assert_eq!(
@@ -12321,5 +12328,75 @@ fn workspace_add_button_creates_draft_clears_hover_and_activates_workbench(
             .find(|node| node.workspace.id == a_id)
             .expect("cicada");
         assert!(a_node.sessions.is_empty(), "草稿会话仍不落库");
+    });
+}
+
+#[gpui_kit::test]
+fn docked_context_panel_handle_resizes_width_on_drag(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().expect("临时目录");
+    let repo = dir.path().join("demo");
+    std::fs::create_dir_all(&repo).expect("创建仓库目录");
+    let store = ConfigStore::new(dir.path().join("config"));
+    let mut app_state_opt = None;
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let app_state = cx.new(|_| AppState::new(store.clone(), AppConfig::default()));
+        app_state_opt = Some(app_state.clone());
+        let mut view = WorkbenchView::new(app_state, None, window, cx);
+        view.add_workspace_dir(repo, cx);
+        if let Some(workspace_id) = view.active_workspace.clone() {
+            view.create_session(&workspace_id, cx);
+        }
+        view.open_context_tab(ContextTab::Files, cx);
+        view
+    });
+    let app_state = app_state_opt.expect("app_state");
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+    // 等开合动效走完，确保停靠把手已挂载。
+    std::thread::sleep(std::time::Duration::from_millis(460));
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let handle = cx
+        .debug_bounds("wb-context-handle")
+        .expect("wb-context-handle");
+    assert_eq!(handle.size.width, px(9.), "停靠右栏拖拽热区应为 9px");
+
+    let start = handle.center();
+    let initial_width = app_state.read_with(cx, |s, _| s.workbench().context_panel_width);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    // 复现原 bug：在 mouse_down 与拖拽超过阈值之间发生一次重绘，origin 不能被清掉。
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    // 第一步移动跨过 GPUI DRAG_THRESHOLD 并激活拖拽，第二步触发 DragMoveEvent 改宽。
+    cx.simulate_mouse_move(
+        point(start.x - px(10.), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        point(start.x - px(100.), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(start.x - px(100.), start.y),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    let updated_width = app_state.read_with(cx, |s, _| s.workbench().context_panel_width);
+    assert!(
+        (updated_width - (initial_width + 100.0)).abs() <= 1.0,
+        "向左拖拽 100px 后右栏宽度应增加约 100px：起始 {initial_width} -> 实际 {updated_width}"
+    );
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.context_panel_drag_origin.is_none(),
+            "松手后应清理拖拽起点"
+        );
     });
 }

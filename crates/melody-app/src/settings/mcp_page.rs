@@ -16,7 +16,6 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     switch::Switch,
-    tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::*;
@@ -31,7 +30,7 @@ use crate::mcp_probe::{
 use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{
-    hint_line, setting_row, settings_group, SETTINGS_CAPTION_FONT_SIZE,
+    hint_line, setting_row, settings_group, settings_segmented, SETTINGS_CAPTION_FONT_SIZE,
     SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_CODE_FONT_SIZE, SETTINGS_CODE_LINE_HEIGHT,
     SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP, SETTINGS_ROW_FONT_SIZE,
     SETTINGS_ROW_LINE_HEIGHT,
@@ -1094,19 +1093,21 @@ impl McpPage {
             .iter()
             .position(|candidate| *candidate == editor.transport)
             .unwrap_or(0);
-        let transport_tabs = TabBar::new("mcp-editor-transport")
-            .pill()
-            .small()
-            .selected_index(selected)
-            .children(
-                transports
-                    .iter()
-                    .map(|transport| Tab::new().label(transport.as_str())),
-            )
-            .on_click(cx.listener(move |this, index: &usize, _, cx| {
-                let transport = transports.get(*index).copied().unwrap_or_default();
-                this.set_transport(transport, cx);
-            }));
+        let transport_options = transports
+            .iter()
+            .map(|transport| SharedString::from(transport.as_str()))
+            .collect();
+        let page_t = cx.entity().downgrade();
+        let transport_tabs = settings_segmented(
+            "mcp-editor-transport",
+            transport_options,
+            selected,
+            move |index, _, cx| {
+                let transport = transports.get(index).copied().unwrap_or_default();
+                let _ = page_t.update(cx, |this, cx| this.set_transport(transport, cx));
+            },
+            cx,
+        );
 
         let enabled_switch = {
             let page = cx.entity().downgrade();

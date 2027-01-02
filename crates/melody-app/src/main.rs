@@ -39,6 +39,7 @@ mod services;
 mod settings;
 mod shell;
 mod shortcuts;
+mod system_ops;
 mod terminal_surface;
 mod theme_bridge;
 mod tray;
@@ -55,6 +56,7 @@ use app_state::AppState;
 use services::{AppServices, NotificationController, UpdateController};
 use shell::ShellView;
 use shortcuts::{CheckForUpdates, HideOrCloseWindow, OpenAbout, OpenSettings, QuitApp};
+use system_ops::{GlobalHotkeyService, SleepGuard};
 
 /// 窗口初始尺寸（逻辑像素）。
 const WINDOW_INITIAL_SIZE: Size<Pixels> = size(px(1280.), px(800.));
@@ -261,6 +263,20 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             let updater = cx.new(|_| UpdateController::new(channel));
             let notification = cx.new(|_| NotificationController::new());
 
+            let system_settings = app_state.read(cx).system_settings();
+            let mut sleep_guard = SleepGuard::new();
+            if system_settings.prevent_sleep {
+                if let Err(error) = sleep_guard.set_enabled(true) {
+                    tracing::warn!(%error, "启动时开启防休眠失败");
+                }
+            }
+            let mut global_hotkey = GlobalHotkeyService::new();
+            if let Some(shortcut) = system_settings.global_toggle_shortcut.as_deref() {
+                if let Err(error) = global_hotkey.set_toggle_shortcut(Some(shortcut), cx) {
+                    tracing::warn!(%error, shortcut, "启动时注册全局热键失败");
+                }
+            }
+
             // 先把服务注册成全局，再创建壳层：设置页构造时会订阅这两者。
             cx.set_global(AppServices {
                 updater,
@@ -273,6 +289,8 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
                     melody_core::UpdateState::initial().message()
                 ))),
                 shell: RefCell::new(None),
+                sleep_guard: RefCell::new(sleep_guard),
+                global_hotkey: std::rc::Rc::new(RefCell::new(global_hotkey)),
             });
 
             let shell = cx.new(|cx| ShellView::new(app_state.clone(), window, cx));
@@ -290,6 +308,10 @@ fn open_main_window(cx: &mut App, store: ConfigStore, config: AppConfig) -> Resu
             // 避免防抖窗口内退出丢掉最后一次改动。
             let flush_state = shell.clone();
             cx.on_app_quit(move |cx| {
+                if let Some(services) = AppServices::get(cx) {
+                    services.sleep_guard.borrow_mut().stop();
+                    services.global_hotkey.borrow_mut().shutdown();
+                }
                 // 先回收插件进程（sidecar 进程组）与工作台 PTY，再落盘。
                 flush_state.update(cx, |shell, cx| shell.shutdown_plugins(cx));
                 flush_state.update(cx, |shell, cx| shell.shutdown_workbench_terminals(cx));

@@ -74,6 +74,8 @@ pub struct SidebarTitleBar {
     pub on_back: Option<ClickHandler>,
     /// 前进回调；同上。
     pub on_forward: Option<ClickHandler>,
+    /// 是否显示后退 / 前进按钮。
+    pub show_history: bool,
     /// 侧栏是否钉住（决定图钉按钮的选中态）。
     pub pinned: bool,
     /// 钉住 / 取消钉住回调；`None` 时不渲染图钉按钮。
@@ -196,8 +198,9 @@ impl RenderOnce for SidebarTitleBar {
                     .tooltip(toggle_tooltip)
                     .on_click(move |event, window, cx| (self.on_toggle)(event, window, cx)),
             )
-            .child(back_button)
-            .child(forward_button)
+            .when(self.show_history, |this| {
+                this.child(back_button).child(forward_button)
+            })
             .when_some(pin_button, |this, button| this.child(button))
             // 顶栏空白处：按住拖动整个窗口，双击执行系统标题栏双击行为。
             .child(

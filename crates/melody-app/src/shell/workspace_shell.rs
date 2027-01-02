@@ -31,6 +31,9 @@ const SIDEBAR_VISIBLE_MIN: f32 = 0.5;
 pub const TITLEBAR_ALWAYS_VISIBLE: bool = cfg!(target_os = "windows");
 
 /// 三段式壳层。
+/// 悬停状态变更回调。
+pub type HoverHandler = Rc<dyn Fn(bool, &mut Window, &mut App) + 'static>;
+
 #[derive(IntoElement)]
 pub struct WorkspaceShell {
     /// 左侧 Icon Rail。
@@ -56,6 +59,10 @@ pub struct WorkspaceShell {
     pub can_expand_sidebar: bool,
     /// 折叠态下主卡片左上角的“展开侧栏”入口。
     pub on_expand_sidebar: ClickHandler,
+    /// 悬停“展开侧栏”按钮时的回调（用于「悬停显示侧边栏」）。
+    pub on_hover_expand_sidebar: Option<HoverHandler>,
+    /// 悬停侧边栏槽位时的回调（离开时收起临时浮出的侧边栏）。
+    pub on_hover_sidebar: Option<HoverHandler>,
     /// 右上角窗口控制按钮（最小化 / 最大化·还原 / 关闭）。
     ///
     /// 只有 Windows 会传入 `Some`：macOS 由系统在左上角画红绿灯，传入
@@ -80,18 +87,25 @@ impl RenderOnce for WorkspaceShell {
             .size_full()
             .child(self.icon_rail);
         if sidebar_visible {
-            row = row.child(
-                div()
-                    .id("melody-sidebar-slot")
-                    .w(self.sidebar_width)
-                    .h_full()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .child(self.sidebar),
-            );
+            let mut slot = div()
+                .id("melody-sidebar-slot")
+                .w(self.sidebar_width)
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden();
+            if let Some(on_hover) = self.on_hover_sidebar.clone() {
+                slot = slot.on_hover(move |hovered, window, cx| on_hover(*hovered, window, cx));
+            }
+            row = row.child(slot.child(self.sidebar));
             row = row.child(self.divider);
         }
 
+        let expand_control = self.can_expand_sidebar.then(|| {
+            (
+                self.on_expand_sidebar.clone(),
+                self.on_hover_expand_sidebar.clone(),
+            )
+        });
         row.child(
             div()
                 .flex_1()
@@ -104,8 +118,7 @@ impl RenderOnce for WorkspaceShell {
                     self.motion_enabled,
                     self.drag_state.clone(),
                     // 无侧栏的插件路由没有可展开的东西：不传回调即不出现按钮。
-                    self.can_expand_sidebar
-                        .then(|| self.on_expand_sidebar.clone()),
+                    expand_control,
                     self.window_controls,
                 )),
         )
@@ -126,7 +139,7 @@ impl WorkspaceShell {
         collapse_progress: f32,
         motion_enabled: bool,
         drag_state: Rc<Cell<bool>>,
-        on_expand_sidebar: Option<ClickHandler>,
+        expand_control: Option<(ClickHandler, Option<HoverHandler>)>,
         window_controls: Option<AnyElement>,
     ) -> impl IntoElement {
         let card = v_flex()
@@ -186,16 +199,27 @@ impl WorkspaceShell {
 
             // 展开按钮只在真的收起、且当前路由真有侧栏时出现：Windows 上
             // 顶栏常驻，侧栏展开时它是无效入口；无侧栏的插件更是无处可展开。
-            if let Some(on_expand_sidebar) = on_expand_sidebar.filter(|_| progress > f32::EPSILON) {
+            if let Some((on_expand_sidebar, on_hover_expand_sidebar)) =
+                expand_control.filter(|_| progress > f32::EPSILON)
+            {
                 // 展开按钮归属侧栏（Sidebar）域，动效上跟随顶栏整体淡入。
+                let mut expand_wrap = div().id("main-card-expand-wrap");
+                if let Some(on_hover) = on_hover_expand_sidebar {
+                    expand_wrap = expand_wrap
+                        .on_hover(move |hovered, window, cx| on_hover(*hovered, window, cx));
+                }
                 titlebar = titlebar.child(
-                    Button::new("main-card-expand-sidebar")
-                        .ghost()
-                        .small()
-                        .size(px(28.))
-                        .icon(Icon::new(IconName::PanelLeft).size_4())
-                        .tooltip(crate::shortcuts::sidebar_toggle_tooltip(true))
-                        .on_click(move |event, window, cx| on_expand_sidebar(event, window, cx)),
+                    expand_wrap.child(
+                        Button::new("main-card-expand-sidebar")
+                            .ghost()
+                            .small()
+                            .size(px(28.))
+                            .icon(Icon::new(IconName::PanelLeft).size_4())
+                            .tooltip(crate::shortcuts::sidebar_toggle_tooltip(true))
+                            .on_click(move |event, window, cx| {
+                                on_expand_sidebar(event, window, cx)
+                            }),
+                    ),
                 );
             }
 

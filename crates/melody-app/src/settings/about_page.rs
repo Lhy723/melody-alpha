@@ -14,7 +14,6 @@ use gpui_kit::component::{
     h_flex,
     progress::Progress,
     switch::Switch,
-    tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,8 +25,8 @@ use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{
     hint_line, setting_row, settings_card_bg, settings_card_shadow, settings_group,
-    SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP,
-    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT, SETTINGS_TITLE_FONT_SIZE,
+    settings_segmented, SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    SETTINGS_PAGE_GAP, SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT, SETTINGS_TITLE_FONT_SIZE,
     SETTINGS_TITLE_LINE_HEIGHT,
 };
 use crate::theme_bridge::WEIGHT_SEMIBOLD;
@@ -308,27 +307,28 @@ impl AboutPage {
         }
     }
 
-    /// 更新通道选择胶囊。
+    /// 更新通道选择（中性分段控制器）。
     fn render_channel_tabs(&self, channel: UpdateChannel, cx: &mut Context<Self>) -> AnyElement {
         let selected = UpdateChannel::ALL
             .iter()
             .position(|candidate| *candidate == channel)
             .unwrap_or(0);
+        let options = UpdateChannel::ALL
+            .iter()
+            .map(|channel| SharedString::from(channel.title()))
+            .collect();
+        let page = cx.entity().downgrade();
 
-        TabBar::new("about-update-channel")
-            .pill()
-            .small()
-            .selected_index(selected)
-            .children(
-                UpdateChannel::ALL
-                    .iter()
-                    .map(|channel| Tab::new().label(channel.title())),
-            )
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                let channel = UpdateChannel::ALL.get(*index).copied().unwrap_or_default();
-                this.set_channel(channel, cx);
-            }))
-            .into_any_element()
+        settings_segmented(
+            "about-update-channel",
+            options,
+            selected,
+            move |index, _, cx| {
+                let channel = UpdateChannel::ALL.get(index).copied().unwrap_or_default();
+                let _ = page.update(cx, |this, cx| this.set_channel(channel, cx));
+            },
+            cx,
+        )
     }
 
     /// 更新操作行：检查 / 下载 / 重启 / 更新日志。

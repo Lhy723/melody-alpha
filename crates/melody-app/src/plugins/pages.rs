@@ -1563,6 +1563,9 @@ impl PluginCenter {
             return;
         };
         let settings = self.app_state.read(cx).notification_settings();
+        if !settings.enabled || !settings.notify_on_plugins {
+            return;
+        }
         for item in queued {
             let mut request = NotificationRequest::new(
                 item.title,
