@@ -47,8 +47,10 @@ use crate::shell::pages::{
     format_bytes, scan_workspace_artifacts, ArtifactEntry, ARTIFACTS_MAX_ENTRIES,
 };
 use crate::theme_bridge::{
-    CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL,
+    semantic_palette, surface_elevated, surface_raised, CAPTION_FONT_SIZE, CODE_LINE_HEIGHT,
+    SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL,
 };
+use crate::ui::{card_surface, pill_badge, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS};
 
 /// Kettu 右栏行字号（`--text-row` / `--ui-size`）。
 const PANEL_ROW_FONT_SIZE: f32 = 13.0;
@@ -121,6 +123,18 @@ impl ContextTab {
             Self::Artifacts => "A",
             Self::Board => "B",
             Self::Swarm => "S",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Terminal => "切换、新建与管理终端",
+            Self::Code => "查看与编辑打开的文件",
+            Self::Files => "浏览与检索工作区目录",
+            Self::Git => "更改、暂存、Diff 与历史",
+            Self::Artifacts => "最近修改的工作区产物",
+            Self::Board => "项目、Git 与终端概览",
+            Self::Swarm => "多代理协作消息板",
         }
     }
 
@@ -2142,17 +2156,14 @@ impl WorkbenchView {
         };
         let open_tabs = self.context_panel.open_tabs.clone();
         let can_close_tabs = open_tabs.len() > 1 || picker_open;
+        let active_pill_bg = surface_raised(cx.theme());
         let tabs = open_tabs.into_iter().map(|tab| {
             let active = !picker_open && active_tab == tab;
             let weak_sel = weak.clone();
             let weak_cls = weak.clone();
             let key = tab.key();
             let pill_bg = if active {
-                if is_dark {
-                    gpui::rgb(0x27272a).into()
-                } else {
-                    cx.theme().background
-                }
+                active_pill_bg
             } else {
                 gpui::transparent_black()
             };
@@ -2168,7 +2179,7 @@ impl WorkbenchView {
                 .gap(px(5.))
                 .flex_shrink_0()
                 .items_center()
-                .rounded(px(7.))
+                .rounded(px(RADIUS_MD))
                 .bg(pill_bg)
                 .border_1()
                 .border_color(pill_border)
@@ -2198,7 +2209,7 @@ impl WorkbenchView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_XS))
                         .text_color(palette.muted)
                         .hover(move |s| s.bg(hover_bg).text_color(palette.foreground))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -2219,12 +2230,8 @@ impl WorkbenchView {
                 .gap(px(5.))
                 .flex_shrink_0()
                 .items_center()
-                .rounded(px(7.))
-                .bg(if is_dark {
-                    gpui::rgb(0x27272a).into()
-                } else {
-                    cx.theme().background
-                })
+                .rounded(px(RADIUS_MD))
+                .bg(active_pill_bg)
                 .border_1()
                 .border_color(palette.border.alpha(if is_dark { 0.6 } else { 0.72 }))
                 .text_size(px(SMALL_FONT_SIZE))
@@ -2240,7 +2247,7 @@ impl WorkbenchView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_XS))
                         .cursor_pointer()
                         .text_color(palette.muted)
                         .hover(move |s| s.bg(hover_bg).text_color(palette.foreground))
@@ -2374,444 +2381,109 @@ impl WorkbenchView {
         )
     }
 
-    /// 对齐 Kettu `+ 新标签页` 双列视觉卡片启动器：带主题色缩略示意图、快捷键提示与「已打开」状态。
+    /// `+ 新标签页` 双列原生卡片启动器：统一使用共享卡片容器、语义色图标徽标与状态胶囊。
     fn render_new_tab_picker(
         &self,
         weak: &WeakEntity<Self>,
         palette: &TokenPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_dark = cx.theme().mode.is_dark();
+        let theme = cx.theme();
+        let sem = semantic_palette(theme);
+        let accent = theme.accent;
+        let hover_bg = surface_raised(theme);
+        let shortcut_bg = theme.muted;
         let open_tabs = &self.context_panel.open_tabs;
-        let card_bg = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            cx.theme().background
-        };
-        let border_col = palette.border.alpha(if is_dark { 0.55 } else { 0.65 });
-        let accent = cx.theme().accent;
-        let mono_family = cx.theme().mono_font_family.clone();
 
         let build_card = |tab: ContextTab| -> AnyElement {
             let is_open = open_tabs.contains(&tab);
             let weak_click = weak.clone();
             let key = tab.key();
-            let (tint_hex, preview): (u32, AnyElement) = match tab {
-                ContextTab::Terminal => (
-                    if is_dark { 0x26262a } else { 0xe6e7ea },
-                    v_flex()
-                        .w(px(116.))
-                        .h(px(58.))
-                        .p(px(8.))
-                        .gap(px(4.))
-                        .rounded(px(8.))
-                        .bg(gpui::rgb(0x181b20))
-                        .child(
-                            div()
-                                .text_size(px(9.))
-                                .font_family(mono_family.clone())
-                                .text_color(gpui::rgb(0x7ca7e8))
-                                .child("melody-alpha"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .font_family(mono_family.clone())
-                                .text_color(gpui::rgb(0x4ade80))
-                                .child("> _"),
-                        )
-                        .into_any_element(),
-                ),
-                ContextTab::Code => (
-                    if is_dark { 0x1e293b } else { 0xdbeafe },
-                    v_flex()
-                        .w(px(116.))
-                        .h(px(58.))
-                        .p(px(8.))
-                        .gap(px(5.))
-                        .rounded(px(8.))
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(border_col)
-                        .child(
-                            div()
-                                .w(px(62.))
-                                .h(px(5.))
-                                .rounded(px(3.))
-                                .bg(gpui::rgb(0x3b82f6).opacity(0.65)),
-                        )
-                        .child(
-                            div()
-                                .w(px(88.))
-                                .h(px(5.))
-                                .rounded(px(3.))
-                                .bg(palette.muted.alpha(0.3)),
-                        )
-                        .child(
-                            div()
-                                .w(px(74.))
-                                .h(px(5.))
-                                .rounded(px(3.))
-                                .bg(gpui::rgb(0x10b981).opacity(0.55)),
-                        )
-                        .child(
-                            div()
-                                .w(px(52.))
-                                .h(px(5.))
-                                .rounded(px(3.))
-                                .bg(palette.muted.alpha(0.25)),
-                        )
-                        .into_any_element(),
-                ),
-                ContextTab::Files => (
-                    if is_dark { 0x332b1c } else { 0xfef3c7 },
-                    v_flex()
-                        .w(px(116.))
-                        .h(px(58.))
-                        .p(px(8.))
-                        .gap(px(5.))
-                        .rounded(px(8.))
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(border_col)
-                        .child(
-                            h_flex()
-                                .gap(px(4.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .size(px(8.))
-                                        .rounded(px(2.))
-                                        .bg(gpui::rgb(0x22c55e).opacity(0.7)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(64.))
-                                        .h(px(5.))
-                                        .rounded(px(3.))
-                                        .bg(palette.muted.alpha(0.35)),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .pl(px(10.))
-                                .gap(px(4.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .w(px(54.))
-                                        .h(px(5.))
-                                        .rounded(px(3.))
-                                        .bg(palette.muted.alpha(0.28)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(12.))
-                                        .h(px(8.))
-                                        .rounded(px(2.))
-                                        .bg(gpui::rgb(0xf59e0b).opacity(0.55)),
-                                ),
-                        )
-                        .child(
-                            h_flex().pl(px(10.)).gap(px(4.)).items_center().child(
-                                div()
-                                    .w(px(46.))
-                                    .h(px(5.))
-                                    .rounded(px(3.))
-                                    .bg(palette.muted.alpha(0.24)),
-                            ),
-                        )
-                        .into_any_element(),
-                ),
-                ContextTab::Git => (
-                    if is_dark { 0x262136 } else { 0xede9fe },
-                    v_flex()
-                        .w(px(116.))
-                        .h(px(58.))
-                        .p(px(8.))
-                        .gap(px(6.))
-                        .rounded(px(8.))
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(border_col)
-                        .child(
-                            div()
-                                .w(px(34.))
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(gpui::rgb(0x8b5cf6).opacity(0.22))
-                                .text_size(px(8.))
-                                .text_color(gpui::rgb(0x7c3aed))
-                                .child("main"),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .w(px(52.))
-                                        .h(px(5.))
-                                        .rounded(px(3.))
-                                        .bg(palette.muted.alpha(0.32)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded(px(1.))
-                                                .bg(gpui::rgb(0x22c55e)),
-                                        )
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded(px(1.))
-                                                .bg(gpui::rgb(0x22c55e)),
-                                        )
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded(px(1.))
-                                                .bg(gpui::rgb(0x22c55e)),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .w(px(44.))
-                                        .h(px(5.))
-                                        .rounded(px(3.))
-                                        .bg(palette.muted.alpha(0.24)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded(px(1.))
-                                                .bg(gpui::rgb(0x22c55e)),
-                                        )
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded(px(1.))
-                                                .bg(gpui::rgb(0xef4444).opacity(0.75)),
-                                        ),
-                                ),
-                        )
-                        .into_any_element(),
-                ),
-                ContextTab::Artifacts => (
-                    if is_dark { 0x33241d } else { 0xffedd5 },
-                    h_flex()
-                        .items_end()
-                        .justify_center()
-                        .child(
-                            v_flex()
-                                .w(px(72.))
-                                .h(px(54.))
-                                .p(px(8.))
-                                .gap(px(5.))
-                                .rounded(px(7.))
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(border_col)
-                                .child(
-                                    div()
-                                        .w(px(42.))
-                                        .h(px(5.))
-                                        .rounded(px(3.))
-                                        .bg(palette.muted.alpha(0.35)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(52.))
-                                        .h(px(4.))
-                                        .rounded(px(2.))
-                                        .bg(palette.muted.alpha(0.22)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(36.))
-                                        .h(px(4.))
-                                        .rounded(px(2.))
-                                        .bg(palette.muted.alpha(0.2)),
-                                ),
-                        )
-                        .into_any_element(),
-                ),
-                ContextTab::Board => (
-                    if is_dark { 0x331f27 } else { 0xfce7f3 },
-                    h_flex()
-                        .gap(px(6.))
-                        .items_center()
-                        .child(
-                            v_flex()
-                                .w(px(54.))
-                                .h(px(48.))
-                                .p(px(6.))
-                                .gap(px(4.))
-                                .rounded(px(7.))
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(border_col)
-                                .child(
-                                    div()
-                                        .w(px(32.))
-                                        .h(px(4.))
-                                        .rounded(px(2.))
-                                        .bg(palette.muted.alpha(0.35)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(40.))
-                                        .h(px(4.))
-                                        .rounded(px(2.))
-                                        .bg(palette.muted.alpha(0.22)),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(54.))
-                                .h(px(48.))
-                                .p(px(6.))
-                                .gap(px(4.))
-                                .rounded(px(7.))
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(border_col)
-                                .child(
-                                    div()
-                                        .w(px(26.))
-                                        .h(px(6.))
-                                        .rounded(px(3.))
-                                        .bg(gpui::rgb(0xec4899).opacity(0.45)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(38.))
-                                        .h(px(4.))
-                                        .rounded(px(2.))
-                                        .bg(palette.muted.alpha(0.22)),
-                                ),
-                        )
-                        .into_any_element(),
-                ),
-                ContextTab::Swarm => (
-                    if is_dark { 0x1b2e2a } else { 0xdcfce7 },
-                    v_flex()
-                        .w(px(116.))
-                        .h(px(58.))
-                        .p(px(8.))
-                        .gap(px(5.))
-                        .rounded(px(8.))
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(border_col)
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .w(px(52.))
-                                        .h(px(5.))
-                                        .rounded(px(3.))
-                                        .bg(palette.muted.alpha(0.32)),
-                                )
-                                .child(div().size(px(6.)).rounded_full().bg(gpui::rgb(0x16a34a))),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .w(px(44.))
-                                        .h(px(5.))
-                                        .rounded(px(3.))
-                                        .bg(palette.muted.alpha(0.24)),
-                                )
-                                .child(div().size(px(6.)).rounded_full().bg(gpui::rgb(0x0ea5e9))),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .w(px(60.))
-                                        .h(px(5.))
-                                        .rounded(px(3.))
-                                        .bg(palette.muted.alpha(0.24)),
-                                )
-                                .child(div().size(px(6.)).rounded_full().bg(gpui::rgb(0xf59e0b))),
-                        )
-                        .into_any_element(),
-                ),
+            let (icon_fg, icon_bg) = match tab {
+                ContextTab::Terminal => (palette.foreground, sem.neutral_bg),
+                ContextTab::Code => (sem.info, sem.info_bg),
+                ContextTab::Files => (sem.warning, sem.warning_bg),
+                ContextTab::Git => (sem.purple, sem.purple_bg),
+                ContextTab::Artifacts => (sem.cyan, sem.cyan_bg),
+                ContextTab::Board => (sem.pink, sem.pink_bg),
+                ContextTab::Swarm => (sem.success, sem.success_bg),
+            };
+            let status_el = if is_open {
+                pill_badge("已打开", sem.info, sem.info_bg).into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.))
+                    .py(px(1.5))
+                    .rounded(px(RADIUS_XS))
+                    .bg(shortcut_bg)
+                    .text_size(px(CAPTION_FONT_SIZE))
+                    .line_height(relative(1.25))
+                    .text_color(palette.muted)
+                    .child(tab.shortcut())
+                    .into_any_element()
             };
 
             probe_dynamic(
-                v_flex()
+                card_surface(theme)
                     .id(SharedString::from(format!("wb-context-pick-{key}")))
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(border_col)
-                    .bg(card_bg)
-                    .overflow_hidden()
+                    .p(px(12.))
+                    .gap(px(10.))
                     .cursor_pointer()
-                    .hover(move |s| s.border_color(accent.alpha(0.6)))
+                    .hover(move |s| s.border_color(accent.alpha(0.55)).bg(hover_bg))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = weak_click.update(cx, |view, cx| view.open_context_tab(tab, cx));
                     })
                     .child(
-                        div()
-                            .w_full()
-                            .h(px(76.))
-                            .bg(gpui::rgb(tint_hex))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .overflow_hidden()
-                            .child(preview),
-                    )
-                    .child(
                         h_flex()
                             .w_full()
-                            .h(px(34.))
-                            .px(px(10.))
                             .items_center()
                             .justify_between()
-                            .border_t_1()
-                            .border_color(border_col.alpha(0.7))
+                            .gap(px(8.))
                             .child(
-                                h_flex()
-                                    .gap(px(6.))
+                                div()
+                                    .size(px(32.))
+                                    .flex_shrink_0()
+                                    .rounded(px(RADIUS_MD))
+                                    .bg(icon_bg)
+                                    .flex()
                                     .items_center()
-                                    .text_color(palette.foreground)
-                                    .child(Icon::new(tab.icon()).with_size(px(13.)))
+                                    .justify_center()
                                     .child(
-                                        div()
-                                            .text_size(px(PANEL_ROW_FONT_SIZE))
-                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
-                                            .child(tab.label()),
+                                        Icon::new(tab.icon())
+                                            .with_size(px(16.))
+                                            .text_color(icon_fg),
                                     ),
+                            )
+                            .child(status_el),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(PANEL_ROW_FONT_SIZE))
+                                    .line_height(px(PANEL_ROW_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                    .text_color(palette.foreground)
+                                    .child(tab.label()),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .truncate()
                                     .text_size(px(CAPTION_FONT_SIZE))
+                                    .line_height(px(CAPTION_LINE_HEIGHT))
                                     .text_color(palette.muted)
-                                    .child(if is_open { "已打开" } else { tab.shortcut() }),
+                                    .child(tab.description()),
                             ),
                     ),
                 move || format!("wb-context-pick-{key}"),
@@ -3340,7 +3012,7 @@ impl WorkbenchView {
                     .gap(px(5.))
                     .flex_shrink_0()
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(RADIUS_MD))
                     .text_size(px(PANEL_ROW_FONT_SIZE))
                     .line_height(px(PANEL_ROW_LINE_HEIGHT))
                     .font_weight(FontWeight(if active {
@@ -3588,7 +3260,7 @@ impl WorkbenchView {
     fn render_git_checkbox(
         id: ElementId,
         state: GitCheckState,
-        is_dark: bool,
+        unchecked_bg: Hsla,
         accent: Hsla,
         border_col: Hsla,
         on_toggle: impl Fn(&mut App) + 'static,
@@ -3597,10 +3269,8 @@ impl WorkbenchView {
         let partial = state == GitCheckState::Partial;
         let bg = if checked || partial {
             accent
-        } else if is_dark {
-            gpui::rgb(0x27272a).into()
         } else {
-            gpui::white()
+            unchecked_bg
         };
         let border = if checked || partial {
             accent
@@ -3611,7 +3281,7 @@ impl WorkbenchView {
             .id(id)
             .size(px(15.))
             .flex_shrink_0()
-            .rounded(px(4.))
+            .rounded(px(RADIUS_XS))
             .border_1()
             .border_color(border)
             .bg(bg)
@@ -3647,12 +3317,16 @@ impl WorkbenchView {
         if !root.join(".git").exists() {
             return centered_hint("当前工作区不是 Git 仓库", palette);
         }
-        let is_dark = cx.theme().mode.is_dark();
-        let accent = cx.theme().accent;
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let sem = semantic_palette(theme);
+        let checkbox_unchecked_bg = surface_raised(theme);
+        let commit_input_bg = surface_elevated(theme);
+        let accent = theme.accent;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
         let border_col = palette.border.alpha(if is_dark { 0.55 } else { 0.65 });
-        let hover_bg = cx.theme().muted.alpha(if is_dark { 0.30 } else { 0.42 });
+        let hover_bg = theme.muted.alpha(if is_dark { 0.30 } else { 0.42 });
 
         let status = self.context_panel.git.clone().unwrap_or_default();
         let sub_tab = self.context_panel.git_sub_tab;
@@ -3946,7 +3620,7 @@ impl WorkbenchView {
                             let chk = Self::render_git_checkbox(
                                 ElementId::NamedInteger("wb-git-dir-chk".into(), row_idx as u64),
                                 check_state,
-                                is_dark,
+                                checkbox_unchecked_bg,
                                 accent,
                                 border_col,
                                 move |cx| {
@@ -3987,7 +3661,7 @@ impl WorkbenchView {
                                 .child(
                                     Icon::new(IconName::Folder)
                                         .with_size(px(14.))
-                                        .text_color(gpui::rgb(0x60a5fa)),
+                                        .text_color(sem.info),
                                 )
                                 .child(
                                     div()
@@ -4033,7 +3707,7 @@ impl WorkbenchView {
                                 } else {
                                     GitCheckState::Unchecked
                                 },
-                                is_dark,
+                                checkbox_unchecked_bg,
                                 accent,
                                 border_col,
                                 move |cx| {
@@ -4143,7 +3817,7 @@ impl WorkbenchView {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded(px(4.))
+                                                    .rounded(px(RADIUS_XS))
                                                     .opacity(0.0)
                                                     .group_hover("wb-git-file-row", |s| {
                                                         s.opacity(1.0)
@@ -4218,7 +3892,7 @@ impl WorkbenchView {
                         .w_full()
                         .mt(px(8.))
                         .overflow_hidden()
-                        .rounded(px(10.))
+                        .rounded(px(RADIUS_MD))
                         .bg(palette.surface.alpha(0.45))
                         .border_1()
                         .border_color(border_col)
@@ -4312,7 +3986,7 @@ impl WorkbenchView {
                 let select_all_box = Self::render_git_checkbox(
                     "wb-git-select-all".into(),
                     select_all_state,
-                    is_dark,
+                    checkbox_unchecked_bg,
                     accent,
                     border_col,
                     move |cx| {
@@ -4340,14 +4014,10 @@ impl WorkbenchView {
                     .child(
                         div()
                             .w_full()
-                            .rounded(px(10.))
+                            .rounded(px(RADIUS_MD))
                             .border_1()
                             .border_color(border_col)
-                            .bg(if is_dark {
-                                gpui::rgb(0x1c1c1f).into()
-                            } else {
-                                cx.theme().background
-                            })
+                            .bg(commit_input_bg)
                             .px(px(2.))
                             .py(px(2.))
                             .child(
@@ -4412,7 +4082,7 @@ impl WorkbenchView {
                 } else if self.context_panel.git_history.is_empty() && total_changes == 0 {
                     centered_hint("暂无提交记录", palette)
                 } else {
-                    let rail_blue: Hsla = gpui::rgb(0x2563eb).into();
+                    let rail_blue: Hsla = sem.info;
                     let halo_blue = rail_blue.alpha(0.22);
                     let total_commits = self.context_panel.git_history.len();
                     let has_uncommitted = total_changes > 0;
@@ -4798,7 +4468,7 @@ impl WorkbenchView {
                             .gap(px(6.))
                             .items_center()
                             .flex_shrink_0()
-                            .rounded(px(7.))
+                            .rounded(px(RADIUS_MD))
                             .cursor_pointer()
                             .hover(|style| style.bg(palette.foreground.alpha(0.045)))
                             .child(file_type_badge(name, palette))
@@ -4895,28 +4565,17 @@ impl WorkbenchView {
         let now = Instant::now();
         let reduce_motion = self.app_state.read(cx).reduce_motion();
         let mut any_running = false;
-        let is_dark = cx.theme().mode.is_dark();
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         let card_bg = if is_dark {
-            gpui::white().alpha(0.03)
+            surface_elevated(theme)
         } else {
-            gpui::black().alpha(0.025)
+            theme.foreground.alpha(0.025)
         };
         let card_border = palette.border.alpha(if is_dark { 0.35 } else { 0.45 });
-        let chip_bg = if is_dark {
-            gpui::white().alpha(0.06)
-        } else {
-            gpui::black().alpha(0.05)
-        };
-        let btn_bg = if is_dark {
-            gpui::white().alpha(0.045)
-        } else {
-            gpui::black().alpha(0.035)
-        };
-        let btn_hover = if is_dark {
-            gpui::white().alpha(0.09)
-        } else {
-            gpui::black().alpha(0.07)
-        };
+        let chip_bg = theme.foreground.alpha(if is_dark { 0.06 } else { 0.05 });
+        let btn_bg = theme.foreground.alpha(if is_dark { 0.045 } else { 0.035 });
+        let btn_hover = theme.foreground.alpha(if is_dark { 0.09 } else { 0.07 });
         let info_tint = cx.theme().info.alpha(0.14);
         let info_fg = cx.theme().info;
         let ok_fg = cx.theme().success;
@@ -4980,9 +4639,9 @@ impl WorkbenchView {
             div()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(5.))
+                .rounded(px(RADIUS_XS))
                 .bg(chip_bg)
-                .text_size(px(10.5))
+                .text_size(px(CAPTION_FONT_SIZE))
                 .text_color(palette.muted)
                 .child("本机 · 主工作区"),
         );
@@ -4993,7 +4652,7 @@ impl WorkbenchView {
                     .gap(px(3.))
                     .px(px(6.))
                     .py(px(1.))
-                    .rounded(px(5.))
+                    .rounded(px(RADIUS_XS))
                     .bg(chip_bg)
                     .text_size(px(11.))
                     .text_color(palette.foreground.alpha(0.85))
@@ -5056,9 +4715,9 @@ impl WorkbenchView {
                                 .flex_shrink_0()
                                 .px(px(6.))
                                 .py(px(1.))
-                                .rounded(px(999.))
+                                .rounded_full()
                                 .bg(chip_bg)
-                                .text_size(px(11.))
+                                .text_size(px(CAPTION_FONT_SIZE))
                                 .text_color(palette.muted)
                                 .child(format!("{ws_sessions} 会话")),
                         )
@@ -5189,7 +4848,7 @@ impl WorkbenchView {
                 .id("wb-board-project-card")
                 .w_full()
                 .flex_shrink_0()
-                .rounded(px(12.))
+                .rounded(px(RADIUS_LG))
                 .border_1()
                 .border_color(card_border)
                 .bg(card_bg)
@@ -5281,7 +4940,7 @@ impl WorkbenchView {
                 .gap(px(5.))
                 .items_center()
                 .justify_center()
-                .rounded(px(7.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(card_border)
                 .bg(btn_bg)
@@ -5349,9 +5008,9 @@ impl WorkbenchView {
                                     div()
                                         .px(px(5.))
                                         .py(px(1.))
-                                        .rounded(px(4.))
+                                        .rounded(px(RADIUS_XS))
                                         .bg(chip_bg)
-                                        .text_size(px(10.5))
+                                        .text_size(px(CAPTION_FONT_SIZE))
                                         .text_color(palette.muted)
                                         .child("主工作区"),
                                 ),
@@ -5452,7 +5111,7 @@ impl WorkbenchView {
                 .id("wb-board-git")
                 .w_full()
                 .flex_shrink_0()
-                .rounded(px(12.))
+                .rounded(px(RADIUS_LG))
                 .border_1()
                 .border_color(card_border)
                 .bg(card_bg)
@@ -5536,7 +5195,7 @@ impl WorkbenchView {
                         .py(px(6.))
                         .gap(px(8.))
                         .items_center()
-                        .rounded(px(7.))
+                        .rounded(px(RADIUS_MD))
                         .cursor_pointer()
                         .hover(move |style| style.bg(btn_hover))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -5564,9 +5223,9 @@ impl WorkbenchView {
                                 .flex_shrink_0()
                                 .px(px(5.))
                                 .py(px(1.))
-                                .rounded(px(4.))
+                                .rounded(px(RADIUS_XS))
                                 .bg(ok_tint)
-                                .text_size(px(10.5))
+                                .text_size(px(CAPTION_FONT_SIZE))
                                 .text_color(ok_fg)
                                 .child("运行"),
                         )
@@ -5578,7 +5237,7 @@ impl WorkbenchView {
                                 .px(px(6.5))
                                 .gap(px(4.))
                                 .items_center()
-                                .rounded(px(5.))
+                                .rounded(px(RADIUS_SM))
                                 .border_1()
                                 .border_color(danger_border)
                                 .bg(danger_tint)
@@ -5670,7 +5329,7 @@ impl WorkbenchView {
                             .child(
                                 div()
                                     .size(px(6.))
-                                    .rounded(px(999.))
+                                    .rounded_full()
                                     .bg(palette.muted.alpha(0.6)),
                             )
                             .child(
@@ -5705,7 +5364,7 @@ impl WorkbenchView {
                 .id("wb-board-terminal")
                 .w_full()
                 .flex_shrink_0()
-                .rounded(px(12.))
+                .rounded(px(RADIUS_LG))
                 .border_1()
                 .border_color(card_border)
                 .bg(card_bg)
@@ -5904,7 +5563,7 @@ impl WorkbenchView {
                         .gap(px(6.))
                         .items_center()
                         .flex_shrink_0()
-                        .rounded(px(8.))
+                        .rounded(px(RADIUS_MD))
                         .cursor_pointer()
                         .when(active, |el| el.bg(row_active_bg))
                         .hover(move |style| style.bg(row_hover_bg))
@@ -5927,7 +5586,7 @@ impl WorkbenchView {
                             div()
                                 .flex_shrink_0()
                                 .size(px(6.))
-                                .rounded(px(999.))
+                                .rounded_full()
                                 .bg(running_color),
                         )
                         .child(
@@ -6253,7 +5912,7 @@ fn push_tree_row(
         .gap(px(6.))
         .items_center()
         .flex_shrink_0()
-        .rounded(px(7.))
+        .rounded(px(RADIUS_MD))
         .text_size(px(PANEL_ROW_FONT_SIZE))
         .line_height(px(PANEL_ROW_LINE_HEIGHT))
         .text_color(row_text_color)
@@ -6331,7 +5990,7 @@ fn push_filter_row(
             .gap(px(6.))
             .items_center()
             .flex_shrink_0()
-            .rounded(px(7.))
+            .rounded(px(RADIUS_MD))
             .text_size(px(PANEL_ROW_FONT_SIZE))
             .line_height(px(PANEL_ROW_LINE_HEIGHT))
             .text_color(palette.foreground)

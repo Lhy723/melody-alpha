@@ -34,8 +34,10 @@ use crate::plugins::renderer::{
     MarkdownHighlightStyle,
 };
 use crate::theme_bridge::{
-    ShellPalette, CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, SMALL_FONT_SIZE, WEIGHT_SEMIBOLD,
+    surface_elevated, surface_raised, ShellPalette, CAPTION_FONT_SIZE, CODE_LINE_HEIGHT,
+    SMALL_FONT_SIZE, WEIGHT_SEMIBOLD,
 };
+use crate::ui::{elevation_card, RADIUS_MD, RADIUS_SM};
 
 /// Kettu 预览工具栏字号（`--text-small`）。
 const PREVIEW_TOOLBAR_FONT_SIZE: f32 = SMALL_FONT_SIZE;
@@ -1799,6 +1801,7 @@ pub fn render_preview(
             palette,
             selection,
             motion_enabled,
+            cx,
         ),
         PreviewContent::Binary { size_bytes } => preview_note(
             IconName::FileText,
@@ -2002,7 +2005,7 @@ fn render_text_preview(
             cx,
         ),
         TextPreviewKind::Csv | TextPreviewKind::Tsv => {
-            render_csv_preview(text, kind, palette, selection)
+            render_csv_preview(text, kind, palette, selection, cx)
         }
         TextPreviewKind::Html => render_html_source_preview(text, palette, selection, cx),
         TextPreviewKind::Code | TextPreviewKind::Plain => {
@@ -2090,11 +2093,7 @@ fn render_find_bar(
         .into_any_element();
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
-    let bar_bg: Hsla = if is_dark {
-        gpui::rgb(0x1c1c1f).into()
-    } else {
-        theme.background
-    };
+    let bar_bg = surface_elevated(theme);
     let bar_border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
     let _ = selection;
     let bar = h_flex()
@@ -2106,26 +2105,11 @@ fn render_find_bar(
         .items_center()
         .gap(px(6.))
         .px(px(10.))
-        .rounded(px(10.))
+        .rounded(px(RADIUS_MD))
         .border_1()
         .border_color(bar_border)
         .bg(bar_bg)
-        .shadow(vec![
-            gpui_kit::component::box_shadow(
-                0.,
-                4.,
-                14.,
-                0.,
-                black().opacity(if is_dark { 0.30 } else { 0.08 }),
-            ),
-            gpui_kit::component::box_shadow(
-                0.,
-                1.,
-                3.,
-                0.,
-                black().opacity(if is_dark { 0.22 } else { 0.05 }),
-            ),
-        ])
+        .shadow(elevation_card(is_dark))
         .capture_action(move |_: &Escape, window, cx| {
             cx.stop_propagation();
             close_find(cx, window);
@@ -2214,10 +2198,10 @@ fn render_numbered_text_preview(
         .theme()
         .foreground
         .alpha(if is_dark { 0.18 } else { 0.10 });
-    let code_block_bg: Hsla = if is_dark {
-        rgb(0x1b1b1f).into()
+    let code_block_bg = if is_dark {
+        surface_elevated(cx.theme())
     } else {
-        rgb(0xf5f5f7).into()
+        cx.theme().muted.alpha(0.55)
     };
     let active_bg = cx.theme().warning.alpha(0.55);
     let run_font = font(mono.clone());
@@ -2341,11 +2325,10 @@ fn render_numbered_text_preview(
     if copy_running {
         window.request_animation_frame();
     }
-    let hover_bg = if is_dark {
-        gpui::white().alpha(0.08)
-    } else {
-        gpui::black().alpha(0.06)
-    };
+    let hover_bg = cx
+        .theme()
+        .foreground
+        .alpha(if is_dark { 0.08 } else { 0.06 });
     let floating_copy = copy_payload.map(|payload| {
         let state_for_click = copy_state.clone();
         let copy_id = SharedString::from(format!("artifact-preview-copy-{relative_path}"));
@@ -2360,7 +2343,7 @@ fn render_numbered_text_preview(
             .top(px(6.))
             .right(px(8.))
             .size(px(26.))
-            .rounded(px(6.))
+            .rounded(px(RADIUS_SM))
             .flex()
             .items_center()
             .justify_center()
@@ -2418,7 +2401,7 @@ fn render_numbered_text_preview(
                 )))
                 .relative()
                 .w_full()
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .bg(code_block_bg)
@@ -2586,11 +2569,10 @@ fn render_markdown_preview(
     let token_palette = palette_from_app(cx);
     let chunks = split_markdown_chunks(text);
     let is_dark = cx.theme().mode.is_dark();
-    let hover_bg = if is_dark {
-        gpui::white().alpha(0.06)
-    } else {
-        gpui::black().alpha(0.04)
-    };
+    let hover_bg = cx
+        .theme()
+        .foreground
+        .alpha(if is_dark { 0.06 } else { 0.04 });
     let highlight_style = MarkdownHighlightStyle {
         inactive_bg: cx
             .theme()
@@ -2658,7 +2640,7 @@ fn render_markdown_preview(
         .flex_shrink_0()
         .gap(px(2.))
         .p(px(10.))
-        .rounded(px(10.))
+        .rounded(px(RADIUS_MD))
         .border_1()
         .border_color(palette.muted_text.alpha(0.14))
         .child(
@@ -2748,7 +2730,7 @@ fn render_markdown_preview(
                 .right_0()
                 .top(px(glide_rect.y))
                 .h(px(glide_rect.height))
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .bg(hover_bg)
                 .opacity(glide_opacity),
         );
@@ -2770,7 +2752,7 @@ fn render_markdown_preview(
                 .gap(px(6.))
                 .pl(px(6. + indent))
                 .pr(px(6.))
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .cursor_pointer()
                 .on_hover(move |hovered, _, cx| {
                     if *hovered {
@@ -2822,6 +2804,7 @@ fn render_csv_preview(
     kind: TextPreviewKind,
     palette: &ShellPalette,
     selection: Hsla,
+    cx: &App,
 ) -> AnyElement {
     let delimiter = kind.delimiter().unwrap_or(',');
     let table = parse_csv_table(text, delimiter, PREVIEW_TABLE_MAX_ROWS);
@@ -2889,17 +2872,15 @@ fn render_csv_preview(
         );
     }
 
-    let is_dark = selection.l < 0.5;
-    let subtle_bg: Hsla = if is_dark {
-        rgb(0x2a2a2d).into()
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let subtle_bg = if is_dark {
+        surface_raised(theme)
     } else {
-        rgb(0xf4f4f5).into()
+        theme.muted
     };
-    let hover_bg = if is_dark {
-        gpui::white().alpha(0.06)
-    } else {
-        gpui::black().alpha(0.04)
-    };
+    let hover_bg = theme.foreground.alpha(if is_dark { 0.06 } else { 0.04 });
+    let _ = selection;
     let border = palette.muted_text.alpha(0.12);
     let total_width = TABLE_ROW_HEAD_WIDTH + TABLE_COLUMN_WIDTH * table.total_columns as f32;
     let mut header_row = h_flex()
@@ -2944,7 +2925,7 @@ fn render_csv_preview(
     }
     let mut grid = v_flex()
         .w(px(total_width))
-        .rounded(px(10.))
+        .rounded(px(RADIUS_MD))
         .border_1()
         .border_color(palette.muted_text.alpha(0.14))
         .child(header_row);
@@ -3012,10 +2993,11 @@ fn render_html_source_preview(
 ) -> AnyElement {
     let sanitized = sanitize_html_source(text);
     let mono = cx.theme().mono_font_family.clone();
-    let code_block_bg: Hsla = if cx.theme().mode.is_dark() {
-        rgb(0x1b1b1f).into()
+    let theme = cx.theme();
+    let code_block_bg = if theme.mode.is_dark() {
+        surface_elevated(theme)
     } else {
-        rgb(0xf5f5f7).into()
+        theme.muted.alpha(0.55)
     };
     let _ = selection;
     v_flex()
@@ -3031,7 +3013,7 @@ fn render_html_source_preview(
         .child(
             div()
                 .w_full()
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .bg(code_block_bg)
@@ -3058,6 +3040,7 @@ fn render_image_preview(
     palette: &ShellPalette,
     selection: Hsla,
     motion_enabled: bool,
+    cx: &App,
 ) -> AnyElement {
     let dimensions = image_dimensions(kind, bytes);
     let zoom = snapshot.zoom;
@@ -3153,11 +3136,13 @@ fn render_image_preview(
                 .child(dims_label),
         );
 
-    let subtle_bg: Hsla = if selection.l < 0.5 {
-        rgb(0x2a2a2d).into()
+    let theme = cx.theme();
+    let subtle_bg = if theme.mode.is_dark() {
+        surface_raised(theme)
     } else {
-        rgb(0xf4f4f5).into()
+        theme.muted
     };
+    let _ = selection;
     let stage: AnyElement = match (zoom, dimensions) {
         (ImageZoom::Scale(scale), Some((width, height))) => {
             let scaled_width = (width as f32 * scale).max(1.0);
@@ -3192,7 +3177,7 @@ fn render_image_preview(
                 .overflow_y_scroll()
                 .track_scroll(&snapshot.image_stage)
                 .p(px(IMAGE_STAGE_PADDING))
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .bg(subtle_bg)
@@ -3231,7 +3216,7 @@ fn render_image_preview(
                 .justify_center()
                 .track_scroll(&snapshot.image_stage)
                 .p(px(IMAGE_STAGE_PADDING))
-                .rounded(px(10.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(palette.muted_text.alpha(0.14))
                 .bg(subtle_bg)
@@ -3288,7 +3273,7 @@ fn preview_note(icon: IconName, title: &str, body: &str, palette: &ShellPalette)
         .gap(px(8.))
         .py(px(40.))
         .px(px(16.))
-        .rounded(px(10.))
+        .rounded(px(RADIUS_MD))
         .border_1()
         .border_color(palette.muted_text.alpha(0.14))
         .child(Icon::new(icon).size_6().text_color(palette.muted_text))
