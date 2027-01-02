@@ -694,7 +694,7 @@ impl ShellView {
         };
 
         // 设置侧栏搜索框：输入即过滤，`Esc` 由侧栏负责清空。
-        let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置项"));
+        let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
         let settings_search_observation =
             cx.subscribe(&settings_search, |_, _, _: &InputEvent, cx| cx.notify());
 

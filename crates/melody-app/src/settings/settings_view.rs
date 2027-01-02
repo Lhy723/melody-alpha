@@ -36,11 +36,11 @@ use crate::settings::notification_page::NotificationPage;
 use crate::settings::reset_page::ResetPage;
 use crate::settings::shortcuts_page::ShortcutsPage;
 use crate::settings::workflows_page::WorkflowsPage;
-use crate::settings::{SettingsEntry, SidebarWidthHandler};
+use crate::settings::{
+    SettingsEntry, SidebarWidthHandler, SETTINGS_PAGE_MAX_WIDTH, SETTINGS_PAGE_PADDING_BOTTOM,
+    SETTINGS_PAGE_PADDING_TOP, SETTINGS_PAGE_PADDING_X, SETTINGS_SECTION_HEADER_BOTTOM,
+};
 use crate::theme_bridge;
-
-/// 主卡片内的左右内边距。
-const PAGE_PADDING_X: Pixels = px(24.);
 
 /// 设置页容器。
 pub struct SettingsView {
@@ -202,17 +202,17 @@ impl SettingsView {
         match entry {
             SettingsEntry::General => 0,
             SettingsEntry::Appearance => 1,
-            SettingsEntry::Chat => 2,
-            SettingsEntry::Agents => 3,
-            SettingsEntry::McpServers => 4,
-            SettingsEntry::Workflows => 5,
-            SettingsEntry::Notifications => 6,
-            SettingsEntry::LayoutAndTabs => 7,
-            SettingsEntry::Shortcuts => 8,
-            SettingsEntry::About => 9,
-            SettingsEntry::PluginSettings { .. } => 10,
-            SettingsEntry::ConfigImportExport => 11,
-            SettingsEntry::ResetAndCleanup => 12,
+            SettingsEntry::LayoutAndTabs => 2,
+            SettingsEntry::Chat => 3,
+            SettingsEntry::Notifications => 4,
+            SettingsEntry::Shortcuts => 5,
+            SettingsEntry::Agents => 6,
+            SettingsEntry::McpServers => 7,
+            SettingsEntry::Workflows => 8,
+            SettingsEntry::PluginSettings { .. } => 9,
+            SettingsEntry::ConfigImportExport => 10,
+            SettingsEntry::ResetAndCleanup => 11,
+            SettingsEntry::About => 12,
         }
     }
 
@@ -251,8 +251,6 @@ impl Render for SettingsView {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let typography = theme_bridge::typography(self.app_state.read(cx).appearance());
-        // 关于页自己居中排版，其余页左对齐。
-        let centered = entry == SettingsEntry::About;
         let motion_enabled = crate::motion::motion_enabled(cx);
         let now = Instant::now();
         if self.enter_dirty {
@@ -276,15 +274,15 @@ impl Render for SettingsView {
         let offset_y = 8.0 * self.entry_dir * (1.0 - progress);
         let body = self.render_body(cx);
 
-        // 对齐 Kettu `.kettu-settings__body`：标题 + 副标题 + 卡片作为整体平滑进入，
-        // 避免标题瞬间硬切而卡片在下方单独晃动；低门槛透明度消除首帧闪白。
+        // 对齐 Kettu `.kettu-settings__body`：全部页面统一 `max-width: 640px`
+        // 居中列、左对齐页头与卡片，标题 + 副标题 + 卡片作为整体平滑进入。
         let sheet = v_flex()
             .id(SharedString::from(format!(
                 "settings-sheet-{}",
                 entry.key()
             )))
             .w_full()
-            .when(centered, |this| this.items_center())
+            .max_w(SETTINGS_PAGE_MAX_WIDTH)
             .when(motion_enabled && self.enter_t.is_running(now), |this| {
                 this.opacity(opacity).relative().top(px(offset_y))
             })
@@ -293,9 +291,7 @@ impl Render for SettingsView {
                     .w_full()
                     .flex_shrink_0()
                     .gap(px(4.))
-                    .pt(px(24.))
-                    .pb(px(16.))
-                    .when(centered, |this| this.items_center())
+                    .pb(SETTINGS_SECTION_HEADER_BOTTOM)
                     .child(
                         div()
                             .text_size(px(typography.title_size))
@@ -319,9 +315,10 @@ impl Render for SettingsView {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(PAGE_PADDING_X)
-                .pb(px(28.))
-                .when(centered, |this| this.items_center())
+                .items_center()
+                .px(SETTINGS_PAGE_PADDING_X)
+                .pt(SETTINGS_PAGE_PADDING_TOP)
+                .pb(SETTINGS_PAGE_PADDING_BOTTOM)
                 .child(sheet),
         )
     }

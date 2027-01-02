@@ -33,7 +33,7 @@ use crate::services::AppServices;
 use crate::settings::{
     hint_line, setting_row, settings_group, SETTINGS_CAPTION_FONT_SIZE,
     SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_CODE_FONT_SIZE, SETTINGS_CODE_LINE_HEIGHT,
-    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
+    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP, SETTINGS_ROW_FONT_SIZE,
     SETTINGS_ROW_LINE_HEIGHT,
 };
 use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
@@ -1384,7 +1384,7 @@ impl Render for McpPage {
         let mut page = v_flex()
             .id("mcp-page")
             .w_full()
-            .gap(px(16.))
+            .gap(SETTINGS_PAGE_GAP)
             .child(settings_group(
                 "MCP 服务器",
                 Some("配置保存在 config.json；启用的条目随 ACP session/new 注入 Agent"),

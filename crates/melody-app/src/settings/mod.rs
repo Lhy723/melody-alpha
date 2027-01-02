@@ -35,6 +35,7 @@ pub mod workflows_page;
 
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{box_shadow, h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -53,6 +54,18 @@ use crate::theme_bridge::{
 /// 插值，避免滑块与侧栏脱节），同时写 `AppState`（内部防抖落盘）。
 pub type SidebarWidthHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
+/// 设置页内容列最大宽度（对齐 Kettu `.kettu-settings__body` `max-width: 640px`）。
+pub(crate) const SETTINGS_PAGE_MAX_WIDTH: Pixels = px(640.);
+/// 设置页左右页边距（对齐 Kettu `padding: 40px 32px 48px`）。
+pub(crate) const SETTINGS_PAGE_PADDING_X: Pixels = px(32.);
+/// 设置页顶部页边距。
+pub(crate) const SETTINGS_PAGE_PADDING_TOP: Pixels = px(32.);
+/// 设置页底部页边距。
+pub(crate) const SETTINGS_PAGE_PADDING_BOTTOM: Pixels = px(48.);
+/// 设置页各分组卡片之间的垂直间距。
+pub(crate) const SETTINGS_PAGE_GAP: Pixels = px(20.);
+/// 设置页顶部标题区与第一张卡片之间的间距。
+pub(crate) const SETTINGS_SECTION_HEADER_BOTTOM: Pixels = px(20.);
 /// 设置分组卡片的圆角（对齐 Kettu `--radius-card` = 12px）。
 pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(12.);
 
@@ -307,25 +320,28 @@ pub(crate) fn status_dot_badge(
         .into_any_element()
 }
 
-/// 设置侧栏的分组。
+/// 设置侧栏的分组（对齐 Kettu：客户端偏好 / 智能体与扩展 / 插件 / 数据与关于）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
-    /// 应用级设置。
-    Application,
+    /// 偏好设置：界面与日常交互偏好。
+    Preferences,
+    /// Agent 与扩展：智能体、MCP 与工作流编排。
+    AgentsAndExtensions,
     /// 插件（只有已安装且声明了设置项的插件才有子页；插件本身的管理与市场
     /// 浏览已经搬到独立的一级「插件中心」页面）。
     Plugins,
-    /// 数据与隐私。
-    DataPrivacy,
+    /// 数据与关于：配置导入导出、重置清理与版本信息。
+    DataAndAbout,
 }
 
 impl SettingsSection {
-    /// 分组标题。
+    /// 分组标题（供无障碍标签与单测使用）。
     pub fn title(self) -> &'static str {
         match self {
-            Self::Application => "应用",
+            Self::Preferences => "偏好设置",
+            Self::AgentsAndExtensions => "Agent 与扩展",
             Self::Plugins => "插件",
-            Self::DataPrivacy => "数据与隐私",
+            Self::DataAndAbout => "数据与关于",
         }
     }
 
@@ -336,17 +352,18 @@ impl SettingsSection {
     /// 插件启停不影响设置入口：禁用后仍可以先改配置再启用。
     pub fn entries(self, plugins: &[PluginSummary]) -> Vec<SettingsEntry> {
         match self {
-            Self::Application => vec![
+            Self::Preferences => vec![
                 SettingsEntry::General,
                 SettingsEntry::Appearance,
+                SettingsEntry::LayoutAndTabs,
                 SettingsEntry::Chat,
+                SettingsEntry::Notifications,
+                SettingsEntry::Shortcuts,
+            ],
+            Self::AgentsAndExtensions => vec![
                 SettingsEntry::Agents,
                 SettingsEntry::McpServers,
                 SettingsEntry::Workflows,
-                SettingsEntry::Notifications,
-                SettingsEntry::LayoutAndTabs,
-                SettingsEntry::Shortcuts,
-                SettingsEntry::About,
             ],
             Self::Plugins => plugins
                 .iter()
@@ -356,16 +373,21 @@ impl SettingsSection {
                     name: plugin.name.clone(),
                 })
                 .collect(),
-            Self::DataPrivacy => vec![
+            Self::DataAndAbout => vec![
                 SettingsEntry::ConfigImportExport,
                 SettingsEntry::ResetAndCleanup,
+                SettingsEntry::About,
             ],
         }
     }
 
-    /// 全部分组（侧栏渲染顺序；单测用）。
-    #[cfg(test)]
-    pub const ALL: [Self; 3] = [Self::Application, Self::Plugins, Self::DataPrivacy];
+    /// 全部分组（侧栏渲染顺序）。
+    pub const ALL: [Self; 4] = [
+        Self::Preferences,
+        Self::AgentsAndExtensions,
+        Self::Plugins,
+        Self::DataAndAbout,
+    ];
 }
 
 /// 设置侧栏的全部入口。
@@ -408,23 +430,42 @@ pub enum SettingsEntry {
 impl SettingsEntry {
     /// 静态入口（不含插件动态子页；单测用来校验分组与标题的完整性）。
     ///
-    /// 顺序与侧栏分组一致：应用分组 10 项 + 数据与隐私分组 2 项，共 12 个
-    /// 带命令面板入口的设置页。
+    /// 顺序与侧栏分组一致：偏好设置 6 项 + Agent 与扩展 3 项 + 数据与关于 3 项，
+    /// 共 12 个带命令面板入口的设置页。
     #[cfg(test)]
     pub const ALL: [Self; 12] = [
         Self::General,
         Self::Appearance,
+        Self::LayoutAndTabs,
         Self::Chat,
+        Self::Notifications,
+        Self::Shortcuts,
         Self::Agents,
         Self::McpServers,
         Self::Workflows,
-        Self::Notifications,
-        Self::LayoutAndTabs,
-        Self::Shortcuts,
-        Self::About,
         Self::ConfigImportExport,
         Self::ResetAndCleanup,
+        Self::About,
     ];
+
+    /// 侧栏导航图标（映射到 Hugeicons，对齐 Kettu 设置侧栏）。
+    pub fn icon(&self) -> IconName {
+        match self {
+            Self::General => IconName::Settings,
+            Self::Appearance => IconName::Palette,
+            Self::Chat => IconName::MessageCircle,
+            Self::Agents => IconName::Sparkles,
+            Self::McpServers => IconName::Network,
+            Self::Workflows => IconName::Workflow,
+            Self::Notifications => IconName::Bell,
+            Self::LayoutAndTabs => IconName::PanelLeft,
+            Self::Shortcuts => IconName::Keyboard,
+            Self::About => IconName::Info,
+            Self::PluginSettings { .. } => IconName::Puzzle,
+            Self::ConfigImportExport => IconName::ArrowUpDown,
+            Self::ResetAndCleanup => IconName::RotateCcw,
+        }
+    }
 
     /// 中文标题。
     pub fn title(&self) -> String {
@@ -448,8 +489,8 @@ impl SettingsEntry {
     /// 卡片顶部的副标题说明。
     pub fn page_description(&self) -> String {
         match self {
-            Self::General => "启动行为、默认语言与基础偏好".to_string(),
-            Self::Appearance => "选择应用中显示的颜色和字体".to_string(),
+            Self::General => "窗口置顶与关闭驻留行为".to_string(),
+            Self::Appearance => "颜色、动态效果、字体与菜单栏图标".to_string(),
             Self::Chat => "对话宽度与思考 / 工具默认展开".to_string(),
             Self::Agents => "浏览内置 Agent 预设、检测本机安装、默认选择与自定义 Agent".to_string(),
             Self::McpServers => "配置注入会话的 stdio / http / sse MCP 服务器".to_string(),
@@ -467,19 +508,7 @@ impl SettingsEntry {
     /// 搜索关键词（含该页设置项的标题与常见叫法）。
     pub fn keywords(&self) -> &'static [&'static str] {
         match self {
-            Self::General => &[
-                "常规",
-                "托盘",
-                "菜单栏",
-                "关闭窗口",
-                "最小化",
-                "驻留",
-                "启动",
-                "自动检查更新",
-                "更新通道",
-                "稳定版",
-                "测试版",
-            ],
+            Self::General => &["常规", "窗口", "置顶", "关闭窗口", "最小化", "驻留", "托盘"],
             Self::Appearance => &[
                 "颜色",
                 "模式",
@@ -491,7 +520,12 @@ impl SettingsEntry {
                 "强调色",
                 "背景色",
                 "前景色",
+                "动态效果",
+                "减弱动态效果",
+                "动画",
                 "字体",
+                "菜单栏",
+                "托盘",
                 "毛玻璃",
                 "侧栏",
                 "侧边栏",
@@ -594,7 +628,19 @@ impl SettingsEntry {
                 "⌘",
                 "菜单栏",
             ],
-            Self::About => &["关于", "版本", "架构", "更新", "诊断", "协议", "仓库"],
+            Self::About => &[
+                "关于",
+                "版本",
+                "架构",
+                "更新",
+                "自动检查更新",
+                "更新通道",
+                "稳定版",
+                "测试版",
+                "诊断",
+                "协议",
+                "仓库",
+            ],
             Self::PluginSettings { .. } => &["插件", "plugin", "设置", "配置", "参数"],
             Self::ConfigImportExport => &["配置", "导入", "导出", "备份", "JSON"],
             Self::ResetAndCleanup => &["重置", "清理", "缓存", "恢复默认", "出厂"],
@@ -605,9 +651,19 @@ impl SettingsEntry {
     #[cfg(test)]
     pub fn section(&self) -> SettingsSection {
         match self {
-            Self::ConfigImportExport | Self::ResetAndCleanup => SettingsSection::DataPrivacy,
+            Self::General
+            | Self::Appearance
+            | Self::LayoutAndTabs
+            | Self::Chat
+            | Self::Notifications
+            | Self::Shortcuts => SettingsSection::Preferences,
+            Self::Agents | Self::McpServers | Self::Workflows => {
+                SettingsSection::AgentsAndExtensions
+            }
             Self::PluginSettings { .. } => SettingsSection::Plugins,
-            _ => SettingsSection::Application,
+            Self::ConfigImportExport | Self::ResetAndCleanup | Self::About => {
+                SettingsSection::DataAndAbout
+            }
         }
     }
 
@@ -732,7 +788,7 @@ mod tests {
 
     #[test]
     fn mcp_servers_entry_is_listed_and_searchable() {
-        let entries = SettingsSection::Application.entries(&[]);
+        let entries = SettingsSection::AgentsAndExtensions.entries(&[]);
         assert!(entries.contains(&SettingsEntry::McpServers));
         let entry = SettingsEntry::McpServers;
         assert_eq!(entry.title(), "MCP 服务器");
@@ -747,10 +803,10 @@ mod tests {
 
     #[test]
     fn agents_entry_is_listed_searchable_and_matches_command_palette() {
-        let entries = SettingsSection::Application.entries(&[]);
+        let entries = SettingsSection::AgentsAndExtensions.entries(&[]);
         assert!(
             entries.contains(&SettingsEntry::Agents),
-            "Agents 设置页必须出现在应用分组里"
+            "Agents 设置页必须出现在「Agent 与扩展」分组里"
         );
         let entry = SettingsEntry::Agents;
         assert_eq!(entry.title(), "Agents");
@@ -769,7 +825,7 @@ mod tests {
             assert!(entry.matches_query(query), "Agents 页应命中 {query}");
         }
         assert!(!entry.matches_query("毛玻璃"));
-        assert_eq!(SettingsEntry::ALL[3], SettingsEntry::Agents);
+        assert_eq!(SettingsEntry::ALL[6], SettingsEntry::Agents);
 
         let Some(command) = crate::command_palette::COMMANDS
             .iter()
@@ -800,7 +856,7 @@ mod tests {
 
     #[test]
     fn workflows_entry_is_listed_and_searchable() {
-        let entries = SettingsSection::Application.entries(&[]);
+        let entries = SettingsSection::AgentsAndExtensions.entries(&[]);
         assert!(entries.contains(&SettingsEntry::Workflows));
         let entry = SettingsEntry::Workflows;
         assert_eq!(entry.title(), "工作流");

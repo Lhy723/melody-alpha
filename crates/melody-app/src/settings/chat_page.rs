@@ -9,7 +9,7 @@ use gpui_kit::*;
 use melody_core::ChatSettings;
 
 use crate::app_state::AppState;
-use crate::settings::{setting_row, settings_group};
+use crate::settings::{setting_row, settings_group, SETTINGS_PAGE_GAP};
 
 /// 对话设置页。
 pub struct ChatPage {
@@ -83,7 +83,7 @@ impl Render for ChatPage {
         let page = v_flex()
             .id("chat-page")
             .w_full()
-            .gap(px(16.))
+            .gap(SETTINGS_PAGE_GAP)
             .child(settings_group(
                 "对话区域",
                 Some("只改变对话列在窗口里的宽度，不改窗口大小"),

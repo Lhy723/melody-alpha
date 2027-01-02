@@ -16,9 +16,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState},
-    sidebar::{Sidebar, SidebarCollapsible, SidebarItem, SidebarMenuItem},
-    v_flex, ActiveTheme as _, Collapsible, Disableable as _, Icon, Selectable as _, Sizable as _,
-    Theme,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Theme,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -57,6 +55,12 @@ const SIDEBAR_HINT_LINE_HEIGHT: f32 = 16.0;
 const SETTINGS_NAV_TITLE_FONT_SIZE: f32 = 14.0;
 /// Kettu 设置侧栏标题行高。
 const SETTINGS_NAV_TITLE_LINE_HEIGHT: f32 = 20.0;
+/// Kettu 设置侧栏行间距（`gap: 1px`）。
+const SETTINGS_NAV_ROW_GAP: f32 = 1.0;
+/// Kettu 设置侧栏行圆角（px）。
+const SETTINGS_NAV_ROW_RADIUS: f32 = 8.0;
+/// Kettu 设置侧栏分组分割区总高度（上下各 6px + 中间 1px 细线）。
+const SETTINGS_NAV_DIVIDER_HEIGHT: f32 = 13.0;
 
 /// 侧边栏模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1382,59 +1386,88 @@ impl SidebarView {
     }
 }
 
-/// 设置侧栏分组：12px / 18px、字重 500、次级文字色的分组标题 + 13px 导航行。
-#[derive(Clone)]
-struct SettingsSidebarGroup {
-    label: SharedString,
-    children: Vec<SidebarMenuItem>,
+/// Kettu 设置侧栏悬停滑行填充的跨帧状态（对齐 `useSettingsNavGlide`）。
+struct SettingsNavMotionState {
+    glide: GlideTransition,
+    over: bool,
+    row: Option<usize>,
+    shown: bool,
+    row_ys: Vec<f32>,
 }
 
-impl Collapsible for SettingsSidebarGroup {
-    fn is_collapsed(&self) -> bool {
-        false
+impl SettingsNavMotionState {
+    fn new() -> Self {
+        Self {
+            glide: GlideTransition::new(
+                GlideRect::new(0.0, 0.0, 0.0, NAV_ROW_HEIGHT),
+                DURATION_GLIDE,
+            ),
+            over: false,
+            row: None,
+            shown: false,
+            row_ys: Vec::new(),
+        }
     }
 
-    fn collapsed(self, _collapsed: bool) -> Self {
-        self
+    fn enter_row(&mut self, index: usize) -> bool {
+        let changed = self.row != Some(index);
+        self.row = Some(index);
+        changed
+    }
+
+    fn set_over(&mut self, over: bool) -> bool {
+        let changed = self.over != over;
+        self.over = over;
+        if !over {
+            self.shown = false;
+        }
+        changed
+    }
+
+    fn sync(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+        row_ys: Vec<f32>,
+        active_index: Option<usize>,
+    ) {
+        self.row_ys = row_ys;
+        let len = self.row_ys.len();
+        let active_row = self.row.filter(|&ix| ix < len);
+        if active_row.is_none() {
+            self.row = None;
+        }
+        let placed = self.over && self.row.is_some();
+        let visible = placed && self.row != active_index;
+        let rect = match self.row {
+            Some(ix) => GlideRect::new(
+                0.0,
+                self.row_ys.get(ix).copied().unwrap_or(0.0),
+                0.0,
+                NAV_ROW_HEIGHT,
+            ),
+            None => self.glide.rect_at(now),
+        };
+        let fresh = placed && !self.shown;
+        if fresh && !reduce_motion && self.glide.opacity_at(now) <= 0.001 {
+            // 刚出现：先瞬移就位，随后只淡入透明度（Kettu data-glide=false）。
+            self.glide.retarget(rect, false, now, true);
+        }
+        self.glide.retarget(rect, visible, now, reduce_motion);
+        self.shown = placed;
+    }
+
+    fn layer(&self, now: Instant) -> GlideLayer {
+        GlideLayer {
+            rect: self.glide.rect_at(now),
+            opacity: self.glide.opacity_at(now),
+        }
+    }
+
+    fn is_running(&self, now: Instant) -> bool {
+        self.glide.is_running(now)
     }
 }
-
-impl SidebarItem for SettingsSidebarGroup {
-    fn render(
-        self,
-        id: impl Into<ElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> impl IntoElement {
-        let id = id.into();
-        v_flex()
-            .relative()
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .px(px(8.))
-                    .h(px(32.))
-                    .items_center()
-                    .text_size(px(SIDEBAR_GROUP_FONT_SIZE))
-                    .line_height(px(SIDEBAR_GROUP_LINE_HEIGHT))
-                    .font_weight(FontWeight(WEIGHT_MEDIUM))
-                    .text_color(cx.theme().sidebar_foreground.opacity(0.7))
-                    .child(self.label),
-            )
-            .child(
-                v_flex()
-                    .gap(px(8.))
-                    .children(self.children.into_iter().enumerate().map(|(ix, child)| {
-                        child
-                            .render(format!("{}-{}", id, ix), window, cx)
-                            .into_any_element()
-                    })),
-            )
-    }
-}
-
-/// 侧边栏内容段落：带标题的设置分组。
-type SidebarSection = SettingsSidebarGroup;
 
 impl RenderOnce for SidebarView {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -1443,36 +1476,9 @@ impl RenderOnce for SidebarView {
         }
         let palette = self.palette.clone();
         let mut plugin_panel = self.plugin.take();
-        let mut sidebar = Sidebar::new("melody-sidebar")
-            .collapsible(SidebarCollapsible::None)
-            .w_full()
-            // 底色由外层容器统一提供，避免 alpha 叠加两次；侧栏自带的分割线
-            // 也一并抹掉，左右层次只靠半透明 to 不透明卡片的自然反差。
-            .bg(transparent_black())
-            .border_color(transparent_black());
-
-        // 设置模式搜索无结果时，整块列表换成中文空状态。
-        let mut empty_state: Option<AnyElement> = None;
-
-        match self.mode {
-            SidebarMode::Settings => {
-                let query = self.settings_query(cx);
-                let groups = self.filtered_settings(&query);
-                if groups.is_empty() {
-                    empty_state = Some(self.render_settings_empty(&query));
-                } else {
-                    for (section, entries) in groups {
-                        sidebar = sidebar.child(self.render_settings_group(section, &entries));
-                    }
-                }
-            }
-            // 插件模式不使用 `Sidebar` 的分组导航：正文就是插件自己的子树。
-            // 工作台模式已在函数开头提前返回。
-            SidebarMode::Workbench | SidebarMode::Plugin => {}
-        }
 
         let header: AnyElement = match self.mode {
-            SidebarMode::Settings => self.render_settings_header(),
+            SidebarMode::Settings => self.render_settings_header(cx),
             SidebarMode::Plugin => match plugin_panel.as_ref() {
                 Some(panel) => render_plugin_header(panel),
                 None => div().into_any_element(),
@@ -1492,17 +1498,22 @@ impl RenderOnce for SidebarView {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
-            SidebarMode::Settings => match empty_state {
-                // 空状态用轻量淡入（只动 opacity）：搜索从有结果变无结果时柔和浮现，
-                // 不会让上方搜索框与分组列表发生跳动。id 只带侧栏模式、不带搜索词，
-                // 因此继续输入同类无结果关键词不会反复重播。
-                Some(empty) => animated_fade(
-                    transition_id("sidebar-empty", self.mode.key(), 0),
-                    self.motion_enabled,
-                    empty,
-                ),
-                None => sidebar.into_any_element(),
-            },
+            SidebarMode::Settings => {
+                let query = self.settings_query(cx);
+                let groups = self.filtered_settings(&query);
+                if groups.is_empty() {
+                    // 空状态用轻量淡入（只动 opacity）：搜索从有结果变无结果时柔和浮现，
+                    // 不会让上方搜索框与分组列表发生跳动。id 只带侧栏模式、不带搜索词，
+                    // 因此继续输入同类无结果关键词不会反复重播。
+                    animated_fade(
+                        transition_id("sidebar-empty", self.mode.key(), 0),
+                        self.motion_enabled,
+                        self.render_settings_empty(&query),
+                    )
+                } else {
+                    self.render_settings_nav_list(&groups, window, cx)
+                }
+            }
             // 工作台模式已在函数开头提前返回。
             SidebarMode::Workbench => div().into_any_element(),
         };
@@ -1576,17 +1587,37 @@ fn render_plugin_header(panel: &PluginSidebar) -> AnyElement {
 }
 
 impl SidebarView {
-    /// 设置顶栏：大标题 + 圆角搜索框（`Esc` 清空）。
-    fn render_settings_header(&self) -> AnyElement {
+    /// 设置顶栏：Kettu 风格标题 + 圆角搜索框（`Esc` 清空）。
+    fn render_settings_header(&self, cx: &App) -> AnyElement {
+        let is_dark = cx.theme().mode.is_dark();
+        let search_bg = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            cx.theme().background
+        };
+        let search_border = cx.theme().border.alpha(if is_dark { 0.55 } else { 0.62 });
+        let search_shadow = if is_dark {
+            vec![
+                box_shadow(0., 2., 6., 0., black().opacity(0.24)),
+                box_shadow(0., 1., 2., 0., black().opacity(0.18)),
+            ]
+        } else {
+            vec![
+                box_shadow(0., 1., 3., 0., black().opacity(0.05)),
+                box_shadow(0., 1., 1., 0., black().opacity(0.03)),
+            ]
+        };
+
         let mut header = v_flex()
             .w_full()
             .flex_shrink_0()
-            .gap(px(8.))
-            .px(px(14.))
+            .gap(px(10.))
+            .px(px(12.))
             .pt(px(2.))
-            .pb(px(8.))
+            .pb(px(10.))
             .child(
                 div()
+                    .px(px(6.))
                     .text_size(px(SETTINGS_NAV_TITLE_FONT_SIZE))
                     .line_height(px(SETTINGS_NAV_TITLE_LINE_HEIGHT))
                     .font_weight(FontWeight(WEIGHT_SEMIBOLD))
@@ -1594,25 +1625,70 @@ impl SidebarView {
             );
 
         if let Some(search) = self.settings_search.clone() {
+            let has_query = !search.read(cx).value().trim().is_empty();
             let escape_search = search.clone();
+            let clear_search = search.clone();
+            let chip_bg = self
+                .palette
+                .muted_text
+                .alpha(if is_dark { 0.22 } else { 0.14 });
             header = header.child(
-                div()
+                h_flex()
+                    .id("settings-nav-search")
                     .w_full()
+                    .h(px(32.))
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(10.))
+                    .pr(px(8.))
+                    .rounded(px(9.))
+                    .bg(search_bg)
+                    .border_1()
+                    .border_color(search_border)
+                    .shadow(search_shadow)
                     // 输入框会把用不到的 `Esc` 冒泡上来：清空搜索串，恢复完整列表。
                     .on_action(move |_: &Escape, window, cx| {
                         escape_search.update(cx, |input, cx| input.clean(window, cx));
                     })
                     .child(
-                        Input::new(&search)
-                            .small()
-                            .text_size(px(SIDEBAR_ROW_FONT_SIZE))
-                            .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).size_4()),
-                    ),
+                        Icon::new(IconName::Search)
+                            .with_size(px(14.))
+                            .text_color(self.palette.muted_text),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&search)
+                                .appearance(false)
+                                .small()
+                                .px_0()
+                                .text_size(px(SIDEBAR_ROW_FONT_SIZE)),
+                        ),
+                    )
+                    .when(has_query, |this| {
+                        this.child(
+                            div()
+                                .id("settings-nav-search-clear")
+                                .flex_shrink_0()
+                                .size(px(18.))
+                                .rounded_full()
+                                .bg(chip_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(self.palette.muted_text)
+                                .hover(|this| this.text_color(self.palette.text))
+                                .on_click(move |_, window, cx| {
+                                    clear_search.update(cx, |input, cx| input.clean(window, cx));
+                                })
+                                .child(Icon::new(IconName::X).with_size(px(10.))),
+                        )
+                    }),
             );
         } else {
             header = header.child(
                 div()
+                    .px(px(6.))
                     .text_size(px(SMALL_FONT_SIZE))
                     .line_height(px(18.))
                     .text_color(self.palette.muted_text)
@@ -1636,43 +1712,176 @@ impl SidebarView {
     /// 分组内容与顺序唯一来源是 [`SettingsSection::entries`]：静态页与插件
     /// 动态子页都由它产出，视图层不再维护副本。
     fn filtered_settings(&self, query: &str) -> Vec<(SettingsSection, Vec<SettingsEntry>)> {
-        [
-            SettingsSection::Application,
-            SettingsSection::Plugins,
-            SettingsSection::DataPrivacy,
-        ]
-        .into_iter()
-        .map(|section| {
-            let entries = section
-                .entries(&self.plugins)
-                .into_iter()
-                .filter(|entry| entry.matches_query(query))
-                .collect::<Vec<_>>();
-            (section, entries)
-        })
-        .filter(|(_, entries)| !entries.is_empty())
-        .collect()
+        SettingsSection::ALL
+            .into_iter()
+            .map(|section| {
+                let entries = section
+                    .entries(&self.plugins)
+                    .into_iter()
+                    .filter(|entry| entry.matches_query(query))
+                    .collect::<Vec<_>>();
+                (section, entries)
+            })
+            .filter(|(_, entries)| !entries.is_empty())
+            .collect()
     }
 
-    /// 一个分组导航（标题 + 入口列表）。
-    fn render_settings_group(
+    /// Kettu 风格设置导航列表：15px 图标 + 单条滑行悬停填充 + 分组细线。
+    fn render_settings_nav_list(
         &self,
-        section: SettingsSection,
-        entries: &[SettingsEntry],
-    ) -> SidebarSection {
-        SettingsSidebarGroup {
-            label: section.title().into(),
-            children: entries
-                .iter()
-                .map(|entry| {
-                    SidebarMenuItem::new(entry.title())
-                        .active(&self.active_settings == entry)
-                        .text_size(px(SIDEBAR_ROW_FONT_SIZE))
-                        .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
-                        .on_click(self.dispatch(SidebarAction::SelectSettings(entry.clone())))
-                })
-                .collect(),
+        groups: &[(SettingsSection, Vec<SettingsEntry>)],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let palette = self.palette.clone();
+        let selection = cx.theme().sidebar_accent;
+        let hover_fill = selection.alpha(0.55);
+        let active_fill = selection.alpha(0.95);
+        let hairline = palette.muted_text.alpha(0.14);
+        let reduce_motion = !self.motion_enabled;
+        let now = Instant::now();
+
+        let motion = window.use_keyed_state(
+            ElementId::Name(SharedString::from("kettu-settings-nav-motion")),
+            cx,
+            |_, _| SettingsNavMotionState::new(),
+        );
+
+        let mut row_ys = Vec::new();
+        let mut active_index = None;
+        let mut y = 0.0_f32;
+        for (group_index, (_, entries)) in groups.iter().enumerate() {
+            if group_index > 0 {
+                y += SETTINGS_NAV_DIVIDER_HEIGHT;
+            }
+            for (item_index, entry) in entries.iter().enumerate() {
+                if item_index > 0 {
+                    y += SETTINGS_NAV_ROW_GAP;
+                }
+                if &self.active_settings == entry {
+                    active_index = Some(row_ys.len());
+                }
+                row_ys.push(y);
+                y += NAV_ROW_HEIGHT;
+            }
         }
+
+        motion.update(cx, |state, _| {
+            state.sync(now, reduce_motion, row_ys, active_index);
+        });
+        let running = motion.read(cx).is_running(now);
+        let layer = motion.read(cx).layer(now);
+        if running {
+            window.request_animation_frame();
+        }
+
+        let host_motion = motion.clone();
+        let mut list = v_flex()
+            .id("settings-nav-groups")
+            .relative()
+            .w_full()
+            .on_hover(move |hovered, _window, cx| {
+                host_motion.update(cx, |state, cx| {
+                    if state.set_over(*hovered) {
+                        cx.notify();
+                    }
+                });
+            });
+
+        if let Some(fill) = layer.into_element(hover_fill, SETTINGS_NAV_ROW_RADIUS) {
+            list = list.child(fill);
+        }
+
+        let mut flat_index = 0usize;
+        for (group_index, (section, entries)) in groups.iter().enumerate() {
+            if group_index > 0 {
+                list = list.child(
+                    div()
+                        .w_full()
+                        .h(px(SETTINGS_NAV_DIVIDER_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .child(div().w_full().h(px(1.)).bg(hairline)),
+                );
+            }
+            let mut group_el = v_flex()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "settings-nav-group-{group_index}"
+                ))))
+                .w_full()
+                .gap(px(SETTINGS_NAV_ROW_GAP))
+                .aria_label(section.title());
+            for entry in entries {
+                let row_index = flat_index;
+                flat_index += 1;
+                let active = &self.active_settings == entry;
+                let row_motion = motion.clone();
+                let fg = if active {
+                    palette.text
+                } else {
+                    palette.text.alpha(0.78)
+                };
+                let icon_fg = if active {
+                    palette.text
+                } else {
+                    palette.text.alpha(0.74)
+                };
+                let row_id = format!("settings-nav-{}", entry.key());
+                let row = h_flex()
+                    .id(ElementId::Name(SharedString::from(row_id.clone())))
+                    .relative()
+                    .h(px(NAV_ROW_HEIGHT))
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(9.))
+                    .px(px(8.))
+                    .rounded(px(SETTINGS_NAV_ROW_RADIUS))
+                    .cursor_pointer()
+                    .text_color(fg)
+                    .when(active, |this| this.bg(active_fill))
+                    .on_hover(move |hovered, _window, cx| {
+                        if *hovered {
+                            row_motion.update(cx, |state, cx| {
+                                if state.enter_row(row_index) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .on_click(self.dispatch(SidebarAction::SelectSettings(entry.clone())))
+                    .child(
+                        Icon::new(entry.icon())
+                            .with_size(px(15.))
+                            .text_color(icon_fg),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(SIDEBAR_ROW_FONT_SIZE))
+                            .line_height(px(SIDEBAR_ROW_LINE_HEIGHT))
+                            .font_weight(FontWeight(if active {
+                                WEIGHT_MEDIUM
+                            } else {
+                                WEIGHT_NORMAL
+                            }))
+                            .child(entry.title()),
+                    );
+                group_el = group_el.child(row);
+            }
+            list = list.child(group_el);
+        }
+
+        div()
+            .id("settings-nav-list")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(12.))
+            .pb(px(12.))
+            .child(list)
+            .into_any_element()
     }
 
     /// 搜索无匹配时的中文空状态。

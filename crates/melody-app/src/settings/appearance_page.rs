@@ -42,9 +42,10 @@ use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     apply_appearance, hint_line, setting_row, setting_row_stacked, settings_group,
     SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_HINT_FONT_SIZE,
-    SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
+    SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP, SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
 use crate::theme_bridge::{self, preview_palette, PreviewPalette, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+use crate::tray;
 
 /// 颜色模式预览卡宽度。
 const MODE_CARD_WIDTH: Pixels = px(118.);
@@ -1276,10 +1277,37 @@ impl Render for AppearancePage {
         let appearance = self.app_state.read(cx).appearance().clone();
         let preset = appearance.resolved_preset();
 
+        let tray_enabled = self.app_state.read(cx).tray_enabled();
+        let tray_switch = {
+            let app_state = self.app_state.clone();
+            Switch::new("appearance-tray-enabled")
+                .checked(tray_enabled)
+                .tooltip("关闭后菜单栏不再显示托盘图标，主窗口关闭即退出应用")
+                .on_change(move |checked, _, cx| {
+                    let enabled = *checked;
+                    app_state.update(cx, |state, cx| state.set_tray_enabled(enabled, cx));
+                    tray::set_tray_visible(enabled, cx);
+                })
+        };
+        let tray_group_title = if cfg!(target_os = "macos") {
+            "菜单栏图标"
+        } else if cfg!(target_os = "windows") {
+            "通知区域图标"
+        } else {
+            "系统托盘图标"
+        };
+        let tray_row_desc = if cfg!(target_os = "macos") {
+            "在 macOS 菜单栏常驻模板图标，关闭后点击红点将直接退出应用"
+        } else if cfg!(target_os = "windows") {
+            "在任务栏通知区域常驻应用图标"
+        } else {
+            "在系统托盘常驻应用图标"
+        };
+
         v_flex()
             .id("appearance-page")
             .w_full()
-            .gap(px(16.))
+            .gap(SETTINGS_PAGE_GAP)
             .child(settings_group(
                 "视觉风格",
                 Some("颜色、主题与色值，修改后立即生效"),
@@ -1314,20 +1342,36 @@ impl Render for AppearancePage {
                         self.render_hex_control(HexSlot::Foreground, &appearance, cx),
                         cx,
                     ),
-                    setting_row(
-                        "减弱动态效果",
-                        if self.app_state.read(cx).system_reduce_motion() {
-                            "系统已开启「减弱动态效果」，当前已自动生效；此开关仅保存应用内独立偏好"
-                        } else {
-                            "关闭页面切换与侧边栏伸缩的过渡动画，全部改为即时切换（自动跟随系统设置）"
-                        },
-                        self.render_reduce_motion_switch(&appearance, cx),
-                        cx,
-                    ),
                 ],
                 cx,
             ))
+            .child(settings_group(
+                "动态效果",
+                Some("控制过渡动画与界面微交互"),
+                vec![setting_row(
+                    "减弱动态效果",
+                    if self.app_state.read(cx).system_reduce_motion() {
+                        "系统已开启「减弱动态效果」，当前已自动生效；此开关仅保存应用内独立偏好"
+                    } else {
+                        "关闭页面切换与侧边栏伸缩的过渡动画，全部改为即时切换（自动跟随系统设置）"
+                    },
+                    self.render_reduce_motion_switch(&appearance, cx),
+                    cx,
+                )],
+                cx,
+            ))
             .child(self.render_text_group(&appearance, cx))
+            .child(settings_group(
+                tray_group_title,
+                Some("控制应用常驻入口的显隐"),
+                vec![setting_row(
+                    "显示系统托盘图标",
+                    tray_row_desc,
+                    tray_switch.into_any_element(),
+                    cx,
+                )],
+                cx,
+            ))
             .when(self.import_open, |this| {
                 this.child(self.render_import_panel(cx))
             })

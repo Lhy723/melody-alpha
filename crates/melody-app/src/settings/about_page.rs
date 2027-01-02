@@ -13,6 +13,8 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     h_flex,
     progress::Progress,
+    switch::Switch,
+    tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -23,7 +25,8 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{
-    hint_line, setting_row, settings_group, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    hint_line, setting_row, settings_card_bg, settings_card_shadow, settings_group,
+    SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP,
     SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT, SETTINGS_TITLE_FONT_SIZE,
     SETTINGS_TITLE_LINE_HEIGHT,
 };
@@ -195,7 +198,7 @@ impl AboutPage {
                 state: UpdateState::initial(),
                 release: None,
                 notice: None,
-                channel: UpdateChannel::default(),
+                channel: self.app_state.read(cx).update_channel(),
             },
         }
     }
@@ -260,29 +263,18 @@ impl AboutPage {
         });
     }
 
-    /// 应用图标块（暂无 .icns 资源，用主题色 + 图标合成，带 Kettu 双层柔影）。
-    fn render_icon(&self, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        let is_dark = theme.mode.is_dark();
-
+    /// 应用品牌图标（新版 α 丝带回路矢量 logo）。
+    fn render_icon(&self, _cx: &App) -> AnyElement {
         div()
-            .size(px(64.))
-            .rounded(px(16.))
-            .bg(theme.primary)
-            .border_1()
-            .border_color(gpui::white().opacity(if is_dark { 0.16 } else { 0.24 }))
+            .size(px(56.))
+            .flex_shrink_0()
+            .rounded(px(14.))
+            .overflow_hidden()
             .shadow(vec![
-                gpui_kit::component::box_shadow(0., 8., 20., 0., black().opacity(0.16)),
-                gpui_kit::component::box_shadow(0., 2., 6., 0., black().opacity(0.10)),
+                gpui_kit::component::box_shadow(0., 6., 16., 0., black().opacity(0.18)),
+                gpui_kit::component::box_shadow(0., 1., 3., 0., black().opacity(0.12)),
             ])
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                Icon::new(gpui_kit::assets::IconName::Music4)
-                    .size_8()
-                    .text_color(theme.primary_foreground),
-            )
+            .child(img("icons/brand/melody-alpha-logo.svg").size_full())
             .into_any_element()
     }
 
@@ -298,6 +290,44 @@ impl AboutPage {
             .tooltip(REPOSITORY_URL)
             .text_color(theme.primary)
             .on_click(|_, _, cx| cx.open_url(REPOSITORY_URL))
+            .into_any_element()
+    }
+
+    /// 切换启动时自动检查更新。
+    fn set_auto_check(&mut self, auto_check: bool, cx: &mut Context<Self>) {
+        self.app_state
+            .update(cx, |state, cx| state.set_auto_check_updates(auto_check, cx));
+    }
+
+    /// 切换更新通道并同步复位更新控制器。
+    fn set_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        self.app_state
+            .update(cx, |state, cx| state.set_update_channel(channel, cx));
+        if let Some(controller) = self.controller(cx) {
+            controller.update(cx, |controller, cx| controller.set_channel(channel, cx));
+        }
+    }
+
+    /// 更新通道选择胶囊。
+    fn render_channel_tabs(&self, channel: UpdateChannel, cx: &mut Context<Self>) -> AnyElement {
+        let selected = UpdateChannel::ALL
+            .iter()
+            .position(|candidate| *candidate == channel)
+            .unwrap_or(0);
+
+        TabBar::new("about-update-channel")
+            .pill()
+            .small()
+            .selected_index(selected)
+            .children(
+                UpdateChannel::ALL
+                    .iter()
+                    .map(|channel| Tab::new().label(channel.title())),
+            )
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                let channel = UpdateChannel::ALL.get(*index).copied().unwrap_or_default();
+                this.set_channel(channel, cx);
+            }))
             .into_any_element()
     }
 
@@ -409,25 +439,32 @@ impl AboutPage {
         };
 
         let stage = update_stage_key(&snapshot.state);
+        let state_message = snapshot.state.message();
+        // `UpdateController::notice` 有时会复用 `state.message()`，去重避免显示两遍相同文案。
+        let extra_notice = snapshot
+            .notice
+            .clone()
+            .filter(|notice| notice.as_ref() != state_message);
         let status = v_flex()
             .w_full()
-            .items_center()
+            .items_start()
             .gap(px(6.))
             .child(
                 div()
                     .text_size(px(SETTINGS_HINT_FONT_SIZE))
                     .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
                     .text_color(color)
-                    .child(snapshot.state.message()),
+                    .child(state_message),
             )
             .when_some(snapshot.state.progress(), |this, progress| {
                 this.child(
                     div()
-                        .w(px(320.))
+                        .w_full()
+                        .max_w(px(360.))
                         .child(Progress::new("about-update-progress").value(progress * 100.)),
                 )
             })
-            .when_some(snapshot.notice.clone(), |this, notice| {
+            .when_some(extra_notice, |this, notice| {
                 this.child(hint_line(notice, muted))
             });
 
@@ -459,7 +496,18 @@ impl Render for AboutPage {
         let backend = snapshot.backend;
         // 诊断信息必须写运行时后端（`MELODY_UPDATER=mock` 可覆盖编译期默认值）。
         let diagnostics = diagnostics_summary(&appearance, dark, backend);
-        let channel_title = snapshot.channel.title().to_string();
+        let auto_check = self.app_state.read(cx).auto_check_updates();
+        let channel_tabs = self.render_channel_tabs(snapshot.channel, cx);
+        let auto_check_switch = {
+            let page = cx.entity().downgrade();
+            Switch::new("about-auto-check-updates")
+                .checked(auto_check)
+                .tooltip("启动后在后台检查一次更新，失败不打扰使用")
+                .on_change(move |checked, _, cx| {
+                    let checked = *checked;
+                    let _ = page.update(cx, |page, cx| page.set_auto_check(checked, cx));
+                })
+        };
         let release_version = snapshot
             .release
             .as_ref()
@@ -474,38 +522,77 @@ impl Render for AboutPage {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
 
+        let is_dark = theme.mode.is_dark();
+        let card_bg = settings_card_bg(cx);
+        let card_border = theme.border.alpha(if is_dark { 0.55 } else { 0.62 });
+        let hero_card = v_flex()
+            .w_full()
+            .rounded(SETTINGS_GROUP_RADIUS)
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .shadow(settings_card_shadow(is_dark))
+            .p(px(16.))
+            .gap(px(14.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(icon)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_TITLE_FONT_SIZE))
+                                    .line_height(px(SETTINGS_TITLE_LINE_HEIGHT))
+                                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                    .child(APP_NAME),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(SETTINGS_HINT_FONT_SIZE))
+                                    .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
+                                    .text_color(muted)
+                                    .child(format!(
+                                        "{APP_TAGLINE} · v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(update_actions)
+                    .child(update_status),
+            );
+
         v_flex()
             .id("about-page")
             .w_full()
-            .items_center()
-            .gap(px(18.))
-            .child(
-                v_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .pt(px(8.))
-                    .child(icon)
-                    .child(
-                        div()
-                            .text_size(px(SETTINGS_TITLE_FONT_SIZE))
-                            .line_height(px(SETTINGS_TITLE_LINE_HEIGHT))
-                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                            .child(APP_NAME),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                            .text_color(muted)
-                            .child(format!("{APP_TAGLINE} · v{}", env!("CARGO_PKG_VERSION"))),
-                    )
-                    .child(update_actions)
-                    .child(update_status),
-            )
-            .child(div().w_full().max_w(px(520.)).child(settings_group(
+            .gap(SETTINGS_PAGE_GAP)
+            .child(hero_card)
+            .child(settings_group(
                 "自动更新",
                 Some("发现新版本后可查看更新日志、下载并在重启后完成安装"),
                 vec![
+                    setting_row(
+                        "启动时自动检查更新",
+                        "启动后在后台检查一次更新，失败不打扰使用",
+                        auto_check_switch.into_any_element(),
+                        cx,
+                    ),
+                    setting_row(
+                        "更新通道",
+                        "稳定版更保守，测试版更早拿到新功能",
+                        channel_tabs,
+                        cx,
+                    ),
                     setting_row(
                         "更新后端",
                         "由 Cargo feature 决定：mock-updater 仅用于离线演示",
@@ -513,16 +600,6 @@ impl Render for AboutPage {
                             .text_size(px(SETTINGS_ROW_FONT_SIZE))
                             .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
                             .child(backend)
-                            .into_any_element(),
-                        cx,
-                    ),
-                    setting_row(
-                        "更新通道",
-                        "可在「设置 → 常规」中切换",
-                        div()
-                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
-                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
-                            .child(channel_title)
                             .into_any_element(),
                         cx,
                     ),
@@ -538,8 +615,8 @@ impl Render for AboutPage {
                     ),
                 ],
                 cx,
-            )))
-            .child(div().w_full().max_w(px(520.)).child(settings_group(
+            ))
+            .child(settings_group(
                 "应用信息",
                 Some("用于反馈问题与排错的环境信息"),
                 vec![
@@ -583,12 +660,7 @@ impl Render for AboutPage {
                             .into_any_element(),
                         cx,
                     ),
-                    setting_row(
-                        "仓库",
-                        "点击用系统默认浏览器打开项目主页",
-                        repository,
-                        cx,
-                    ),
+                    setting_row("仓库", "点击用系统默认浏览器打开项目主页", repository, cx),
                     setting_row(
                         "当前主题",
                         "摘要会随复制诊断信息一起写入剪贴板",
@@ -599,18 +671,20 @@ impl Render for AboutPage {
                             .into_any_element(),
                         cx,
                     ),
+                    setting_row(
+                        "诊断信息",
+                        "包含版本、系统、GPUI Kit 版本、主题配置与更新后端",
+                        Clipboard::new("about-copy-diagnostics")
+                            .label("复制诊断信息")
+                            .value(diagnostics)
+                            .small()
+                            .tooltip("复制版本、系统、GPUI Kit 版本、主题配置与更新后端")
+                            .into_any_element(),
+                        cx,
+                    ),
                 ],
                 cx,
-            )))
-            .child(
-                h_flex().items_center().child(
-                    Clipboard::new("about-copy-diagnostics")
-                        .label("复制诊断信息")
-                        .value(diagnostics)
-                        .small()
-                        .tooltip("复制版本、系统、GPUI Kit 版本、主题配置与更新后端"),
-                ),
-            )
+            ))
     }
 }
 

@@ -23,7 +23,7 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     settings_card_bg, settings_card_shadow, SETTINGS_CAPTION_FONT_SIZE, SETTINGS_CODE_FONT_SIZE,
-    SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    SETTINGS_GROUP_RADIUS, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP,
     SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
 use crate::shortcuts::{filter_shortcuts, ShortcutGroup, ShortcutSpec};
@@ -322,7 +322,7 @@ impl Render for ShortcutsPage {
                 .border_1()
                 .border_color(card_border)
                 .shadow(settings_card_shadow(is_dark))
-                .px(px(18.))
+                .px(px(16.))
                 .py(px(16.))
                 .child(
                     h_flex()
@@ -338,7 +338,7 @@ impl Render for ShortcutsPage {
         v_flex()
             .id("shortcuts-page")
             .w_full()
-            .gap(px(14.))
+            .gap(SETTINGS_PAGE_GAP)
             .child(
                 h_flex()
                     .w_full()

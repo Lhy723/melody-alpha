@@ -32,7 +32,7 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     apply_appearance, hint_line, setting_row, setting_row_stacked, settings_group,
-    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_ROW_FONT_SIZE,
+    SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP, SETTINGS_ROW_FONT_SIZE,
     SETTINGS_ROW_LINE_HEIGHT,
 };
 
@@ -314,9 +314,6 @@ impl ConfigIoPage {
 
     /// 导出分组。
     fn render_export_group(&self, config_json: SharedString, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-
         let copy_json = Clipboard::new("config-copy-json")
             .value(config_json)
             .small()
@@ -324,32 +321,12 @@ impl ConfigIoPage {
             .tooltip("把当前全部配置以美化 JSON 复制到剪贴板")
             .accessibility_label("复制完整配置 JSON");
 
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(px(16.))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(SETTINGS_ROW_FONT_SIZE))
-                            .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
-                            .child("导出配置"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(SETTINGS_HINT_FONT_SIZE))
-                            .line_height(px(SETTINGS_HINT_LINE_HEIGHT))
-                            .text_color(muted)
-                            .child("复制得到的 JSON 可以直接粘贴到另一台机器的「导入配置」"),
-                    ),
-            )
-            .child(div().flex_shrink_0().child(copy_json))
-            .into_any_element()
+        setting_row(
+            "导出配置",
+            "复制得到的 JSON 可以直接粘贴到另一台机器的「导入配置」",
+            copy_json.into_any_element(),
+            cx,
+        )
     }
 
     /// 导入分组。
@@ -427,7 +404,7 @@ impl Render for ConfigIoPage {
         v_flex()
             .id("config-io-page")
             .w_full()
-            .gap(px(16.))
+            .gap(SETTINGS_PAGE_GAP)
             .child(self.render_file_group(path_text, root_text, version, cx))
             .child(settings_group(
                 "导出",

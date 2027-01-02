@@ -20,9 +20,9 @@ use crate::app_state::AppState;
 use crate::settings::{
     setting_row, settings_group, SidebarWidthHandler, SETTINGS_CAPTION_FONT_SIZE,
     SETTINGS_CAPTION_LINE_HEIGHT, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
-    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
+    SETTINGS_PAGE_GAP, SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
-use crate::theme_bridge::WEIGHT_MEDIUM;
+use crate::theme_bridge::WEIGHT_NORMAL;
 
 /// 顶栏可开关按钮的元数据（顺序与顶栏渲染顺序一致）。
 struct HeaderToolSpec {
@@ -199,9 +199,6 @@ impl LayoutPage {
 
         h_flex()
             .w_full()
-            .min_h(px(56.))
-            .px(px(16.))
-            .py(px(12.))
             .items_center()
             .justify_between()
             .gap(px(16.))
@@ -214,7 +211,7 @@ impl LayoutPage {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .size(px(24.))
+                            .size(px(22.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -230,7 +227,7 @@ impl LayoutPage {
                                 div()
                                     .text_size(px(SETTINGS_ROW_FONT_SIZE))
                                     .line_height(px(SETTINGS_ROW_LINE_HEIGHT))
-                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                    .font_weight(FontWeight(WEIGHT_NORMAL))
                                     .text_color(fg)
                                     .child(label),
                             )
@@ -299,9 +296,8 @@ impl Render for LayoutPage {
         let page = cx.entity().downgrade();
         let restore_row = h_flex()
             .w_full()
-            .px(px(16.))
-            .py(px(10.))
             .items_center()
+            .justify_end()
             .child(
                 Button::new("layout-header-tools-restore")
                     .small()
@@ -318,7 +314,7 @@ impl Render for LayoutPage {
         v_flex()
             .id("layout-page")
             .w_full()
-            .gap(px(16.))
+            .gap(SETTINGS_PAGE_GAP)
             .child(settings_group(
                 "侧边栏",
                 Some("拖动下方滑块或侧栏分割条都会同步这一数值"),

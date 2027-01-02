@@ -60,9 +60,6 @@ use melody_plugin_host::{HostActionRequest, PathPickMode};
 
 /// 插件页面的内容内边距。
 const PLUGIN_PAGE_PADDING: Pixels = px(24.);
-/// 分组之间的垂直间距。
-const GROUP_GAP: Pixels = px(16.);
-
 /// 「打开插件页面」回调（参数是插件 id）。
 pub type OpenPluginPage = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 /// 「打开插件设置子页」回调（参数是插件 id）。
@@ -3939,16 +3936,19 @@ impl Render for PluginSettingsPage {
             (name, fields, values, schema_error)
         };
 
-        let mut content = v_flex().w_full().gap(GROUP_GAP).child(
-            div()
-                .w_full()
-                .text_size(px(TextSize::Sm.value()))
-                .text_color(palette.muted)
-                .child(format!(
-                    "{}（{}）的设置由插件清单声明，改动即时原子落盘并推送给插件。",
-                    name, self.plugin_id
-                )),
-        );
+        let mut content = v_flex()
+            .w_full()
+            .gap(crate::settings::SETTINGS_PAGE_GAP)
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(TextSize::Sm.value()))
+                    .text_color(palette.muted)
+                    .child(format!(
+                        "{}（{}）的设置由插件清单声明，改动即时原子落盘并推送给插件。",
+                        name, self.plugin_id
+                    )),
+            );
 
         if let Some(key) = schema_error {
             content = content.child(
@@ -3986,38 +3986,31 @@ impl Render for PluginSettingsPage {
                 .map(|field| self.render_field(field, &values, &palette, window, cx))
                 .collect();
             let row_count = rows.len();
-            let border = palette.border.alpha(0.65);
+            use gpui_kit::component::ActiveTheme as _;
+            let is_dark = cx.theme().mode.is_dark();
+            let card_bg = crate::settings::settings_card_bg(cx);
+            let card_border = cx.theme().border.alpha(if is_dark { 0.55 } else { 0.62 });
+            let divider_color = cx.theme().border.alpha(if is_dark { 0.42 } else { 0.48 });
             content = content.child(
                 v_flex()
                     .w_full()
-                    .rounded(px(12.))
-                    .bg(palette.surface)
+                    .rounded(crate::settings::SETTINGS_GROUP_RADIUS)
+                    .bg(card_bg)
                     .border_1()
-                    .border_color(border)
-                    .shadow(vec![
-                        gpui_kit::component::box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(2.),
-                            px(0.),
-                            gpui::black().alpha(0.04),
-                        ),
-                        gpui_kit::component::box_shadow(
-                            px(0.),
-                            px(4.),
-                            px(12.),
-                            px(0.),
-                            gpui::black().alpha(0.03),
-                        ),
-                    ])
-                    .px(px(14.))
+                    .border_color(card_border)
+                    .shadow(crate::settings::settings_card_shadow(is_dark))
+                    .px(px(16.))
                     .children(rows.into_iter().enumerate().map(move |(index, row)| {
                         // 行间分隔线与 `settings_group` 一致：最后一行不画。
                         div()
                             .w_full()
-                            .py(px(10.))
+                            .min_h(px(40.))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .py(px(11.))
                             .when(index + 1 < row_count, |this| {
-                                this.border_b_1().border_color(border.alpha(0.75))
+                                this.border_b_1().border_color(divider_color)
                             })
                             .child(row)
                     })),

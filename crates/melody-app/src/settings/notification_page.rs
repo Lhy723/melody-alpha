@@ -20,8 +20,8 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::services::AppServices;
 use crate::settings::{
-    hint_line, setting_row, settings_group, status_dot_badge, SETTINGS_ROW_FONT_SIZE,
-    SETTINGS_ROW_LINE_HEIGHT,
+    hint_line, setting_row, settings_group, status_dot_badge, SETTINGS_PAGE_GAP,
+    SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
 
 /// 「通知」设置页。
@@ -211,7 +211,7 @@ impl Render for NotificationPage {
         v_flex()
             .id("notification-page")
             .w_full()
-            .gap(px(16.))
+            .gap(SETTINGS_PAGE_GAP)
             .child(settings_group(
                 "系统通知",
                 Some("macOS 打包签名后走 UNUserNotificationCenter；裸二进制自动降级为应用内提示"),

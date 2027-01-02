@@ -47,6 +47,9 @@ fn ui_icon_asset(path: &str) -> Option<&'static [u8]> {
         "icons/ui/marketplace.svg" => include_bytes!("../assets/icons/ui/marketplace.svg"),
         "icons/ui/usage.svg" => include_bytes!("../assets/icons/ui/usage.svg"),
         "icons/ui/bot.svg" => include_bytes!("../assets/icons/ui/bot.svg"),
+        "icons/brand/melody-alpha-logo.svg" => {
+            include_bytes!("../../../assets/icons/melody-alpha-logo.svg")
+        }
         _ => return None,
     })
 }

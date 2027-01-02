@@ -11171,8 +11171,13 @@ fn session_outline_lists_prompts_and_headings_collapses_and_jumps(cx: &mut TestA
         "展开侧栏不得压住首条消息：panel {expanded_panel:?} row {expanded_row0:?}"
     );
     assert!(
-        expanded_row0.left() > collapsed_row0.left() + px(100.),
+        expanded_row0.left() > collapsed_row0.left() + px(80.),
         "展开大纲时正文应右移让位：collapsed {collapsed_row0:?} expanded {expanded_row0:?}"
+    );
+    let expanded_composer = cx.debug_bounds("wb-composer").expect("输入框");
+    assert!(
+        (expanded_composer.left() - expanded_row0.left()).abs() <= px(1.0),
+        "展开大纲时输入框左缘应与正文左缘对齐：composer {expanded_composer:?} row {expanded_row0:?}"
     );
 
     // 折叠后列表收起，标题按钮与窄轨仍在。

@@ -29,7 +29,7 @@ use crate::app_state::AppState;
 use crate::motion::{animated_fade, transition_id};
 use crate::settings::{
     apply_appearance, hint_line, setting_row, settings_group, status_dot_badge,
-    SidebarWidthHandler, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT,
+    SidebarWidthHandler, SETTINGS_HINT_FONT_SIZE, SETTINGS_HINT_LINE_HEIGHT, SETTINGS_PAGE_GAP,
     SETTINGS_ROW_FONT_SIZE, SETTINGS_ROW_LINE_HEIGHT,
 };
 
@@ -276,7 +276,7 @@ impl Render for ResetPage {
         v_flex()
             .id("reset-page")
             .w_full()
-            .gap(px(16.))
+            .gap(SETTINGS_PAGE_GAP)
             .child(settings_group(
                 "分级重置",
                 Some("每一项操作前都会二次确认；写盘由 AppState 统一负责"),

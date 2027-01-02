@@ -9596,23 +9596,14 @@ impl WorkbenchView {
         }
         let is_floating_board = self.context_panel.tab == ContextTab::Board;
         let target_panel_width = self.context_panel_width(cx);
-        let board_reserve_w = if is_floating_board && board_sample.mounted {
-            target_panel_width * board_sample.wrapper_open
+        // 对齐 Kettu `floating-board-glide.ts`: 对话区宽度在开合第 0 帧一次性落定到目标宽度，
+        // 动画期间绝不逐帧修改 layout padding/width，避免长对话反复折行引发上下抖动。
+        let board_reserve_w = if is_floating_board && panel_open {
+            target_panel_width
         } else {
             0.0
         };
         let max_width = self.chat_max_width(cx);
-        let center_slot = |el: AnyElement| -> AnyElement {
-            let inner = v_flex()
-                .w_full()
-                .when_some(max_width, |this, max| this.max_w(max).mx_auto())
-                .child(el);
-            div()
-                .w_full()
-                .when(board_reserve_w > 0.0, |this| this.pr(px(board_reserve_w)))
-                .child(inner)
-                .into_any_element()
-        };
         let chat = if show_home {
             probe(v_flex().id("wb-chat-new"), "wb-chat-new")
                 .flex_1()
@@ -9629,7 +9620,7 @@ impl WorkbenchView {
                 ))
         } else {
             self.sync_find_results(cx);
-            let (transcript, outline_panel) = self.render_transcript(
+            let (transcript, outline_panel, left_gutter) = self.render_transcript(
                 weak,
                 &session_id,
                 &workspace_path,
@@ -9637,6 +9628,20 @@ impl WorkbenchView {
                 window,
                 cx,
             );
+            // 与 `wb-transcript` 共用同一份 `left_gutter` 与 `pr(18. + board_reserve_w)`，
+            // 保证对话框与对话内容左右边缘在任何窗口宽度 / 看板 / 大纲状态下严格对齐。
+            let center_slot = |el: AnyElement| -> AnyElement {
+                let inner = v_flex()
+                    .w_full()
+                    .when_some(max_width, |this, max| this.max_w(max).mx_auto())
+                    .child(el);
+                div()
+                    .w_full()
+                    .pl(px(left_gutter))
+                    .pr(px(18. + board_reserve_w))
+                    .child(inner)
+                    .into_any_element()
+            };
             let questions = self.render_questions(weak, &session_id, window, cx);
             let approvals = self.render_approvals(weak, &session_id, cx);
             let plan = self.render_plan(&session_id, cx);
@@ -9718,23 +9723,29 @@ impl WorkbenchView {
                     .into_any_element();
                 row = row.child(floating);
             } else {
+                // 停靠侧栏同样在第 0 帧落定目标占位宽，动画期间只滑动绝对定位层，零逐帧重排抖动。
+                let spacer_w = if panel_open { target_panel_width } else { 0.0 };
                 let outer_w = if gliding {
                     target_panel_width * board_sample.wrapper_open
                 } else {
                     target_panel_width
                 };
-                row = row.child(
-                    div()
-                        .relative()
-                        .h_full()
-                        .w(px(outer_w))
-                        .flex_shrink_0()
-                        .when(gliding, |this| this.overflow_hidden())
-                        .child(panel)
-                        .when(!gliding, |this| {
-                            this.child(self.render_context_panel_handle(false, cx))
-                        }),
-                );
+                row = row
+                    .child(div().h_full().w(px(spacer_w)).flex_shrink_0())
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .h_full()
+                            .w(px(outer_w))
+                            .when(gliding, |this| this.overflow_hidden())
+                            .child(panel)
+                            .when(!gliding, |this| {
+                                this.child(self.render_context_panel_handle(false, cx))
+                            }),
+                    );
             }
         }
         if self.harness_open {
@@ -9903,7 +9914,7 @@ impl WorkbenchView {
         board_reserve_w: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, Option<AnyElement>) {
+    ) -> (AnyElement, Option<AnyElement>, f32) {
         let palette = palette_from_app(cx);
         let typography = self.typography(cx);
         // 历史还没到（`chats` 里没有这条会话）与历史为空走同一个空态：
@@ -9945,6 +9956,7 @@ impl WorkbenchView {
                     )
                     .into_any_element(),
                 None,
+                18.0,
             );
         }
 
@@ -9960,7 +9972,7 @@ impl WorkbenchView {
                 .flatten()
         });
         let Some(chat) = self.chats.get_mut(session_id) else {
-            return (div().flex_1().min_h_0().into_any_element(), None);
+            return (div().flex_1().min_h_0().into_any_element(), None, 18.0);
         };
         // 贴底策略：内容变高不算用户上滚（max 变了、offset 没变），只有偏移
         // 真的被用户改动超过 1px 才重新判定。向上滚离底部必须暂停贴底，否则
@@ -10334,6 +10346,14 @@ impl WorkbenchView {
                 .collect(),
             None => rows,
         };
+        // 大纲可见时始终预留左内边距（收起 46px / 展开平滑推至 240px），避免看板打开或窄屏时
+        // 对话正文压到大纲窄轨上；同时返回给 `center_slot` 让输入框左缘与正文严格对齐。
+        let left_gutter = if outline_visible {
+            outline_gutter
+        } else {
+            18.0
+        };
+        let right_gutter = 18.0 + board_reserve_w;
         // 双层结构：外层是硬边界（固定剩余高度、裁切一切溢出、挂滚动条），
         // 内层才是滚动流。`relative` + 外层 `overflow_hidden`/`min_h_0` 是硬
         // 约束；内层 `absolute().inset_0()` 让它只跟随视口、不再参与父级内容
@@ -10361,13 +10381,8 @@ impl WorkbenchView {
             .absolute()
             .inset_0()
             .min_h_0()
-            .pl(px(18.))
-            .pr(px(18. + board_reserve_w))
-            // 大纲展开时按进度预留左内边距让位；收起且窄屏无居中留白时也让出窄轨宽度。
-            .when(
-                outline_visible && (outline_progress > 0.001 || max_width.is_none()),
-                |this| this.pl(px(outline_gutter)),
-            )
+            .pl(px(left_gutter))
+            .pr(px(right_gutter))
             .py(px(14.))
             .gap(px(10.))
             .overflow_y_scroll()
@@ -10408,7 +10423,7 @@ impl WorkbenchView {
         .when_some(jump_button, |this, button| this.child(button))
         .when_some(selection_pill, |this, pill| this.child(pill))
         .into_any_element();
-        (transcript_element, outline_panel)
+        (transcript_element, outline_panel, left_gutter)
     }
 
     /// 结构化提问卡片：一次显示一题，带步进指示、选项 / 其他输入与
@@ -12527,7 +12542,6 @@ impl WorkbenchView {
         probe(v_flex().id("wb-composer"), "wb-composer")
             .flex_shrink_0()
             .w_full()
-            .px(px(18.))
             .pt(px(4.))
             .pb(px(12.))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover.alpha(0.6)))
