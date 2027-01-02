@@ -3,7 +3,7 @@
 //! SQLite 写操作一律走 `spawn_blocking`：引擎线程跑的是 tokio multi-thread
 //! runtime，绝不能让一次 `fsync` 卡住整个 worker。
 
-use agents_db::{Db, Message, MessageRepo, MessageRole, SessionRepo};
+use agents_db::{Db, Message, MessageRepo, MessageRole, SessionRepo, TokenUsage, TokenUsageRepo};
 
 use crate::types::{StoredMessage, ToolCallView};
 
@@ -17,9 +17,30 @@ pub(crate) async fn insert_user(db: Db, session_id: &str, text: &str) -> Result<
     .await
 }
 
-/// 写入一条助手消息。
+/// 写入一条助手消息；若携带真实 token 用量，幂等同步写入 `token_usage` 表。
 pub(crate) async fn insert_assistant(db: Db, message: Message) -> Result<(), String> {
-    blocking(move || MessageRepo::new(db).insert(&message)).await
+    blocking(move || {
+        MessageRepo::new(db.clone()).insert(&message)?;
+        if message.input_tokens > 0 || message.output_tokens > 0 || message.cache_read_tokens > 0 {
+            let session = SessionRepo::new(db.clone()).get(&message.session_id)?;
+            let usage = TokenUsage {
+                id: format!("msg:{}", message.id),
+                date: message.created_at,
+                workspace_id: session.as_ref().map(|s| s.workspace_id.clone()),
+                agent_id: session.as_ref().map(|s| s.agent_id.clone()),
+                model: session.as_ref().and_then(|s| s.model.clone()),
+                session_id: Some(message.session_id.clone()),
+                input_tokens: message.input_tokens.max(0),
+                output_tokens: message.output_tokens.max(0),
+                cache_read: message.cache_read_tokens.max(0),
+                cache_write: 0,
+                estimated_cost_usd: 0.0,
+            };
+            TokenUsageRepo::new(db).insert_or_ignore(&usage)?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// 读取最近的历史消息（时间升序）。

@@ -498,6 +498,8 @@ pub struct ShellView {
     usage_budget_input: Entity<InputState>,
     /// 上次提交月度预算时的校验错误（`None` 表示没有错误）。
     usage_budget_error: Option<String>,
+    /// 用量页套餐额度展示模式：`false` = 已用，`true` = 剩余。
+    usage_show_remaining: bool,
     /// 月度预算输入框的订阅（保活，输入时触发重绘）。
     _usage_budget_input_subscription: Subscription,
     /// 产物页最近一次扫描活动工作区得到的结果。
@@ -1032,6 +1034,7 @@ impl ShellView {
             usage_badge,
             usage_budget_input,
             usage_budget_error: None,
+            usage_show_remaining: false,
             _usage_budget_input_subscription: usage_budget_input_subscription,
             artifacts: ArtifactsData::default(),
             artifacts_preview: None,
@@ -3075,6 +3078,7 @@ impl ShellView {
         if self.usage.error.is_none() {
             self.usage_badge = format_usage_badge(self.usage.all_time.total());
         }
+        self.refresh_vendor_quotas(cx);
         cx.notify();
     }
 
@@ -4269,8 +4273,18 @@ impl ShellView {
             }
             ShellRoute::Usage => {
                 let state = self.app_state.read(cx);
+                let weak_mode = cx.weak_entity();
                 UsagePage {
                     data: self.usage.clone(),
+                    vendor_quotas: self.vendor_quotas.cards().into_iter().cloned().collect(),
+                    vendor_quota_fetching: self.vendor_quota_fetching,
+                    show_remaining: self.usage_show_remaining,
+                    on_toggle_remaining: Rc::new(move |remaining, cx| {
+                        let _ = weak_mode.update(cx, |view, cx| {
+                            view.usage_show_remaining = remaining;
+                            cx.notify();
+                        });
+                    }),
                     budget: state.config_snapshot().usage.monthly_budget(),
                     budget_input: self.usage_budget_input.clone(),
                     budget_error: self.usage_budget_error.clone(),
@@ -5365,6 +5379,9 @@ fn read_usage_snapshot(config_root: &Path) -> UsageData {
             };
         }
     };
+    if let Err(error) = repo.backfill_from_messages() {
+        tracing::warn!(%error, "补算历史消息 token 用量失败");
+    }
     match pages::load_usage_snapshot(&repo, agents_db::now_ms()) {
         Ok(data) => data,
         Err(error) => {

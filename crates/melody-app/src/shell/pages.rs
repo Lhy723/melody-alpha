@@ -22,6 +22,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     progress::ProgressCircle,
     switch::Switch,
+    tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -2913,10 +2914,21 @@ fn routine_row(
         .into_any_element()
 }
 
-/// 用量页：本地 `token_usage` 表的真实统计（累计 / 今天 / 最近 7 天 + 每日柱状图 + 月度预算 + 榜单）。
+/// 切换用量页「已用 / 剩余」模式的回调类型。
+pub type ToggleRemainingHandler = Rc<dyn Fn(bool, &mut App)>;
+
+/// 用量页：Kettu 同款双列 Hero（用量统计 + 套餐额度）+ 云厂商配额网格 + 本地预算与统计。
 #[derive(IntoElement)]
 pub struct UsagePage {
     pub data: UsageData,
+    /// 云厂商实时配额卡片（来自 `ShellView::vendor_quotas`）。
+    pub vendor_quotas: Vec<super::vendor_quota::VendorQuotaCard>,
+    /// 是否正在拉取云厂商配额。
+    pub vendor_quota_fetching: bool,
+    /// 配额进度条是否显示「剩余」模式（`false` = 已用）。
+    pub show_remaining: bool,
+    /// 切换「已用 / 剩余」。
+    pub on_toggle_remaining: ToggleRemainingHandler,
     /// 本机月度 token 预算（`None` 表示未设置）。
     pub budget: Option<i64>,
     /// 月度预算输入框（由壳层持有，跨重绘保留草稿）。
@@ -2928,7 +2940,7 @@ pub struct UsagePage {
     /// 清除月度预算（回到未设置）。
     pub on_clear_budget: ClickHandler,
     pub actions: PageActions,
-    /// 重新读取本地用量库。
+    /// 重新读取本地用量库与云厂商配额。
     pub on_refresh: ClickHandler,
     pub palette: ShellPalette,
     pub motion_enabled: bool,
@@ -2956,7 +2968,35 @@ impl RenderOnce for UsagePage {
             ))
         };
 
-        let body = if let Some(error) = self.data.error.as_deref() {
+        let is_dark = cx.theme().mode.is_dark();
+        let hero_row = usage_hero_row(&self, &palette, is_dark, cx);
+        let toggle_remaining = self.on_toggle_remaining.clone();
+        let quota_toolbar = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                TabBar::new("kettu-usage-mode")
+                    .segmented()
+                    .small()
+                    .selected_index(usize::from(self.show_remaining))
+                    .child(Tab::new().label("已用"))
+                    .child(Tab::new().label("剩余"))
+                    .on_click(move |idx: &usize, _, cx| toggle_remaining(*idx == 1, cx)),
+            )
+            .child(div().flex_1())
+            .child(refresh_button);
+        let quota_grid = usage_vendor_quota_grid(
+            &self.vendor_quotas,
+            self.show_remaining,
+            self.vendor_quota_fetching,
+            &self.on_refresh,
+            &palette,
+            is_dark,
+            cx,
+        );
+
+        let local_section = if let Some(error) = self.data.error.as_deref() {
             let on_retry = self.on_refresh.clone();
             empty_state(
                 IconName::TriangleAlert,
@@ -2971,82 +3011,24 @@ impl RenderOnce for UsagePage {
                 &palette,
             )
         } else if self.data.is_empty() {
-            let on_retry = self.on_refresh.clone();
             let budget_card = usage_budget_card(&self, &palette, cx);
             v_flex()
                 .w_full()
-                .flex_1()
-                .gap(px(18.))
-                .child(empty_state(
-                    IconName::ChartPie,
-                    "还没有 Token 用量记录",
-                    "本地 SQLite 的 token_usage 表还是空的。Agent 产生用量后会按天汇总到这里；Melody 不展示估算或伪造的数字。",
-                    Some(EmptyPrimaryAction {
-                        label: "重新读取",
-                        icon: IconName::RefreshCw,
-                        on_click: on_retry,
-                    }),
-                    self.actions.on_workbench.clone(),
-                    &palette,
-                ))
+                .gap(px(16.))
                 .child(budget_card)
+                .child(
+                    div()
+                        .text_size(px(PAGE_HINT_FONT_SIZE))
+                        .text_color(palette.muted_text)
+                        .child("本地 token_usage 表暂无记录；产生对话用量后会按 UTC 日桶自动统计在这里。"),
+                )
                 .into_any_element()
         } else {
             let budget_card = usage_budget_card(&self, &palette, cx);
             let daily_chart = usage_daily_chart(&self.data.daily, &palette, cx);
-            let cards = h_flex()
-                .w_full()
-                .gap(px(10.))
-                .child(stat_card(
-                    "今日 Token",
-                    &format_tokens(self.data.today.total()),
-                    &format!(
-                        "输入 {} · 输出 {} · {} 条记录",
-                        format_tokens(self.data.today.input),
-                        format_tokens(self.data.today.output),
-                        self.data.today.records
-                    ),
-                    &palette,
-                    selection,
-                ))
-                .child(stat_card(
-                    "最近 7 天",
-                    &format_tokens(self.data.last_7_days.total()),
-                    &format!(
-                        "输入 {} · 输出 {} · {} 条记录",
-                        format_tokens(self.data.last_7_days.input),
-                        format_tokens(self.data.last_7_days.output),
-                        self.data.last_7_days.records
-                    ),
-                    &palette,
-                    selection,
-                ))
-                .child(stat_card(
-                    "累计 Token",
-                    &format_tokens(self.data.all_time.total()),
-                    &format!("共 {} 条用量记录", self.data.all_time.records),
-                    &palette,
-                    selection,
-                ));
-            let note_row = h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(PAGE_HINT_FONT_SIZE))
-                        .line_height(px(PAGE_HINT_LINE_HEIGHT))
-                        .text_color(palette.muted_text)
-                        .child("数字来自本地 SQLite 的 token_usage 表，按 UTC 日桶聚合。"),
-                )
-                .child(refresh_button);
-
             v_flex()
                 .w_full()
                 .gap(px(18.))
-                .child(note_row)
-                .child(cards)
                 .child(budget_card)
                 .child(daily_chart)
                 .child(usage_totals_table(&self.data, &palette))
@@ -3067,10 +3049,19 @@ impl RenderOnce for UsagePage {
                 .into_any_element()
         };
 
+        let body = v_flex()
+            .w_full()
+            .gap(px(16.))
+            .child(hero_row)
+            .child(quota_toolbar)
+            .when_some(quota_grid, |this, grid| this.child(grid))
+            .child(local_section)
+            .into_any_element();
+
         page_frame(
             "usage",
             "用量",
-            "本地 token_usage 表的真实统计",
+            "套餐额度实时监控与本地 token_usage 真实统计",
             badge,
             &palette,
             selection,
@@ -3078,6 +3069,540 @@ impl RenderOnce for UsagePage {
             body,
         )
     }
+}
+
+/// 顶部双列 Hero：左「用量统计 + 迷你 7 日柱」，右「套餐额度 + 迷你圆环」。
+fn usage_hero_row(page: &UsagePage, palette: &ShellPalette, is_dark: bool, cx: &App) -> AnyElement {
+    let card_bg = if is_dark {
+        gpui::rgb(0x1c1c1f).into()
+    } else {
+        cx.theme().background
+    };
+    let border_col = palette.card_border.alpha(if is_dark { 0.52 } else { 0.62 });
+    let fg = cx.theme().foreground;
+    let primary_blue: Hsla = gpui::rgb(0x2563eb).into();
+
+    // 左卡：用量统计 + 7 日迷你柱状图
+    let max_day = page
+        .data
+        .daily
+        .iter()
+        .map(|d| d.totals.total())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let spark_bars = h_flex()
+        .h(px(44.))
+        .gap(px(4.))
+        .items_end()
+        .flex_shrink_0()
+        .children(page.data.daily.iter().enumerate().map(|(idx, day)| {
+            let total = day.totals.total();
+            let h = if total == 0 {
+                4.0
+            } else {
+                (total as f32 / max_day as f32 * 40.0).max(6.0)
+            };
+            let is_last = idx + 1 == page.data.daily.len();
+            div()
+                .w(px(6.))
+                .h(px(h))
+                .rounded(px(3.))
+                .bg(if is_last && total > 0 {
+                    primary_blue
+                } else {
+                    palette
+                        .muted_text
+                        .alpha(if total > 0 { 0.35 } else { 0.16 })
+                })
+        }));
+
+    let left_card = v_flex()
+        .flex_1()
+        .min_w_0()
+        .p(px(16.))
+        .gap(px(10.))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(border_col)
+        .bg(card_bg)
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .text_size(px(12.))
+                .text_color(palette.muted_text)
+                .child(Icon::new(IconName::ChartLine).with_size(px(13.)))
+                .child("用量统计"),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_end()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            h_flex()
+                                .items_baseline()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(26.))
+                                        .line_height(px(30.))
+                                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                        .text_color(fg)
+                                        .child(format_tokens(page.data.today.total())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.muted_text)
+                                        .child("今天的 token"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(palette.muted_text)
+                                .child(format!(
+                                    "累计 {} · {} 条记录",
+                                    format_tokens(page.data.all_time.total()),
+                                    page.data.all_time.records
+                                )),
+                        ),
+                )
+                .child(spark_bars),
+        );
+
+    // 右卡：套餐额度 + 最多 4 个迷你进度圆环 + `+N`
+    let cards_with_windows: Vec<&super::vendor_quota::VendorQuotaCard> = page
+        .vendor_quotas
+        .iter()
+        .filter(|c| !c.windows.is_empty())
+        .collect();
+    let warn_windows = cards_with_windows
+        .iter()
+        .flat_map(|c| &c.windows)
+        .filter(|w| w.used_percent >= 80.0)
+        .count();
+    let hero_number = if warn_windows > 0 {
+        warn_windows
+    } else {
+        cards_with_windows.len()
+    };
+    let hero_label = if warn_windows > 0 {
+        "个窗口已超过 80%"
+    } else if page.vendor_quota_fetching && cards_with_windows.is_empty() {
+        "正在读取云端配额…"
+    } else {
+        "个已连接的套餐"
+    };
+    let overflow = cards_with_windows.len().saturating_sub(4);
+    let mini_rings = h_flex()
+        .gap(px(8.))
+        .items_center()
+        .flex_shrink_0()
+        .children(cards_with_windows.iter().take(4).map(|card| {
+            let pct = card.windows[0].used_percent;
+            let disp = if page.show_remaining {
+                (100.0 - pct).clamp(0.0, 100.0)
+            } else {
+                pct.clamp(0.0, 100.0)
+            };
+            let color = super::vendor_quota::limit_color(pct, is_dark);
+            let icon_id = card.id.strip_prefix("opencode:").unwrap_or(&card.id);
+            let fg = cx.theme().foreground;
+            v_flex()
+                .items_center()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .relative()
+                        .size(px(38.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            ProgressCircle::new(SharedString::from(format!(
+                                "usage-mini-ring-{}",
+                                card.id
+                            )))
+                            .value(disp)
+                            .color(color)
+                            .with_size(px(38.)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(super::workbench::agent_icon::agent_icon_for_theme(
+                                    icon_id,
+                                    px(15.),
+                                    fg,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.muted_text)
+                        .child(format!("{disp:.0}%")),
+                )
+        }))
+        .when(overflow > 0, |this| {
+            this.child(
+                v_flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .size(px(36.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(border_col)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(palette.muted_text)
+                            .child(format!("+{overflow}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.muted_text)
+                            .child("更多"),
+                    ),
+            )
+        });
+
+    let right_card = v_flex()
+        .flex_1()
+        .min_w_0()
+        .p(px(16.))
+        .gap(px(10.))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(border_col)
+        .bg(card_bg)
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .text_size(px(12.))
+                .text_color(palette.muted_text)
+                .child(Icon::new(IconName::Gauge).with_size(px(13.)))
+                .child("套餐额度"),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            h_flex()
+                                .items_baseline()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(26.))
+                                        .line_height(px(30.))
+                                        .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                                        .text_color(if warn_windows > 0 {
+                                            gpui::rgb(0xd4a017).into()
+                                        } else {
+                                            fg
+                                        })
+                                        .child(hero_number.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(palette.muted_text)
+                                        .child(hero_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(palette.muted_text)
+                                .child(if page.vendor_quota_fetching {
+                                    "正在同步各厂商只读接口…"
+                                } else {
+                                    "来自本机登录态与只读配额接口"
+                                }),
+                        ),
+                )
+                .child(mini_rings),
+        );
+
+    h_flex()
+        .w_full()
+        .gap(px(12.))
+        .child(left_card)
+        .child(right_card)
+        .into_any_element()
+}
+
+/// 2 列云厂商实时配额卡片网格（复用 `ShellView::vendor_quotas` 真实数据）。
+fn usage_vendor_quota_grid(
+    cards: &[super::vendor_quota::VendorQuotaCard],
+    show_remaining: bool,
+    fetching: bool,
+    on_refresh: &ClickHandler,
+    palette: &ShellPalette,
+    is_dark: bool,
+    cx: &App,
+) -> Option<AnyElement> {
+    if cards.is_empty() && !fetching {
+        return None;
+    }
+    if cards.is_empty() {
+        return Some(
+            div()
+                .w_full()
+                .py(px(18.))
+                .text_size(px(PAGE_HINT_FONT_SIZE))
+                .text_color(palette.muted_text)
+                .child("正在读取本机登录态对应的云厂商套餐额度…")
+                .into_any_element(),
+        );
+    }
+
+    let card_bg = if is_dark {
+        gpui::rgb(0x1c1c1f).into()
+    } else {
+        cx.theme().background
+    };
+    let border_col = palette.card_border.alpha(if is_dark { 0.52 } else { 0.62 });
+    let fg = cx.theme().foreground;
+    let track_bg = palette.muted_text.alpha(if is_dark { 0.22 } else { 0.14 });
+    let err_bg = cx.theme().danger.alpha(0.12);
+    let err_fg = cx.theme().danger;
+
+    let render_card = |card: &super::vendor_quota::VendorQuotaCard| -> AnyElement {
+        let icon_id = card.id.strip_prefix("opencode:").unwrap_or(&card.id);
+        let has_error_only =
+            card.windows.is_empty() && card.balances.is_empty() && card.error.is_some();
+        let mut el = v_flex()
+            .flex_1()
+            .min_w_0()
+            .p(px(14.))
+            .gap(px(10.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(border_col)
+            .bg(card_bg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(super::workbench::agent_icon::agent_icon_for_theme(
+                        icon_id,
+                        px(18.),
+                        fg,
+                    ))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight(WEIGHT_SEMIBOLD))
+                            .text_color(fg)
+                            .child(card.title.clone()),
+                    )
+                    .when(has_error_only, |h| {
+                        h.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(err_bg)
+                                .text_size(px(11.))
+                                .text_color(err_fg)
+                                .child("读取失败"),
+                        )
+                    })
+                    .when(!has_error_only && !card.subtitle.is_empty(), |h| {
+                        h.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(palette.muted_text.alpha(0.12))
+                                .text_size(px(11.))
+                                .text_color(palette.muted_text)
+                                .child(card.subtitle.clone()),
+                        )
+                    }),
+            );
+
+        if has_error_only {
+            let on_retry = on_refresh.clone();
+            el = el.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(err_fg)
+                            .child(card.error.clone().unwrap_or_default()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("usage-retry-{}", card.id)))
+                            .outline()
+                            .xsmall()
+                            .label("重试")
+                            .on_click(move |ev, w, cx| on_retry(ev, w, cx)),
+                    ),
+            );
+        } else {
+            let mut last_scope: Option<&str> = None;
+            for win in &card.windows {
+                if let Some(scope) = win.scope.as_deref() {
+                    if last_scope != Some(scope) {
+                        el = el.child(
+                            div()
+                                .pt(px(if last_scope.is_some() { 4. } else { 0. }))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .text_color(palette.muted_text)
+                                .child(scope.to_string()),
+                        );
+                        last_scope = Some(scope);
+                    }
+                }
+                let disp = if show_remaining {
+                    (100.0 - win.used_percent).clamp(0.0, 100.0)
+                } else {
+                    win.used_percent.clamp(0.0, 100.0)
+                };
+                let bar_color = super::vendor_quota::limit_color(win.used_percent, is_dark);
+                let hint_text = win.reset_hint.as_deref().map(|h| {
+                    if h.contains("重置") || h.contains("开始") {
+                        h.to_string()
+                    } else {
+                        format!("{h}重置")
+                    }
+                });
+                el = el.child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(10.))
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(44.))
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .text_color(palette.muted_text)
+                                .child(win.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(6.))
+                                .rounded(px(3.))
+                                .bg(track_bg)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative((disp / 100.0).clamp(0.0, 1.0)))
+                                        .rounded(px(3.))
+                                        .bg(bar_color),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(34.))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .text_color(fg)
+                                .child(format!("{disp:.0}%")),
+                        )
+                        .when_some(hint_text, |r, hint| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted_text)
+                                    .child(hint),
+                            )
+                        }),
+                );
+            }
+            for bal in &card.balances {
+                el = el.child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(12.))
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .flex_shrink_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(palette.muted_text)
+                                .child(bal.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                .text_color(if bal.amount < 0.0 { err_fg } else { fg })
+                                .child(bal.formatted_value()),
+                        ),
+                );
+            }
+        }
+        el.into_any_element()
+    };
+
+    let mut rows = Vec::new();
+    for chunk in cards.chunks(2) {
+        let mut row = h_flex().w_full().items_start().gap(px(12.));
+        for card in chunk {
+            row = row.child(render_card(card));
+        }
+        if chunk.len() == 1 {
+            row = row.child(div().flex_1());
+        }
+        rows.push(row);
+    }
+    Some(
+        v_flex()
+            .w_full()
+            .gap(px(12.))
+            .children(rows)
+            .into_any_element(),
+    )
 }
 
 /// 柱状图柱体的最大高度（逻辑像素）。

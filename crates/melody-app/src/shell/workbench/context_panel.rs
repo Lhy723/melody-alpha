@@ -23,15 +23,17 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::{Notification, NotificationType},
+    tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Colorize as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_engine::{
-    DirEntryView, EngineCmd, FsOutcome, GitBranchView, GitCmd, GitFileView, GitOutcome,
-    GitStatusView, GitWorktreeView, WorkspaceCmd,
+    DirEntryView, EngineCmd, FsOutcome, GitBranchView, GitCmd, GitOutcome, GitStatusView,
+    GitWorktreeView, WorkspaceCmd,
 };
 
+use super::git_tree::{self, GitCheckState, GitCommitItem, GitSubTab, GitTreeRow};
 #[cfg(test)]
 use super::store::WorkspaceNode;
 use super::view::{icon_action, probe, probe_dynamic, WorkbenchView};
@@ -46,7 +48,6 @@ use crate::shell::pages::{
 };
 use crate::theme_bridge::{
     CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL,
-    WEIGHT_SEMIBOLD,
 };
 
 /// Kettu 右栏行字号（`--text-row` / `--ui-size`）。
@@ -99,6 +100,41 @@ impl ContextTab {
         }
     }
 
+    fn icon(self) -> IconName {
+        match self {
+            Self::Files => IconName::Folder,
+            Self::Code => IconName::FileCode,
+            Self::Git => IconName::GitBranch,
+            Self::Artifacts => IconName::Package,
+            Self::Board => IconName::LayoutDashboard,
+            Self::Swarm => IconName::Network,
+            Self::Terminal => IconName::Terminal,
+        }
+    }
+
+    fn shortcut(self) -> &'static str {
+        match self {
+            Self::Terminal => "T",
+            Self::Code => "C",
+            Self::Files => "F",
+            Self::Git => "G",
+            Self::Artifacts => "A",
+            Self::Board => "B",
+            Self::Swarm => "S",
+        }
+    }
+
+    /// 新标签页启动器里的卡片排列顺序（对齐 Kettu 2 列网格）。
+    const PICKER_ORDER: [Self; 7] = [
+        Self::Terminal,
+        Self::Code,
+        Self::Files,
+        Self::Git,
+        Self::Artifacts,
+        Self::Board,
+        Self::Swarm,
+    ];
+
     /// 稳定的探针 / 动画 id 片段。
     fn key(self) -> &'static str {
         match self {
@@ -112,6 +148,7 @@ impl ContextTab {
         }
     }
 
+    #[cfg(test)]
     const ALL: [Self; 7] = [
         Self::Files,
         Self::Code,
@@ -294,6 +331,10 @@ impl PanelError {
 pub(super) struct ContextPanel {
     /// 当前分页。
     pub tab: ContextTab,
+    /// 当前在右栏顶部打开的动态标签列表（对齐 Kettu：不再把全部 7 个固定铺满顶栏）。
+    pub open_tabs: Vec<ContextTab>,
+    /// 是否正显示「+ 新标签页」双列卡片启动器。
+    pub picker_open: bool,
     /// 文件过滤（按名称 / 相对路径，大小写不敏感）。
     pub filter: Entity<InputState>,
     /// 文件列表排序（名称 / 大小 / 修改时间，升降序）。
@@ -334,6 +375,20 @@ pub(super) struct ContextPanel {
     pub dirty_buffers: DirtyBufferStore,
     /// Git 状态快照。
     pub git: Option<GitStatusView>,
+    /// Git 面板二级分页（更改 / 历史 / Worktree）。
+    git_sub_tab: GitSubTab,
+    /// Git 变更树中已折叠的文件夹路径。
+    git_collapsed_dirs: BTreeSet<String>,
+    /// 异步拉取的逐文件 `(+added, -removed)` 行数统计。
+    git_numstat: HashMap<String, (u32, u32)>,
+    /// 异步拉取的提交历史。
+    git_history: Vec<GitCommitItem>,
+    /// 最近一次加载历史对应的仓库根。
+    git_history_loaded_root: Option<String>,
+    /// 是否正在加载历史。
+    git_history_loading: bool,
+    /// 历史分页是否包含全部分支（`false` = 此分支，`true` = 全部分支）。
+    git_history_all_branches: bool,
     /// Git 仓库根（面板根）。
     pub git_root: Option<String>,
     /// 分支列表。
@@ -678,6 +733,8 @@ impl ContextPanel {
         subscriptions.push(editor_subscription);
         Self {
             tab: ContextTab::Files,
+            open_tabs: vec![ContextTab::Files],
+            picker_open: false,
             filter,
             files_sort: ListSort::FILES_DEFAULT,
             files_list_seq: 0,
@@ -698,6 +755,13 @@ impl ContextPanel {
             dirty: false,
             dirty_buffers: DirtyBufferStore::default(),
             git: None,
+            git_sub_tab: GitSubTab::Changes,
+            git_collapsed_dirs: BTreeSet::new(),
+            git_numstat: HashMap::new(),
+            git_history: Vec::new(),
+            git_history_loaded_root: None,
+            git_history_loading: false,
+            git_history_all_branches: false,
             git_root: None,
             branches: Vec::new(),
             worktrees: Vec::new(),
@@ -1418,14 +1482,17 @@ impl WorkbenchView {
 
     /// 顶栏快捷按钮（看板 / 文件）：若面板已打开且就在该页则收起，否则展开并切到该页。
     pub(super) fn toggle_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
-        if self.context_panel_open && self.context_panel.tab == tab {
+        if self.context_panel_open
+            && !self.context_panel.picker_open
+            && self.context_panel.tab == tab
+        {
             self.toggle_context_panel(cx);
         } else {
             self.open_context_tab(tab, cx);
         }
     }
 
-    /// 打开某一页（文件树 / 代码 / Git / 产物 / 看板 / 终端），展开面板并按需加载。
+    /// 打开某一页（文件树 / 代码 / Git / 产物 / 看板 / 协作 / 终端），自动加入已打开标签条。
     pub(super) fn open_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
         self.apply_context_tab(tab);
         if !self.context_panel_open {
@@ -1440,14 +1507,41 @@ impl WorkbenchView {
         cx.notify();
     }
 
+    /// 切换「+ 新标签页」双列卡片启动器。
+    fn toggle_context_picker(&mut self, cx: &mut Context<Self>) {
+        self.context_panel.picker_open = !self.context_panel.picker_open;
+        cx.notify();
+    }
+
+    /// 关闭一个已打开的右栏标签；全部关闭后直接收起右栏（对齐 Kettu 行为）。
+    fn close_panel_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
+        self.context_panel.open_tabs.retain(|item| *item != tab);
+        if self.context_panel.open_tabs.is_empty() {
+            self.context_panel.picker_open = false;
+            self.toggle_context_panel(cx);
+            return;
+        }
+        if self.context_panel.tab == tab {
+            if let Some(&next) = self.context_panel.open_tabs.last() {
+                self.context_panel.tab = next;
+                self.context_panel.tab_seq = self.context_panel.tab_seq.wrapping_add(1);
+            }
+        }
+        cx.notify();
+    }
+
     /// 点选分页：切页时推进动画代次，进入「产物」页按需触发真实扫描。
     fn switch_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
         self.apply_context_tab(tab);
         cx.notify();
     }
 
-    /// 记下当前分页；换页才推进动画代次与指示条滑行目标，并让「产物」页按需扫描。
+    /// 记下当前分页；换页才推进动画代次并自动将其加入 `open_tabs`（悬浮看板除外）。
     fn apply_context_tab(&mut self, tab: ContextTab) {
+        self.context_panel.picker_open = false;
+        if tab != ContextTab::Board && !self.context_panel.open_tabs.contains(&tab) {
+            self.context_panel.open_tabs.push(tab);
+        }
         if self.context_panel.tab != tab {
             let old = self.context_panel.tab as usize;
             let new = tab as usize;
@@ -1745,8 +1839,26 @@ impl WorkbenchView {
     pub(super) fn apply_git_outcome(&mut self, outcome: GitOutcome, cx: &mut Context<Self>) {
         match outcome {
             GitOutcome::Status { root, status } => {
+                let untracked: Vec<String> = status
+                    .unstaged
+                    .iter()
+                    .filter(|f| f.untracked)
+                    .map(|f| f.path.clone())
+                    .collect();
+                let root_path = PathBuf::from(&root);
                 self.context_panel.git_root = Some(root);
                 self.context_panel.git = Some(status);
+                let bg = cx.background_executor().clone();
+                cx.spawn(async move |this, cx| {
+                    let numstat = bg
+                        .spawn(async move { git_tree::fetch_git_numstat(&root_path, &untracked) })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.context_panel.git_numstat = numstat;
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             GitOutcome::Diff {
                 path, staged, text, ..
@@ -1973,92 +2085,187 @@ impl WorkbenchView {
         }
         let width = self.context_panel_width(cx);
         let active_tab = self.context_panel.tab;
-        if active_tab == ContextTab::Artifacts {
+        let picker_open = self.context_panel.picker_open;
+        if !picker_open && active_tab == ContextTab::Artifacts {
             self.ensure_artifacts_loaded(cx);
         }
         let motion_enabled = !self.app_state.read(cx).reduce_motion();
         let tab_seq = self.context_panel.tab_seq;
-        let body = match active_tab {
-            ContextTab::Files => {
-                self.render_files_tab(weak, &root, &palette, motion_enabled, window, cx)
+        let body = if picker_open {
+            self.render_new_tab_picker(weak, &palette, cx)
+        } else {
+            match active_tab {
+                ContextTab::Files => {
+                    self.render_files_tab(weak, &root, &palette, motion_enabled, window, cx)
+                }
+                ContextTab::Code => {
+                    self.render_code_tab(weak, window, &root, &palette, motion_enabled)
+                }
+                ContextTab::Git => self.render_git_tab(weak, &root, window, &palette, cx),
+                ContextTab::Artifacts => {
+                    self.render_artifacts_tab(weak, &root, &palette, motion_enabled, window, cx)
+                }
+                ContextTab::Board => {
+                    self.render_board_tab(weak, &root, window, &palette, board_sample, cx)
+                }
+                ContextTab::Swarm => self.render_swarm_tab(weak, cx),
+                ContextTab::Terminal => self.render_terminal_tab(weak, &palette, cx),
             }
-            ContextTab::Code => self.render_code_tab(weak, window, &root, &palette, motion_enabled),
-            ContextTab::Git => self.render_git_tab(weak, &root, window, &palette, cx),
-            ContextTab::Artifacts => {
-                self.render_artifacts_tab(weak, &root, &palette, motion_enabled, window, cx)
-            }
-            ContextTab::Board => {
-                self.render_board_tab(weak, &root, window, &palette, board_sample, cx)
-            }
-            ContextTab::Swarm => self.render_swarm_tab(weak, cx),
-            ContextTab::Terminal => self.render_terminal_tab(weak, &palette, cx),
         };
-        let now = Instant::now();
+        let is_dark = cx.theme().mode.is_dark();
+        let hover_bg = cx.theme().muted.alpha(if is_dark { 0.45 } else { 0.55 });
         let tab_dir = self.context_panel.tab_dir as f32;
-        self.context_panel
-            .tab_indicator
-            .retarget(active_tab as usize as f32, now, !motion_enabled);
-        if self.context_panel.tab_indicator.is_running(now) {
-            window.request_animation_frame();
-        }
-        let indicator_idx = self
-            .context_panel
-            .tab_indicator
-            .value_at_eased(now, crate::motion::ease_out_quint);
-        const PANEL_TAB_SLOT_W: f32 = 40.0;
         let body_box = div().flex_1().min_h_0().w_full().child(body);
         // 悬浮看板的开合动画完全由 `FloatingBoardGlide` 驱动；若在 `running` 结束后再
         // 挂载 `wb-context-body` 的 `with_animation`，会导致落位瞬间重置到 opacity 0 再播一遍。
-        let skip_tab_fade = active_tab == ContextTab::Board;
+        let skip_tab_fade = active_tab == ContextTab::Board && !picker_open;
         let body_box = if motion_enabled && !skip_tab_fade {
+            let key_tag = if picker_open {
+                "picker"
+            } else {
+                active_tab.key()
+            };
             body_box
                 .with_animation(
-                    crate::motion::transition_id("wb-context-body", active_tab.key(), tab_seq),
+                    crate::motion::transition_id("wb-context-body", key_tag, tab_seq),
                     Animation::new(crate::motion::DURATION_STANDARD)
                         .with_easing(crate::motion::ease_standard),
                     move |this, delta| {
                         this.opacity(crate::motion::enter_opacity(delta))
                             .relative()
-                            .left(px(10.0 * tab_dir * (1.0 - delta)))
+                            .left(px(8.0 * tab_dir * (1.0 - delta)))
                     },
                 )
                 .into_any_element()
         } else {
             body_box.into_any_element()
         };
-        let tabs = ContextTab::ALL.into_iter().map(|tab| {
-            let active = active_tab == tab;
-            let weak = weak.clone();
+        let open_tabs = self.context_panel.open_tabs.clone();
+        let can_close_tabs = open_tabs.len() > 1 || picker_open;
+        let tabs = open_tabs.into_iter().map(|tab| {
+            let active = !picker_open && active_tab == tab;
+            let weak_sel = weak.clone();
+            let weak_cls = weak.clone();
             let key = tab.key();
-            probe_dynamic(
-                div()
-                    .id(("wb-context-tab", tab as usize))
-                    .relative()
-                    .w(px(PANEL_TAB_SLOT_W))
-                    .h_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(PANEL_ROW_FONT_SIZE))
-                    .line_height(px(PANEL_ROW_LINE_HEIGHT))
-                    .font_weight(FontWeight(if active {
-                        WEIGHT_MEDIUM
-                    } else {
-                        WEIGHT_NORMAL
-                    }))
-                    .cursor_pointer()
-                    .when(active, |el| el.text_color(palette.foreground))
-                    .when(!active, |el| el.text_color(palette.muted.alpha(0.82)))
-                    .hover(move |style| style.text_color(palette.foreground))
-                    .child(tab.label())
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| view.switch_context_tab(tab, cx));
-                    }),
-                move || format!("wb-context-tab-{key}"),
-            )
-            .into_any_element()
+            let pill_bg = if active {
+                if is_dark {
+                    gpui::rgb(0x27272a).into()
+                } else {
+                    cx.theme().background
+                }
+            } else {
+                gpui::transparent_black()
+            };
+            let pill_border = if active {
+                palette.border.alpha(if is_dark { 0.6 } else { 0.72 })
+            } else {
+                gpui::transparent_black()
+            };
+            let mut pill = h_flex()
+                .id(("wb-context-tab", tab as usize))
+                .h(px(26.))
+                .px(px(8.))
+                .gap(px(5.))
+                .flex_shrink_0()
+                .items_center()
+                .rounded(px(7.))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .text_size(px(SMALL_FONT_SIZE))
+                .font_weight(FontWeight(if active {
+                    WEIGHT_MEDIUM
+                } else {
+                    WEIGHT_NORMAL
+                }))
+                .cursor_pointer()
+                .when(active, |el| el.text_color(palette.foreground))
+                .when(!active, |el| {
+                    el.text_color(palette.muted)
+                        .hover(move |style| style.text_color(palette.foreground))
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = weak_sel.update(cx, |view, cx| view.switch_context_tab(tab, cx));
+                })
+                .child(Icon::new(tab.icon()).with_size(px(13.)))
+                .child(tab.label());
+            if can_close_tabs {
+                pill = pill.child(
+                    div()
+                        .id(("wb-context-tab-close", tab as usize))
+                        .ml(px(1.))
+                        .size(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .text_color(palette.muted)
+                        .hover(move |s| s.bg(hover_bg).text_color(palette.foreground))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = weak_cls.update(cx, |view, cx| view.close_panel_tab(tab, cx));
+                        })
+                        .child(Icon::new(IconName::Close).with_size(px(10.))),
+                );
+            }
+            probe_dynamic(pill, move || format!("wb-context-tab-{key}")).into_any_element()
         });
+        let new_tab_pill = picker_open.then(|| {
+            let weak_x = weak.clone();
+            h_flex()
+                .id("wb-context-picker-pill")
+                .h(px(26.))
+                .px(px(8.))
+                .gap(px(5.))
+                .flex_shrink_0()
+                .items_center()
+                .rounded(px(7.))
+                .bg(if is_dark {
+                    gpui::rgb(0x27272a).into()
+                } else {
+                    cx.theme().background
+                })
+                .border_1()
+                .border_color(palette.border.alpha(if is_dark { 0.6 } else { 0.72 }))
+                .text_size(px(SMALL_FONT_SIZE))
+                .font_weight(FontWeight(WEIGHT_MEDIUM))
+                .text_color(palette.foreground)
+                .child(Icon::new(IconName::Plus).with_size(px(13.)))
+                .child("新标签页")
+                .child(
+                    div()
+                        .id("wb-context-picker-close")
+                        .ml(px(1.))
+                        .size(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_color(palette.muted)
+                        .hover(move |s| s.bg(hover_bg).text_color(palette.foreground))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = weak_x.update(cx, |view, cx| {
+                                view.context_panel.picker_open = false;
+                                cx.notify();
+                            });
+                        })
+                        .child(Icon::new(IconName::Close).with_size(px(10.))),
+                )
+        });
+        let add_tab = {
+            let weak_add = weak.clone();
+            probe(
+                icon_action("wb-context-new-tab", IconName::Plus, palette.muted).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        let _ = weak_add.update(cx, |view, cx| view.toggle_context_picker(cx));
+                    },
+                ),
+                "wb-context-new-tab",
+            )
+        };
         let close = {
             let weak = weak.clone();
             icon_action("wb-context-close", IconName::PanelRight, palette.muted).on_mouse_down(
@@ -2068,26 +2275,28 @@ impl WorkbenchView {
                 },
             )
         };
-        // 对齐 Kettu `tokens.css` `--tab-indicator`（中性深/浅条，而非主色蓝）。
-        let indicator = div()
-            .absolute()
-            .left(px(indicator_idx * PANEL_TAB_SLOT_W + 8.0))
-            .bottom(px(0.))
-            .w(px(PANEL_TAB_SLOT_W - 16.0))
-            .h(px(2.))
-            .rounded_t(px(2.))
-            .bg(palette.foreground.alpha(0.88));
         let head = h_flex()
             .h(px(PANEL_TABS_HEIGHT))
             .w_full()
+            .px(px(6.))
+            .gap(px(4.))
             .items_center()
             .border_b_1()
             .border_color(palette.border.alpha(0.4))
-            .child(h_flex().relative().h_full().children(tabs).child(indicator))
-            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .items_center()
+                    .overflow_x_hidden()
+                    .children(tabs)
+                    .when_some(new_tab_pill, |this, pill| this.child(pill))
+                    .child(add_tab),
+            )
             .child(close);
-        // 对齐 Kettu `FloatingBoardRail`：看板模式是不带左分割线、不带 7-tab 顶栏的悬浮卡片轨。
-        let element = if active_tab == ContextTab::Board {
+        // 对齐 Kettu `FloatingBoardRail`：看板模式是不带左分割线、不带顶栏的悬浮卡片轨。
+        let element = if active_tab == ContextTab::Board && !picker_open {
             v_flex()
                 .id("wb-context-panel")
                 .h_full()
@@ -2163,6 +2372,473 @@ impl WorkbenchView {
             melody_core::WORKBENCH_CONTEXT_WIDTH_MIN,
             melody_core::WORKBENCH_CONTEXT_WIDTH_MAX,
         )
+    }
+
+    /// 对齐 Kettu `+ 新标签页` 双列视觉卡片启动器：带主题色缩略示意图、快捷键提示与「已打开」状态。
+    fn render_new_tab_picker(
+        &self,
+        weak: &WeakEntity<Self>,
+        palette: &TokenPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = cx.theme().mode.is_dark();
+        let open_tabs = &self.context_panel.open_tabs;
+        let card_bg = if is_dark {
+            gpui::rgb(0x1c1c1f).into()
+        } else {
+            cx.theme().background
+        };
+        let border_col = palette.border.alpha(if is_dark { 0.55 } else { 0.65 });
+        let accent = cx.theme().accent;
+        let mono_family = cx.theme().mono_font_family.clone();
+
+        let build_card = |tab: ContextTab| -> AnyElement {
+            let is_open = open_tabs.contains(&tab);
+            let weak_click = weak.clone();
+            let key = tab.key();
+            let (tint_hex, preview): (u32, AnyElement) = match tab {
+                ContextTab::Terminal => (
+                    if is_dark { 0x26262a } else { 0xe6e7ea },
+                    v_flex()
+                        .w(px(116.))
+                        .h(px(58.))
+                        .p(px(8.))
+                        .gap(px(4.))
+                        .rounded(px(8.))
+                        .bg(gpui::rgb(0x181b20))
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .font_family(mono_family.clone())
+                                .text_color(gpui::rgb(0x7ca7e8))
+                                .child("melody-alpha"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_family(mono_family.clone())
+                                .text_color(gpui::rgb(0x4ade80))
+                                .child("> _"),
+                        )
+                        .into_any_element(),
+                ),
+                ContextTab::Code => (
+                    if is_dark { 0x1e293b } else { 0xdbeafe },
+                    v_flex()
+                        .w(px(116.))
+                        .h(px(58.))
+                        .p(px(8.))
+                        .gap(px(5.))
+                        .rounded(px(8.))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .child(
+                            div()
+                                .w(px(62.))
+                                .h(px(5.))
+                                .rounded(px(3.))
+                                .bg(gpui::rgb(0x3b82f6).opacity(0.65)),
+                        )
+                        .child(
+                            div()
+                                .w(px(88.))
+                                .h(px(5.))
+                                .rounded(px(3.))
+                                .bg(palette.muted.alpha(0.3)),
+                        )
+                        .child(
+                            div()
+                                .w(px(74.))
+                                .h(px(5.))
+                                .rounded(px(3.))
+                                .bg(gpui::rgb(0x10b981).opacity(0.55)),
+                        )
+                        .child(
+                            div()
+                                .w(px(52.))
+                                .h(px(5.))
+                                .rounded(px(3.))
+                                .bg(palette.muted.alpha(0.25)),
+                        )
+                        .into_any_element(),
+                ),
+                ContextTab::Files => (
+                    if is_dark { 0x332b1c } else { 0xfef3c7 },
+                    v_flex()
+                        .w(px(116.))
+                        .h(px(58.))
+                        .p(px(8.))
+                        .gap(px(5.))
+                        .rounded(px(8.))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(8.))
+                                        .rounded(px(2.))
+                                        .bg(gpui::rgb(0x22c55e).opacity(0.7)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(64.))
+                                        .h(px(5.))
+                                        .rounded(px(3.))
+                                        .bg(palette.muted.alpha(0.35)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .pl(px(10.))
+                                .gap(px(4.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(54.))
+                                        .h(px(5.))
+                                        .rounded(px(3.))
+                                        .bg(palette.muted.alpha(0.28)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(12.))
+                                        .h(px(8.))
+                                        .rounded(px(2.))
+                                        .bg(gpui::rgb(0xf59e0b).opacity(0.55)),
+                                ),
+                        )
+                        .child(
+                            h_flex().pl(px(10.)).gap(px(4.)).items_center().child(
+                                div()
+                                    .w(px(46.))
+                                    .h(px(5.))
+                                    .rounded(px(3.))
+                                    .bg(palette.muted.alpha(0.24)),
+                            ),
+                        )
+                        .into_any_element(),
+                ),
+                ContextTab::Git => (
+                    if is_dark { 0x262136 } else { 0xede9fe },
+                    v_flex()
+                        .w(px(116.))
+                        .h(px(58.))
+                        .p(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .child(
+                            div()
+                                .w(px(34.))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(gpui::rgb(0x8b5cf6).opacity(0.22))
+                                .text_size(px(8.))
+                                .text_color(gpui::rgb(0x7c3aed))
+                                .child("main"),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .w(px(52.))
+                                        .h(px(5.))
+                                        .rounded(px(3.))
+                                        .bg(palette.muted.alpha(0.32)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .size(px(5.))
+                                                .rounded(px(1.))
+                                                .bg(gpui::rgb(0x22c55e)),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(5.))
+                                                .rounded(px(1.))
+                                                .bg(gpui::rgb(0x22c55e)),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(5.))
+                                                .rounded(px(1.))
+                                                .bg(gpui::rgb(0x22c55e)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .w(px(44.))
+                                        .h(px(5.))
+                                        .rounded(px(3.))
+                                        .bg(palette.muted.alpha(0.24)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .size(px(5.))
+                                                .rounded(px(1.))
+                                                .bg(gpui::rgb(0x22c55e)),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(5.))
+                                                .rounded(px(1.))
+                                                .bg(gpui::rgb(0xef4444).opacity(0.75)),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                ),
+                ContextTab::Artifacts => (
+                    if is_dark { 0x33241d } else { 0xffedd5 },
+                    h_flex()
+                        .items_end()
+                        .justify_center()
+                        .child(
+                            v_flex()
+                                .w(px(72.))
+                                .h(px(54.))
+                                .p(px(8.))
+                                .gap(px(5.))
+                                .rounded(px(7.))
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(border_col)
+                                .child(
+                                    div()
+                                        .w(px(42.))
+                                        .h(px(5.))
+                                        .rounded(px(3.))
+                                        .bg(palette.muted.alpha(0.35)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(52.))
+                                        .h(px(4.))
+                                        .rounded(px(2.))
+                                        .bg(palette.muted.alpha(0.22)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(36.))
+                                        .h(px(4.))
+                                        .rounded(px(2.))
+                                        .bg(palette.muted.alpha(0.2)),
+                                ),
+                        )
+                        .into_any_element(),
+                ),
+                ContextTab::Board => (
+                    if is_dark { 0x331f27 } else { 0xfce7f3 },
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .w(px(54.))
+                                .h(px(48.))
+                                .p(px(6.))
+                                .gap(px(4.))
+                                .rounded(px(7.))
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(border_col)
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .h(px(4.))
+                                        .rounded(px(2.))
+                                        .bg(palette.muted.alpha(0.35)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(40.))
+                                        .h(px(4.))
+                                        .rounded(px(2.))
+                                        .bg(palette.muted.alpha(0.22)),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(54.))
+                                .h(px(48.))
+                                .p(px(6.))
+                                .gap(px(4.))
+                                .rounded(px(7.))
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(border_col)
+                                .child(
+                                    div()
+                                        .w(px(26.))
+                                        .h(px(6.))
+                                        .rounded(px(3.))
+                                        .bg(gpui::rgb(0xec4899).opacity(0.45)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(38.))
+                                        .h(px(4.))
+                                        .rounded(px(2.))
+                                        .bg(palette.muted.alpha(0.22)),
+                                ),
+                        )
+                        .into_any_element(),
+                ),
+                ContextTab::Swarm => (
+                    if is_dark { 0x1b2e2a } else { 0xdcfce7 },
+                    v_flex()
+                        .w(px(116.))
+                        .h(px(58.))
+                        .p(px(8.))
+                        .gap(px(5.))
+                        .rounded(px(8.))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .w(px(52.))
+                                        .h(px(5.))
+                                        .rounded(px(3.))
+                                        .bg(palette.muted.alpha(0.32)),
+                                )
+                                .child(div().size(px(6.)).rounded_full().bg(gpui::rgb(0x16a34a))),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .w(px(44.))
+                                        .h(px(5.))
+                                        .rounded(px(3.))
+                                        .bg(palette.muted.alpha(0.24)),
+                                )
+                                .child(div().size(px(6.)).rounded_full().bg(gpui::rgb(0x0ea5e9))),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .w(px(60.))
+                                        .h(px(5.))
+                                        .rounded(px(3.))
+                                        .bg(palette.muted.alpha(0.24)),
+                                )
+                                .child(div().size(px(6.)).rounded_full().bg(gpui::rgb(0xf59e0b))),
+                        )
+                        .into_any_element(),
+                ),
+            };
+
+            probe_dynamic(
+                v_flex()
+                    .id(SharedString::from(format!("wb-context-pick-{key}")))
+                    .flex_1()
+                    .min_w_0()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(border_col)
+                    .bg(card_bg)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(accent.alpha(0.6)))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = weak_click.update(cx, |view, cx| view.open_context_tab(tab, cx));
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(76.))
+                            .bg(gpui::rgb(tint_hex))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(preview),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(34.))
+                            .px(px(10.))
+                            .items_center()
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(border_col.alpha(0.7))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .text_color(palette.foreground)
+                                    .child(Icon::new(tab.icon()).with_size(px(13.)))
+                                    .child(
+                                        div()
+                                            .text_size(px(PANEL_ROW_FONT_SIZE))
+                                            .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                            .child(tab.label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(CAPTION_FONT_SIZE))
+                                    .text_color(palette.muted)
+                                    .child(if is_open { "已打开" } else { tab.shortcut() }),
+                            ),
+                    ),
+                move || format!("wb-context-pick-{key}"),
+            )
+            .into_any_element()
+        };
+
+        let mut rows = Vec::new();
+        for chunk in ContextTab::PICKER_ORDER.chunks(2) {
+            let mut row = h_flex().w_full().gap(px(10.));
+            for &tab in chunk {
+                row = row.child(build_card(tab));
+            }
+            if chunk.len() == 1 {
+                row = row.child(div().flex_1());
+            }
+            rows.push(row);
+        }
+
+        v_flex()
+            .id("wb-context-picker")
+            .size_full()
+            .p(px(12.))
+            .gap(px(10.))
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element()
     }
 
     /// 「文件」页。
@@ -2852,6 +3528,114 @@ impl WorkbenchView {
     }
 
     /// 「Git」页。
+    fn ensure_git_history_loaded(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let all_branches = self.context_panel.git_history_all_branches;
+        let cache_key = format!(
+            "{}:{}",
+            root.to_string_lossy(),
+            if all_branches { "all" } else { "cur" }
+        );
+        if self.context_panel.git_history_loading
+            || self.context_panel.git_history_loaded_root.as_deref() == Some(cache_key.as_str())
+        {
+            return;
+        }
+        self.context_panel.git_history_loading = true;
+        let root_path = root.to_path_buf();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let items = bg
+                .spawn(async move { git_tree::fetch_git_history(&root_path, 60, all_branches) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.context_panel.git_history = items;
+                view.context_panel.git_history_loaded_root = Some(cache_key);
+                view.context_panel.git_history_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_git_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.context_panel.git_collapsed_dirs.remove(&path) {
+            self.context_panel.git_collapsed_dirs.insert(path);
+        }
+        cx.notify();
+    }
+
+    fn set_git_paths_staged(&mut self, paths: Vec<String>, stage: bool, cx: &mut Context<Self>) {
+        let Some(root) = panel_root(self) else {
+            return;
+        };
+        for path in paths {
+            let cmd = if stage {
+                GitCmd::Stage {
+                    root: root.clone(),
+                    path,
+                }
+            } else {
+                GitCmd::Unstage {
+                    root: root.clone(),
+                    path,
+                }
+            };
+            self.send_panel_cmd(EngineCmd::Git(cmd));
+        }
+        cx.notify();
+    }
+
+    fn render_git_checkbox(
+        id: ElementId,
+        state: GitCheckState,
+        is_dark: bool,
+        accent: Hsla,
+        border_col: Hsla,
+        on_toggle: impl Fn(&mut App) + 'static,
+    ) -> AnyElement {
+        let checked = state == GitCheckState::Checked;
+        let partial = state == GitCheckState::Partial;
+        let bg = if checked || partial {
+            accent
+        } else if is_dark {
+            gpui::rgb(0x27272a).into()
+        } else {
+            gpui::white()
+        };
+        let border = if checked || partial {
+            accent
+        } else {
+            border_col
+        };
+        div()
+            .id(id)
+            .size(px(15.))
+            .flex_shrink_0()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                on_toggle(cx);
+            })
+            .when(checked, |this| {
+                this.child(
+                    Icon::new(IconName::Check)
+                        .with_size(px(10.))
+                        .text_color(gpui::white()),
+                )
+            })
+            .when(partial, |this| {
+                this.child(div().w(px(7.)).h(px(1.5)).rounded(px(1.)).bg(gpui::white()))
+            })
+            .into_any_element()
+    }
+
     fn render_git_tab(
         &mut self,
         weak: &WeakEntity<Self>,
@@ -2863,15 +3647,41 @@ impl WorkbenchView {
         if !root.join(".git").exists() {
             return centered_hint("当前工作区不是 Git 仓库", palette);
         }
+        let is_dark = cx.theme().mode.is_dark();
+        let accent = cx.theme().accent;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border_col = palette.border.alpha(if is_dark { 0.55 } else { 0.65 });
+        let hover_bg = cx.theme().muted.alpha(if is_dark { 0.30 } else { 0.42 });
+
         let status = self.context_panel.git.clone().unwrap_or_default();
+        let sub_tab = self.context_panel.git_sub_tab;
+        if sub_tab == GitSubTab::History {
+            self.ensure_git_history_loaded(root, cx);
+        }
+        let (tree_rows, total_changes) = git_tree::build_git_tree(
+            &status,
+            &self.context_panel.git_numstat,
+            &self.context_panel.git_collapsed_dirs,
+        );
+        let all_staged = total_changes > 0 && status.unstaged.is_empty();
+        let select_all_state = if total_changes == 0 || status.staged.is_empty() {
+            GitCheckState::Unchecked
+        } else if all_staged {
+            GitCheckState::Checked
+        } else {
+            GitCheckState::Partial
+        };
+
+        // 第 1 行：圆角描边分支胶囊按钮 + 领先/落后计数 + 更多菜单 `⋯`
         let branch = status.branch.clone().unwrap_or_else(|| "HEAD".to_string());
         let branches = self.context_panel.branches.clone();
         let weak_branch = weak.clone();
         let branch_button = Button::new("wb-git-branch")
-            .ghost()
-            .xsmall()
+            .outline()
+            .small()
             .label(branch)
-            .icon(Icon::new(IconName::GitBranch).size_3())
+            .icon(Icon::new(IconName::GitBranch).with_size(px(13.)))
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
                 let menu = menu.item(PopupMenuItem::new("新建分支").on_click({
@@ -2883,321 +3693,953 @@ impl WorkbenchView {
                         });
                     }
                 }));
-                let items = branches
-                    .iter()
-                    .filter(|branch| !branch.current)
-                    .map(|branch| {
-                        let weak = weak_branch.clone();
-                        let name = branch.name.clone();
-                        let target = name.clone();
-                        PopupMenuItem::new(name).on_click(move |_, _, cx| {
-                            let name = target.clone();
-                            let _ = weak.update(cx, |view, cx| {
-                                if let Some(root) = panel_root(view) {
-                                    view.send_panel_cmd(EngineCmd::Git(GitCmd::CheckoutBranch {
-                                        root,
-                                        name,
-                                    }));
-                                }
-                                cx.notify();
-                            });
-                        })
-                    });
+                let items = branches.iter().filter(|b| !b.current).map(|b| {
+                    let weak = weak_branch.clone();
+                    let name = b.name.clone();
+                    let target = name.clone();
+                    PopupMenuItem::new(name).on_click(move |_, _, cx| {
+                        let name = target.clone();
+                        let _ = weak.update(cx, |view, cx| {
+                            if let Some(root) = panel_root(view) {
+                                view.send_panel_cmd(EngineCmd::Git(GitCmd::CheckoutBranch {
+                                    root,
+                                    name,
+                                }));
+                            }
+                            cx.notify();
+                        });
+                    })
+                });
                 items.fold(menu, |menu, item| menu.item(item))
             });
+
+        let weak_more = weak.clone();
+        let more_button = Button::new("wb-git-more")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Ellipsis).with_size(px(15.)))
+            .dropdown_menu(move |menu, _, _| {
+                let w1 = weak_more.clone();
+                let w2 = weak_more.clone();
+                let w3 = weak_more.clone();
+                menu.item(PopupMenuItem::new("新建分支").on_click(move |_, _, cx| {
+                    let _ = w1.update(cx, |view, cx| {
+                        view.context_panel.branch_form = true;
+                        cx.notify();
+                    });
+                }))
+                .item(PopupMenuItem::new("刷新状态").on_click(move |_, _, cx| {
+                    let _ = w2.update(cx, |view, cx| {
+                        if let Some(root) = panel_root(view) {
+                            view.context_panel.git_history_loaded_root = None;
+                            view.send_panel_cmd(EngineCmd::Git(GitCmd::Status {
+                                root: root.clone(),
+                            }));
+                            view.send_panel_cmd(EngineCmd::Git(GitCmd::ListBranches { root }));
+                        }
+                        cx.notify();
+                    });
+                }))
+                .item(
+                    PopupMenuItem::new("Worktree 管理").on_click(move |_, _, cx| {
+                        let _ = w3.update(cx, |view, cx| {
+                            view.context_panel.git_sub_tab = GitSubTab::Worktree;
+                            cx.notify();
+                        });
+                    }),
+                )
+            });
+
+        let ahead_behind = (status.ahead > 0 || status.behind > 0).then(|| {
+            let mut parts = Vec::new();
+            if status.ahead > 0 {
+                parts.push(format!("↑{}", status.ahead));
+            }
+            if status.behind > 0 {
+                parts.push(format!("↓{}", status.behind));
+            }
+            div()
+                .text_size(px(CAPTION_FONT_SIZE))
+                .text_color(muted)
+                .child(parts.join(" "))
+        });
+
+        let header_row_1 = h_flex()
+            .w_full()
+            .px(px(10.))
+            .pt(px(8.))
+            .pb(px(4.))
+            .gap(px(8.))
+            .items_center()
+            .child(branch_button)
+            .when_some(ahead_behind, |this, el| this.child(el))
+            .child(div().flex_1())
+            .child(more_button);
+
+        // 第 2 行：中性弹簧分段控件 `更改 N | 历史 | Worktree` + 右侧刷新图标
+        let weak_seg = weak.clone();
+        let changes_label = if total_changes > 0 {
+            format!("更改 {total_changes}")
+        } else {
+            "更改".to_string()
+        };
+        let sub_tabs = TabBar::new("wb-git-subtabs")
+            .segmented()
+            .small()
+            .selected_index(sub_tab.index())
+            .child(Tab::new().label(changes_label))
+            .child(Tab::new().label("历史"))
+            .child(Tab::new().label("Worktree"))
+            .on_click(move |idx: &usize, _, cx| {
+                let next = GitSubTab::from_index(*idx);
+                let _ = weak_seg.update(cx, |view, cx| {
+                    view.context_panel.git_sub_tab = next;
+                    cx.notify();
+                });
+            });
+
+        let history_scope = (sub_tab == GitSubTab::History).then(|| {
+            let weak_scope = weak.clone();
+            let all_b = self.context_panel.git_history_all_branches;
+            Button::new("wb-git-history-scope")
+                .ghost()
+                .xsmall()
+                .label(if all_b { "全部分支" } else { "此分支" })
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    let w1 = weak_scope.clone();
+                    let w2 = weak_scope.clone();
+                    menu.item(PopupMenuItem::new("此分支").checked(!all_b).on_click(
+                        move |_, _, cx| {
+                            let _ = w1.update(cx, |view, cx| {
+                                view.context_panel.git_history_all_branches = false;
+                                view.context_panel.git_history_loaded_root = None;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new("全部分支")
+                            .checked(all_b)
+                            .on_click(move |_, _, cx| {
+                                let _ = w2.update(cx, |view, cx| {
+                                    view.context_panel.git_history_all_branches = true;
+                                    view.context_panel.git_history_loaded_root = None;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+        });
+
         let weak_refresh = weak.clone();
         let refresh = icon_action("wb-git-refresh", IconName::RefreshCw, palette.muted)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let weak = weak_refresh.clone();
-                let _ = weak.update(cx, |view, cx| {
+                let _ = weak_refresh.update(cx, |view, cx| {
                     if let Some(root) = panel_root(view) {
+                        view.context_panel.git_history_loaded_root = None;
                         view.send_panel_cmd(EngineCmd::Git(GitCmd::Status { root: root.clone() }));
                         view.send_panel_cmd(EngineCmd::Git(GitCmd::ListBranches { root }));
                     }
                     cx.notify();
                 });
             });
-        let weak_stage_all = weak.clone();
-        let stage_all = icon_action("wb-git-stage-all", IconName::Plus, palette.muted)
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let weak = weak_stage_all.clone();
-                let _ = weak.update(cx, |view, cx| {
-                    if let Some(root) = panel_root(view) {
-                        view.send_panel_cmd(EngineCmd::Git(GitCmd::StageAll { root }));
-                    }
-                    cx.notify();
-                });
-            });
-        let weak_unstage_all = weak.clone();
-        let unstage_all = icon_action("wb-git-unstage-all", IconName::Minus, palette.muted)
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let weak = weak_unstage_all.clone();
-                let _ = weak.update(cx, |view, cx| {
-                    if let Some(root) = panel_root(view) {
-                        view.send_panel_cmd(EngineCmd::Git(GitCmd::UnstageAll { root }));
-                    }
-                    cx.notify();
-                });
-            });
-        let head = h_flex()
+
+        let header_row_2 = h_flex()
             .w_full()
-            .flex_shrink_0()
-            .gap_1()
-            .px(px(8.))
-            .py(px(4.))
+            .px(px(10.))
+            .pt(px(2.))
+            .pb(px(8.))
+            .gap(px(6.))
             .items_center()
             .border_b_1()
-            .border_color(palette.border.alpha(0.3))
-            .child(branch_button)
+            .border_color(palette.border.alpha(0.35))
+            .child(sub_tabs)
             .child(div().flex_1())
-            .child(stage_all)
-            .child(unstage_all)
+            .when_some(history_scope, |this, el| this.child(el))
             .child(refresh);
 
-        let branch_form = if self.context_panel.branch_form {
+        let branch_form = self.context_panel.branch_form.then(|| {
             let weak_ok = weak.clone();
             let weak_cancel = weak.clone();
-            Some(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.context_panel.branch_input).xsmall()),
-                    )
-                    .child(
-                        Button::new("wb-git-branch-ok")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Check).size_3())
-                            .on_click(move |_, _window, cx| {
-                                let _ = weak_ok.update(cx, |view, cx| {
-                                    let name = view
-                                        .context_panel
-                                        .branch_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_string();
-                                    if let (Some(root), false) = (panel_root(view), name.is_empty())
-                                    {
-                                        view.send_panel_cmd(EngineCmd::Git(GitCmd::CreateBranch {
-                                            root,
-                                            name,
-                                        }));
-                                    }
-                                    view.context_panel.branch_form = false;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("wb-git-branch-cancel")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::X).size_3())
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_cancel.update(cx, |view, cx| {
-                                    view.context_panel.branch_form = false;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+            h_flex()
+                .w_full()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(6.))
+                .items_center()
+                .border_b_1()
+                .border_color(palette.border.alpha(0.3))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&self.context_panel.branch_input).xsmall()),
+                )
+                .child(
+                    Button::new("wb-git-branch-ok")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Check).size_3())
+                        .on_click(move |_, _window, cx| {
+                            let _ = weak_ok.update(cx, |view, cx| {
+                                let name = view
+                                    .context_panel
+                                    .branch_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                if let (Some(root), false) = (panel_root(view), name.is_empty()) {
+                                    view.send_panel_cmd(EngineCmd::Git(GitCmd::CreateBranch {
+                                        root,
+                                        name,
+                                    }));
+                                }
+                                view.context_panel.branch_form = false;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("wb-git-branch-cancel")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X).size_3())
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_cancel.update(cx, |view, cx| {
+                                view.context_panel.branch_form = false;
+                                cx.notify();
+                            });
+                        }),
+                )
+        });
 
-        let can_commit = !status.staged.is_empty()
-            && !self
-                .context_panel
-                .commit_input
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty();
-        let weak_commit = weak.clone();
-        let commit_button = {
-            let button = Button::new("wb-git-commit")
-                .xsmall()
-                .label("提交")
-                .disabled(!can_commit);
-            let button = if can_commit { button.primary() } else { button };
-            button.on_click(move |_, window, cx| {
-                let weak = weak_commit.clone();
-                let _ = weak.update(cx, |view, cx| {
-                    let message = view
+        let error_bar = self.context_panel.error.as_ref().map(|error| {
+            div()
+                .px(px(10.))
+                .py(px(4.))
+                .text_size(px(SMALL_FONT_SIZE))
+                .line_height(px(CONTROL_LINE_HEIGHT))
+                .text_color(palette.warning)
+                .child(error.message())
+        });
+
+        let body = match sub_tab {
+            GitSubTab::Changes => {
+                let row_elements: Vec<AnyElement> = tree_rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row_idx, row)| match row {
+                        GitTreeRow::Dir {
+                            path,
+                            label,
+                            depth,
+                            file_count,
+                            all_paths,
+                            check_state,
+                            collapsed,
+                        } => {
+                            let weak_tog = weak.clone();
+                            let weak_chk = weak.clone();
+                            let path_tog = path.clone();
+                            let target_stage = check_state != GitCheckState::Checked;
+                            let chk = Self::render_git_checkbox(
+                                ElementId::NamedInteger("wb-git-dir-chk".into(), row_idx as u64),
+                                check_state,
+                                is_dark,
+                                accent,
+                                border_col,
+                                move |cx| {
+                                    let paths = all_paths.clone();
+                                    let _ = weak_chk.update(cx, |view, cx| {
+                                        view.set_git_paths_staged(paths, target_stage, cx);
+                                    });
+                                },
+                            );
+                            let indent = (depth as f32) * 14.0;
+                            h_flex()
+                                .id(SharedString::from(format!("wb-git-dir-{row_idx}")))
+                                .w_full()
+                                .h(px(28.))
+                                .pl(px(8.0 + indent))
+                                .pr(px(10.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let p = path_tog.clone();
+                                    let _ = weak_tog.update(cx, |view, cx| {
+                                        view.toggle_git_dir(p, cx);
+                                    });
+                                })
+                                .child(
+                                    Icon::new(if collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .with_size(px(12.))
+                                    .text_color(muted.alpha(0.75)),
+                                )
+                                .child(chk)
+                                .child(
+                                    Icon::new(IconName::Folder)
+                                        .with_size(px(14.))
+                                        .text_color(gpui::rgb(0x60a5fa)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(PANEL_ROW_FONT_SIZE))
+                                        .text_color(muted)
+                                        .child(label),
+                                )
+                                .when(collapsed, |this| {
+                                    this.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(CAPTION_FONT_SIZE))
+                                            .text_color(muted.alpha(0.85))
+                                            .child(file_count.to_string()),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                        GitTreeRow::File {
+                            path,
+                            name,
+                            depth,
+                            status,
+                            staged,
+                            untracked,
+                            conflicted,
+                            added,
+                            removed,
+                        } => {
+                            let weak_chk = weak.clone();
+                            let weak_diff = weak.clone();
+                            let weak_discard = weak.clone();
+                            let path_chk = path.clone();
+                            let path_diff = path.clone();
+                            let path_discard = path.clone();
+                            let chk = Self::render_git_checkbox(
+                                ElementId::NamedInteger("wb-git-file-chk".into(), row_idx as u64),
+                                if staged {
+                                    GitCheckState::Checked
+                                } else {
+                                    GitCheckState::Unchecked
+                                },
+                                is_dark,
+                                accent,
+                                border_col,
+                                move |cx| {
+                                    let p = path_chk.clone();
+                                    let _ = weak_chk.update(cx, |view, cx| {
+                                        view.set_git_paths_staged(vec![p], !staged, cx);
+                                    });
+                                },
+                            );
+                            let indent = (depth as f32) * 14.0 + 18.0;
+                            let is_new = untracked || status == 'A';
+                            h_flex()
+                                .id(SharedString::from(format!("wb-git-file-{row_idx}")))
+                                .group("wb-git-file-row")
+                                .w_full()
+                                .h(px(28.))
+                                .pl(px(8.0 + indent))
+                                .pr(px(10.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let p = path_diff.clone();
+                                    let _ = weak_diff.update(cx, |view, cx| {
+                                        if let Some(root) = panel_root(view) {
+                                            view.send_panel_cmd(EngineCmd::Git(GitCmd::Diff {
+                                                root,
+                                                path: p,
+                                                staged,
+                                            }));
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(chk)
+                                .child(Icon::new(IconName::FileCode).with_size(px(13.)).text_color(
+                                    if conflicted {
+                                        palette.danger
+                                    } else {
+                                        git_status_color(status, palette)
+                                    },
+                                ))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(PANEL_ROW_FONT_SIZE))
+                                                .text_color(fg)
+                                                .child(name),
+                                        )
+                                        .when(is_new, |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                                    .text_color(palette.success)
+                                                    .child("新"),
+                                            )
+                                        })
+                                        .when(conflicted, |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight(WEIGHT_MEDIUM))
+                                                    .text_color(palette.danger)
+                                                    .child("冲突"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .when(added > 0, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(CAPTION_FONT_SIZE))
+                                                    .text_color(palette.success)
+                                                    .child(format!("+{added}")),
+                                            )
+                                        })
+                                        .when(removed > 0, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(CAPTION_FONT_SIZE))
+                                                    .text_color(palette.danger)
+                                                    .child(format!("-{removed}")),
+                                            )
+                                        })
+                                        .when(!staged && !conflicted, |this| {
+                                            this.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "wb-git-discard-{row_idx}"
+                                                    )))
+                                                    .size(px(18.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(4.))
+                                                    .opacity(0.0)
+                                                    .group_hover("wb-git-file-row", |s| {
+                                                        s.opacity(1.0)
+                                                    })
+                                                    .text_color(muted)
+                                                    .hover(move |s| {
+                                                        s.bg(hover_bg).text_color(palette.danger)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let p = path_discard.clone();
+                                                            let _ = weak_discard.update(
+                                                                cx,
+                                                                |view, cx| {
+                                                                    view.context_panel.confirm =
+                                                                        Some(
+                                                                            ConfirmAction::Discard(
+                                                                                p,
+                                                                            ),
+                                                                        );
+                                                                    cx.notify();
+                                                                },
+                                                            );
+                                                        },
+                                                    )
+                                                    .child(
+                                                        Icon::new(IconName::Undo2)
+                                                            .with_size(px(11.)),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .into_any_element()
+                        }
+                    })
+                    .collect();
+
+                let diff = self.context_panel.diff.clone().map(|diff| {
+                    let weak_cls = weak.clone();
+                    let lines = diff
+                        .text
+                        .lines()
+                        .take(MAX_PREVIEW_LINES)
+                        .map(|line| {
+                            let (color, row_bg) =
+                                if line.starts_with('+') && !line.starts_with("+++") {
+                                    (palette.success, Some(palette.success.alpha(0.11)))
+                                } else if line.starts_with('-') && !line.starts_with("---") {
+                                    (palette.danger, Some(palette.danger.alpha(0.11)))
+                                } else if line.starts_with("@@") {
+                                    (palette.primary, Some(palette.primary.alpha(0.08)))
+                                } else if line.starts_with("diff ") || line.starts_with("index ") {
+                                    (palette.muted, None)
+                                } else {
+                                    (palette.foreground, None)
+                                };
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .when_some(row_bg, |this, bg| this.bg(bg))
+                                .font(mono_font())
+                                .text_size(px(SMALL_FONT_SIZE))
+                                .line_height(relative(CODE_LINE_HEIGHT))
+                                .text_color(color)
+                                .child(line.to_string())
+                                .into_any_element()
+                        })
+                        .collect::<Vec<_>>();
+                    v_flex()
+                        .w_full()
+                        .mt(px(8.))
+                        .overflow_hidden()
+                        .rounded(px(10.))
+                        .bg(palette.surface.alpha(0.45))
+                        .border_1()
+                        .border_color(border_col)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(px(30.))
+                                .gap(px(4.))
+                                .px(px(10.))
+                                .items_center()
+                                .border_b_1()
+                                .border_color(border_col.alpha(0.7))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font(mono_font())
+                                        .text_size(px(SMALL_FONT_SIZE))
+                                        .text_color(muted)
+                                        .child(format!(
+                                            "{}（{}）",
+                                            diff.path,
+                                            if diff.staged {
+                                                "已暂存"
+                                            } else {
+                                                "工作区"
+                                            }
+                                        )),
+                                )
+                                .child(
+                                    icon_action("wb-git-diff-close", IconName::X, palette.muted)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            let _ = weak_cls.update(cx, |view, cx| {
+                                                view.context_panel.diff = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("wb-git-diff-preview")
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .children(lines),
+                        )
+                });
+
+                // 沉底固定提交区（对齐 Kettu：多行圆角输入框 + 底行全选复选框 + 提交按钮）
+                let can_commit = !status.staged.is_empty()
+                    && !self
                         .context_panel
                         .commit_input
                         .read(cx)
                         .value()
                         .trim()
-                        .to_string();
-                    if message.is_empty() {
-                        return;
-                    }
-                    if let Some(root) = panel_root(view) {
-                        view.send_panel_cmd(EngineCmd::Git(GitCmd::Commit { root, message }));
-                    }
-                    view.context_panel
-                        .commit_input
-                        .update(cx, |state, cx| state.set_value(String::new(), window, cx));
-                    cx.notify();
-                });
-            })
-        };
-        let commit_row = h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .gap_1()
-            .px(px(8.))
-            .py(px(4.))
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .child(Input::new(&self.context_panel.commit_input).xsmall()),
-            )
-            .child(commit_button);
+                        .is_empty();
+                let weak_commit = weak.clone();
+                let commit_button = Button::new("wb-git-commit")
+                    .small()
+                    .label("提交")
+                    .disabled(!can_commit)
+                    .when(can_commit, |b| b.primary())
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_commit.update(cx, |view, cx| {
+                            let message = view
+                                .context_panel
+                                .commit_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            if message.is_empty() {
+                                return;
+                            }
+                            if let Some(root) = panel_root(view) {
+                                view.send_panel_cmd(EngineCmd::Git(GitCmd::Commit {
+                                    root,
+                                    message,
+                                }));
+                            }
+                            view.context_panel
+                                .commit_input
+                                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+                            cx.notify();
+                        });
+                    });
 
-        let staged = render_git_list(
-            weak,
-            root,
-            &status.staged,
-            true,
-            palette,
-            self.context_panel.git_root.as_deref(),
-        );
-        let unstaged = render_git_list(
-            weak,
-            root,
-            &status.unstaged,
-            false,
-            palette,
-            self.context_panel.git_root.as_deref(),
-        );
-        let diff = self.context_panel.diff.clone().map(|diff| {
-            let weak = weak.clone();
-            let lines = diff
-                .text
-                .lines()
-                .take(MAX_PREVIEW_LINES)
-                .map(|line| {
-                    let (color, row_bg) = if line.starts_with('+') && !line.starts_with("+++") {
-                        (palette.success, Some(palette.success.alpha(0.11)))
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        (palette.danger, Some(palette.danger.alpha(0.11)))
-                    } else if line.starts_with("@@") {
-                        (palette.primary, Some(palette.primary.alpha(0.08)))
-                    } else if line.starts_with("diff ") || line.starts_with("index ") {
-                        (palette.muted, None)
-                    } else {
-                        (palette.foreground, None)
-                    };
-                    div()
-                        .w_full()
-                        .px(px(10.))
-                        .when_some(row_bg, |this, bg| this.bg(bg))
-                        .font(mono_font())
-                        .text_size(px(SMALL_FONT_SIZE))
-                        .line_height(relative(CODE_LINE_HEIGHT))
-                        .text_color(color)
-                        .child(line.to_string())
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>();
-            v_flex()
-                .w_full()
-                .mx(px(6.))
-                .mb(px(6.))
-                .overflow_hidden()
-                .rounded(px(10.))
-                .bg(palette.surface.alpha(0.45))
-                .border_1()
-                .border_color(palette.border.alpha(0.55))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .h(px(30.))
-                        .gap_1()
-                        .px(px(10.))
-                        .items_center()
-                        .border_b_1()
-                        .border_color(palette.border.alpha(0.42))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font(mono_font())
-                                .text_size(px(SMALL_FONT_SIZE))
-                                .line_height(px(CONTROL_LINE_HEIGHT))
-                                .text_color(palette.muted)
-                                .child(format!(
-                                    "{}（{}）",
-                                    diff.path,
-                                    if diff.staged {
-                                        "已暂存"
-                                    } else {
-                                        "工作区"
-                                    }
-                                )),
-                        )
-                        .child({
-                            let weak = weak.clone();
-                            icon_action("wb-git-diff-close", IconName::X, palette.muted)
+                let weak_all = weak.clone();
+                let select_all_box = Self::render_git_checkbox(
+                    "wb-git-select-all".into(),
+                    select_all_state,
+                    is_dark,
+                    accent,
+                    border_col,
+                    move |cx| {
+                        let _ = weak_all.update(cx, |view, cx| {
+                            if let Some(root) = panel_root(view) {
+                                let cmd = if all_staged {
+                                    GitCmd::UnstageAll { root }
+                                } else {
+                                    GitCmd::StageAll { root }
+                                };
+                                view.send_panel_cmd(EngineCmd::Git(cmd));
+                            }
+                            cx.notify();
+                        });
+                    },
+                );
+
+                let commit_footer = v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(palette.border.alpha(0.35))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(border_col)
+                            .bg(if is_dark {
+                                gpui::rgb(0x1c1c1f).into()
+                            } else {
+                                cx.theme().background
+                            })
+                            .px(px(2.))
+                            .py(px(2.))
+                            .child(
+                                Input::new(&self.context_panel.commit_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .small(),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(select_all_box)
+                                    .child(
+                                        div()
+                                            .text_size(px(PANEL_ROW_FONT_SIZE))
+                                            .text_color(fg)
+                                            .child("全选"),
+                                    ),
+                            )
+                            .child(commit_button),
+                    );
+
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("wb-git-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .px(px(4.))
+                            .py(px(6.))
+                            .child(if row_elements.is_empty() {
+                                centered_hint("工作区干净，没有未提交更改", palette)
+                            } else {
+                                v_flex()
+                                    .w_full()
+                                    .gap(px(1.))
+                                    .children(row_elements)
+                                    .into_any_element()
+                            })
+                            .when_some(diff, |this, d| this.child(d)),
+                    )
+                    .child(commit_footer)
+                    .into_any_element()
+            }
+            GitSubTab::History => {
+                if self.context_panel.git_history_loading
+                    && self.context_panel.git_history.is_empty()
+                {
+                    centered_hint("正在读取提交历史…", palette)
+                } else if self.context_panel.git_history.is_empty() && total_changes == 0 {
+                    centered_hint("暂无提交记录", palette)
+                } else {
+                    let rail_blue: Hsla = gpui::rgb(0x2563eb).into();
+                    let halo_blue = rail_blue.alpha(0.22);
+                    let total_commits = self.context_panel.git_history.len();
+                    let has_uncommitted = total_changes > 0;
+                    let mut graph_rows: Vec<AnyElement> =
+                        Vec::with_capacity(total_commits + usize::from(has_uncommitted));
+
+                    // 首行：虚线空心圆 + 未提交的更改（点击直接跳回「更改」分页）。
+                    if has_uncommitted {
+                        let weak_go = weak.clone();
+                        graph_rows.push(
+                            h_flex()
+                                .id("wb-git-hist-uncommitted")
+                                .w_full()
+                                .h(px(30.))
+                                .px(px(8.))
+                                .gap(px(10.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    let _ = weak.update(cx, |view, cx| {
-                                        view.context_panel.diff = None;
+                                    let _ = weak_go.update(cx, |view, cx| {
+                                        view.context_panel.git_sub_tab = GitSubTab::Changes;
                                         cx.notify();
                                     });
                                 })
-                        }),
-                )
-                .child(
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w(px(18.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(total_commits > 0, |this| {
+                                            this.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(19.))
+                                                    .bottom(px(0.))
+                                                    .w(px(1.5))
+                                                    .bg(rail_blue.alpha(0.65)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .size(px(10.))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(rail_blue)
+                                                .bg(cx.theme().background),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(PANEL_ROW_FONT_SIZE))
+                                        .text_color(fg)
+                                        .child("未提交的更改"),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+
+                    for (idx, item) in self.context_panel.git_history.iter().enumerate() {
+                        let is_head = idx == 0;
+                        let connect_top = idx > 0 || has_uncommitted;
+                        let connect_bottom = idx + 1 < total_commits;
+                        let hash_copy = item.hash.clone();
+                        let subject_copy = item.subject.clone();
+                        graph_rows.push(
+                            h_flex()
+                                .id(SharedString::from(format!("wb-git-hist-{idx}")))
+                                .group("wb-git-hist-row")
+                                .w_full()
+                                .h(px(28.))
+                                .px(px(8.))
+                                .gap(px(10.))
+                                .items_center()
+                                .rounded(px(6.))
+                                .hover(move |s| s.bg(hover_bg))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w(px(18.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(connect_top, |this| {
+                                            this.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(0.))
+                                                    .bottom(px(14.))
+                                                    .w(px(2.))
+                                                    .bg(rail_blue),
+                                            )
+                                        })
+                                        .when(connect_bottom, |this| {
+                                            this.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(14.))
+                                                    .bottom(px(0.))
+                                                    .w(px(2.))
+                                                    .bg(rail_blue),
+                                            )
+                                        })
+                                        .when(is_head, |this| {
+                                            this.child(
+                                                div()
+                                                    .size(px(14.))
+                                                    .rounded_full()
+                                                    .bg(halo_blue)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .size(px(7.))
+                                                            .rounded_full()
+                                                            .bg(rail_blue),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!is_head, |this| {
+                                            this.child(
+                                                div().size(px(7.)).rounded_full().bg(rail_blue),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(PANEL_ROW_FONT_SIZE))
+                                        .text_color(fg)
+                                        .child(item.subject.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(CAPTION_FONT_SIZE))
+                                        .text_color(muted)
+                                        .group_hover("wb-git-hist-row", |s| s.opacity(0.0))
+                                        .child(item.relative_time.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("wb-git-hist-more-{idx}")))
+                                        .flex_shrink_0()
+                                        .ml(px(-28.))
+                                        .opacity(0.0)
+                                        .group_hover("wb-git-hist-row", |s| s.opacity(1.0))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "wb-git-hist-menu-{idx}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Ellipsis).with_size(px(13.)))
+                                            .dropdown_menu(move |menu, _, _| {
+                                                let h = hash_copy.clone();
+                                                let s = subject_copy.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(format!("复制 Hash（{h}）"))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    h.clone(),
+                                                                ),
+                                                            );
+                                                        }),
+                                                )
+                                                .item(PopupMenuItem::new("复制提交信息").on_click(
+                                                    move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(s.clone()),
+                                                        );
+                                                    },
+                                                ))
+                                            }),
+                                        ),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+
                     div()
-                        .id("wb-git-diff-preview")
-                        .max_h(px(240.))
+                        .id("wb-git-history-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
                         .overflow_y_scroll()
-                        .children(lines),
-                )
-                .into_any_element()
-        });
-
-        let worktree = self.render_worktree_block(weak, root, palette);
-
-        v_flex()
-            .h_full()
-            .min_w_0()
-            .child(head)
-            .children(branch_form)
-            .child(commit_row)
-            .children(self.context_panel.error.as_ref().map(|error| {
+                        .px(px(4.))
+                        .py(px(6.))
+                        .child(v_flex().w_full().children(graph_rows))
+                        .into_any_element()
+                }
+            }
+            GitSubTab::Worktree => {
+                self.context_panel.worktrees_open = true;
                 div()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .text_size(px(SMALL_FONT_SIZE))
-                    .line_height(px(CONTROL_LINE_HEIGHT))
-                    .text_color(palette.warning)
-                    .child(error.message())
-            }))
-            .child(
-                div()
-                    .id("wb-git-scroll")
+                    .id("wb-git-worktree-scroll")
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
-                    .child(staged)
-                    .child(unstaged)
-                    .children(diff),
-            )
-            .child(worktree)
+                    .child(self.render_worktree_block(weak, root, palette))
+                    .into_any_element()
+            }
+        };
+
+        v_flex()
+            .h_full()
+            .min_w_0()
+            .child(header_row_1)
+            .child(header_row_2)
+            .when_some(branch_form, |this, f| this.child(f))
+            .when_some(error_bar, |this, e| this.child(e))
+            .child(body)
             .into_any_element()
     }
 
@@ -5177,178 +6619,6 @@ fn animate_list(motion_enabled: bool, id: ElementId, child: AnyElement) -> AnyEl
 }
 
 /// Git 文件列表（已暂存 / 更改）。
-fn render_git_list(
-    weak: &WeakEntity<WorkbenchView>,
-    root: &Path,
-    files: &[GitFileView],
-    staged: bool,
-    palette: &TokenPalette,
-    git_root: Option<&str>,
-) -> AnyElement {
-    let label = if staged { "已暂存" } else { "更改" };
-    let count = files.len();
-    let rows = files.iter().map(|file| {
-        let weak_row = weak.clone();
-        let path = file.path.clone();
-        let weak_diff = weak_row.clone();
-        let diff_path = path.clone();
-        let status_color = git_status_color(file.status, palette);
-        let conflicted = file.conflicted;
-        let mut actions = h_flex().gap_1().items_center().flex_shrink_0();
-        if staged {
-            actions = actions.child({
-                let weak = weak.clone();
-                let path = path.clone();
-                icon_action(
-                    SharedString::from(format!("wb-git-unstage-{path}")),
-                    IconName::Minus,
-                    palette.muted,
-                )
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let path = path.clone();
-                    let _ = weak.update(cx, |view, cx| {
-                        if let Some(root) = panel_root(view) {
-                            view.send_panel_cmd(EngineCmd::Git(GitCmd::Unstage { root, path }));
-                        }
-                        cx.notify();
-                    });
-                })
-            });
-        } else {
-            actions = actions.child({
-                let weak = weak.clone();
-                let path = path.clone();
-                icon_action(
-                    SharedString::from(format!("wb-git-stage-{path}")),
-                    IconName::Plus,
-                    palette.muted,
-                )
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let path = path.clone();
-                    let _ = weak.update(cx, |view, cx| {
-                        if let Some(root) = panel_root(view) {
-                            view.send_panel_cmd(EngineCmd::Git(GitCmd::Stage { root, path }));
-                        }
-                        cx.notify();
-                    });
-                })
-            });
-            if !conflicted {
-                actions = actions.child({
-                    let weak = weak.clone();
-                    let path = path.clone();
-                    icon_action(
-                        SharedString::from(format!("wb-git-discard-{path}")),
-                        IconName::Undo,
-                        palette.muted,
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let path = path.clone();
-                        let _ = weak.update(cx, |view, cx| {
-                            view.context_panel.confirm = Some(ConfirmAction::Discard(path));
-                            cx.notify();
-                        });
-                    })
-                });
-            }
-        }
-        let row = h_flex()
-            .id(SharedString::from(format!("wb-git-row-{staged}:{path}")))
-            .group("wb-git-row")
-            .h(px(ROW_HEIGHT))
-            .w_full()
-            .px(px(8.))
-            .gap(px(6.))
-            .items_center()
-            .flex_shrink_0()
-            .rounded(px(7.))
-            .cursor_pointer()
-            .hover(|style| style.bg(palette.foreground.alpha(0.045)))
-            .child(
-                // 对齐 Kettu `affect/pane-files.css` `.kp-badge`：16×16、4px 圆角、10px 等宽粗体、12% 语义底色。
-                div()
-                    .flex_shrink_0()
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .bg(status_color.alpha(0.12))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font(mono_font())
-                    .text_size(px(10.))
-                    .font_weight(FontWeight(WEIGHT_SEMIBOLD))
-                    .text_color(status_color)
-                    .child(file.status.to_string()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(PANEL_ROW_FONT_SIZE))
-                    .line_height(px(PANEL_ROW_LINE_HEIGHT))
-                    .when(conflicted, |el| el.text_color(palette.warning))
-                    .child(path.clone())
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let path = diff_path.clone();
-                        let _ = weak_diff.update(cx, |view, cx| {
-                            if let Some(root) = panel_root(view) {
-                                view.send_panel_cmd(EngineCmd::Git(GitCmd::Diff {
-                                    root,
-                                    path,
-                                    staged,
-                                }));
-                            }
-                            cx.notify();
-                        });
-                    }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .opacity(0.0)
-                    .group_hover("wb-git-row", |style| style.opacity(1.0))
-                    .child(actions),
-            );
-        row.into_any_element()
-    });
-    let _ = (root, git_root);
-    v_flex()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(4.))
-        .gap(px(1.))
-        .child(
-            h_flex()
-                .w_full()
-                .px(px(6.))
-                .py(px(4.))
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(SMALL_FONT_SIZE))
-                        .line_height(px(CONTROL_LINE_HEIGHT))
-                        .font_weight(FontWeight(WEIGHT_MEDIUM))
-                        .text_color(palette.muted.alpha(0.85))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .px(px(5.))
-                        .rounded(px(999.))
-                        .bg(palette.muted.alpha(0.28))
-                        .font(mono_font())
-                        .text_size(px(10.5))
-                        .line_height(px(15.))
-                        .text_color(palette.muted)
-                        .child(count.to_string()),
-                ),
-        )
-        .children(rows.collect::<Vec<_>>())
-        .into_any_element()
-}
-
 /// Worktree 一行：分支 / 路径 / 脏标记 / 删除按钮。
 fn render_worktree_row(
     weak: &WeakEntity<WorkbenchView>,

@@ -8,6 +8,7 @@ mod chat;
 mod context_panel;
 mod export;
 mod find;
+mod git_tree;
 mod handoff;
 mod home;
 mod home_composer;

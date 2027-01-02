@@ -155,6 +155,97 @@ impl TokenUsageRepo {
         self.insert(usage)
     }
 
+    /// 幂等写入：若主键 `id` 已存在则忽略（用于消息落库同步与历史补算）。
+    pub fn insert_or_ignore(&self, usage: &TokenUsage) -> DbResult<bool> {
+        self.db.with_conn(|conn| {
+            let changed = execute(
+                conn,
+                "INSERT OR IGNORE INTO token_usage
+                     (id, date, workspace_id, agent_id, model, session_id, input_tokens,
+                      output_tokens, cache_read, cache_write, estimated_cost_usd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    usage.id,
+                    day_start_ms(usage.date),
+                    usage.workspace_id,
+                    usage.agent_id,
+                    usage.model,
+                    usage.session_id,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read,
+                    usage.cache_write,
+                    usage.estimated_cost_usd,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// 将 `messages` 表里已有真实 token 用量但尚未记入 `token_usage` 的历史记录幂等补算进去。
+    ///
+    /// 每条记录主键固定为 `msg:<message_id>`，重复执行不会产生重复行，返回本次新增行数。
+    pub fn backfill_from_messages(&self) -> DbResult<usize> {
+        self.db.with_conn(|conn| {
+            let rows: Vec<TokenUsage> = query_all(
+                conn,
+                "SELECT m.id, m.created_at, s.workspace_id, s.agent_id, s.model, m.session_id,
+                        m.input_tokens, m.output_tokens, m.cache_read_tokens
+                 FROM messages m
+                 LEFT JOIN sessions s ON s.id = m.session_id
+                 WHERE (m.input_tokens > 0 OR m.output_tokens > 0 OR m.cache_read_tokens > 0)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM token_usage t WHERE t.id = 'msg:' || m.id
+                   )",
+                [],
+                |row| {
+                    let msg_id: String = row.get(0)?;
+                    let created_at: i64 = row.get(1)?;
+                    Ok(TokenUsage {
+                        id: format!("msg:{msg_id}"),
+                        date: day_start_ms(created_at),
+                        workspace_id: row.get(2)?,
+                        agent_id: row.get(3)?,
+                        model: row.get(4)?,
+                        session_id: Some(row.get(5)?),
+                        input_tokens: row.get::<_, i64>(6)?.max(0),
+                        output_tokens: row.get::<_, i64>(7)?.max(0),
+                        cache_read: row.get::<_, i64>(8)?.max(0),
+                        cache_write: 0,
+                        estimated_cost_usd: 0.0,
+                    })
+                },
+            )?;
+            let mut inserted = 0usize;
+            for usage in &rows {
+                let changed = execute(
+                    conn,
+                    "INSERT OR IGNORE INTO token_usage
+                         (id, date, workspace_id, agent_id, model, session_id, input_tokens,
+                          output_tokens, cache_read, cache_write, estimated_cost_usd)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        usage.id,
+                        usage.date,
+                        usage.workspace_id,
+                        usage.agent_id,
+                        usage.model,
+                        usage.session_id,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cache_read,
+                        usage.cache_write,
+                        usage.estimated_cost_usd,
+                    ],
+                )?;
+                if changed > 0 {
+                    inserted += 1;
+                }
+            }
+            Ok(inserted)
+        })
+    }
+
     /// 按 id 取一条用量记录。
     pub fn get(&self, id: &str) -> DbResult<Option<TokenUsage>> {
         self.db.with_conn(|conn| {

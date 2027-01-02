@@ -10149,11 +10149,19 @@ fn context_panel_artifacts_board_and_terminal_tabs_work(cx: &mut TestAppContext)
         let _ = window.draw(cx);
     });
 
-    // 1) 「产物」页：点分页切过去，等真实扫描结果渲成文件行，点击在「代码」页打开。
-    let artifacts_tab = cx
-        .debug_bounds("wb-context-tab-artifacts")
-        .expect("应渲染产物分页");
-    cx.simulate_click(artifacts_tab.center(), Modifiers::default());
+    // 1) 「产物」页：点 `+` 新标签页启动器，选「产物」卡片，等真实扫描结果渲成文件行。
+    let add_tab = cx
+        .debug_bounds("wb-context-new-tab")
+        .expect("应渲染新标签页按钮");
+    cx.simulate_click(add_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let artifacts_card = cx
+        .debug_bounds("wb-context-pick-artifacts")
+        .expect("启动器应渲染产物卡片");
+    cx.simulate_click(artifacts_card.center(), Modifiers::default());
     cx.run_until_parked();
     cx.update(|window, cx| {
         let _ = window.draw(cx);
@@ -10196,10 +10204,18 @@ fn context_panel_artifacts_board_and_terminal_tabs_work(cx: &mut TestAppContext)
     cx.update(|window, cx| {
         let _ = window.draw(cx);
     });
-    let board_tab = cx
-        .debug_bounds("wb-context-tab-board")
-        .expect("应渲染看板分页");
-    cx.simulate_click(board_tab.center(), Modifiers::default());
+    let add_tab = cx
+        .debug_bounds("wb-context-new-tab")
+        .expect("应渲染新标签页按钮");
+    cx.simulate_click(add_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let board_card = cx
+        .debug_bounds("wb-context-pick-board")
+        .expect("启动器应渲染看板卡片");
+    cx.simulate_click(board_card.center(), Modifiers::default());
     cx.run_until_parked();
     cx.update(|window, cx| {
         let _ = window.draw(cx);
@@ -10255,10 +10271,18 @@ fn context_panel_artifacts_board_and_terminal_tabs_work(cx: &mut TestAppContext)
     cx.update(|window, cx| {
         let _ = window.draw(cx);
     });
-    let terminal_tab = cx
-        .debug_bounds("wb-context-tab-terminal")
-        .expect("应渲染终端分页");
-    cx.simulate_click(terminal_tab.center(), Modifiers::default());
+    let add_tab = cx
+        .debug_bounds("wb-context-new-tab")
+        .expect("应渲染新标签页按钮");
+    cx.simulate_click(add_tab.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let terminal_card = cx
+        .debug_bounds("wb-context-pick-terminal")
+        .expect("启动器应渲染终端卡片");
+    cx.simulate_click(terminal_card.center(), Modifiers::default());
     cx.run_until_parked();
     cx.update(|window, cx| {
         let _ = window.draw(cx);

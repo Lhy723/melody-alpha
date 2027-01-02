@@ -293,3 +293,50 @@ fn token_filters_narrow_both_aggregates_and_detail_rows() -> Result<(), Box<dyn 
     assert_eq!(repo.distinct_models()?, vec!["claude-sonnet", "gpt-5"]);
     Ok(())
 }
+
+/// 历史消息补算幂等：只补有真实 token 的消息，重复执行不翻倍。
+#[test]
+fn backfill_from_messages_is_idempotent_and_preserves_session_metadata(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use agents_db::{
+        Message, MessageRepo, MessageRole, Session, SessionRepo, Workspace, WorkspaceRepo,
+    };
+
+    let db = common::memory_db()?;
+    let ws = Workspace::new("用量测试", "/tmp/usage-backfill");
+    WorkspaceRepo::new(db.clone()).insert(&ws)?;
+
+    let mut session = Session::new(&ws.id, "pi", "测试会话");
+    session.model = Some("magpie/deepseek-v4".to_string());
+    SessionRepo::new(db.clone()).insert(&session)?;
+
+    let messages = MessageRepo::new(db.clone());
+    messages.insert(&Message::new(&session.id, MessageRole::User, "你好"))?;
+    let mut asst = Message::new(&session.id, MessageRole::Assistant, "你好！");
+    asst.input_tokens = 1200;
+    asst.output_tokens = 300;
+    asst.cache_read_tokens = 400;
+    messages.insert(&asst)?;
+
+    let repo = TokenUsageRepo::new(db);
+    assert_eq!(repo.backfill_from_messages()?, 1);
+    assert_eq!(
+        repo.backfill_from_messages()?,
+        0,
+        "重复执行不得产生重复记录"
+    );
+
+    let summary = repo.summary()?;
+    assert_eq!(summary.input_tokens, 1200);
+    assert_eq!(summary.output_tokens, 300);
+    assert_eq!(summary.cache_read, 400);
+    assert_eq!(summary.records, 1);
+
+    let row = repo
+        .get(&format!("msg:{}", asst.id))?
+        .ok_or("missing backfilled row")?;
+    assert_eq!(row.workspace_id.as_deref(), Some(ws.id.as_str()));
+    assert_eq!(row.agent_id.as_deref(), Some("pi"));
+    assert_eq!(row.model.as_deref(), Some("magpie/deepseek-v4"));
+    Ok(())
+}
