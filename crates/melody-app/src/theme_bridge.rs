@@ -252,6 +252,142 @@ pub fn resolve_component_mode(mode: ThemeMode, cx: &App) -> ComponentThemeMode {
     component_mode_for(mode, cx.window_appearance())
 }
 
+/// 浮层、弹层、搜索条与卡片等抬升表面底色。
+///
+/// 浅色直接沿用主背景色（依靠描边与阴影分层）；深色在主背景色上混入少量
+/// `muted` 与 `foreground`（Oklab 空间插值），保证在「默认简约 / 深海蓝 /
+/// 暖纸米白」三套预设下都保留各自色温而不偏冷灰。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn surface_elevated(theme: &ComponentTheme) -> Hsla {
+    if theme.mode.is_dark() {
+        theme
+            .background
+            .mix_oklab(theme.muted, 0.65)
+            .mix_oklab(theme.foreground, 0.96)
+            .alpha(1.0)
+    } else {
+        theme.background
+    }
+}
+
+/// 激活态标签胶囊、悬停浮起控件等更高一层表面底色。
+///
+/// 浅色仍沿用主背景色（避免在浅底上叠出脏灰）；深色比 [`surface_elevated`]
+/// 再略微提亮，保持与预设色板同色相。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn surface_raised(theme: &ComponentTheme) -> Hsla {
+    if theme.mode.is_dark() {
+        theme
+            .background
+            .mix_oklab(theme.muted, 0.25)
+            .mix_oklab(theme.foreground, 0.91)
+            .alpha(1.0)
+    } else {
+        theme.background
+    }
+}
+
+/// 跨视图共享的语义状态色与 Swarm 成员色板。
+///
+/// 全部颜色随当前明暗模式自适应；柔和底色使用透明通道叠加在目标表面上，
+/// 因此会自然吸收不同主题预设的冷暖底调。
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct SemanticPalette {
+    /// 信息色前景。
+    pub info: Hsla,
+    /// 信息色柔和底色。
+    pub info_bg: Hsla,
+    /// 成功色前景。
+    pub success: Hsla,
+    /// 成功色柔和底色。
+    pub success_bg: Hsla,
+    /// 警告色前景。
+    pub warning: Hsla,
+    /// 警告色柔和底色。
+    pub warning_bg: Hsla,
+    /// 危险/错误色前景。
+    pub danger: Hsla,
+    /// 危险/错误色柔和底色。
+    pub danger_bg: Hsla,
+    /// 紫色强调前景。
+    pub purple: Hsla,
+    /// 紫色柔和底色。
+    pub purple_bg: Hsla,
+    /// 粉色强调前景。
+    pub pink: Hsla,
+    /// 粉色柔和底色。
+    pub pink_bg: Hsla,
+    /// 青色强调前景。
+    pub cyan: Hsla,
+    /// 青色柔和底色。
+    pub cyan_bg: Hsla,
+    /// 中性色前景（随主题 `muted_foreground` 自适应）。
+    pub neutral: Hsla,
+    /// 中性柔和底色（随主题 `muted` 自适应）。
+    pub neutral_bg: Hsla,
+    /// Swarm 成员语义色数组，顺序严格对齐 `SwarmMemberColorKey`：
+    /// `[Blue, Purple, Green, Cyan, Pink]`。
+    pub member_colors: [Hsla; 5],
+}
+
+/// 计算当前组件主题对应的语义状态色板。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn semantic_palette(theme: &ComponentTheme) -> SemanticPalette {
+    let is_dark = theme.mode.is_dark();
+    let bg_alpha = if is_dark { 0.16 } else { 0.10 };
+
+    let (info, success, warning, danger, purple, pink, cyan): (
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+        Hsla,
+    ) = if is_dark {
+        (
+            rgb(0x5ea2ff).into(),
+            rgb(0x4ade80).into(),
+            rgb(0xfbbf24).into(),
+            rgb(0xf87171).into(),
+            rgb(0xb794ff).into(),
+            rgb(0xf472b6).into(),
+            rgb(0x38bdf8).into(),
+        )
+    } else {
+        (
+            rgb(0x2563eb).into(),
+            rgb(0x16a34a).into(),
+            rgb(0xb45309).into(),
+            rgb(0xdc2626).into(),
+            rgb(0x7c3aed).into(),
+            rgb(0xdb2777).into(),
+            rgb(0x0284c7).into(),
+        )
+    };
+
+    SemanticPalette {
+        info,
+        info_bg: info.alpha(bg_alpha),
+        success,
+        success_bg: success.alpha(bg_alpha),
+        warning,
+        warning_bg: warning.alpha(bg_alpha),
+        danger,
+        danger_bg: danger.alpha(bg_alpha),
+        purple,
+        purple_bg: purple.alpha(bg_alpha),
+        pink,
+        pink_bg: pink.alpha(bg_alpha),
+        cyan,
+        cyan_bg: cyan.alpha(bg_alpha),
+        neutral: theme.muted_foreground,
+        neutral_bg: theme.muted,
+        member_colors: [info, purple, success, cyan, pink],
+    }
+}
+
 /// 一次主题应用后的一组语义颜色快照。
 ///
 /// 纯数据、不读 GPUI 全局态：既被 [`apply_component_theme`] 写进组件库主题，
@@ -763,9 +899,10 @@ mod tests {
     use super::{
         backdrop_appearance, color_to_hex, component_mode_for, parse_hex, preview_palette,
         rail_alpha, resolve_font_family, resolve_font_family_for_platform,
-        resolve_mono_font_family_for_platform, theme_colors, typography, ShellPalette, ThemeColors,
-        RAIL_HAIRLINE_MIX,
+        resolve_mono_font_family_for_platform, semantic_palette, surface_elevated, surface_raised,
+        theme_colors, typography, ShellPalette, ThemeColors, RAIL_HAIRLINE_MIX,
     };
+    use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
     use gpui_kit::{hsla, Hsla, Rgba, WindowAppearance, WindowBackgroundAppearance};
     use melody_core::{
         appearance::{clamp_sidebar_opacity, TypographySettings},
@@ -1495,6 +1632,141 @@ mod tests {
         );
         assert_theme_is_readable(&dark, true, "旧默认配置/深色");
         Ok(())
+    }
+
+    #[test]
+    fn elevated_and_raised_surfaces_adapt_across_all_presets_and_modes() {
+        for preset in THEME_PRESETS.iter() {
+            for dark in [false, true] {
+                let appearance = AppearanceSettings {
+                    preset: preset.id.to_string(),
+                    ..AppearanceSettings::default()
+                };
+                let mut theme = ComponentTheme::default();
+                theme.mode = if dark {
+                    ComponentThemeMode::Dark
+                } else {
+                    ComponentThemeMode::Light
+                };
+                theme_colors(&appearance, dark).apply_to(&mut theme);
+
+                let elevated = surface_elevated(&theme);
+                let raised = surface_raised(&theme);
+                let label = format!("{}/dark={dark}", preset.id);
+
+                assert_eq!(elevated.a, 1.0, "{label}：surface_elevated 必须不透明");
+                assert_eq!(raised.a, 1.0, "{label}：surface_raised 必须不透明");
+
+                if dark {
+                    let bg_luma = luminance_in_mode(theme.background, true);
+                    let elevated_luma = luminance_in_mode(elevated, true);
+                    let raised_luma = luminance_in_mode(raised, true);
+                    let fg_luma = luminance_in_mode(theme.foreground, true);
+                    let muted_fg_luma = luminance_in_mode(theme.muted_foreground, true);
+
+                    assert_ne!(
+                        elevated, theme.background,
+                        "{label}：深色下 surface_elevated 必须与背景区分"
+                    );
+                    assert!(
+                        elevated_luma > bg_luma,
+                        "{label}：深色下 surface_elevated 必须比背景更亮"
+                    );
+                    assert!(
+                        raised_luma > elevated_luma,
+                        "{label}：深色下 surface_raised 必须比 surface_elevated 更亮"
+                    );
+
+                    // 非默认预设不能退化成硬编码冷灰。
+                    if preset.id != "default" {
+                        assert_ne!(color_to_hex(elevated), "#1C1C1F", "{label}：禁止写死冷灰");
+                        assert_ne!(color_to_hex(raised), "#27272A", "{label}：禁止写死冷灰");
+                    }
+
+                    assert!(
+                        contrast_ratio(elevated_luma, fg_luma) >= MIN_BODY_CONTRAST,
+                        "{label}：surface_elevated 上正文对比度不足"
+                    );
+                    assert!(
+                        contrast_ratio(raised_luma, fg_luma) >= MIN_BODY_CONTRAST,
+                        "{label}：surface_raised 上正文对比度不足"
+                    );
+                    assert!(
+                        contrast_ratio(elevated_luma, muted_fg_luma) >= MIN_UI_CONTRAST,
+                        "{label}：surface_elevated 上次级文字对比度不足"
+                    );
+                } else {
+                    assert_eq!(
+                        elevated, theme.background,
+                        "{label}：浅色下 surface_elevated 必须等于背景"
+                    );
+                    assert_eq!(
+                        raised, theme.background,
+                        "{label}：浅色下 surface_raised 必须等于背景"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_palette_fields_are_valid_and_aligned() {
+        for preset in THEME_PRESETS.iter() {
+            for dark in [false, true] {
+                let appearance = AppearanceSettings {
+                    preset: preset.id.to_string(),
+                    ..AppearanceSettings::default()
+                };
+                let mut theme = ComponentTheme::default();
+                theme.mode = if dark {
+                    ComponentThemeMode::Dark
+                } else {
+                    ComponentThemeMode::Light
+                };
+                theme_colors(&appearance, dark).apply_to(&mut theme);
+
+                let palette = semantic_palette(&theme);
+                let label = format!("{}/dark={dark}", preset.id);
+                let bg_luma = luminance_in_mode(theme.background, dark);
+
+                for (name, fg, bg) in [
+                    ("info", palette.info, palette.info_bg),
+                    ("success", palette.success, palette.success_bg),
+                    ("warning", palette.warning, palette.warning_bg),
+                    ("danger", palette.danger, palette.danger_bg),
+                    ("purple", palette.purple, palette.purple_bg),
+                    ("pink", palette.pink, palette.pink_bg),
+                    ("cyan", palette.cyan, palette.cyan_bg),
+                ] {
+                    assert_eq!(fg.a, 1.0, "{label}：{name} 前景色必须不透明");
+                    assert!(
+                        bg.a > 0.0 && bg.a < 0.5,
+                        "{label}：{name}_bg 必须为柔和半透明底色，实际 a={}",
+                        bg.a
+                    );
+                    let fg_luma = luminance_in_mode(fg, dark);
+                    let ratio = contrast_ratio(bg_luma, fg_luma);
+                    assert!(
+                        ratio >= 3.0,
+                        "{label}：{name} 在背景上的对比度 {ratio:.2} 过低"
+                    );
+                }
+
+                assert_eq!(palette.neutral, theme.muted_foreground);
+                assert_eq!(palette.neutral_bg, theme.muted);
+                assert_eq!(
+                    palette.member_colors,
+                    [
+                        palette.info,
+                        palette.purple,
+                        palette.success,
+                        palette.cyan,
+                        palette.pink,
+                    ],
+                    "{label}：member_colors 必须按 Blue, Purple, Green, Cyan, Pink 排列"
+                );
+            }
+        }
     }
 }
 
