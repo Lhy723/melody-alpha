@@ -21,8 +21,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_engine::ToolCallView;
 
-use super::view::{probe, probe_dynamic, WorkbenchView};
+use super::view::{probe, probe_dynamic, RightDrawer, WorkbenchView};
 use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+use crate::ui::{RADIUS_MD, RADIUS_SM};
 
 /// Kettu 导入行字号（`--text-row`）。
 const IMPORT_ROW_FONT_SIZE: f32 = 13.0;
@@ -634,6 +635,7 @@ impl WorkbenchView {
     pub(super) fn toggle_import_panel(&mut self, cx: &mut Context<Self>) {
         self.import_open = !self.import_open;
         if self.import_open {
+            self.close_other_right_drawers(RightDrawer::Import, cx);
             self.start_import_scan(cx);
         }
         cx.notify();
@@ -1173,7 +1175,7 @@ impl WorkbenchView {
                 .px(px(9.))
                 .gap(px(5.))
                 .items_center()
-                .rounded(px(7.))
+                .rounded(px(RADIUS_MD))
                 .border_1()
                 .border_color(if active { active_border } else { idle_border })
                 .bg(if active { active_bg } else { surface })
@@ -1362,7 +1364,7 @@ impl WorkbenchView {
                 .h(px(20.))
                 .flex()
                 .items_center()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .px(px(6.))
                 .bg(success.alpha(0.14))
                 .text_size(px(CAPTION_FONT_SIZE))
@@ -1427,7 +1429,7 @@ impl WorkbenchView {
                             .w(px(36.))
                             .flex()
                             .justify_center()
-                            .rounded(px(5.))
+                            .rounded(px(RADIUS_SM))
                             .py(px(1.))
                             .bg(role_color.alpha(0.12))
                             .text_size(px(CAPTION_FONT_SIZE))
@@ -1594,7 +1596,7 @@ impl WorkbenchView {
                 .h(px(20.))
                 .flex()
                 .items_center()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .px(px(6.))
                 .bg(muted.alpha(0.12))
                 .text_size(px(CAPTION_FONT_SIZE))
@@ -1608,7 +1610,7 @@ impl WorkbenchView {
                     .h(px(20.))
                     .flex()
                     .items_center()
-                    .rounded(px(5.))
+                    .rounded(px(RADIUS_SM))
                     .px(px(6.))
                     .bg(success.alpha(0.14))
                     .text_size(px(CAPTION_FONT_SIZE))

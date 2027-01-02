@@ -36,7 +36,7 @@ use melody_engine::{
 use super::git_tree::{self, GitCheckState, GitCommitItem, GitSubTab, GitTreeRow};
 #[cfg(test)]
 use super::store::WorkspaceNode;
-use super::view::{icon_action, probe, probe_dynamic, WorkbenchView};
+use super::view::{icon_action, probe, probe_dynamic, RightDrawer, WorkbenchView};
 use crate::plugins::renderer::{palette_from_app, TokenPalette};
 use crate::plugins::widgets::code_view::{
     highlight_line, keyword_set, token_color, HighlightState,
@@ -1482,6 +1482,9 @@ impl WorkbenchView {
     /// `⌘⌥B` / 顶栏按钮：展开 / 收起右栏，并持久化。
     pub(crate) fn toggle_context_panel(&mut self, cx: &mut Context<Self>) {
         let next = !self.context_panel_open;
+        if next && self.context_panel.tab != ContextTab::Board {
+            self.close_other_right_drawers(RightDrawer::ContextPanel, cx);
+        }
         self.context_panel_open = next;
         self.app_state.update(cx, |state, cx| {
             let mut settings = state.workbench().clone();
@@ -1508,6 +1511,9 @@ impl WorkbenchView {
 
     /// 打开某一页（文件树 / 代码 / Git / 产物 / 看板 / 协作 / 终端），自动加入已打开标签条。
     pub(super) fn open_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
+        if tab != ContextTab::Board {
+            self.close_other_right_drawers(RightDrawer::ContextPanel, cx);
+        }
         self.apply_context_tab(tab);
         if !self.context_panel_open {
             self.context_panel_open = true;

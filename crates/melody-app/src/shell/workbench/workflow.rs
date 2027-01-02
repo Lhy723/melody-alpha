@@ -8,7 +8,6 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -24,6 +23,7 @@ use super::chat::{Block, ChatState};
 use super::view::{probe, probe_dynamic, Palette, WorkbenchView};
 use crate::motion;
 use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+use crate::ui::elevation_card;
 
 /// Kettu 蓝图标题字号（`--text-row`）。
 const BLUEPRINT_TITLE_FONT_SIZE: f32 = 13.0;
@@ -1966,7 +1966,7 @@ fn render_workflow_progress(
                             .flex_shrink_0()
                             .items_center()
                             .gap(px(3.))
-                            .rounded(px(999.))
+                            .rounded_full()
                             .bg(panel.alpha(0.7))
                             .border_1()
                             .border_color(border.alpha(0.6))
@@ -2238,7 +2238,7 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
                     div()
                         .when(position > 0, |this| this.ml(px(-4.)))
                         .size(px(18.))
-                        .rounded(px(999.))
+                        .rounded_full()
                         .bg(panel)
                         .border_1()
                         .border_color(border.alpha(0.9))
@@ -2267,7 +2267,7 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(4.))
-                .rounded(px(999.))
+                .rounded_full()
                 .bg(palette.surface.alpha(0.85))
                 .border_1()
                 .border_color(border.alpha(0.65))
@@ -2293,7 +2293,7 @@ fn blueprint_stats(steps: &[WorkflowStepConfig], palette: &Palette) -> AnyElemen
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(3.))
-                .rounded(px(999.))
+                .rounded_full()
                 .bg(foreground.alpha(0.07))
                 .border_1()
                 .border_color(foreground.alpha(0.14))
@@ -2347,7 +2347,7 @@ fn empty_blueprint_note(text: &'static str, palette: &Palette) -> AnyElement {
 fn blueprint_disc(content: AnyElement, bg: Hsla, fg: Hsla, border: Hsla) -> AnyElement {
     div()
         .size(px(BLUEPRINT_DISC))
-        .rounded(px(999.))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
@@ -2401,7 +2401,7 @@ fn blueprint_connector(dashed: bool, color: Hsla) -> AnyElement {
                 div()
                     .w(px(1.5))
                     .h(px(3.5))
-                    .rounded(px(999.))
+                    .rounded_full()
                     .bg(color)
                     .into_any_element()
             }))
@@ -2535,7 +2535,7 @@ fn blueprint_step_card(
             this.child(
                 div()
                     .flex_shrink_0()
-                    .rounded(px(999.))
+                    .rounded_full()
                     .bg(color.alpha(0.12))
                     .px(px(6.))
                     .py(px(1.))
@@ -2568,7 +2568,7 @@ fn blueprint_step_card(
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(4.))
-                    .rounded(px(999.))
+                    .rounded_full()
                     .bg(surface.alpha(0.9))
                     .border_1()
                     .border_color(border.alpha(0.75))
@@ -2609,6 +2609,7 @@ fn blueprint_step_card(
                 .text_color(subtitle)
                 .child(step.prompt.clone()),
         );
+    let is_dark = foreground.l > surface.l;
     let card = v_flex()
         .flex_1()
         .min_w_0()
@@ -2617,10 +2618,7 @@ fn blueprint_step_card(
         .border_color(visual.card_border)
         .bg(visual.card_bg)
         .overflow_hidden()
-        .shadow(vec![
-            box_shadow(0., 4., 12., 0., black().opacity(0.07)),
-            box_shadow(0., 1., 3., 0., black().opacity(0.04)),
-        ])
+        .shadow(elevation_card(is_dark))
         .child(head)
         .child(spec);
     if visual.active && style.motion_enabled {
@@ -2684,7 +2682,7 @@ fn blueprint_gate_card(
                     this.child(
                         div()
                             .flex_shrink_0()
-                            .rounded(px(999.))
+                            .rounded_full()
                             .bg(color.alpha(0.12))
                             .px(px(6.))
                             .py(px(1.))
@@ -2699,7 +2697,7 @@ fn blueprint_gate_card(
                     this.child(
                         div()
                             .flex_shrink_0()
-                            .rounded(px(999.))
+                            .rounded_full()
                             .bg(foreground.alpha(0.07))
                             .border_1()
                             .border_color(foreground.alpha(0.14))
@@ -2819,13 +2817,13 @@ fn blueprint_end_row(phase: Option<&WorkflowRunPhase>, style: &BlueprintStyle<'_
             .into_any_element(),
         None => div()
             .size(px(6.))
-            .rounded(px(999.))
+            .rounded_full()
             .bg(accent)
             .into_any_element(),
     };
     let disc = div()
         .size(px(22.))
-        .rounded(px(999.))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
@@ -2934,7 +2932,7 @@ fn blueprint_parallel_group(
         .child(
             div()
                 .flex_shrink_0()
-                .rounded(px(999.))
+                .rounded_full()
                 .bg(style.palette.surface.alpha(0.85))
                 .border_1()
                 .border_color(style.palette.border.alpha(0.65))

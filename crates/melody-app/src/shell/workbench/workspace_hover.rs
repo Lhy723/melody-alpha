@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::animation::cubic_bezier;
-use gpui_kit::component::{box_shadow, h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
 use gpui_kit::*;
 
 use crate::motion::{transition_id, DURATION_BASE};
 use crate::theme_bridge::{WEIGHT_MEDIUM, WEIGHT_SEMIBOLD};
+use crate::ui::elevation_popover;
 
 /// 悬停静止多久后浮出卡片（Kettu `REST_MS`）。
 pub(crate) const HOVER_REST_MS: u64 = 500;
@@ -456,6 +457,7 @@ pub(crate) fn render_workspace_hover_card(
         clip.rounded(px(CARD_RADIUS)).into_any_element()
     };
 
+    let is_dark = palette.ink.l > palette.popover.l;
     Some(
         div()
             .id("workspace-hover-card")
@@ -465,10 +467,7 @@ pub(crate) fn render_workspace_hover_card(
             .w(px(CARD_WIDTH))
             .rounded(px(CARD_RADIUS))
             .bg(palette.popover)
-            .shadow(vec![
-                box_shadow(0., 14., 36., 0., black().opacity(0.22)),
-                box_shadow(0., 2., 8., 0., black().opacity(0.10)),
-            ])
+            .shadow(elevation_popover(is_dark))
             .on_hover(move |hovered, _, cx| {
                 let _ = weak.update(cx, |view, cx| view.workspace_card_hover(*hovered, cx));
             })
