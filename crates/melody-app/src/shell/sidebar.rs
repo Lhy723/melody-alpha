@@ -12,7 +12,6 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputState},
@@ -35,9 +34,10 @@ use crate::shell::icon_rail::ICON_RAIL_WIDTH;
 use crate::shell::titlebar::{SidebarTitleBar, TITLEBAR_HEIGHT};
 use crate::shell::{ClickHandler, SidebarActionHandler};
 use crate::theme_bridge::{
-    ShellPalette, CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT,
-    WEIGHT_MEDIUM, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+    surface_elevated, ShellPalette, CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE,
+    UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
 };
+use crate::ui;
 
 /// Kettu 侧栏行字号（`--text-row` / `--ui-size`）。
 const SIDEBAR_ROW_FONT_SIZE: f32 = 13.0;
@@ -200,6 +200,13 @@ fn visible_nav_entries(order: &[String], hidden: &[String]) -> Vec<BuiltinNavEnt
         }
     }
     entries
+}
+
+/// 判断当前工作台侧栏的可见内置导航项中是否包含「市场」（指向插件中心）。
+pub(crate) fn is_marketplace_visible(order: &[String], hidden: &[String]) -> bool {
+    visible_nav_entries(order, hidden)
+        .iter()
+        .any(|entry| entry.id == "marketplace")
 }
 
 /// 自定义菜单里的一行：内置导航项及其当前显隐 / 可移动状态。
@@ -581,12 +588,7 @@ pub struct AccountMenuProps<'a> {
 pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> AnyElement {
     let is_dark = theme.mode.is_dark();
     let op = presence_opacity(props.progress);
-    let sh = op * op * op;
-    let popover_bg: Hsla = if is_dark {
-        gpui::rgb(0x1c1c1f).into()
-    } else {
-        theme.background
-    };
+    let popover_bg = surface_elevated(theme);
     let hover_bg = theme.muted.alpha(if is_dark { 0.36 } else { 0.42 });
     let initial = props
         .display_name
@@ -703,7 +705,7 @@ pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> 
                                     .flex_shrink_0()
                                     .h(px(17.))
                                     .px(px(6.))
-                                    .rounded(px(5.))
+                                    .rounded(px(ui::RADIUS_SM))
                                     .bg(bg)
                                     .text_size(px(CAPTION_FONT_SIZE))
                                     .font_weight(FontWeight(WEIGHT_MEDIUM))
@@ -732,22 +734,7 @@ pub fn render_account_menu_panel(props: AccountMenuProps<'_>, theme: &Theme) -> 
         .bg(popover_bg)
         .border_1()
         .border_color(theme.border.alpha(0.65))
-        .shadow(vec![
-            box_shadow(
-                px(0.),
-                px(8.),
-                px(24.),
-                px(0.),
-                gpui::black().alpha(0.14 * sh),
-            ),
-            box_shadow(
-                px(0.),
-                px(2.),
-                px(6.),
-                px(0.),
-                gpui::black().alpha(0.06 * sh),
-            ),
-        ])
+        .shadow(ui::elevation_popover(is_dark))
         .opacity(op)
         .child(head)
         .child(divider())
@@ -1599,23 +1586,9 @@ impl SidebarView {
     /// 设置顶栏：Kettu 风格标题 + 圆角搜索框（`Esc` 清空）。
     fn render_settings_header(&self, cx: &App) -> AnyElement {
         let is_dark = cx.theme().mode.is_dark();
-        let search_bg = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            cx.theme().background
-        };
+        let search_bg = surface_elevated(cx.theme());
         let search_border = cx.theme().border.alpha(if is_dark { 0.55 } else { 0.62 });
-        let search_shadow = if is_dark {
-            vec![
-                box_shadow(0., 2., 6., 0., black().opacity(0.24)),
-                box_shadow(0., 1., 2., 0., black().opacity(0.18)),
-            ]
-        } else {
-            vec![
-                box_shadow(0., 1., 3., 0., black().opacity(0.05)),
-                box_shadow(0., 1., 1., 0., black().opacity(0.03)),
-            ]
-        };
+        let search_shadow = ui::elevation_card(is_dark);
 
         let mut header = v_flex()
             .w_full()
@@ -1650,7 +1623,7 @@ impl SidebarView {
                     .gap(px(6.))
                     .pl(px(10.))
                     .pr(px(8.))
-                    .rounded(px(9.))
+                    .rounded(px(ui::RADIUS_MD))
                     .bg(search_bg)
                     .border_1()
                     .border_color(search_border)
@@ -2593,13 +2566,7 @@ impl SidebarView {
                     .bg(cx.theme().background)
                     .border_1()
                     .border_color(hairline)
-                    .shadow(vec![gpui_kit::component::box_shadow(
-                        px(0.),
-                        px(1.),
-                        px(3.),
-                        px(0.),
-                        black().alpha(0.05),
-                    )])
+                    .shadow(ui::elevation_subtle(cx.theme().mode.is_dark()))
                     .child(
                         h_flex()
                             .w_full()
@@ -3045,7 +3012,7 @@ impl RenderOnce for NavCustomizeMenu {
                     .items_center()
                     .gap(px(6.))
                     .px(px(6.))
-                    .rounded(px(7.))
+                    .rounded(px(ui::RADIUS_MD))
                     .child(
                         Button::new(("kettu-nav-customize-visibility", index))
                             .ghost()
@@ -3126,11 +3093,7 @@ impl RenderOnce for NavCustomizeMenu {
             })
             .collect();
         let is_dark = theme.mode.is_dark();
-        let panel_bg: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
+        let panel_bg = surface_elevated(theme);
         let panel_border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
         let on_reset = self.on_action.clone();
         v_flex()
@@ -3142,22 +3105,7 @@ impl RenderOnce for NavCustomizeMenu {
             .text_color(theme.foreground)
             .border_1()
             .border_color(panel_border)
-            .shadow(vec![
-                box_shadow(
-                    0.,
-                    16.,
-                    40.,
-                    0.,
-                    black().opacity(if is_dark { 0.42 } else { 0.14 }),
-                ),
-                box_shadow(
-                    0.,
-                    2.,
-                    8.,
-                    0.,
-                    black().opacity(if is_dark { 0.28 } else { 0.06 }),
-                ),
-            ])
+            .shadow(ui::elevation_popover(is_dark))
             .overflow_hidden()
             // 菜单内部点击不冒泡到遮罩（遮罩负责「点外部关闭」）。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -28,6 +28,7 @@ const TRANSLATION_MODEL_CHOICES: [(&str, &str); 5] = [
 use crate::app_state::AppState;
 use crate::settings::{setting_row, settings_group, settings_segmented, SETTINGS_PAGE_GAP};
 use crate::shell::workbench::{agent_icon, light_model};
+use crate::theme_bridge::surface_raised;
 
 /// 拖动重排模型显示片段时的拖拽载荷。
 #[derive(Clone, Copy)]
@@ -143,11 +144,7 @@ impl ChatPage {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
         let bg = if active {
-            if is_dark {
-                gpui::rgb(0x2c2c30).into()
-            } else {
-                theme.background
-            }
+            surface_raised(theme)
         } else {
             theme.muted.alpha(if is_dark { 0.25 } else { 0.4 })
         };
@@ -223,11 +220,7 @@ impl ChatPage {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
         let bg = if active {
-            if is_dark {
-                gpui::rgb(0x2c2c30).into()
-            } else {
-                theme.background
-            }
+            surface_raised(theme)
         } else {
             theme.muted.alpha(if is_dark { 0.22 } else { 0.36 })
         };

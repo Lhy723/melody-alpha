@@ -31,7 +31,6 @@ use std::{
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Enter, Input, InputEvent, InputState, TextareaState},
@@ -72,9 +71,10 @@ use crate::shortcuts::{
     ToggleWorkbenchSplit, ToggleWorkbenchTerminal,
 };
 use crate::theme_bridge::{
-    ShellPalette, HEADING_FONT_SIZE, SMALL_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM,
-    WEIGHT_SEMIBOLD,
+    surface_elevated, ShellPalette, CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE,
+    UI_LINE_HEIGHT, WEIGHT_MEDIUM, WEIGHT_SEMIBOLD,
 };
+use crate::ui;
 use melody_plugin_api::{UiEvent, ViewNode};
 
 /// Kettu 浮层行字号（`--text-row`）。
@@ -346,6 +346,27 @@ pub fn rail_entries_for(
         .map(icon_rail::RailEntry::builtin)
         .collect();
     (top, bottom)
+}
+
+/// 计算 Icon Rail 底部系统区实际渲染的入口。
+///
+/// 当处于工作台侧栏模式、侧栏已展开且可见导航里已包含「市场」（指向
+/// [`ShellRoute::PluginHub`]）时，省略 Rail 底部重复的「插件中心」入口；
+/// 其余情况（侧栏折叠、隐藏了「市场」、或处于设置 / 插件模式）一律保留，
+/// 确保「插件中心」始终可达。
+pub(crate) fn effective_rail_bottom_entries(
+    mode: SidebarMode,
+    collapsed: bool,
+    marketplace_visible_in_sidebar: bool,
+) -> Vec<icon_rail::RailEntry> {
+    let omit_plugin_hub =
+        mode == SidebarMode::Workbench && !collapsed && marketplace_visible_in_sidebar;
+    ShellRoute::BUILTIN
+        .iter()
+        .filter(|route| is_system_rail_route(route))
+        .filter(|route| !(omit_plugin_hub && **route == ShellRoute::PluginHub))
+        .map(icon_rail::RailEntry::builtin)
+        .collect()
 }
 
 /// Icon Rail 顶部插件区的三态分区结果（纯数据，供单测直接断言）。
@@ -1665,7 +1686,7 @@ impl ShellView {
                             .when_some(meta, |el, text| {
                                 el.child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(CAPTION_FONT_SIZE))
                                         .text_color(theme.muted_foreground.alpha(0.78))
                                         .child(text),
                                 )
@@ -1729,12 +1750,7 @@ impl ShellView {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
         let op = presence_opacity(progress);
-        let sh = op * op * op;
-        let card_bg: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
+        let card_bg = surface_elevated(theme);
         let track_color = theme.foreground.alpha(if is_dark { 0.14 } else { 0.09 });
         let body = if let Some((card, _)) = self.vendor_quotas.primary_ring_card() {
             Self::render_vendor_quota_card(card, card_bg, track_color, is_dark, theme)
@@ -1786,22 +1802,7 @@ impl ShellView {
             .bg(card_bg)
             .border_1()
             .border_color(theme.border.alpha(0.65))
-            .shadow(vec![
-                gpui_kit::component::box_shadow(
-                    px(0.),
-                    px(8.),
-                    px(24.),
-                    px(0.),
-                    black().alpha(0.14 * sh),
-                ),
-                gpui_kit::component::box_shadow(
-                    px(0.),
-                    px(2.),
-                    px(6.),
-                    px(0.),
-                    black().alpha(0.06 * sh),
-                ),
-            ])
+            .shadow(ui::elevation_popover(is_dark))
             .opacity(op)
             .child(body)
             .into_any_element()
@@ -1820,12 +1821,7 @@ impl ShellView {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
         let op = presence_opacity(progress);
-        let sh = op * op * op;
-        let card_bg: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
+        let card_bg = surface_elevated(theme);
         let well_bg = theme.muted.alpha(if is_dark { 0.34 } else { 0.45 });
         let track_color = theme.foreground.alpha(if is_dark { 0.14 } else { 0.09 });
         let week_total = self.usage.last_7_days.total().max(0);
@@ -1962,22 +1958,7 @@ impl ShellView {
             .bg(card_bg)
             .border_1()
             .border_color(theme.border.alpha(0.65))
-            .shadow(vec![
-                gpui_kit::component::box_shadow(
-                    px(0.),
-                    px(8.),
-                    px(24.),
-                    px(0.),
-                    black().alpha(0.14 * sh),
-                ),
-                gpui_kit::component::box_shadow(
-                    px(0.),
-                    px(2.),
-                    px(6.),
-                    px(0.),
-                    black().alpha(0.06 * sh),
-                ),
-            ])
+            .shadow(ui::elevation_popover(is_dark))
             .opacity(op)
             .child(
                 h_flex()
@@ -2017,7 +1998,7 @@ impl ShellView {
                     .w_full()
                     .max_h(px(420.))
                     .overflow_y_scroll()
-                    .rounded(px(9.))
+                    .rounded(px(ui::RADIUS_MD))
                     .bg(well_bg)
                     .p(px(4.))
                     .child(well),
@@ -2345,11 +2326,7 @@ impl ShellView {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let is_dark = theme.mode.is_dark();
-        let panel_bg: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
+        let panel_bg = surface_elevated(&theme);
         let panel_border = theme.border.alpha(if is_dark { 0.58 } else { 0.64 });
         let action_handler = |action: SidebarAction| {
             let on_action = on_action.clone();
@@ -2368,22 +2345,7 @@ impl ShellView {
                 .text_color(theme.foreground)
                 .border_1()
                 .border_color(panel_border)
-                .shadow(vec![
-                    box_shadow(
-                        0.,
-                        16.,
-                        40.,
-                        0.,
-                        black().opacity(if is_dark { 0.42 } else { 0.16 }),
-                    ),
-                    box_shadow(
-                        0.,
-                        2.,
-                        8.,
-                        0.,
-                        black().opacity(if is_dark { 0.28 } else { 0.08 }),
-                    ),
-                ])
+                .shadow(ui::elevation_modal(is_dark))
                 // 面板内部点击不关闭遮罩；只阻断冒泡，不影响按钮自己的点击。
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
@@ -2561,11 +2523,8 @@ impl ShellView {
                 on_action(SidebarAction::SubmitBotGroupDialog, event, window, cx)
             }
         };
-        let panel_bg: Hsla = if theme.mode.is_dark() {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
+        let is_dark = theme.mode.is_dark();
+        let panel_bg = surface_elevated(&theme);
         let mut panel = v_flex()
             .id("bot-overlay-panel")
             .w(px(318.))
@@ -2576,10 +2535,7 @@ impl ShellView {
             .text_color(theme.foreground)
             .border_1()
             .border_color(theme.border.alpha(0.65))
-            .shadow(vec![
-                box_shadow(0., 16., 40., 0., black().opacity(0.20)),
-                box_shadow(0., 2., 8., 0., black().opacity(0.08)),
-            ])
+            .shadow(ui::elevation_modal(is_dark))
             // 面板内部点击不关闭遮罩；只阻断冒泡，不影响输入框与按钮。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(Self::on_bot_group_enter))
@@ -4768,11 +4724,9 @@ impl Render for ShellView {
         let rail_sections = rail_plugin_sections(&rail_plugins, &self.route, |plugin_id| {
             rail_settings.is_rail_pinned(plugin_id)
         });
-        let rail_bottom: Vec<icon_rail::RailEntry> = ShellRoute::BUILTIN
-            .iter()
-            .filter(|route| is_system_rail_route(route))
-            .map(icon_rail::RailEntry::builtin)
-            .collect();
+        let marketplace_visible =
+            sidebar::is_marketplace_visible(&nav_settings.nav_order, &nav_settings.nav_hidden);
+        let rail_bottom = effective_rail_bottom_entries(mode, collapsed, marketplace_visible);
 
         // 拖拽结束（没有活动拖拽）后清掉插入指示；松手 / 离开 Rail 时也走这里。
         if !cx.has_active_drag() && self.rail_drop_target.take().is_some() {
@@ -6294,6 +6248,56 @@ mod tests {
         assert!(bottom
             .iter()
             .all(|entry| !matches!(entry.route, ShellRoute::Plugin(_))));
+    }
+
+    #[test]
+    fn effective_rail_bottom_deduplicates_plugin_hub_only_when_workbench_marketplace_visible() {
+        use super::{effective_rail_bottom_entries, SidebarMode};
+
+        let routes = |entries: Vec<crate::shell::icon_rail::RailEntry>| {
+            entries.into_iter().map(|e| e.route).collect::<Vec<_>>()
+        };
+
+        // 工作台侧栏展开且市场可见：省略重复的「插件中心」，仅保留「设置」。
+        assert_eq!(
+            routes(effective_rail_bottom_entries(
+                SidebarMode::Workbench,
+                false,
+                true,
+            )),
+            vec![ShellRoute::Settings]
+        );
+
+        // 工作台侧栏折叠：保留「插件中心」与「设置」，确保入口可达。
+        assert_eq!(
+            routes(effective_rail_bottom_entries(
+                SidebarMode::Workbench,
+                true,
+                true,
+            )),
+            vec![ShellRoute::PluginHub, ShellRoute::Settings]
+        );
+
+        // 工作台侧栏展开但用户隐藏了「市场」：Rail 仍保留「插件中心」。
+        assert_eq!(
+            routes(effective_rail_bottom_entries(
+                SidebarMode::Workbench,
+                false,
+                false,
+            )),
+            vec![ShellRoute::PluginHub, ShellRoute::Settings]
+        );
+
+        // 设置 / 插件模式：无论折叠与否，Rail 始终保留「插件中心」。
+        for mode in [SidebarMode::Settings, SidebarMode::Plugin] {
+            for collapsed in [false, true] {
+                assert_eq!(
+                    routes(effective_rail_bottom_entries(mode, collapsed, true)),
+                    vec![ShellRoute::PluginHub, ShellRoute::Settings],
+                    "mode={mode:?}, collapsed={collapsed} 时必须保留插件中心"
+                );
+            }
+        }
     }
 
     #[gpui_kit::test]

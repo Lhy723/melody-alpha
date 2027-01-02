@@ -299,7 +299,7 @@ impl Render for NotificationPage {
                     .justify_between()
                     .rounded(SETTINGS_GROUP_RADIUS)
                     .bg(if is_dark {
-                        gpui::rgb(0x161618).into()
+                        theme.background
                     } else {
                         theme.muted.alpha(0.32)
                     })

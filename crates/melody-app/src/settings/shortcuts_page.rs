@@ -12,7 +12,7 @@
 //! - 无结果时显示中文空状态，并用 [`animated_fade`] 淡入（尊重 `reduce_motion`）。
 
 use gpui_kit::component::{
-    box_shadow, h_flex,
+    h_flex,
     input::{Escape, Input, InputEvent, InputState},
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _,
 };
@@ -117,13 +117,7 @@ impl ShortcutsPage {
             .bg(background)
             .border_1()
             .border_color(border)
-            .shadow(vec![box_shadow(
-                0.,
-                1.,
-                0.,
-                0.,
-                black().opacity(if is_dark { 0.35 } else { 0.08 }),
-            )])
+            .shadow(crate::ui::elevation_subtle(is_dark))
             .font_family(mono)
             .text_size(px(SETTINGS_CODE_FONT_SIZE))
             .line_height(px(15.))

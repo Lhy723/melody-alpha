@@ -818,7 +818,7 @@ impl McpPage {
             div()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(5.))
+                .rounded(px(crate::ui::RADIUS_SM))
                 .bg(theme
                     .muted
                     .alpha(if theme.mode.is_dark() { 0.45 } else { 0.55 }))

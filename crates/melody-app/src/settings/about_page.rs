@@ -263,16 +263,13 @@ impl AboutPage {
     }
 
     /// 应用品牌图标（新版 α 丝带回路矢量 logo）。
-    fn render_icon(&self, _cx: &App) -> AnyElement {
+    fn render_icon(&self, cx: &App) -> AnyElement {
         div()
             .size(px(56.))
             .flex_shrink_0()
             .rounded(px(14.))
             .overflow_hidden()
-            .shadow(vec![
-                gpui_kit::component::box_shadow(0., 6., 16., 0., black().opacity(0.18)),
-                gpui_kit::component::box_shadow(0., 1., 3., 0., black().opacity(0.12)),
-            ])
+            .shadow(crate::ui::elevation_popover(cx.theme().mode.is_dark()))
             .child(img("icons/brand/melody-alpha-logo.svg").size_full())
             .into_any_element()
     }

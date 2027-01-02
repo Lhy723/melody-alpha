@@ -37,7 +37,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow, h_flex,
+    h_flex,
     tab::{Tab, TabBar},
     v_flex, ActiveTheme as _, Sizable as _,
 };
@@ -48,9 +48,10 @@ use melody_core::AppearanceSettings;
 use crate::app_state::AppState;
 use crate::plugins::pages::PluginSummary;
 use crate::theme_bridge::{
-    CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, HEADING_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE,
-    UI_LINE_HEIGHT, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+    surface_elevated, CAPTION_FONT_SIZE, CODE_LINE_HEIGHT, HEADING_FONT_SIZE, SMALL_FONT_SIZE,
+    TITLE_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
 };
+use crate::ui;
 
 /// 设置页拖动「侧栏宽度」滑块时的跨视图回调。
 ///
@@ -75,27 +76,12 @@ pub(crate) const SETTINGS_GROUP_RADIUS: Pixels = px(12.);
 
 /// 设置分组卡片背景色（对齐 Kettu `--card`）。
 pub(crate) fn settings_card_bg(cx: &App) -> Hsla {
-    let theme = cx.theme();
-    if theme.mode.is_dark() {
-        gpui::rgb(0x1c1c1f).into()
-    } else {
-        theme.background
-    }
+    surface_elevated(cx.theme())
 }
 
 /// 设置分组卡片双层柔影（对齐 Kettu `--card-shadow`）。
 pub(crate) fn settings_card_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    if is_dark {
-        vec![
-            box_shadow(0., 2., 6., 0., black().opacity(0.28)),
-            box_shadow(0., 1., 2., 0., black().opacity(0.22)),
-        ]
-    } else {
-        vec![
-            box_shadow(0., 2., 8., 0., black().opacity(0.05)),
-            box_shadow(0., 1., 2., 0., black().opacity(0.04)),
-        ]
-    }
+    ui::elevation_card(is_dark)
 }
 
 /// Kettu 设置页页面标题字号（`--text-title`）。

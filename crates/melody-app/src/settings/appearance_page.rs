@@ -632,10 +632,8 @@ impl AppearancePage {
             .hover({
                 let hover_border = theme.border.alpha(0.95);
                 move |this| {
-                    this.border_color(hover_border).shadow(vec![
-                        gpui_kit::component::box_shadow(0., 2., 6., 0., black().opacity(0.08)),
-                        gpui_kit::component::box_shadow(0., 1., 2., 0., black().opacity(0.05)),
-                    ])
+                    this.border_color(hover_border)
+                        .shadow(crate::ui::elevation_card(is_dark))
                 }
             })
             .on_click(move |_, window, cx| {
@@ -767,7 +765,7 @@ impl AppearancePage {
                             h_flex()
                                 .gap(px(8.))
                                 .items_center()
-                                .child(div().size(px(10.)).rounded(px(5.)).bg(dot))
+                                .child(div().size(px(10.)).rounded_full().bg(dot))
                                 .child(
                                     div()
                                         .text_size(px(SETTINGS_ROW_FONT_SIZE))

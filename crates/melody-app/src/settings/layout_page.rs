@@ -196,7 +196,7 @@ impl LayoutPage {
         let card_border = border.alpha(if is_dark { 0.55 } else { 0.62 });
         let divider_color = border.alpha(if is_dark { 0.42 } else { 0.48 });
         let preview_bg = if is_dark {
-            gpui::rgb(0x161618).into()
+            theme.background
         } else {
             theme.muted.alpha(0.35)
         };
@@ -205,7 +205,7 @@ impl LayoutPage {
         let icon_btn = |icon: IconName| {
             div()
                 .size(px(22.))
-                .rounded(px(5.))
+                .rounded(px(crate::ui::RADIUS_SM))
                 .flex()
                 .items_center()
                 .justify_center()
