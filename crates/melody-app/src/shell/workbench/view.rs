@@ -21,7 +21,6 @@ use gpui::{uniform_list, ScrollStrategy, StyledText, TextRun, UniformListScrollH
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{SelectableText, TextSelection, TextView, TextViewStyle};
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, Position, Textarea, TextareaState},
@@ -84,9 +83,27 @@ use crate::terminal_surface::{
     TerminalSurface,
 };
 use crate::theme_bridge::{
-    Typography, CAPTION_FONT_SIZE, SMALL_FONT_SIZE, SUBHEADING_FONT_SIZE, WEIGHT_MEDIUM,
-    WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+    semantic_palette, surface_elevated, Typography, CAPTION_FONT_SIZE, SMALL_FONT_SIZE,
+    SUBHEADING_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
 };
+use crate::ui;
+
+/// 右侧互斥抽屉标识：打开其中任一项时自动关闭其余冲突项（悬浮看板不参与互斥）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RightDrawer {
+    Harness,
+    Import,
+    SideChat,
+    ContextPanel,
+}
+
+/// 按给定系数缩放阴影列表的不透明度，用于弹层 / 展开卡片的淡入淡出过渡。
+pub(super) fn scale_shadows(mut shadows: Vec<BoxShadow>, strength: f32) -> Vec<BoxShadow> {
+    for shadow in &mut shadows {
+        shadow.color.a *= strength;
+    }
+    shadows
+}
 
 #[path = "approval.rs"]
 mod approval;
@@ -1277,11 +1294,7 @@ impl WorkbenchView {
             .w_full()
             .into_any_element();
         let is_dark = theme.mode.is_dark();
-        let card_bg: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            theme.background
-        };
+        let card_bg = surface_elevated(theme);
         let bar = h_flex()
             .w_full()
             .flex_shrink_0()
@@ -1295,14 +1308,11 @@ impl WorkbenchView {
                     .items_center()
                     .gap(px(8.))
                     .px(px(10.))
-                    .rounded(px(10.))
+                    .rounded(px(ui::RADIUS_LG))
                     .border_1()
                     .border_color(border.alpha(0.65))
                     .bg(card_bg)
-                    .shadow(vec![
-                        box_shadow(px(0.), px(4.), px(14.), px(0.), black().opacity(0.08)),
-                        box_shadow(px(0.), px(1.), px(3.), px(0.), black().opacity(0.04)),
-                    ])
+                    .shadow(ui::elevation_popover(is_dark))
                     .child(
                         Icon::new(IconName::Search)
                             .with_size(px(13.))
@@ -5167,11 +5177,9 @@ impl WorkbenchView {
                 let row_step = ROW_H + ROW_GAP;
                 let card_progress = self.outline_hover_card_presence.progress(now);
                 let card_opacity = crate::motion::presence_opacity(card_progress);
-                let card_bg: Hsla = if cx.theme().mode.is_dark() {
-                    gpui::rgb(0x1c1c1f).into()
-                } else {
-                    panel
-                };
+                let _ = panel;
+                let card_bg = surface_elevated(cx.theme());
+                let is_dark = cx.theme().mode.is_dark();
                 let target_idx = self
                     .outline_hovered
                     .unwrap_or(self.outline_active)
@@ -5239,7 +5247,7 @@ impl WorkbenchView {
                     .left(px(LIST_PAD))
                     .right(px(LIST_PAD))
                     .h(px(ROW_H))
-                    .rounded(px(8.))
+                    .rounded(px(ui::RADIUS_MD))
                     .bg(hover);
                 let mut list = v_flex()
                     .id("wb-outline-hover-list")
@@ -5283,7 +5291,7 @@ impl WorkbenchView {
                             .gap(px(8.))
                             .items_center()
                             .justify_start()
-                            .rounded(px(8.))
+                            .rounded(px(ui::RADIUS_MD))
                             .cursor_pointer()
                             .text_color(if active || pointed { foreground } else { muted })
                             .on_hover(move |hovered, _, cx| {
@@ -5348,16 +5356,13 @@ impl WorkbenchView {
                             .relative()
                             .left(px(slide_x))
                             .w(px(280.))
-                            .rounded(px(12.))
+                            .rounded(px(ui::RADIUS_LG))
                             .border_1()
                             .border_color(border.alpha(0.65))
                             .bg(card_bg)
                             .overflow_hidden()
                             .opacity(card_opacity)
-                            .shadow(vec![
-                                box_shadow(px(0.), px(8.), px(24.), px(0.), black().opacity(0.18)),
-                                box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.08)),
-                            ])
+                            .shadow(ui::elevation_popover(is_dark))
                             .child(
                                 // 对齐 Kettu `.ks-outline__head`：28px 顶栏 + 细底线（共 N 轮）。
                                 h_flex()
@@ -5421,25 +5426,19 @@ impl WorkbenchView {
                 }),
             "wb-outline-toggle",
         );
-        let card_bg: Hsla = if cx.theme().mode.is_dark() {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            panel
-        };
+        let is_dark = cx.theme().mode.is_dark();
+        let card_bg = surface_elevated(cx.theme());
         let card = v_flex()
             .id("wb-outline-card")
             .w(px(outline::OUTLINE_PANEL_WIDTH))
             .flex_shrink_0()
             .p(px(5.))
             .gap(px(2.))
-            .rounded(px(12.))
+            .rounded(px(ui::RADIUS_LG))
             .border_1()
             .border_color(border.alpha(0.65))
             .bg(card_bg)
-            .shadow(vec![
-                box_shadow(px(0.), px(8.), px(24.), px(0.), black().opacity(0.12)),
-                box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.05)),
-            ])
+            .shadow(ui::elevation_popover(is_dark))
             .child(toggle);
         let mut list = v_flex()
             .id("wb-outline-list")
@@ -5474,7 +5473,7 @@ impl WorkbenchView {
                     .gap(px(8.))
                     .items_center()
                     .justify_start()
-                    .rounded(px(8.))
+                    .rounded(px(ui::RADIUS_MD))
                     .cursor_pointer()
                     .when(active, |el| el.bg(foreground.alpha(0.075)))
                     .hover(move |style| style.bg(hover).text_color(foreground))
@@ -5600,9 +5599,12 @@ impl WorkbenchView {
             )
             .into_any_element()
         };
+        let shadow_strength = opacity * opacity * opacity;
+        let _ = panel;
         let weak_out = weak.clone();
-        let menu = v_flex()
-            .id("wb-send-menu")
+        let menu = ui::floating_panel("wb-send-menu", cx.theme())
+            .flex()
+            .flex_col()
             .occlude()
             .on_mouse_down_out(move |_, _, cx| {
                 let _ = weak_out.update(cx, |view, cx| view.cancel_send_hold_on_outside_press(cx));
@@ -5613,10 +5615,10 @@ impl WorkbenchView {
             .w(px(176.))
             .p(px(4.))
             .gap(px(2.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(border.alpha(0.65))
-            .bg(panel)
+            .shadow(scale_shadows(
+                ui::elevation_popover(cx.theme().mode.is_dark()),
+                shadow_strength,
+            ))
             .opacity(opacity)
             .child(item(
                 weak,
@@ -7073,7 +7075,7 @@ impl WorkbenchView {
             .px_2()
             .gap(px(6.))
             .items_center()
-            .rounded(px(8.))
+            .rounded(px(ui::RADIUS_MD))
             .cursor_pointer()
             .when(selected, |element| element.bg(active_bg))
             .hover(move |style| style.bg(hover_bg))
@@ -7463,7 +7465,7 @@ impl WorkbenchView {
             }))
             .gap(px(8.))
             .items_center()
-            .rounded(px(8.))
+            .rounded(px(ui::RADIUS_MD))
             .cursor_pointer()
             .when(selected && !leaving, |element| element.bg(active_bg))
             .hover(move |style| style.bg(hover_bg))
@@ -7529,7 +7531,7 @@ impl WorkbenchView {
                     div()
                         .flex_shrink_0()
                         .size(px(6.))
-                        .rounded(px(999.))
+                        .rounded_full()
                         .bg(dot_color),
                 );
             }
@@ -7832,7 +7834,12 @@ impl WorkbenchView {
                             ),
                     )
                     .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| view.toggle_import_panel(cx));
+                        let _ = weak.update(cx, |view, cx| {
+                            view.toggle_import_panel(cx);
+                            if view.import_open {
+                                view.close_other_right_drawers(RightDrawer::Import, cx);
+                            }
+                        });
                     }),
                 "wb-sidebar-import-sessions",
             )
@@ -7894,7 +7901,7 @@ impl WorkbenchView {
                 .px_2()
                 .gap_1()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(ui::RADIUS_SM))
                 .cursor_pointer()
                 .text_color(label_color)
                 .hover(move |style| style.bg(hover).text_color(foreground))
@@ -8004,7 +8011,7 @@ impl WorkbenchView {
                                 .gap_2()
                                 .pl(px(10.))
                                 .pr_2()
-                                .rounded(px(6.))
+                                .rounded(px(ui::RADIUS_SM))
                                 .child(
                                     Icon::new(IconName::Archive)
                                         .with_size(px(11.))
@@ -8112,7 +8119,7 @@ impl WorkbenchView {
                 .h(px(26.))
                 .gap(px(5.))
                 .items_center()
-                .rounded(px(7.))
+                .rounded(px(ui::RADIUS_MD))
                 .px(px(7.))
                 .text_color(muted)
                 .hover(move |style| style.bg(chip_hover_bg).text_color(foreground))
@@ -8145,11 +8152,7 @@ impl WorkbenchView {
                 .iter()
                 .any(|p| p.kind == melody_core::swarm::SwarmPostKind::Stall)
             {
-                Some(if is_dark {
-                    rgb(0xfbbf24).into()
-                } else {
-                    rgb(0xd97706).into()
-                })
+                Some(semantic_palette(cx.theme()).warning)
             } else if snap.status == melody_core::swarm::SwarmStatus::Active {
                 Some(cx.theme().primary)
             } else {
@@ -8185,7 +8188,10 @@ impl WorkbenchView {
                 swarm_dot,
                 Rc::new(move |_, _, cx| {
                     let _ = weak.update(cx, |view, cx| {
-                        view.toggle_context_tab(ContextTab::Swarm, cx)
+                        view.toggle_context_tab(ContextTab::Swarm, cx);
+                        if view.context_panel_open && view.context_panel.tab != ContextTab::Board {
+                            view.close_other_right_drawers(RightDrawer::ContextPanel, cx);
+                        }
                     });
                 }),
             ));
@@ -8215,7 +8221,10 @@ impl WorkbenchView {
                 None,
                 Rc::new(move |_, _, cx| {
                     let _ = weak.update(cx, |view, cx| {
-                        view.toggle_context_tab(ContextTab::Files, cx)
+                        view.toggle_context_tab(ContextTab::Files, cx);
+                        if view.context_panel_open && view.context_panel.tab != ContextTab::Board {
+                            view.close_other_right_drawers(RightDrawer::ContextPanel, cx);
+                        }
                     });
                 }),
             ));
@@ -8229,7 +8238,12 @@ impl WorkbenchView {
                 self.side_chat_ui.open,
                 side_chat_dot,
                 Rc::new(move |_, _, cx| {
-                    let _ = weak.update(cx, |view, cx| view.toggle_side_chat(cx));
+                    let _ = weak.update(cx, |view, cx| {
+                        view.toggle_side_chat(cx);
+                        if view.side_chat_ui.open {
+                            view.close_other_right_drawers(RightDrawer::SideChat, cx);
+                        }
+                    });
                 }),
             ));
         }
@@ -8274,6 +8288,9 @@ impl WorkbenchView {
                             view.open_context_tab(ContextTab::Files, cx);
                         } else {
                             view.toggle_context_panel(cx);
+                        }
+                        if view.context_panel_open && view.context_panel.tab != ContextTab::Board {
+                            view.close_other_right_drawers(RightDrawer::ContextPanel, cx);
                         }
                     });
                 }),
@@ -8376,7 +8393,7 @@ impl WorkbenchView {
                     .left(px(glide_rect.x))
                     .top(px(0.))
                     .size(px(TOOL_SIZE))
-                    .rounded(px(8.))
+                    .rounded(px(ui::RADIUS_MD))
                     .bg(hover_fill)
                     .opacity(glide_opacity),
             );
@@ -8395,7 +8412,7 @@ impl WorkbenchView {
                 .relative()
                 .flex_shrink_0()
                 .size(px(TOOL_SIZE))
-                .rounded(px(8.))
+                .rounded(px(ui::RADIUS_MD))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -8423,7 +8440,7 @@ impl WorkbenchView {
                             .top(px(5.))
                             .right(px(5.))
                             .size(px(6.))
-                            .rounded(px(999.))
+                            .rounded_full()
                             .bg(dot),
                     )
                 });
@@ -8542,11 +8559,6 @@ impl WorkbenchView {
             );
 
             let panel = if menu_visible {
-                let popover_bg = if is_dark {
-                    cx.theme().popover
-                } else {
-                    cx.theme().background
-                };
                 let hover_bg = cx.theme().muted.alpha(if is_dark { 0.36 } else { 0.42 });
                 let danger = cx.theme().danger;
                 let opacity = crate::motion::presence_opacity(menu_progress);
@@ -8585,7 +8597,7 @@ impl WorkbenchView {
                         .px(px(8.))
                         .gap(px(8.))
                         .items_center()
-                        .rounded(px(7.))
+                        .rounded(px(ui::RADIUS_MD))
                         .when(enabled, |this| {
                             this.cursor_pointer().hover(move |s| {
                                 s.bg(if danger_tone {
@@ -8767,6 +8779,9 @@ impl WorkbenchView {
                         weak.clone(),
                         Box::new(move |view, _, cx| {
                             view.toggle_import_panel(cx);
+                            if view.import_open {
+                                view.close_other_right_drawers(RightDrawer::Import, cx);
+                            }
                         }),
                     ),
                     "wb-header-import-sessions",
@@ -8934,30 +8949,15 @@ impl WorkbenchView {
                 }
 
                 Some(
-                    v_flex()
-                        .id("wb-header-session-panel")
+                    ui::floating_panel("wb-header-session-panel", cx.theme())
+                        .flex()
+                        .flex_col()
                         .w(px(264.))
                         .p(px(6.))
-                        .rounded(px(12.))
-                        .bg(popover_bg)
-                        .border_1()
-                        .border_color(border.alpha(0.65))
-                        .shadow(vec![
-                            box_shadow(
-                                px(0.),
-                                px(8.),
-                                px(24.),
-                                px(0.),
-                                gpui::black().alpha(0.14 * shadow_strength),
-                            ),
-                            box_shadow(
-                                px(0.),
-                                px(2.),
-                                px(6.),
-                                px(0.),
-                                gpui::black().alpha(0.06 * shadow_strength),
-                            ),
-                        ])
+                        .shadow(scale_shadows(
+                            ui::elevation_popover(is_dark),
+                            shadow_strength,
+                        ))
                         .relative()
                         .top(crate::motion::presence_offset(menu_progress) * -0.5)
                         .opacity(opacity)
@@ -9061,10 +9061,53 @@ impl WorkbenchView {
             .into_any_element()
     }
 
+    /// 关闭除 `keep` 之外的其他冲突右侧抽屉，并同步持久化对应开关配置。
+    ///
+    /// 悬浮看板（`ContextTab::Board`）不占用停靠分栏宽度，因此不参与互斥关闭。
+    pub(super) fn close_other_right_drawers(&mut self, keep: RightDrawer, cx: &mut Context<Self>) {
+        let mut persist_harness = false;
+        let mut persist_context = false;
+
+        if keep != RightDrawer::Harness && self.harness_open {
+            self.harness_open = false;
+            persist_harness = true;
+        }
+        if keep != RightDrawer::Import && self.import_open {
+            self.import_open = false;
+        }
+        if keep != RightDrawer::SideChat && self.side_chat_ui.open {
+            self.side_chat_ui.open = false;
+            self.side_chat_ui.history_menu_open = false;
+        }
+        if keep != RightDrawer::ContextPanel
+            && self.context_panel_open
+            && self.context_panel.tab != ContextTab::Board
+        {
+            self.context_panel_open = false;
+            persist_context = true;
+        }
+
+        if persist_harness || persist_context {
+            self.app_state.update(cx, |state, cx| {
+                let mut settings = state.workbench().clone();
+                if persist_harness {
+                    settings.harness_panel_open = false;
+                }
+                if persist_context {
+                    settings.context_panel_open = false;
+                }
+                state.set_workbench(settings, cx);
+            });
+        }
+    }
+
     /// 顶栏 Harness 按钮：展开 / 收起右侧管理面板，并持久化。
     pub(super) fn toggle_harness_panel(&mut self, cx: &mut Context<Self>) {
         self.harness_open = !self.harness_open;
         let next = self.harness_open;
+        if next {
+            self.close_other_right_drawers(RightDrawer::Harness, cx);
+        }
         self.app_state.update(cx, |state, cx| {
             let mut settings = state.workbench().clone();
             settings.harness_panel_open = next;
@@ -9299,9 +9342,10 @@ impl WorkbenchView {
             .iter()
             .max_by_key(|(_, pending)| pending.deleted_at)?;
         let banner_key = format!("{}:{newest_id}", self.pending_deletes.len());
+        let is_dark = cx.theme().mode.is_dark();
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let background = cx.theme().background;
+        let background = surface_elevated(cx.theme());
         let motion = !self.app_state.read(cx).reduce_motion();
         let message = if self.pending_deletes.len() == 1 {
             format!("已删除会话「{}」", newest.title)
@@ -9319,11 +9363,11 @@ impl WorkbenchView {
                 .pl(px(12.))
                 .pr(px(8.))
                 .py(px(8.))
-                .rounded(px(10.))
+                .rounded(px(ui::RADIUS_LG))
                 .border_1()
                 .border_color(border)
                 .bg(background)
-                .shadow(vec![box_shadow(0., 8., 24., 0., black().opacity(0.18))])
+                .shadow(ui::elevation_popover(is_dark))
                 .child(Icon::new(IconName::Trash).size_3().text_color(muted))
                 .child(
                     div()
@@ -9384,11 +9428,7 @@ impl WorkbenchView {
         let is_dark = cx.theme().mode.is_dark();
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let background: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            cx.theme().background
-        };
+        let background = surface_elevated(cx.theme());
         let motion = !self.app_state.read(cx).reduce_motion();
         let message = if self.pending_archives.len() == 1 {
             format!("已归档会话「{}」", newest.title)
@@ -9406,19 +9446,16 @@ impl WorkbenchView {
                 .pl(px(10.))
                 .pr(px(8.))
                 .py(px(8.))
-                .rounded(px(12.))
+                .rounded(px(ui::RADIUS_LG))
                 .border_1()
                 .border_color(border.alpha(0.65))
                 .bg(background)
-                .shadow(vec![
-                    box_shadow(px(0.), px(10.), px(28.), px(0.), black().opacity(0.16)),
-                    box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.06)),
-                ])
+                .shadow(ui::elevation_popover(is_dark))
                 .child(
                     div()
                         .flex_shrink_0()
                         .size(px(22.))
-                        .rounded(px(6.))
+                        .rounded(px(ui::RADIUS_SM))
                         .bg(cx.theme().muted.alpha(0.45))
                         .flex()
                         .items_center()
@@ -9480,7 +9517,8 @@ impl WorkbenchView {
     ) -> Option<AnyElement> {
         let state = self.link_confirm.clone()?;
         let theme = cx.theme();
-        let background = theme.background;
+        let is_dark = theme.mode.is_dark();
+        let background = surface_elevated(theme);
         let border = theme.border;
         let muted = theme.muted_foreground;
         let foreground = theme.foreground;
@@ -9498,7 +9536,7 @@ impl WorkbenchView {
             .w_full()
             .min_w_0()
             .truncate()
-            .rounded(px(7.))
+            .rounded(px(ui::RADIUS_MD))
             .bg(theme.muted.alpha(0.35))
             .px(px(10.))
             .py(px(7.))
@@ -9517,7 +9555,7 @@ impl WorkbenchView {
                 div()
                     .id("wb-link-confirm-full")
                     .w_full()
-                    .rounded(px(7.))
+                    .rounded(px(ui::RADIUS_MD))
                     .border_1()
                     .border_color(border)
                     .bg(theme.muted.alpha(0.25))
@@ -9605,12 +9643,12 @@ impl WorkbenchView {
             .w(px(440.))
             .max_w(px(520.))
             .gap(px(10.))
-            .rounded(px(12.))
+            .rounded(px(ui::RADIUS_LG))
             .border_1()
             .border_color(border)
             .bg(background)
             .p(px(16.))
-            .shadow(vec![box_shadow(0., 12., 32., 0., black().opacity(0.22))])
+            .shadow(ui::elevation_modal(is_dark))
             .child(
                 div()
                     .text_size(px(15.))
@@ -10425,6 +10463,7 @@ impl WorkbenchView {
         let outline_panel =
             outline_visible.then(|| self.render_outline_panel(weak, &outline, now, window, cx));
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         let theme_border = theme.border;
         let theme_background = theme.background;
         let theme_foreground = theme.foreground;
@@ -10446,26 +10485,14 @@ impl WorkbenchView {
                     .items_center()
                     .justify_center()
                     .gap(px(6.))
-                    .rounded(px(999.))
+                    .rounded_full()
                     .border_1()
                     .border_color(theme_border.alpha(0.65))
                     .bg(theme_background.alpha(0.96))
-                    .shadow(vec![
-                        box_shadow(
-                            px(0.),
-                            px(4.),
-                            px(12.),
-                            px(0.),
-                            gpui::black().alpha(0.10 * shadow_strength),
-                        ),
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(2.),
-                            px(0.),
-                            gpui::black().alpha(0.06 * shadow_strength),
-                        ),
-                    ])
+                    .shadow(scale_shadows(
+                        ui::elevation_popover(is_dark),
+                        shadow_strength,
+                    ))
                     .cursor_pointer()
                     .opacity(opacity)
                     .hover(move |style| style.bg(theme_muted.alpha(0.85)))
@@ -10536,14 +10563,11 @@ impl WorkbenchView {
                             .id("wb-quote-selection")
                             .items_center()
                             .gap_2()
-                            .rounded(px(999.))
+                            .rounded_full()
                             .border_1()
                             .border_color(theme_border.alpha(0.65))
-                            .bg(theme_background)
-                            .shadow(vec![
-                                box_shadow(px(0.), px(8.), px(24.), px(0.), black().opacity(0.14)),
-                                box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.06)),
-                            ])
+                            .bg(surface_elevated(cx.theme()))
+                            .shadow(ui::elevation_popover(is_dark))
                             .px(px(10.))
                             .py(px(5.))
                             .child(
@@ -10805,7 +10829,7 @@ impl WorkbenchView {
                 div()
                     .flex_shrink_0()
                     .size(px(26.))
-                    .rounded(px(7.))
+                    .rounded(px(ui::RADIUS_MD))
                     .bg(surface.alpha(0.45))
                     .flex()
                     .items_center()
@@ -10901,7 +10925,7 @@ impl WorkbenchView {
             heading = heading.child(
                 div()
                     .flex_shrink_0()
-                    .rounded(px(5.))
+                    .rounded(px(ui::RADIUS_SM))
                     .bg(warning.alpha(0.12))
                     .px(px(6.))
                     .py(px(1.))
@@ -10992,7 +11016,7 @@ impl WorkbenchView {
                     .items_start()
                     .px(px(10.))
                     .py(px(7.))
-                    .rounded(px(8.))
+                    .rounded(px(ui::RADIUS_MD))
                     .border_1()
                     .border_color(if selected {
                         foreground.alpha(0.28)
@@ -11109,11 +11133,7 @@ impl WorkbenchView {
         };
 
         let q_is_dark = cx.theme().mode.is_dark();
-        let q_card_bg: Hsla = if q_is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            cx.theme().background
-        };
+        let q_card_bg = surface_elevated(cx.theme());
         let mut card_el = v_flex()
             .id(SharedString::from(format!(
                 "wb-question-card-{}",
@@ -11121,14 +11141,11 @@ impl WorkbenchView {
             )))
             .track_focus(&self.question_focus)
             .w_full()
-            .rounded(px(12.))
+            .rounded(px(ui::RADIUS_LG))
             .border_1()
             .border_color(border.alpha(0.65))
             .bg(q_card_bg)
-            .shadow(vec![
-                box_shadow(px(0.), px(6.), px(18.), px(0.), black().opacity(0.08)),
-                box_shadow(px(0.), px(1.), px(3.), px(0.), black().opacity(0.04)),
-            ])
+            .shadow(ui::elevation_popover(q_is_dark))
             .px(px(14.))
             .py(px(12.))
             .gap(px(10.))
@@ -11275,7 +11292,7 @@ impl WorkbenchView {
                 let mut block = v_flex()
                     .w_full()
                     .gap(px(6.))
-                    .rounded(px(8.))
+                    .rounded(px(ui::RADIUS_MD))
                     .border_1()
                     .border_color(border.alpha(0.5))
                     .bg(surface)
@@ -11321,7 +11338,7 @@ impl WorkbenchView {
                     let mut chip_row = h_flex()
                         .items_center()
                         .gap(px(3.))
-                        .rounded(px(5.))
+                        .rounded(px(ui::RADIUS_SM))
                         .bg(surface)
                         .px(px(6.))
                         .py(px(2.))
@@ -11364,16 +11381,8 @@ impl WorkbenchView {
             // Kettu `permission-request.tsx` + `requests.css`：
             // 始终白底卡片 + 0.5px 阴影（高风险不改外框描边）；顶部中性 28px 图标块 +
             // 「Actor 请求执行 Action」+ 右侧风险徽标；底栏分隔线 + 幽灵拒绝/始终 + 深墨主钮（高风险变白底红字）。
-            let solid_bg: Hsla = if is_dark {
-                gpui::rgb(0xededed).into()
-            } else {
-                gpui::rgb(0x171717).into()
-            };
-            let solid_fg: Hsla = if is_dark {
-                gpui::rgb(0x111113).into()
-            } else {
-                gpui::white()
-            };
+            let solid_bg: Hsla = foreground;
+            let solid_fg: Hsla = cx.theme().background;
             let mut options = h_flex()
                 .w_full()
                 .px(px(14.))
@@ -11458,7 +11467,7 @@ impl WorkbenchView {
                         .px(px(10.))
                         .gap(px(6.))
                         .items_center()
-                        .rounded(px(6.))
+                        .rounded(px(ui::RADIUS_SM))
                         .bg(btn_bg)
                         .when(needs_ring, |this| {
                             this.border_1().border_color(border.alpha(0.65))
@@ -11484,9 +11493,9 @@ impl WorkbenchView {
                                 div()
                                     .px(px(4.))
                                     .py(px(1.))
-                                    .rounded(px(4.))
+                                    .rounded(px(ui::RADIUS_XS))
                                     .bg(kbd_bg)
-                                    .text_size(px(10.))
+                                    .text_size(px(CAPTION_FONT_SIZE))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(kbd_fg)
                                     .child(sc),
@@ -11511,26 +11520,11 @@ impl WorkbenchView {
                             permission.request_id
                         )))
                         .w_full()
-                        .rounded(px(12.))
+                        .rounded(px(ui::RADIUS_LG))
                         .border_1()
                         .border_color(border.alpha(0.65))
                         .bg(card_bg)
-                        .shadow(vec![
-                            box_shadow(
-                                px(0.),
-                                px(1.),
-                                px(2.),
-                                px(0.),
-                                gpui::black().alpha(if is_dark { 0.32 } else { 0.05 }),
-                            ),
-                            box_shadow(
-                                px(0.),
-                                px(1.),
-                                px(1.),
-                                px(-1.),
-                                gpui::black().alpha(if is_dark { 0.20 } else { 0.08 }),
-                            ),
-                        ])
+                        .shadow(ui::elevation_card(is_dark))
                         .flex_shrink_0()
                         .child(
                             h_flex()
@@ -11544,17 +11538,11 @@ impl WorkbenchView {
                                     div()
                                         .size(px(28.))
                                         .flex_shrink_0()
-                                        .rounded(px(7.))
+                                        .rounded(px(ui::RADIUS_MD))
                                         .bg(card_bg)
                                         .border_1()
                                         .border_color(border.alpha(0.65))
-                                        .shadow(vec![box_shadow(
-                                            px(0.),
-                                            px(1.),
-                                            px(2.),
-                                            px(0.),
-                                            gpui::black().alpha(0.05),
-                                        )])
+                                        .shadow(ui::elevation_subtle(is_dark))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -11943,7 +11931,7 @@ impl WorkbenchView {
         };
         let mut panel = v_flex()
             .w_full()
-            .rounded(px(10.))
+            .rounded(px(ui::RADIUS_LG))
             .border_1()
             .border_color(border.alpha(0.6))
             .bg(surface)
@@ -12011,7 +11999,7 @@ impl WorkbenchView {
                         None => row.child(
                             div()
                                 .size(px(6.))
-                                .rounded(px(999.))
+                                .rounded_full()
                                 .border_1()
                                 .border_color(color)
                                 .when(filled, |style| style.bg(color)),
@@ -12146,7 +12134,7 @@ impl WorkbenchView {
             .child(probe(
                 div()
                     .id("wb-subagent-count")
-                    .rounded(px(4.))
+                    .rounded(px(ui::RADIUS_XS))
                     .bg(badge_color.alpha(0.12))
                     .px(px(5.))
                     .py(px(1.))
@@ -12160,7 +12148,7 @@ impl WorkbenchView {
 
         let mut card = v_flex()
             .w_full()
-            .rounded(px(10.))
+            .rounded(px(ui::RADIUS_LG))
             .border_1()
             .border_color(border.alpha(0.6))
             .bg(if theme.mode.is_dark() {
@@ -12348,7 +12336,7 @@ impl WorkbenchView {
                     div()
                         .id(SharedString::from(format!("wb-queue-steer-{id}")))
                         .flex_shrink_0()
-                        .rounded(px(4.))
+                        .rounded(px(ui::RADIUS_XS))
                         .px(px(5.))
                         .py(px(1.))
                         .text_size(px(typography.small_size))
@@ -12366,11 +12354,7 @@ impl WorkbenchView {
                 )
             });
             let is_dark = cx.theme().mode.is_dark();
-            let queue_card_bg: Hsla = if is_dark {
-                gpui::rgb(0x1c1c1f).into()
-            } else {
-                cx.theme().background
-            };
+            let queue_card_bg = surface_elevated(cx.theme());
             let queue_border = if is_dark {
                 gpui::white().alpha(0.08)
             } else {
@@ -12385,7 +12369,7 @@ impl WorkbenchView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded(px(ui::RADIUS_SM))
                     .cursor_pointer()
                     .hover(|style| style.bg(hover))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -12402,7 +12386,7 @@ impl WorkbenchView {
                 .min_w(px(18.))
                 .h(px(18.))
                 .px(px(5.))
-                .rounded(px(6.))
+                .rounded(px(ui::RADIUS_SM))
                 .bg(cx.theme().muted.alpha(if is_dark { 0.45 } else { 0.55 }))
                 .border_1()
                 .border_color(if is_dark {
@@ -12426,7 +12410,7 @@ impl WorkbenchView {
                     .gap(px(8.))
                     .px(px(12.))
                     .py(px(8.))
-                    .rounded(px(12.))
+                    .rounded(px(ui::RADIUS_LG))
                     .border_1()
                     .border_color(queue_border)
                     .bg(queue_card_bg)
@@ -12502,11 +12486,8 @@ impl WorkbenchView {
         } else {
             gpui::black().alpha(0.06)
         };
-        let card_bg: Hsla = if is_dark {
-            gpui::rgb(0x1c1c1f).into()
-        } else {
-            panel_bg
-        };
+        let _ = panel_bg;
+        let card_bg = surface_elevated(cx.theme());
         let running = self
             .chats
             .get(session_id)
@@ -12661,10 +12642,7 @@ impl WorkbenchView {
             (surface.alpha(0.55), subtitle)
         };
         let send_shadow = if has_content {
-            vec![
-                box_shadow(px(0.), px(2.), px(6.), px(0.), primary.alpha(0.28)),
-                box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.12)),
-            ]
+            ui::elevation_subtle(is_dark)
         } else {
             vec![]
         };
@@ -12681,7 +12659,7 @@ impl WorkbenchView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(999.))
+                .rounded_full()
                 .bg(send_bg)
                 .shadow(send_shadow)
                 .cursor_pointer()
@@ -12727,7 +12705,7 @@ impl WorkbenchView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(999.))
+                    .rounded_full()
                     .bg(cx.theme().foreground)
                     .cursor_pointer()
                     .hover(|style| style.opacity(0.88))
@@ -12753,7 +12731,7 @@ impl WorkbenchView {
         let weak_attach = weak.clone();
         let attach = Button::new("wb-composer-attach")
             .ghost()
-            .rounded(px(999.))
+            .rounded_full()
             .tooltip("附加文件")
             .icon(Icon::new(IconName::Plus).size_3())
             .on_click(move |_, window, cx| {
@@ -12774,7 +12752,7 @@ impl WorkbenchView {
                     .w_full()
                     .items_center()
                     .gap(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(ui::RADIUS_MD))
                     .border_1()
                     .border_color(border.alpha(if is_dark { 0.48 } else { 0.56 }))
                     .bg(surface.alpha(if is_dark { 0.36 } else { 0.48 }))
@@ -12810,7 +12788,7 @@ impl WorkbenchView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(4.))
+                            .rounded(px(ui::RADIUS_XS))
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover))
                             .on_click(move |_, window, cx| {
@@ -12833,8 +12811,10 @@ impl WorkbenchView {
             )
             .into_any_element()
         });
-        let mention_popover = self.render_mention_popover(weak, &mention_candidates, &palette);
-        let slash_popover = self.render_slash_popover(weak, &slash_candidates, &palette);
+        let mention_popover =
+            self.render_mention_popover(weak, &mention_candidates, &palette, cx.theme());
+        let slash_popover =
+            self.render_slash_popover(weak, &slash_candidates, &palette, cx.theme());
         let weak_keys = weak.clone();
         let input = div()
             .relative()
@@ -12911,22 +12891,11 @@ impl WorkbenchView {
             .child(
                 v_flex()
                     .w_full()
-                    .rounded(px(16.))
+                    .rounded(px(ui::RADIUS_CARD))
                     .border_1()
                     .border_color(border_color)
                     .bg(card_bg)
-                    .shadow(if is_dark {
-                        vec![
-                            box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::white().alpha(0.10)),
-                            box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.40)),
-                        ]
-                    } else {
-                        vec![
-                            box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::black().alpha(0.06)),
-                            box_shadow(px(0.), px(1.), px(1.), px(-1.), gpui::black().alpha(0.10)),
-                            box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.05)),
-                        ]
-                    })
+                    .shadow(ui::elevation_card(is_dark))
                     .px(px(14.))
                     .py(px(11.))
                     .gap(px(6.))
@@ -12943,7 +12912,7 @@ impl WorkbenchView {
                                 .py(px(5.))
                                 .gap(px(8.))
                                 .items_center()
-                                .rounded(px(8.))
+                                .rounded(px(ui::RADIUS_MD))
                                 .bg(surface.alpha(0.55))
                                 .border_1()
                                 .border_color(border.alpha(0.6))
@@ -12968,7 +12937,7 @@ impl WorkbenchView {
                                         .flex_shrink_0()
                                         .px(px(6.))
                                         .py(px(1.))
-                                        .rounded(px(4.))
+                                        .rounded(px(ui::RADIUS_XS))
                                         .bg(card_bg)
                                         .border_1()
                                         .border_color(border.alpha(0.7))
@@ -13021,7 +12990,7 @@ impl WorkbenchView {
                                 .flex_shrink_0()
                                 .px(px(6.))
                                 .py(px(2.))
-                                .rounded(px(6.))
+                                .rounded(px(ui::RADIUS_SM))
                                 .bg(surface.alpha(0.45))
                                 .text_size(px(11.))
                                 .text_color(color)
@@ -13110,16 +13079,15 @@ impl WorkbenchView {
             ..
         } = spec;
         let session_id = session_id.unwrap_or_default();
-        let (muted, foreground, popover_bg, border, hover, danger, radius) = {
+        let (muted, foreground, border, hover, danger, is_dark) = {
             let theme = cx.theme();
             (
                 theme.muted_foreground,
                 theme.foreground,
-                theme.popover,
                 theme.border,
                 theme.muted.alpha(0.55),
                 theme.danger,
-                theme.radius_lg,
+                theme.mode.is_dark(),
             )
         };
         let reduce_motion = self.app_state.read(cx).reduce_motion();
@@ -13200,7 +13168,7 @@ impl WorkbenchView {
                     .px(px(10.))
                     .gap(px(10.))
                     .items_center()
-                    .rounded(px(8.))
+                    .rounded(px(ui::RADIUS_MD))
                     .cursor_pointer()
                     .when(checked, |this| this.bg(active_bg))
                     .hover(move |style| style.bg(row_hover))
@@ -13278,32 +13246,17 @@ impl WorkbenchView {
             let opacity = crate::motion::presence_opacity(menu_progress);
             let shadow_strength = opacity * opacity * opacity;
             Some(probe(
-                v_flex()
-                    .id("wb-composer-mode-panel")
+                ui::floating_panel("wb-composer-mode-panel", cx.theme())
+                    .flex()
+                    .flex_col()
                     .track_focus(&self.mode_menu_focus)
                     .w(px(248.))
                     .p(px(6.))
                     .gap(px(2.))
-                    .rounded(radius.max(px(12.)))
-                    .bg(popover_bg)
-                    .border_1()
-                    .border_color(border.alpha(0.65))
-                    .shadow(vec![
-                        box_shadow(
-                            px(0.),
-                            px(6.),
-                            px(20.),
-                            px(0.),
-                            gpui::black().alpha(0.12 * shadow_strength),
-                        ),
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(3.),
-                            px(0.),
-                            gpui::black().alpha(0.06 * shadow_strength),
-                        ),
-                    ])
+                    .shadow(scale_shadows(
+                        ui::elevation_popover(is_dark),
+                        shadow_strength,
+                    ))
                     .relative()
                     .top(crate::motion::presence_offset(menu_progress))
                     .opacity(opacity)
@@ -13367,7 +13320,7 @@ impl WorkbenchView {
             .h(px(28.))
             .min_w_0()
             .max_w(px(180.))
-            .rounded(px(999.))
+            .rounded_full()
             .small()
             .accessibility_label(label.clone())
             .tooltip(label.clone());
@@ -13494,7 +13447,7 @@ impl WorkbenchView {
         } else {
             cap
         };
-        let (muted, accent, primary, foreground, background, popover_bg, border, hover, radius) = {
+        let (muted, accent, primary, foreground, background, border, hover, is_dark) = {
             let theme = cx.theme();
             (
                 theme.muted_foreground,
@@ -13503,10 +13456,9 @@ impl WorkbenchView {
                 theme.primary,
                 theme.foreground,
                 theme.background,
-                theme.popover,
                 theme.border,
                 theme.muted.alpha(0.45),
-                theme.radius_lg,
+                theme.mode.is_dark(),
             )
         };
         let show_effort = self
@@ -13697,30 +13649,16 @@ impl WorkbenchView {
             // 3) GPUI 无组合成，阴影透明度取 `progress^3`，避免半透明时阴影透出成灰块。
             let opacity = crate::motion::presence_opacity(menu_progress);
             let shadow_strength = opacity * opacity * opacity;
-            let mut panel = v_flex()
+            let mut panel = ui::floating_panel("wb-composer-model-panel", cx.theme())
+                .flex()
+                .flex_col()
                 .w(px(300.))
                 .gap_1p5()
                 .p_2()
-                .rounded(radius)
-                .bg(popover_bg)
-                .border_1()
-                .border_color(border.alpha(0.65))
-                .shadow(vec![
-                    box_shadow(
-                        px(0.),
-                        px(6.),
-                        px(20.),
-                        px(0.),
-                        gpui::black().alpha(0.10 * shadow_strength),
-                    ),
-                    box_shadow(
-                        px(0.),
-                        px(1.),
-                        px(3.),
-                        px(0.),
-                        gpui::black().alpha(0.06 * shadow_strength),
-                    ),
-                ])
+                .shadow(scale_shadows(
+                    ui::elevation_popover(is_dark),
+                    shadow_strength,
+                ))
                 .relative()
                 .top(crate::motion::presence_offset(menu_progress))
                 .opacity(opacity);
@@ -13746,7 +13684,7 @@ impl WorkbenchView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.))
+                            .rounded(px(ui::RADIUS_SM))
                             .cursor_pointer()
                             .text_size(px(12.))
                             .whitespace_nowrap()
@@ -13806,7 +13744,7 @@ impl WorkbenchView {
                                 .justify_end()
                                 .gap(px(2.))
                                 .p(px(2.))
-                                .rounded(px(7.))
+                                .rounded(px(ui::RADIUS_MD))
                                 .bg(hover)
                                 .children(buttons),
                         ),
@@ -14041,7 +13979,7 @@ impl WorkbenchView {
                         .left(px(tab_pos * (TERM_TAB_W + TERM_TAB_GAP)))
                         .w(px(TERM_TAB_W))
                         .h(px(24.))
-                        .rounded(px(7.))
+                        .rounded(px(ui::RADIUS_MD))
                         .bg(pill_bg),
                 )
             });
@@ -14061,7 +13999,7 @@ impl WorkbenchView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(7.))
+                    .rounded(px(ui::RADIUS_MD))
                     .cursor_pointer()
                     .text_size(px(12.))
                     .font_weight(if selected {
@@ -14465,7 +14403,7 @@ fn render_block(
             let bubble = probe_dynamic(
                 v_flex()
                     .max_w(px(680.))
-                    .rounded(px(12.))
+                    .rounded(px(ui::RADIUS_LG))
                     .bg(bubble_bg)
                     .px(px(14.))
                     .py(px(8.))
@@ -14515,7 +14453,7 @@ fn render_block(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(6.))
+                        .rounded(px(ui::RADIUS_SM))
                         .text_color(muted)
                         .cursor_pointer()
                         .hover(move |style| style.bg(fork_hover).text_color(theme.foreground))
@@ -14564,29 +14502,12 @@ fn render_block(
                 // 旋转前导箭头 + 18px 图标块 + 展开白底阴影卡（无左侧竖线）。
                 let mut thinking = v_flex()
                     .mx(px(-10.))
-                    .rounded(px(10.))
+                    .rounded(px(ui::RADIUS_LG))
                     .when(show_card, |this| {
                         this.border_1()
                             .border_color(theme.border.alpha(0.65 * think_progress))
                             .bg(card_bg.alpha(think_progress))
-                            .shadow(vec![
-                                box_shadow(
-                                    px(0.),
-                                    px(1.),
-                                    px(3.),
-                                    px(0.),
-                                    gpui::black()
-                                        .alpha((if is_dark { 0.25 } else { 0.05 }) * shadow_alpha),
-                                ),
-                                box_shadow(
-                                    px(0.),
-                                    px(0.),
-                                    px(1.),
-                                    px(0.),
-                                    gpui::black()
-                                        .alpha((if is_dark { 0.18 } else { 0.04 }) * shadow_alpha),
-                                ),
-                            ])
+                            .shadow(scale_shadows(ui::elevation_card(is_dark), shadow_alpha))
                     })
                     .child(
                         h_flex()
@@ -14597,7 +14518,7 @@ fn render_block(
                             .py(px(4.))
                             .gap(px(8.))
                             .items_center()
-                            .rounded(px(10.))
+                            .rounded(px(ui::RADIUS_LG))
                             .cursor_pointer()
                             .when(!show_card, |this| {
                                 this.hover(move |style| style.bg(think_hover))
@@ -14618,7 +14539,7 @@ fn render_block(
                                 div()
                                     .size(px(18.))
                                     .flex_shrink_0()
-                                    .rounded(px(5.))
+                                    .rounded(px(ui::RADIUS_SM))
                                     .bg(card_bg)
                                     .border_1()
                                     .border_color(theme.border.alpha(0.6))
@@ -14720,7 +14641,7 @@ fn render_block(
                     .pl_3()
                     .border_l_2()
                     .border_color(border)
-                    .rounded(px(6.))
+                    .rounded(px(ui::RADIUS_SM))
                     .bg(theme.warning.alpha(tint));
             }
             if !assistant.text.is_empty() {
@@ -14969,7 +14890,7 @@ fn render_block(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(6.))
+                        .rounded(px(ui::RADIUS_SM))
                         .text_color(muted)
                         .cursor_pointer()
                         .hover(move |style| style.bg(fork_hover).text_color(theme.foreground))
@@ -15020,29 +14941,12 @@ fn render_block(
             let mut card = v_flex()
                 .id(SharedString::from(format!("wb-tool-{}-{index}", view.id)))
                 .mx(px(-10.))
-                .rounded(px(10.))
+                .rounded(px(ui::RADIUS_LG))
                 .when(show_card, |this| {
                     this.border_1()
                         .border_color(theme.border.alpha(0.65 * tool_progress))
                         .bg(card_bg.alpha(tool_progress))
-                        .shadow(vec![
-                            box_shadow(
-                                px(0.),
-                                px(1.),
-                                px(3.),
-                                px(0.),
-                                gpui::black()
-                                    .alpha((if is_dark { 0.25 } else { 0.05 }) * shadow_alpha),
-                            ),
-                            box_shadow(
-                                px(0.),
-                                px(0.),
-                                px(1.),
-                                px(0.),
-                                gpui::black()
-                                    .alpha((if is_dark { 0.18 } else { 0.04 }) * shadow_alpha),
-                            ),
-                        ])
+                        .shadow(scale_shadows(ui::elevation_card(is_dark), shadow_alpha))
                 })
                 .child(
                     h_flex()
@@ -15053,7 +14957,7 @@ fn render_block(
                         .py(px(4.))
                         .gap(px(8.))
                         .items_center()
-                        .rounded(px(10.))
+                        .rounded(px(ui::RADIUS_LG))
                         .cursor_pointer()
                         .when(!show_card, |this| {
                             this.hover(move |style| style.bg(tool_hover))
@@ -15068,7 +14972,7 @@ fn render_block(
                             div()
                                 .flex_shrink_0()
                                 .size(px(18.))
-                                .rounded(px(5.))
+                                .rounded(px(ui::RADIUS_SM))
                                 .bg(card_bg)
                                 .border_1()
                                 .border_color(theme.border.alpha(0.6))
@@ -15097,7 +15001,7 @@ fn render_block(
                                     .flex_shrink_0()
                                     .gap_1()
                                     .items_center()
-                                    .rounded(px(5.))
+                                    .rounded(px(ui::RADIUS_SM))
                                     .bg(chip_bg)
                                     .px(px(6.))
                                     .py(px(1.))
@@ -15128,7 +15032,7 @@ fn render_block(
                                     .flex_shrink_0()
                                     .h(px(18.))
                                     .px(px(6.))
-                                    .rounded(px(5.))
+                                    .rounded(px(ui::RADIUS_SM))
                                     .bg(theme.danger.alpha(0.10))
                                     .text_size(px(typography.caption_size))
                                     .line_height(px(18.))
@@ -15324,7 +15228,7 @@ fn render_block(
                 .items_start()
                 .px(px(12.))
                 .py(px(8.))
-                .rounded(px(10.))
+                .rounded(px(ui::RADIUS_LG))
                 .bg(theme.muted.alpha(if is_dark { 0.34 } else { 0.44 }))
                 .border_1()
                 .border_color(theme.border.alpha(0.48))
@@ -15484,7 +15388,7 @@ fn render_subagent_bar_row(
         .w_full()
         .items_center()
         .gap_2()
-        .rounded(px(6.))
+        .rounded(px(ui::RADIUS_SM))
         .px(px(4.))
         .py(px(3.))
         .cursor_pointer()
@@ -15493,13 +15397,7 @@ fn render_subagent_bar_row(
             let id = delegation_id.clone();
             let _ = weak_row.update(cx, |view, cx| view.reveal_delegation(&id, cx));
         })
-        .child(
-            div()
-                .size(px(6.))
-                .rounded(px(999.))
-                .flex_shrink_0()
-                .bg(accent),
-        )
+        .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(accent))
         .child(
             v_flex()
                 .flex_1()
@@ -15525,7 +15423,7 @@ fn render_subagent_bar_row(
         .child(
             div()
                 .flex_shrink_0()
-                .rounded(px(999.))
+                .rounded_full()
                 .bg(accent.alpha(0.12))
                 .px(px(7.))
                 .py(px(1.))
@@ -15593,29 +15491,15 @@ fn render_delegation_card(
     });
 
     let is_dark = theme.mode.is_dark();
-    let card_bg: Hsla = if is_dark {
-        gpui::rgb(0x1c1c1f).into()
-    } else {
-        theme.background
-    };
+    let card_bg = surface_elevated(theme);
     let card_border = theme.border.alpha(if is_dark { 0.55 } else { 0.62 });
     let mut body = v_flex()
         .w_full()
-        .rounded(px(12.))
+        .rounded(px(ui::RADIUS_LG))
         .border_1()
         .border_color(card_border)
         .bg(card_bg)
-        .shadow(if is_dark {
-            vec![
-                box_shadow(px(0.), px(2.), px(6.), px(0.), black().opacity(0.28)),
-                box_shadow(px(0.), px(1.), px(2.), px(0.), black().opacity(0.20)),
-            ]
-        } else {
-            vec![
-                box_shadow(px(0.), px(2.), px(8.), px(0.), black().opacity(0.05)),
-                box_shadow(px(0.), px(1.), px(2.), px(0.), black().opacity(0.04)),
-            ]
-        })
+        .shadow(ui::elevation_card(is_dark))
         .px(px(14.))
         .py(px(12.))
         .gap(px(6.))
@@ -15930,7 +15814,7 @@ fn preview_block(
         .child(
             div()
                 .w_full()
-                .rounded(px(7.))
+                .rounded(px(ui::RADIUS_MD))
                 .border_1()
                 .border_color(surface.alpha(0.8))
                 .bg(surface.alpha(0.32))
@@ -15954,7 +15838,7 @@ fn approval_badge(
     let mut badge = h_flex()
         .items_center()
         .gap(px(4.))
-        .rounded(px(6.))
+        .rounded(px(ui::RADIUS_SM))
         .bg(color.alpha(0.12))
         .border_1()
         .border_color(color.alpha(0.24))
@@ -16047,7 +15931,7 @@ fn render_diff(
     probe(
         v_flex()
             .w_full()
-            .rounded(px(5.))
+            .rounded(px(ui::RADIUS_SM))
             .bg(muted.alpha(0.14))
             .px_2()
             .py_1()
@@ -16546,7 +16430,7 @@ pub(super) fn model_row(
         .w_full()
         .gap_2()
         .items_center()
-        .rounded(px(7.))
+        .rounded(px(ui::RADIUS_MD))
         .px(px(8.))
         .py(px(5.))
         .cursor_pointer()
@@ -16659,7 +16543,7 @@ impl WorkbenchView {
                 .gap(px(5.))
                 .h(px(24.))
                 .items_center()
-                .rounded(px(7.))
+                .rounded(px(ui::RADIUS_MD))
                 .border_1()
                 .border_color(border.alpha(0.45))
                 .bg(hover)
@@ -16704,7 +16588,7 @@ impl WorkbenchView {
                 .gap(px(5.))
                 .h(px(24.))
                 .items_center()
-                .rounded(px(7.))
+                .rounded(px(ui::RADIUS_MD))
                 .border_1()
                 .border_color(border.alpha(0.45))
                 .bg(hover)
@@ -16762,6 +16646,7 @@ impl WorkbenchView {
         weak: &WeakEntity<Self>,
         candidates: &[MentionCandidate],
         palette: &Palette,
+        theme: &gpui_kit::component::Theme,
     ) -> Option<AnyElement> {
         if candidates.is_empty() {
             return None;
@@ -16796,7 +16681,7 @@ impl WorkbenchView {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(ui::RADIUS_MD))
                     .px(px(8.))
                     .py(px(6.))
                     .cursor_pointer()
@@ -16814,8 +16699,8 @@ impl WorkbenchView {
                     .into_any_element()
             })
             .collect::<Vec<_>>();
-        let popover = div()
-            .id("wb-mention-popover")
+        let _ = (border, panel_bg);
+        let popover = ui::floating_panel("wb-mention-popover", theme)
             .absolute()
             .left_0()
             .right_0()
@@ -16823,14 +16708,6 @@ impl WorkbenchView {
             .mb(px(6.))
             .max_h(px(232.))
             .overflow_y_scroll()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(border.alpha(0.55))
-            .bg(panel_bg)
-            .shadow(vec![
-                box_shadow(px(0.), px(6.), px(20.), px(0.), gpui::black().alpha(0.18)),
-                box_shadow(px(0.), px(1.), px(3.), px(0.), gpui::black().alpha(0.10)),
-            ])
             .p(px(5.))
             .flex()
             .flex_col()
@@ -16851,6 +16728,7 @@ impl WorkbenchView {
         weak: &WeakEntity<Self>,
         candidates: &[CommandView],
         palette: &Palette,
+        theme: &gpui_kit::component::Theme,
     ) -> Option<AnyElement> {
         if candidates.is_empty() {
             return None;
@@ -16882,7 +16760,7 @@ impl WorkbenchView {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(ui::RADIUS_MD))
                     .px(px(8.))
                     .py(px(6.))
                     .cursor_pointer()
@@ -16922,11 +16800,11 @@ impl WorkbenchView {
                     .into_any_element()
             })
             .collect::<Vec<_>>();
+        let _ = (border, panel_bg);
         Some(
             deferred(
                 probe(
-                    div()
-                        .id("wb-slash-popover")
+                    ui::floating_panel("wb-slash-popover", theme)
                         .absolute()
                         .left_0()
                         .right_0()
@@ -16934,14 +16812,6 @@ impl WorkbenchView {
                         .mb(px(6.))
                         .max_h(px(232.))
                         .overflow_y_scroll()
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(border.alpha(0.55))
-                        .bg(panel_bg)
-                        .shadow(vec![
-                            box_shadow(px(0.), px(6.), px(20.), px(0.), gpui::black().alpha(0.18)),
-                            box_shadow(px(0.), px(1.), px(3.), px(0.), gpui::black().alpha(0.10)),
-                        ])
                         .p(px(5.))
                         .flex()
                         .flex_col()
@@ -17285,7 +17155,7 @@ fn render_long_code_card(
     };
     v_flex()
         .w_full()
-        .rounded(px(10.))
+        .rounded(px(ui::RADIUS_LG))
         .border_1()
         .border_color(theme.border.alpha(0.65))
         .bg(card_bg)
@@ -17320,7 +17190,7 @@ fn render_long_code_card(
                         )))
                         .px(px(8.))
                         .py(px(2.))
-                        .rounded(px(6.))
+                        .rounded(px(ui::RADIUS_SM))
                         .text_size(px(typography.caption_size))
                         .text_color(theme.foreground)
                         .cursor_pointer()
@@ -17375,26 +17245,16 @@ fn render_reply_card(
     theme: &gpui_kit::component::Theme,
     is_dark: bool,
 ) -> AnyElement {
-    let card_bg = if is_dark {
-        gpui::rgb(0x1c1c1f).into()
-    } else {
-        theme.background
-    };
+    let card_bg = surface_elevated(theme);
     let mut card = v_flex()
         .w_full()
         .p(px(14.))
         .gap(px(10.))
-        .rounded(px(12.))
+        .rounded(px(ui::RADIUS_LG))
         .border_1()
         .border_color(theme.border.alpha(if is_dark { 0.6 } else { 0.72 }))
         .bg(card_bg)
-        .shadow(vec![box_shadow(
-            px(0.),
-            px(1.),
-            px(3.),
-            px(0.),
-            gpui::black().alpha(if is_dark { 0.28 } else { 0.05 }),
-        )]);
+        .shadow(ui::elevation_subtle(is_dark));
 
     let add_title = |mut el: Div, title: Option<String>| -> Div {
         if let Some(t) = title {
@@ -17443,14 +17303,14 @@ fn render_reply_card(
                             div()
                                 .flex_1()
                                 .h(px(10.))
-                                .rounded(px(5.))
+                                .rounded(px(ui::RADIUS_SM))
                                 .bg(theme.muted.alpha(0.45))
                                 .overflow_hidden()
                                 .child(
                                     div()
                                         .h_full()
                                         .w(relative(ratio))
-                                        .rounded(px(5.))
+                                        .rounded(px(ui::RADIUS_SM))
                                         .bg(theme.accent),
                                 ),
                         )
@@ -17476,7 +17336,7 @@ fn render_reply_card(
                             .min_w_0()
                             .p(px(10.))
                             .gap(px(2.))
-                            .rounded(px(8.))
+                            .rounded(px(ui::RADIUS_MD))
                             .bg(theme.muted.alpha(if is_dark { 0.25 } else { 0.35 }))
                             .child(
                                 div()
@@ -17602,11 +17462,8 @@ fn render_link_preview_card(
     let clicks = link_clicks.clone();
     let session = session_id.to_string();
     let url = preview.url.clone();
-    let card_bg = if is_dark {
-        gpui::rgb(0x1c1c1f).into()
-    } else {
-        theme.background
-    };
+    let _ = is_dark;
+    let card_bg = surface_elevated(theme);
     v_flex()
         .id(SharedString::from(format!(
             "wb-link-preview-{}",
@@ -17616,7 +17473,7 @@ fn render_link_preview_card(
         .px(px(12.))
         .py(px(9.))
         .gap(px(2.))
-        .rounded(px(10.))
+        .rounded(px(ui::RADIUS_LG))
         .border_1()
         .border_color(theme.border.alpha(if is_dark { 0.55 } else { 0.65 }))
         .bg(card_bg)
@@ -17869,7 +17726,7 @@ pub(super) fn icon_action(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(px(ui::RADIUS_XS))
         .cursor_pointer()
         .opacity(0.55)
         .hover(|style| style.opacity(1.0).bg(color.alpha(0.10)))

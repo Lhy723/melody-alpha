@@ -12424,3 +12424,96 @@ fn docked_context_panel_handle_resizes_width_on_drag(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+fn right_drawers_mutually_exclude_and_persist(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("创建临时目录失败");
+    };
+    let app_state = cx.update(|cx| {
+        cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+    });
+    let app_state_check = app_state.clone();
+    let (view, cx) =
+        cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+
+    // 先打开停靠态上下文面板（Files），再打开 Harness 应关闭停靠面板并同步持久化。
+    view.update(cx, |view, cx| {
+        view.open_context_tab(ContextTab::Files, cx);
+        assert!(view.context_panel_open);
+        view.toggle_harness_panel(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.harness_open);
+        assert!(!view.context_panel_open);
+    });
+    app_state_check.read_with(cx, |state, _| {
+        assert!(state.workbench().harness_panel_open);
+        assert!(!state.workbench().context_panel_open);
+    });
+
+    // 切换到导入面板时应关闭 Harness 并持久化。
+    view.update(cx, |view, cx| {
+        view.import_open = true;
+        view.close_other_right_drawers(super::RightDrawer::Import, cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.import_open);
+        assert!(!view.harness_open);
+    });
+    app_state_check.read_with(cx, |state, _| {
+        assert!(!state.workbench().harness_panel_open);
+    });
+
+    // 切换到侧聊抽屉时应关闭导入面板。
+    view.update(cx, |view, cx| {
+        view.side_chat_ui.open = true;
+        view.side_chat_ui.history_menu_open = true;
+        view.close_other_right_drawers(super::RightDrawer::SideChat, cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.side_chat_ui.open);
+        assert!(view.side_chat_ui.history_menu_open);
+        assert!(!view.import_open);
+    });
+
+    // 切回停靠态上下文面板时应关闭侧聊抽屉与历史菜单。
+    view.update(cx, |view, cx| {
+        view.open_context_tab(ContextTab::Files, cx);
+        view.close_other_right_drawers(super::RightDrawer::ContextPanel, cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.context_panel_open);
+        assert!(!view.side_chat_ui.open);
+        assert!(!view.side_chat_ui.history_menu_open);
+    });
+    app_state_check.read_with(cx, |state, _| {
+        assert!(state.workbench().context_panel_open);
+    });
+}
+
+#[gpui_kit::test]
+fn floating_board_is_not_closed_by_other_right_drawers(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("创建临时目录失败");
+    };
+    let app_state = cx.update(|cx| {
+        cx.new(|_| AppState::new(blocked_config_store(dir.path()), AppConfig::default()))
+    });
+    let (view, cx) =
+        cx.add_window_view(|window, cx| WorkbenchView::new(app_state, None, window, cx));
+
+    view.update(cx, |view, cx| {
+        view.open_context_tab(ContextTab::Board, cx);
+        view.toggle_harness_panel(cx);
+    });
+    view.read_with(cx, |view, _| {
+        assert!(view.harness_open);
+        assert!(
+            view.context_panel_open && view.context_panel.tab == ContextTab::Board,
+            "悬浮看板不参与停靠抽屉互斥，打开 Harness 时应保持打开"
+        );
+    });
+}

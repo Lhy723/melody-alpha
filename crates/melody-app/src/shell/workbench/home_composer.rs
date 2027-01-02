@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, Textarea},
@@ -23,6 +22,7 @@ use melody_engine::AgentSummary;
 
 use crate::motion;
 use crate::theme_bridge::{self, Typography, UI_LINE_HEIGHT};
+use crate::ui;
 
 use super::agent_icon;
 use super::context_panel::ContextTab;
@@ -30,8 +30,8 @@ use super::home::{last_started_at, local_hour_weekday, HomeMode, LEAVING_OFFSET}
 use super::home_starline;
 use super::view::{
     choice_current, choice_label, is_full_access_look, menu_max_height, mode_choice_label,
-    mode_look, mode_look_icon, probe, probe_dynamic, ChoiceMenuSpec, ModelEffortSpec, Palette,
-    SendOrigin, WorkbenchView,
+    mode_look, mode_look_icon, probe, probe_dynamic, scale_shadows, ChoiceMenuSpec,
+    ModelEffortSpec, Palette, RightDrawer, SendOrigin, WorkbenchView,
 };
 use super::workspace_hover;
 
@@ -225,6 +225,7 @@ impl WorkbenchView {
             .cloned()
             .collect();
         let detected = !self.agents.is_empty();
+        let is_dark = cx.theme().mode.is_dark();
         let agent_row: AnyElement = if agents.is_empty() {
             probe(
                 div()
@@ -233,7 +234,7 @@ impl WorkbenchView {
                     .px(px(14.))
                     .flex()
                     .items_center()
-                    .rounded(px(999.))
+                    .rounded_full()
                     .border_1()
                     .border_color(border.alpha(0.6))
                     .text_size(px(typography.ui_size))
@@ -268,7 +269,7 @@ impl WorkbenchView {
                     .ghost()
                     .h(px(34.))
                     .w(px(196.))
-                    .rounded(px(999.))
+                    .rounded_full()
                     .child(
                         h_flex()
                             .w_full()
@@ -336,7 +337,7 @@ impl WorkbenchView {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .rounded(px(8.))
+                            .rounded(px(ui::RADIUS_MD))
                             .cursor_pointer()
                             .when(highlighted, |this| this.bg(hover))
                             .when(selected, |this| {
@@ -409,13 +410,22 @@ impl WorkbenchView {
                     .small()
                     .text_size(px(typography.ui_size))
                     .w_full();
+                let opacity = motion::presence_opacity(menu_progress);
+                let shadow_strength = opacity * opacity * opacity;
                 Some(
-                    v_flex()
+                    ui::floating_panel("wb-new-agent-picker-panel", cx.theme())
+                        .flex()
+                        .flex_col()
                         .w(px(300.))
+                        .p(px(6.))
                         .gap(px(6.))
+                        .shadow(scale_shadows(
+                            ui::elevation_popover(is_dark),
+                            shadow_strength,
+                        ))
                         .relative()
                         .top(motion::presence_offset(menu_progress))
-                        .opacity(motion::presence_opacity(menu_progress))
+                        .opacity(opacity)
                         .capture_key_down(move |event: &KeyDownEvent, _window, cx| {
                             let key = event.keystroke.key.as_str();
                             if !matches!(key, "up" | "down" | "enter" | "escape")
@@ -440,6 +450,7 @@ impl WorkbenchView {
             let mut popover = Popover::new("wb-new-agent-picker")
                 .anchor(Anchor::TopLeft)
                 .offset(px(6.))
+                .appearance(false)
                 .open(menu_visible)
                 .on_open_change(move |open, window, cx| {
                     let open = *open;
@@ -466,8 +477,10 @@ impl WorkbenchView {
 
         // 附件芯片、`@` 与 `/` 浮层与贴底 Composer 共用同一套渲染。
         let attachment_chips = self.render_attachment_chips(weak, border, hover, subtitle);
-        let mention_popover = self.render_mention_popover(weak, &mention_candidates, &palette);
-        let slash_popover = self.render_slash_popover(weak, &slash_candidates, &palette);
+        let mention_popover =
+            self.render_mention_popover(weak, &mention_candidates, &palette, cx.theme());
+        let slash_popover =
+            self.render_slash_popover(weak, &slash_candidates, &palette, cx.theme());
 
         let weak_keys = weak.clone();
         let input = div()
@@ -515,7 +528,7 @@ impl WorkbenchView {
         let weak_attach = weak.clone();
         let attach = Button::new("wb-composer-attach")
             .ghost()
-            .rounded(px(999.))
+            .rounded_full()
             .tooltip("附加文件")
             .icon(Icon::new(IconName::Plus).size_3())
             .on_click(move |_, window, cx| {
@@ -541,7 +554,7 @@ impl WorkbenchView {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(999.))
+            .rounded_full()
             .bg(send_bg)
             .cursor_pointer()
             .hover(|style| style.opacity(0.9))
@@ -587,36 +600,20 @@ impl WorkbenchView {
 
         let focused = self.composer_focused;
         let pulse_seq = self.home.focus_pulse_seq();
-        let is_dark = cx.theme().mode.is_dark();
         let weak_drop = weak.clone();
         let card = probe(
             v_flex()
                 .id("wb-composer")
                 .w_full()
-                .rounded(px(16.))
+                .rounded(px(ui::RADIUS_CARD))
                 .border_1()
                 .border_color(if is_dark {
                     gpui::white().alpha(0.08)
                 } else {
                     gpui::black().alpha(0.06)
                 })
-                .bg(if is_dark {
-                    gpui::rgb(0x1c1c1f).into()
-                } else {
-                    cx.theme().background
-                })
-                .shadow(if is_dark {
-                    vec![
-                        box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::white().alpha(0.10)),
-                        box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.40)),
-                    ]
-                } else {
-                    vec![
-                        box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::black().alpha(0.06)),
-                        box_shadow(px(0.), px(1.), px(1.), px(-1.), gpui::black().alpha(0.10)),
-                        box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.05)),
-                    ]
-                })
+                .bg(theme_bridge::surface_elevated(cx.theme()))
+                .shadow(ui::elevation_card(is_dark))
                 .px(px(14.))
                 .py(px(12.))
                 .gap(px(6.))
@@ -676,8 +673,6 @@ impl WorkbenchView {
         let ws_menu_visible =
             self.workspace_menu_open || self.workspace_menu_presence.is_mounted(ws_now);
         let ws_menu_progress = self.workspace_menu_presence.progress(ws_now);
-        let popover_bg = cx.theme().popover;
-        let popover_radius = cx.theme().radius_lg.max(px(12.));
 
         let ws_panel = if ws_menu_visible {
             let mut list = v_flex().w_full().gap(px(2.));
@@ -713,7 +708,7 @@ impl WorkbenchView {
                         .px(px(10.))
                         .gap(px(8.))
                         .items_center()
-                        .rounded(px(8.))
+                        .rounded(px(ui::RADIUS_MD))
                         .cursor_pointer()
                         .when(is_active, |this| this.bg(hover))
                         .hover(move |style| style.bg(hover))
@@ -774,7 +769,7 @@ impl WorkbenchView {
                 .px(px(10.))
                 .gap(px(8.))
                 .items_center()
-                .rounded(px(8.))
+                .rounded(px(ui::RADIUS_MD))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -799,31 +794,16 @@ impl WorkbenchView {
             let opacity = motion::presence_opacity(ws_menu_progress);
             let shadow_strength = opacity * opacity * opacity;
             Some(
-                v_flex()
-                    .id("wb-new-workspace-panel")
+                ui::floating_panel("wb-new-workspace-panel", cx.theme())
+                    .flex()
+                    .flex_col()
                     .w(px(280.))
                     .p(px(6.))
                     .gap(px(2.))
-                    .rounded(popover_radius)
-                    .bg(popover_bg)
-                    .border_1()
-                    .border_color(border.alpha(0.65))
-                    .shadow(vec![
-                        box_shadow(
-                            px(0.),
-                            px(6.),
-                            px(20.),
-                            px(0.),
-                            gpui::black().alpha(0.12 * shadow_strength),
-                        ),
-                        box_shadow(
-                            px(0.),
-                            px(1.),
-                            px(3.),
-                            px(0.),
-                            gpui::black().alpha(0.06 * shadow_strength),
-                        ),
-                    ])
+                    .shadow(scale_shadows(
+                        ui::elevation_popover(is_dark),
+                        shadow_strength,
+                    ))
                     .relative()
                     .top(motion::presence_offset(ws_menu_progress))
                     .opacity(opacity)
@@ -848,7 +828,7 @@ impl WorkbenchView {
             .ghost()
             .small()
             .h(px(26.))
-            .rounded(px(999.))
+            .rounded_full()
             .selected(ws_menu_visible)
             .accessibility_label(workspace_label.clone())
             .tooltip(workspace_hover::compact_display_path(workspace_path))
@@ -922,7 +902,7 @@ impl WorkbenchView {
                 .ghost()
                 .small()
                 .h(px(26.))
-                .rounded(px(999.))
+                .rounded_full()
                 .icon(Icon::new(IconName::GitBranch).size_3())
                 .accessibility_label(branch.clone())
                 .child(
@@ -938,6 +918,7 @@ impl WorkbenchView {
                 .on_click(move |_, _, cx| {
                     let _ = weak_branch.update(cx, |view, cx| {
                         view.open_context_tab(ContextTab::Git, cx);
+                        view.close_other_right_drawers(RightDrawer::ContextPanel, cx);
                     });
                 })
                 .into_any_element()
@@ -948,7 +929,7 @@ impl WorkbenchView {
             .flex_shrink_0()
             .gap_1p5()
             .items_center()
-            .rounded(px(999.))
+            .rounded_full()
             .px(px(8.))
             .child(
                 Icon::new(IconName::Monitor)
@@ -965,7 +946,7 @@ impl WorkbenchView {
         let switch = mode_switch(
             self.home.mode(),
             self.home.mode_seq(),
-            cx.theme().background,
+            cx.theme(),
             motion_enabled,
             &palette,
             &typography,
@@ -1154,12 +1135,14 @@ impl WorkbenchView {
 fn mode_switch(
     mode: HomeMode,
     mode_seq: u64,
-    thumb_bg: Hsla,
+    theme: &gpui_kit::component::Theme,
     motion: bool,
     palette: &Palette,
     typography: &Typography,
     weak: &WeakEntity<WorkbenchView>,
 ) -> AnyElement {
+    let thumb_bg = theme_bridge::surface_raised(theme);
+    let is_dark = theme.mode.is_dark();
     let Palette {
         border,
         muted,
@@ -1177,16 +1160,13 @@ fn mode_switch(
         HomeMode::Chat => px(MODE_SEGMENT_WIDTH),
         HomeMode::Workflow => px(0.),
     };
-    let thumb_shadows = vec![
-        box_shadow(px(0.), px(0.), px(0.), px(0.5), gpui::black().alpha(0.06)),
-        box_shadow(px(0.), px(1.), px(2.), px(0.), gpui::black().alpha(0.06)),
-    ];
+    let thumb_shadows = ui::elevation_subtle(is_dark);
     let thumb_base = div()
         .absolute()
         .top(px(2.))
         .h(px(22.))
         .w(px(MODE_SEGMENT_WIDTH))
-        .rounded(px(999.))
+        .rounded_full()
         .bg(thumb_bg)
         .shadow(thumb_shadows);
     let thumb: AnyElement = if motion && mode_seq > 0 {
@@ -1220,7 +1200,7 @@ fn mode_switch(
         .items_center()
         .justify_center()
         .gap(px(5.))
-        .rounded(px(999.))
+        .rounded_full()
         .cursor_pointer()
         .text_size(px(typography.small_size))
         .line_height(px(16.))
@@ -1252,7 +1232,7 @@ fn mode_switch(
         .w(px(total))
         .flex_shrink_0()
         .p(px(2.))
-        .rounded(px(999.))
+        .rounded_full()
         .bg(muted.alpha(0.10))
         .border_1()
         .border_color(border.alpha(0.45))
