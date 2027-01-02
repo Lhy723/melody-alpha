@@ -29,6 +29,7 @@ use crate::app_state::AppState;
 use crate::settings::{setting_row, settings_group, settings_segmented, SETTINGS_PAGE_GAP};
 use crate::shell::workbench::{agent_icon, light_model};
 use crate::theme_bridge::surface_raised;
+use crate::ui::elevation_card;
 
 /// 拖动重排模型显示片段时的拖拽载荷。
 #[derive(Clone, Copy)]
@@ -51,7 +52,7 @@ impl Render for ModelPartDragPreview {
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
-            .shadow_md()
+            .shadow(elevation_card(theme.mode.is_dark()))
             .text_size(px(12.))
             .text_color(theme.foreground)
             .child(self.label)

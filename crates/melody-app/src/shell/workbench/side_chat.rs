@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use melody_core::side_chat::{SideChatEntry, SideChatQueuedItem, SideChatStatus};
 
-use super::{probe, WorkbenchDrag, WorkbenchView};
+use super::{probe, RightDrawer, WorkbenchDrag, WorkbenchView};
 use crate::theme_bridge::{
     semantic_palette, SemanticPalette, CAPTION_FONT_SIZE, SMALL_FONT_SIZE, WEIGHT_MEDIUM,
     WEIGHT_SEMIBOLD,
@@ -107,6 +107,7 @@ impl WorkbenchView {
         self.side_chat_ui.history_menu_open = false;
         self.side_chat_ui.open = !self.side_chat_ui.open;
         if self.side_chat_ui.open {
+            self.close_other_right_drawers(RightDrawer::SideChat, cx);
             if let Some(sid) = self.active_session.clone() {
                 self.ensure_side_chat_loaded(&sid);
             }
@@ -189,6 +190,7 @@ impl WorkbenchView {
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_, _, cx| {
                         let _ = weak_open.update(cx, |view, cx| {
+                            view.close_other_right_drawers(RightDrawer::SideChat, cx);
                             view.side_chat_ui.history_menu_open = false;
                             view.side_chat_ui.focused_entry_id = None;
                             view.side_chat_ui.open = true;
@@ -228,6 +230,7 @@ impl WorkbenchView {
                     .on_click(move |_, _, cx| {
                         let eid = entry_id.clone();
                         let _ = weak_item.update(cx, |view, cx| {
+                            view.close_other_right_drawers(RightDrawer::SideChat, cx);
                             view.side_chat_ui.history_menu_open = false;
                             view.side_chat_ui.focused_entry_id = Some(eid);
                             view.side_chat_ui.open = true;

@@ -16,7 +16,6 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex, ActiveTheme as _, Colorize as _, Icon, Sizable as _,
 };
@@ -25,6 +24,7 @@ use gpui_kit::*;
 use crate::plugins::icon_asset::{render_plugin_icon, PluginIconSource};
 use crate::shell::icon_rail::{ICON_RAIL_WIDTH, TRAFFIC_LIGHT_SAFE_HEIGHT};
 use crate::theme_bridge::{SMALL_FONT_SIZE, WEIGHT_MEDIUM};
+use crate::ui::elevation_popover;
 
 /// Kettu 菜单行字号（`--text-menu` / `--ui-size`）。
 const MENU_ROW_FONT_SIZE: f32 = 13.0;
@@ -257,22 +257,7 @@ impl RenderOnce for RailPluginMenu {
             .bg(panel_bg)
             .border_1()
             .border_color(panel_border)
-            .shadow(vec![
-                box_shadow(
-                    0.,
-                    16.,
-                    40.,
-                    0.,
-                    black().opacity(if is_dark { 0.42 } else { 0.14 }),
-                ),
-                box_shadow(
-                    0.,
-                    2.,
-                    8.,
-                    0.,
-                    black().opacity(if is_dark { 0.28 } else { 0.06 }),
-                ),
-            ])
+            .shadow(elevation_popover(is_dark))
             .overflow_hidden()
             // 菜单内部点击不冒泡到遮罩（遮罩负责「点外部关闭」）。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

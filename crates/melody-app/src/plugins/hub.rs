@@ -58,6 +58,7 @@ use crate::plugins::pages::{
     permission_badges_with_risk, status_badge, OpenPluginPage, OpenPluginSettings, PluginCenter,
 };
 use crate::plugins::renderer::{palette_from_app, render_permission_chip, TokenPalette};
+use crate::ui::{elevation_card, elevation_subtle};
 
 /// 页面左右内边距（与设置页保持一致）。
 const HUB_PADDING_X: Pixels = px(24.);
@@ -1513,6 +1514,7 @@ impl PluginHubView {
             MarketplaceInstallState::UpdateAvailable { .. } => Some((palette.primary, "有更新")),
         };
 
+        let is_dark = palette.surface.l < 0.5;
         let mut card = v_flex()
             .min_w_0()
             .gap(px(10.))
@@ -1523,40 +1525,8 @@ impl PluginHubView {
             .bg(palette.surface)
             .border_1()
             .border_color(palette.border.alpha(0.55))
-            .shadow(vec![
-                gpui_kit::component::box_shadow(
-                    px(0.),
-                    px(1.),
-                    px(3.),
-                    px(0.),
-                    gpui::black().alpha(0.06),
-                ),
-                gpui_kit::component::box_shadow(
-                    px(0.),
-                    px(0.),
-                    px(1.),
-                    px(0.),
-                    gpui::black().alpha(0.04),
-                ),
-            ])
-            .hover(|style| {
-                style.shadow(vec![
-                    gpui_kit::component::box_shadow(
-                        px(0.),
-                        px(4.),
-                        px(12.),
-                        px(0.),
-                        gpui::black().alpha(0.10),
-                    ),
-                    gpui_kit::component::box_shadow(
-                        px(0.),
-                        px(1.),
-                        px(3.),
-                        px(0.),
-                        gpui::black().alpha(0.06),
-                    ),
-                ])
-            })
+            .shadow(elevation_subtle(is_dark))
+            .hover(move |style| style.shadow(elevation_card(is_dark)))
             .child(
                 h_flex()
                     .w_full()

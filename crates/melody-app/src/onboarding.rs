@@ -26,7 +26,6 @@ use std::{path::PathBuf, rc::Rc, time::Instant};
 use agents_acp::registry::{resolve_program, AgentPreset, AgentRegistry, DistributionKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    box_shadow,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, Theme,
 };
@@ -42,6 +41,7 @@ use crate::theme_bridge::{
     CAPTION_FONT_SIZE, HEADING_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE, UI_LINE_HEIGHT,
     WEIGHT_MEDIUM, WEIGHT_SEMIBOLD,
 };
+use crate::ui::{elevation_card, elevation_modal, RADIUS_MD, RADIUS_SM};
 
 /// Kettu 首次引导标题字号（`--text-title`）。
 const ONBOARDING_TITLE_FONT_SIZE: f32 = TITLE_FONT_SIZE;
@@ -661,14 +661,11 @@ impl OnboardingView {
             .bg(theme.background)
             .hover({
                 let hover_border = theme.border.alpha(0.95);
+                let is_dark = theme.mode.is_dark();
                 move |style| {
-                    style.border_color(hover_border).shadow(vec![box_shadow(
-                        0.,
-                        2.,
-                        6.,
-                        0.,
-                        black().opacity(0.06),
-                    )])
+                    style
+                        .border_color(hover_border)
+                        .shadow(elevation_card(is_dark))
                 }
             })
             .child(
@@ -679,7 +676,7 @@ impl OnboardingView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(9.))
+                    .rounded(px(RADIUS_MD))
                     .bg(if installed {
                         theme.background
                     } else {
@@ -938,7 +935,7 @@ impl OnboardingView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(7.))
+                    .rounded(px(RADIUS_SM))
                     .bg(theme.background)
                     .text_color(theme.foreground)
                     .child(Icon::new(icon).size_4()),
@@ -1276,7 +1273,7 @@ impl Render for OnboardingView {
                 .border_1()
                 .border_color(theme.border)
                 .overflow_hidden()
-                .shadow(vec![box_shadow(0., 24., 64., 0., black().opacity(0.28))])
+                .shadow(elevation_modal(theme.mode.is_dark()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(left)
                 .child(side),

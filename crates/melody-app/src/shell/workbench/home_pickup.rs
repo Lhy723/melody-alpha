@@ -22,6 +22,7 @@ use super::agent_icon;
 use super::home::HomeState;
 use super::store::WorkspaceNode;
 use super::view::{probe, probe_dynamic, Palette, WorkbenchView};
+use crate::ui::{RADIUS_MD, RADIUS_SM};
 
 /// 行高（Kettu `36px * --ui-scale`）。
 pub(super) const PICKUP_ROW_HEIGHT: f32 = 36.0;
@@ -199,7 +200,7 @@ impl WorkbenchView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .cursor_pointer()
                 .hover(|style| style.bg(hover))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -272,49 +273,50 @@ impl WorkbenchView {
                             ))
                             .into_any_element()
                     };
-                let status_node: AnyElement = match status {
-                    SessionStatus::Idle => div()
-                        .flex_shrink_0()
-                        .text_size(px(12.))
-                        .text_color(muted)
-                        .child(
-                            format_relative_ago(entry.updated_at, now_ms)
-                                .unwrap_or_else(|| status_label(status).to_string()),
-                        )
-                        .into_any_element(),
-                    SessionStatus::Running => h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().size(px(6.)).rounded(px(999.)).bg(dot))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(muted)
-                                .child(status_label(status)),
-                        )
-                        .into_any_element(),
-                    SessionStatus::WaitingApproval => h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().size(px(7.)).rounded(px(999.)).bg(dot).shadow(vec![
-                            box_shadow(px(0.), px(0.), px(0.), px(3.), dot.alpha(0.22)),
-                        ]))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(palette.primary)
-                                .child(status_label(status)),
-                        )
-                        .into_any_element(),
-                    SessionStatus::Error => div()
-                        .flex_shrink_0()
-                        .text_size(px(12.))
-                        .text_color(danger)
-                        .child(status_label(status))
-                        .into_any_element(),
-                };
+                let status_node: AnyElement =
+                    match status {
+                        SessionStatus::Idle => div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(
+                                format_relative_ago(entry.updated_at, now_ms)
+                                    .unwrap_or_else(|| status_label(status).to_string()),
+                            )
+                            .into_any_element(),
+                        SessionStatus::Running => h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(6.)).rounded_full().bg(dot))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(muted)
+                                    .child(status_label(status)),
+                            )
+                            .into_any_element(),
+                        SessionStatus::WaitingApproval => h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(7.)).rounded_full().bg(dot).shadow(vec![
+                                box_shadow(px(0.), px(0.), px(0.), px(3.), dot.alpha(0.22)),
+                            ]))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.primary)
+                                    .child(status_label(status)),
+                            )
+                            .into_any_element(),
+                        SessionStatus::Error => div()
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(danger)
+                            .child(status_label(status))
+                            .into_any_element(),
+                    };
                 let row = probe_dynamic(
                     h_flex()
                         .id(SharedString::from(format!(
@@ -327,7 +329,7 @@ impl WorkbenchView {
                         .items_center()
                         .gap(px(10.))
                         .px(px(10.))
-                        .rounded(px(9.))
+                        .rounded(px(RADIUS_MD))
                         .cursor_pointer()
                         .hover(|style| style.bg(hover))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {

@@ -105,7 +105,7 @@ pub(super) fn render_home_starline(generation: u64, motion: bool, palette: &Pale
         anchor = anchor.child(
             div()
                 .absolute()
-                .rounded(px(999.))
+                .rounded_full()
                 .border_1()
                 .border_color(primary)
                 .with_animation(
@@ -154,7 +154,7 @@ pub(super) fn render_home_starline(generation: u64, motion: bool, palette: &Pale
             } else {
                 div()
                     .absolute()
-                    .rounded(px(999.))
+                    .rounded_full()
                     .bg(color)
                     .with_animations(id, animations, move |this, animation_ix, delta| {
                         let (dx, dy, size, opacity) =

@@ -35,6 +35,7 @@ use melody_plugin_api::{UiEvent, ViewSelectOption, MAX_MENTION_ATTACHMENTS};
 
 use super::renderer::{PluginViewHost, ViewRenderContext, CARD_RADIUS, CONTROL_RADIUS};
 use crate::theme_bridge::{CAPTION_FONT_SIZE, SMALL_FONT_SIZE};
+use crate::ui::RADIUS_SM;
 
 /// Kettu 候选行字号（`--text-row`）。
 const MENTION_ROW_FONT_SIZE: f32 = 13.0;
@@ -301,7 +302,7 @@ pub(crate) fn render_mention_input(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(999.))
+                .rounded_full()
                 .cursor_pointer()
                 .hover(move |style| style.bg(palette.foreground.alpha(0.10)))
                 .child(
@@ -325,7 +326,7 @@ pub(crate) fn render_mention_input(
                     .pl(px(8.))
                     .pr(px(4.))
                     .py(px(2.))
-                    .rounded(px(7.))
+                    .rounded(px(RADIUS_SM))
                     .bg(palette.foreground.alpha(0.06))
                     .border_1()
                     .border_color(palette.border.alpha(0.65))

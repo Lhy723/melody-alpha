@@ -18,6 +18,7 @@ use melody_plugin_api::{TabSpec, UiEvent};
 
 use super::renderer::ViewRenderContext;
 use crate::theme_bridge::{CAPTION_FONT_SIZE, WEIGHT_MEDIUM, WEIGHT_NORMAL};
+use crate::ui::RADIUS_SM;
 
 /// Kettu 插件标签字号（`--ui-size`）。
 const TAB_FONT_SIZE: f32 = 13.0;
@@ -64,7 +65,7 @@ pub(crate) fn render_tabs(
             .gap(px(4.))
             .px(px(10.))
             .py(px(4.))
-            .rounded(px(7.))
+            .rounded(px(RADIUS_SM))
             .cursor_pointer()
             .group(group.clone())
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -105,7 +106,7 @@ pub(crate) fn render_tabs(
                     .flex_shrink_0()
                     .px(px(6.))
                     .py(px(0.))
-                    .rounded(px(5.))
+                    .rounded(px(RADIUS_SM))
                     .bg(palette.foreground.alpha(0.065))
                     .text_size(px(CAPTION_FONT_SIZE))
                     .line_height(px(CAPTION_LINE_HEIGHT))
@@ -120,7 +121,7 @@ pub(crate) fn render_tabs(
                 div()
                     .flex_shrink_0()
                     .size(px(6.))
-                    .rounded(px(999.))
+                    .rounded_full()
                     .bg(palette.warning),
             );
         }

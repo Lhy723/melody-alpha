@@ -34,6 +34,7 @@ use crate::theme_bridge::{
     CAPTION_FONT_SIZE, SMALL_FONT_SIZE, TITLE_FONT_SIZE, UI_LINE_HEIGHT, WEIGHT_MEDIUM,
     WEIGHT_SEMIBOLD,
 };
+use crate::ui::RADIUS_SM;
 
 /// Kettu 界面字号（`--ui-size`）。
 const UI_FONT_SIZE: f32 = 13.0;
@@ -738,7 +739,7 @@ pub fn render_market_detail(
                     div()
                         .px(px(6.))
                         .py(px(1.))
-                        .rounded(px(5.))
+                        .rounded(px(RADIUS_SM))
                         .bg(palette.foreground.alpha(0.055))
                         .text_size(px(CAPTION_FONT_SIZE))
                         .line_height(px(CAPTION_LINE_HEIGHT))

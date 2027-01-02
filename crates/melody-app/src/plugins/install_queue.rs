@@ -13,6 +13,7 @@ use gpui_kit::*;
 use melody_core::{InstallPhase, InstallProgress, MarketplaceEntry};
 
 use crate::plugins::renderer::TokenPalette;
+use crate::ui::RADIUS_SM;
 
 /// 队列里一条进行中的安装 / 更新任务。
 #[derive(Debug, Clone, PartialEq)]
@@ -202,7 +203,7 @@ fn render_queue_row(index: usize, task: &ActiveInstallTask, palette: &TokenPalet
                                 .flex_shrink_0()
                                 .px(px(6.))
                                 .py(px(1.))
-                                .rounded(px(5.))
+                                .rounded(px(RADIUS_SM))
                                 .bg(palette.foreground.alpha(0.06))
                                 .text_size(px(11.))
                                 .text_color(palette.foreground)
