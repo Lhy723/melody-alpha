@@ -1,0 +1,166 @@
+---
+const repoToml = `id = "melody.hello"
+name = "问候卡片"
+version = "0.1.0"
+entry = "plugin.wasm"
+
+[navigation]
+icon = "sparkles"
+label = "问候"
+
+[permissions]
+kv = true
+notifications = false
+
+[[exports]]
+method = "hello.greet"
+title = "打个招呼"`;
+
+const repoRust = `use melody_plugin_sdk::{export_plugin, host, ui, Context, Plugin, UiEvent, ViewNode};
+
+#[derive(Default)]
+struct HelloPlugin { count: u32 }
+
+impl Plugin for HelloPlugin {
+    fn render(&mut self, ctx: &Context) -> ViewNode {
+        let greeting = ctx.setting_text("greeting");
+        let name = ctx.setting_text("name");
+        ui::page(
+            Some(ui::vstack(vec![ui::section("快速上手")])),
+            ui::scroll(ui::vstack(vec![
+                ui::heading(format!("{greeting}，{name}")),
+                ui::primary_button("hello.greet", "打个招呼"),
+                ui::badge(format!("已点击 {} 次", self.count), ColorToken::Primary),
+            ])),
+        )
+    }
+
+    fn dispatch(&mut self, _ctx: &Context, event: &UiEvent) -> Option<ViewNode> {
+        if let UiEvent::ButtonClick { id } = event {
+            if id == "hello.greet" {
+                self.count += 1;
+                host::kv::set("count", &self.count.to_string()).ok();
+                return Some(self.render(_ctx));
+            }
+        }
+        None
+    }
+}
+
+export_plugin!(HelloPlugin);`;
+
+const repoInstall = `# 编译：一份产物同时跑 macOS 与 Windows
+cargo build --release --target wasm32-unknown-unknown
+
+# 安装到本机插件目录
+mkdir -p "$CONFIG_DIR/plugins/melody.hello"
+cp plugin.toml "$CONFIG_DIR/plugins/melody.hello/"
+cp target/wasm32-unknown-unknown/release/melody_plugin_hello.wasm \\
+   "$CONFIG_DIR/plugins/melody.hello/plugin.wasm"
+
+# 在「插件中心 → 已安装」显式启用
+# 官方插件市场支持一键安装 / 更新 / 卸载
+# SHA-256 校验 · Zip-Slip / Zip-Bomb 防线`;
+---
+
+<section class="plugins" id="plugins" data-section>
+  <div class="wrap">
+    <div class="head">
+      <p class="kicker" data-rv-type>插件平台</p>
+      <h2 data-rv-type>沙箱里跑 WASM，<span class="br"></span>重活交给 Sidecar</h2>
+      <p class="aside" data-rv-type>
+        一份 plugin.toml 清单 + 声明式 ViewNode 视图树，宿主负责渲染、主题与权限拦截；需要原生能力时，声明 Sidecar 原生可信伴生进程。
+      </p>
+    </div>
+    <div class="plugin-layout">
+      <div class="runtimes">
+        <article class="runtime" data-reveal>
+          <div class="runtime-head">
+            <h3>WASM 沙箱微内核</h3>
+            <span class="pill accent">默认 · 推荐</span>
+          </div>
+          <p class="runtime-desc">
+            插件编译为 wasm32-unknown-unknown，在 Wasmtime
+            沙箱里运行。trap、panic 或死循环只让当前插件进入 Faulted 并注销其导出能力，宿主与其他插件照常运行；支持运行期热加载与热重载。
+          </p>
+          <div class="runtime-perms">
+            <span>host:kv</span><span>host:fs</span><span>host:http</span><span>host:notifications</span
+            ><span>host:bus</span><span>host:settings</span>
+          </div>
+          <dl class="runtime-metrics">
+            <div><dt>200M</dt><dd>单次调用 fuel 上限</dd></div>
+            <div><dt>2 s</dt><dd>单次调用墙钟预算</dd></div>
+            <div><dt>256 MiB</dt><dd>单实例线性内存</dd></div>
+          </dl>
+        </article>
+
+        <article class="runtime" data-reveal style="--d:90ms">
+          <div class="runtime-head">
+            <h3>Sidecar 原生伴生进程</h3>
+            <span class="pill warn">原生可信</span>
+          </div>
+          <p class="runtime-desc">
+            托管包内原生二进制，经 stdin/stdout NDJSON v2（兼容 v1）通信；每插件独立 worker
+            与异步非阻塞 IPC，渲染线程永不阻塞。支持动态授权目录实时推送、原生路径选择器、剪贴板与通知点击动作。
+          </p>
+          <div class="runtime-perms">
+            <span>NDJSON v2</span><span>[[exports]] 总线桥接</span><span>authorized_dirs_changed</span
+            ><span>进程组整组回收</span><span>连续 3 次故障自动停用</span>
+          </div>
+          <dl class="runtime-metrics">
+            <div><dt>独立 worker</dt><dd>每插件隔离的伴生进程</dd></div>
+            <div><dt>异步 IPC</dt><dd>UI 线程永不阻塞</dd></div>
+            <div><dt>11 项权限</dt><dd>声明逐项拦截与提权审批</dd></div>
+          </dl>
+        </article>
+      </div>
+
+      <div class="code-card" data-reveal style="--d:120ms">
+        <div class="code-top">
+          <div class="code-dots"><i></i><i></i><i></i></div>
+          <div class="code-tabs" role="tablist" aria-label="插件示例">
+            <button class="code-tab on" type="button" data-pane="toml">plugin.toml</button>
+            <button class="code-tab" type="button" data-pane="rust">src/lib.rs</button>
+            <button class="code-tab" type="button" data-pane="install">安装</button>
+          </div>
+        </div>
+        <div class="code-body">
+          <div class="code-pane" data-pane="toml">
+            <pre><span class="c"># 一份清单：声明权限、设置项与导出能力</span>
+<span class="k">id</span> = <span class="s">"melody.hello"</span>
+<span class="k">name</span> = <span class="s">"问候卡片"</span>
+<span class="k">version</span> = <span class="s">"0.1.0"</span>
+<span class="k">entry</span> = <span class="s">"plugin.wasm"</span>
+
+[<span class="t">navigation</span>]
+<span class="k">icon</span> = <span class="s">"sparkles"</span>
+<span class="k">label</span> = <span class="s">"问候"</span>
+
+[<span class="t">permissions</span>]
+<span class="k">kv</span> = <span class="n">true</span>
+<span class="k">notifications</span> = <span class="n">false</span>
+
+[[<span class="t">exports</span>]]
+<span class="k">method</span> = <span class="s">"hello.greet"</span>
+<span class="k">title</span> = <span class="s">"打个招呼"</span></pre>
+          </div>
+          <div class="code-pane" data-pane="rust" hidden>
+            <pre>{repoRust}</pre>
+          </div>
+          <div class="code-pane" data-pane="install" hidden>
+            <pre>{repoInstall}</pre>
+          </div>
+        </div>
+        <div class="code-foot">
+          <span>ABI_VERSION = 1 · 协议与 SDK 0.1.0</span>
+          <a
+            href="https://github.com/Lhy723/melody-alpha/blob/main/docs/PLUGIN-DEVELOPER-GUIDE.md"
+            target="_blank"
+            rel="noopener"
+            style="color:#e7e6e1">插件开发手册 ↗</a
+          >
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

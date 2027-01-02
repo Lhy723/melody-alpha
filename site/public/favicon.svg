@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Melody Alpha Logo">
+  <defs>
+    <linearGradient id="b-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1A1D23"/>
+      <stop offset="100%" stop-color="#0D0F13"/>
+    </linearGradient>
+    <linearGradient id="b-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="b-stroke" x1="112" y1="160" x2="400" y2="348" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#E1E8F2"/>
+      <stop offset="100%" stop-color="#5CAEFF"/>
+    </linearGradient>
+    <filter id="b-shadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <!-- App icon squircle -->
+  <rect x="28" y="28" width="456" height="456" rx="104" fill="url(#b-bg)"/>
+  <rect x="29.5" y="29.5" width="453" height="453" rx="102.5" fill="none" stroke="url(#b-rim)" stroke-width="2"/>
+
+  <!-- Single sculptural continuous α ribbon echoing a harmonic wave -->
+  <g filter="url(#b-shadow)">
+    <path
+      d="M 388 170 C 352 170 326 204 302 262 C 278 320 248 350 200 350 C 150 350 120 312 120 260 C 120 204 158 162 212 162 C 260 162 284 196 310 256 C 332 306 354 338 392 338"
+      fill="none"
+      stroke="url(#b-stroke)"
+      stroke-width="38"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+</svg>

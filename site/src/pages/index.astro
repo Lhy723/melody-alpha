@@ -1,0 +1,31 @@
+---
+import Base from "../layouts/Base.astro";
+import Header from "../components/Header.astro";
+import Hero from "../components/Hero.astro";
+import Numbers from "../components/Numbers.astro";
+import Features from "../components/Features.astro";
+import Plugins from "../components/Plugins.astro";
+import Themes from "../components/Themes.astro";
+import Download from "../components/Download.astro";
+import Footer from "../components/Footer.astro";
+import "../styles/page.css";
+import "../styles/app-mock.css";
+import "../styles/cursor-reveal.css";
+
+const title = "Melody Alpha：Rust 原生多 Agent 工作台，更轻，更快，更专注";
+const description =
+  "Melody Alpha 是以 Rust 与 GPUI 构建的本地优先桌面工作台：连接 55 个 ACP Agent，编排串行与并行工作流，内置 WASM 沙箱与 Sidecar 双形态插件平台。空闲 CPU 0.0%，冷启动约 0.3 秒。";
+---
+
+<Base title={title} description={description}>
+  <Header />
+  <main>
+    <Hero />
+    <Numbers />
+    <Features />
+    <Plugins />
+    <Themes />
+    <Download />
+  </main>
+  <Footer />
+</Base>

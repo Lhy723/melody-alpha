@@ -1,0 +1,35 @@
+---
+import AppMock from "./AppMock.astro";
+---
+
+<section class="hero" data-section id="top">
+  <div class="wrap">
+    <div class="hero-copy">
+      <p class="kicker" data-rv-type>Melody Alpha 0.1.0</p>
+      <h1 data-rv-type>把多个 Agent，<br class="br" />收进一个工作台</h1>
+      <p class="lede" data-rv-type>
+        Melody Alpha 是以 Rust 与 GPUI
+        构建的本地优先桌面工作台：连接 55 个 ACP Agent，编排串行与并行工作流，插件运行在 WASM
+        沙箱或原生 Sidecar 中。空闲 CPU 0.0%，冷启动约 0.3 秒。
+      </p>
+      <div class="actions rv-gate">
+        <a class="button button--ink" href="#download">下载 Melody Alpha</a>
+        <a
+          class="button button--line"
+          href="https://github.com/Lhy723/melody-alpha"
+          target="_blank"
+          rel="noopener">查看源码</a
+        >
+      </div>
+      <div class="hero-meta rv-gate">
+        <span><i></i>macOS 13+</span>
+        <span><i></i>Windows 10 / 11</span>
+        <span><i></i>MIT License</span>
+        <span>Rust + GPUI</span>
+      </div>
+    </div>
+    <div class="hero-window rv-gate" data-nosnippet>
+      <AppMock />
+    </div>
+  </div>
+</section>

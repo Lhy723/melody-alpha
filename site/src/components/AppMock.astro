@@ -1,0 +1,499 @@
+---
+// 首屏工作台窗口模型：纯 HTML/CSS 绘制，不依赖截图，随站点明暗与主题一起变化。
+---
+
+<div class="app-stage melody-ui" role="group" aria-label="Melody Alpha 工作台界面示意">
+  <div class="app-track">
+    <div class="app">
+      <!-- Icon Rail -->
+      <aside class="rail">
+        <span class="rail-logo"><svg viewBox="0 0 64 64" aria-hidden="true" style="width:18px;height:18px"><path d="M 54 18 C 48 18 43.5 23.5 39.5 33 C 35.5 42.5 30.5 47.5 22.5 47.5 C 14.5 47.5 9.5 41.2 9.5 32.5 C 9.5 23.2 15.8 16.5 24.5 16.5 C 32.5 16.5 36.5 22 40.8 32 C 44.5 40.5 48.2 45.5 54.5 45.5" fill="none" stroke="#fff" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <div class="rail-group">
+          <span class="rail-btn on" title="新建会话">
+            <svg class="ico" viewBox="0 0 16 16"><path d="M8 3.25v9.5M3.25 8h9.5"></path></svg>
+          </span>
+          <span class="rail-btn" title="总览">
+            <svg class="ico" viewBox="0 0 16 16"
+              ><rect x="2" y="2" width="5" height="5" rx="1.2"></rect><rect
+                x="9" y="2" width="5" height="5" rx="1.2"></rect><rect x="2" y="9" width="5" height="5"
+                rx="1.2"></rect><rect x="9" y="9" width="5" height="5" rx="1.2"></rect></svg>
+          </span>
+          <span class="rail-btn" title="产物">
+            <svg class="ico" viewBox="0 0 16 16"
+              ><path d="M4 2h5.2L13 5.8V12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"></path><path
+                d="M9 2v4h4"
+              ></path></svg>
+          </span>
+          <span class="rail-btn" title="定时任务">
+            <svg class="ico" viewBox="0 0 16 16"
+              ><circle cx="8" cy="8" r="6"></circle><path d="M8 4.6V8l2.2 1.4"></path></svg>
+          </span>
+          <span class="rail-btn" title="插件市场">
+            <svg class="ico" viewBox="0 0 16 16"
+              ><path d="M6 2.5a1.5 1.5 0 0 1 1.5 1.5V5h1V4A1.5 1.5 0 0 1 11 4v1h1a1.5 1.5 0 0 1 1.5 1.5v1H12a1.5 1.5 0 0 1 1.5 1.5V11A2.5 2.5 0 0 1 11 13.5H5A2.5 2.5 0 0 1 2.5 11V9.5H4A1.5 1.5 0 0 1 4 6.5H2.5V5A2.5 2.5 0 0 1 5 2.5h1Z"
+              ></path></svg>
+          </span>
+          <span class="rail-btn" title="用量">
+            <svg class="ico" viewBox="0 0 16 16"
+              ><path d="M2.5 13.5h11M4.5 11V7.5M8 11V3.5M11.5 11V5.5"></path></svg>
+          </span>
+          <span class="rail-btn" title="Bot">
+            <svg class="ico" viewBox="0 0 16 16"
+              ><path
+                d="M8 2.5l1.4 3.4 3.6.3-2.7 2.4.8 3.6L8 10.4 4.9 12.2l.8-3.6L3 6.2l3.6-.3Z"
+              ></path></svg>
+            <i class="badge-dot"></i>
+          </span>
+        </div>
+        <span class="rail-spacer"></span>
+        <span class="rail-btn" title="插件中心">
+          <svg class="ico" viewBox="0 0 16 16"
+            ><path d="M3 3h10v10H3zM3 6.5h10M6.5 6.5V13"></path></svg>
+        </span>
+        <span class="rail-btn" title="设置">
+          <svg class="ico" viewBox="0 0 16 16"
+            ><circle cx="8" cy="8" r="2.2"></circle><path
+              d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"
+            ></path></svg>
+        </span>
+      </aside>
+
+      <!-- 侧栏 -->
+      <aside class="side">
+        <div class="side-top">
+          <div>
+            <div class="side-brand">Melody Alpha</div>
+            <div class="side-ws">
+              melody-alpha
+              <svg class="ico" viewBox="0 0 16 16" style="width:11px;height:11px"
+                ><path d="M4.5 6.5L8 10l3.5-3.5"></path></svg>
+            </div>
+          </div>
+          <span class="rail-btn" style="width:26px;height:26px">
+            <svg class="ico" viewBox="0 0 16 16"
+              ><path d="M3 4.5h10M3 8h10M3 11.5h10"></path></svg>
+          </span>
+        </div>
+
+        <div class="side-new"><span class="plus">+</span> 新建会话 <kbd>⌘⇧N</kbd></div>
+        <div class="side-search">搜索会话… <kbd>⌘K</kbd></div>
+
+        <div class="side-label">项目 <span>melody-alpha ▾</span></div>
+        <div class="side-sessions">
+          <div class="s-row on">
+            <span class="s-title"><i class="s-dot run"></i> 重构插件宿主热重载</span>
+            <span class="s-meta">Claude Code · 刚刚</span>
+          </div>
+          <div class="s-row">
+            <span class="s-title"><i class="s-dot"></i> 工作流蓝图并发修复</span>
+            <span class="s-meta">Codex · 12 分钟前</span>
+          </div>
+          <div class="s-row">
+            <span class="s-title"><i class="s-dot wait"></i> MCP 服务器探测 <span class="s-pill"
+                >等待审批</span></span>
+            <span class="s-meta">Gemini · 28 分钟前</span>
+          </div>
+          <div class="s-row">
+            <span class="s-title"><i class="s-dot"></i> 导出会话 Markdown</span>
+            <span class="s-meta">Claude Code · 1 小时前</span>
+          </div>
+          <div class="s-row">
+            <span class="s-title"><i class="s-dot"></i> 门禁样式对齐</span>
+            <span class="s-meta">OpenCode · 2 小时前</span>
+          </div>
+        </div>
+
+        <div class="side-label">Bot <span>＋ 新建</span></div>
+        <div class="side-sessions">
+          <div class="s-row">
+            <span class="s-title"><i class="s-dot"></i> 发布助手</span>
+            <span class="s-meta">总览 · 空闲</span>
+          </div>
+        </div>
+
+        <div class="side-foot">
+          <div class="update-card"><i></i> v0.1.0 已可安装 <b>更新</b></div>
+          <div class="account"><i class="avatar">L</i> Lhy <span>本机</span></div>
+        </div>
+      </aside>
+
+      <!-- 主卡片 -->
+      <section class="main-wrap">
+        <div class="main-card">
+          <div class="topbar">
+            <div class="view-tabs" role="tablist" aria-label="工作台视图">
+              <button class="view-tab on" type="button" data-view="chat">对话</button>
+              <button class="view-tab" type="button" data-view="flow">工作流</button>
+              <button class="view-tab" type="button" data-view="market">插件市场</button>
+            </div>
+            <div class="top-title">
+              重构插件宿主热重载
+              <span class="status"><i></i>运行中</span>
+            </div>
+            <div class="top-actions">
+              <span class="btn" title="分屏">
+                <svg class="ico" viewBox="0 0 16 16"
+                  ><rect x="2" y="2.5" width="12" height="11" rx="2"></rect><path d="M8 2.5v11"
+                  ></path></svg>
+              </span>
+              <span class="btn on" title="上下文面板">
+                <svg class="ico" viewBox="0 0 16 16"
+                  ><rect x="2" y="2.5" width="12" height="11" rx="2"></rect><path d="M10 2.5v11"
+                  ></path></svg>
+              </span>
+              <span class="btn" title="终端">
+                <svg class="ico" viewBox="0 0 16 16"
+                  ><rect x="2" y="2.5" width="12" height="11" rx="2"></rect><path
+                    d="M4.8 6.2L7.2 8l-2.4 1.8M8.4 10h2.8"></path></svg>
+              </span>
+              <span class="btn" title="会话操作">
+                <svg class="ico" viewBox="0 0 16 16"
+                  ><circle cx="3.5" cy="8" r="0.8"></circle><circle cx="8" cy="8" r="0.8"
+                  ></circle><circle cx="12.5" cy="8" r="0.8"></circle></svg>
+              </span>
+            </div>
+          </div>
+
+          <div class="main-body">
+            <div class="center">
+              <!-- 视图 1：对话 -->
+              <div class="app-view" data-view="chat">
+                <div class="wf-strip">
+                  <div class="wf-strip-head">
+                    <b>工作流 · 插件宿主热重载</b>
+                    <span class="wf-count">第 2 / 3 步 · 1 个并行组</span>
+                    <span class="wf-btns">
+                      <span class="mini-btn">停止</span>
+                      <span class="mini-btn primary">继续</span>
+                    </span>
+                  </div>
+                  <div class="wf-progress"><i></i></div>
+                  <div class="wf-steps">
+                    <span class="done">定位生命周期</span>
+                    <em>→</em>
+                    <span class="run">并行实现</span>
+                    <em>→</em>
+                    <span>审查并提交</span>
+                  </div>
+                </div>
+
+                <div class="transcript">
+                  <div class="msg user">
+                    <p>把插件宿主的热重载补齐：重载失败时只让插件进入 Faulted，不要影响其他插件。</p>
+                  </div>
+
+                  <div class="msg assistant">
+                    <div class="msg-head">
+                      <svg viewBox="0 0 64 64" aria-hidden="true" style="width:14px;height:14px"><path d="M 54 18 C 48 18 43.5 23.5 39.5 33 C 35.5 42.5 30.5 47.5 22.5 47.5 C 14.5 47.5 9.5 41.2 9.5 32.5 C 9.5 23.2 15.8 16.5 24.5 16.5 C 32.5 16.5 36.5 22 40.8 32 C 44.5 40.5 48.2 45.5 54.5 45.5" fill="none" stroke="#fff" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                      <b>Claude Code</b>
+                      <span>Opus · 已运行 2 步</span>
+                    </div>
+                    <p>
+                      我先检查 <code>melody-plugin-host</code>
+                      的实例生命周期，再补上热重载与故障隔离测试。
+                    </p>
+                    <div class="tool-card">
+                      <div class="tool-head">
+                        <span class="t-ico">✎</span>
+                        <b>编辑文件</b>
+                        <span class="path">crates/melody-plugin-host/src/lib.rs</span>
+                        <span class="pill ok">已完成</span>
+                      </div>
+                      <div class="diff">
+                        <span>@@ -412,6 +412,12 @@ impl PluginHost &#123;</span>
+                        <span class="add">+ pub fn reload_plugin(&amp;mut self, id: &amp;str) -&gt; Result&lt;()&gt; {</span>
+                        <span class="add">+     self.unload(id)?;</span>
+                        <span class="add">+     let manifest = PluginManifest::read(id)?;</span>
+                        <span class="add">+     self.load_with_manifest(id, manifest)</span>
+                        <span class="add">+ &#125;</span>
+                      </div>
+                    </div>
+                    <div class="subagents">
+                      <span class="sub-title">子智能体 · 2 个 · 两个并行步骤各自独占会话</span>
+                      <div class="sub-row">
+                        <span><i class="s-dot run"></i> 插件宿主热重载</span>
+                        <span class="pill accent">运行中</span>
+                      </div>
+                      <div class="sub-row">
+                        <span><i class="s-dot"></i> 界面提示补齐</span>
+                        <span class="pill ok">已完成</span>
+                      </div>
+                    </div>
+                    <p>
+                      热重载已接通：<code>reload_plugin</code>
+                      会先卸载旧实例，再按新清单重新实例化；fuel 耗尽的插件只会被标记为
+                      <code>Faulted</code>，宿主与其他插件照常运行。
+                    </p>
+                    <div class="msg-actions">
+                      <span>复制</span><span>分叉</span><span>导出 Markdown</span>
+                      <span class="ok">cargo test · 48 passed</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="composer">
+                  <div class="composer-input">描述任务，@ 提及文件，/ 调用命令…<i class="caret"></i></div>
+                  <div class="composer-bar">
+                    <div class="composer-pills">
+                      <span>＋ 附件</span><span>默认模式 ▾</span><span>Claude Code ▾</span>
+                      <span>Opus ▾</span>
+                    </div>
+                    <span class="send">↑</span>
+                  </div>
+                  <div class="composer-foot">
+                    <span>本机</span><span>melody-alpha</span><span>main</span>
+                    <span class="seg"><b>对话</b><i>工作流</i></span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 视图 2：工作流 -->
+              <div class="app-view flow-view" data-view="flow" hidden>
+                <div class="flow-head">
+                  <div>
+                    <h4>工作流 · 插件宿主热重载</h4>
+                    <p>连续同名并行组的 2 个步骤同时执行，全部结束后停在人工确认闸门。</p>
+                  </div>
+                  <div class="flow-meta">
+                    <span class="pill accent">第 2 / 3 步</span>
+                    <span class="pill">1 个并行组</span>
+                    <span class="pill warn">1 个人工确认</span>
+                  </div>
+                </div>
+                <div class="flow-layout">
+                  <div class="blueprint">
+                    <div class="bp-row done">
+                      <span class="bp-num">1</span>
+                      <div class="bp-card">
+                        <div class="bp-top">
+                          定位生命周期与故障路径
+                          <span class="pill ok">已完成</span>
+                        </div>
+                        <div class="bp-sub">
+                          <span class="bp-agent">Claude Code</span> 交接摘要最多 2000 字，随下一步提示词发送
+                        </div>
+                      </div>
+                    </div>
+                    <div class="bp-row run">
+                      <span class="bp-num">2</span>
+                      <div class="bp-parallel">
+                        <div class="bp-parallel-label">并行组「实现」· 2 步同时执行 · 独立会话</div>
+                        <div class="bp-card">
+                          <div class="bp-top">
+                            插件宿主热重载
+                            <span class="pill accent">运行中</span>
+                          </div>
+                          <div class="bp-sub"><span class="bp-agent">Codex</span> 独立会话</div>
+                        </div>
+                        <div class="bp-card">
+                          <div class="bp-top">
+                            界面提示补齐
+                            <span class="pill ok">已完成</span>
+                          </div>
+                          <div class="bp-sub"><span class="bp-agent">Gemini</span> 独立会话</div>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="bp-row">
+                      <span class="bp-num">◆</span>
+                      <div class="bp-gate">
+                        <span class="gate-dot">人</span>
+                        并行组「实现」全部完成后暂停，等你确认再继续
+                      </div>
+                    </div>
+                    <div class="bp-row">
+                      <span class="bp-num">3</span>
+                      <div class="bp-card">
+                        <div class="bp-top">
+                          审查并提交
+                          <span class="pill">待执行</span>
+                        </div>
+                        <div class="bp-sub"><span class="bp-agent">跟随当前 Agent</span> 带上前一步摘要</div>
+                      </div>
+                    </div>
+                    <div class="bp-end"><i></i> 终点</div>
+                  </div>
+                  <div class="flow-side">
+                    <div class="side-card">
+                      <h5>当前工作流</h5>
+                      <div class="kv"><span>步骤</span><b>3 步 · 1 并行组</b></div>
+                      <div class="kv"><span>人工确认</span><b>1 个</b></div>
+                      <div class="kv"><span>当前运行</span><b>2 个会话</b></div>
+                    </div>
+                    <div class="side-card">
+                      <h5>失败语义</h5>
+                      <p>任一并列步骤失败会取消兄弟回合、记录失败步骤并停止派发剩余步骤，不自动重试。</p>
+                    </div>
+                    <div class="side-card">
+                      <h5>会话交接</h5>
+                      <p>不同 Agent 预设的步骤会自动新建会话，并带上上一步最后一条助手正文摘要。</p>
+                    </div>
+                    <span class="mini-btn primary">停止工作流</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 视图 3：插件市场 -->
+              <div class="app-view market-view" data-view="market" hidden>
+                <div class="market-head">
+                  <h4>插件中心</h4>
+                  <span class="pill ok">4 个已安装</span>
+                  <span class="market-search">搜索插件… </span>
+                </div>
+                <div class="market-tabs">
+                  <span class="on">插件市场</span><span>已安装</span><span>官方索引</span>
+                </div>
+                <div class="plugin-grid">
+                  <div class="plugin-card">
+                    <div class="pc-top">
+                      <span class="plugin-icon" style="background:#b5652a">文</span>
+                      <div>
+                        <div class="pc-name">本地文档库</div>
+                        <div class="pc-author">官方示范插件</div>
+                      </div>
+                    </div>
+                    <p>Markdown 文档库：fs 读写、搜索、新建与原生预览，并导出 notes.* 能力。</p>
+                    <div class="pc-foot">
+                      <span class="pill accent">WASM 沙箱</span>
+                      <span class="mini-btn">重载</span>
+                    </div>
+                  </div>
+                  <div class="plugin-card">
+                    <div class="pc-top">
+                      <span class="plugin-icon" style="background:#44709e">助</span>
+                      <div>
+                        <div class="pc-name">联动助手</div>
+                        <div class="pc-author">官方示范插件</div>
+                      </div>
+                    </div>
+                    <p>通过 host:bus 动态发现并调用文档库的 notes.search / notes.create。</p>
+                    <div class="pc-foot">
+                      <span class="pill accent">WASM 沙箱</span>
+                      <span class="mini-btn">重载</span>
+                    </div>
+                  </div>
+                  <div class="plugin-card">
+                    <div class="pc-top">
+                      <span class="plugin-icon" style="background:#4c7e37">G</span>
+                      <div>
+                        <div class="pc-name">Git 提交看板</div>
+                        <div class="pc-author">社区插件</div>
+                      </div>
+                    </div>
+                    <p>调用本地 git 二进制汇总分支与提交，以声明式视图展示发布节奏。</p>
+                    <div class="pc-foot">
+                      <span class="pill warn">原生可信进程</span>
+                      <span class="mini-btn primary">安装</span>
+                    </div>
+                  </div>
+                  <div class="plugin-card">
+                    <div class="pc-top">
+                      <span class="plugin-icon" style="background:#6b55b3">索</span>
+                      <div>
+                        <div class="pc-name">本地语义索引</div>
+                        <div class="pc-author">社区插件</div>
+                      </div>
+                    </div>
+                    <p>常驻 Sidecar 进程监听工作区变更，提供本地向量检索与端口调用。</p>
+                    <div class="pc-foot">
+                      <span class="pill warn">原生可信进程</span>
+                      <span class="mini-btn primary">安装</span>
+                    </div>
+                  </div>
+                  <div class="plugin-card">
+                    <div class="pc-top">
+                      <span class="plugin-icon" style="background:#8e2a24">N</span>
+                      <div>
+                        <div class="pc-name">通知转发</div>
+                        <div class="pc-author">社区插件</div>
+                      </div>
+                    </div>
+                    <p>声明 host:notifications 权限，把 Agent 回合结束事件推送到系统通知。</p>
+                    <div class="pc-foot">
+                      <span class="pill accent">WASM 沙箱</span>
+                      <span class="mini-btn primary">安装</span>
+                    </div>
+                  </div>
+                  <div class="plugin-card">
+                    <div class="pc-top">
+                      <span class="plugin-icon" style="background:#7d8b30">M</span>
+                      <div>
+                        <div class="pc-name">MCP 目录浏览</div>
+                        <div class="pc-author">社区插件</div>
+                      </div>
+                    </div>
+                    <p>浏览并探测 stdio / http / sse MCP 服务器，展示 tools/list 结果。</p>
+                    <div class="pc-foot">
+                      <span class="pill accent">WASM 沙箱</span>
+                      <span class="mini-btn primary">安装</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 右栏上下文面板 -->
+            <aside class="context">
+              <div class="ctx-tabs">
+                <span class="on">文件</span><span>代码</span><span>Git</span><span>产物</span><span
+                  >看板</span><span>终端</span>
+              </div>
+              <div class="ctx-tree">
+                <div class="t-row"><span class="tf dir">▾</span> crates</div>
+                <div class="t-row" style="padding-left:14px"
+                  ><span class="tf dir">▾</span> melody-plugin-host</div>
+                <div class="t-row" style="padding-left:22px"
+                  ><span class="tf dir">▾</span> src</div>
+                <div class="t-row on" style="padding-left:30px"
+                  ><span class="tf rs">RS</span> lib.rs <span class="mod">M</span></div>
+                <div class="t-row" style="padding-left:30px"
+                  ><span class="tf rs">RS</span> relay.rs</div>
+                <div class="t-row" style="padding-left:30px"
+                  ><span class="tf rs">RS</span> state.rs</div>
+                <div class="t-row" style="padding-left:22px"
+                  ><span class="tf dir">▾</span> host</div>
+                <div class="t-row" style="padding-left:30px"
+                  ><span class="tf rs">RS</span> fs.rs</div>
+                <div class="t-row" style="padding-left:30px"
+                  ><span class="tf rs">RS</span> http.rs</div>
+                <div class="t-row" style="padding-left:30px"
+                  ><span class="tf rs">RS</span> bus.rs</div>
+                <div class="t-row" style="padding-left:22px"
+                  ><span class="tf toml">TOML</span> Cargo.toml</div>
+                <div class="t-row" style="padding-left:22px"
+                  ><span class="tf md">MD</span> README.md</div>
+                <div class="t-row" style="padding-left:14px"
+                  ><span class="tf dir">▸</span> melody-core</div>
+                <div class="t-row" style="padding-left:14px"
+                  ><span class="tf dir">▸</span> melody-app</div>
+                <div class="t-row"><span class="tf sh">SH</span> scripts <span class="mod">3</span></div>
+              </div>
+              <div class="ctx-git">
+                <div class="gh"><b>Git</b><span>main · 3 个已修改</span></div>
+                <div class="commit-input">提交信息…</div>
+                <div class="commit-btn">提交 3 个文件</div>
+              </div>
+            </aside>
+          </div>
+
+          <!-- 底部终端抽屉 -->
+          <div class="term">
+            <div class="term-head">
+              <span class="on">终端</span><span>zsh</span><span>问题</span>
+              <span class="term-new">＋</span>
+            </div>
+            <div class="term-body">
+              <p><span class="g">➜</span> <span class="c">melody-alpha</span> <span class="g"
+                  >git:(</span><span class="r">main</span><span class="g">)</span> cargo test -p melody-plugin-host</p>
+              <p><span class="d">running 48 tests</span></p>
+              <p><span class="ok">test result: ok.</span> 48 passed; 0 failed; <span class="d"
+                  >finished in 0.82s</span></p>
+              <p><span class="g">➜</span> <span class="c">melody-alpha</span> git status -s</p>
+              <p><span class="d"> M</span> crates/melody-plugin-host/src/lib.rs  <span class="d">M</span> crates/melody-app/src/plugins/hub.rs</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>

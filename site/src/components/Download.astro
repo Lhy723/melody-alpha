@@ -1,0 +1,42 @@
+---
+const repo = "https://github.com/Lhy723/melody-alpha";
+---
+
+<section class="download" id="download" data-section>
+  <div class="wrap">
+    <div class="dl-panel" data-reveal>
+      <p class="kicker" data-rv-type>下载 · Melody Alpha 0.1.0</p>
+      <h2 data-rv-type>开始使用 Melody Alpha</h2>
+      <ul class="dl-slots">
+        <li>
+          <span class="dl-slot">macOS</span>
+          <span class="req">macOS 13 及以上 · Apple Silicon（.dmg / .app.zip）</span>
+        </li>
+        <li>
+          <span class="dl-slot">Windows</span>
+          <span class="req">Windows 10 / 11 · x86_64（安装包 / 便携 zip）</span>
+        </li>
+        <li>
+          <span class="dl-slot">源代码</span>
+          <span class="req">MIT License · Rust 1.100.1 · GPUI Kit 0.11</span>
+        </li>
+      </ul>
+      <div class="actions rv-gate">
+        <a class="button button--ink" href={`${repo}/releases/latest`} target="_blank" rel="noopener"
+          >前往下载最新版本</a
+        >
+        <a class="button button--line" href={`${repo}/releases`} target="_blank" rel="noopener"
+          >全部发布</a
+        >
+        <a class="button button--line" href={repo} target="_blank" rel="noopener">GitHub 仓库</a>
+      </div>
+      <p class="dl-note">
+        发版产物由 GitHub Releases 提供：macOS 为 ad-hoc 签名、未做 Apple
+        公证，首次打开若被 Gatekeeper 拦截，请在「系统设置 → 隐私与安全性」点「仍要打开」，或执行
+        <code>xattr -dr com.apple.quarantine "/Applications/Melody Alpha.app"</code>。Windows
+        产物未做代码签名，SmartScreen 需「更多信息 → 仍要运行」；若提示缺少
+        <code>VCRUNTIME140.dll</code>，安装 Microsoft Visual C++ 2015–2022 可再发行组件即可。
+      </p>
+    </div>
+  </div>
+</section>

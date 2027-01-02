@@ -1,0 +1,236 @@
+---
+const works = [];
+const base = import.meta.env.BASE_URL;
+---
+
+<section class="features" id="features" data-section>
+  <div class="wrap">
+    <div class="head">
+      <p class="kicker" data-rv-type>能力</p>
+      <h2 data-rv-type>好用，<span class="br"></span>藏在细节里</h2>
+      <p class="aside" data-rv-type>
+        从多 Agent 调度到并行工作流，从 WASM 沙箱到 SQLite 全文搜索，每天用到的每一项能力，都以同一套工程标准打磨。
+      </p>
+    </div>
+
+    <div class="works">
+      <!-- 01 多 Agent -->
+      <article class="work wide" data-reveal>
+        <div class="ill ill-agents" aria-hidden="true">
+          <div class="stage-card card">
+            <div class="row agent-row">
+              <div class="avatars">
+                <i class="on">CL</i><i>CX</i><i>GM</i><i>OC</i><i>CU</i><i>KM</i>
+              </div>
+              <span class="pill ok">55 个 ACP 预设</span>
+            </div>
+            <div class="row" style="flex-direction:column;align-items:stretch;gap:6px">
+              <div class="bubble user">把插件宿主的热重载补齐，失败只让该插件进入 Faulted。</div>
+              <div class="bubble bot">已拆成两个并行子会话，各自独立上下文：</div>
+              <div class="sub-row">
+                <span><i class="dot run"></i><b>插件宿主热重载</b> · Codex</span>
+                <span>运行中</span>
+              </div>
+              <div class="sub-row">
+                <span><i class="dot"></i><b>界面提示补齐</b> · Gemini</span>
+                <span>已完成</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="work-copy">
+          <span class="work-tag">MULTI-AGENT</span>
+          <h3>多 Agent，同场协作</h3>
+          <p class="work-text">
+            内置 55 个 ACP Agent 预设，按本机 PATH 真实检测就绪。同一工作区里自由切换、分叉、委派或交接给另一个
+            Agent；运行中可插话引导，回合不中断。子智能体栏显示真实状态，点击即可切到子会话。
+          </p>
+        </div>
+      </article>
+
+      <!-- 02 工作流 -->
+      <article class="work" data-reveal style="--d:80ms">
+        <div class="ill ill-flow" aria-hidden="true">
+          <div class="flow">
+            <div class="node done">
+              <span class="idx">1</span><span class="name">定位生命周期</span>
+              <span class="pill ok">完成</span>
+            </div>
+            <div class="node run">
+              <span class="idx">2</span><span class="name">并行实现 · 2 步</span>
+              <span class="pill">运行中</span>
+            </div>
+            <div class="gate">人 · 人工确认，等待继续</div>
+            <div class="node">
+              <span class="idx">3</span><span class="name">审查并提交</span>
+              <span class="pill ghost">待执行</span>
+            </div>
+          </div>
+        </div>
+        <div class="work-copy">
+          <span class="work-tag">WORKFLOW</span>
+          <h3>工作流，有章可循</h3>
+          <p class="work-text">
+            顺序步骤、连续同名并行组与人工确认闸门都在一条蓝图上。不同步骤可指定不同 Agent
+            预设，自动新建会话并附上一步摘要；失败如实标记，不自动重试。
+          </p>
+        </div>
+      </article>
+
+      <!-- 03 插件双形态 -->
+      <article class="work" data-reveal>
+        <div class="ill ill-plugins" aria-hidden="true">
+          <div class="runtime-mini">
+            <div class="top"><span>WASM 沙箱</span><span>fuel · 2s · 256 MiB</span></div>
+            <div class="perm-row">
+              <i>kv</i><i>fs</i><i>http</i><i>notifications</i><i>bus</i><i>settings</i>
+            </div>
+          </div>
+          <div class="pipe"><span>stdin</span><i></i><span>NDJSON v2</span><i></i><span>stdout</span></div>
+          <div class="runtime-mini">
+            <div class="top"><span>Sidecar 原生可信进程</span><span>独立 worker</span></div>
+            <div class="perm-row">
+              <i>exports</i><i>授权目录</i><i>剪贴板</i><i>进程组回收</i>
+            </div>
+          </div>
+        </div>
+        <div class="work-copy">
+          <span class="work-tag">PLUGINS</span>
+          <h3>一份清单，两种运行形态</h3>
+          <p class="work-text">
+            纯 Rust WASM 沙箱按 11 项权限逐项拦截；需要 PTY、索引或本地端口时，换成 Sidecar
+            原生伴生进程。单插件故障只进 Faulted，宿主照常运行。
+          </p>
+        </div>
+      </article>
+
+      <!-- 04 命令面板 -->
+      <article class="work" data-reveal style="--d:80ms">
+        <div class="ill ill-palette" aria-hidden="true">
+          <div class="palette card">
+            <div class="search">搜索命令… <kbd>⌘K</kbd></div>
+            <div class="group">最近使用</div>
+            <div class="item on"><b>切换分屏</b><kbd>⌘\</kbd></div>
+            <div class="item"><b>搜索消息</b><kbd>⌘⇧F</kbd></div>
+            <div class="item"><b>设置：工作流</b><kbd>⌘,</kbd></div>
+            <div class="item"><b>导出为 Markdown</b></div>
+            <div class="item"><b>搜索所有会话的消息</b></div>
+          </div>
+        </div>
+        <div class="work-copy">
+          <span class="work-tag">COMMAND</span>
+          <h3>33 条命令，17 条快捷键</h3>
+          <p class="work-text">
+            ⌘K 全局命令面板覆盖 12 个设置子页与 5 个原生页面，空查询先显示最近使用；快捷键由同一份单一真源驱动按键、菜单栏与设置页。
+          </p>
+        </div>
+      </article>
+
+      <!-- 05 会话与产物 -->
+      <article class="work" data-reveal style="--d:160ms">
+        <div class="ill ill-preview" aria-hidden="true">
+          <div class="preview card">
+            <div class="outline">
+              <span class="on">▸ 热重载</span>
+              <i></i>
+              <span>▸ 故障隔离</span>
+              <i></i>
+              <span>▸ 测试</span>
+              <i></i>
+              <span>▸ 导出</span>
+            </div>
+            <div class="doc">
+              <div class="find">3 / 12</div>
+              <h4>插件宿主热重载</h4>
+              <p>重载失败只让当前插件进入 <mark>Faulted</mark>，宿主与其他插件不受影响。</p>
+              <div class="code">pub fn reload_plugin(&amp;mut self, id: &amp;str) -&gt; Result&lt;()&gt; &#123;</div>
+            </div>
+          </div>
+        </div>
+        <div class="work-copy">
+          <span class="work-tag">SESSION</span>
+          <h3>会话与产物，都能找回来</h3>
+          <p class="work-text">
+            ⌘F 会内查找、⌘⇧F FTS5 全局搜索、会话导出 Markdown；产物预览支持 Markdown
+            大纲、真实行号、CSV 表格与图片缩放。
+          </p>
+        </div>
+      </article>
+
+      <!-- 06 原生桌面 -->
+      <article class="work" data-reveal>
+        <div class="ill ill-native" aria-hidden="true">
+          <div class="notif card">
+            <img src={`${base}app-icon.png`} alt="" width="24" height="24" />
+            <div>
+              <b>工作流「方案 → 实现 → 审查」已完成</b>
+              <span>3 步 · 2 分 14 秒 · 点击查看</span>
+            </div>
+          </div>
+          <div class="windows">
+            <div class="mini-win"><i></i><i></i><i></i></div>
+            <div class="mini-win"><i></i><i></i><i></i></div>
+            <div class="mini-win"><i></i><i></i><i></i></div>
+          </div>
+        </div>
+        <div class="work-copy">
+          <span class="work-tag">NATIVE</span>
+          <h3>原生桌面，轻量常驻</h3>
+          <p class="work-text">
+            三段式毛玻璃壳层、托盘常驻、原生通知与系统终端；双栏分屏可拖拽调比并持久化。首次引导真实检测本机
+            Agent，设置中心全部中文、零占位。
+          </p>
+        </div>
+      </article>
+
+      <!-- 07 外观与排版 -->
+      <article class="work" data-reveal style="--d:80ms">
+        <div class="ill ill-type" aria-hidden="true">
+          <div class="type-row">
+            <span>更轻，更快，更专注</span>
+            <span class="swatches">
+              <i style="background:#2563eb"></i><i style="background:#0ea5e9"></i>
+              <i style="background:#a16207"></i>
+            </span>
+          </div>
+          <div class="type-row">
+            <span>界面 13 · 回复 15 · 代码 12 · 终端 12</span>
+            <span>跟随系统</span>
+          </div>
+          <div class="type-row">
+            <span>fn main() &#123; App::new().run(); &#125;</span>
+            <span>JetBrains Mono</span>
+          </div>
+        </div>
+        <div class="work-copy">
+          <span class="work-tag">APPEARANCE</span>
+          <h3>三套预设，四套字体</h3>
+          <p class="work-text">
+            默认简约 / 深海蓝 / 暖纸米白，各有明暗与自定义强调色；界面、回复、代码、终端四套字体与字号独立调节，并支持一键减弱动态效果。
+          </p>
+        </div>
+      </article>
+
+      <!-- 08 工程 -->
+      <article class="work" data-reveal style="--d:160ms">
+        <div class="ill ill-eng" aria-hidden="true">
+          <div class="cmd">cargo clippy --workspace --all-targets -- -D warnings</div>
+          <div class="ok">Finished · 0 warnings</div>
+          <div class="cmd">cargo test --workspace</div>
+          <div class="ok">test result: ok. all passed</div>
+          <div class="badges">
+            <i>unsafe_code = forbid</i><i>unwrap_used = deny</i><i>fsync + rename</i>
+          </div>
+        </div>
+        <div class="work-copy">
+          <span class="work-tag">DISCIPLINE</span>
+          <h3>严格工程，写进约束里</h3>
+          <p class="work-text">
+            整个工作区 forbid unsafe、deny unwrap / expect，配置写入 .tmp + fsync + rename
+            原子落盘；CI 在 macOS 与 Windows 双平台跑 fmt、clippy 与全量测试。
+          </p>
+        </div>
+      </article>
+    </div>
+  </div>
+</section>

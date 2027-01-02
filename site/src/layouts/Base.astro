@@ -1,0 +1,99 @@
+---
+import "../styles/global.css";
+
+interface Props {
+  title: string;
+  description: string;
+}
+
+const { title, description } = Astro.props;
+const base = import.meta.env.BASE_URL;
+---
+
+<!doctype html>
+<html lang="zh-CN" data-theme="day">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#f7f6f1" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Melody Alpha" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={`${base}app-icon.png`} />
+    <meta property="og:locale" content="zh_CN" />
+    <meta name="twitter:card" content="summary" />
+    <link rel="icon" href={`${base}favicon.svg`} type="image/svg+xml" />
+    <link rel="apple-touch-icon" href={`${base}app-icon.png`} />
+    <link
+      rel="preload"
+      href={`${base}fonts/newsreader-latin-wght-normal.woff2`}
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href={`${base}fonts/jetbrains-mono-latin-400-normal.woff2`}
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <script type="application/ld+json" set:html={JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      name: "Melody Alpha",
+      description,
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "macOS, Windows",
+      softwareVersion: "0.1.0",
+      license: "https://opensource.org/licenses/MIT",
+      downloadUrl: "https://github.com/Lhy723/melody-alpha/releases/latest",
+      publisher: {
+        "@type": "Organization",
+        name: "Melody Alpha",
+        sameAs: ["https://github.com/Lhy723/melody-alpha"],
+      },
+    })} />
+    <script is:inline>
+      // 首次绘制前确定日间 / 夜间：用户选过的优先，否则跟随系统。
+      (() => {
+        const root = document.documentElement;
+        let theme = null;
+        try {
+          theme = localStorage.getItem("melody-theme");
+        } catch {}
+        root.dataset.theme =
+          theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "night" : "day");
+      })();
+    </script>
+    <script is:inline>
+      // 在首次绘制前进入「等待被指针画出来」状态：文字先隐藏，JS 接管后改由高亮逐字显示。
+      (() => {
+        const root = document.documentElement;
+        const canReveal =
+          matchMedia("(hover: hover) and (pointer: fine)").matches &&
+          !matchMedia("(prefers-reduced-motion: reduce)").matches &&
+          innerWidth >= 768;
+        if (!canReveal) return;
+        root.dataset.rv = "on";
+        root.classList.add("rv-prep");
+        setTimeout(() => {
+          if (!root.classList.contains("rv-ready")) {
+            root.removeAttribute("data-rv");
+            root.classList.remove("rv-prep");
+          }
+        }, 2500);
+      })();
+    </script>
+  </head>
+  <body>
+    <div class="hatch" aria-hidden="true"></div>
+    <slot />
+    <script>
+      import "../scripts/site.js";
+    </script>
+  </body>
+</html>

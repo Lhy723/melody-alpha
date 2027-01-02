@@ -1,0 +1,273 @@
+/* ---------- 多人协作光标：滚动露出时的框选 / 参考线 / 尺寸徽标 ---------- */
+
+.rv-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  overflow: hidden;
+  pointer-events: none;
+  contain: layout paint;
+}
+
+.rv-guide {
+  position: absolute;
+  width: 1px;
+  margin-left: -0.5px;
+  background: #f2482299;
+  box-shadow: 0 0 3px #f2482259;
+  transition: opacity 0.6s;
+  display: none;
+}
+
+.rv-guide.rv-across {
+  width: auto;
+  height: 1px;
+  margin: -0.5px 0 0;
+}
+
+.rv-frame {
+  --select: #0d99ff;
+  position: absolute;
+  box-shadow: inset 0 0 0 1px var(--select);
+  background: #0d99ff0d;
+  transition: opacity 0.4s ease-out;
+}
+
+.rv-frame.rv-text {
+  background: #0d99ff08;
+}
+
+.rv-frame.rv-clash {
+  --select: var(--c-red);
+  background: color-mix(in srgb, var(--c-red) 10%, transparent);
+  animation: rv-clash 0.32s ease-out;
+}
+
+@keyframes rv-clash {
+  20%,
+  60% {
+    translate: -3px;
+  }
+  40%,
+  80% {
+    translate: 3px;
+  }
+}
+
+.rv-frame i {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  margin: -3.5px;
+  background: #fff;
+  box-shadow: inset 0 0 0 1px var(--select);
+}
+
+.rv-frame .tl {
+  top: 0;
+  left: 0;
+}
+
+.rv-frame .tr {
+  top: 0;
+  right: 0;
+  margin-right: -3.5px;
+}
+
+.rv-frame .bl {
+  bottom: 0;
+  left: 0;
+  margin-bottom: -3.5px;
+}
+
+.rv-frame .br {
+  right: 0;
+  bottom: 0;
+  margin: 0 -3.5px -3.5px 0;
+}
+
+.rv-badge {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  translate: -50% 7px;
+  background: var(--select);
+  color: #fff;
+  font: 400 10px / 1.3 var(--mono);
+  white-space: nowrap;
+  border-radius: 3px;
+  padding: 1px 5px 2px;
+}
+
+.rv-leaving {
+  opacity: 0 !important;
+}
+
+.rv-hands {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  overflow: hidden;
+  pointer-events: none;
+  contain: layout paint;
+}
+
+.rv-hand {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--hand);
+  will-change: transform;
+  transition: opacity 0.35s;
+}
+
+.rv-hand .rv-icon {
+  position: absolute;
+  inset: 0;
+}
+
+.rv-hand svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  transform-origin: inherit;
+  transition: scale 90ms ease-out;
+  overflow: visible;
+  filter: drop-shadow(0 1px 1px #00000038);
+}
+
+.rv-hand.is-down svg {
+  scale: 0.88;
+}
+
+.rv-tag {
+  position: absolute;
+  top: 13px;
+  left: 12px;
+  background: var(--hand);
+  color: var(--paper);
+  font: 500 10px / 1.3 var(--mono);
+  white-space: nowrap;
+  opacity: 0;
+  transform-origin: 0 0;
+  border-radius: 3px;
+  padding: 1px 5px 2px;
+  scale: 0.8;
+  transition: opacity 0.12s ease-out, scale 0.12s ease-out;
+  box-shadow: 0 1px 2px #0003;
+}
+
+.rv-hand.is-down .rv-tag {
+  opacity: 1;
+  scale: 1;
+}
+
+.rv-hand .body {
+  fill: var(--hand);
+  stroke: #fff;
+  stroke-width: 1.2px;
+  stroke-linejoin: round;
+  paint-order: stroke;
+}
+
+.rv-hand .rim,
+.rv-hand .ink {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.rv-hand .rim {
+  stroke: #fff;
+  stroke-width: 2.6px;
+}
+
+.rv-hand .ink {
+  stroke: var(--hand);
+  stroke-width: 1px;
+}
+
+.k-blue {
+  --hand: var(--c-blue);
+}
+.k-red {
+  --hand: var(--c-red);
+}
+.k-green {
+  --hand: var(--c-green);
+}
+.k-ochre {
+  --hand: var(--c-ochre);
+}
+.k-violet {
+  --hand: var(--c-violet);
+}
+.k-pink {
+  --hand: var(--c-pink);
+}
+.k-rust {
+  --hand: var(--c-rust);
+}
+.k-pine {
+  --hand: var(--c-pine);
+}
+.k-deep {
+  --hand: var(--c-deep);
+}
+.k-olive {
+  --hand: var(--c-olive);
+}
+.k-maroon {
+  --hand: var(--c-maroon);
+}
+
+@media (prefers-reduced-motion: reduce), (hover: none), (pointer: coarse) {
+  .rv-hands,
+  .rv-layer {
+    display: none !important;
+  }
+}
+
+/* ---------- 页面元素的「被画出来」状态：文字待输入 / 闸门 / 输入中的高亮 ---------- */
+
+html.rv-prep [data-rv-type],
+html.rv-prep .foot-col a,
+html.rv-prep .foot-sign span {
+  visibility: hidden;
+}
+
+::highlight(rv-untyped) {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  text-shadow: none;
+}
+
+.rv-gate {
+  transition: opacity 0.55s ease-out, transform 0.55s cubic-bezier(0.33, 1, 0.68, 1);
+}
+
+html[data-rv="on"] .rv-gate:not(.is-in) {
+  opacity: 0;
+  transform: translateY(10px);
+}
+
+.rv-gate.is-in {
+  opacity: 1;
+  transform: none;
+}
+
+/* 不支持 CSS Custom Highlight API 时的降级：整块淡入 */
+html.rv-fallback[data-rv="on"] [data-rv-type]:not(.is-in) {
+  visibility: visible;
+  opacity: 0;
+}
+
+html.rv-fallback[data-rv="on"] [data-rv-type] {
+  transition: opacity 0.5s ease-out;
+}
+
+html.rv-fallback[data-rv="on"] [data-rv-type].is-in {
+  opacity: 1;
+}

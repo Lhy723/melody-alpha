@@ -1,0 +1,116 @@
+---
+const figures = [
+  {
+    cls: "figure-launch",
+    tag: "01 · 启动",
+    n: "313",
+    decimals: 0,
+    unit: "ms",
+    label: "冷启动到首帧可见（macOS Release 实测）",
+    viz: "launch",
+    to: "31.3%",
+    mark: "首帧 · 313 ms",
+    axis: ["0", "250", "500", "750", "1000 ms"],
+  },
+  {
+    cls: "figure-size",
+    tag: "02 · 体积",
+    n: "14.9",
+    decimals: 1,
+    unit: "MB",
+    label: "macOS .app 完整体积，含 Wasmtime 微内核",
+    viz: "size",
+    to: "74.5%",
+    mark: "14.9 MB",
+    axis: ["0", "5", "10", "15", "20 MB"],
+  },
+  {
+    cls: "figure-cpu",
+    tag: "03 · 空闲 CPU",
+    n: "0.0",
+    decimals: 1,
+    unit: "%",
+    label: "常驻托盘、没有循环动画时的空闲占用",
+    viz: "flat",
+    tagText: "空闲占用 · 0.0%",
+  },
+  {
+    cls: "figure-agents",
+    tag: "04 · Agent 预设",
+    n: "55",
+    decimals: 0,
+    unit: "个",
+    label: "内置 ACP Agent 预设，按本机 PATH 真实检测就绪",
+    viz: "agents",
+  },
+];
+---
+
+<section class="numbers" id="performance" data-section>
+  <div class="wrap">
+    <div class="head">
+      <p class="kicker" data-rv-type>性能</p>
+      <h2 data-rv-type>实测，<span class="br"></span>而非宣称</h2>
+      <p class="aside" data-rv-type>
+        数据来自仓库 docs/07-RELEASE-PROFILE-ACCEPTANCE.md 的 macOS Release 基线采集；数值随系统负载略有浮动。
+      </p>
+    </div>
+    <div class="figures">
+      {
+        figures.map((f) => (
+          <div class={`figure ${f.cls}`} data-reveal>
+            <div class="figure-top">
+              <span class="figure-tag">{f.tag}</span>
+              <span class="figure-value">
+                <span class="figure-n" data-count={f.n} data-decimals={f.decimals}>
+                  {f.n}
+                </span>
+                <span class="figure-unit">{f.unit}</span>
+              </span>
+            </div>
+            <p class="figure-label">{f.label}</p>
+            {f.viz === "launch" || f.viz === "size" ? (
+              <div class="viz" aria-hidden="true">
+                <div class="viz-track">
+                  <div class="viz-rail">
+                    <i class="fill" style={`--to:${f.to}`} />
+                    <i class="mark" style={`--to:${f.to}`} />
+                    <span class="mark-label" style={`--to:${f.to}`}>
+                      {f.mark}
+                    </span>
+                  </div>
+                  <div class="viz-axis">
+                    {f.axis.map((a) => (
+                      <span>{a}</span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : f.viz === "flat" ? (
+              <div class="viz" aria-hidden="true">
+                <div class="viz-flat">
+                  <svg viewBox="0 0 100 40" preserveAspectRatio="none">
+                    <path class="flat-line" d="M0 27 H100" />
+                  </svg>
+                  <span class="tag">{f.tagText}</span>
+                </div>
+              </div>
+            ) : (
+              <div class="viz" aria-hidden="true">
+                <div class="agent-chips">
+                  <span><i></i>claude-code</span>
+                  <span><i></i>codex</span>
+                  <span><i></i>gemini</span>
+                  <span><i></i>opencode</span>
+                  <span><i></i>cursor</span>
+                  <span><i></i>kimi</span>
+                  <span class="off"><i></i>+ 49 个预设</span>
+                </div>
+              </div>
+            )}
+          </div>
+        ))
+      }
+    </div>
+  </div>
+</section>

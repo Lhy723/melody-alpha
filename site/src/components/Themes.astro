@@ -1,0 +1,89 @@
+---
+const themes = [
+  {
+    id: "default",
+    name: "默认简约",
+    body: "中性灰白，强调留白与层次",
+    dots: ["#FFFFFF", "#1A1C1F", "#F5F6F8", "#2563EB", "#E4E6EB"],
+  },
+  {
+    id: "ocean",
+    name: "深海蓝",
+    body: "冷调海面蓝，适合长时间阅读",
+    dots: ["#F7FAFC", "#0F2540", "#E6F0F8", "#0EA5E9", "#CFE0EE"],
+  },
+  {
+    id: "warm",
+    name: "暖纸米白",
+    body: "低饱和暖白，像纸页一样柔和",
+    dots: ["#FBF7F0", "#2A2320", "#F3EADB", "#A16207", "#E4D6C1"],
+  },
+];
+---
+
+<section class="themes" id="themes" data-section>
+  <div class="wrap">
+    <div class="head">
+      <p class="kicker" data-rv-type>外观</p>
+      <h2 data-rv-type>三套预设，<span class="br"></span>各有其时</h2>
+      <p class="aside" data-rv-type>
+        默认简约、深海蓝与暖纸米白，各自提供明暗两套色板；跟随系统 / 浅色 / 深色三态可切，也能自定义 Hex
+        强调色与毛玻璃透明度。
+      </p>
+    </div>
+
+    <div class="theme-show" data-themes>
+      <ul class="theme-list" role="tablist" aria-label="外观预设" data-reveal>
+        {
+          themes.map((theme, i) => (
+            <li>
+              <button
+                type="button"
+                class={`theme-item${i === 0 ? " on" : ""}`}
+                aria-pressed={i === 0 ? "true" : "false"}
+                data-palette={theme.id}
+              >
+                <span class="theme-progress" aria-hidden="true" />
+                <span class="theme-name">{theme.name}</span>
+                <span class="theme-body">{theme.body}</span>
+                <span class="theme-dots" aria-hidden="true">
+                  {theme.dots.map((c) => (
+                    <i style={`background:${c}`} />
+                  ))}
+                </span>
+              </button>
+            </li>
+          ))
+        }
+      </ul>
+
+      <div class="theme-preview" data-theme-preview data-palette="default" aria-hidden="true" data-reveal>
+        <div class="pv-side">
+          <div class="pv-brand"><i></i>Melody Alpha</div>
+          <div class="pv-item on"><i></i>重构插件宿主热重载</div>
+          <div class="pv-item"><i></i>工作流蓝图并发修复</div>
+          <div class="pv-item"><i></i>MCP 服务器探测</div>
+          <div class="pv-item"><i></i>导出会话 Markdown</div>
+          <div class="pv-item" style="margin-top:auto"><i></i>设置 · 外观</div>
+        </div>
+        <div class="pv-main">
+          <div class="pv-title">
+            重构插件宿主热重载
+            <span>运行中</span>
+          </div>
+          <div class="pv-bubble user">重载失败时只让该插件进入 Faulted，别影响其他插件。</div>
+          <div class="pv-reply">先检查实例生命周期，再补上热重载与故障隔离测试。</div>
+          <div class="pv-code"><span class="pc">pub fn</span> reload_plugin(&amp;<span class="pc">mut</span> self, id: &amp;<span class="pc">str</span>) -&gt; Result&lt;()&gt; &#123;
+    self.unload(id)?;
+    self.load_from_disk(id)
+&#125;</div>
+          <div class="pv-composer">描述任务，@ 提及文件，/ 调用命令… <b>↑</b></div>
+        </div>
+      </div>
+    </div>
+
+    <p class="theme-note" data-rv-type>
+      界面、回复、代码、终端四套字体与字号独立可调（默认 13 / 15 / 12 / 12）；首次引导、原生页面与设置中心全部中文，减弱动态效果一键生效。
+    </p>
+  </div>
+</section>
